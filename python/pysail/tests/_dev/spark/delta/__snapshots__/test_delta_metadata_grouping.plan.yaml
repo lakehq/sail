@@ -355,7 +355,7 @@ data:
               DataSourceExec: file_groups={1 group: [[<tmp>/missing_row_count_plans/part-0.parquet]]}, file_type=parquet
   extrema: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as MIN(v), #4@1 as MAX(v)]
+    ProjectionExec: expr=[#3@0 as min(v), #4@1 as max(v)]
       ProjectionExec: expr=[min(?table?.#2)@0 as #3, max(?table?.#2)@1 as #4]
         AggregateExec: mode=Final, gby=[], aggr=[min(?table?.#2), max(?table?.#2)]
           CoalescePartitionsExec
@@ -398,7 +398,7 @@ data:
                           DataSourceExec: file_groups={1 group: [[<tmp>/missing_row_count_plans/_delta_log/00000000000000000000.json]]}, projection=[add, remove, __sail_delta_log_version], file_type=json
   extrema: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as MIN(v), #4@1 as MAX(v)]
+    ProjectionExec: expr=[#3@0 as min(v), #4@1 as max(v)]
       ProjectionExec: expr=[min(?table?.#2)@0 as #3, max(?table?.#2)@1 as #4]
         AggregateExec: mode=Final, gby=[], aggr=[min(?table?.#2), max(?table?.#2)]
           CoalescePartitionsExec
@@ -1101,17 +1101,17 @@ name: "test_partition_filtered_exact_aggregates_do_not_read_files[id]"
 data:
   absent_partition: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as count(1), #4@1 as MIN(value), #5@2 as MAX(value)]
+    ProjectionExec: expr=[#3@0 as count(1), #4@1 as min(value), #5@2 as max(value)]
       ProjectionExec: expr=[0 as #3, NULL as #4, NULL as #5]
         PlaceholderRowExec
   contradiction: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as count(1), #4@1 as MIN(value), #5@2 as MAX(value)]
+    ProjectionExec: expr=[#3@0 as count(1), #4@1 as min(value), #5@2 as max(value)]
       ProjectionExec: expr=[0 as #3, NULL as #4, NULL as #5]
         PlaceholderRowExec
   filtered: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as count(1), #4@1 as count(value), #5@2 as MIN(value), #6@3 as MAX(value)]
+    ProjectionExec: expr=[#3@0 as count(1), #4@1 as count(value), #5@2 as min(value), #6@3 as max(value)]
       ProjectionExec: expr=[4 as #3, 3 as #4, 2 as #5, 9 as #6]
         PlaceholderRowExec
 ---
@@ -1119,17 +1119,17 @@ name: "test_partition_filtered_exact_aggregates_do_not_read_files[name]"
 data:
   absent_partition: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as count(1), #4@1 as MIN(value), #5@2 as MAX(value)]
+    ProjectionExec: expr=[#3@0 as count(1), #4@1 as min(value), #5@2 as max(value)]
       ProjectionExec: expr=[0 as #3, NULL as #4, NULL as #5]
         PlaceholderRowExec
   contradiction: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as count(1), #4@1 as MIN(value), #5@2 as MAX(value)]
+    ProjectionExec: expr=[#3@0 as count(1), #4@1 as min(value), #5@2 as max(value)]
       ProjectionExec: expr=[0 as #3, NULL as #4, NULL as #5]
         PlaceholderRowExec
   filtered: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as count(1), #4@1 as count(value), #5@2 as MIN(value), #6@3 as MAX(value)]
+    ProjectionExec: expr=[#3@0 as count(1), #4@1 as count(value), #5@2 as min(value), #6@3 as max(value)]
       ProjectionExec: expr=[4 as #3, 3 as #4, 2 as #5, 9 as #6]
         PlaceholderRowExec
 ---
@@ -1137,17 +1137,17 @@ name: "test_partition_filtered_exact_aggregates_do_not_read_files[none]"
 data:
   absent_partition: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as count(1), #4@1 as MIN(value), #5@2 as MAX(value)]
+    ProjectionExec: expr=[#3@0 as count(1), #4@1 as min(value), #5@2 as max(value)]
       ProjectionExec: expr=[0 as #3, NULL as #4, NULL as #5]
         PlaceholderRowExec
   contradiction: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as count(1), #4@1 as MIN(value), #5@2 as MAX(value)]
+    ProjectionExec: expr=[#3@0 as count(1), #4@1 as min(value), #5@2 as max(value)]
       ProjectionExec: expr=[0 as #3, NULL as #4, NULL as #5]
         PlaceholderRowExec
   filtered: |-
     == Physical Plan ==
-    ProjectionExec: expr=[#3@0 as count(1), #4@1 as count(value), #5@2 as MIN(value), #6@3 as MAX(value)]
+    ProjectionExec: expr=[#3@0 as count(1), #4@1 as count(value), #5@2 as min(value), #6@3 as max(value)]
       ProjectionExec: expr=[4 as #3, 3 as #4, 2 as #5, 9 as #6]
         PlaceholderRowExec
 ---

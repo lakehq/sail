@@ -9,7 +9,8 @@ use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::WindowFunctionParams;
 use datafusion_expr::simplify::SimplifyContextBuilder;
 use datafusion_expr::{
-    AggregateUDF, ExprSchemable, WindowFrame, WindowFrameBound, WindowFrameUnits, expr,
+    AggregateUDF, ExprSchemable, ScalarUDFImpl, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    expr,
 };
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec::{self};
@@ -29,6 +30,7 @@ use crate::function::common::{FunctionContextInput, WinFunctionInput, get_null_t
 use crate::function::get_built_in_window_function;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::udf::inline_udf_display_name;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -122,7 +124,10 @@ impl PlanResolver<'_> {
                             )
                         })
                 });
+                // Like other functions, a window function is named after the function and not
+                // the case of the call.
                 if let Some(udaf) = registered_udaf {
+                    let display_function_name = ScalarUDFImpl::name(udaf).to_string();
                     let (udaf, arguments, argument_display_names) = self
                         .resolve_registered_pyspark_udaf(
                             udaf,
@@ -144,7 +149,12 @@ impl PlanResolver<'_> {
                             distinct: is_distinct,
                         },
                     }));
-                    (window, function_name, argument_display_names, is_distinct)
+                    (
+                        window,
+                        display_function_name,
+                        argument_display_names,
+                        is_distinct,
+                    )
                 } else {
                     let (argument_display_names, arguments) = self
                         .resolve_expressions_and_names(arguments, schema, state)
@@ -166,7 +176,7 @@ impl PlanResolver<'_> {
                     };
                     (
                         function(input)?,
-                        function_name,
+                        canonical_function_name,
                         argument_display_names,
                         is_distinct,
                     )
@@ -263,7 +273,8 @@ impl PlanResolver<'_> {
                         distinct: is_distinct,
                     },
                 }));
-                (window, function_name, argument_display_names, false)
+                let name = inline_udf_display_name(&function_name, &argument_display_names);
+                return Ok(NamedExpr::new(vec![name], window));
             }
             _ => {
                 return Err(PlanError::invalid(format!(

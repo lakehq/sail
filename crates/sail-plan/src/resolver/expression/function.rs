@@ -122,11 +122,17 @@ impl PlanResolver<'_> {
 
         let has_lambda_argument = arguments.iter().any(|x| matches!(x, expr::Expr::Lambda(_)));
 
+        // Spark names a function after the name the function reports for itself, which does not
+        // depend on the case of the call: `MAX(k)`, `Max(k)` and `max(k)` are all named `max(k)`.
+        // A built-in function is known by its lower-case name, and a user-defined one by the name
+        // it was registered under.
+        let mut display_function_name = canonical_function_name.clone();
         // FIXME: `is_user_defined_function` is always false,
         //   so we need to check UDFs before built-in functions.
         let is_builtin = registered.is_none();
         let func = match registered {
             Some(udf) => {
+                display_function_name = udf.name().to_string();
                 if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
                     return Err(PlanError::invalid("invalid scalar function clause"));
                 }
@@ -322,7 +328,7 @@ impl PlanResolver<'_> {
             field.name().to_string()
         } else {
             service.plan_formatter().function_to_string(
-                &function_name,
+                &display_function_name,
                 argument_display_names.iter().map(|x| x.as_str()).collect(),
                 is_distinct,
             )?
