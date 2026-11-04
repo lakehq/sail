@@ -321,10 +321,12 @@ impl PlanResolver<'_> {
             argument_display_names.push("SHA-256".to_string());
         }
         let service = self.ctx.extension::<PlanService>()?;
-        // A single-field inline uses the scalar rewrite path, so preserve its
-        // default field name here. Explicit aliases are applied by the caller.
-        let name = if matches!(canonical_function_name.as_str(), "inline" | "inline_outer")
-            && let Expr::ScalarFunction(function) = &func
+        // Single-field inline and json_tuple calls use the scalar rewrite path,
+        // so preserve its default field name here. Explicit aliases are applied by the caller.
+        let name = if matches!(
+            canonical_function_name.as_str(),
+            "inline" | "inline_outer" | "json_tuple"
+        ) && let Expr::ScalarFunction(function) = &func
             && function.func.inner().is::<Explode>()
             && let DataType::Struct(fields) = func.get_type(schema)?
             && let [field] = fields.as_ref()

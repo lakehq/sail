@@ -493,7 +493,39 @@ impl PlanFormatter for SparkPlanFormatter {
                 result.push_str(" END");
                 Ok(result)
             }
-            "timestamp" | "date" => Ok(arguments.one()?.to_string()),
+            // Spark names a function that stands for a cast after its argument, at any depth:
+            // `abs(bigint(k))` is `abs(k)`. A written `CAST(k AS BIGINT)` is named differently.
+            "bigint" | "binary" | "boolean" | "date" | "decimal" | "double" | "float" | "int"
+            | "smallint" | "string" | "timestamp" | "tinyint"
+                if arguments.len() == 1 =>
+            {
+                Ok(arguments.one()?.to_string())
+            }
+            // Spark names these functions after the function they are an alias of.
+            "array_agg" | "collect_list" => {
+                let distinct = if is_distinct { "DISTINCT " } else { "" };
+                Ok(format!("collect_list({distinct}{})", arguments.join(", ")))
+            }
+            "curdate" => Ok(format!("current_date({})", arguments.join(", "))),
+            "random" => Ok(format!("rand({})", arguments.join(", "))),
+            "to_varchar" => Ok(format!("to_char({})", arguments.join(", "))),
+            "div" if arguments.len() == 2 => {
+                let (left, right) = arguments.two()?;
+                Ok(format!("({left} div {right})"))
+            }
+            "like" if arguments.len() == 2 => {
+                let (value, pattern) = arguments.two()?;
+                Ok(format!("{value} LIKE {pattern}"))
+            }
+            // Spark leaves out the default escape character.
+            "like" if arguments.len() == 3 => {
+                let (value, pattern, escape) = arguments.three()?;
+                if escape == "\\" {
+                    Ok(format!("{value} LIKE {pattern}"))
+                } else {
+                    Ok(format!("{value} LIKE {pattern} ESCAPE '{escape}'"))
+                }
+            }
             // Spark always names the time window column `window`.
             "window" => Ok("window".to_string()),
             // Spark does not show the seed of `uuid` and `shuffle`.
