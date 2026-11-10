@@ -24,9 +24,9 @@ use datafusion::physical_expr::{
     Partitioning, PhysicalExpr, ScalarFunctionExpr, create_lex_ordering,
 };
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
 use datafusion_common::stats::Precision;
@@ -259,6 +259,12 @@ async fn plan_file_write(
         .iter()
         .map(|field| (field.column.clone(), DataType::Null))
         .collect::<Vec<_>>();
+    // Partition values are cast to strings before the sink, and the optimizer does not treat
+    // that cast as order-preserving, so only an unpartitioned input hands its ordering to the sink.
+    let input_ordering = table_partition_cols
+        .is_empty()
+        .then(|| physical_input.output_ordering().cloned())
+        .flatten();
     let physical_input = if table_partition_cols.is_empty() {
         physical_input
     } else {
@@ -321,7 +327,9 @@ async fn plan_file_write(
         file_extension: String::new(),
         file_output_mode: FileOutputMode::Automatic,
     };
-    let sort_order = create_sort_order(session, sort_by.clone(), logical_input.schema())?;
+    // Without a bucket sort, the sink keeps the order of its input in each file.
+    let sort_order = create_sort_order(session, sort_by.clone(), logical_input.schema())?
+        .or_else(|| input_ordering.map(Into::into));
     let plan = format
         .sink(
             session,

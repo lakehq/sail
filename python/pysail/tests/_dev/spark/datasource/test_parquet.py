@@ -142,6 +142,27 @@ def test_parquet_write_modes(spark, tmp_path):
     assert spark.read.parquet(path).orderBy("id").collect() == [Row(id=5, value="new")]
 
 
+@pytest.mark.parametrize("mode", ["error", "overwrite"])
+@pytest.mark.parametrize("global_sort", [False, True], ids=["local-sort", "global-sort"])
+def test_parquet_write_preserves_input_sort(spark, tmp_path, mode, global_sort):
+    size = 200000
+    df = spark.range(size, numPartitions=4).select(((F.col("id") * 7919) % size).alias("k"))
+    ordered = df.orderBy(F.col("k").desc()) if global_sort else df.sortWithinPartitions(F.col("k").desc())
+    path = tmp_path / "sorted_parquet"
+    if mode == "overwrite":
+        df.write.parquet(str(path))
+    ordered.write.mode(mode).parquet(str(path))
+
+    files = list(path.rglob("*.parquet"))
+    assert files
+    count = 0
+    for file in files:
+        values = pq.ParquetFile(file).read(columns=["k"]).column(0).to_pylist()
+        assert values == sorted(values, reverse=True)
+        count += len(values)
+    assert count == size
+
+
 def test_parquet_write_modes_with_empty_existing_path(spark, tmp_path):
     path = tmp_path / "parquet_write_modes_empty_existing_path"
     path.mkdir()
