@@ -106,12 +106,19 @@ impl PlanResolver<'_> {
                         changed = true;
                     }
                 }
-                let field_id = if changed {
-                    state.register_field_name(renamed)
+                // A column that is not renamed is passed on with its qualifier too, so a
+                // reference through the DataFrame alias still resolves after the rename.
+                // DataFusion's placeholder for unnamed sources is not a Spark qualifier.
+                if changed {
+                    Ok(Expr::Column(column).alias(state.register_field_name(renamed)))
                 } else {
-                    state.register_identity_field(name, column.name())?
-                };
-                Ok(Expr::Column(column).alias(field_id))
+                    let field_id = state.register_identity_field(name, column.name())?;
+                    let qualifier = column
+                        .relation
+                        .clone()
+                        .filter(|relation| relation.table() != UNNAMED_TABLE);
+                    Ok(Expr::Column(column).alias_qualified(qualifier, field_id))
+                }
             })
             .collect::<PlanResult<Vec<_>>>()?;
         Self::projection_reusing_input_fields(expr, input)
