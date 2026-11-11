@@ -355,6 +355,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       DeltaCommitExec(table_path=file://<tmp>/distributed_delta_commit/)
@@ -810,6 +813,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -1304,6 +1310,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -2052,6 +2061,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
@@ -2667,6 +2679,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
@@ -3176,6 +3191,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
