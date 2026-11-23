@@ -150,3 +150,30 @@ def test_csv_read_default_partition_directory(spark, tmp_path):
     assert sorted((r.id, r.k) for r in df.collect()) == [(0, 1), (1, 1), (2, None), (3, None)]
     assert sorted(r.id for r in df.filter("k IS NULL").collect()) == [2, 3]
     assert sorted(r.id for r in df.filter("k = 1").collect()) == [0, 1]
+
+
+def test_parquet_partition_directory_names_of_special_characters(spark, tmp_path):
+    # The directories have the names that Spark writes: the characters that Spark escapes
+    # are written as `%XX`, and the characters outside ASCII are written as they are.
+    # Spark reads each `%XX` as one character, so it would not read their bytes back.
+    names = {
+        "a b": "a b",
+        "a/b": "a%2Fb",
+        "a=b": "a%3Db",
+        "a:b": "a%3Ab",
+        "it's": "it%27s",
+        "50%": "50%25",
+        "héllo": "héllo",
+        "日本": "日本",
+    }
+    path = tmp_path / "table"
+    rows = list(enumerate(names))
+    spark.createDataFrame(rows, schema="id LONG, k STRING").repartition(2).write.partitionBy("k").parquet(str(path))
+    assert partition_directories(path) == {f"k={name}" for name in names.values()}
+
+    # The values are read back, with and without the discovery of partitions below a base path.
+    for reader in [spark.read, spark.read.option("basePath", str(path))]:
+        df = reader.parquet(str(path))
+        assert sorted((r.id, r.k) for r in df.collect()) == rows
+        for i, value in rows:
+            assert [r.id for r in df.filter(df.k == value).collect()] == [i]

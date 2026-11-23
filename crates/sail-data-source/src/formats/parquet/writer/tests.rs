@@ -1366,6 +1366,25 @@ async fn partition_directories(values: ArrayRef) -> Result<Vec<String>> {
 }
 
 #[tokio::test]
+async fn test_partition_directory_name_escapes_the_column_name() -> Result<()> {
+    let name = "k \u{e9}#=";
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(name, DataType::Utf8, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let p: ArrayRef = Arc::new(StringArray::from(vec!["a:b"]));
+    let v: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![p, v])?;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let task = partition_task(Arc::clone(&store), 0, &[name]);
+    run_task(task, &schema, vec![batch]).await?;
+    let actual = read_directories(store.as_ref()).await?;
+    let directories: Vec<_> = actual.into_keys().collect();
+    assert_eq!(directories, vec!["table/k \u{e9}%23%3D=a%3Ab"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_partition_directory_names() -> Result<()> {
     let strings = StringArray::from(vec![
         Some("a"),
@@ -1376,18 +1395,28 @@ async fn test_partition_directory_names() -> Result<()> {
         Some("50%"),
         Some("sp ace"),
         Some("h\u{e9}llo"),
+        Some("\u{65e5}\u{672c}"),
+        Some("it's: \"{a}[b]^c\\d\"#?*"),
+        Some("<y>|`~}"),
+        Some("\u{0}\u{1}\t\n\u{1f}\u{7f}"),
         Some("a"),
     ]);
     // The row without a value and the row with the empty string
-    // are in the default partition.
+    // are in the default partition. The names are the names that Spark writes
+    // (`ExternalCatalogUtils.escapePathName`): characters outside ASCII are written
+    // as they are, so that Spark does not read each of their bytes as a character.
     let expected = vec![
+        "table/p=%00%01%09%0A%1F%7F",
         "table/p=50%25",
+        "table/p=<y>|`~}",
         "table/p=__HIVE_DEFAULT_PARTITION__",
         "table/p=a",
         "table/p=a%2Fb",
-        "table/p=h%C3%A9llo",
+        "table/p=h\u{e9}llo",
+        "table/p=it%27s%3A %22%7Ba}%5Bb%5D%5Ec%5Cd%22%23%3F%2A",
         "table/p=sp ace",
-        "table/p=x=y",
+        "table/p=x%3Dy",
+        "table/p=\u{65e5}\u{672c}",
     ];
     for data_type in [
         DataType::Utf8,

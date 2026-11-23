@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::fmt::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::NaiveDate;
@@ -39,7 +40,7 @@ use datafusion_common::{
     internal_err, not_impl_err, plan_err,
 };
 use futures::StreamExt;
-use object_store::path::Path;
+use object_store::path::{Path, PathPart};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::formats::parquet::writer::task::{
@@ -217,12 +218,59 @@ impl PartitionRouter {
     }
 
     /// Returns the directory of the files for the partition key.
+    ///
+    /// The name of each directory is the name that Spark gives it, so that Spark
+    /// and the partition discovery of Sail read the name and the value back.
     fn directory(&self, table_path: &Path, key: &PartitionKey) -> Path {
         let mut path = table_path.clone();
         for ((column, _), value) in self.columns.iter().zip(key) {
-            path = path.join(format!("{column}={value}"));
+            let mut name = String::with_capacity(column.len() + value.len() + 1);
+            escape_path_name(column, &mut name);
+            name.push('=');
+            escape_path_name(value, &mut name);
+            // The escaped name is a valid part of a path as it is. A part made from
+            // a string would be percent-encoded once more, and every byte of a character
+            // outside ASCII with it, which Spark reads as other characters.
+            path = match PathPart::parse(&name) {
+                Ok(part) => path.join(part),
+                Err(_) => path.join(name.as_str()),
+            };
         }
         path
+    }
+}
+
+/// Appends the name of a partition column or the value of a partition column
+/// to the name of a directory, escaped the way Spark escapes it
+/// (`ExternalCatalogUtils.escapePathName`): the escaped characters are written as
+/// `%XX`, and all other characters, the ones outside ASCII among them, as they are.
+///
+/// The character U+0000 is escaped as well, unlike in Spark, since it cannot be
+/// in a path of an object store. Spark reads its escaped form back as the character.
+fn escape_path_name(value: &str, name: &mut String) {
+    for c in value.chars() {
+        match c {
+            '\u{0}'..='\u{1F}'
+            | '"'
+            | '#'
+            | '%'
+            | '\''
+            | '*'
+            | '/'
+            | ':'
+            | '='
+            | '?'
+            | '\\'
+            | '\u{7F}'
+            | '{'
+            | '['
+            | ']'
+            | '^' => {
+                // Writing to a string does not fail.
+                write!(name, "%{:02X}", u32::from(c)).ok();
+            }
+            _ => name.push(c),
+        }
     }
 }
 
