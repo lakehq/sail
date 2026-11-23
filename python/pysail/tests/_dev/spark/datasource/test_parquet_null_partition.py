@@ -179,3 +179,23 @@ def test_parquet_partition_directory_names_of_special_characters(spark, tmp_path
         assert sorted((r.id, r.k) for r in df.collect()) == rows
         for i, value in rows:
             assert [r.id for r in df.filter(df.k == value).collect()] == [i]
+
+
+@pytest.mark.parametrize(
+    ("name", "directory"),
+    [("a:b", "a%3Ab"), ("it's", "it%27s"), ("k é#", "k é%23"), ("plain", "plain")],
+)
+def test_parquet_partition_column_name_of_special_characters(spark, tmp_path, name, directory):
+    # The name of the column is escaped in the name of the directory the way Spark escapes it,
+    # and it is read back as the name of the column, with and without a base path.
+    path = tmp_path / "table"
+    rows = [(0, "x"), (1, "y")]
+    df = spark.createDataFrame(rows, schema="id LONG, k STRING").withColumnRenamed("k", name)
+    df.write.partitionBy(name).parquet(str(path))
+    assert partition_directories(path) == {f"{directory}=x", f"{directory}=y"}
+
+    for reader in [spark.read, spark.read.option("basePath", str(path))]:
+        df = reader.parquet(str(path))
+        assert df.columns == ["id", name]
+        assert sorted((r[0], r[1]) for r in df.collect()) == rows
+        assert [r[0] for r in df.filter(df[name] == "y").collect()] == [1]

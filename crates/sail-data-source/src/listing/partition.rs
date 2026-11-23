@@ -205,7 +205,7 @@ fn partition_path<'a>(
             .into_iter()
             .filter_map(|part| part.split_once('='))
             .filter(|(name, _)| !name.is_empty())
-            .map(|(name, value)| (Cow::Borrowed(name), value))
+            .map(|(name, value)| (decoded(name), value))
             .collect();
         return Ok(Some(PartitionPath { base: "", columns }));
     };
@@ -241,7 +241,7 @@ fn partition_path<'a>(
     }))
 }
 
-fn decoded(value: &str) -> Cow<'_, str> {
+pub(super) fn decoded(value: &str) -> Cow<'_, str> {
     let Some(first) = value.find('%') else {
         return Cow::Borrowed(value);
     };

@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::catalog::Session;
-use datafusion::datasource::listing::helpers::{
-    evaluate_partition_prefix, parse_partitions_for_path,
-};
+use datafusion::datasource::listing::helpers::evaluate_partition_prefix;
 use datafusion::logical_expr::execution_props::ExecutionProps;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{Expr, lit, utils};
@@ -20,10 +19,12 @@ use datafusion_common::{
 use datafusion_datasource::{FileExtensions, ListingTableUrl, PartitionedFile};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
+use percent_encoding::percent_decode_str;
 
-use crate::listing::partition::HIVE_NULL;
+use crate::listing::partition::{HIVE_NULL, decoded};
 
 /// The name of the directory of the rows whose partition value is NULL
 /// or an empty string. This is the name that Hive and Spark use
@@ -37,6 +38,47 @@ pub const DEFAULT_PARTITION_NAME: &str = HIVE_NULL;
 // TODO: Remove the functions below after the upgrade to DataFusion 56, and use the functions
 //   of DataFusion again. DataFusion 56 reads the default partition name as NULL
 //   (https://github.com/apache/datafusion/pull/26310).
+
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/500744d5c25499055e3b2ca46b022bc425989203/datafusion/catalog-listing/src/helpers.rs#L461-L495
+/// Extract the partition values for the given `file_path` (in the given `table_path`)
+/// associated to the partitions defined by `table_partition_cols`.
+///
+/// Partition values are percent-decoded to match Hive-style object-store paths
+/// that encode special characters in path segments.
+fn parse_partitions_for_path<'a, I>(
+    table_path: &ListingTableUrl,
+    file_path: &'a Path,
+    table_partition_cols: I,
+) -> Option<Vec<Cow<'a, str>>>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let subpath = table_path.strip_prefix(file_path)?;
+
+    let mut part_values = vec![];
+    for (part, expected_partition) in subpath.zip(table_partition_cols) {
+        match part.split_once('=') {
+            // The name of the directory is the escaped name of the column.
+            Some((name, val)) if decoded(name) == expected_partition => {
+                // Preserve the original value if percent-decoding produces invalid UTF-8.
+                let decoded = percent_decode_str(val)
+                    .decode_utf8()
+                    .unwrap_or(Cow::Borrowed(val));
+                part_values.push(decoded);
+            }
+            _ => {
+                debug!(
+                    "Ignoring file: file_path='{file_path}', table_path='{table_path}', part='{part}', partition_col='{expected_partition}'",
+                );
+                return None;
+            }
+        }
+    }
+    Some(part_values)
+}
+// SPDX-SnippetEnd
 
 /// Returns whether the directories of the prefix have one name, whoever wrote them.
 ///
@@ -539,6 +581,31 @@ mod tests {
                 assert_eq!(values, &vec![ScalarValue::Utf8(Some(value.to_string()))]);
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_escaped_name_of_partition_column() -> Result<()> {
+        // Spark escapes the name of a partition column in the name of the directory.
+        let directories = ["a%3Ab=1/k \u{e9}%23=x", "a%3Ab=2/k \u{e9}%23=y"];
+        let partition_cols = [("a:b", DataType::Int32), ("k \u{e9}#", DataType::Utf8)];
+        let value = |a: i32, k: &str| {
+            vec![
+                ScalarValue::Int32(Some(a)),
+                ScalarValue::Utf8(Some(k.to_string())),
+            ]
+        };
+        let files = list_partitions(&directories, &partition_cols, &[]).await?;
+        assert_eq!(
+            files,
+            vec![
+                (directories[0].to_string(), value(1, "x")),
+                (directories[1].to_string(), value(2, "y")),
+            ]
+        );
+        let filter = col("a:b").eq(lit(2));
+        let files = list_partitions(&directories, &partition_cols, &[filter]).await?;
+        assert_eq!(files, vec![(directories[1].to_string(), value(2, "y"))]);
         Ok(())
     }
 
