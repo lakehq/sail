@@ -10,7 +10,7 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
     FixedSizeBinaryArray, FixedSizeListArray, Float64Array, Int8Array, Int32Array, Int64Array,
     Int64Builder, IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
-    LargeListViewArray, ListArray, ListViewArray, MapBuilder, NullArray, PrimitiveArray,
+    LargeListViewArray, ListArray, ListViewArray, MapArray, MapBuilder, NullArray, PrimitiveArray,
     RecordBatch, RecordBatchOptions, RunArray, StringArray, StringBuilder, StringViewArray,
     StructArray, UInt32Array, UnionArray, make_array, new_null_array,
 };
@@ -5054,6 +5054,171 @@ async fn test_jobs_are_not_used_with_content_defined_chunking() -> Result<()> {
     run_task(task, &schema, batches).await?;
     let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
     assert!(data == expected);
+    Ok(())
+}
+
+/// The data type with a list in place of each list view, at any depth.
+fn list_type(data_type: &DataType) -> DataType {
+    let list = |field: &Arc<Field>| {
+        let data_type = list_type(field.data_type());
+        Arc::new(field.as_ref().clone().with_data_type(data_type))
+    };
+    match data_type {
+        DataType::ListView(field) | DataType::List(field) => DataType::List(list(field)),
+        DataType::LargeListView(field) | DataType::LargeList(field) => {
+            DataType::LargeList(list(field))
+        }
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(list(field), *size),
+        DataType::Map(field, sorted) => DataType::Map(list(field), *sorted),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(list).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Rows with list views at the top and in each nested data type. The rows
+/// are in the reverse order of their lists in the arrays of the values,
+/// as rows are after a sort.
+fn reversed_list_view_batch(rows: usize) -> Result<RecordBatch> {
+    let lists: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+        (0..rows as i64).map(|i| match i % 7 {
+            3 => None,
+            5 => Some(vec![]),
+            _ => Some(vec![Some(i), None, Some(i + 1)]),
+        }),
+    ));
+    let item = Arc::new(Field::new_list_field(DataType::Int64, true));
+    let views = cast(&lists, &DataType::ListView(Arc::clone(&item)))?;
+    let large = cast(&lists, &DataType::LargeListView(item))?;
+    let view = Arc::new(Field::new_list_field(views.data_type().clone(), true));
+    let one_each = || OffsetBuffer::<i32>::from_lengths(std::iter::repeat_n(1, rows));
+    let nested = StructArray::try_new(
+        vec![Field::new("a", views.data_type().clone(), true)].into(),
+        vec![Arc::clone(&views)],
+        None,
+    )?;
+    let listed = ListArray::try_new(Arc::clone(&view), one_each(), Arc::clone(&views), None)?;
+    let viewed = ListViewArray::try_new(
+        Arc::clone(&view),
+        (0..rows as i32).collect(),
+        std::iter::repeat_n(1, rows).collect(),
+        Arc::clone(&views),
+        None,
+    )?;
+    let sized = FixedSizeListArray::try_new(Arc::clone(&view), 1, Arc::clone(&views), None)?;
+    let keys: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..rows).map(|i| format!("k{i}")),
+    ));
+    let entries = StructArray::try_new(
+        vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", views.data_type().clone(), true),
+        ]
+        .into(),
+        vec![keys, Arc::clone(&views)],
+        None,
+    )?;
+    let entries_field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+    let map = MapArray::try_new(entries_field, one_each(), entries, None, false)?;
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("views", views),
+        ("large", large),
+        ("nested", Arc::new(nested)),
+        ("listed", Arc::new(listed)),
+        ("viewed", Arc::new(viewed)),
+        ("sized", Arc::new(sized)),
+        ("map", Arc::new(map)),
+        ("id", Arc::new(Int64Array::from_iter_values(0..rows as i64))),
+    ];
+    let reversed = UInt32Array::from_iter_values((0..rows as u32).rev());
+    let fields: Vec<_> = columns
+        .iter()
+        .map(|(name, column)| Field::new(*name, column.data_type().clone(), true))
+        .collect();
+    let columns = columns
+        .iter()
+        .map(|(_, column)| Ok(take(column, &reversed, None)?))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns,
+    )?)
+}
+
+/// The Arrow writer panics with content-defined chunking for list views whose
+/// lists are not in the order of the rows, so the file writer puts the lists
+/// in that order. The ordering can be removed when the Arrow writer writes
+/// the rows itself, which this test reports.
+#[tokio::test]
+async fn test_list_views_in_any_order_are_written_with_content_defined_chunking() -> Result<()> {
+    let batch = reversed_list_view_batch(100)?;
+    let schema = batch.schema();
+    let mut options = TableParquetOptions::default();
+    options.global.content_defined_chunking.enabled = true;
+    let reference = {
+        let (options, batch) = (options.clone(), batch.clone());
+        tokio::task::spawn_blocking(move || reference_file_of_batches(&options, &[batch])).await
+    };
+    assert!(
+        reference.is_err_and(|e| e.is_panic()),
+        "the Arrow writer writes list views in any order"
+    );
+    for chunking in [true, false] {
+        options.global.content_defined_chunking.enabled = chunking;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = test_task(Arc::clone(&store), 0);
+        task.options = options.clone();
+        // The rows arrive in several batches, with and without rows of their own order.
+        let batches = vec![batch.slice(0, 40), batch.slice(40, 1), batch.slice(41, 59)];
+        run_task(task, &schema, batches).await?;
+        let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
+        let (_, rows) = read_parquet(data)?;
+        assert_eq!(rows.num_rows(), batch.num_rows());
+        for (field, (expected, actual)) in schema
+            .fields()
+            .iter()
+            .zip(batch.columns().iter().zip(rows.columns()))
+        {
+            let data_type = list_type(field.data_type());
+            assert_eq!(
+                &cast(actual, &data_type)?,
+                &cast(expected, &data_type)?,
+                "{}, chunking {chunking}",
+                field.name()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The Arrow writer of version 59.2.0 panics with content-defined chunking
+/// for a boolean column with the writer version 2.0 when a chunk ends where
+/// a data page ends. The write fails with an error that says so.
+#[tokio::test]
+async fn test_panic_of_content_defined_chunking_is_reported_as_not_supported() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, false)]));
+    let mut rng = TestRng(7);
+    let values: BooleanArray = (0..500_000).map(|_| Some(rng.next().is_multiple_of(2))).collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])?;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task = test_task(Arc::clone(&store), 0);
+    task.options.global.writer_version = "2.0".parse()?;
+    task.options.global.data_pagesize_limit = 1024;
+    task.options.global.content_defined_chunking.enabled = true;
+    task.options.global.content_defined_chunking.min_chunk_size = 8 * 1024;
+    task.options.global.content_defined_chunking.max_chunk_size = 16 * 1024;
+    let result = run_task(task, &schema, vec![batch]).await;
+    assert!(
+        matches!(
+            &result,
+            Err(e) if e.to_string().contains(
+                "Parquet write with content-defined chunking does not support this data \
+                with these options: the Arrow writer has failed with: \
+                RLE value encoder is not initialized"
+            )
+        ),
+        "{result:?}"
+    );
+    assert_eq!(list_files(store.as_ref()).await?, vec![]);
     Ok(())
 }
 

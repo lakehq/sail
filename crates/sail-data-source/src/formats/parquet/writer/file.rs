@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -7,12 +8,16 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::parquet::arrow::AsyncArrowWriter;
 use datafusion::parquet::arrow::arrow_writer::ArrowWriterOptions;
+use datafusion::parquet::errors as parquet;
 use datafusion::parquet::file::properties::WriterProperties;
-use datafusion_common::Result;
+use datafusion_common::{Result, not_impl_err};
+use futures::FutureExt;
 use object_store::path::Path;
 
 use crate::formats::parquet::writer::encoder::ColumnEncoder;
+use crate::formats::parquet::writer::list_view::{contains_list_view, with_ordered_list_views};
 use crate::formats::parquet::writer::resources::EncodeResources;
+use crate::listing::commit::panic_message;
 use crate::listing::staging::{StagedFile, StagedUpload};
 
 /// The maximum number of concurrent part uploads for one file.
@@ -36,9 +41,33 @@ pub struct ParquetFileWriter {
 
 enum FileEncoder {
     /// Encodes the file with content-defined chunking.
-    Arrow(Box<AsyncArrowWriter<StagedUpload>>),
+    Arrow {
+        writer: Box<AsyncArrowWriter<StagedUpload>>,
+        /// Whether a column is a list view or has a list view at any depth.
+        has_list_views: bool,
+    },
     /// Encodes the columns of the file in jobs.
     Columns(Box<ColumnEncoder>),
+}
+
+/// Runs the Arrow writer for a file that is encoded with content-defined
+/// chunking, and returns a panic of the Arrow writer as an error.
+///
+/// The Arrow writer of the `parquet` crate in version 59.2.0 panics for some
+/// rows of a boolean column with the writer version 2.0, when a chunk ends
+/// where a data page ends (https://github.com/apache/arrow-rs/issues/10929,
+/// fixed in version 60.2.0). The rows that it panics for are not known before
+/// they are encoded, and the file is not written in either case, so the write
+/// is reported as not supported. The writer must not be used after the error.
+async fn chunked<T>(work: impl Future<Output = parquet::Result<T>>) -> Result<T> {
+    match AssertUnwindSafe(work).catch_unwind().await {
+        Ok(result) => Ok(result?),
+        Err(panic) => not_impl_err!(
+            "Parquet write with content-defined chunking does not support this data \
+            with these options: the Arrow writer has failed with: {}",
+            panic_message(panic.as_ref())
+        ),
+    }
 }
 
 impl ParquetFileWriter {
@@ -70,9 +99,15 @@ impl ParquetFileWriter {
             let options = ArrowWriterOptions::new()
                 .with_properties(props)
                 .with_skip_arrow_metadata(skip_arrow_metadata);
-            FileEncoder::Arrow(Box::new(AsyncArrowWriter::try_new_with_options(
-                writer, schema, options,
-            )?))
+            let has_list_views = schema
+                .fields()
+                .iter()
+                .any(|field| contains_list_view(field.data_type()));
+            let writer = AsyncArrowWriter::try_new_with_options(writer, schema, options)?;
+            FileEncoder::Arrow {
+                writer: Box::new(writer),
+                has_list_views,
+            }
         };
         Ok(Self {
             inner,
@@ -87,10 +122,18 @@ impl ParquetFileWriter {
     /// Returns whether a row group received its last row during the call.
     pub async fn write(&mut self, batch: &RecordBatch) -> Result<bool> {
         let flushed = match &mut self.inner {
-            FileEncoder::Arrow(writer) => {
+            FileEncoder::Arrow {
+                writer,
+                has_list_views,
+            } => {
                 let _timer = self.resources.elapsed_compute().timer();
                 let row_groups = writer.flushed_row_groups().len();
-                writer.write(batch).await?;
+                if *has_list_views {
+                    let batch = with_ordered_list_views(batch)?;
+                    chunked(writer.write(&batch)).await?;
+                } else {
+                    chunked(writer.write(batch)).await?;
+                }
                 writer.flushed_row_groups().len() > row_groups
             }
             FileEncoder::Columns(writer) => {
@@ -119,7 +162,7 @@ impl ParquetFileWriter {
     /// received have the given size before they are encoded.
     pub async fn reaches_size(&mut self, size: u64) -> Result<bool> {
         let (bytes, rows) = match &mut self.inner {
-            FileEncoder::Arrow(writer) => (
+            FileEncoder::Arrow { writer, .. } => (
                 writer.bytes_written(),
                 writer
                     .flushed_row_groups()
@@ -145,7 +188,7 @@ impl ParquetFileWriter {
     #[cfg(test)]
     pub fn row_groups_in_flight(&self) -> usize {
         match &self.inner {
-            FileEncoder::Arrow(writer) => usize::from(writer.in_progress_rows() > 0),
+            FileEncoder::Arrow { writer, .. } => usize::from(writer.in_progress_rows() > 0),
             FileEncoder::Columns(writer) => writer.row_groups_in_flight(),
         }
     }
@@ -161,7 +204,7 @@ impl ParquetFileWriter {
     /// the object store has not stored.
     pub fn memory_size(&self) -> usize {
         match &self.inner {
-            FileEncoder::Arrow(writer) => {
+            FileEncoder::Arrow { writer, .. } => {
                 writer.memory_size() + self.uploading.load(Ordering::Relaxed)
             }
             FileEncoder::Columns(writer) => writer.memory_size(),
@@ -173,9 +216,9 @@ impl ParquetFileWriter {
     /// The rows that the file receives after that are in another row group.
     pub async fn flush(&mut self) -> Result<()> {
         match &mut self.inner {
-            FileEncoder::Arrow(writer) => {
+            FileEncoder::Arrow { writer, .. } => {
                 let _timer = self.resources.elapsed_compute().timer();
-                Ok(writer.flush().await?)
+                chunked(writer.flush()).await
             }
             FileEncoder::Columns(writer) => Ok(writer.flush().await?),
         }
@@ -184,9 +227,9 @@ impl ParquetFileWriter {
     /// Writes the remaining data and the footer, and uploads what remains.
     pub async fn close(self) -> Result<StagedFile> {
         let (size, publish) = match self.inner {
-            FileEncoder::Arrow(mut writer) => {
+            FileEncoder::Arrow { mut writer, .. } => {
                 let _timer = self.resources.elapsed_compute().timer();
-                writer.finish().await?;
+                chunked(writer.finish()).await?;
                 let size = writer.bytes_written();
                 (size, writer.into_inner().finish().await?)
             }
