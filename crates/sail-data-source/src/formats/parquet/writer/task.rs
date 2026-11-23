@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use datafusion::arrow::array::RecordBatch;
@@ -14,8 +15,8 @@ use datafusion::parquet::file::properties::{
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, Time};
 use datafusion_common::config::TableParquetOptions;
-use datafusion_common::{DataFusionError, Result, exec_err};
-use futures::{Stream, StreamExt};
+use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
+use futures::{FutureExt, Stream, StreamExt};
 use object_store::path::Path;
 use sail_common_datafusion::data_type::contains_dictionary;
 use tokio::task::JoinHandle;
@@ -28,7 +29,7 @@ use crate::formats::parquet::writer::partition::{PartitionRouter, PartitionedWri
 use crate::formats::parquet::writer::resources::{EncodeBudget, EncodeResources};
 use crate::formats::parquet::writer::schema::check_file_columns;
 use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
-use crate::listing::commit::{WriteCancellation, manifest_batch};
+use crate::listing::commit::{WriteCancellation, manifest_batch, panic_message};
 use crate::listing::part_file::part_file_name;
 use crate::listing::staging::{Publisher, StagedFile};
 
@@ -610,6 +611,11 @@ where
 /// the manifest was taken. If the task fails, or if the stream is dropped
 /// before that, the task removes what it has staged. The task also fails
 /// when the commit of the write runs in the same process and cancels the write.
+///
+/// A panic of the task or of its input is returned as an error. The commit
+/// of a write reads the manifests of all writer tasks to the end of its input
+/// after an error, which it cannot do after a panic of its input, and
+/// the files of a manifest that was taken and not read stay staged for good.
 pub fn write_partition(
     task: ParquetWriteTask,
     input: SendableRecordBatchStream,
@@ -641,7 +647,18 @@ pub fn write_partition(
                 ));
                 let guard = AbandonGuard(Arc::clone(&files));
                 let canceled = WriteCancellation::of(&task.context);
-                let written = write_files(task, files, input, reservation, metrics);
+                // The other writer tasks of the write are read to their end
+                // after an error of this task, and not after a panic.
+                let written =
+                    AssertUnwindSafe(write_files(task, files, input, reservation, metrics))
+                        .catch_unwind()
+                        .map(|written| match written {
+                            Ok(written) => written,
+                            Err(panic) => internal_err!(
+                                "a writer task of the write has panicked: {}",
+                                panic_message(panic.as_ref())
+                            ),
+                        });
                 let written = match canceled {
                     // The commit of the write runs in this process and stops the task.
                     Some(canceled) => tokio::select! {

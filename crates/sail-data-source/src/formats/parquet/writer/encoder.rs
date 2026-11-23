@@ -27,6 +27,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
 use crate::formats::parquet::writer::resources::{Charge, EncodeResources, Waiting};
+use crate::listing::commit::panic_message;
 use crate::listing::staging::{Publish, StagedUpload, upload_error};
 
 /// The size of the encoded data of a file that is kept in memory
@@ -266,14 +267,10 @@ impl Job {
         match (&mut self.task).await {
             Ok(output) => output,
             Err(e) => Err(ParquetError::General(match e.try_into_panic() {
-                Ok(panic) => {
-                    let message = panic
-                        .downcast_ref::<&str>()
-                        .map(|x| x.to_string())
-                        .or_else(|| panic.downcast_ref::<String>().cloned())
-                        .unwrap_or_default();
-                    format!("the column encoder has panicked: {message}")
-                }
+                Ok(panic) => format!(
+                    "the column encoder has panicked: {}",
+                    panic_message(panic.as_ref())
+                ),
                 Err(_) => "the column encoder has been canceled".to_string(),
             })),
         }

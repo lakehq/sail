@@ -3330,6 +3330,103 @@ async fn test_canceled_write_removes_the_files_of_all_writer_tasks() -> Result<(
     Ok(())
 }
 
+/// An input partition that panics after another writer task has staged a file
+/// and has had the time to hand its manifest over.
+#[derive(Debug)]
+struct PanickingInput {
+    schema: SchemaRef,
+    store: Arc<FaultStore>,
+    mode: Mode,
+}
+
+impl datafusion::physical_plan::streaming::PartitionStream for PanickingInput {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    #[expect(clippy::panic)]
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let store = Arc::clone(&self.store);
+        let mode = self.mode;
+        let panic = futures::stream::once(async move {
+            let staged = wait_for_staged(&store, mode, 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let result: Result<RecordBatch> = match staged {
+                Ok(()) => std::panic::panic_any("input panic".to_string()),
+                Err(e) => Err(e),
+            };
+            result
+        });
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            panic,
+        ))
+    }
+}
+
+/// The manifest of a writer task that has ended waits in the input of
+/// the commit when another writer task panics. The panic is an error of
+/// its task, so the commit reads the manifest and removes its file.
+#[tokio::test]
+#[expect(deprecated)]
+async fn test_panic_of_a_writer_task_removes_the_files_of_all_writer_tasks() -> Result<()> {
+    use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+
+    for mode in Mode::ALL {
+        let (ctx, store) = fault_context(mode, RuntimeEnvBuilder::new())?;
+        let schema = int_schema();
+        let inputs: Vec<Arc<dyn PartitionStream>> = vec![
+            Arc::new(TestInput {
+                schema: Arc::clone(&schema),
+                batch: int_batch(&schema, 0..5)?,
+                ends: true,
+            }),
+            Arc::new(PanickingInput {
+                schema: Arc::clone(&schema),
+                store: Arc::clone(&store),
+                mode,
+            }),
+        ];
+        let input =
+            StreamingTableExec::try_new(Arc::clone(&schema), inputs, None, [], false, None)?;
+        let writer = ParquetWriteExec::try_new(
+            Arc::new(input),
+            ObjectStoreUrl::parse("memory://")?,
+            Path::from("table"),
+            WRITE_ID,
+            vec![],
+            TableParquetOptions::default(),
+            ".zstd.parquet".to_string(),
+            None,
+            false,
+            NonZeroUsize::MIN,
+        )?;
+        let manifests = CoalesceBatchesExec::new(
+            Arc::new(CoalescePartitionsExec::new(Arc::new(writer))),
+            ctx.task_ctx().session_config().batch_size(),
+        );
+        let plan = Arc::new(FileWriteCommitExec::new(
+            Arc::new(manifests),
+            ObjectStoreUrl::parse("memory://")?,
+            Path::from("table"),
+            WRITE_ID,
+        ));
+        let result = collect(plan, ctx.task_ctx()).await;
+        assert!(
+            matches!(
+                result.as_ref().map_err(|e| e.find_root().strip_backtrace()),
+                Err(e) if e.contains("a writer task of the write has panicked: input panic")
+            ),
+            "{result:?}"
+        );
+        store.wait_for(&[]).await?;
+        assert_eq!(store.open_uploads(), Vec::<String>::new());
+        assert_eq!(store.count(mode.publish_request()), 0);
+    }
+    Ok(())
+}
+
 /// An input partition of a partitioned write whose rows have one partition
 /// key and never end. It counts the input partitions that are being read
 /// and the batches that were read.

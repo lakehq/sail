@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
@@ -523,6 +524,15 @@ async fn run_to_end(work: impl Future<Output = Result<()>> + Send + 'static) -> 
     }
 }
 
+/// The message of a panic, for the error that reports the panic.
+pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|x| x.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
 /// The staged files of the manifests of all writer tasks of a write.
 struct ReceivedManifests {
     /// The number of rows written.
@@ -568,9 +578,11 @@ async fn read_manifests(
     let mut result = Ok(());
     // The input is read after an error as well, since the manifests of
     // the writer tasks that have ended can follow the error of another task.
-    // A writer task that runs in this process can panic while the input is
-    // read. The panic is the error of the write then, and the input is not
-    // read again.
+    // A writer task returns its panic as an error for that reason. Another
+    // operator of the input can still panic while the input is read. The panic
+    // is the error of the write then, and the input cannot be read again, so
+    // the files of the manifests that the input has taken and not returned
+    // stay in the object store as staged files.
     loop {
         let next = AssertUnwindSafe(input.next()).catch_unwind().await;
         let panicked = next.is_err();
@@ -580,12 +592,10 @@ async fn read_manifests(
             }
             Ok(None) => break,
             Err(panic) => {
-                let message = panic
-                    .downcast_ref::<&str>()
-                    .map(|x| x.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string());
-                internal_err!("a writer task of the write has panicked: {message}")
+                internal_err!(
+                    "the input of the commit of the write has panicked: {}",
+                    panic_message(panic.as_ref())
+                )
             }
         };
         if added.is_err() && result.is_ok() {
