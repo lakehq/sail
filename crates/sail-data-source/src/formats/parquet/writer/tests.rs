@@ -5197,7 +5197,9 @@ async fn test_list_views_in_any_order_are_written_with_content_defined_chunking(
 async fn test_panic_of_content_defined_chunking_is_reported_as_not_supported() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, false)]));
     let mut rng = TestRng(7);
-    let values: BooleanArray = (0..500_000).map(|_| Some(rng.next().is_multiple_of(2))).collect();
+    let values: BooleanArray = (0..500_000)
+        .map(|_| Some(rng.next().is_multiple_of(2)))
+        .collect();
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])?;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut task = test_task(Arc::clone(&store), 0);
