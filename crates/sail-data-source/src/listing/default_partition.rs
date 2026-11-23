@@ -20,6 +20,7 @@ use datafusion_common::{
 use datafusion_datasource::{FileExtensions, ListingTableUrl, PartitionedFile};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
 
 use crate::listing::partition::HIVE_NULL;
@@ -36,6 +37,27 @@ pub const DEFAULT_PARTITION_NAME: &str = HIVE_NULL;
 // TODO: Remove the functions below after the upgrade to DataFusion 56, and use the functions
 //   of DataFusion again. DataFusion 56 reads the default partition name as NULL
 //   (https://github.com/apache/datafusion/pull/26310).
+
+/// Returns whether the directories of the prefix have one name, whoever wrote them.
+///
+/// The prefix is made from the values of the equality filters on the leading partition
+/// columns, with the characters that an object store escapes written as `%XX`. Spark, and
+/// the Parquet writer of Sail with it, escapes other characters: `:` but not `<`, for
+/// example, and it writes the characters outside ASCII as they are. A prefix with a character
+/// that one of the two escapes names the directory of one of them only, and the listing
+/// of this prefix would leave out the rows of the directory of the other.
+/// So the files are listed by the prefix only when no character of it is escaped by either.
+fn has_one_directory_name(prefix: &Path) -> bool {
+    let is_plain = |x: &str| {
+        x.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+    };
+    prefix.parts().all(|part| {
+        part.as_ref()
+            .split_once('=')
+            .is_some_and(|(name, value)| is_plain(name) && is_plain(value))
+    })
+}
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
@@ -130,7 +152,7 @@ pub async fn pruned_partition_list<'a>(
     partition_cols: &'a [(String, DataType)],
 ) -> Result<BoxStream<'a, Result<PartitionedFile>>> {
     let prefix = if !partition_cols.is_empty() {
-        evaluate_partition_prefix(partition_cols, filters)
+        evaluate_partition_prefix(partition_cols, filters).filter(has_one_directory_name)
     } else {
         None
     };
@@ -260,8 +282,8 @@ mod tests {
     use datafusion::arrow::datatypes::TimeUnit;
     use datafusion::logical_expr::{Operator, binary_expr, col, not};
     use datafusion::prelude::SessionContext;
+    use datafusion_common::DataFusionError;
     use object_store::memory::InMemory;
-    use object_store::path::Path;
     use object_store::{ObjectStoreExt, PutPayload};
 
     use super::*;
@@ -276,12 +298,10 @@ mod tests {
         let state = SessionContext::new().state();
         let store = InMemory::new();
         for directory in directories {
-            store
-                .put(
-                    &Path::from(format!("table/{directory}/file.parquet")),
-                    PutPayload::from_static(b"x"),
-                )
-                .await?;
+            // The directory is the name in the store as it is.
+            let path = Path::parse(format!("table/{directory}/file.parquet"))
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            store.put(&path, PutPayload::from_static(b"x")).await?;
         }
         let url = ListingTableUrl::parse("memory:///table/")?;
         let partition_cols: Vec<_> = partition_cols
@@ -482,6 +502,61 @@ mod tests {
                     .await?;
             let actual: Vec<_> = files.iter().map(|x| x.0.as_str()).collect();
             assert_eq!(actual, expected, "{filter}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_filter_finds_the_directories_of_every_naming() -> Result<()> {
+        // The first name of each value is the name that Spark and the Parquet writer of Sail
+        // write, and the second one is the name that an object store gives to the value.
+        let directories = [
+            "k=a%3Ab",
+            "k=a:b",
+            "k=x<y",
+            "k=x%3Cy",
+            "k=h\u{e9}llo",
+            "k=h%C3%A9llo",
+            "k=it%27s",
+            "k=it's",
+            "k=plain",
+            "k=2024-01-02 x_y.z",
+        ];
+        for (value, expected) in [
+            ("a:b", vec!["k=a%3Ab", "k=a:b"]),
+            ("x<y", vec!["k=x%3Cy", "k=x<y"]),
+            ("h\u{e9}llo", vec!["k=h%C3%A9llo", "k=h\u{e9}llo"]),
+            ("it's", vec!["k=it%27s", "k=it's"]),
+            ("plain", vec!["k=plain"]),
+            ("2024-01-02 x_y.z", vec!["k=2024-01-02 x_y.z"]),
+            ("other", vec![]),
+        ] {
+            let filter = col("k").eq(lit(value));
+            let files = list_partitions(&directories, &[("k", DataType::Utf8)], &[filter]).await?;
+            let actual: Vec<_> = files.iter().map(|x| x.0.as_str()).collect();
+            assert_eq!(actual, expected, "{value}");
+            for (_, values) in &files {
+                assert_eq!(values, &vec![ScalarValue::Utf8(Some(value.to_string()))]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_prefix_of_one_directory_name() -> Result<()> {
+        for (prefix, expected) in [
+            ("k=1", true),
+            ("k=-1.5/s=a b_c", true),
+            ("k=a:b", false),
+            ("k=a%3Ab", false),
+            ("k=a=b", false),
+            ("k=1/s=x<y", false),
+            ("k=h\u{e9}llo", false),
+            ("k=a,b", false),
+            ("k", false),
+        ] {
+            let path = Path::parse(prefix).map_err(|e| DataFusionError::External(Box::new(e)))?;
+            assert_eq!(has_one_directory_name(&path), expected, "{prefix}");
         }
         Ok(())
     }

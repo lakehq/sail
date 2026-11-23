@@ -163,6 +163,7 @@ def test_parquet_partition_directory_names_of_special_characters(spark, tmp_path
         "a:b": "a%3Ab",
         "it's": "it%27s",
         "50%": "50%25",
+        "x<y>": "x<y>",
         "héllo": "héllo",
         "日本": "日本",
     }
@@ -172,6 +173,7 @@ def test_parquet_partition_directory_names_of_special_characters(spark, tmp_path
     assert partition_directories(path) == {f"k={name}" for name in names.values()}
 
     # The values are read back, with and without the discovery of partitions below a base path.
+    # A filter on a value finds its directory whichever characters of the value are escaped.
     for reader in [spark.read, spark.read.option("basePath", str(path))]:
         df = reader.parquet(str(path))
         assert sorted((r.id, r.k) for r in df.collect()) == rows
