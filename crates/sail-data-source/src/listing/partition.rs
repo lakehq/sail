@@ -1,527 +1,799 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+use std::num::NonZeroU8;
+use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::array::{Array, AsArray, RecordBatch};
-use datafusion::arrow::datatypes::{DataType, Field};
+use arrow::datatypes::Date32Type;
+use arrow_schema::{DataType, Field, FieldRef, IntervalUnit, Schema, SchemaRef, TimeUnit};
+use bigdecimal::{BigDecimal, ToPrimitive};
+use chrono::NaiveDate;
 use datafusion::catalog::Session;
-use datafusion::datasource::listing::helpers::{
-    evaluate_partition_prefix, parse_partitions_for_path,
-};
-use datafusion::logical_expr::execution_props::ExecutionProps;
-use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{Expr, lit, utils};
-use datafusion::physical_expr::create_physical_expr;
-use datafusion_common::stats::Precision;
 use datafusion_common::{
-    ColumnStatistics, DFSchema, Result, ScalarValue, Statistics, TableReference,
-    assert_or_internal_err,
+    Result, ScalarValue, internal_datafusion_err, plan_datafusion_err, plan_err,
 };
-use datafusion_datasource::{FileExtensions, ListingTableUrl, PartitionedFile};
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
-use object_store::{ObjectMeta, ObjectStore};
+use datafusion_datasource::ListingTableUrl;
+use icu_properties::CodePointMapData;
+use icu_properties::props::GeneralCategory;
+use object_store::path::Path;
+use regex::Regex;
+use sail_common::spec;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::datasource::OptionLayer;
+use sail_common_datafusion::session::config::SessionConfigService;
+use sail_common_datafusion::utils::datetime::{SparkZone, arrow_timezone_label};
+use sail_function::scalar::datetime::timestamp::TimestampParser;
+use sail_function::scalar::datetime::utils::parse_time_nanoseconds;
+use sail_sql_analyzer::literal::interval::{IntervalValue, parse_interval_with_qualifier};
+use sail_sql_analyzer::parser::parse_date;
 
-/// The name of the directory of the rows whose partition value is NULL
-/// or an empty string. This is the name that Hive and Spark use
-/// (`ExternalCatalogUtils.DEFAULT_PARTITION_NAME` in Spark).
-pub const DEFAULT_PARTITION_NAME: &str = "__HIVE_DEFAULT_PARTITION__";
+use crate::url::resolve_base_directory_url;
 
-// TODO: Remove the functions below after the upgrade to DataFusion 56, and use the functions
-//   of DataFusion again. DataFusion 56 reads the default partition name as NULL
-//   (https://github.com/apache/datafusion/pull/26310).
+pub(super) const HIVE_NULL: &str = "__HIVE_DEFAULT_PARTITION__";
 
-// SPDX-SnippetBegin
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/77611de53e6a5300a0b7888ad093739e3065a84a/datafusion/catalog-listing/src/helpers.rs#L295-L460
-pub fn filter_partitioned_file(
-    pf: PartitionedFile,
-    filters: &[Expr],
-    df_schema: &DFSchema,
-) -> Result<Option<PartitionedFile>> {
-    if pf.partition_values.is_empty() && !filters.is_empty() {
-        return Ok(None);
-    } else if filters.is_empty() {
-        return Ok(Some(pf));
-    }
-
-    let arrays = pf
-        .partition_values
-        .iter()
-        .map(|v| v.to_array())
-        .collect::<Result<_, _>>()?;
-
-    let batch = RecordBatch::try_new(Arc::clone(df_schema.inner()), arrays)?;
-
-    let filter = utils::conjunction(filters.iter().cloned()).unwrap_or_else(|| lit(true));
-    let props = ExecutionProps::new();
-    let expr = create_physical_expr(
-        &filter,
-        df_schema,
-        &props,
-        &PhysicalPlanningContext::default(),
-    )?;
-
-    // Since we're only operating on a single file, our batch and resulting "array" holds only one
-    // value indicating if the input file matches the provided filters. A NULL is not a match:
-    // a null partition value makes that reachable, as `part = 1` is NULL for a null partition.
-    let matches = expr.evaluate(&batch)?.into_array(1)?;
-    let matches = matches.as_boolean();
-    if matches.is_valid(0) && matches.value(0) {
-        return Ok(Some(pf));
-    }
-
-    Ok(None)
+#[derive(Debug)]
+pub(super) struct BasePathOptions {
+    roots: HashSet<String>,
+    case_sensitive: bool,
+    timestamp_type: Option<DataType>,
+    supports_time: bool,
+    validate: bool,
+    ansi: bool,
+    ignore_invalid_paths: bool,
+    local_timestamp_parser: TimestampParser,
 }
 
-/// Returns `Ok(None)` when the file is not inside a valid partition path
-/// (e.g. a stale file in the table root directory), as there is no value to
-/// assign for non-partitioned files.
-///
-/// A partition directory named `null_partition_name` is read as NULL.
-fn try_into_partitioned_file(
-    object_meta: ObjectMeta,
-    partition_cols: &[(String, DataType)],
-    table_path: &ListingTableUrl,
-    null_partition_name: &str,
-) -> Result<Option<PartitionedFile>> {
-    let cols = partition_cols.iter().map(|(name, _)| name.as_str());
-    let parsed = parse_partitions_for_path(table_path, &object_meta.location, cols);
+impl BasePathOptions {
+    fn timestamp_parser(&self, ty: &DataType) -> &TimestampParser {
+        if matches!(ty, DataType::Timestamp(_, Some(_))) {
+            &self.local_timestamp_parser
+        } else {
+            &TimestampParser::Ntz
+        }
+    }
+}
 
-    let Some(parsed) = parsed else {
-        // parse_partitions_for_path already logs a debug message
-        return Ok(None);
-    };
+pub(super) fn read_option<'a>(options: &'a [OptionLayer], name: &str) -> Option<&'a str> {
+    let property = format!("option.{name}");
+    options.iter().rev().find_map(|layer| {
+        let (items, key) = match layer {
+            OptionLayer::OptionList { items } => (items, name),
+            OptionLayer::TablePropertyList { items } => (items, property.as_str()),
+            _ => return None,
+        };
+        items
+            .iter()
+            .rev()
+            .find_map(|(k, v)| k.eq_ignore_ascii_case(key).then_some(v.as_str()))
+    })
+}
 
-    let partition_values = parsed
-        .into_iter()
-        .zip(partition_cols)
-        .map(|(parsed, (_, datatype))| {
-            if !null_partition_name.is_empty() && parsed == null_partition_name {
-                return ScalarValue::try_new_null(datatype);
+pub(super) fn boolean_option(key: &str, value: Option<&str>, default: bool) -> Result<bool> {
+    match value {
+        None => Ok(default),
+        Some(v) if v.eq_ignore_ascii_case("true") => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("false") => Ok(false),
+        Some(v) => plan_err!("expected a boolean for {key}, got {v}"),
+    }
+}
+
+pub(super) fn resolve_base_path(
+    ctx: &dyn Session,
+    case_sensitive: bool,
+    options: &[OptionLayer],
+    urls: &[Vec<ListingTableUrl>],
+    path: Option<&str>,
+) -> Result<BasePathOptions> {
+    let roots = if let Some(path) = path {
+        let url = resolve_base_directory_url(path)?;
+        if url.scheme() == "file" && !url.to_file_path().is_ok_and(|p| p.is_dir()) {
+            return plan_err!("Option 'basePath' must be an existing directory: {path}");
+        }
+        let base = ListingTableUrl::try_new(url, None)?;
+        for url in urls.iter().flatten() {
+            if base.object_store() != url.object_store()
+                || !url.prefix().prefix_matches(base.prefix())
+            {
+                return plan_err!("Wrong basePath {path} for the root path: {url}");
             }
-            ScalarValue::try_from_string(parsed.into_owned(), datatype)
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut pf: PartitionedFile = object_meta.into();
-    pf.partition_values = partition_values;
-    pf.table_reference.clone_from(table_path.get_table_ref());
-
-    Ok(Some(pf))
+            if base.prefix() == url.prefix() && !url.is_collection() {
+                return plan_err!("Option 'basePath' must be a directory: {path}");
+            }
+        }
+        HashSet::from([qualified_partition_path(&base, base.prefix().as_ref())])
+    } else {
+        // Spark stops partition discovery at any input directory or parent of an input file.
+        urls.iter()
+            .flatten()
+            .map(|url| {
+                let path = url.prefix().as_ref();
+                let directory = if url.is_collection() {
+                    path
+                } else {
+                    parent_and_name(path).0
+                };
+                qualified_partition_path(url, directory)
+            })
+            .collect()
+    };
+    let service = ctx.config().get_extension::<SessionConfigService>();
+    let option = |key| {
+        service
+            .as_ref()
+            .map(|s| s.get_option(key))
+            .transpose()
+            .map(Option::flatten)
+    };
+    let boolean = |key| boolean_option(key, option(key)?.as_deref(), true);
+    let infer = boolean("spark.sql.sources.partitionColumnTypeInference.enabled")?;
+    let ignore_invalid_paths = match read_option(options, "ignoreInvalidPartitionPaths") {
+        Some(v) => boolean_option("ignoreInvalidPartitionPaths", Some(v), false)?,
+        None => {
+            let key = "spark.sql.files.ignoreInvalidPartitionPaths";
+            boolean_option(key, option(key)?.as_deref(), false)?
+        }
+    };
+    let ntz =
+        option("spark.sql.timestampType")?.is_some_and(|v| v.eq_ignore_ascii_case("TIMESTAMP_NTZ"));
+    let session_zone = ctx
+        .config_options()
+        .execution
+        .time_zone
+        .as_deref()
+        .unwrap_or("UTC");
+    let timezone = read_option(options, "timeZone").unwrap_or(session_zone);
+    SparkZone::parse(timezone)?;
+    let timestamp_type = DataType::Timestamp(
+        TimeUnit::Microsecond,
+        (!ntz).then(|| Arc::from(arrow_timezone_label(session_zone).as_ref())),
+    );
+    Ok(BasePathOptions {
+        roots,
+        case_sensitive,
+        timestamp_type: infer.then_some(timestamp_type),
+        // Spark 4.1 introduced TIME partition discovery. It infers TIME even when
+        // the SQL syntax for declaring a TIME column is disabled.
+        supports_time: service.is_none() || option("spark.sql.timeType.enabled")?.is_some(),
+        validate: boolean("spark.sql.sources.validatePartitionColumns")?,
+        ansi: boolean("spark.sql.ansi.enabled")?,
+        local_timestamp_parser: TimestampParser::Ltz {
+            default_timezone: timezone.to_owned(),
+        },
+        ignore_invalid_paths,
+    })
 }
 
-/// Discover the partitions on the given path and prune out files
-/// that belong to irrelevant partitions using `filters` expressions.
-/// `filters` should only contain expressions that can be evaluated
-/// using only the partition columns.
-pub async fn pruned_partition_list<'a>(
-    ctx: &'a dyn Session,
-    store: &'a dyn ObjectStore,
-    table_path: &'a ListingTableUrl,
-    filters: &'a [Expr],
-    file_extension: &'a str,
-    partition_cols: &'a [(String, DataType)],
-) -> Result<BoxStream<'a, Result<PartitionedFile>>> {
-    let prefix = if !partition_cols.is_empty() {
-        evaluate_partition_prefix(partition_cols, filters)
-    } else {
-        None
+fn directory_names_match(a: &str, b: &str, case_sensitive: bool) -> bool {
+    a == b || (!case_sensitive && a.to_lowercase() == b.to_lowercase())
+}
+
+pub(super) fn schema_names_match(a: &str, b: &str, case_sensitive: bool) -> bool {
+    a == b || (!case_sensitive && spark_case_insensitive_name_eq(a, b))
+}
+
+fn parent_and_name(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// Object store paths exclude the scheme and authority. Spark compares qualified directories.
+pub(super) fn qualified_partition_path(root: &ListingTableUrl, directory: &str) -> String {
+    format!(
+        "{}/{directory}",
+        &root.get_url()[..url::Position::BeforePath]
+    )
+}
+
+struct PartitionPath<'a> {
+    base: &'a str,
+    columns: Vec<(Cow<'a, str>, &'a str)>,
+}
+
+fn partition_path<'a>(
+    root: &ListingTableUrl,
+    file: &'a Path,
+    options: Option<&BasePathOptions>,
+) -> Result<Option<PartitionPath<'a>>> {
+    let Some(options) = options else {
+        let parts = root.strip_prefix(file).ok_or_else(|| {
+            internal_datafusion_err!("file {file} is outside the partition discovery root {root}")
+        })?;
+        let mut directories = parts.collect::<Vec<_>>();
+        directories.pop();
+        let columns = directories
+            .into_iter()
+            .filter_map(|part| part.split_once('='))
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(name, value)| (Cow::Borrowed(name), value))
+            .collect();
+        return Ok(Some(PartitionPath { base: "", columns }));
     };
 
-    let objects = table_path
-        .list_prefixed_files(ctx, store, prefix, file_extension)
-        .await?
-        .try_filter(|object_meta| futures::future::ready(object_meta.size > 0));
-
-    if partition_cols.is_empty() {
-        assert_or_internal_err!(
-            filters.is_empty(),
-            "Got partition filters for unpartitioned table {}",
-            table_path
-        );
-
-        // if no partition col => list all the files
-        Ok(objects
-            .try_filter_map(|object_meta| {
-                futures::future::ready(object_meta_to_partitioned_file(
-                    object_meta,
-                    table_path.get_table_ref().as_ref(),
-                ))
-            })
-            .boxed())
-    } else {
-        let df_schema = DFSchema::from_unqualified_fields(
-            partition_cols
-                .iter()
-                .map(|(n, d)| Field::new(n, d.clone(), true))
-                .collect(),
-            Default::default(),
-        )?;
-
-        let null_partition_name = DEFAULT_PARTITION_NAME;
-
-        Ok(objects
-            .try_filter_map(move |object_meta| {
-                futures::future::ready(try_into_partitioned_file(
-                    object_meta,
-                    partition_cols,
-                    table_path,
-                    null_partition_name,
-                ))
-            })
-            .try_filter_map(move |pf| {
-                futures::future::ready(filter_partitioned_file(pf, filters, &df_schema))
-            })
-            .boxed())
+    let directory = parent_and_name(file.as_ref()).0;
+    let mut base = directory;
+    let mut columns = Vec::new();
+    while !base.is_empty() {
+        let (parent, part) = parent_and_name(base);
+        if part.eq_ignore_ascii_case("_temporary") {
+            return Ok(None);
+        }
+        if options
+            .roots
+            .contains(&qualified_partition_path(root, base))
+        {
+            break;
+        }
+        if let Some((name, value)) = part.split_once('=') {
+            if name.is_empty() || value.is_empty() {
+                return plan_err!("Empty partition column name or value in {file}: {part}");
+            }
+            columns.push((decoded(name), value));
+        } else if !columns.is_empty() {
+            break;
+        }
+        base = parent;
     }
-}
-
-fn object_meta_to_partitioned_file(
-    object_meta: ObjectMeta,
-    table_ref: Option<&TableReference>,
-) -> Result<Option<PartitionedFile>> {
-    Ok(Some(PartitionedFile {
-        object_meta,
-        arrow_schema: None,
-        partition_values: vec![],
-        range: None,
-        statistics: None,
-        ordering: None,
-        extensions: FileExtensions::new(),
-        metadata_size_hint: None,
-        table_reference: table_ref.cloned(),
+    columns.reverse();
+    Ok(Some(PartitionPath {
+        base: if columns.is_empty() { directory } else { base },
+        columns,
     }))
 }
-// SPDX-SnippetEnd
 
-// SPDX-SnippetBegin
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/77611de53e6a5300a0b7888ad093739e3065a84a/datafusion/datasource/src/mod.rs#L328-L373
-/// Update the statistics for this file.
-///
-/// The provided `statistics` should cover only the file schema columns.
-/// This method will automatically append exact statistics for partition columns
-/// based on `partition_values`:
-/// - `min = max = partition_value` (all rows have the same value)
-/// - `null_count = 0` (all rows have a non-null value)
-/// - `distinct_count = 1` (all rows have the same partition value)
-///
-/// A null partition value (e.g. a Hive default partition) instead gives
-/// `null_count = num_rows`, `distinct_count = 0` and absent `min`/`max`.
-pub fn with_statistics(
-    mut file: PartitionedFile,
-    file_statistics: Arc<Statistics>,
-) -> PartitionedFile {
-    if file.partition_values.is_empty() {
-        // No partition columns, use stats as-is
-        file.statistics = Some(file_statistics);
-    } else {
-        // Extend stats with exact partition column statistics
-        let mut stats = Arc::unwrap_or_clone(file_statistics);
-        for partition_value in &file.partition_values {
-            let (null_count, min_max, distinct_count) = if partition_value.is_null() {
-                (stats.num_rows, Precision::Absent, Precision::Exact(0))
-            } else {
-                (
-                    Precision::Exact(0),
-                    Precision::Exact(partition_value.clone()),
-                    Precision::Exact(1),
-                )
-            };
-            let col_stats = ColumnStatistics {
-                null_count,
-                max_value: min_max.clone(),
-                min_value: min_max,
-                distinct_count,
-                sum_value: Precision::Absent,
-                byte_size: partition_value
-                    .data_type()
-                    .primitive_width()
-                    .map(|w| stats.num_rows.multiply(&Precision::Exact(w)))
-                    .unwrap_or_else(|| Precision::Absent),
-            };
-            stats.column_statistics.push(col_stats);
+fn decoded(value: &str) -> Cow<'_, str> {
+    let Some(first) = value.find('%') else {
+        return Cow::Borrowed(value);
+    };
+    let mut result = value[..first].to_owned();
+    let mut rest = &value[first..];
+    // Hive unescapes each %XX as a character while preserving literal Unicode and invalid escapes.
+    while let Some((prefix, suffix)) = rest.split_once('%') {
+        result.push_str(prefix);
+        if let Some(hex) = suffix.get(..2)
+            && hex.as_bytes().iter().all(u8::is_ascii_hexdigit)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            result.push(char::from(byte));
+            rest = &suffix[2..];
+        } else {
+            result.push('%');
+            rest = suffix;
         }
-        file.statistics = Some(Arc::new(stats));
     }
-    file
+    result.push_str(rest);
+    Cow::Owned(result)
 }
-// SPDX-SnippetEnd
+
+fn java_double(value: &str) -> Option<f64> {
+    // Double.parseDouble accepts ASCII whitespace, numeric suffixes, and C99 hex floats.
+    let value = value.trim_matches(|c| c <= ' ');
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let number = match unsigned {
+        "Infinity" => f64::INFINITY,
+        "NaN" => f64::NAN,
+        _ => {
+            let literal = unsigned
+                .strip_suffix(['d', 'D', 'f', 'F'])
+                .unwrap_or(unsigned);
+            if let Some(hex) = literal
+                .strip_prefix("0x")
+                .or_else(|| literal.strip_prefix("0X"))
+            {
+                hex_double(hex)?
+            } else {
+                if !literal.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+                    return None;
+                }
+                literal.parse().ok()?
+            }
+        }
+    };
+    Some(if value.starts_with('-') {
+        -number
+    } else {
+        number
+    })
+}
+
+fn hex_double(hex: &str) -> Option<f64> {
+    // A Java hex float uses a binary exponent. Express its significand in binary too,
+    // so lexical can round the entire value once, including subnormal values.
+    const FORMAT: u128 = lexical_core::NumberFormatBuilder::new()
+        .mantissa_radix(2)
+        .exponent_radix(NonZeroU8::new(10))
+        .required_exponent_notation(true)
+        .no_special(true)
+        .build_strict();
+    let (significand, exponent) = hex.split_once(['p', 'P'])?;
+    let mut binary = String::new();
+    for c in significand.chars() {
+        if c == '.' {
+            binary.push('.');
+        } else {
+            write!(binary, "{:04b}", c.to_digit(16)?).ok()?;
+        }
+    }
+    binary.push('p');
+    binary.push_str(exponent);
+    lexical_core::parse_with_options::<f64, FORMAT>(
+        binary.as_bytes(),
+        &lexical_core::parse_float_options::HEX_FLOAT,
+    )
+    .ok()
+}
+
+// Spark uses yyyy-MM-dd and yyyy-MM-dd HH:mm:ss[.S] during partition inference.
+#[expect(clippy::expect_used)]
+static PARTITION_DATETIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[0-9]{4}|-[0-9]{4,}|\+[0-9]{5,})-[0-9]{2}-[0-9]{2}(?: [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9])?)?$")
+        .expect("valid partition datetime pattern")
+});
+
+// Spark infers TIME using HH:mm:ss[.SSSSSS].
+#[expect(clippy::expect_used)]
+static PARTITION_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,6})?$")
+        .expect("valid partition time pattern")
+});
+
+// Java integer and BigDecimal parsers read UTF-16 code units. Each BMP decimal
+// digit range consists of ten consecutive characters starting with zero.
+static DECIMAL_DIGIT_RANGES: LazyLock<Vec<std::ops::RangeInclusive<u32>>> = LazyLock::new(|| {
+    CodePointMapData::<GeneralCategory>::new()
+        .iter_ranges_for_value(GeneralCategory::DecimalNumber)
+        .take_while(|range| *range.start() <= u32::from(u16::MAX))
+        .collect()
+});
+
+fn normalize_decimal_digits(value: &str) -> Cow<'_, str> {
+    if value.is_ascii() {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(
+        value
+            .chars()
+            .map(|c| {
+                let code = u32::from(c);
+                let index = DECIMAL_DIGIT_RANGES.partition_point(|range| *range.end() < code);
+                match DECIMAL_DIGIT_RANGES.get(index) {
+                    Some(range) if range.contains(&code) => {
+                        char::from(b'0' + (code - range.start()) as u8)
+                    }
+                    _ => c,
+                }
+            })
+            .collect(),
+    )
+}
+
+// Spark first constructs a decimal literal, whose precision and scale must fit Decimal128.
+fn partition_decimal(value: &str) -> Option<ScalarValue> {
+    // Rust BigDecimal also accepts underscores in numeric literals.
+    if value.contains('_') {
+        return None;
+    }
+    let decimal = value.parse::<BigDecimal>().ok()?;
+    let scale = decimal.fractional_digit_count();
+    let precision = if scale < 0 {
+        decimal.digits().checked_add(scale.unsigned_abs())?
+    } else {
+        decimal.digits().max(scale as u64)
+    };
+    if precision > 38 {
+        return None;
+    }
+    let scale = scale.max(0);
+    let (unscaled, _) = decimal.with_scale(scale).into_bigint_and_exponent();
+    Some(ScalarValue::Decimal128(
+        Some(unscaled.to_i128()?),
+        precision as u8,
+        scale as i8,
+    ))
+}
+
+fn infer_partition_type(
+    current: &DataType,
+    value: &str,
+    timestamp_type: &DataType,
+    supports_time: bool,
+    timestamp_parser: &TimestampParser,
+) -> DataType {
+    let normalized = normalize_decimal_digits(value);
+    let inferred = if normalized.parse::<i32>().is_ok() {
+        DataType::Int32
+    } else if normalized.parse::<i64>().is_ok() {
+        DataType::Int64
+    } else if let Some(decimal @ ScalarValue::Decimal128(_, _, 0)) = partition_decimal(&normalized)
+    {
+        decimal.data_type()
+    } else if java_double(value).is_some() {
+        DataType::Float64
+    } else if PARTITION_DATETIME.is_match(value) && value.parse::<NaiveDate>().is_ok() {
+        DataType::Date32
+    } else {
+        let value = decoded(value);
+        if PARTITION_DATETIME.is_match(&value)
+            && value.contains(' ')
+            && timestamp_parser.parse_unformatted(&value).is_ok()
+        {
+            timestamp_type.clone()
+        } else if supports_time && PARTITION_TIME.is_match(&value) {
+            DataType::Time64(TimeUnit::Microsecond)
+        } else {
+            DataType::Utf8
+        }
+    };
+    match (current, &inferred) {
+        (DataType::Null, _) => inferred,
+        (a, b) if a == b => inferred,
+        (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32) => DataType::Int64,
+        (DataType::Int32, DataType::Float64) | (DataType::Float64, DataType::Int32) => {
+            DataType::Float64
+        }
+        (DataType::Decimal128(a, 0), DataType::Decimal128(b, 0)) => {
+            DataType::Decimal128(*a.max(b), 0)
+        }
+        (DataType::Decimal128(p, 0), DataType::Int32)
+        | (DataType::Int32, DataType::Decimal128(p, 0)) => DataType::Decimal128((*p).max(10), 0),
+        (DataType::Decimal128(p, 0), DataType::Int64)
+        | (DataType::Int64, DataType::Decimal128(p, 0)) => DataType::Decimal128((*p).max(20), 0),
+        (DataType::Date32, DataType::Timestamp(..))
+        | (DataType::Timestamp(..), DataType::Date32) => timestamp_type.clone(),
+        _ => DataType::Utf8,
+    }
+}
+
+/// Typed partition values indexed by the leaf directory of each file.
+pub type BasePathPartitions = HashMap<String, Vec<ScalarValue>>;
+
+#[derive(Default)]
+pub(super) struct PartitionDiscovery {
+    columns: Option<Vec<(String, DataType)>>,
+    base: Option<String>,
+    conflicting_bases: bool,
+    directories: HashMap<String, Vec<String>>,
+}
+
+impl PartitionDiscovery {
+    pub(super) fn observe(
+        &mut self,
+        root: &ListingTableUrl,
+        file: &Path,
+        options: Option<&BasePathOptions>,
+    ) -> Result<bool> {
+        let directory =
+            options.map(|_| qualified_partition_path(root, parent_and_name(file.as_ref()).0));
+        if let Some(values) = directory.as_ref().and_then(|dir| self.directories.get(dir)) {
+            return Ok(!values.is_empty());
+        }
+        let Some(path) = partition_path(root, file, options)? else {
+            return Ok(false);
+        };
+        let parts = path.columns;
+        if let Some(options) = options {
+            let base = qualified_partition_path(root, path.base);
+            self.conflicting_bases |= !options.ignore_invalid_paths
+                && self
+                    .base
+                    .as_ref()
+                    .is_some_and(|b| !directory_names_match(b, &base, false));
+            self.base.get_or_insert(base);
+            if let Some(directory) = directory {
+                self.directories.insert(
+                    directory,
+                    parts.iter().map(|(_, value)| (*value).to_owned()).collect(),
+                );
+            }
+            if parts.is_empty() {
+                return Ok(false);
+            }
+        }
+        let columns = self.columns.get_or_insert_with(|| {
+            parts
+                .iter()
+                .map(|(key, _)| (key.to_string(), DataType::Null))
+                .collect()
+        });
+        let case_sensitive = options.is_none_or(|o| o.case_sensitive);
+        if columns.len() != parts.len()
+            || columns
+                .iter()
+                .zip(&parts)
+                .any(|((key, _), (name, _))| !directory_names_match(key, name, case_sensitive))
+        {
+            return plan_err!("found mixed partition columns at {file}: {columns:?} and {parts:?}");
+        }
+        for ((_, ty), (_, value)) in columns.iter_mut().zip(parts) {
+            if *ty == DataType::Utf8 || (options.is_some() && value == HIVE_NULL) {
+                continue;
+            }
+            *ty = if let Some(options) = options
+                && let Some(timestamp_type) = &options.timestamp_type
+            {
+                infer_partition_type(
+                    ty,
+                    value,
+                    timestamp_type,
+                    options.supports_time,
+                    options.timestamp_parser(timestamp_type),
+                )
+            } else {
+                DataType::Utf8
+            };
+        }
+        Ok(true)
+    }
+
+    pub(super) fn has_partitions(&self) -> bool {
+        self.columns
+            .as_ref()
+            .is_some_and(|columns| !columns.is_empty())
+    }
+
+    pub(super) fn fields(
+        &self,
+        options: Option<&BasePathOptions>,
+        schema: Option<&Schema>,
+    ) -> Result<Vec<FieldRef>> {
+        if self.conflicting_bases && self.columns.is_some() {
+            return plan_err!("Conflicting partition directory structures below basePath");
+        }
+        Ok(self
+            .columns
+            .iter()
+            .flatten()
+            .map(|(key, ty)| {
+                // Spark looks up partition name and type overrides using lowercased directory keys.
+                if let Some((options, schema)) = options.zip(schema)
+                    && let Some(field) = schema.fields().iter().find(|field| {
+                        directory_names_match(key, field.name(), options.case_sensitive)
+                    })
+                {
+                    return Arc::new(field.as_ref().clone().with_nullable(true));
+                }
+                Arc::new(Field::new(key, ty.clone(), options.is_some()))
+            })
+            .collect())
+    }
+
+    pub(super) fn resolve_values(
+        self,
+        options: &BasePathOptions,
+        fields: &[FieldRef],
+    ) -> Result<BasePathPartitions> {
+        self.directories
+            .into_iter()
+            .filter(|(_, values)| !values.is_empty())
+            .map(|(directory, values)| {
+                let values = fields
+                    .iter()
+                    .zip(values)
+                    .map(|(field, value)| cast_partition_value(options, &value, field))
+                    .collect::<Result<_>>()?;
+                Ok((directory, values))
+            })
+            .collect()
+    }
+}
+
+fn cast_partition_value(
+    options: &BasePathOptions,
+    value: &str,
+    field: &Field,
+) -> Result<ScalarValue> {
+    let ty = field.data_type();
+    if value == HIVE_NULL || *ty == DataType::Null {
+        return ScalarValue::try_from(ty);
+    }
+    let result = parse_partition_value(options, value, field);
+    match result {
+        Err(_)
+            if !options.validate
+                || (!options.ansi
+                    && matches!(
+                        ty,
+                        DataType::Date32
+                            | DataType::Timestamp(_, _)
+                            | DataType::Time32(_)
+                            | DataType::Time64(_)
+                    )) =>
+        {
+            ScalarValue::try_from(ty)
+        }
+        result => result,
+    }
+}
+
+fn parse_partition_value(
+    options: &BasePathOptions,
+    value: &str,
+    field: &Field,
+) -> Result<ScalarValue> {
+    let ty = field.data_type();
+    match ty {
+        DataType::Float32 | DataType::Float64 => {
+            let number = java_double(value).ok_or_else(|| {
+                plan_datafusion_err!("invalid floating-point partition value: {value}")
+            })?;
+            ScalarValue::Float64(Some(number)).cast_to(ty)
+        }
+        DataType::Timestamp(_, zone) => {
+            let micros = options
+                .timestamp_parser(ty)
+                .parse_unformatted(&decoded(value))?;
+            ScalarValue::TimestampMicrosecond(Some(micros), zone.clone()).cast_to(ty)
+        }
+        DataType::Date32 => {
+            let date = parse_date(value)
+                .and_then(NaiveDate::try_from)
+                .map_err(|_| plan_datafusion_err!("invalid date partition value: {value}"))?;
+            Ok(ScalarValue::Date32(Some(Date32Type::from_naive_date(date))))
+        }
+        DataType::Boolean => boolean_option("boolean partition value", Some(value), false)
+            .map(|v| ScalarValue::Boolean(Some(v))),
+        DataType::Time32(_) | DataType::Time64(_) => {
+            let nanos = parse_time_nanoseconds(&decoded(value))
+                .ok_or_else(|| plan_datafusion_err!("invalid time partition value: {value}"))?;
+            ScalarValue::Time64Nanosecond(Some(nanos)).cast_to(ty)
+        }
+        ty if ty.is_string() => ScalarValue::Utf8(Some(decoded(value).into_owned())).cast_to(ty),
+        DataType::Int8 | DataType::Int16 | DataType::Int32 => {
+            // Released Spark versions parse an Int and narrow it for byte and short partitions.
+            let integer = normalize_decimal_digits(value)
+                .parse::<i32>()
+                .map_err(|_| plan_datafusion_err!("invalid integer partition value: {value}"))?;
+            Ok(match ty {
+                DataType::Int8 => ScalarValue::Int8(Some(integer as i8)),
+                DataType::Int16 => ScalarValue::Int16(Some(integer as i16)),
+                _ => ScalarValue::Int32(Some(integer)),
+            })
+        }
+        DataType::Int64 => normalize_decimal_digits(value)
+            .parse::<i64>()
+            .map(|v| ScalarValue::Int64(Some(v)))
+            .map_err(|_| plan_datafusion_err!("invalid integer partition value: {value}")),
+        DataType::Decimal128(_, _) => {
+            let literal = partition_decimal(&normalize_decimal_digits(value))
+                .ok_or_else(|| plan_datafusion_err!("invalid decimal partition value: {value}"))?;
+            // A representable literal that overflows the declared precision becomes null.
+            literal.cast_to(ty).or_else(|_| ScalarValue::try_from(ty))
+        }
+        DataType::Interval(IntervalUnit::YearMonth) | DataType::Duration(TimeUnit::Microsecond) => {
+            let qualifier = match field.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY) {
+                Some(metadata) => spec::SparkIntervalMetadata::from_json(metadata)
+                    .map_err(|e| plan_datafusion_err!("{e}"))?,
+                None if matches!(ty, DataType::Duration(_)) => {
+                    spec::SparkIntervalMetadata::DayTime {
+                        start_field: spec::DayTimeIntervalField::Day,
+                        end_field: spec::DayTimeIntervalField::Second,
+                    }
+                }
+                None => spec::SparkIntervalMetadata::YearMonth {
+                    start_field: spec::YearMonthIntervalField::Year,
+                    end_field: spec::YearMonthIntervalField::Month,
+                },
+            };
+            match parse_interval_with_qualifier(&decoded(value), qualifier).map_err(|e| {
+                plan_datafusion_err!("invalid interval partition value {value}: {e}")
+            })? {
+                IntervalValue::YearMonth { months, .. } => {
+                    Ok(ScalarValue::IntervalYearMonth(Some(months)))
+                }
+                IntervalValue::Microsecond { microseconds, .. } => {
+                    Ok(ScalarValue::DurationMicrosecond(Some(microseconds)))
+                }
+                _ => plan_err!("unexpected interval partition value: {value}"),
+            }
+        }
+        DataType::Binary | DataType::BinaryView | DataType::LargeBinary => {
+            ScalarValue::Binary(Some(value.as_bytes().to_vec())).cast_to(ty)
+        }
+        _ => plan_err!(
+            "Unsupported partition type {ty} for {}: {value}",
+            field.name()
+        ),
+    }
+}
+
+/// Partition values come from directories even when a file has a column with the same name.
+/// A user schema may override the discovered type or omit the partition column altogether.
+pub(super) fn split_discovered_partitions(
+    schema: &Schema,
+    partitions: Vec<FieldRef>,
+    explicit_schema: bool,
+    case_sensitive: bool,
+    positional_schema: Option<&Schema>,
+) -> (SchemaRef, Vec<FieldRef>, Option<Vec<String>>) {
+    let partition_index = |name: &str| {
+        partitions.iter().position(|field| {
+            if explicit_schema {
+                schema_names_match(name, field.name(), case_sensitive)
+            } else {
+                directory_names_match(name, field.name(), case_sensitive)
+            }
+        })
+    };
+    let mut file_fields = Vec::new();
+    let mut output = Vec::new();
+    for field in schema.fields() {
+        if let Some(i) = partition_index(field.name()) {
+            if !explicit_schema {
+                // Keep an overlapping partition column at its inferred file position.
+                output.push(partitions[i].name().clone());
+            }
+        } else {
+            file_fields.push(Arc::clone(field));
+            output.push(field.name().clone());
+        }
+    }
+    for field in &partitions {
+        if !output.contains(field.name()) {
+            output.push(field.name().clone());
+        }
+    }
+
+    // CSV and text readers need the physical width even for projected-away columns.
+    // With an explicit schema CSV assigns the remaining data fields from the first slot.
+    if let Some(physical) = positional_schema {
+        let mut data = file_fields.into_iter();
+        let mut physical_fields = Vec::new();
+        for (i, field) in physical.fields().iter().enumerate() {
+            if (explicit_schema || partition_index(field.name()).is_none())
+                && let Some(field) = data.next()
+            {
+                physical_fields.push(field);
+                continue;
+            }
+            let mut name = format!("__sail_file_field_{i}");
+            while output.contains(&name) {
+                name.push('_');
+            }
+            physical_fields.push(Arc::new(Field::new(name, DataType::Utf8, true)));
+        }
+        physical_fields.extend(data);
+        file_fields = physical_fields;
+    }
+    let projection = file_fields
+        .iter()
+        .chain(&partitions)
+        .map(|f| f.name())
+        .ne(&output)
+        .then_some(output);
+    (
+        Arc::new(Schema::new_with_metadata(
+            file_fields,
+            schema.metadata().clone(),
+        )),
+        partitions,
+        projection,
+    )
+}
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::datatypes::TimeUnit;
-    use datafusion::logical_expr::{Operator, binary_expr, col, not};
     use datafusion::prelude::SessionContext;
-    use object_store::memory::InMemory;
-    use object_store::path::Path;
-    use object_store::{ObjectStoreExt, PutPayload};
 
     use super::*;
 
-    /// Lists the files of the directories `table/<directory>/` and returns the directory
-    /// and the partition values of each file that matches the filters.
-    async fn list_partitions(
-        directories: &[&str],
-        partition_cols: &[(&str, DataType)],
-        filters: &[Expr],
-    ) -> Result<Vec<(String, Vec<ScalarValue>)>> {
-        let state = SessionContext::new().state();
-        let store = InMemory::new();
-        for directory in directories {
-            store
-                .put(
-                    &Path::from(format!("table/{directory}/file.parquet")),
-                    PutPayload::from_static(b"x"),
-                )
-                .await?;
-        }
-        let url = ListingTableUrl::parse("memory:///table/")?;
-        let partition_cols: Vec<_> = partition_cols
-            .iter()
-            .map(|(name, data_type)| (name.to_string(), data_type.clone()))
-            .collect();
-        let mut files: Vec<_> =
-            pruned_partition_list(&state, &store, &url, filters, "", &partition_cols)
-                .await?
-                .map_ok(|file| {
-                    let directory = file
-                        .object_meta
-                        .location
-                        .as_ref()
-                        .trim_start_matches("table/")
-                        .trim_end_matches("/file.parquet")
-                        .to_string();
-                    (directory, file.partition_values)
-                })
-                .try_collect()
-                .await?;
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(files)
-    }
-
-    #[tokio::test]
-    async fn test_default_partition_is_read_as_null() -> Result<()> {
-        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-        for (data_type, value) in [
-            (DataType::Int8, "-1"),
-            (DataType::Int16, "2"),
-            (DataType::Int32, "0"),
-            (DataType::Int64, "100"),
-            (DataType::UInt8, "1"),
-            (DataType::UInt16, "1"),
-            (DataType::UInt32, "1"),
-            (DataType::UInt64, "0"),
-            (DataType::Float16, "1.5"),
-            (DataType::Float32, "0"),
-            (DataType::Float64, "NaN"),
-            (DataType::Boolean, "false"),
-            (DataType::Utf8, "a"),
-            (DataType::LargeUtf8, "a"),
-            (DataType::Utf8View, "a"),
-            (dictionary, "a"),
-            (DataType::Binary, "a"),
-            (DataType::LargeBinary, "a"),
-            (DataType::BinaryView, "a"),
-            (DataType::Date32, "1970-01-01"),
-            (DataType::Date64, "1970-01-01"),
-            (
-                DataType::Timestamp(TimeUnit::Microsecond, None),
-                "2024-01-02 03:04:05",
-            ),
-            (
-                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-                "2024-01-02 03:04:05",
-            ),
-            (DataType::Decimal32(9, 2), "0.00"),
-            (DataType::Decimal64(18, 2), "1.50"),
-            (DataType::Decimal128(38, 2), "0"),
-            (DataType::Decimal256(76, 2), "-2.25"),
-        ] {
-            let default = format!("k={DEFAULT_PARTITION_NAME}");
-            let directory = format!("k={value}");
-            let files = list_partitions(
-                &[default.as_str(), directory.as_str()],
-                &[("k", data_type.clone())],
-                &[],
-            )
-            .await?;
-            let mut expected = vec![
-                (
-                    directory.clone(),
-                    vec![ScalarValue::try_from_string(value.to_string(), &data_type)?],
-                ),
-                (
-                    default.clone(),
-                    vec![ScalarValue::try_new_null(&data_type)?],
-                ),
-            ];
-            expected.sort_by(|a, b| a.0.cmp(&b.0));
-            assert_eq!(files, expected, "{data_type}");
-            for (name, values) in &files {
-                assert_eq!(values[0].is_null(), name == &default, "{data_type}");
-                assert_eq!(values[0].data_type(), data_type);
-            }
-
-            // Only the default partition has rows without a value.
-            for (filter, expected) in [
-                (col("k").is_null(), &default),
-                (col("k").is_not_null(), &directory),
-            ] {
-                let actual = list_partitions(
-                    &[default.as_str(), directory.as_str()],
-                    &[("k", data_type.clone())],
-                    &[filter],
-                )
-                .await?;
-                let actual: Vec<_> = actual.into_iter().map(|x| x.0).collect();
-                assert_eq!(actual, vec![expected.clone()], "{data_type}");
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_default_partition_filters() -> Result<()> {
-        let default = format!("k={DEFAULT_PARTITION_NAME}");
-        let directories = ["k=0", "k=1", default.as_str()];
-        let null = lit(ScalarValue::Int32(None));
-        for (filter, expected) in [
-            (None, vec!["k=0", "k=1", default.as_str()]),
-            // The value of a row in the default partition is not the default value
-            // of the type, whether the directories are listed by their prefix or not.
-            (Some(col("k").eq(lit(0))), vec!["k=0"]),
-            (Some(col("k").eq(lit(1))), vec!["k=1"]),
-            (Some(col("k").lt_eq(lit(0))), vec!["k=0"]),
-            (Some(col("k").lt(lit(1))), vec!["k=0"]),
-            (Some((col("k") + lit(0)).eq(lit(0))), vec!["k=0"]),
-            (Some(col("k").not_eq(lit(0))), vec!["k=1"]),
-            (Some(not(col("k").eq(lit(1)))), vec!["k=0"]),
-            (
-                Some(col("k").in_list(vec![lit(0), null.clone()], false)),
-                vec!["k=0"],
-            ),
-            (Some(col("k").eq(null.clone())), vec![]),
-            (Some(col("k").is_null()), vec![default.as_str()]),
-            (Some(col("k").is_not_null()), vec!["k=0", "k=1"]),
-            (
-                Some(binary_expr(
-                    col("k"),
-                    Operator::IsNotDistinctFrom,
-                    null.clone(),
-                )),
-                vec![default.as_str()],
-            ),
-            (
-                Some(binary_expr(col("k"), Operator::IsDistinctFrom, lit(0))),
-                vec!["k=1", default.as_str()],
-            ),
-            (
-                Some(col("k").is_null().or(col("k").eq(lit(1)))),
-                vec!["k=1", default.as_str()],
-            ),
-        ] {
-            let filters: Vec<Expr> = filter.into_iter().collect();
-            let files = list_partitions(&directories, &[("k", DataType::Int32)], &filters).await?;
-            let actual: Vec<_> = files.iter().map(|x| x.0.as_str()).collect();
-            assert_eq!(actual, expected, "{filters:?}");
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_default_partition_of_strings_and_several_columns() -> Result<()> {
-        let default = DEFAULT_PARTITION_NAME;
-        let directories = [
-            format!("a=1/b={default}"),
-            format!("a={default}/b=x"),
-            format!("a={default}/b={default}"),
-            "a=1/b=x".to_string(),
-        ];
-        let directories: Vec<_> = directories.iter().map(|x| x.as_str()).collect();
-        let partition_cols = [("a", DataType::Int64), ("b", DataType::Utf8)];
-        let value = |a: Option<i64>, b: Option<&str>| {
-            vec![
-                ScalarValue::Int64(a),
-                ScalarValue::Utf8(b.map(|x| x.to_string())),
-            ]
-        };
-        let files = list_partitions(&directories, &partition_cols, &[]).await?;
-        assert_eq!(
-            files,
-            vec![
-                (directories[0].to_string(), value(Some(1), None)),
-                (directories[3].to_string(), value(Some(1), Some("x"))),
-                (directories[2].to_string(), value(None, None)),
-                (directories[1].to_string(), value(None, Some("x"))),
-            ]
-        );
-        // The name of the default partition is not a value of a string column.
-        for (filter, expected) in [
-            (col("b").eq(lit(default)), vec![]),
-            (col("b").eq(lit("")), vec![]),
-            (col("b").is_null(), vec![directories[0], directories[2]]),
-            (
-                col("a").is_null().and(col("b").eq(lit("x"))),
-                vec![directories[1]],
-            ),
-            (
-                col("a").eq(lit(1_i64)).and(col("b").is_null()),
-                vec![directories[0]],
-            ),
-        ] {
-            let files =
-                list_partitions(&directories, &partition_cols, std::slice::from_ref(&filter))
-                    .await?;
-            let actual: Vec<_> = files.iter().map(|x| x.0.as_str()).collect();
-            assert_eq!(actual, expected, "{filter}");
-        }
-        Ok(())
-    }
-
     #[test]
-    fn test_statistics_of_default_partition() {
-        let mut file = PartitionedFile::new("table/k=1/file.parquet", 1);
-        file.partition_values = vec![
-            ScalarValue::Int32(None),
-            ScalarValue::Utf8(Some("a".to_string())),
-            ScalarValue::Utf8(None),
+    fn partition_discovery_keeps_object_stores_apart() -> Result<()> {
+        let inputs = [
+            vec![ListingTableUrl::parse("s3://bucket-a/table/")?],
+            vec![ListingTableUrl::parse("s3://bucket-b/table/")?],
         ];
-        let statistics = Statistics {
-            num_rows: Precision::Exact(10),
-            total_byte_size: Precision::Absent,
-            column_statistics: vec![ColumnStatistics::new_unknown()],
-        };
-        let file = with_statistics(file, Arc::new(statistics));
-        let statistics = file.statistics.map(|x| x.column_statistics.clone());
-        let columns = statistics.unwrap_or_default();
-        assert_eq!(columns.len(), 4);
-        for i in [1, 3] {
-            assert_eq!(columns[i].null_count, Precision::Exact(10));
-            assert_eq!(columns[i].min_value, Precision::Absent);
-            assert_eq!(columns[i].max_value, Precision::Absent);
-            assert_eq!(columns[i].distinct_count, Precision::Exact(0));
+        let state = SessionContext::new().state();
+        let options = resolve_base_path(&state, false, &[], &inputs, None)?;
+        let mut discovery = PartitionDiscovery::default();
+        let file = Path::from("table/p=1/part.parquet");
+        for root in inputs.iter().flatten() {
+            assert!(discovery.observe(root, &file, Some(&options))?);
         }
-        let value = Precision::Exact(ScalarValue::Utf8(Some("a".to_string())));
-        assert_eq!(columns[2].null_count, Precision::Exact(0));
-        assert_eq!(columns[2].min_value, value);
-        assert_eq!(columns[2].max_value, value);
-        assert_eq!(columns[2].distinct_count, Precision::Exact(1));
-
-        // The number of rows without a value is not known when the number of rows is not.
-        let mut file = PartitionedFile::new("table/k=1/file.parquet", 1);
-        file.partition_values = vec![ScalarValue::Int32(None)];
-        let statistics = Statistics {
-            num_rows: Precision::Absent,
-            total_byte_size: Precision::Absent,
-            column_statistics: vec![],
-        };
-        let file = with_statistics(file, Arc::new(statistics));
-        let statistics = file.statistics.map(|x| x.column_statistics.clone());
-        let columns = statistics.unwrap_or_default();
-        assert_eq!(columns.len(), 1);
-        assert_eq!(columns[0].null_count, Precision::Absent);
-        assert_eq!(columns[0].min_value, Precision::Absent);
+        assert!(matches!(
+            discovery.fields(Some(&options), None),
+            Err(datafusion_common::DataFusionError::Plan(message))
+                if message.contains("Conflicting partition directory structures")
+        ));
+        Ok(())
     }
 }

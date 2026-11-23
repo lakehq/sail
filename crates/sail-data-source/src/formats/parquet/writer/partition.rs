@@ -45,7 +45,7 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 use crate::formats::parquet::writer::task::{
     ClosingFile, DirectoryWriter, FileFactory, reserve_or_flush,
 };
-use crate::listing::partition::DEFAULT_PARTITION_NAME;
+use crate::listing::default_partition::DEFAULT_PARTITION_NAME;
 use crate::listing::staging::StagedFile;
 
 /// The values of the partition columns, formatted for the directory names.

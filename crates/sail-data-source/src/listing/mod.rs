@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod commit;
+pub mod default_partition;
 pub mod delete;
 pub mod input_files;
 pub mod part_file;
-pub mod partition;
+mod partition;
 pub mod planner;
 pub mod source;
 pub mod staging;

@@ -82,7 +82,7 @@ use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
 use crate::listing::commit::{FileWriteCommitExec, manifest_files, manifest_schema};
-use crate::listing::partition::pruned_partition_list;
+use crate::listing::default_partition::pruned_partition_list;
 use crate::listing::staging::{Publisher, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
 
