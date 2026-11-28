@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from pysail.testing.spark.session import spark_connect_server
@@ -96,3 +98,53 @@ def test_delta_append_casts_timestamp_to_timestamp_ntz_as_spark_casts(
         assert [(row.id, row.ts) for row in rows] == [(1, wall_clock), (2, wall_clock)]
     finally:
         spark.sql("DROP TABLE IF EXISTS ltz_cast").collect()
+
+
+def append_nanosecond_parquet(spark, tmp_path, value, source_timezone, target_type):
+    """Appends a Parquet file with the nanosecond timestamp `value` to a Delta table whose `ts` column has the type
+    `target_type`, and returns the table's rows."""
+    source = tmp_path / "source.parquet"
+    table = pa.table({"id": pa.array([1], pa.int32()), "ts": pa.array([value], pa.timestamp("ns", tz=source_timezone))})
+    pq.write_table(table, source, version="2.6")
+    path = tmp_path / "table"
+    spark.sql(
+        f"CREATE TABLE ns_cast (id INT, ts {target_type}) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.read.parquet(str(source)).write.format("delta").mode("append").save(str(path))
+        column = "unix_micros(ts)" if target_type == "TIMESTAMP" else "CAST(ts AS STRING)"
+        return [(row.id, row.v) for row in spark.sql(f"SELECT id, {column} AS v FROM ns_cast").collect()]  # noqa: S608
+    finally:
+        spark.sql("DROP TABLE IF EXISTS ns_cast").collect()
+
+
+@pytest.mark.parametrize(
+    ("session_timezone", "micros"),
+    [("-01:00", 9223375636000000), ("America/Phoenix", 9223397236000000)],
+    indirect=["session_timezone"],
+    ids=["fixed-offset", "named-zone"],
+)
+def test_delta_append_casts_nanosecond_timestamp_ntz_past_the_nanosecond_range(
+    spark, tmp_path, session_timezone, micros
+):
+    """The wall clock 2262-04-11 23:47:16, near the last nanosecond timestamp, is an instant past the nanosecond range
+    in a time zone west of UTC, which the microsecond column holds."""
+    _ = session_timezone
+    rows = append_nanosecond_parquet(spark, tmp_path, 9_223_372_036_000_000_000, None, "TIMESTAMP")
+    assert rows == [(1, micros)]
+
+
+@pytest.mark.parametrize(
+    ("session_timezone", "wall_clock"),
+    [("-01:00", "1677-09-20 23:12:44"), ("America/Los_Angeles", "1677-09-20 16:19:46")],
+    indirect=["session_timezone"],
+    ids=["fixed-offset", "named-zone"],
+)
+def test_delta_append_casts_nanosecond_timestamp_past_the_nanosecond_range(
+    spark, tmp_path, session_timezone, wall_clock
+):
+    """The instant 1677-09-21 00:12:44 UTC, near the first nanosecond timestamp, has a wall clock before the nanosecond
+    range in a time zone west of UTC, which the microsecond column holds."""
+    _ = session_timezone
+    rows = append_nanosecond_parquet(spark, tmp_path, -9_223_372_036_000_000_000, "UTC", "TIMESTAMP_NTZ")
+    assert rows == [(1, wall_clock)]
