@@ -124,9 +124,15 @@ pub fn session_wall_clock(expr: Expr, data_type: &DataType, timezone: &str) -> E
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{TimestampNanosecondArray, TimestampSecondArray};
-    use datafusion_common::ScalarValue;
-    use datafusion_expr::ColumnarValue;
+    use std::collections::HashMap;
+
+    use datafusion::arrow::array::{RecordBatch, TimestampNanosecondArray, TimestampSecondArray};
+    use datafusion::arrow::datatypes::Field;
+    use datafusion_common::{DFSchema, ScalarValue};
+    use datafusion_expr::execution_props::ExecutionProps;
+    use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+    use datafusion_expr::{ColumnarValue, col};
+    use datafusion_physical_expr::create_physical_expr;
 
     use super::*;
 
@@ -160,6 +166,65 @@ mod tests {
         );
         let ntz = Arc::new(TimestampSecondArray::from(vec![i64::MAX])) as ArrayRef;
         assert!(cast_timestamp_ntz_array_to_ltz(&ntz, "UTC").is_err());
+        Ok(())
+    }
+
+    /// Evaluates `expr` on a batch whose only column `ts` is `array`.
+    fn evaluate(expr: Expr, array: ArrayRef) -> Result<ArrayRef> {
+        let schema = DFSchema::from_unqualified_fields(
+            vec![Field::new("ts", array.data_type().clone(), true)].into(),
+            HashMap::new(),
+        )?;
+        let len = array.len();
+        create_physical_expr(
+            &expr,
+            &schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )?
+        .evaluate(&RecordBatch::try_new(
+            Arc::clone(schema.inner()),
+            vec![array],
+        )?)?
+        .into_array(len)
+    }
+
+    /// Nanosecond values with digits below a microsecond are cast to microseconds before the
+    /// conversion, as the expression casts do, including the negative values next to the
+    /// transitions of Los Angeles in 1969.
+    #[test]
+    fn array_casts_truncate_nanoseconds_as_expression_casts() -> Result<()> {
+        let mut values = vec![];
+        for nanos in [
+            0,
+            // 1969-04-27 10:00Z and 1969-10-26 09:00Z, and the wall clocks 02:00 of these days.
+            -21_477_600_000_000_000,
+            -5_756_400_000_000_000,
+            -21_506_400_000_000_000,
+            -5_781_600_000_000_000,
+        ] {
+            for delta in [-1_001, -1_000, -999, -1, 1, 999, 1_001] {
+                values.push(nanos + delta);
+            }
+        }
+        for timezone in ["-18:00", "+05:30", "+05:30:15", "America/Los_Angeles"] {
+            let ntz = Arc::new(TimestampNanosecondArray::from(values.clone())) as ArrayRef;
+            let expected = evaluate(
+                cast_timestamp_ntz_to_ltz(col("ts"), &Arc::from(timezone), false),
+                Arc::clone(&ntz),
+            )?;
+            let actual = cast_timestamp_ntz_array_to_ltz(&ntz, timezone)?;
+            assert_eq!(micros(&actual), micros(&expected), "{timezone}");
+
+            let ltz = Arc::new(TimestampNanosecondArray::from(values.clone()).with_timezone("UTC"))
+                as ArrayRef;
+            let expected = evaluate(
+                cast_timestamp_ltz_to_ntz(col("ts"), timezone, false),
+                Arc::clone(&ltz),
+            )?;
+            let actual = cast_timestamp_ltz_array_to_ntz(&ltz, timezone)?;
+            assert_eq!(micros(&actual), micros(&expected), "{timezone}");
+        }
         Ok(())
     }
 
