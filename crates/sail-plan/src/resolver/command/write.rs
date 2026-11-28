@@ -353,6 +353,8 @@ impl PlanResolver<'_> {
                 column_match,
             } => {
                 let info = self.resolve_table_info(&table).await?;
+                let save_as_table_overwrite =
+                    matches!(mode, WriteMode::SaveAsTableOverwrite { .. });
                 let mode = match mode {
                     WriteMode::SaveAsTableOverwrite { replace_where } => {
                         let conditional_delta = info.as_ref().is_some_and(|info| {
@@ -579,6 +581,30 @@ impl PlanResolver<'_> {
                         _ => CreateTableMode::Create,
                     };
                     let is_iceberg = write_format.eq_ignore_ascii_case("iceberg");
+                    // Replacing an existing Delta table keeps its Delta log, so the Delta
+                    // schema must match the catalog entry created here.
+                    let replaced_delta_table = info.as_ref().filter(|info| {
+                        info.format.eq_ignore_ascii_case("delta")
+                            && write_format.eq_ignore_ascii_case("delta")
+                            && matches!(mode, WriteMode::Replace { .. })
+                            && !Self::has_truthy_option(
+                                &sink_info.options,
+                                &[
+                                    "overwriteSchema",
+                                    "overwrite_schema",
+                                    "mergeSchema",
+                                    "merge_schema",
+                                ],
+                            )
+                    });
+                    // As in Delta Lake, `saveAsTable` overwrites only the data of a Delta table
+                    // and keeps the column types. The other replacements replace the schema.
+                    let kept_delta_columns = replaced_delta_table
+                        .filter(|_| save_as_table_overwrite)
+                        .map(|info| info.columns.as_slice())
+                        .unwrap_or_default();
+                    let replaces_delta_schema =
+                        replaced_delta_table.is_some() && !save_as_table_overwrite;
                     let columns = input
                         .schema()
                         .inner()
@@ -598,7 +624,13 @@ impl PlanResolver<'_> {
                                 .map(|(k, v)| (k.clone(), v.clone()))
                                 .collect(),
                             name: f.name().clone(),
-                            data_type: f.data_type().clone(),
+                            data_type: kept_delta_columns
+                                .iter()
+                                .find(|column| column.name.eq_ignore_ascii_case(f.name()))
+                                .map_or_else(
+                                    || f.data_type().clone(),
+                                    |column| column.data_type.clone(),
+                                ),
                             nullable: f.is_nullable(),
                             comment: None,
                             default: None,
@@ -704,6 +736,24 @@ impl PlanResolver<'_> {
                             sink_info.lakehouse_table = Some(execution.clone());
                         }
                         table_replacement = Some(replacement);
+                    }
+                    if replaces_delta_schema {
+                        // As in Delta Lake, the replacement writes the new schema with nullable
+                        // columns and replaces all partitions. An explicit `overwriteSchema`
+                        // option takes precedence over the one added here.
+                        sink_info.options.insert(
+                            0,
+                            OptionLayer::OptionList {
+                                items: vec![("overwriteSchema".to_string(), "true".to_string())],
+                            },
+                        );
+                        sink_info.options.push(OptionLayer::OptionList {
+                            items: vec![(
+                                "partitionOverwriteMode".to_string(),
+                                "static".to_string(),
+                            )],
+                        });
+                        input = Self::with_nullable_write_target(input)?;
                     }
                     if table_replacement.is_none() {
                         // A retried Delta overwrite may be a no-op. In that case
@@ -1960,6 +2010,24 @@ impl PlanResolver<'_> {
                 num_buckets,
             }
         }))
+    }
+
+    /// Marks every column of the write input as nullable in the target table.
+    fn with_nullable_write_target(input: LogicalPlan) -> PlanResult<LogicalPlan> {
+        let exprs = input
+            .schema()
+            .iter()
+            .map(|(qualifier, field)| {
+                let mut metadata = field.metadata().clone();
+                metadata.insert(
+                    SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY.to_string(),
+                    "true".to_string(),
+                );
+                col(Column::from((qualifier, field)))
+                    .alias_with_metadata(field.name(), Some(FieldMetadata::from(metadata)))
+            })
+            .collect::<Vec<_>>();
+        Ok(LogicalPlanBuilder::from(input).project(exprs)?.build()?)
     }
 
     fn has_truthy_option(options: &[OptionLayer], keys: &[&str]) -> bool {

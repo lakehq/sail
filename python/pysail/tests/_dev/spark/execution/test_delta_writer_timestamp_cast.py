@@ -210,3 +210,133 @@ def test_delta_append_casts_nanosecond_timestamp_past_the_nanosecond_range(
     _ = session_timezone
     rows = append_nanosecond_parquet(spark, tmp_path, -9_223_372_036_000_000_000, "UTC", "TIMESTAMP_NTZ")
     assert rows == [(1, wall_clock)]
+
+
+def delta_log_column_types(path):
+    """Returns the type and nullability of each column in the latest Delta table metadata at `path`."""
+    schema = None
+    for file in sorted((path / "_delta_log").glob("*.json")):
+        for line in file.read_text().splitlines():
+            action = json.loads(line)
+            if "metaData" in action:
+                schema = json.loads(action["metaData"]["schemaString"])
+    return {field["name"]: (field["type"], field["nullable"]) for field in schema["fields"]}
+
+
+TABLE_REPLACEMENTS = {
+    "replace-table-as-select": lambda spark, name, query: spark.sql(f"REPLACE TABLE {name} USING delta AS {query}"),
+    "create-or-replace-table-as-select": lambda spark, name, query: spark.sql(
+        f"CREATE OR REPLACE TABLE {name} USING delta AS {query}"
+    ),
+    "writeto-replace": lambda spark, name, query: spark.sql(query).writeTo(name).using("delta").replace(),
+    "writeto-create-or-replace": lambda spark, name, query: spark.sql(query)
+    .writeTo(name)
+    .using("delta")
+    .createOrReplace(),
+}
+
+TIME_ZONES = ["America/Los_Angeles", "Asia/Tokyo", "+05:30:15", "UTC"]
+
+
+@pytest.mark.parametrize("session_timezone", TIME_ZONES, indirect=True)
+@pytest.mark.parametrize("replace", list(TABLE_REPLACEMENTS))
+def test_delta_table_replacement_writes_the_new_timestamp_schema(spark, tmp_path, session_timezone, replace):
+    """Like Delta Lake, replacing a table writes the new schema, so a `TIMESTAMP` column replacing a
+    `TIMESTAMP_NTZ` column keeps the instants, whether the table is read by name or by path."""
+    _ = session_timezone
+    path = tmp_path / "table"
+    spark.sql(
+        f"CREATE TABLE ntz_replace (id INT, ts TIMESTAMP_NTZ) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql("INSERT INTO ntz_replace VALUES (0, TIMESTAMP_NTZ '2024-01-01 00:00:00')")
+        TABLE_REPLACEMENTS[replace](spark, "ntz_replace", "SELECT 1 AS id, timestamp_seconds(1730622600) AS ts")
+        for df in [spark.table("ntz_replace"), spark.read.format("delta").load(str(path))]:
+            rows = df.selectExpr("id", "typeof(ts) AS type", "unix_micros(ts) AS micros").collect()
+            assert [(row.id, row.type, row.micros) for row in rows] == [(1, "timestamp", 1730622600000000)]
+        assert delta_log_column_types(path) == {"id": ("integer", True), "ts": ("timestamp", True)}
+        spark.sql("INSERT INTO ntz_replace VALUES (NULL, NULL)")
+        assert spark.table("ntz_replace").count() == 2
+    finally:
+        spark.sql("DROP TABLE IF EXISTS ntz_replace").collect()
+
+
+@pytest.mark.parametrize("session_timezone", ["Asia/Tokyo", "UTC"], indirect=True)
+@pytest.mark.parametrize("replace", list(TABLE_REPLACEMENTS))
+def test_delta_table_replacement_with_timestamp_ntz_requires_the_table_feature(
+    spark, tmp_path, session_timezone, replace
+):
+    """Like Delta Lake, replacing a `TIMESTAMP` column with a `TIMESTAMP_NTZ` column requires the
+    `timestampNtz` table feature, and the replacement keeps the wall clocks."""
+    _ = session_timezone
+    path = tmp_path / "table"
+    spark.sql(
+        f"CREATE TABLE ltz_replace (id INT, ts TIMESTAMP) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        query = "SELECT 1 AS id, TIMESTAMP_NTZ '2024-11-03 01:30:00' AS ts"
+        with pytest.raises(Exception, match="TimestampWithoutTimezone"):
+            TABLE_REPLACEMENTS[replace](spark, "ltz_replace", query)
+        spark.sql("ALTER TABLE ltz_replace SET TBLPROPERTIES ('delta.feature.timestampNtz' = 'supported')")
+        TABLE_REPLACEMENTS[replace](spark, "ltz_replace", query)
+        for df in [spark.table("ltz_replace"), spark.read.format("delta").load(str(path))]:
+            rows = df.selectExpr("typeof(ts) AS type", "CAST(ts AS STRING) AS ts").collect()
+            assert [(row.type, row.ts) for row in rows] == [("timestamp_ntz", "2024-11-03 01:30:00")]
+        assert delta_log_column_types(path)["ts"] == ("timestamp_ntz", True)
+    finally:
+        spark.sql("DROP TABLE IF EXISTS ltz_replace").collect()
+
+
+@pytest.mark.parametrize(
+    ("session_timezone", "wall_clock"),
+    [
+        ("America/Los_Angeles", "2024-11-03 01:30:00"),
+        ("Asia/Tokyo", "2024-11-03 17:30:00"),
+        ("+05:30:15", "2024-11-03 14:00:15"),
+        ("UTC", "2024-11-03 08:30:00"),
+    ],
+    indirect=["session_timezone"],
+)
+def test_delta_save_as_table_overwrite_casts_timestamp_to_the_timestamp_ntz_column(
+    spark, tmp_path, session_timezone, wall_clock
+):
+    """`saveAsTable` overwrites only the data of an existing Delta table, so the column stays
+    `TIMESTAMP_NTZ` and takes the session wall clock of the instant, as Spark's cast does."""
+    _ = session_timezone
+    path = tmp_path / "table"
+    spark.sql(
+        f"CREATE TABLE ntz_overwrite (id INT, ts TIMESTAMP_NTZ) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        df = spark.sql("SELECT 1 AS id, timestamp_seconds(1730622600) AS ts")
+        df.write.format("delta").mode("overwrite").saveAsTable("ntz_overwrite")
+        for df in [spark.table("ntz_overwrite"), spark.read.format("delta").load(str(path))]:
+            rows = df.selectExpr("typeof(ts) AS type", "CAST(ts AS STRING) AS ts").collect()
+            assert [(row.type, row.ts) for row in rows] == [("timestamp_ntz", wall_clock)]
+        assert delta_log_column_types(path)["ts"] == ("timestamp_ntz", True)
+    finally:
+        spark.sql("DROP TABLE IF EXISTS ntz_overwrite").collect()
+
+
+@pytest.mark.parametrize("session_timezone", TIME_ZONES, indirect=True)
+def test_delta_save_as_table_overwrite_casts_timestamp_ntz_to_the_timestamp_column(spark, tmp_path, session_timezone):
+    """`saveAsTable` overwrites only the data of an existing Delta table, so the column stays
+    `TIMESTAMP` and takes the instant of the wall clock in the session time zone, as Spark's cast does."""
+    _ = session_timezone
+    path = tmp_path / "table"
+    spark.sql(
+        f"CREATE TABLE ltz_overwrite (id INT, ts TIMESTAMP) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        value = "TIMESTAMP_NTZ '2024-11-03 01:30:00'"
+        micros = spark.sql(f"SELECT unix_micros(CAST({value} AS TIMESTAMP)) AS micros").collect()[0].micros
+        df = spark.sql(f"SELECT 1 AS id, {value} AS ts")
+        df.write.format("delta").mode("overwrite").saveAsTable("ltz_overwrite")
+        for df in [spark.table("ltz_overwrite"), spark.read.format("delta").load(str(path))]:
+            rows = df.selectExpr("typeof(ts) AS type", "unix_micros(ts) AS micros").collect()
+            assert [(row.type, row.micros) for row in rows] == [("timestamp", micros)]
+        assert delta_log_column_types(path)["ts"] == ("timestamp", True)
+    finally:
+        spark.sql("DROP TABLE IF EXISTS ltz_overwrite").collect()
