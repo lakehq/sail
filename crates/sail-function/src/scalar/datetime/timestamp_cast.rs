@@ -81,6 +81,11 @@ fn convert_microseconds(
     from: &CastZone,
     to: &CastZone,
 ) -> Result<TimestampMicrosecondArray> {
+    if let (CastZone::Fixed(0), CastZone::Fixed(0)) = (from, to) {
+        // Converting from UTC to UTC keeps every value, so the pass is skipped, as the expression
+        // casts above skip it for a zero offset.
+        return Ok(array.as_primitive::<TimestampMicrosecondType>().clone());
+    }
     array
         .as_primitive::<TimestampMicrosecondType>()
         .try_unary(|micros| {
@@ -223,6 +228,9 @@ mod tests {
             "Z",
             "+00:00",
             "GMT",
+            "-00:00",
+            "UTC+0",
+            "Etc/UTC",
             "+05:30",
             "-01:00",
             "+05:30:15",
