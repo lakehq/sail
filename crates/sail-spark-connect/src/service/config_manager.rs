@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::logical_expr::{LogicalPlan, ResetVariable, SetVariable, Statement};
+use datafusion::common::config::{ConfigEntry, ConfigField, ConfigOptions};
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
 use sail_common::utils::datetime::get_system_timezone;
@@ -38,9 +38,10 @@ pub(crate) async fn handle_sql_config(
                 .is_some_and(|key| !key.starts_with(DATAFUSION_TIME_ZONE_KEY)) =>
         {
             let spark = ctx.extension::<SparkSession>()?;
-            let initial_value = native_config_value(ctx, variable).flatten();
             execute_native_config(ctx, command.node.clone()).await?;
-            spark.add_native_config_key(variable.clone(), initial_value)?;
+            if let Some(key) = native_config_key(variable) {
+                spark.add_native_config_key(key.to_string())?;
+            }
             Ok(Some(RecordBatch::new_empty(Arc::new(Schema::empty()))))
         }
         spec::CommandNode::SetVariable { variable, value } => {
@@ -140,39 +141,78 @@ async fn execute_native_config(
     Ok(())
 }
 
-/// Returns the value of a native setting, or `None` if there is no such setting.
-fn native_config_value(ctx: &SessionContext, key: &str) -> Option<Option<String>> {
-    ctx.state_ref()
-        .read()
-        .config_options()
-        .entries()
-        .into_iter()
-        .find(|entry| entry.key == key)
-        .map(|entry| entry.value)
-}
-
-/// Restores the value a native setting had before the session first changed it, as Spark's RESET
-/// restores the value the session started with, rather than DataFusion's default, which differs
-/// from Sail's for some settings. A setting the session did not change keeps its value. A setting
-/// that had no value, or that is not a session option, such as a runtime setting, uses
-/// DataFusion's reset. No Sail setting starts without a value where DataFusion's default has one.
+/// Restores the value a native option had when the session started, as Spark's RESET does,
+/// rather than DataFusion's default, which differs from Sail's for some options. The Parquet
+/// `binary_as_string` option follows `spark.sql.parquet.binaryAsString` again, which gives its
+/// startup value while that key is unset. A key that is not a single session option, such as a
+/// runtime setting, uses DataFusion's reset.
 async fn reset_native_config(
     ctx: &SessionContext,
     spark: &SparkSession,
     key: &str,
 ) -> SparkResult<()> {
-    let statement = match spark.remove_native_config_key(key)? {
-        Some(Some(value)) => Statement::SetVariable(SetVariable {
-            variable: key.to_string(),
-            value,
-        }),
-        None if native_config_value(ctx, key).is_some() => return Ok(()),
-        _ => Statement::ResetVariable(ResetVariable {
-            variable: key.to_string(),
-        }),
-    };
-    ctx.execute_logical_plan(LogicalPlan::Statement(statement))
+    let initial = spark.options().native_config.entries();
+    if key == DATAFUSION_PARQUET_BINARY_AS_STRING_KEY {
+        sync_parquet_binary_as_string(ctx, spark)?;
+    } else if initial.iter().any(|entry| entry.key == key) {
+        restore_native_options(ctx, &initial, key)?;
+    } else {
+        execute_native_config(
+            ctx,
+            spec::CommandNode::ResetVariable {
+                variable: Some(key.to_string()),
+            },
+        )
         .await?;
+    }
+    spark.remove_native_config_key(key)
+}
+
+/// Restores the startup value of a session option. DataFusion sets some options together, such
+/// as `datafusion.optimizer.enable_dynamic_filter_pushdown` and the options it stands for, so
+/// every other option that this changes gets its startup value back as well. The lock is held
+/// throughout, so a concurrent change to an unrelated option is never mistaken for one of them.
+fn restore_native_options(
+    ctx: &SessionContext,
+    initial: &[ConfigEntry],
+    key: &str,
+) -> SparkResult<()> {
+    let state_ref = ctx.state_ref();
+    let mut state = state_ref.write();
+    let options = state.config_mut().options_mut();
+    let before = options.entries();
+    restore_native_option(options, initial, key)?;
+    for (old, new) in before.into_iter().zip(options.entries()) {
+        if new.key != key && new.value != old.value {
+            restore_native_option(options, initial, &new.key)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sets an option back to its startup value.
+fn restore_native_option(
+    options: &mut ConfigOptions,
+    initial: &[ConfigEntry],
+    key: &str,
+) -> SparkResult<()> {
+    let value = initial
+        .iter()
+        .find(|entry| entry.key == key)
+        .and_then(|entry| entry.value.as_deref());
+    match value {
+        Some(value) => options.set(key, value)?,
+        // An option that starts without a value cannot be set back to none, so it gets
+        // DataFusion's default instead, unless it still has no value, which that could change.
+        None if options
+            .entries()
+            .into_iter()
+            .any(|entry| entry.key == key && entry.value.is_some()) =>
+        {
+            options.reset(key)?
+        }
+        None => {}
+    }
     Ok(())
 }
 
@@ -194,13 +234,12 @@ fn sync_parquet_binary_as_string(ctx: &SessionContext, spark: &SparkSession) -> 
         Some(value) => value.trim().to_lowercase().parse::<bool>()?,
         None => spark.options().parquet_binary_as_string,
     };
-    let parquet = &mut state.config_mut().options_mut().execution.parquet;
-    // A RESET of the native setting restores its value from before the mirror changed it.
-    spark.add_native_config_key(
-        DATAFUSION_PARQUET_BINARY_AS_STRING_KEY.to_string(),
-        Some(parquet.binary_as_string.to_string()),
-    )?;
-    parquet.binary_as_string = value;
+    state
+        .config_mut()
+        .options_mut()
+        .execution
+        .parquet
+        .binary_as_string = value;
     Ok(())
 }
 
@@ -403,10 +442,26 @@ mod tests {
     const KEY: &str = SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING;
 
     fn test_context(parquet_binary_as_string: bool) -> SparkResult<SessionContext> {
+        test_context_with_options(parquet_binary_as_string, &[])
+    }
+
+    /// Creates a session that starts with the given DataFusion options, as if the session factory
+    /// had set them.
+    fn test_context_with_options(
+        parquet_binary_as_string: bool,
+        options: &[(&str, &str)],
+    ) -> SparkResult<SessionContext> {
         // The session configuration reads the PySpark version through the Python interpreter,
         // which a test binary has to initialize itself. Each test runs in its own process under
         // `cargo nextest`, so no other test can have initialized it.
         Python::initialize();
+        let mut config = SessionConfig::new();
+        // The session factory seeds the DataFusion option from the Sail configuration, so the
+        // mirror starts out agreeing with `SparkSessionOptions`.
+        config.options_mut().execution.parquet.binary_as_string = parquet_binary_as_string;
+        for (key, value) in options {
+            config.options_mut().set(key, value)?;
+        }
         let spark = Arc::new(SparkSession::try_new(
             "server-session".to_string(),
             "session".to_string(),
@@ -414,13 +469,12 @@ mod tests {
             SparkSessionOptions {
                 execution_heartbeat_interval: Duration::from_secs(60),
                 parquet_binary_as_string,
+                native_config: config.options().clone(),
             },
         )?);
-        let mut config = SessionConfig::new().with_extension(spark);
-        // The session factory seeds the DataFusion option from the Sail configuration, so the
-        // mirror starts out agreeing with `SparkSessionOptions`.
-        config.options_mut().execution.parquet.binary_as_string = parquet_binary_as_string;
-        Ok(SessionContext::new_with_config(config))
+        Ok(SessionContext::new_with_config(
+            config.with_extension(spark),
+        ))
     }
 
     fn set(ctx: &SessionContext, value: &str) -> SparkResult<ConfigResponse> {
@@ -534,85 +588,142 @@ mod tests {
         spec::Plan::Command(spec::CommandPlan::new(command))
     }
 
-    /// Like Spark's RESET, a RESET of a native setting restores the value the session started
-    /// with, which is Sail's value rather than DataFusion's default.
+    fn set_native(key: &str, value: &str) -> spec::Plan {
+        sql(spec::CommandNode::SetVariable {
+            variable: key.to_string(),
+            value: value.to_string(),
+        })
+    }
+
+    fn reset(key: &str) -> spec::Plan {
+        sql(spec::CommandNode::ResetVariable {
+            variable: Some(key.to_string()),
+        })
+    }
+
+    fn reset_all() -> spec::Plan {
+        sql(spec::CommandNode::ResetVariable { variable: None })
+    }
+
+    fn native_value(ctx: &SessionContext, key: &str) -> Option<String> {
+        ctx.state_ref()
+            .read()
+            .config_options()
+            .entries()
+            .into_iter()
+            .find(|entry| entry.key == key)
+            .and_then(|entry| entry.value)
+    }
+
+    const COERCE_INT96: &str = "datafusion.execution.parquet.coerce_int96";
+    const METADATA_SIZE_HINT: &str = "datafusion.execution.parquet.metadata_size_hint";
+    /// Startup values that differ from DataFusion's defaults, which are no INT96 coercion and a
+    /// 512 KiB hint.
+    const STARTUP_OPTIONS: [(&str, &str); 2] =
+        [(COERCE_INT96, "us"), (METADATA_SIZE_HINT, "1048576")];
+
+    /// Like Spark's RESET, a RESET of a native option restores the value the session started
+    /// with rather than DataFusion's default.
     #[tokio::test]
-    async fn test_reset_restores_the_initial_value_of_a_native_setting() -> SparkResult<()> {
-        const COERCE_INT96: &str = "datafusion.execution.parquet.coerce_int96";
-        const METADATA_SIZE_HINT: &str = "datafusion.execution.parquet.metadata_size_hint";
-        let initial = [(COERCE_INT96, "us"), (METADATA_SIZE_HINT, "1048576")];
+    async fn test_reset_restores_the_startup_value_of_a_native_option() -> SparkResult<()> {
         for reset_each_key in [true, false] {
-            let ctx = test_context(false)?;
-            for (key, value) in initial {
-                ctx.state_ref()
-                    .write()
-                    .config_mut()
-                    .options_mut()
-                    .set(key, value)?;
-            }
+            let ctx = test_context_with_options(false, &STARTUP_OPTIONS)?;
             for (key, value) in [
                 (COERCE_INT96, "ms"),
                 (COERCE_INT96, "s"),
                 (METADATA_SIZE_HINT, "8"),
             ] {
-                let command = spec::CommandNode::SetVariable {
-                    variable: key.to_string(),
-                    value: value.to_string(),
-                };
-                handle_sql_config(&ctx, &sql(command)).await?;
-                assert_eq!(
-                    native_config_value(&ctx, key),
-                    Some(Some(value.to_string()))
-                );
+                handle_sql_config(&ctx, &set_native(key, value)).await?;
+                assert_eq!(native_value(&ctx, key).as_deref(), Some(value));
             }
-            let variables = if reset_each_key {
-                initial.map(|(key, _)| Some(key.to_string())).to_vec()
+            if reset_each_key {
+                for (key, _) in STARTUP_OPTIONS {
+                    handle_sql_config(&ctx, &reset(key)).await?;
+                }
             } else {
-                vec![None]
-            };
-            for variable in variables {
-                handle_sql_config(&ctx, &sql(spec::CommandNode::ResetVariable { variable }))
-                    .await?;
+                handle_sql_config(&ctx, &reset_all()).await?;
             }
-            for (key, value) in initial {
-                assert_eq!(
-                    native_config_value(&ctx, key),
-                    Some(Some(value.to_string())),
-                    "{key}"
-                );
+            for (key, value) in STARTUP_OPTIONS {
+                assert_eq!(native_value(&ctx, key).as_deref(), Some(value), "{key}");
             }
         }
         Ok(())
     }
 
-    /// A setting the session did not change, or changed only through a Spark key it mirrors,
-    /// keeps or gets back the value the session started with.
+    /// A RESET of a native option the session did not change keeps its startup value.
     #[tokio::test]
-    async fn test_reset_keeps_the_initial_value_of_an_unchanged_native_setting() -> SparkResult<()>
-    {
-        const COERCE_INT96: &str = "datafusion.execution.parquet.coerce_int96";
-        let reset = |key: &str| {
-            sql(spec::CommandNode::ResetVariable {
-                variable: Some(key.to_string()),
-            })
-        };
-        // DataFusion's defaults are no INT96 coercion and binary columns read as binary.
-        let ctx = test_context(true)?;
-        ctx.state_ref()
-            .write()
-            .config_mut()
-            .options_mut()
-            .set(COERCE_INT96, "us")?;
+    async fn test_reset_keeps_the_startup_value_of_an_unchanged_native_option() -> SparkResult<()> {
+        let ctx = test_context_with_options(false, &STARTUP_OPTIONS)?;
         handle_sql_config(&ctx, &reset(COERCE_INT96)).await?;
-        assert_eq!(
-            native_config_value(&ctx, COERCE_INT96),
-            Some(Some("us".to_string()))
-        );
-        handle_sql_config(&ctx, &reset(DATAFUSION_PARQUET_BINARY_AS_STRING_KEY)).await?;
+        assert_eq!(native_value(&ctx, COERCE_INT96).as_deref(), Some("us"));
+        Ok(())
+    }
+
+    /// A RESET of the native `binary_as_string` option makes it follow
+    /// `spark.sql.parquet.binaryAsString` again, or the Sail option while that key is unset.
+    #[tokio::test]
+    async fn test_reset_of_native_binary_as_string_follows_the_spark_key() -> SparkResult<()> {
+        const BINARY_AS_STRING: &str = DATAFUSION_PARQUET_BINARY_AS_STRING_KEY;
+        // DataFusion's default reads binary columns as binary.
+        let ctx = test_context(true)?;
+        handle_sql_config(&ctx, &reset(BINARY_AS_STRING)).await?;
+        assert!(mirrored_value(&ctx));
+        handle_sql_config(&ctx, &set_native(BINARY_AS_STRING, "false")).await?;
+        handle_sql_config(&ctx, &reset(BINARY_AS_STRING)).await?;
         assert!(mirrored_value(&ctx));
         set(&ctx, "false")?;
-        handle_sql_config(&ctx, &reset(DATAFUSION_PARQUET_BINARY_AS_STRING_KEY)).await?;
-        assert!(mirrored_value(&ctx));
+        handle_sql_config(&ctx, &set_native(BINARY_AS_STRING, "true")).await?;
+        handle_sql_config(&ctx, &reset(BINARY_AS_STRING)).await?;
+        assert!(!mirrored_value(&ctx));
+        Ok(())
+    }
+
+    /// DataFusion sets the dynamic filter options together through
+    /// `datafusion.optimizer.enable_dynamic_filter_pushdown`. A RESET gives each of them the value
+    /// the session started with, including one Sail starts differently from the others.
+    #[tokio::test]
+    async fn test_reset_restores_options_that_are_set_together() -> SparkResult<()> {
+        const ALL: &str = "datafusion.optimizer.enable_dynamic_filter_pushdown";
+        const TOPK: &str = "datafusion.optimizer.enable_topk_dynamic_filter_pushdown";
+        const JOIN: &str = "datafusion.optimizer.enable_join_dynamic_filter_pushdown";
+        const AGGREGATE: &str = "datafusion.optimizer.enable_aggregate_dynamic_filter_pushdown";
+        let values =
+            |ctx: &SessionContext| [ALL, TOPK, JOIN, AGGREGATE].map(|key| native_value(ctx, key));
+        let flags = |all, topk, join, aggregate| {
+            [all, topk, join, aggregate].map(|value: bool| Some(value.to_string()))
+        };
+        let ctx = test_context_with_options(false, &[(JOIN, "false")])?;
+        handle_sql_config(&ctx, &reset(ALL)).await?;
+        assert_eq!(values(&ctx), flags(true, true, false, true));
+        handle_sql_config(&ctx, &set_native(ALL, "false")).await?;
+        handle_sql_config(&ctx, &reset(TOPK)).await?;
+        assert_eq!(values(&ctx), flags(false, true, false, false));
+        handle_sql_config(&ctx, &reset(ALL)).await?;
+        assert_eq!(values(&ctx), flags(true, true, false, true));
+        handle_sql_config(&ctx, &set_native(ALL, "false")).await?;
+        handle_sql_config(&ctx, &reset_all()).await?;
+        assert_eq!(values(&ctx), flags(true, true, false, true));
+        Ok(())
+    }
+
+    /// Concurrent SETs of a native option in one session leave the value a RESET restores as the
+    /// one the session started with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_reset_after_concurrent_sets_restores_the_startup_value() -> SparkResult<()> {
+        let ctx = test_context_with_options(false, &STARTUP_OPTIONS)?;
+        for _ in 0..100 {
+            let tasks = ["ms", "s", "ns", "ms", "s", "ns", "ms", "s"].map(|value| {
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    handle_sql_config(&ctx, &set_native(COERCE_INT96, value)).await
+                })
+            });
+            for task in tasks {
+                task.await??;
+            }
+            handle_sql_config(&ctx, &reset(COERCE_INT96)).await?;
+            assert_eq!(native_value(&ctx, COERCE_INT96).as_deref(), Some("us"));
+        }
         Ok(())
     }
 }
