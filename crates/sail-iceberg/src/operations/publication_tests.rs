@@ -34,6 +34,7 @@ use super::bootstrap::{
 };
 use super::replacement::{commit_replacement, prepare_replacement};
 use super::replacement_test_support::{ReplacementFault, ReplacementStore};
+use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::datasource::type_converter::arrow_schema_to_iceberg;
 use crate::io::StoreContext;
 use crate::lake_source::IcebergLakeSource;
@@ -663,9 +664,9 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
         }
     };
 
-    // The entry records an older version than the commit: the mirror advances to the commit.
-    // An entry that already records a newer version stays unchanged.
-    for (value, entry, committed, mirrored) in [(1, None, 3, 3), (2, Some(9), 4, 9)] {
+    // The entry records an older version than the commit, or a newer version that does not
+    // exist: the mirror advances to the commit.
+    for (value, entry, committed, mirrored) in [(1, None, 3, 3), (2, Some(9), 4, 4)] {
         if let Some(entry) = entry {
             provider
                 .alter_table(
@@ -716,6 +717,50 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
             "{error}"
         );
         assert_eq!(recorded().await?, expected);
+    }
+
+    // The entry records the same location as when the write was planned. Only an existing newer
+    // versioned metadata file of this table stays. A missing newer version, a file of another
+    // table, or a file named another way is replaced by the commit, as when the write was planned
+    // from that entry.
+    let table = vec!["memory".to_string(), "db".to_string(), "t".to_string()];
+    let task = session.task_ctx();
+    let coordinator = IcebergCatalogCommitCoordinator::new(task.as_ref(), &table);
+    let store: Arc<dyn object_store::ObjectStore> = f.store.clone();
+    let named = "metadata/00050-2b9c4f0e-7d1a-4f3e-9a51-6c0d8e2f1a3b.metadata.json";
+    for file in ["metadata/v20.metadata.json", named] {
+        f.context
+            .base
+            .put(
+                &Path::from(format!("table/{file}")),
+                Bytes::from("{}").into(),
+            )
+            .await?;
+    }
+    let cases = [
+        (location(20)?, 7, location(20)?),
+        (location(30)?, 7, location(7)?),
+        (
+            "memory:///other/metadata/v40.metadata.json".to_string(),
+            8,
+            location(8)?,
+        ),
+        (table_metadata_location(&f.url, named)?, 9, location(9)?),
+    ];
+    for (entry, version, expected) in cases {
+        provider
+            .alter_table(
+                &namespace,
+                "t",
+                AlterTableOptions::SetTableProperties {
+                    properties: vec![("metadata-location".into(), entry.clone())],
+                },
+            )
+            .await?;
+        coordinator
+            .publish_filesystem_metadata_location(&store, Some(&entry), &location(version)?, 5)
+            .await?;
+        assert_eq!(recorded().await?, Some(expected), "{entry}");
     }
     Ok(())
 }
