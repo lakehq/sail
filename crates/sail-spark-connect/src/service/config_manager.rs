@@ -144,8 +144,8 @@ async fn execute_native_config(
 /// Restores the value a native option had when the session started, as Spark's RESET does,
 /// rather than DataFusion's default, which differs from Sail's for some options. The Parquet
 /// `binary_as_string` option follows `spark.sql.parquet.binaryAsString` again, which gives its
-/// startup value while that key is unset. A key that is not a session option, such as a
-/// `datafusion.runtime.*` setting, uses DataFusion's reset.
+/// startup value while that key is unset. A key that names no single session option, such as a
+/// group of options or a `datafusion.runtime.*` setting, uses DataFusion's reset.
 async fn reset_native_config(
     ctx: &SessionContext,
     spark: &SparkSession,
@@ -169,10 +169,10 @@ async fn reset_native_config(
     spark.remove_native_config_key(key)
 }
 
-/// Restores the startup value of a session option. DataFusion sets some options together, such
-/// as `datafusion.optimizer.enable_dynamic_filter_pushdown` and the options it stands for, so
-/// every other option that setting the startup value would change in the startup configuration
-/// gets its startup value back as well, whatever its current value.
+/// Restores the startup value of a session option. Setting some options also sets others, as
+/// `datafusion.optimizer.enable_dynamic_filter_pushdown` does for the dynamic filter options it
+/// stands for, so each option that setting the key to its startup value changes in a copy of the
+/// startup options also gets its own startup value back, whatever its current value.
 fn restore_native_options(
     ctx: &SessionContext,
     initial: &ConfigOptions,
@@ -184,12 +184,13 @@ fn restore_native_options(
     let mut state = state_ref.write();
     let options = state.config_mut().options_mut();
     let Some(value) = entry.value.as_deref() else {
-        // An option that starts without a value cannot be set back to none, so it gets
-        // DataFusion's default instead, unless it still has no value, which that could change.
+        // `set` cannot give an option no value. An option that starts without one gets
+        // DataFusion's default if it has a value now, and keeps no value otherwise, since a reset
+        // would give it one.
         if options
             .entries()
             .into_iter()
-            .any(|entry| entry.key == key && entry.value.is_some())
+            .any(|current| current.key == key && current.value.is_some())
         {
             options.reset(key)?;
         }
@@ -443,17 +444,25 @@ mod tests {
         parquet_binary_as_string: bool,
         options: &[(&str, &str)],
     ) -> SparkResult<SessionContext> {
+        let mut config = SessionConfig::new();
+        for (key, value) in options {
+            config.options_mut().set(key, value)?;
+        }
+        test_context_with_config(parquet_binary_as_string, config)
+    }
+
+    /// Creates a session that starts with the given DataFusion configuration.
+    fn test_context_with_config(
+        parquet_binary_as_string: bool,
+        mut config: SessionConfig,
+    ) -> SparkResult<SessionContext> {
         // The session configuration reads the PySpark version through the Python interpreter,
         // which a test binary has to initialize itself. Each test runs in its own process under
         // `cargo nextest`, so no other test can have initialized it.
         Python::initialize();
-        let mut config = SessionConfig::new();
         // The session factory seeds the DataFusion option from the Sail configuration, so the
         // mirror starts out agreeing with `SparkSessionOptions`.
         config.options_mut().execution.parquet.binary_as_string = parquet_binary_as_string;
-        for (key, value) in options {
-            config.options_mut().set(key, value)?;
-        }
         let spark = Arc::new(SparkSession::try_new(
             "server-session".to_string(),
             "session".to_string(),
@@ -648,6 +657,26 @@ mod tests {
         let ctx = test_context_with_options(false, &STARTUP_OPTIONS)?;
         handle_sql_config(&ctx, &reset_plan(COERCE_INT96)).await?;
         assert_eq!(native_value(&ctx, COERCE_INT96).as_deref(), Some("us"));
+        Ok(())
+    }
+
+    /// A RESET of a native option that starts without a value keeps it without one, but once the
+    /// option is set, a RESET gives it DataFusion's default, since no SET can take its value away.
+    #[tokio::test]
+    async fn test_reset_of_a_native_option_without_a_startup_value() -> SparkResult<()> {
+        const TRUNCATE_LENGTH: &str = "datafusion.execution.parquet.statistics_truncate_length";
+        let mut config = SessionConfig::new();
+        config
+            .options_mut()
+            .execution
+            .parquet
+            .statistics_truncate_length = None;
+        let ctx = test_context_with_config(false, config)?;
+        handle_sql_config(&ctx, &reset_plan(TRUNCATE_LENGTH)).await?;
+        assert_eq!(native_value(&ctx, TRUNCATE_LENGTH), None);
+        handle_sql_config(&ctx, &set_native_plan(TRUNCATE_LENGTH, "10")).await?;
+        handle_sql_config(&ctx, &reset_plan(TRUNCATE_LENGTH)).await?;
+        assert_eq!(native_value(&ctx, TRUNCATE_LENGTH).as_deref(), Some("64"));
         Ok(())
     }
 
