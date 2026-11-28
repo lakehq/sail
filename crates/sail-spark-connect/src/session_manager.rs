@@ -6,7 +6,7 @@ use std::time::Duration;
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::prelude::SessionConfig;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use sail_common::actor::ActorSystem;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
@@ -32,9 +32,6 @@ use crate::session::{SparkSession, SparkSessionOptions};
 /// a data source or a table function) can wrap this mutator in its own
 /// [`ServerSessionMutator`] and pass the resulting session factory to
 /// [`create_spark_session_manager_with_factory`].
-///
-/// A RESET of a DataFusion option restores the value it has in the configuration this mutator
-/// receives, so a change that a wrapping mutator makes after this one runs is not restored.
 pub struct SparkSessionMutator {
     config: Arc<AppConfig>,
 }
@@ -65,7 +62,6 @@ impl ServerSessionMutator for SparkSessionMutator {
                         self.config.spark.execution_heartbeat_interval_secs,
                     ),
                     parquet_binary_as_string: self.config.parquet.binary_as_string,
-                    initial_native_config: config.options().clone(),
                 },
             )
             .map_err(|e| internal_datafusion_err!("{e}"))?,
@@ -99,6 +95,31 @@ impl ServerSessionMutator for SparkSessionMutator {
     }
 }
 
+/// Records the DataFusion options a Spark session starts with, which a RESET of a native option
+/// restores, once the session factory has built the session, so that they include the changes
+/// of every mutator that wraps [`SparkSessionMutator`].
+pub(crate) fn record_initial_native_config(context: &SessionContext) {
+    let state = context.state_ref();
+    let state = state.read();
+    if let Some(spark) = state.config().get_extension::<SparkSession>() {
+        spark.set_initial_native_config(state.config_options().clone());
+    }
+}
+
+/// A session factory that records the DataFusion options each session starts with before the
+/// session manager hands the session to any request.
+struct SparkSessionFactory {
+    inner: Box<dyn SessionFactory<ServerSessionInfo>>,
+}
+
+impl SessionFactory<ServerSessionInfo> for SparkSessionFactory {
+    fn create(&mut self, info: ServerSessionInfo) -> Result<SessionContext> {
+        let context = self.inner.create(info)?;
+        record_initial_native_config(&context);
+        Ok(context)
+    }
+}
+
 /// The session factory used by the Spark Connect server by default.
 pub fn create_spark_session_factory(
     config: Arc<AppConfig>,
@@ -128,9 +149,54 @@ pub async fn create_spark_session_manager_with_factory(
     Ok(create_session_manager(
         config.clone(),
         runtime,
-        session_factory_fn,
+        move |config, runtime| -> Box<dyn SessionFactory<ServerSessionInfo>> {
+            Box::new(SparkSessionFactory {
+                inner: session_factory_fn(config, runtime),
+            })
+        },
         Duration::from_secs(config.spark.session_timeout_secs),
         system,
     )
     .await?)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::{Arc, OnceLock};
+
+    use sail_common::config::AppConfig;
+    use sail_common::runtime::{RuntimeHandle, RuntimeManager};
+    use sail_telemetry::telemetry::init_telemetry;
+    use sail_telemetry::{ResourceKind, ResourceOptions};
+
+    /// Returns the configuration and the runtime for a test that creates sessions with a session
+    /// manager. The session manager needs telemetry, which a process can only initialize once, so
+    /// every such test in the process shares them.
+    pub(crate) fn test_runtime() -> Result<(Arc<AppConfig>, RuntimeHandle), String> {
+        static RUNTIME: OnceLock<Result<(Arc<AppConfig>, RuntimeManager), String>> =
+            OnceLock::new();
+        let (config, runtime) = RUNTIME
+            .get_or_init(|| {
+                let config = Arc::new(AppConfig::load().map_err(|e| e.to_string())?);
+                let runtime =
+                    RuntimeManager::try_new(&config.runtime).map_err(|e| e.to_string())?;
+                runtime
+                    .handle()
+                    .primary()
+                    .block_on(async {
+                        init_telemetry(
+                            &config.telemetry,
+                            &config.catalog.system,
+                            ResourceOptions {
+                                kind: ResourceKind::Server,
+                            },
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok((config, runtime))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok((config.clone(), runtime.handle()))
+    }
 }

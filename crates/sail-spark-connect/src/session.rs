@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use datafusion::common::config::ConfigOptions;
@@ -29,8 +29,6 @@ pub(crate) struct SparkSessionOptions {
     /// The Sail `parquet.binary_as_string` option, which applies while
     /// `spark.sql.parquet.binaryAsString` is not set in the session.
     pub parquet_binary_as_string: bool,
-    /// The DataFusion options the session starts with, which a RESET of a native option restores.
-    pub initial_native_config: Arc<ConfigOptions>,
 }
 
 /// A Spark session extension to the DataFusion [`SessionContext`].
@@ -41,6 +39,8 @@ pub(crate) struct SparkSession {
     session_id: String,
     user_id: String,
     options: SparkSessionOptions,
+    /// The DataFusion options the session starts with, which a RESET of a native option restores.
+    initial_native_config: OnceLock<Arc<ConfigOptions>>,
     state: Mutex<SparkSessionState>,
 }
 
@@ -100,6 +100,7 @@ impl SparkSession {
             session_id,
             user_id,
             options,
+            initial_native_config: OnceLock::new(),
             state: Mutex::new(SparkSessionState::try_new()?),
         };
         extension.set_config(vec![ConfigKeyValue {
@@ -123,6 +124,17 @@ impl SparkSession {
 
     pub(crate) fn options(&self) -> &SparkSessionOptions {
         &self.options
+    }
+
+    /// Returns the DataFusion options the session started with, which the session factory
+    /// records once it has built the session.
+    pub(crate) fn initial_native_config(&self) -> Option<&Arc<ConfigOptions>> {
+        self.initial_native_config.get()
+    }
+
+    /// Records the DataFusion options the session starts with. Only the first call has an effect.
+    pub(crate) fn set_initial_native_config(&self, options: Arc<ConfigOptions>) {
+        let _ = self.initial_native_config.set(options);
     }
 
     pub(crate) fn plan_config(&self) -> SparkResult<Arc<PlanConfig>> {

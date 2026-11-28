@@ -133,7 +133,10 @@ impl SessionManager {
 pub async fn create_session_manager(
     config: Arc<AppConfig>,
     runtime: RuntimeHandle,
-    session_factory_fn: ServerSessionFactoryFn,
+    session_factory_fn: impl FnOnce(
+        Arc<AppConfig>,
+        RuntimeHandle,
+    ) -> Box<dyn SessionFactory<ServerSessionInfo>>,
     session_timeout: Duration,
     system: &mut ActorSystem,
 ) -> SessionResult<SessionManager> {

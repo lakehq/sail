@@ -145,17 +145,20 @@ async fn execute_native_config(
 /// rather than DataFusion's default, which differs from Sail's for some options. The Parquet
 /// `binary_as_string` option follows `spark.sql.parquet.binaryAsString` again, which gives its
 /// startup value while that key is unset. A key that names no single session option, such as a
-/// group of options or a `datafusion.runtime.*` setting, uses DataFusion's reset.
+/// group of options or a `datafusion.runtime.*` setting, uses DataFusion's reset, as does a
+/// session whose factory recorded no startup options.
 async fn reset_native_config(
     ctx: &SessionContext,
     spark: &SparkSession,
     key: &str,
 ) -> SparkResult<()> {
-    let initial = &spark.options().initial_native_config;
-    let entries = initial.entries();
+    let initial = spark.initial_native_config();
+    let entries = initial.map(|initial| initial.entries()).unwrap_or_default();
     if key == DATAFUSION_PARQUET_BINARY_AS_STRING_KEY {
         sync_parquet_binary_as_string(ctx, spark)?;
-    } else if let Some(entry) = entries.iter().find(|entry| entry.key == key) {
+    } else if let Some(initial) = initial
+        && let Some(entry) = entries.iter().find(|entry| entry.key == key)
+    {
         restore_native_options(ctx, initial, &entries, entry)?;
     } else {
         execute_native_config(
@@ -426,11 +429,24 @@ pub(crate) fn handle_config_is_modifiable(
 mod tests {
     use std::time::Duration;
 
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionConfig;
     use pyo3::Python;
+    use sail_common::actor::ActorSystem;
+    use sail_common::config::AppConfig;
+    use sail_common::runtime::RuntimeHandle;
+    use sail_session::session_factory::{
+        ServerSessionFactory, ServerSessionInfo, ServerSessionMutator, SessionFactory,
+    };
 
     use super::*;
     use crate::session::SparkSessionOptions;
+    use crate::session_manager::tests::test_runtime;
+    use crate::session_manager::{
+        SparkSessionMutator, create_spark_session_manager_with_factory,
+        record_initial_native_config,
+    };
 
     const KEY: &str = SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING;
 
@@ -470,12 +486,11 @@ mod tests {
             SparkSessionOptions {
                 execution_heartbeat_interval: Duration::from_secs(60),
                 parquet_binary_as_string,
-                initial_native_config: config.options().clone(),
             },
         )?);
-        Ok(SessionContext::new_with_config(
-            config.with_extension(spark),
-        ))
+        let ctx = SessionContext::new_with_config(config.with_extension(spark));
+        record_initial_native_config(&ctx);
+        Ok(ctx)
     }
 
     fn set(ctx: &SessionContext, value: &str) -> SparkResult<ConfigResponse> {
@@ -757,5 +772,98 @@ mod tests {
             assert_eq!(native_value(&ctx, COERCE_INT96).as_deref(), Some("us"));
         }
         Ok(())
+    }
+
+    const IGNORE_SUBDIRECTORY: &str = "datafusion.execution.listing_table_ignore_subdirectory";
+    /// The options a mutator wrapping `SparkSessionMutator` sets after it, one to DataFusion's
+    /// default, which Sail changes, and one to a value that is neither DataFusion's nor Sail's.
+    const WRAPPER_OPTIONS: [(&str, &str); 2] =
+        [(IGNORE_SUBDIRECTORY, "true"), (COERCE_INT96, "ms")];
+
+    struct WrappingMutator(SparkSessionMutator);
+
+    impl ServerSessionMutator for WrappingMutator {
+        fn mutate_config(
+            &self,
+            config: SessionConfig,
+            info: &ServerSessionInfo,
+        ) -> datafusion::common::Result<SessionConfig> {
+            let mut config = self.0.mutate_config(config, info)?;
+            for (key, value) in WRAPPER_OPTIONS {
+                config.options_mut().set(key, value)?;
+            }
+            Ok(config)
+        }
+
+        fn mutate_state(
+            &self,
+            builder: SessionStateBuilder,
+            info: &ServerSessionInfo,
+        ) -> datafusion::common::Result<SessionStateBuilder> {
+            self.0.mutate_state(builder, info)
+        }
+
+        fn mutate_runtime_env(
+            &self,
+            builder: RuntimeEnvBuilder,
+            info: &ServerSessionInfo,
+        ) -> datafusion::common::Result<RuntimeEnvBuilder> {
+            self.0.mutate_runtime_env(builder, info)
+        }
+    }
+
+    fn wrapping_session_factory(
+        config: Arc<AppConfig>,
+        runtime: RuntimeHandle,
+    ) -> Box<dyn SessionFactory<ServerSessionInfo>> {
+        let mutator = Box::new(WrappingMutator(SparkSessionMutator::new(config.clone())));
+        Box::new(ServerSessionFactory::new(config, runtime, mutator))
+    }
+
+    /// A RESET of a native option restores the value the session starts with even when a mutator
+    /// wrapping `SparkSessionMutator` sets it.
+    #[test]
+    fn test_reset_restores_the_startup_value_a_wrapping_mutator_sets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        Python::initialize();
+        let (config, runtime) = test_runtime()?;
+        let mut system = ActorSystem::new();
+        let handle = runtime.primary().clone();
+        handle.block_on(async {
+            let manager = create_spark_session_manager_with_factory(
+                config,
+                runtime,
+                &mut system,
+                wrapping_session_factory,
+            )
+            .await?;
+            let ctx = manager
+                .get_or_create_session_context("session".to_string(), "user".to_string())
+                .await?;
+            let assert_startup_values = |ctx: &SessionContext| {
+                for (key, value) in WRAPPER_OPTIONS {
+                    assert_eq!(native_value(ctx, key).as_deref(), Some(value), "{key}");
+                }
+            };
+            for (key, _) in WRAPPER_OPTIONS {
+                handle_sql_config(&ctx, &reset_plan(key)).await?;
+            }
+            assert_startup_values(&ctx);
+            for reset_each_key in [true, false] {
+                for (key, value) in [(IGNORE_SUBDIRECTORY, "false"), (COERCE_INT96, "s")] {
+                    handle_sql_config(&ctx, &set_native_plan(key, value)).await?;
+                    assert_eq!(native_value(&ctx, key).as_deref(), Some(value));
+                }
+                if reset_each_key {
+                    for (key, _) in WRAPPER_OPTIONS {
+                        handle_sql_config(&ctx, &reset_plan(key)).await?;
+                    }
+                } else {
+                    handle_sql_config(&ctx, &reset_all_plan()).await?;
+                }
+                assert_startup_values(&ctx);
+            }
+            Ok(())
+        })
     }
 }
