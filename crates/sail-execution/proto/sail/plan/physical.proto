@@ -63,7 +63,7 @@ message ExtendedPhysicalPlanNode {
     SparkPartitionIdExecNode spark_partition_id = 46;
     DeletionVectorRowsWriterExecNode deletion_vector_rows_writer = 47;
     CoalesceExecNode coalesce = 48;
-    FileDeleteExecNode file_delete = 49;
+    FileOverwriteExecNode file_overwrite = 49;
     NoopSinkExecNode noop_sink = 50;
     CsvExecNode csv = 51;
     ParquetExecNode parquet = 52;
@@ -1073,9 +1073,10 @@ message TextSinkExecNode {
   optional PhysicalSortExprNodeCollection sort_order = 6;
 }
 
-message FileDeleteExecNode {
-  string object_store_url = 1;
-  string path = 2;
+message FileOverwriteExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  repeated string files = 3;
 }
 
 message StreamCollectorExecNode {

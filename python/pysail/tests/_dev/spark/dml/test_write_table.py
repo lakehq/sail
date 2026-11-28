@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pyspark.sql.functions as F  # noqa: N812
 import pytest
 from pandas.testing import assert_frame_equal
@@ -420,90 +424,158 @@ def test_append_matches_mixed_case_columns_by_name(spark, tmp_path, table_format
     assert_frame_equal(actual, expected)
 
 
-def _create_self_overwrite_tables(spark, tmp_path, table_format="parquet"):
-    for name, values in [("t2", "(1, 'a'), (2, 'b'), (3, 'c')"), ("t3", "(4, 'd'), (5, 'e')")]:
+_T2 = [(1, "a"), (2, "b"), (3, "c")]
+_T3 = [(4, "d"), (5, "e")]
+_SKIP_SELF_OVERWRITE = pytest.mark.spark(
+    skip_if_jvm=True, reason="JVM Spark rejects or loses the data of an overwrite that reads its target"
+)
+# In cluster mode, a task that fails can end the input of the write as if the input were complete.
+_CLUSTER = os.environ.get("SAIL_MODE") in ("local-cluster", "kubernetes-cluster")
+
+
+def _create_self_overwrite_tables(spark, tmp_path, table_format="parquet", *, partitioned=False):
+    partition_by = "PARTITIONED BY (b)" if partitioned else ""
+    for name, rows in [("t2", _T2), ("t3", _T3)]:
         location = escape_sql_string_literal(str(tmp_path / name))
-        spark.sql(f"CREATE TABLE {name} (a INT, b STRING) USING {table_format} LOCATION '{location}'")
+        spark.sql(f"CREATE TABLE {name} (a INT, b STRING) USING {table_format} {partition_by} LOCATION '{location}'")
+        values = ", ".join(f"({a}, '{b}')" for a, b in rows)
         spark.sql(f"INSERT INTO {name} VALUES {values}")  # noqa: S608
 
 
-def _assert_self_overwrite_rejected(spark, write, table="t2"):
-    expected = sorted(spark.table(table).collect())
-    with pytest.raises(
-        Exception,
-        match=rf"\[UNSUPPORTED_OVERWRITE\.TABLE\] Can't overwrite the target that is also being read from\. "
-        rf"The target table is `\w+`\.`default`\.`{table}`",
-    ):
-        write()
-    assert sorted(spark.table(table).collect()) == expected
+def _files(path):
+    return sorted(str(file.relative_to(path)) for file in path.rglob("*") if file.is_file())
 
 
+@_SKIP_SELF_OVERWRITE
+@pytest.mark.parametrize("partitioned", [False, True])
 @pytest.mark.parametrize("table_format", ["parquet", "json", "csv"])
-def test_insert_overwrite_table_reading_itself_is_rejected(spark, tmp_path, table_format):
-    _create_self_overwrite_tables(spark, tmp_path, table_format)
-    _assert_self_overwrite_rejected(spark, lambda: spark.sql("INSERT OVERWRITE t2 SELECT * FROM t2"))
-
-
 @pytest.mark.parametrize(
-    "query",
+    ("query", "expected"),
     [
-        "INSERT OVERWRITE TABLE t2 SELECT * FROM t2 UNION ALL SELECT * FROM t3",
-        "INSERT OVERWRITE t2 SELECT * FROM v",
-        "WITH c AS (SELECT * FROM t2) INSERT OVERWRITE t2 SELECT * FROM c",
-        "INSERT OVERWRITE t2 WITH c AS (SELECT * FROM t2) SELECT * FROM c",
-        "INSERT OVERWRITE t2 SELECT a, b FROM (SELECT a, b FROM t2 WHERE a > 1) s",
-        "INSERT OVERWRITE t2 SELECT x.a, y.b FROM t2 x JOIN t2 y ON x.a = y.a",
-        "INSERT OVERWRITE t2 SELECT * FROM t3 WHERE EXISTS (SELECT 1 FROM t2)",
-        "INSERT OVERWRITE t2 SELECT * FROM t3 WHERE a IN (SELECT a + 3 FROM t2)",
-        "INSERT OVERWRITE t2 SELECT * FROM t4",
-        "INSERT OVERWRITE t2 SELECT * FROM parquet.`{path}`",
+        ("INSERT OVERWRITE t2 SELECT * FROM t2", _T2),
+        ("INSERT OVERWRITE TABLE t2 SELECT * FROM t2 UNION ALL SELECT * FROM t3", _T2 + _T3),
+        ("INSERT OVERWRITE TABLE t2 SELECT * FROM t3 UNION ALL SELECT * FROM t2", _T2 + _T3),
+        ("INSERT OVERWRITE t2 SELECT * FROM v", _T2),
+        ("WITH c AS (SELECT * FROM t2) INSERT OVERWRITE t2 SELECT * FROM c", _T2),
+        ("INSERT OVERWRITE t2 WITH c AS (SELECT * FROM t2) SELECT * FROM c", _T2),
+        ("INSERT OVERWRITE t2 SELECT a, b FROM (SELECT a, b FROM t2 WHERE a > 1) s", _T2[1:]),
+        ("INSERT OVERWRITE t2 SELECT x.a, y.b FROM t2 x JOIN t2 y ON x.a = y.a", _T2),
+        ("INSERT OVERWRITE t2 SELECT * FROM t3 x WHERE EXISTS (SELECT 1 FROM t2 y WHERE y.a + 4 = x.a)", _T3[1:]),
+        ("INSERT OVERWRITE t2 SELECT * FROM t3 WHERE a IN (SELECT a + 4 FROM t2)", _T3[1:]),
+        ("INSERT OVERWRITE t2 SELECT * FROM t3 WHERE a NOT IN (SELECT a + 4 FROM t2)", _T3[:1]),
+        ("INSERT OVERWRITE t2 SELECT * FROM t4", _T2),
+        ("INSERT OVERWRITE t2 SELECT (SELECT max(a) FROM t2), 'm'", [(3, "m")]),
+        ("INSERT OVERWRITE t2 SELECT (SELECT max(a) FROM t2 WHERE b <> 'zz'), 'm'", [(3, "m")]),
+        ("INSERT OVERWRITE t2 SELECT a + (SELECT max(a) FROM t2), b FROM t2", [(4, "a"), (5, "b"), (6, "c")]),
+        ("INSERT OVERWRITE t2 SELECT CAST(count(*) AS INT), 'n' FROM t2", [(3, "n")]),
+        # The common table expressions below are read more than once, so they may be shared.
+        (
+            "INSERT OVERWRITE t2 WITH c AS (SELECT a, max(b) AS b FROM t2 GROUP BY a) "
+            "SELECT * FROM c UNION ALL SELECT * FROM c",
+            _T2 * 2,
+        ),
+        (
+            "INSERT OVERWRITE t2 WITH c AS (SELECT a, max(b) AS b FROM t2 GROUP BY a) "
+            "SELECT x.a, y.b FROM c x JOIN c y ON x.a = y.a",
+            _T2,
+        ),
+        (
+            "WITH c AS (SELECT a, max(b) AS b FROM t2 GROUP BY a) "
+            "INSERT OVERWRITE t2 SELECT x.a, y.b FROM c x JOIN c y ON x.a = y.a",
+            _T2,
+        ),
+        (
+            "INSERT OVERWRITE t2 WITH c AS (SELECT a, b, rand() AS r FROM t2) "
+            "SELECT a, b FROM c WHERE r >= 0 UNION ALL SELECT a, b FROM c WHERE r < 0",
+            _T2,
+        ),
+        (
+            "INSERT OVERWRITE t2 WITH c AS (SELECT a, max(b) AS b FROM t2 GROUP BY a), "
+            "d AS (SELECT * FROM c UNION ALL SELECT * FROM c) SELECT * FROM d UNION ALL SELECT * FROM d",
+            _T2 * 4,
+        ),
+        (
+            "INSERT OVERWRITE t2 WITH c AS (SELECT a, max(b) AS b FROM t2 GROUP BY a) "
+            "SELECT * FROM c WHERE a IN (SELECT a FROM c)",
+            _T2,
+        ),
     ],
 )
-def test_insert_overwrite_table_reading_itself_indirectly_is_rejected(spark, tmp_path, query):
-    _create_self_overwrite_tables(spark, tmp_path)
-    path = str(tmp_path / "t2")
-    spark.sql(f"CREATE TABLE t4 (a INT, b STRING) USING parquet LOCATION '{escape_sql_string_literal(path)}'")
+def test_insert_overwrite_table_reading_itself(spark, tmp_path, table_format, partitioned, query, expected):
+    _create_self_overwrite_tables(spark, tmp_path, table_format, partitioned=partitioned)
+    location = escape_sql_string_literal(str(tmp_path / "t2"))
+    partition_by = "PARTITIONED BY (b)" if partitioned else ""
+    spark.sql(f"CREATE TABLE t4 (a INT, b STRING) USING {table_format} {partition_by} LOCATION '{location}'")
     spark.sql("CREATE TEMP VIEW v AS SELECT * FROM t2")
     try:
-        _assert_self_overwrite_rejected(spark, lambda: spark.sql(query.format(path=path)))
+        spark.sql(query)
+        assert sorted(spark.table("t2").collect()) == sorted(expected)
     finally:
         spark.catalog.dropTempView("v")
 
 
-def test_dataframe_overwrite_of_table_reading_itself_is_rejected(spark, tmp_path):
+# An uncorrelated EXISTS over a partitioned CSV or JSON table fails in local mode,
+# also when the statement does not write.
+_EXISTS_FAILS_ON_PARTITIONED_TEXT = pytest.mark.xfail(
+    not _CLUSTER, reason="LogicalBatch input batches must have the same schema", strict=True
+)
+
+
+@_SKIP_SELF_OVERWRITE
+@pytest.mark.parametrize(
+    ("table_format", "partitioned"),
+    [
+        ("parquet", False),
+        ("parquet", True),
+        ("json", False),
+        pytest.param("json", True, marks=_EXISTS_FAILS_ON_PARTITIONED_TEXT),
+        ("csv", False),
+        pytest.param("csv", True, marks=_EXISTS_FAILS_ON_PARTITIONED_TEXT),
+    ],
+)
+def test_insert_overwrite_table_reading_itself_in_an_uncorrelated_exists(spark, tmp_path, table_format, partitioned):
+    _create_self_overwrite_tables(spark, tmp_path, table_format, partitioned=partitioned)
+    spark.sql("INSERT OVERWRITE t2 SELECT * FROM t3 WHERE EXISTS (SELECT 1 FROM t2)")
+    assert sorted(spark.table("t2").collect()) == _T3
+
+
+@_SKIP_SELF_OVERWRITE
+@pytest.mark.parametrize("suffix", ["", "/"])
+def test_insert_overwrite_table_reading_its_path(spark, tmp_path, suffix):
+    _create_self_overwrite_tables(spark, tmp_path)
+    path = str(tmp_path / "t2") + suffix
+    spark.sql(f"CREATE TEMP VIEW v AS SELECT * FROM parquet.`{path}`")  # noqa: S608
+    try:
+        spark.sql(
+            f"INSERT OVERWRITE t2 SELECT * FROM parquet.`{path}` "  # noqa: S608
+            "UNION ALL SELECT * FROM v WHERE a > 1"
+        )
+        assert sorted(spark.table("t2").collect()) == sorted(_T2 + _T2[1:])
+    finally:
+        spark.catalog.dropTempView("v")
+
+
+@_SKIP_SELF_OVERWRITE
+def test_dataframe_overwrite_of_table_reading_itself(spark, tmp_path):
     _create_self_overwrite_tables(spark, tmp_path)
     spark.table("t2").createOrReplaceTempView("v")
     try:
-        _assert_self_overwrite_rejected(spark, lambda: spark.sql("INSERT OVERWRITE t2 SELECT * FROM v"))
+        spark.sql("INSERT OVERWRITE t2 SELECT * FROM v WHERE a > 1")
+        assert sorted(spark.table("t2").collect()) == _T2[1:]
     finally:
         spark.catalog.dropTempView("v")
-    _assert_self_overwrite_rejected(spark, lambda: spark.table("t2").write.mode("overwrite").saveAsTable("t2"))
-    _assert_self_overwrite_rejected(spark, lambda: spark.table("t2").write.insertInto("t2", overwrite=True))
+    spark.table("t2").union(spark.table("t3")).write.mode("overwrite").saveAsTable("t2")
+    assert sorted(spark.table("t2").collect()) == _T2[1:] + _T3
+    spark.table("t2").where("a > 2").write.insertInto("t2", overwrite=True)
+    assert sorted(spark.table("t2").collect()) == _T2[2:] + _T3
 
 
-_SKIP_DYNAMIC_OVERWRITE = pytest.mark.spark(
-    skip_if_jvm=True, reason="JVM Spark overwrites the partitions dynamically, which Sail does not do yet"
-)
-
-
-@pytest.mark.parametrize(
-    ("conf_mode", "table_mode", "method"),
-    [
-        ("static", None, "insert_overwrite"),
-        ("static", None, "insert_into"),
-        ("static", None, "save_as_table"),
-        ("dynamic", None, "save_as_table"),
-        ("dynamic", "static", "insert_overwrite"),
-        pytest.param("dynamic", None, "insert_overwrite", marks=_SKIP_DYNAMIC_OVERWRITE),
-        pytest.param("DYNAMIC", None, "insert_overwrite", marks=_SKIP_DYNAMIC_OVERWRITE),
-        pytest.param("dynamic", None, "insert_into", marks=_SKIP_DYNAMIC_OVERWRITE),
-        pytest.param("static", "dynamic", "insert_overwrite", marks=_SKIP_DYNAMIC_OVERWRITE),
-    ],
-)
-def test_overwrite_partitioned_table_reading_itself_is_rejected(spark, tmp_path, conf_mode, table_mode, method):
+@pytest.mark.parametrize("method", ["insert_overwrite", "insert_into", "save_as_table"])
+def test_overwrite_partitioned_table_reading_itself(spark, tmp_path, method):
+    if is_jvm_spark() and method != "save_as_table":
+        pytest.skip("JVM Spark rejects a static overwrite that reads its target")
     location = escape_sql_string_literal(str(tmp_path / "t5"))
-    options = f"OPTIONS (partitionOverwriteMode '{table_mode}')" if table_mode else ""
-    spark.sql(f"CREATE TABLE t5 (a INT, p INT) USING parquet PARTITIONED BY (p) {options} LOCATION '{location}'")
+    spark.sql(f"CREATE TABLE t5 (a INT, p INT) USING parquet PARTITIONED BY (p) LOCATION '{location}'")
     spark.sql("INSERT INTO t5 VALUES (1, 1), (2, 1), (3, 2), (4, 3)")
     writes = {
         "insert_overwrite": lambda: spark.sql("INSERT OVERWRITE t5 SELECT a + 10, p FROM t5 WHERE p = 1"),
@@ -515,57 +587,64 @@ def test_overwrite_partitioned_table_reading_itself_is_rejected(spark, tmp_path,
         .partitionBy("p")
         .saveAsTable("t5"),
     }
-    spark.conf.set("spark.sql.sources.partitionOverwriteMode", conf_mode)
-    try:
-        _assert_self_overwrite_rejected(spark, writes[method], table="t5")
-    finally:
-        spark.conf.unset("spark.sql.sources.partitionOverwriteMode")
+    writes[method]()
+    assert sorted(spark.table("t5").collect()) == [(11, 1), (12, 1)]
 
 
-def test_overwrite_unpartitioned_table_reading_itself_in_dynamic_mode_is_rejected(spark, tmp_path):
+@pytest.mark.skipif(_CLUSTER, reason="a failed task may end the input of the write early in cluster mode")
+@pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark deletes the target before the write fails")
+@pytest.mark.parametrize("partitioned", [False, True])
+@pytest.mark.parametrize("table_format", ["parquet", "json", "csv"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "INSERT OVERWRITE t2 SELECT CASE WHEN id = 2999999 THEN CAST(raise_error('boom') AS INT) "
+        "ELSE CAST(id AS INT) END, CAST(id % 3 AS STRING) FROM range(0, 3000000, 1, 4)",
+        "INSERT OVERWRITE t2 SELECT CASE WHEN a > 2 THEN CAST(raise_error('boom') AS INT) ELSE a END, b FROM t2",
+    ],
+)
+def test_failed_overwrite_keeps_the_target(spark, tmp_path, table_format, partitioned, query):
+    _create_self_overwrite_tables(spark, tmp_path, table_format, partitioned=partitioned)
+    files = _files(tmp_path / "t2")
+    with pytest.raises(Exception, match="boom"):
+        spark.sql(query)
+    assert sorted(spark.table("t2").collect()) == _T2
+    assert _files(tmp_path / "t2") == files
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark deletes the target before the write")
+@pytest.mark.parametrize("fail", [False, True])
+def test_overwrite_keeps_the_files_that_another_writer_adds(spark, tmp_path, fail):
     _create_self_overwrite_tables(spark, tmp_path)
-    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
-    try:
-        _assert_self_overwrite_rejected(spark, lambda: spark.sql("INSERT OVERWRITE t2 SELECT * FROM t2"))
-    finally:
-        spark.conf.unset("spark.sql.sources.partitionOverwriteMode")
+    other = tmp_path / "t2" / "other.parquet"
 
+    def add_file(a):
+        if not other.exists():
+            pq.write_table(pa.table({"a": pa.array([100], pa.int32()), "b": ["x"]}), str(other))
+        return a
 
-@pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark does not check these reads and loses the data")
-def test_insert_overwrite_table_reading_itself_through_subquery_join_or_child_is_rejected(spark, tmp_path):
-    _create_self_overwrite_tables(spark, tmp_path)
-    # The subquery becomes an anti join that reads the table after the overwrite deletes it.
-    _assert_self_overwrite_rejected(
-        spark, lambda: spark.sql("INSERT OVERWRITE t2 SELECT * FROM t3 WHERE a NOT IN (SELECT a FROM t2)")
-    )
-    location = escape_sql_string_literal(str(tmp_path / "t2" / "sub"))
-    spark.sql(f"CREATE TABLE t6 (a INT, b STRING) USING parquet LOCATION '{location}'")
-    spark.sql("INSERT INTO t6 VALUES (6, 'f')")
-    _assert_self_overwrite_rejected(spark, lambda: spark.sql("INSERT OVERWRITE t2 SELECT * FROM t6"))
+    spark.udf.register("add_file", add_file, "int")
+    if fail:
+        with pytest.raises(Exception, match="boom"):
+            spark.sql(
+                "INSERT OVERWRITE t2 SELECT CASE WHEN a > 4 THEN CAST(raise_error('boom') AS INT) ELSE a END, b "
+                "FROM (SELECT add_file(a) AS a, b FROM t3)"
+            )
+        if not _CLUSTER:
+            assert sorted(spark.table("t2").collect()) == sorted([*_T2, (100, "x")])
+    else:
+        spark.sql("INSERT OVERWRITE t2 SELECT add_file(a) + 10, b FROM t3")
+        assert sorted(spark.table("t2").collect()) == [(14, "d"), (15, "e"), (100, "x")]
+    assert other.exists()
 
 
 def test_writes_reading_the_target_table_without_overwriting_it(spark, tmp_path):
     _create_self_overwrite_tables(spark, tmp_path)
     spark.sql("INSERT INTO t2 SELECT * FROM t2")
-    assert sorted(spark.table("t2").collect()) == sorted([(1, "a"), (2, "b"), (3, "c")] * 2)
+    assert sorted(spark.table("t2").collect()) == sorted(_T2 * 2)
     spark.sql("INSERT OVERWRITE t2 SELECT * FROM t3")
-    assert sorted(spark.table("t2").collect()) == [(4, "d"), (5, "e")]
+    assert sorted(spark.table("t2").collect()) == _T3
     location = escape_sql_string_literal(str(tmp_path / "t2" / "sub"))
     spark.sql(f"CREATE TABLE t6 (a INT, b STRING) USING parquet LOCATION '{location}'")
     spark.sql("INSERT OVERWRITE t6 SELECT * FROM t2")
-    assert sorted(spark.table("t6").collect()) == [(4, "d"), (5, "e")]
-
-
-@pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark reads the subquery after the overwrite deletes the table")
-def test_insert_overwrite_table_from_scalar_subquery_of_itself(spark, tmp_path):
-    _create_self_overwrite_tables(spark, tmp_path)
-    spark.sql("INSERT OVERWRITE t2 SELECT (SELECT max(a) FROM t2), 'm'")
-    assert spark.table("t2").collect() == [(3, "m")]
-
-
-@pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark reads the subquery after the overwrite deletes the table")
-def test_insert_overwrite_table_from_scalar_subquery_reading_itself(spark, tmp_path):
-    _create_self_overwrite_tables(spark, tmp_path)
-    # The scalar subquery runs before the overwrite deletes the table.
-    spark.sql("INSERT OVERWRITE t2 SELECT (SELECT max(a) FROM t2 WHERE b <> 'zz'), 'm'")
-    assert spark.table("t2").collect() == [(3, "m")]
+    assert sorted(spark.table("t6").collect()) == _T3

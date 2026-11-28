@@ -46,7 +46,7 @@ use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_physical_plan::barrier::BarrierExec;
 
-use crate::listing::delete::FileDeleteExec;
+use crate::listing::overwrite::FileOverwriteExec;
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionFloat, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
@@ -250,7 +250,6 @@ async fn plan_file_write(
         overwrite,
         partition_by,
         sort_by,
-        target_table,
     } = node.options();
     let table_path = ListingTableUrl::try_new(url.clone(), None)?;
     let object_store_url = table_path.object_store();
@@ -339,19 +338,16 @@ async fn plan_file_write(
         Arc::new(HivePartitionWriteExec::new(plan))
     };
     let plan: Arc<dyn ExecutionPlan> = if *overwrite {
-        let table = target_table.as_ref().map(|table| {
-            table
-                .iter()
-                .map(|part| format!("`{}`", part.replace('`', "``")))
-                .collect::<Vec<_>>()
-                .join(".")
-        });
-        let delete = Arc::new(FileDeleteExec::new(
-            object_store_url,
-            table_path.prefix().clone(),
-            table,
-        ));
-        Arc::new(BarrierExec::new(vec![delete], plan))
+        // The write may read the files that it replaces, so the files are listed now
+        // and deleted after the write.
+        let files = session
+            .runtime_env()
+            .object_store(&object_store_url)?
+            .list(Some(table_path.prefix()))
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Arc::new(FileOverwriteExec::new(plan, object_store_url, files))
     } else {
         plan
     };

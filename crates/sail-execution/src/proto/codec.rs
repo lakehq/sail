@@ -132,7 +132,7 @@ use sail_data_source::formats::rate::RateSourceExec;
 use sail_data_source::formats::socket::{SocketReadOptions, SocketSourceExec};
 use sail_data_source::formats::text::source::TextSource;
 use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
-use sail_data_source::listing::delete::FileDeleteExec;
+use sail_data_source::listing::overwrite::FileOverwriteExec;
 use sail_data_source::listing::partition_write::{HivePartitionFloat, HivePartitionWriteExec};
 use sail_data_source::options::r#gen::RateReadOptions;
 use sail_delta_lake::physical_plan::{
@@ -1482,15 +1482,27 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     sort_order,
                 )))
             }
-            NodeKind::FileDelete(r#gen::FileDeleteExecNode {
+            NodeKind::FileOverwrite(r#gen::FileOverwriteExecNode {
+                input,
                 object_store_url,
-                path,
+                files,
             }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 let object_store_url =
                     datafusion::execution::object_store::ObjectStoreUrl::parse(object_store_url)?;
-                let path = object_store::path::Path::parse(path)
-                    .map_err(|e| plan_datafusion_err!("invalid file delete path: {e}"))?;
-                Ok(Arc::new(FileDeleteExec::new(object_store_url, path, None)))
+                let files = files
+                    .iter()
+                    .map(|file| {
+                        object_store::path::Path::parse(file)
+                            .map_err(|e| plan_datafusion_err!("invalid file overwrite path: {e}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(FileOverwriteExec::new(
+                    input,
+                    object_store_url,
+                    files,
+                )))
             }
             NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input }) => {
                 let input =
@@ -3864,10 +3876,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Arc::clone(write.input()),
             )?;
             NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input })
-        } else if let Some(file_delete_exec) = node.downcast_ref::<FileDeleteExec>() {
-            NodeKind::FileDelete(r#gen::FileDeleteExecNode {
-                object_store_url: file_delete_exec.object_store_url().as_str().to_string(),
-                path: file_delete_exec.path().to_string(),
+        } else if let Some(overwrite) = node.downcast_ref::<FileOverwriteExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                Arc::clone(overwrite.input()),
+            )?;
+            NodeKind::FileOverwrite(r#gen::FileOverwriteExecNode {
+                input,
+                object_store_url: overwrite.object_store_url().as_str().to_string(),
+                files: overwrite.files().iter().map(ToString::to_string).collect(),
             })
         } else if let Some(barrier_exec) = node.downcast_ref::<BarrierExec>() {
             let preconditions = barrier_exec
