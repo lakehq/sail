@@ -91,9 +91,8 @@ def test_delta_append_casts_timestamp_to_timestamp_ntz_as_spark_casts(
     try:
         value = f"CAST('{wall_clock}' AS TIMESTAMP)"
         # Like Spark's cast, the session wall clock of the instant is written.
-        spark.sql(f"SELECT * FROM VALUES (1, {value}), (2, {value}) AS t(id, ts)").repartition(  # noqa: S608
-            2
-        ).write.format("delta").mode("append").save(str(path))
+        df = spark.sql(f"SELECT * FROM VALUES (1, {value}), (2, {value}) AS t(id, ts)")  # noqa: S608
+        df.repartition(2).write.format("delta").mode("append").save(str(path))
         rows = spark.sql("SELECT id, CAST(ts AS STRING) AS ts FROM ltz_cast ORDER BY id").collect()
         assert [(row.id, row.ts) for row in rows] == [(1, wall_clock), (2, wall_clock)]
     finally:

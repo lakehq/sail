@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::array::{ArrayRef, AsArray, TimestampMicrosecondArray};
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion_common::{Result, ScalarValue, exec_err};
-use datafusion_expr::{ColumnarValue, Expr, ScalarUDF, cast, lit};
+use datafusion::arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
+use datafusion_common::{Result, exec_datafusion_err, exec_err};
+use datafusion_expr::{Expr, ScalarUDF, cast, lit};
 use sail_common::utils::datetime::is_fixed_zero_offset_timezone;
 
-use crate::scalar::datetime::convert_tz::ConvertTz;
+use crate::scalar::datetime::convert_tz::{
+    CastZone, ConvertTz, convert_cast_micros, parse_cast_zone,
+};
 
 /// Spark's cast of TIMESTAMP_NTZ to TIMESTAMP, which reads the value as a wall-clock time in
 /// `timezone` and resolves DST gaps and overlaps like Spark.
@@ -35,18 +37,16 @@ pub fn cast_timestamp_ntz_to_ltz(expression: Expr, timezone: &Arc<str>, is_try: 
     ])
 }
 
-/// Casts the TIMESTAMP_NTZ values of `array` to TIMESTAMP values labelled with UTC, as
-/// [`cast_timestamp_ntz_to_ltz`] does in `timezone`.
+/// Casts the TIMESTAMP_NTZ values of `array` to TIMESTAMP values in microseconds labelled with
+/// UTC, as [`cast_timestamp_ntz_to_ltz`] does in `timezone`.
 pub fn cast_timestamp_ntz_array_to_ltz(array: &ArrayRef, timezone: &str) -> Result<ArrayRef> {
-    let args = [
-        ColumnarValue::Scalar(ScalarValue::from(timezone)),
-        ColumnarValue::Scalar(ScalarValue::from("UTC")),
-        ColumnarValue::Array(to_microseconds(array)?),
-    ];
-    ConvertTz::cast(false)
-        .with_output_timezone(Some(Arc::from("UTC")))
-        .invoke_cast(&args)?
-        .into_array(array.len())
+    let wall_clocks = to_microseconds(array)?;
+    let instants = convert_microseconds(
+        &wall_clocks,
+        &parse_cast_zone(timezone)?,
+        &CastZone::Fixed(0),
+    )?;
+    Ok(Arc::new(instants.with_timezone("UTC")))
 }
 
 /// Spark's cast of TIMESTAMP to TIMESTAMP_NTZ, which takes the wall-clock time of the value in
@@ -59,21 +59,37 @@ pub fn cast_timestamp_ltz_to_ntz(expression: Expr, timezone: &str, is_try: bool)
     ScalarUDF::from(ConvertTz::cast(is_try)).call(vec![lit("UTC"), lit(timezone), utc])
 }
 
-/// Casts the TIMESTAMP values of `array` to TIMESTAMP_NTZ values, as
+/// Casts the TIMESTAMP values of `array` to TIMESTAMP_NTZ values in microseconds, as
 /// [`cast_timestamp_ltz_to_ntz`] does in `timezone`.
 pub fn cast_timestamp_ltz_array_to_ntz(array: &ArrayRef, timezone: &str) -> Result<ArrayRef> {
     let DataType::Timestamp(_, Some(_)) = array.data_type() else {
         return exec_err!("expected TIMESTAMP values, got {}", array.data_type());
     };
     // Arrow's cast keeps the instants, which are the wall-clock times in UTC.
-    let args = [
-        ColumnarValue::Scalar(ScalarValue::from("UTC")),
-        ColumnarValue::Scalar(ScalarValue::from(timezone)),
-        ColumnarValue::Array(to_microseconds(array)?),
-    ];
-    ConvertTz::cast(false)
-        .invoke_cast(&args)?
-        .into_array(array.len())
+    let instants = to_microseconds(array)?;
+    Ok(Arc::new(convert_microseconds(
+        &instants,
+        &CastZone::Fixed(0),
+        &parse_cast_zone(timezone)?,
+    )?))
+}
+
+/// Converts the wall-clock times of `array` in microseconds from the time zone `from` to `to`
+/// as the [`ConvertTz`] cast does, with a single pass over the values.
+fn convert_microseconds(
+    array: &ArrayRef,
+    from: &CastZone,
+    to: &CastZone,
+) -> Result<TimestampMicrosecondArray> {
+    array
+        .as_primitive::<TimestampMicrosecondType>()
+        .try_unary(|micros| {
+            convert_cast_micros(micros, from, to).ok_or_else(|| {
+                exec_datafusion_err!(
+                    "[DATETIME_OVERFLOW] long overflow: the timestamp {micros} is out of range in the time zone"
+                )
+            })
+        })
 }
 
 /// Casts timestamps to microseconds without a time zone, as the expression casts above do, so
@@ -103,8 +119,9 @@ pub fn session_wall_clock(expr: Expr, data_type: &DataType, timezone: &str) -> E
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{AsArray, TimestampNanosecondArray, TimestampSecondArray};
-    use datafusion::arrow::datatypes::TimestampMicrosecondType;
+    use datafusion::arrow::array::{TimestampNanosecondArray, TimestampSecondArray};
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::ColumnarValue;
 
     use super::*;
 
@@ -139,5 +156,105 @@ mod tests {
         let ntz = Arc::new(TimestampSecondArray::from(vec![i64::MAX])) as ArrayRef;
         assert!(cast_timestamp_ntz_array_to_ltz(&ntz, "UTC").is_err());
         Ok(())
+    }
+
+    /// Values near the ends of the microsecond range, and pseudo-random values with nulls.
+    fn conversion_cases() -> Vec<Vec<Option<i64>>> {
+        let mut cases: Vec<Vec<Option<i64>>> = [
+            // The offsets are at most 18 hours.
+            i64::MIN,
+            i64::MIN + 1,
+            i64::MIN + 64_800_000_000,
+            -1,
+            0,
+            1,
+            i64::MAX - 64_800_000_000,
+            i64::MAX - 1,
+            i64::MAX,
+        ]
+        .into_iter()
+        .map(|micros| vec![Some(micros), None])
+        .collect();
+        let mut state: u64 = 3133;
+        cases.push(
+            (0..10_000)
+                .map(|i| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    // Values over the whole microsecond range, which overflow only rarely, and
+                    // values of the years 1900 to 2100.
+                    let micros = match i % 3 {
+                        0 => state as i64,
+                        _ => -2_208_988_800_000_000 + (state >> 12) as i64 % 6_311_433_600_000_000,
+                    };
+                    (i % 7 != 0).then_some(micros)
+                })
+                .collect(),
+        );
+        cases
+    }
+
+    /// The `ConvertTz` cast of the wall-clock times of `array` from `from` to `to`.
+    fn convert_tz(
+        array: ArrayRef,
+        from: &str,
+        to: &str,
+        output_timezone: Option<Arc<str>>,
+    ) -> std::result::Result<ArrayRef, String> {
+        let len = array.len();
+        let args = [
+            ColumnarValue::Scalar(ScalarValue::from(from)),
+            ColumnarValue::Scalar(ScalarValue::from(to)),
+            ColumnarValue::Array(array),
+        ];
+        ConvertTz::cast(false)
+            .with_output_timezone(output_timezone)
+            .invoke_cast(&args)
+            .and_then(|value| value.into_array(len))
+            .map_err(|e| e.to_string())
+    }
+
+    /// The array casts give the values, nulls and errors of the `ConvertTz` cast.
+    #[test]
+    fn array_casts_convert_as_convert_tz() {
+        for timezone in [
+            "UTC",
+            "Z",
+            "+00:00",
+            "GMT",
+            "+05:30",
+            "-01:00",
+            "+05:30:15",
+            "-03:30:45",
+            "+18:00",
+            "-18:00",
+            "GMT+8",
+            "UTC+05:30:15",
+            "America/Los_Angeles",
+            "Asia/Kolkata",
+            "Australia/Lord_Howe",
+            "MST",
+            "PST",
+        ] {
+            for values in conversion_cases() {
+                let ntz = Arc::new(TimestampMicrosecondArray::from(values.clone())) as ArrayRef;
+                assert_eq!(
+                    cast_timestamp_ntz_array_to_ltz(&ntz, timezone).map_err(|e| e.to_string()),
+                    convert_tz(Arc::clone(&ntz), timezone, "UTC", Some(Arc::from("UTC"))),
+                    "{timezone} {:?}",
+                    &values[..2]
+                );
+                let ltz =
+                    Arc::new(TimestampMicrosecondArray::from(values.clone()).with_timezone("UTC"))
+                        as ArrayRef;
+                assert_eq!(
+                    cast_timestamp_ltz_array_to_ntz(&ltz, timezone).map_err(|e| e.to_string()),
+                    convert_tz(ntz, "UTC", timezone, None),
+                    "{timezone} {:?}",
+                    &values[..2]
+                );
+            }
+        }
     }
 }

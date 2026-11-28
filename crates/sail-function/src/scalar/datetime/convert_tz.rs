@@ -525,7 +525,7 @@ fn cast_zone_offset(zone: &CastZone, utc_micros: i64) -> i64 {
 
 /// Spark's `convertTz` for casts, which takes the wall-clock time of the instant `micros` in `to`
 /// and returns the instant of that wall-clock time in `from`. Returns `None` out of range.
-fn convert_cast_micros(micros: i64, from: &CastZone, to: &CastZone) -> Option<i64> {
+pub(crate) fn convert_cast_micros(micros: i64, from: &CastZone, to: &CastZone) -> Option<i64> {
     let local = micros.checked_add(cast_zone_offset(to, micros))?;
     match from {
         CastZone::Fixed(offset) => local.checked_sub(*offset),
