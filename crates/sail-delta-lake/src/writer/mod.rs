@@ -158,7 +158,8 @@ impl DeltaWriter {
         }
     }
 
-    /// Accept partition revisits, as required by interleaved CDC pre/postimages.
+    /// Accept partition revisits, as required by interleaved CDC pre/postimages and by partition
+    /// values that are cast after the input is grouped.
     /// Only one partition writer remains open: revisits create fresh files rather
     /// than retaining a writer per partition or buffering the entire input.
     pub fn new_unordered(

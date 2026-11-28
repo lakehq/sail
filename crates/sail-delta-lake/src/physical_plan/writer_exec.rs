@@ -823,8 +823,6 @@ impl DeltaWriterExec {
                     config,
                 )
             });
-            let mut writer =
-                DeltaWriter::new(object_store.clone(), writer_path.clone(), writer_config);
 
             let logical_schema_for_mapping = logical_kernel_for_mapping
                 .as_ref()
@@ -839,6 +837,26 @@ impl DeltaWriterExec {
                         schema
                     }
                 });
+
+            // The input is grouped by its partition values, which the writer may cast to the
+            // table types afterwards. A cast does not keep the grouping in general (TIMESTAMP to
+            // TIMESTAMP_NTZ in a time zone with daylight saving time), so a partition may then
+            // re-appear and gets another file.
+            let input_schema = stream.schema();
+            let table_schema = logical_schema_for_mapping
+                .as_ref()
+                .unwrap_or(&writer_schema);
+            let casts_partition_values = partition_columns.iter().any(|name| {
+                matches!(
+                    (input_schema.field_with_name(name), table_schema.field_with_name(name)),
+                    (Ok(input), Ok(table)) if input.data_type() != table.data_type()
+                )
+            });
+            let mut writer = if casts_partition_values {
+                DeltaWriter::new_unordered(object_store.clone(), writer_path.clone(), writer_config)
+            } else {
+                DeltaWriter::new(object_store.clone(), writer_path.clone(), writer_config)
+            };
 
             let mut identity_candidates = write_context
                 .commit_context

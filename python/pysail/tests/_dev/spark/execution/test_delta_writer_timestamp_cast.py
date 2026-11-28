@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -97,6 +99,67 @@ def test_delta_append_casts_timestamp_to_timestamp_ntz_as_spark_casts(
         assert [(row.id, row.ts) for row in rows] == [(1, wall_clock), (2, wall_clock)]
     finally:
         spark.sql("DROP TABLE IF EXISTS ltz_cast").collect()
+
+
+def delta_partition_values(path):
+    """Returns the partition values of the data files of the Delta table at `path`."""
+    files = {}
+    for log in sorted((path / "_delta_log").glob("*.json")):
+        for line in log.read_text().splitlines():
+            action = json.loads(line)
+            if "add" in action:
+                files[action["add"]["path"]] = json.dumps(action["add"]["partitionValues"], sort_keys=True)
+            if "remove" in action:
+                files.pop(action["remove"]["path"], None)
+    return set(files.values())
+
+
+@pytest.mark.parametrize(
+    ("session_timezone", "table_type", "values"),
+    [
+        # TIMESTAMP values every 15 minutes across the end of daylight saving time, so that the
+        # wall clocks from 01:00 to 01:45 occur twice and are not in the order of the instants.
+        ("America/Los_Angeles", "TIMESTAMP_NTZ", "timestamp_seconds(1730617200 + id * 900)"),
+        # TIMESTAMP_NTZ values every 30 minutes across the start of daylight saving time, so that
+        # the wall clocks 02:00 and 03:00 are the same instant, as are 02:30 and 03:30.
+        (
+            "America/Los_Angeles",
+            "TIMESTAMP",
+            "TIMESTAMP_NTZ '2024-03-10 01:00:00' + make_dt_interval(0, 0, CAST(id * 30 AS INT), 0)",
+        ),
+    ],
+    indirect=["session_timezone"],
+    ids=["timestamp-to-ntz-repeated-hour", "ntz-to-timestamp-skipped-hour"],
+)
+@pytest.mark.parametrize(
+    ("mode", "options"),
+    [("append", {}), ("overwrite", {}), ("overwrite", {"partitionOverwriteMode": "dynamic"})],
+    ids=["append", "overwrite", "dynamic-overwrite"],
+)
+def test_delta_write_casts_timestamp_partition_values_out_of_order(
+    spark, tmp_path, session_timezone, table_type, values, mode, options
+):
+    """The writer casts the partition values after the input is grouped by them, so a partition
+    can re-appear in the input of a writer task."""
+    _ = session_timezone
+    path = tmp_path / "table"
+    spark.sql(
+        f"CREATE TABLE ts_partitioned (id INT, ts {table_type}) USING delta PARTITIONED BY (ts) "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        df = spark.sql(f"SELECT CAST(id AS INT) AS id, {values} AS ts FROM range(16)")  # noqa: S608
+        column = "unix_micros(ts)" if table_type == "TIMESTAMP" else "CAST(ts AS STRING)"
+        cast = df.selectExpr("id", f"CAST(ts AS {table_type}) AS ts").selectExpr("id", f"{column} AS v")
+        expected = [(row.id, row.v) for row in cast.collect()]
+        df.coalesce(1).write.format("delta").mode(mode).options(**options).save(str(path))
+        # The table is read by path, as reading TIMESTAMP partition values by table name shifts
+        # them by the session time zone offset.
+        rows = spark.read.format("delta").load(str(path)).selectExpr("id", f"{column} AS v").orderBy("id").collect()
+        assert [(row.id, row.v) for row in rows] == sorted(expected)
+        assert len(delta_partition_values(path)) == len({v for _, v in expected})
+    finally:
+        spark.sql("DROP TABLE IF EXISTS ts_partitioned").collect()
 
 
 def append_nanosecond_parquet(spark, tmp_path, value, source_timezone, target_type):
