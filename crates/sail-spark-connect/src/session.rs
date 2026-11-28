@@ -27,7 +27,8 @@ use crate::streaming::{
 pub(crate) struct SparkSessionOptions {
     pub execution_heartbeat_interval: Duration,
     /// The Sail `parquet.binary_as_string` option, which applies while
-    /// `spark.sql.parquet.binaryAsString` is not set in the session.
+    /// `spark.sql.parquet.binaryAsString` is not set in a session whose factory recorded no
+    /// startup options.
     pub parquet_binary_as_string: bool,
 }
 

@@ -215,8 +215,9 @@ fn restore_native_options(
 /// Mirrors `spark.sql.parquet.binaryAsString` onto the DataFusion session configuration, which is
 /// where Parquet read options take their session defaults from. Sail otherwise keeps the key in the
 /// Spark session only, so setting it has no effect on reads. The value set in the session overrides
-/// the Sail `parquet.binary_as_string` option, and unsetting it restores that option. A read option
-/// still overrides both, since option layers are merged after the session defaults.
+/// the value the session started with, and unsetting it restores that value, which is the Sail
+/// `parquet.binary_as_string` option unless a mutator wrapping `SparkSessionMutator` changed it. A
+/// read option still overrides both, since option layers are merged after the session defaults.
 ///
 /// The DataFusion write lock is taken before the Spark session value is read, so that two
 /// concurrent requests cannot interleave their read and their write and leave the mirror holding
@@ -228,7 +229,11 @@ fn sync_parquet_binary_as_string(ctx: &SessionContext, spark: &SparkSession) -> 
     let mut state = state_ref.write();
     let value = match spark.get_config_if_set(key)? {
         Some(value) => value.trim().to_lowercase().parse::<bool>()?,
-        None => spark.options().parquet_binary_as_string,
+        None => spark
+            .initial_native_config()
+            .map_or(spark.options().parquet_binary_as_string, |initial| {
+                initial.execution.parquet.binary_as_string
+            }),
     };
     state
         .config_mut()
@@ -696,7 +701,7 @@ mod tests {
     }
 
     /// A RESET of the native `binary_as_string` option makes it follow
-    /// `spark.sql.parquet.binaryAsString` again, or the Sail option while that key is unset.
+    /// `spark.sql.parquet.binaryAsString` again, or its startup value while that key is unset.
     #[tokio::test]
     async fn test_reset_of_native_binary_as_string_follows_the_spark_key() -> SparkResult<()> {
         const BINARY_AS_STRING: &str = DATAFUSION_PARQUET_BINARY_AS_STRING_KEY;
@@ -776,9 +781,14 @@ mod tests {
 
     const IGNORE_SUBDIRECTORY: &str = "datafusion.execution.listing_table_ignore_subdirectory";
     /// The options a mutator wrapping `SparkSessionMutator` sets after it, one to DataFusion's
-    /// default, which Sail changes, and one to a value that is neither DataFusion's nor Sail's.
-    const WRAPPER_OPTIONS: [(&str, &str); 2] =
-        [(IGNORE_SUBDIRECTORY, "true"), (COERCE_INT96, "ms")];
+    /// default, which Sail changes, one to a value that is neither DataFusion's nor Sail's, and
+    /// the option that mirrors `spark.sql.parquet.binaryAsString` to the opposite of Sail's
+    /// default.
+    const WRAPPER_OPTIONS: [(&str, &str); 3] = [
+        (IGNORE_SUBDIRECTORY, "true"),
+        (COERCE_INT96, "ms"),
+        (DATAFUSION_PARQUET_BINARY_AS_STRING_KEY, "true"),
+    ];
 
     struct WrappingMutator(SparkSessionMutator);
 
@@ -821,7 +831,8 @@ mod tests {
     }
 
     /// A RESET of a native option restores the value the session starts with even when a mutator
-    /// wrapping `SparkSessionMutator` sets it.
+    /// wrapping `SparkSessionMutator` sets it. So does a RESET or an unset of
+    /// `spark.sql.parquet.binaryAsString` for the option that mirrors it.
     #[test]
     fn test_reset_restores_the_startup_value_a_wrapping_mutator_sets()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -850,7 +861,11 @@ mod tests {
             }
             assert_startup_values(&ctx);
             for reset_each_key in [true, false] {
-                for (key, value) in [(IGNORE_SUBDIRECTORY, "false"), (COERCE_INT96, "s")] {
+                for (key, value) in [
+                    (IGNORE_SUBDIRECTORY, "false"),
+                    (COERCE_INT96, "s"),
+                    (DATAFUSION_PARQUET_BINARY_AS_STRING_KEY, "false"),
+                ] {
                     handle_sql_config(&ctx, &set_native_plan(key, value)).await?;
                     assert_eq!(native_value(&ctx, key).as_deref(), Some(value));
                 }
@@ -863,6 +878,11 @@ mod tests {
                 }
                 assert_startup_values(&ctx);
             }
+            handle_config_unset(&ctx, vec![KEY.to_string()])?;
+            assert_startup_values(&ctx);
+            set(&ctx, "false")?;
+            handle_sql_config(&ctx, &reset_plan(KEY)).await?;
+            assert_startup_values(&ctx);
             Ok(())
         })
     }
