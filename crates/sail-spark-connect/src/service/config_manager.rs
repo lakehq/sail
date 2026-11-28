@@ -144,18 +144,19 @@ async fn execute_native_config(
 /// Restores the value a native option had when the session started, as Spark's RESET does,
 /// rather than DataFusion's default, which differs from Sail's for some options. The Parquet
 /// `binary_as_string` option follows `spark.sql.parquet.binaryAsString` again, which gives its
-/// startup value while that key is unset. A key that is not a single session option, such as a
-/// runtime setting, uses DataFusion's reset.
+/// startup value while that key is unset. A key that is not a session option, such as a
+/// `datafusion.runtime.*` setting, uses DataFusion's reset.
 async fn reset_native_config(
     ctx: &SessionContext,
     spark: &SparkSession,
     key: &str,
 ) -> SparkResult<()> {
-    let initial = spark.options().native_config.entries();
+    let initial = &spark.options().initial_native_config;
+    let entries = initial.entries();
     if key == DATAFUSION_PARQUET_BINARY_AS_STRING_KEY {
         sync_parquet_binary_as_string(ctx, spark)?;
-    } else if initial.iter().any(|entry| entry.key == key) {
-        restore_native_options(ctx, &initial, key)?;
+    } else if let Some(entry) = entries.iter().find(|entry| entry.key == key) {
+        restore_native_options(ctx, initial, &entries, entry)?;
     } else {
         execute_native_config(
             ctx,
@@ -170,48 +171,39 @@ async fn reset_native_config(
 
 /// Restores the startup value of a session option. DataFusion sets some options together, such
 /// as `datafusion.optimizer.enable_dynamic_filter_pushdown` and the options it stands for, so
-/// every other option that this changes gets its startup value back as well. The lock is held
-/// throughout, so a concurrent change to an unrelated option is never mistaken for one of them.
+/// every other option that setting the startup value would change in the startup configuration
+/// gets its startup value back as well, whatever its current value.
 fn restore_native_options(
     ctx: &SessionContext,
-    initial: &[ConfigEntry],
-    key: &str,
+    initial: &ConfigOptions,
+    entries: &[ConfigEntry],
+    entry: &ConfigEntry,
 ) -> SparkResult<()> {
+    let key = entry.key.as_str();
     let state_ref = ctx.state_ref();
     let mut state = state_ref.write();
     let options = state.config_mut().options_mut();
-    let before = options.entries();
-    restore_native_option(options, initial, key)?;
-    for (old, new) in before.into_iter().zip(options.entries()) {
-        if new.key != key && new.value != old.value {
-            restore_native_option(options, initial, &new.key)?;
-        }
-    }
-    Ok(())
-}
-
-/// Sets an option back to its startup value.
-fn restore_native_option(
-    options: &mut ConfigOptions,
-    initial: &[ConfigEntry],
-    key: &str,
-) -> SparkResult<()> {
-    let value = initial
-        .iter()
-        .find(|entry| entry.key == key)
-        .and_then(|entry| entry.value.as_deref());
-    match value {
-        Some(value) => options.set(key, value)?,
+    let Some(value) = entry.value.as_deref() else {
         // An option that starts without a value cannot be set back to none, so it gets
         // DataFusion's default instead, unless it still has no value, which that could change.
-        None if options
+        if options
             .entries()
             .into_iter()
-            .any(|entry| entry.key == key && entry.value.is_some()) =>
+            .any(|entry| entry.key == key && entry.value.is_some())
         {
-            options.reset(key)?
+            options.reset(key)?;
         }
-        None => {}
+        return Ok(());
+    };
+    let mut probe = initial.clone();
+    probe.set(key, value)?;
+    options.set(key, value)?;
+    for (start, probed) in entries.iter().zip(probe.entries()) {
+        if probed.value != start.value
+            && let Some(value) = &start.value
+        {
+            options.set(&start.key, value)?;
+        }
     }
     Ok(())
 }
@@ -469,7 +461,7 @@ mod tests {
             SparkSessionOptions {
                 execution_heartbeat_interval: Duration::from_secs(60),
                 parquet_binary_as_string,
-                native_config: config.options().clone(),
+                initial_native_config: config.options().clone(),
             },
         )?);
         Ok(SessionContext::new_with_config(
@@ -584,25 +576,25 @@ mod tests {
         Ok(())
     }
 
-    fn sql(command: spec::CommandNode) -> spec::Plan {
+    fn command_plan(command: spec::CommandNode) -> spec::Plan {
         spec::Plan::Command(spec::CommandPlan::new(command))
     }
 
-    fn set_native(key: &str, value: &str) -> spec::Plan {
-        sql(spec::CommandNode::SetVariable {
+    fn set_native_plan(key: &str, value: &str) -> spec::Plan {
+        command_plan(spec::CommandNode::SetVariable {
             variable: key.to_string(),
             value: value.to_string(),
         })
     }
 
-    fn reset(key: &str) -> spec::Plan {
-        sql(spec::CommandNode::ResetVariable {
+    fn reset_plan(key: &str) -> spec::Plan {
+        command_plan(spec::CommandNode::ResetVariable {
             variable: Some(key.to_string()),
         })
     }
 
-    fn reset_all() -> spec::Plan {
-        sql(spec::CommandNode::ResetVariable { variable: None })
+    fn reset_all_plan() -> spec::Plan {
+        command_plan(spec::CommandNode::ResetVariable { variable: None })
     }
 
     fn native_value(ctx: &SessionContext, key: &str) -> Option<String> {
@@ -633,15 +625,15 @@ mod tests {
                 (COERCE_INT96, "s"),
                 (METADATA_SIZE_HINT, "8"),
             ] {
-                handle_sql_config(&ctx, &set_native(key, value)).await?;
+                handle_sql_config(&ctx, &set_native_plan(key, value)).await?;
                 assert_eq!(native_value(&ctx, key).as_deref(), Some(value));
             }
             if reset_each_key {
                 for (key, _) in STARTUP_OPTIONS {
-                    handle_sql_config(&ctx, &reset(key)).await?;
+                    handle_sql_config(&ctx, &reset_plan(key)).await?;
                 }
             } else {
-                handle_sql_config(&ctx, &reset_all()).await?;
+                handle_sql_config(&ctx, &reset_all_plan()).await?;
             }
             for (key, value) in STARTUP_OPTIONS {
                 assert_eq!(native_value(&ctx, key).as_deref(), Some(value), "{key}");
@@ -654,7 +646,7 @@ mod tests {
     #[tokio::test]
     async fn test_reset_keeps_the_startup_value_of_an_unchanged_native_option() -> SparkResult<()> {
         let ctx = test_context_with_options(false, &STARTUP_OPTIONS)?;
-        handle_sql_config(&ctx, &reset(COERCE_INT96)).await?;
+        handle_sql_config(&ctx, &reset_plan(COERCE_INT96)).await?;
         assert_eq!(native_value(&ctx, COERCE_INT96).as_deref(), Some("us"));
         Ok(())
     }
@@ -666,14 +658,14 @@ mod tests {
         const BINARY_AS_STRING: &str = DATAFUSION_PARQUET_BINARY_AS_STRING_KEY;
         // DataFusion's default reads binary columns as binary.
         let ctx = test_context(true)?;
-        handle_sql_config(&ctx, &reset(BINARY_AS_STRING)).await?;
+        handle_sql_config(&ctx, &reset_plan(BINARY_AS_STRING)).await?;
         assert!(mirrored_value(&ctx));
-        handle_sql_config(&ctx, &set_native(BINARY_AS_STRING, "false")).await?;
-        handle_sql_config(&ctx, &reset(BINARY_AS_STRING)).await?;
+        handle_sql_config(&ctx, &set_native_plan(BINARY_AS_STRING, "false")).await?;
+        handle_sql_config(&ctx, &reset_plan(BINARY_AS_STRING)).await?;
         assert!(mirrored_value(&ctx));
         set(&ctx, "false")?;
-        handle_sql_config(&ctx, &set_native(BINARY_AS_STRING, "true")).await?;
-        handle_sql_config(&ctx, &reset(BINARY_AS_STRING)).await?;
+        handle_sql_config(&ctx, &set_native_plan(BINARY_AS_STRING, "true")).await?;
+        handle_sql_config(&ctx, &reset_plan(BINARY_AS_STRING)).await?;
         assert!(!mirrored_value(&ctx));
         Ok(())
     }
@@ -693,15 +685,26 @@ mod tests {
             [all, topk, join, aggregate].map(|value: bool| Some(value.to_string()))
         };
         let ctx = test_context_with_options(false, &[(JOIN, "false")])?;
-        handle_sql_config(&ctx, &reset(ALL)).await?;
+        handle_sql_config(&ctx, &reset_plan(ALL)).await?;
         assert_eq!(values(&ctx), flags(true, true, false, true));
-        handle_sql_config(&ctx, &set_native(ALL, "false")).await?;
-        handle_sql_config(&ctx, &reset(TOPK)).await?;
+        handle_sql_config(&ctx, &set_native_plan(ALL, "false")).await?;
+        handle_sql_config(&ctx, &reset_plan(TOPK)).await?;
         assert_eq!(values(&ctx), flags(false, true, false, false));
-        handle_sql_config(&ctx, &reset(ALL)).await?;
+        handle_sql_config(&ctx, &reset_plan(ALL)).await?;
         assert_eq!(values(&ctx), flags(true, true, false, true));
-        handle_sql_config(&ctx, &set_native(ALL, "false")).await?;
-        handle_sql_config(&ctx, &reset_all()).await?;
+        handle_sql_config(&ctx, &set_native_plan(ALL, "false")).await?;
+        handle_sql_config(&ctx, &reset_all_plan()).await?;
+        assert_eq!(values(&ctx), flags(true, true, false, true));
+        // An option that already has the value a RESET sets it to through another key still gets
+        // its startup value back.
+        handle_sql_config(&ctx, &set_native_plan(ALL, "true")).await?;
+        handle_sql_config(&ctx, &reset_plan(ALL)).await?;
+        assert_eq!(values(&ctx), flags(true, true, false, true));
+        handle_sql_config(&ctx, &set_native_plan(ALL, "true")).await?;
+        handle_sql_config(&ctx, &reset_all_plan()).await?;
+        assert_eq!(values(&ctx), flags(true, true, false, true));
+        handle_sql_config(&ctx, &set_native_plan(JOIN, "true")).await?;
+        handle_sql_config(&ctx, &reset_plan(ALL)).await?;
         assert_eq!(values(&ctx), flags(true, true, false, true));
         Ok(())
     }
@@ -715,13 +718,13 @@ mod tests {
             let tasks = ["ms", "s", "ns", "ms", "s", "ns", "ms", "s"].map(|value| {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    handle_sql_config(&ctx, &set_native(COERCE_INT96, value)).await
+                    handle_sql_config(&ctx, &set_native_plan(COERCE_INT96, value)).await
                 })
             });
             for task in tasks {
                 task.await??;
             }
-            handle_sql_config(&ctx, &reset(COERCE_INT96)).await?;
+            handle_sql_config(&ctx, &reset_plan(COERCE_INT96)).await?;
             assert_eq!(native_value(&ctx, COERCE_INT96).as_deref(), Some("us"));
         }
         Ok(())

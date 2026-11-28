@@ -28,13 +28,13 @@ use crate::session::{SparkSession, SparkSessionOptions};
 
 /// The session mutator that makes a server session a Spark session.
 ///
-/// A RESET of a DataFusion option restores the value it has in the configuration this mutator
-/// receives, so a change that a wrapping mutator makes after this one runs is not restored.
-///
 /// An embedder that needs to extend server sessions (for example, to register
 /// a data source or a table function) can wrap this mutator in its own
 /// [`ServerSessionMutator`] and pass the resulting session factory to
 /// [`create_spark_session_manager_with_factory`].
+///
+/// A RESET of a DataFusion option restores the value it has in the configuration this mutator
+/// receives, so a change that a wrapping mutator makes after this one runs is not restored.
 pub struct SparkSessionMutator {
     config: Arc<AppConfig>,
 }
@@ -65,7 +65,7 @@ impl ServerSessionMutator for SparkSessionMutator {
                         self.config.spark.execution_heartbeat_interval_secs,
                     ),
                     parquet_binary_as_string: self.config.parquet.binary_as_string,
-                    native_config: config.options().clone(),
+                    initial_native_config: config.options().clone(),
                 },
             )
             .map_err(|e| internal_datafusion_err!("{e}"))?,

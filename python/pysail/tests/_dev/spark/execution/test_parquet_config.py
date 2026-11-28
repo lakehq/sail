@@ -115,6 +115,9 @@ def test_lake_int96_timestamps_use_microseconds(remote, tmp_path, table_format, 
             spark = sessions.create()
             for statement in statements:
                 spark.sql(statement).collect()
+            # A plain RESET sets the session time zone back to the system one, so the expected
+            # timestamps need UTC again, as the session factory sets it.
+            spark.conf.set("spark.sql.session.timeZone", "UTC")
             query = (
                 spark.read.format(table_format)
                 .option("metadataAsDataRead", str(metadata_as_data).lower())

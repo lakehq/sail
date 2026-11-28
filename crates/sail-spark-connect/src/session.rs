@@ -30,7 +30,7 @@ pub(crate) struct SparkSessionOptions {
     /// `spark.sql.parquet.binaryAsString` is not set in the session.
     pub parquet_binary_as_string: bool,
     /// The DataFusion options the session starts with, which a RESET of a native option restores.
-    pub native_config: Arc<ConfigOptions>,
+    pub initial_native_config: Arc<ConfigOptions>,
 }
 
 /// A Spark session extension to the DataFusion [`SessionContext`].
