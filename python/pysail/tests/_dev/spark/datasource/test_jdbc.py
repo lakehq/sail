@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Integration tests for the JDBC data source using testcontainers.
 
 A PostgreSQL container is started once per session and torn down at the end.
@@ -9,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from testcontainers.postgres import PostgresContainer
+from testcontainers.community.postgres import PostgresContainer
 
 pytestmark = [
     pytest.mark.integration,
@@ -82,7 +84,7 @@ def register_jdbc(spark):
 def test_basic_format_read(spark, jdbc_opts):
     df = spark.read.format("jdbc").option("dbtable", "users").options(**jdbc_opts).load()
     rows = df.collect()
-    assert len(rows) == 15  # noqa: PLR2004
+    assert len(rows) == 15
     col_names = {f.name for f in df.schema.fields}
     assert "id" in col_names
     assert "name" in col_names
@@ -96,7 +98,7 @@ def test_basic_format_read(spark, jdbc_opts):
 def test_jdbc_shorthand(spark, jdbc_url):
     df = spark.read.jdbc(jdbc_url, "users", properties={"user": _PG_USER, "password": _PG_PASSWORD})
     rows = df.collect()
-    assert len(rows) == 15  # noqa: PLR2004
+    assert len(rows) == 15
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +127,7 @@ def test_query_option(spark, jdbc_opts):
 def test_schema_qualified_dbtable(spark, jdbc_opts):
     df = spark.read.format("jdbc").option("dbtable", "analytics.events").options(**jdbc_opts).load()
     rows = df.collect()
-    assert len(rows) == 4  # noqa: PLR2004
+    assert len(rows) == 4
 
 
 # ---------------------------------------------------------------------------
@@ -233,9 +235,9 @@ def test_null_values_handling(spark, jdbc_opts):
     assert len(null_ages) >= 1
 
     non_null = df.filter("age IS NOT NULL").collect()
-    assert len(non_null) == 14  # noqa: PLR2004
+    assert len(non_null) == 14
 
-    assert len(null_ages) + len(non_null) == 15  # noqa: PLR2004
+    assert len(null_ages) + len(non_null) == 15
 
 
 # ---------------------------------------------------------------------------
@@ -256,8 +258,8 @@ def test_empty_table(spark, jdbc_opts):
 
 def test_large_dataset(spark, jdbc_opts):
     df = spark.read.format("jdbc").option("dbtable", "large_table").options(**jdbc_opts).load()
-    assert df.count() == 10000  # noqa: PLR2004
-    assert df.filter("id > 5000").count() == 5000  # noqa: PLR2004
+    assert df.count() == 10000
+    assert df.filter("id > 5000").count() == 5000
 
 
 # ---------------------------------------------------------------------------
@@ -282,11 +284,11 @@ def test_data_types(spark, jdbc_opts):
     df = spark.read.format("jdbc").option("dbtable", "data_types_test").options(**jdbc_opts).load()
     row = df.filter("id = 1").collect()[0]
 
-    assert row.col_smallint == 100  # noqa: PLR2004
-    assert row.col_integer == 10000  # noqa: PLR2004
-    assert row.col_bigint == 1000000000  # noqa: PLR2004
-    assert abs(row.col_real - 3.14) < 0.01  # noqa: PLR2004
-    assert abs(row.col_double - 2.718281828) < 0.0001  # noqa: PLR2004
+    assert row.col_smallint == 100
+    assert row.col_integer == 10000
+    assert row.col_bigint == 1000000000
+    assert abs(row.col_real - 3.14) < 0.01
+    assert abs(row.col_double - 2.718281828) < 0.0001
     assert row.col_text == "Sample text"
     assert row.col_varchar == "Sample varchar"
     assert row.col_boolean is True
@@ -338,13 +340,13 @@ def test_complex_filters(spark, jdbc_opts):
     df = spark.read.format("jdbc").option("dbtable", "users").options(**jdbc_opts).load()
 
     result = df.filter("age = 30 OR age = 35").collect()
-    assert len(result) >= 2  # noqa: PLR2004
+    assert len(result) >= 2
 
     result = df.filter("age IN (25, 30, 35)").collect()
-    assert len(result) >= 3  # noqa: PLR2004
+    assert len(result) >= 3
 
     result = df.filter("email LIKE '%example.com'").collect()
-    assert len(result) > 10  # noqa: PLR2004
+    assert len(result) > 10
 
     result = df.filter("NOT (age > 35)").collect()
     assert len(result) > 0
@@ -366,7 +368,7 @@ def test_partition_with_nulls(spark, jdbc_opts):
         .options(**jdbc_opts)
         .load()
     )
-    assert df.count() == 15  # noqa: PLR2004
+    assert df.count() == 15
     assert df.filter("age IS NULL").count() >= 1
 
 
@@ -379,7 +381,7 @@ def test_sql_injection_filter_value(spark, jdbc_opts):
     from pyspark.sql.functions import col
 
     orders_before = spark.read.format("jdbc").option("dbtable", "orders").options(**jdbc_opts).load().count()
-    assert orders_before == 8  # noqa: PLR2004
+    assert orders_before == 8
 
     injection_payload = "'; DROP TABLE orders; --"
     users_df = spark.read.format("jdbc").option("dbtable", "users").options(**jdbc_opts).load()
@@ -387,7 +389,7 @@ def test_sql_injection_filter_value(spark, jdbc_opts):
     assert len(result) == 0
 
     orders_after = spark.read.format("jdbc").option("dbtable", "orders").options(**jdbc_opts).load().count()
-    assert orders_after == 8  # noqa: PLR2004
+    assert orders_after == 8
 
 
 # ---------------------------------------------------------------------------
@@ -398,7 +400,7 @@ def test_sql_injection_filter_value(spark, jdbc_opts):
 def test_special_chars_table(spark, jdbc_opts):
     df = spark.read.format("jdbc").option("dbtable", "special_chars").options(**jdbc_opts).load()
     rows = df.collect()
-    assert len(rows) == 5  # noqa: PLR2004
+    assert len(rows) == 5
     names = {r.name for r in rows}
     assert "Normal Name" in names
     assert "O'Reilly" in names
@@ -413,22 +415,48 @@ def test_special_chars_table(spark, jdbc_opts):
 
 
 def test_lower_bound_gt_upper_bound(spark, jdbc_opts):
-    with pytest.raises(Exception, match=r"lowerbound|lowerBound"):
+    with pytest.raises(Exception, match=r"lower bound of partitioning column is larger than the upper bound"):
         spark.read.format("jdbc").option("dbtable", "users").option("partitionColumn", "id").option(
             "lowerBound", "100"
         ).option("upperBound", "10").option("numPartitions", "2").options(**jdbc_opts).load().collect()
 
 
 # ---------------------------------------------------------------------------
-# lowerBound == upperBound raises ValueError
+# lowerBound == upperBound reads a single partition
 # ---------------------------------------------------------------------------
 
 
 def test_lower_bound_eq_upper_bound(spark, jdbc_opts):
-    with pytest.raises(Exception, match=r"lowerbound|lowerBound"):
-        spark.read.format("jdbc").option("dbtable", "users").option("partitionColumn", "id").option(
-            "lowerBound", "10"
-        ).option("upperBound", "10").option("numPartitions", "2").options(**jdbc_opts).load().collect()
+    df = (
+        spark.read.format("jdbc")
+        .option("dbtable", "users")
+        .option("partitionColumn", "id")
+        .option("lowerBound", "10")
+        .option("upperBound", "10")
+        .option("numPartitions", "2")
+        .options(**jdbc_opts)
+        .load()
+    )
+    assert df.count() == 15
+
+
+# ---------------------------------------------------------------------------
+# numPartitions=1 with partitioning options reads a single partition
+# ---------------------------------------------------------------------------
+
+
+def test_num_partitions_one_with_bounds(spark, jdbc_opts):
+    df = (
+        spark.read.format("jdbc")
+        .option("dbtable", "users")
+        .option("partitionColumn", "id")
+        .option("lowerBound", "1")
+        .option("upperBound", "15")
+        .option("numPartitions", "1")
+        .options(**jdbc_opts)
+        .load()
+    )
+    assert df.count() == 15
 
 
 # ---------------------------------------------------------------------------
@@ -461,7 +489,7 @@ def test_empty_dbtable(spark, jdbc_opts):
 def test_boolean_filter_pushdown(spark, jdbc_opts):
     df = spark.read.format("jdbc").option("dbtable", "users").options(**jdbc_opts).load().filter("active = true")
     rows = df.collect()
-    assert len(rows) == 12  # noqa: PLR2004
+    assert len(rows) == 12
     assert all(r.active for r in rows)
 
 
@@ -649,3 +677,124 @@ def test_quote_identifier_unit():
     assert _quote_identifier("my col") == '"my col"'
     assert _quote_identifier('col"name') == '"col""name"'
     assert _quote_identifier("") == '""'
+
+
+def _partition_reader(*, num_partitions, lower_bound, upper_bound):
+    from pysail.spark.datasource.jdbc import JdbcDataSourceReader
+
+    return JdbcDataSourceReader(
+        conn_str="postgresql://localhost:5432/db",
+        dbtable="t",
+        query=None,
+        num_partitions=num_partitions,
+        partition_column="id",
+        lower_bound=lower_bound,
+        upper_bound=upper_bound,
+        push_down_predicate=True,
+    )
+
+
+def _partition_queries(*, num_partitions, lower_bound, upper_bound):
+    reader = _partition_reader(
+        num_partitions=num_partitions,
+        lower_bound=lower_bound,
+        upper_bound=upper_bound,
+    )
+    return [p.query for p in reader.partitions()]
+
+
+def test_partitions_equal_bounds_unit():
+    assert _partition_queries(num_partitions=40, lower_bound=7, upper_bound=7) == ["SELECT * FROM t"]
+
+
+def test_partitions_pushed_filter_equal_bounds_unit():
+    from pyspark.sql.datasource import EqualTo
+
+    reader = _partition_reader(num_partitions=40, lower_bound=7, upper_bound=7)
+    assert list(reader.pushFilters([EqualTo(("name",), "x")])) == []
+    assert [p.query for p in reader.partitions()] == ["SELECT * FROM t WHERE \"name\" = 'x'"]
+
+
+def test_partitions_num_partitions_one_unit():
+    assert _partition_queries(num_partitions=1, lower_bound=1, upper_bound=100) == ["SELECT * FROM t"]
+
+
+def test_partitions_num_partitions_zero_unit():
+    assert _partition_queries(num_partitions=0, lower_bound=1, upper_bound=100) == ["SELECT * FROM t"]
+
+
+def test_partitions_negative_bounds_unit():
+    assert _partition_queries(num_partitions=4, lower_bound=-100, upper_bound=100) == [
+        'SELECT * FROM t WHERE ("id" < -50 OR "id" IS NULL)',
+        'SELECT * FROM t WHERE "id" >= -50 AND "id" < 0',
+        'SELECT * FROM t WHERE "id" >= 0 AND "id" < 50',
+        'SELECT * FROM t WHERE "id" >= 50',
+    ]
+
+
+def test_partitions_capped_by_bound_range_unit(caplog):
+    assert _partition_queries(num_partitions=10, lower_bound=0, upper_bound=3) == [
+        'SELECT * FROM t WHERE ("id" < 1 OR "id" IS NULL)',
+        'SELECT * FROM t WHERE "id" >= 1 AND "id" < 2',
+        'SELECT * FROM t WHERE "id" >= 2',
+    ]
+    assert "Updated number of partitions: 3" in caplog.text
+
+
+def test_partitions_capped_to_one_unit(caplog):
+    assert _partition_queries(num_partitions=10, lower_bound=0, upper_bound=1) == ["SELECT * FROM t"]
+    assert "Updated number of partitions: 1" in caplog.text
+
+
+def test_partitions_exact_stride_unit(caplog):
+    assert _partition_queries(num_partitions=4, lower_bound=0, upper_bound=4) == [
+        'SELECT * FROM t WHERE ("id" < 1 OR "id" IS NULL)',
+        'SELECT * FROM t WHERE "id" >= 1 AND "id" < 2',
+        'SELECT * FROM t WHERE "id" >= 2 AND "id" < 3',
+        'SELECT * FROM t WHERE "id" >= 3',
+    ]
+    assert "Updated number of partitions" not in caplog.text
+
+
+def test_partitions_range_stride_unit():
+    assert _partition_queries(num_partitions=4, lower_bound=1, upper_bound=100) == [
+        'SELECT * FROM t WHERE ("id" < 25 OR "id" IS NULL)',
+        'SELECT * FROM t WHERE "id" >= 25 AND "id" < 50',
+        'SELECT * FROM t WHERE "id" >= 50 AND "id" < 75',
+        'SELECT * FROM t WHERE "id" >= 75',
+    ]
+
+
+@pytest.mark.parametrize(
+    ("num_partitions", "lower_bound", "upper_bound"),
+    [("40", "7", "7"), ("1", "1", "100"), ("1", "100", "1")],
+)
+def test_resolve_options_single_partition_bounds_unit(num_partitions, lower_bound, upper_bound):
+    from pysail.spark.datasource.jdbc import JdbcDataSource
+
+    options = {
+        "url": "jdbc:postgresql://localhost:5432/db",
+        "dbtable": "t",
+        "partitionColumn": "id",
+        "lowerBound": lower_bound,
+        "upperBound": upper_bound,
+        "numPartitions": num_partitions,
+    }
+    resolved = JdbcDataSource(options=options)._resolve_options()  # noqa: SLF001
+    assert resolved["lower_bound"] == int(lower_bound)
+    assert resolved["upper_bound"] == int(upper_bound)
+
+
+def test_resolve_options_lower_bound_gt_upper_bound_unit():
+    from pysail.spark.datasource.jdbc import JdbcDataSource
+
+    options = {
+        "url": "jdbc:postgresql://localhost:5432/db",
+        "dbtable": "t",
+        "partitionColumn": "id",
+        "lowerBound": "100",
+        "upperBound": "10",
+        "numPartitions": "2",
+    }
+    with pytest.raises(ValueError, match=r"Lower bound: 100; Upper bound: 10"):
+        JdbcDataSource(options=options)._resolve_options()  # noqa: SLF001

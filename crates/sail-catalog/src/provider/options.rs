@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
@@ -41,6 +43,27 @@ pub struct CreateTableOptions {
     pub is_external: bool,
     #[serde(default)]
     pub is_write_precondition: bool,
+}
+
+pub enum StageTableOptions {
+    Definition(CreateTableOptions),
+    IcebergMigration {
+        definition: CreateTableOptions,
+        source: Box<sail_common_datafusion::catalog::TableKind>,
+        backup: sail_common_datafusion::catalog::MigrationBackup,
+    },
+    ShallowClone {
+        default_location: String,
+        location: Option<String>,
+        mode: CreateTableMode,
+        is_external: bool,
+    },
+}
+
+impl From<CreateTableOptions> for StageTableOptions {
+    fn from(options: CreateTableOptions) -> Self {
+        Self::Definition(options)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -306,4 +329,36 @@ impl From<&AlterTableOptions>
             }
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum PartitionFileFormat {
+    Inherit,
+    Explicit(String),
+    /// Hive text input/output classes without a SerDe to distinguish CSV, JSON, or text.
+    HiveText,
+}
+
+impl PartitionFileFormat {
+    pub fn resolve(&self, table_format: &str) -> String {
+        let format = match self {
+            Self::Explicit(format) => format.as_str(),
+            Self::HiveText if !matches!(table_format, "csv" | "json") => "text",
+            Self::HiveText | Self::Inherit => table_format,
+        };
+        match format {
+            "textfile" => "text".to_string(),
+            format => format.to_string(),
+        }
+    }
+}
+
+/// A registered file-table partition. Values follow the table's partition-column order.
+#[derive(Debug, Clone)]
+pub struct CatalogFilePartition {
+    pub values: Vec<String>,
+    pub location: Option<String>,
+    pub format: PartitionFileFormat,
+    /// Reader options declared in the partition storage descriptor.
+    pub read_options: Vec<(String, String)>,
 }

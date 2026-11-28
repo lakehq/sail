@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::collections::HashMap;
 
 use aws_config::BehaviorVersion;
@@ -5,14 +7,19 @@ use aws_credential_types::Credentials;
 use aws_sdk_glue::Client;
 use aws_sdk_glue::config::Region;
 use aws_sdk_glue::types::{
-    StorageDescriptor, Table, TableInput, ViewDefinitionInput, ViewRepresentationInput,
+    Partition, StorageDescriptor, Table, TableInput, ViewDefinitionInput, ViewRepresentationInput,
 };
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
-use sail_catalog::hive_format::HiveDetectedFormat;
+use sail_catalog::hive_format::{HiveDetectedFormat, HiveStorageFormat};
+use sail_catalog::lakehouse::{
+    LakehouseResolvedTable, RegisteredFileTable, ResolveLakehouseTableRequest,
+    resolve_lakehouse_table_status,
+};
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions,
-    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace,
+    AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
+    CreateTableMetadataRequirement, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
+    DropDatabaseOptions, DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode,
+    Namespace, PartitionFileFormat,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
@@ -136,6 +143,50 @@ impl GlueCatalogProvider {
         })
     }
 
+    async fn fetch_table(&self, database: &Namespace, table: &str) -> CatalogResult<Table> {
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+
+        let result = client
+            .get_table()
+            .set_catalog_id(self.catalog_id())
+            .database_name(&database_name)
+            .name(table)
+            .send()
+            .await;
+
+        match result {
+            Ok(output) => {
+                let tbl = output
+                    .table
+                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?;
+
+                // Reject views - they should be accessed via get_view
+                if matches!(tbl.table_type(), Some(t) if t == "VIRTUAL_VIEW") {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Table,
+                        table.to_string(),
+                    ));
+                }
+
+                Ok(tbl)
+            }
+            Err(sdk_err) => {
+                let service_err = sdk_err.into_service_error();
+                if service_err.is_entity_not_found_exception() {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::Table,
+                        table.to_string(),
+                    ))
+                } else {
+                    Err(CatalogError::External(format!(
+                        "Failed to get table: {service_err}"
+                    )))
+                }
+            }
+        }
+    }
+
     fn table_to_status(
         &self,
         database: &Namespace,
@@ -155,15 +206,7 @@ impl GlueCatalogProvider {
         } else if let Some(provider) = table_provider_format(table.parameters()) {
             provider
         } else {
-            HiveDetectedFormat::detect(
-                storage
-                    .and_then(|sd| sd.serde_info())
-                    .and_then(|si| si.serialization_library()),
-                storage.and_then(|sd| sd.input_format()),
-                storage.and_then(|sd| sd.output_format()),
-            )
-            .as_str()
-            .to_string()
+            hive_storage_format(storage)
         };
 
         // Extract columns from storage descriptor
@@ -405,6 +448,70 @@ impl GlueCatalogProvider {
     }
 }
 
+fn hive_storage_format(storage: Option<&StorageDescriptor>) -> String {
+    HiveDetectedFormat::detect(
+        storage
+            .and_then(|sd| sd.serde_info())
+            .and_then(|si| si.serialization_library()),
+        storage.and_then(|sd| sd.input_format()),
+        storage.and_then(|sd| sd.output_format()),
+    )
+    .as_str()
+    .to_string()
+}
+
+fn csv_read_options(storage: Option<&StorageDescriptor>) -> Vec<(String, String)> {
+    let serde = storage.and_then(|sd| sd.serde_info());
+    let csv_parameters = serde
+        .filter(|serde| {
+            serde
+                .serialization_library()
+                .is_none_or(|s| s == "org.apache.hadoop.hive.serde2.OpenCSVSerde")
+        })
+        .and_then(|serde| serde.parameters());
+    [
+        ("separatorChar", "delimiter"),
+        ("quoteChar", "quote"),
+        ("escapeChar", "escape"),
+    ]
+    .into_iter()
+    .filter_map(|(property, option)| {
+        csv_parameters?
+            .get(property)
+            .map(|value| (option.to_string(), value.clone()))
+    })
+    .collect()
+}
+
+fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
+    let storage = partition.storage_descriptor();
+    let serde = storage
+        .and_then(|sd| sd.serde_info())
+        .and_then(|s| s.serialization_library());
+    let input = storage.and_then(|sd| sd.input_format());
+    let output = storage.and_then(|sd| sd.output_format());
+    let text = HiveStorageFormat::textfile();
+    let format = if serde.is_none() && input.is_none() && output.is_none() {
+        PartitionFileFormat::Inherit
+    } else if serde.is_none()
+        && input.is_none_or(|i| i == text.input_format)
+        && output.is_none_or(|o| o == text.output_format)
+    {
+        PartitionFileFormat::HiveText
+    } else {
+        PartitionFileFormat::Explicit(hive_storage_format(storage))
+    };
+    CatalogFilePartition {
+        read_options: csv_read_options(storage),
+        format,
+        location: partition
+            .storage_descriptor
+            .and_then(|sd| sd.location)
+            .map(sail_catalog::hive_format::file_source_location),
+        values: partition.values.unwrap_or_default(),
+    }
+}
+
 fn table_provider_format(parameters: Option<&HashMap<String, String>>) -> Option<String> {
     let provider = parameters?
         .get(hive::SPARK_DATASOURCE_PROVIDER_KEY)?
@@ -634,48 +741,105 @@ impl CatalogProvider for GlueCatalogProvider {
         }
     }
 
-    async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
+    async fn list_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<CatalogFilePartition>>> {
+        if partition_values.is_empty() {
+            return Ok(None);
+        }
         let client = self.get_client().await?;
-        let database_name = Self::database_name(database)?;
-
-        let result = client
-            .get_table()
+        let database = Self::database_name(database)?;
+        if let Some(values) = partition_values.iter().cloned().collect::<Option<Vec<_>>>() {
+            let response = client
+                .get_partition()
+                .set_catalog_id(self.catalog_id())
+                .database_name(database)
+                .table_name(table)
+                .set_partition_values(Some(values))
+                .send()
+                .await;
+            return match response {
+                Ok(page) => {
+                    let partition = page.partition.ok_or_else(|| {
+                        CatalogError::External("Empty Glue partition response".into())
+                    })?;
+                    Ok(Some(vec![registered_file_partition(partition)]))
+                }
+                Err(error)
+                    if error
+                        .as_service_error()
+                        .is_some_and(|e| e.is_entity_not_found_exception()) =>
+                {
+                    Ok(Some(vec![]))
+                }
+                Err(error) => Err(CatalogError::External(format!(
+                    "Failed to get Glue partition: {error}"
+                ))),
+            };
+        }
+        let mut pages = client
+            .get_partitions()
             .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(table)
-            .send()
-            .await;
-
-        match result {
-            Ok(output) => {
-                let tbl = output
-                    .table()
-                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?;
-
-                // Reject views - they should be accessed via get_view
-                if matches!(tbl.table_type(), Some(t) if t == "VIRTUAL_VIEW") {
-                    return Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
+            .database_name(database)
+            .table_name(table)
+            .exclude_column_schema(true)
+            .into_paginator()
+            .send();
+        let mut partitions = Vec::new();
+        while let Some(page) =
+            pages.next().await.transpose().map_err(|e| {
+                CatalogError::External(format!("Failed to list Glue partitions: {e}"))
+            })?
+        {
+            for partition in page.partitions.unwrap_or_default() {
+                if partition.values().len() != partition_values.len() {
+                    return Err(CatalogError::InvalidArgument(
+                        "Glue partition value count does not match its columns".into(),
                     ));
                 }
-
-                self.table_to_status(database, tbl)
-            }
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to get table: {service_err}"
-                    )))
+                if partition_values
+                    .iter()
+                    .zip(partition.values())
+                    .all(|(key, value)| key.as_ref().is_none_or(|v| v == value))
+                {
+                    partitions.push(registered_file_partition(partition));
                 }
             }
         }
+        Ok(Some(partitions))
+    }
+
+    async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
+        self.table_to_status(database, &self.fetch_table(database, table).await?)
+    }
+
+    async fn get_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
+        let table = self.fetch_table(database, table).await?;
+        let status = self.table_to_status(database, &table)?;
+        let mut resolved = resolve_lakehouse_table_status(
+            self.get_name(),
+            request.catalog_table,
+            &status,
+            request.operation,
+            &self.lakehouse_capabilities(),
+        );
+        if !table.partition_keys().is_empty() && !iceberg::is_iceberg_parameters(table.parameters())
+        {
+            resolved.registered_file_table = Some(RegisteredFileTable {
+                read_options: csv_read_options(table.storage_descriptor()),
+                infer_reader_from_partitions: table_provider_format(table.parameters())
+                    .is_none_or(|provider| HiveStorageFormat::from_format(&provider).is_ok()),
+            });
+        }
+        Ok((status, resolved))
     }
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {

@@ -1,10 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
 use datafusion::functions::core::expr_ext::FieldAccessor;
-use datafusion_common::arrow::datatypes::{DataType, Field};
+use datafusion_common::arrow::datatypes::{DataType, Field, Metadata};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, plan_err,
@@ -23,7 +25,7 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
-use sail_function::scalar::r#struct::struct_function::StructFunction;
+use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::check_constraints::apply_delta_check_constraint_filter;
 
@@ -115,7 +117,7 @@ pub fn align_row_level_value(
         .iter()
         .map(|field| field.name().clone())
         .collect();
-    let rebuilt = ScalarUDF::from(StructFunction::new(field_names)).call(child_values);
+    let rebuilt = ScalarUDF::from(StructFromFields::new(field_names)).call(child_values);
     let rebuilt = cast(rebuilt, target_type.clone());
     when(
         value.is_null(),
@@ -353,7 +355,7 @@ impl RowLevelWriteNode {
             output: CommandOutput::Count,
             schema: Arc::new(DFSchema::from_unqualified_fields(
                 vec![Field::new("count", DataType::Int64, true)].into(),
-                Default::default(),
+                Metadata::new(),
             )?),
         })
     }

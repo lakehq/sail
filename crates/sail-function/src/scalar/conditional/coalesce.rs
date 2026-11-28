@@ -1,4 +1,5 @@
-// [CREDIT]: https://github.com/apache/datafusion/blob/90b55e38b5de8e74a17e24bf7ea7259cbcdab022/datafusion/functions/src/core/coalesce.rs
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/90b55e38b5de8e74a17e24bf7ea7259cbcdab022/datafusion/functions/src/core/coalesce.rs
 
 use std::sync::Arc;
 
@@ -371,13 +372,10 @@ mod tests {
 
         for name in [UUID_EXTENSION_NAME, "other.extension", "parquet.variant"] {
             let typed = Arc::new(
-                Field::new("typed", DataType::FixedSizeBinary(16), true).with_metadata(
-                    [
-                        (EXTENSION_TYPE_NAME_KEY.into(), name.into()),
-                        (EXTENSION_TYPE_METADATA_KEY.into(), String::new()),
-                    ]
-                    .into(),
-                ),
+                Field::new("typed", DataType::FixedSizeBinary(16), true).with_metadata([
+                    (EXTENSION_TYPE_NAME_KEY.to_owned(), name.to_owned()),
+                    (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
+                ]),
             );
             let fixed = Arc::new(Field::new("fixed", DataType::FixedSizeBinary(16), true));
             for fields in [

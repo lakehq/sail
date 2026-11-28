@@ -1,21 +1,7 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
-
-// [CREDIT]: https://raw.githubusercontent.com/apache/iceberg-rust/dc349284a4204c1a56af47fb3177ace6f9e899a0/crates/iceberg/src/spec/manifest/mod.rs
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileNotice: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements. See the NOTICE file distributed with this work for additional information regarding copyright ownership.
+// SPDX-FileComment: Credit: https://github.com/apache/iceberg-rust/blob/dc349284a4204c1a56af47fb3177ace6f9e899a0/crates/iceberg/src/spec/manifest/mod.rs
+// SPDX-FileAttributionText: Notice: https://github.com/apache/iceberg-rust/blob/dc349284a4204c1a56af47fb3177ace6f9e899a0/NOTICE
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -460,7 +446,7 @@ pub fn write_data_files_to_avro<W: std::io::Write>(
     partition_type: &StructType,
     version: FormatVersion,
 ) -> Result<usize, String> {
-    let (declared_schema, encoding_schema) = schema::data_file_schemas(partition_type, version);
+    let (declared_schema, encoding_schema) = schema::data_file_schemas(partition_type, version)?;
     let mut avro_writer = create_avro_writer(&encoding_schema, Vec::new())
         .map_err(|error| format!("Avro writer creation error: {error}"))?;
 
@@ -628,11 +614,29 @@ mod tests {
     use apache_avro::{Writer as AvroWriter, to_value};
     use serde_json::{Value as JsonValue, json};
 
-    use super::{read_data_files_from_avro, rewrite_partition_schema};
+    use super::{read_data_files_from_avro, rewrite_partition_schema, write_data_files_to_avro};
     use crate::spec::types::{NestedField, PrimitiveType, StructType, Type};
     use crate::spec::{
         DataContentType, DataFile, DataFileFormat, FormatVersion, Literal, PrimitiveLiteral, Schema,
     };
+
+    #[test]
+    fn data_file_writer_rejects_zero_decimal_precision() {
+        let partition_type = StructType::new(vec![Arc::new(NestedField::optional(
+            1000,
+            "p",
+            Type::Primitive(PrimitiveType::Decimal {
+                precision: 0,
+                scale: 0,
+            }),
+        ))]);
+        let mut output = Vec::new();
+        assert_eq!(
+            write_data_files_to_avro(&mut output, [], &partition_type, FormatVersion::V2),
+            Err("Avro decimal precision must be positive".to_string())
+        );
+        assert!(output.is_empty());
+    }
 
     #[test]
     fn test_rewrite_partition_schema_preserves_external_record_layout() {
@@ -759,7 +763,7 @@ mod tests {
             Type::Primitive(PrimitiveType::Long),
         ))]);
         let (_, encoding_schema) =
-            super::schema::data_file_schemas(&partition_type, FormatVersion::V2);
+            super::schema::data_file_schemas(&partition_type, FormatVersion::V2)?;
         let mut schema =
             serde_json::to_value(&encoding_schema).map_err(|error| error.to_string())?;
         let partition = super::find_avro_field_type(&mut schema, 102).ok_or("missing partition")?;
@@ -854,7 +858,7 @@ mod tests {
             content_size_in_bytes: None,
         };
         let (legacy_schema, _) =
-            super::schema::data_file_schemas(&partition_type, FormatVersion::V2);
+            super::schema::data_file_schemas(&partition_type, FormatVersion::V2)?;
         let mut null_partition_file = data_file.clone();
         null_partition_file.partition = vec![None, None];
         let null_value = to_value(super::_serde::DataFileSerde::from_data_file(

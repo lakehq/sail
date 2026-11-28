@@ -1,14 +1,4 @@
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
 
@@ -38,10 +28,11 @@ pub(crate) const REMOVED_EQUALITY_DELETES: &str = "removed-equality-deletes";
 pub(crate) const TOTAL_EQUALITY_DELETES: &str = "total-equality-deletes";
 pub(crate) const ADDED_DVS: &str = "added-dvs";
 pub(crate) const REMOVED_DVS: &str = "removed-dvs";
+pub(crate) const REMOVED_FILES_SIZE: &str = "removed-files-size";
 pub(crate) const TOTAL_FILES_SIZE: &str = "total-files-size";
 
 /// Summary fields maintained by Sail rather than by individual writes.
-pub(crate) const RESERVED_SNAPSHOT_PROPERTIES: [&str; 24] = [
+pub(crate) const RESERVED_SNAPSHOT_PROPERTIES: [&str; 25] = [
     OPERATION,
     REPLACE_PARTITIONS,
     ADDED_DATA_FILES,
@@ -65,6 +56,7 @@ pub(crate) const RESERVED_SNAPSHOT_PROPERTIES: [&str; 24] = [
     TOTAL_EQUALITY_DELETES,
     ADDED_DVS,
     REMOVED_DVS,
+    REMOVED_FILES_SIZE,
     TOTAL_FILES_SIZE,
 ];
 

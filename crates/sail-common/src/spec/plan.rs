@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -321,6 +323,10 @@ pub enum CommandNode {
     SetCurrentDatabase {
         database: ObjectName,
     },
+    /// Sets the current catalog and database for a name whose first part may be a catalog.
+    SetCurrentNamespace {
+        name: ObjectName,
+    },
     ListDatabases {
         qualifier: Option<ObjectName>,
         pattern: Option<String>,
@@ -381,6 +387,12 @@ pub enum CommandNode {
     },
     CreateTable {
         table: ObjectName,
+        #[serde(flatten)]
+        definition: TableDefinition,
+    },
+    CloneTable {
+        table: ObjectName,
+        source: ObjectName,
         #[serde(flatten)]
         definition: TableDefinition,
     },

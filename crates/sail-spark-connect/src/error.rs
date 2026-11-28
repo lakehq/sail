@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::collections::HashMap;
 use std::num::ParseIntError;
 use std::str::ParseBoolError;
@@ -470,6 +472,7 @@ impl From<CommonErrorCause> for SparkThrowable {
             }
             CommonErrorCause::ArrowCast(x) => cast_error_to_throwable(x),
             CommonErrorCause::Schema(x)
+            | CommonErrorCause::CommitRequiresReplanning(x)
             | CommonErrorCause::Plan(x)
             | CommonErrorCause::Configuration(x) => SparkThrowable::AnalysisException(x),
             CommonErrorCause::Execution(x) => {
@@ -477,6 +480,8 @@ impl From<CommonErrorCause> for SparkThrowable {
                     SparkThrowable::DateTimeException(x)
                 } else if is_array_index_out_of_bounds_error(&x) {
                     SparkThrowable::ArrayIndexOutOfBoundsException(x)
+                } else if x.starts_with("[NULL_MAP_KEY]") {
+                    SparkThrowable::SparkRuntimeException(x)
                 } else {
                     // TODO: handle situations where a different exception type is more appropriate.
                     SparkThrowable::AnalysisException(x)

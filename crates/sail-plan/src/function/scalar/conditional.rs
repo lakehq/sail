@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, TimeUnit};
@@ -6,10 +8,10 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_function::scalar::conversion::spark_cast_string_to_int32::SparkCastStringToInt32;
-use sail_function::scalar::conversion::spark_to_string::SparkToUtf8;
-use sail_function::scalar::datetime::spark_date::SparkDate;
-use sail_function::scalar::datetime::spark_timestamp::SparkTimestamp;
+use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
+use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::timestamp::Timestamp;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
@@ -113,21 +115,7 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     if left.is_volatile() {
         return Ok(expr_fn::nullif(left, right));
     }
-    let timezone = &function_context.plan_config.session_timezone_label();
-    // TODO: `date_trunc` returns TIMESTAMP_NTZ for a TIMESTAMP_NTZ value, where Spark returns
-    //  TIMESTAMP. Remove this once it does. A value in other units than microseconds is still
-    //  cast after `date_trunc`, which this misses.
-    let (left, left_type) = match &left {
-        expr::Expr::ScalarFunction(function)
-            if function.name() == "date_trunc"
-                && matches!(left_type, DataType::Timestamp(_, None)) =>
-        {
-            let left = cast_to_session_timestamp(left, &left_type, timezone);
-            let left_type = left.get_type(schema)?;
-            (left, left_type)
-        }
-        _ => (left, left_type),
-    };
+    let timezone = &function_context.plan_config.session_timezone;
     // The native function returns the common type of the arguments, which is the type of the
     // first argument here. Unlike a CASE expression, it is always nullable, as in Spark.
     let right_type = right.get_type(schema)?;
@@ -195,7 +183,7 @@ fn coerce_date_timestamp_values(
     } else {
         return Ok(values);
     };
-    let timezone = &function_context.plan_config.session_timezone_label();
+    let timezone = &function_context.plan_config.session_timezone;
     Ok(values
         .into_iter()
         .zip(data_types)
@@ -240,7 +228,10 @@ fn coerce_string_temporal_values(
                     .zip(data_types)
                     .map(|(arg, data_type)| {
                         if is_temporal_type(&data_type) {
-                            ScalarUDF::from(SparkToUtf8::new()).call(vec![arg])
+                            ScalarUDF::from(ToUtf8::new().with_timezone(Some(
+                                function_context.plan_config.session_timezone.clone(),
+                            )))
+                            .call(vec![arg])
                         } else {
                             arg
                         }
@@ -254,7 +245,7 @@ fn coerce_string_temporal_values(
         coerce_timestamp_ntz_values(
             arguments,
             function_context.schema,
-            &function_context.plan_config.session_timezone_label(),
+            &function_context.plan_config.session_timezone,
         )?
     };
     Ok(arguments)
@@ -270,11 +261,11 @@ fn coerce_to_temporal(
     }
     if is_string_type(data_type) {
         match target_type {
-            DataType::Date32 => Ok(ScalarUDF::from(SparkDate::new(false)).call(vec![arg])),
+            DataType::Date32 => Ok(ScalarUDF::from(Date::new(false)).call(vec![arg])),
             // This is only reached when ANSI mode requires a temporal common type.
             DataType::Timestamp(_, timezone) => {
                 Ok(
-                    ScalarUDF::from(SparkTimestamp::try_new(timezone.clone(), true, false)?)
+                    ScalarUDF::from(Timestamp::try_new(timezone.clone(), true, false)?)
                         .call(vec![arg]),
                 )
             }
@@ -354,7 +345,7 @@ fn nullifzero(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             let value = if ansi_mode {
                 cast(arg.clone(), DataType::Int64)
             } else {
-                ScalarUDF::from(SparkCastStringToInt32::new()).call(vec![arg.clone()])
+                ScalarUDF::from(CastStringToInt32::new()).call(vec![arg.clone()])
             };
             value.eq(lit(0_i32))
         }

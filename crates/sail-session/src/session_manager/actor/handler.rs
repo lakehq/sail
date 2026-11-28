@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use chrono::Utc;
 use datafusion::prelude::SessionContext;
 use fastrace::Span;
@@ -165,6 +167,11 @@ impl SessionManagerActor {
                 return ActorAction::Continue;
             }
         };
+        context
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(self.shutdown.clone());
         self.insert_session(
             session_id.clone(),
             ServerSession {

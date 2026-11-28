@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # ruff: noqa: S608
 import pytest
 
@@ -55,7 +57,7 @@ def test_reference_lifecycle_preserves_data_and_history(spark, tmp_path, version
         spark.sql(f"ALTER TABLE {table} REPLACE BRANCH main AS OF VERSION {first}")
         assert [tuple(row) for row in spark.table(table).collect()] == [(1,)]
         spark.sql(f"CALL system.fast_forward('{table}', 'main', 'audit')").collect()
-        assert spark.table(table).count() == 2  # noqa: PLR2004
+        assert spark.table(table).count() == 2
         spark.sql(f"ALTER TABLE {table} DROP BRANCH audit")
         spark.sql(f"ALTER TABLE {table} DROP TAG release")
         dropped = _find_latest_metadata(tmp_path)
@@ -84,7 +86,7 @@ def test_create_branch_on_empty_table(spark, tmp_path, version):
         assert metadata["refs"]["audit"]["snapshot-id"] == metadata["snapshots"][0]["snapshot-id"]
         assert metadata["snapshots"][0]["summary"]["operation"] == "append"
         assert spark.sql(f"SELECT * FROM {table} VERSION AS OF 'audit'").count() == 0
-        if version == 3:  # noqa: PLR2004
+        if version == 3:
             assert metadata["snapshots"][0]["first-row-id"] == 0
             assert metadata["snapshots"][0]["added-rows"] == 0
             assert metadata["next-row-id"] == 0
@@ -188,5 +190,23 @@ def test_references_reject_other_formats(spark, tmp_path, table_format):
         spark.sql(f"CREATE TABLE {table} (id INT) USING {table_format} LOCATION '{tmp_path.as_uri()}'")
         with pytest.raises(Exception, match="require an Iceberg table"):
             spark.sql(f"ALTER TABLE {table} CREATE BRANCH audit")
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("kind", ["BRANCH", "TAG"])
+def test_numeric_reference_name_requires_quotes(spark, tmp_path, kind):
+    table = "numeric_reference"
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        spark.sql(f"ALTER TABLE {table} CREATE {kind} `123`")
+        before = _find_latest_metadata(tmp_path)
+        assert "123" in before["refs"]
+        with pytest.raises(Exception, match=r"expected|syntax"):
+            spark.sql(f"ALTER TABLE {table} DROP {kind} 123").collect()
+        assert _find_latest_metadata(tmp_path) == before
+        spark.sql(f"ALTER TABLE {table} DROP {kind} `123`")
+        assert "123" not in _find_latest_metadata(tmp_path)["refs"]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

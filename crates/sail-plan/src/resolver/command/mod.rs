@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
@@ -77,6 +79,8 @@ impl PlanResolver<'_> {
                     database: database.into(),
                 })
             }
+            CommandNode::SetCurrentNamespace { name } => self
+                .resolve_catalog_command(CatalogCommand::SetCurrentNamespace { name: name.into() }),
             CommandNode::ListDatabases { qualifier, pattern } => {
                 self.resolve_catalog_command(CatalogCommand::ListDatabases {
                     qualifier: qualifier.map(|x| x.into()).unwrap_or_default(),
@@ -167,6 +171,14 @@ impl PlanResolver<'_> {
             }
             CommandNode::CreateTable { table, definition } => {
                 self.resolve_catalog_create_table(table, definition, state)
+                    .await
+            }
+            CommandNode::CloneTable {
+                table,
+                source,
+                definition,
+            } => {
+                self.resolve_catalog_clone_table(table, source, definition)
                     .await
             }
             CommandNode::CreateTableAsSelect {

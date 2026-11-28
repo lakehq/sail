@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for random functions with a seed next to expressions that are planned separately.
 
 The expected values were verified on JVM Spark 4.2.0.
@@ -203,28 +205,16 @@ from pysail.testing.spark.utils.common import is_jvm_spark
             id="correlated-scalar-subquery-computed-key",
         ),
         # An empty scalar subquery is NULL next to a seeded call.
-        # TODO: remove xfail after upgrading to DataFusion 56 (apache/datafusion#24516, #24534)
         pytest.param(
             "SELECT id, rand(42) AS r, s FROM (SELECT id, (SELECT id FROM range(1) WHERE id > 5) AS s "
             "FROM range(0, 3, 1, 1)) ORDER BY id",
             [(0, 0.619189370225301, None), (1, 0.5096018842446481, None), (2, 0.8325259388871524, None)],
-            marks=pytest.mark.xfail(
-                not is_jvm_spark(),
-                strict=True,
-                reason="DataFusion types an empty scalar subquery as non-nullable",
-            ),
             id="empty-scalar-subquery",
         ),
-        # TODO: remove xfail after upgrading to DataFusion 56 (apache/datafusion#24516, #24534)
         pytest.param(
             "SELECT id, rand(42) + s AS r, rand(42) AS q FROM (SELECT id, (SELECT id FROM range(1) WHERE id > 5) AS s "
             "FROM range(0, 3, 1, 1)) ORDER BY id",
             [(0, None, 0.619189370225301), (1, None, 0.5096018842446481), (2, None, 0.8325259388871524)],
-            marks=pytest.mark.xfail(
-                not is_jvm_spark(),
-                strict=True,
-                reason="DataFusion types an empty scalar subquery as non-nullable",
-            ),
             id="empty-scalar-subquery-arithmetic",
         ),
         # An unused seeded column does not drop the input sort that other operators depend on.
@@ -278,7 +268,7 @@ def test_equal_unaliased_expressions_with_unseeded_calls_are_independent(spark):
 def test_unused_seeded_random_column_does_not_keep_the_input_sort(spark):
     query = "SELECT sum({}) AS s FROM (SELECT id, rand(1) AS r FROM (SELECT * FROM range(0, 100, 1, 4) ORDER BY id DESC)) WHERE id > 5"
     df = spark.sql(query.format("id"))
-    assert df.collect()[0].s == 4935  # noqa: PLR2004
+    assert df.collect()[0].s == 4935
     assert "SortExec" not in df._explain_string()  # noqa: SLF001
     # The random values depend on the order of the input when the random column is used.
     assert "SortExec" in spark.sql(query.format("r"))._explain_string()  # noqa: SLF001
@@ -291,7 +281,7 @@ def test_seeded_random_case_with_uncorrelated_exists(spark):
         "FROM range(0, 40000, 1, {partitions}))"
     )
     assert tuple(spark.sql(query.format(partitions=4)).collect()[0]) == (20001, -10119.361678)
-    assert spark.sql(query.format(partitions=1)).collect()[0][0] == 20001  # noqa: PLR2004
+    assert spark.sql(query.format(partitions=1)).collect()[0][0] == 20001
 
 
 @pytest.mark.parametrize(
@@ -420,15 +410,15 @@ def test_seeded_random_with_input_file_name(spark, tmp_path):
     spark.range(0, 12, 1, 2).write.parquet(path)
     df = spark.read.parquet(path)
     files = {row.f for row in df.select(F.input_file_name().alias("f")).collect()}
-    assert len(files) == 2  # noqa: PLR2004
+    assert len(files) == 2
     for c in [
         F.input_file_name(),
         F.when(F.col("id") % 2 == 0, F.rand(42).cast("string")).otherwise(F.input_file_name()),
     ]:
         rows = df.select("id", F.rand(42).alias("r"), c.alias("c")).collect()
         assert {row.c for row in rows if row.id % 2 == 1} <= files
-        assert len({row.r for row in rows}) == 12  # noqa: PLR2004
-    rows = df.where(F.rand(42) < 2).select(F.input_file_name().alias("f")).collect()  # noqa: PLR2004
+        assert len({row.r for row in rows}) == 12
+    rows = df.where(F.rand(42) < 2).select(F.input_file_name().alias("f")).collect()
     assert {row.f for row in rows} == files
 
 
@@ -476,7 +466,7 @@ def _rows_by_partition(df, column):
         F.input_file_name().alias("f"),
         F.monotonically_increasing_id().alias("m"),
     ).collect()
-    assert len({row.f for row in rows}) == 2  # noqa: PLR2004
+    assert len({row.f for row in rows}) == 2
     # The rows of each file are in one partition.
     assert all(len({row.m >> 33 for row in rows if row.f == f}) == 1 for f in {row.f for row in rows})
     partitions = {}
@@ -533,42 +523,24 @@ def test_seeded_random_case_with_pandas_iterator_udf(spark):
     [
         # A seeded call in a `CASE` with boolean results advances its generator only for the
         # rows that evaluate it, also when the condition has a seeded call.
-        # TODO: remove xfail after upgrading to DataFusion 56 (apache/datafusion#25143)
         pytest.param(
             "SELECT count_if(b) AS c, sum(IF(b, id, 0)) AS s FROM (SELECT id, "
             "CASE WHEN rand(42) < 0.5 THEN id % 3 = 0 ELSE rand(7) < 0.5 END AS b FROM range(0, 20000, 1, 1))",
             [(8286, 82652296)],
             id="boolean-case-with-seeded-condition",
-            marks=pytest.mark.xfail(
-                not is_jvm_spark(),
-                reason="DataFusion rewrites boolean CASE with volatile WHEN into AND/OR",
-                strict=True,
-            ),
         ),
-        # TODO: remove xfail after upgrading to DataFusion 56 (apache/datafusion#25143)
         pytest.param(
             "SELECT count_if(b) AS c, sum(IF(b, id, 0)) AS s FROM (SELECT id, "
             "CASE WHEN rand(42) < 0.5 THEN id % 3 = 0 ELSE rand(7) < 0.5 END AS b FROM range(0, 20000, 1, 3))",
             [(8380, 83907453)],
             id="boolean-case-with-seeded-condition-partitions",
-            marks=pytest.mark.xfail(
-                not is_jvm_spark(),
-                reason="DataFusion rewrites boolean CASE with volatile WHEN into AND/OR",
-                strict=True,
-            ),
         ),
-        # TODO: remove xfail after upgrading to DataFusion 56 (apache/datafusion#25143)
         pytest.param(
             "SELECT count_if(b) AS c, sum(IF(b, id, 0)) AS s FROM (SELECT id, "
             "CASE WHEN rand(1) < 0.3 THEN true WHEN rand(2) < 0.5 THEN rand(3) < 0.5 ELSE false END AS b "
             "FROM range(0, 20000, 1, 1))",
             [(9438, 94240347)],
             id="boolean-case-with-seeded-conditions",
-            marks=pytest.mark.xfail(
-                not is_jvm_spark(),
-                reason="DataFusion rewrites boolean CASE with volatile WHEN into AND/OR",
-                strict=True,
-            ),
         ),
         # The right side of an operator whose result is null for a null left side is evaluated
         # only for the rows where the left side is not null.
@@ -643,34 +615,16 @@ def test_seeded_random_in_lazily_evaluated_arguments(spark, query, expected):
 @pytest.mark.parametrize(
     "query",
     [
-        # TODO: remove xfail after upgrading to DataFusion 56 (apache/datafusion#25143)
         pytest.param(
             "SELECT count_if(NOT c) FROM (SELECT CASE WHEN rand() < 0.5 THEN id >= 0 ELSE id >= 0 END AS c "
             "FROM range(0, 10000, 1, 2))",
-            marks=pytest.mark.xfail(
-                not is_jvm_spark(),
-                reason="DataFusion rewrites boolean CASE with volatile WHEN into AND/OR",
-                strict=True,
-            ),
         ),
-        # TODO: remove xfail after upgrading to DataFusion 56 (apache/datafusion#25143)
         pytest.param(
             "SELECT count(*) FROM range(0, 10000, 1, 2) WHERE NOT (CASE WHEN rand() < 0.5 THEN id >= 0 ELSE id >= 0 END)",
-            marks=pytest.mark.xfail(
-                not is_jvm_spark(),
-                reason="DataFusion rewrites boolean CASE with volatile WHEN into AND/OR",
-                strict=True,
-            ),
         ),
-        # TODO: remove xfail after upgrading to DataFusion 56 (apache/datafusion#25143)
         pytest.param(
             "SELECT count_if(NOT c) FROM (SELECT CASE WHEN rand() < 0.3 THEN id >= 0 WHEN rand() < 0.5 THEN id >= 0 "
             "ELSE id >= 0 END AS c FROM range(0, 10000, 1, 2))",
-            marks=pytest.mark.xfail(
-                not is_jvm_spark(),
-                reason="DataFusion rewrites boolean CASE with volatile WHEN into AND/OR",
-                strict=True,
-            ),
         ),
     ],
 )
@@ -710,4 +664,4 @@ def test_seeded_column_reuse_preserves_timestamp_types(spark, session_timezone, 
         FROM range(0, 3, 1, 1)"""  # noqa: S608
     )
     assert [field.dataType.simpleString() for field in df.schema] == ["timestamp_ntz", "timestamp"]
-    assert len(df.collect()) == 3  # noqa: PLR2004
+    assert len(df.collect()) == 3

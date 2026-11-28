@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import json
@@ -29,10 +31,6 @@ if TYPE_CHECKING:
 # `max` from file statistics leaves out NaN, which is the largest value in Spark.
 max_statistics_nan_bug = pytest.mark.xfail(
     not is_jvm_spark(), reason="Known Sail bug: `max` from file statistics leaves out NaN", strict=True
-)
-# File statistics may record `-0.0` as the minimum of `0.0` values.
-min_statistics_zero_bug = pytest.mark.xfail(
-    not is_jvm_spark(), reason="Known Sail bug: a zero `min` from file statistics may be `-0.0`", strict=True
 )
 
 
@@ -102,13 +100,11 @@ def test_float_extrema_include_nan(spark, tmp_path: Path, data_type, metadata_as
     ]:
         [row] = frame.selectExpr(*expressions).collect()
         assert math.isnan(row.maximum)
-        assert row.minimum == -2.0  # noqa: PLR2004
+        assert row.minimum == -2.0
 
 
 @pytest.mark.parametrize("data_type", ["DOUBLE", "FLOAT"])
-@pytest.mark.parametrize(
-    "metadata_as_data", [pytest.param(False, marks=min_statistics_zero_bug), True], ids=["driver", "metadata"]
-)
+@pytest.mark.parametrize("metadata_as_data", [False, True], ids=["driver", "metadata"])
 def test_float_minimum_of_zeros_is_positive_zero(spark, tmp_path: Path, data_type, metadata_as_data):
     # File statistics may record `-0.0` as the minimum of `0.0` values.
     table_path = tmp_path / "delta_float_zero"
@@ -225,4 +221,4 @@ def test_count_distinct_of_nan_values_read_back(spark, tmp_path: Path, data_type
     for f in (0, 1):
         source.where(f"f = {f}").coalesce(1).write.format("delta").mode("append").save(str(table_path))
     [row] = spark.read.format("delta").load(str(table_path)).selectExpr("count(DISTINCT x) AS n").collect()
-    assert row.n == 2  # noqa: PLR2004
+    assert row.n == 2

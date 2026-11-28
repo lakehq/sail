@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 @function(lambda)
 Feature: map_filter with lambda
 
@@ -308,8 +310,6 @@ Feature: map_filter with lambda
         | result   |
         | {b -> 1} |
 
-    # Shared Boolean CASE evaluation can evaluate division in a skipped branch.
-    @sail-bug
     Scenario: A Boolean CASE predicate skips division for zero-valued entries
       When query
         """

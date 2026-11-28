@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -99,7 +101,7 @@ def test_rewrite_data_files_uses_workers_and_coordinator_commit(
         before = spark.sql(
             f"SELECT file_path, file_size_in_bytes FROM {table_name}.files ORDER BY file_path"  # noqa: S608
         ).collect()
-        assert len(before) == 8  # noqa: PLR2004
+        assert len(before) == 8
         target_file_size = sum(row.file_size_in_bytes for row in before)
         group_size = files_per_group * max(row.file_size_in_bytes for row in before)
         assert group_size < (files_per_group + 1) * min(row.file_size_in_bytes for row in before)
@@ -197,7 +199,7 @@ def test_rewrite_groups_preserve_transformed_partitions(local_cluster_spark, tmp
         after = spark.table(f"{table_name}.files").collect()
         assert len(after) == partition_count
         assert len({tuple(row.partition) for row in after}) == partition_count
-        assert all(row.record_count == 2 for row in after)  # noqa: PLR2004
+        assert all(row.record_count == 2 for row in after)
         assert spark.table(f"{table_name}.files").select().count() == partition_count
         assert len(spark.table(f"{table_name}.files").where("record_count = 2").limit(1).collect()) == 1
     finally:
@@ -239,7 +241,7 @@ def test_explicit_procedure_catalog_owns_unqualified_target(multi_catalog_spark,
             spark.sql(f"INSERT INTO {catalog}.default.{table_name} VALUES ({identifier})")  # noqa: S608
 
     ancestors = spark.sql(f"CALL second.system.ancestors_of(table => 'default.{table_name}')").collect()
-    assert len(ancestors) == 2  # noqa: PLR2004
+    assert len(ancestors) == 2
 
     with pytest.raises(
         Exception,
@@ -275,7 +277,7 @@ def test_iceberg_snapshot_procedures(spark, tmp_path):
             f"SELECT snapshot_id FROM {table_name}.snapshots ORDER BY committed_at, snapshot_id"  # noqa: S608
         ).collect()
         snapshot_ids = [row.snapshot_id for row in snapshots]
-        assert len(snapshot_ids) == 3  # noqa: PLR2004
+        assert len(snapshot_ids) == 3
 
         ancestors = spark.sql(f"CALL SyStEm.AnCeStOrS_Of(table => '{table_name}')").collect()
         assert [row.snapshot_id for row in ancestors] == list(reversed(snapshot_ids))
@@ -339,11 +341,11 @@ def test_iceberg_snapshot_procedures(spark, tmp_path):
         assert current_from_ref.current_snapshot_id == snapshot_ids[2]
         assert [row.id for row in spark.table(table_name).orderBy("id").collect()] == [1, 2, 3]
 
-        with pytest.raises(
-            Exception,
-            match="Iceberg system procedure 'expire_snapshots' is recognized but not implemented",
-        ):
-            spark.sql(f"CALL system.expire_snapshots('{table_name}')").collect()
+        # The fixed 2024 timestamps are outside the default retention window. All refs
+        # now point to the tip; older manifest lists expire, but append data stays live.
+        assert tuple(spark.sql(f"CALL system.expire_snapshots('{table_name}')").first()) == (0, 0, 0, 0, 2, 0)
+        assert [row.snapshot_id for row in spark.table(f"{table_name}.snapshots").collect()] == snapshot_ids[-1:]
+        assert [row.id for row in spark.table(table_name).orderBy("id").collect()] == [1, 2, 3]
 
         with pytest.raises(Exception, match="Exactly one of snapshot_id or ref"):
             spark.sql(
@@ -543,3 +545,100 @@ def test_metadata_qualifiers_distinguish_catalogs(catalog_resolution_spark, tmp_
     finally:
         for table in tables:
             spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_procedures_on_table_without_snapshots(spark, tmp_path):
+    table = "empty_maintenance"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+    try:
+        before = _latest_metadata_file(tmp_path)
+        with pytest.raises(Exception, match="Cannot find snapshot: -1"):
+            spark.sql(f"CALL system.ancestors_of('{table}')").collect()
+        assert spark.sql(f"CALL system.rewrite_data_files('{table}')").collect() == [(0, 0, 0, 0, 0)]
+        assert spark.sql(f"CALL system.rewrite_manifests('{table}')").collect() == [(0, 0)]
+        assert _latest_metadata_file(tmp_path) == before
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rewrite_branch_name_is_case_sensitive(spark, tmp_path):
+    table = "rewrite_branch_name"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+    try:
+        for value in range(2):
+            spark.sql(f"INSERT INTO {table} VALUES ({value})")  # noqa: S608
+        before = _latest_metadata_file(tmp_path)
+        with pytest.raises(Exception, match="branch"):
+            spark.sql(
+                f"CALL system.rewrite_data_files(table => '{table}', branch => 'MAIN', "
+                "options => map('rewrite-all', 'true'))"
+            ).collect()
+        assert _latest_metadata_file(tmp_path) == before
+        assert spark.table(table).orderBy("id").collect() == [(0,), (1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rollback_timestamp_keeps_nearest_ancestor_on_tie(spark, tmp_path):
+    table = "rollback_timestamp_tie"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+    try:
+        for value in range(3):
+            spark.sql(f"INSERT INTO {table} VALUES ({value})")  # noqa: S608
+
+        def set_times(metadata):
+            for snapshot, entry, seconds in zip(
+                metadata["snapshots"], metadata["snapshot-log"], [1, 1, 3], strict=True
+            ):
+                snapshot["timestamp-ms"] = entry["timestamp-ms"] = seconds * 1000
+
+        _edit_latest_metadata(tmp_path, set_times)
+        snapshots = _read_latest_metadata(tmp_path)["snapshots"]
+        result = spark.sql(f"CALL system.rollback_to_timestamp('{table}', timestamp_millis(2000))").first()
+        assert tuple(result) == (snapshots[2]["snapshot-id"], snapshots[1]["snapshot-id"])
+        assert spark.table(table).orderBy("id").collect() == [(0,), (1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestAncestorsOfProcedure.java#L85-L130
+def test_snapshot_procedures_on_diverged_history(spark, tmp_path):
+    table = "diverged_history"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+    try:
+        for value in (1, 2, 3):
+            spark.sql(f"INSERT INTO {table} VALUES ({value})")  # noqa: S608
+        first, second, third = [s["snapshot-id"] for s in _read_latest_metadata(tmp_path)["snapshots"]]
+        spark.sql(f"CALL system.rollback_to_snapshot('{table}', {second})").collect()
+        spark.sql(f"INSERT INTO {table} VALUES (4)")  # noqa: S608
+        metadata = _read_latest_metadata(tmp_path)
+        fourth = metadata["current-snapshot-id"]
+        timestamps = {s["snapshot-id"]: s["timestamp-ms"] for s in metadata["snapshots"]}
+        for head in [third, fourth]:
+            rows = spark.sql(f"CALL system.ancestors_of(snapshot_id => {head}, table => '{table}')").collect()
+            assert rows == [(sid, timestamps[sid]) for sid in (head, second, first)]
+        spark.sql(f"ALTER TABLE {table} CREATE TAG old_head AS OF VERSION {third}")
+        result = spark.sql(f"CALL system.fast_forward('{table}', 'audit', 'old_head')").collect()
+        assert result == [("audit", None, third)]
+        before = _latest_metadata_file(tmp_path)
+        with pytest.raises(Exception, match="ancestor"):
+            spark.sql(f"CALL system.fast_forward('{table}', 'main', 'audit')").collect()
+        with pytest.raises(Exception, match="ancestor"):
+            spark.sql(f"CALL system.rollback_to_snapshot('{table}', {third})").collect()
+        assert _latest_metadata_file(tmp_path) == before
+        assert spark.table(table).orderBy("id").collect() == [(1,), (2,), (4,)]
+        result = spark.sql(f"CALL system.set_current_snapshot(table => '{table}', ref => 'audit')").collect()
+        assert result == [(fourth, third)]
+        assert spark.table(table).orderBy("id").collect() == [(1,), (2,), (3,)]
+        result = spark.sql(f"CALL system.rollback_to_snapshot('{table}', {second})").first()
+        assert tuple(result) == (third, second)
+        refs = _read_latest_metadata(tmp_path)["refs"]
+        assert refs["audit"]["snapshot-id"] == refs["old_head"]["snapshot-id"] == third
+        for call in (
+            f"rollback_to_timestamp('{table}', timestamp_millis({timestamps[second] + 100}))",
+            f"rollback_to_snapshot('{table}', {second})",
+        ):
+            assert tuple(spark.sql(f"CALL system.{call}").first()) == (second, second)
+        assert spark.table(table).orderBy("id").collect() == [(1,), (2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

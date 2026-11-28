@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 Feature: TIMESTAMP_NTZ and TIMESTAMP values in the session time zone
   Spark casts TIMESTAMP_NTZ to TIMESTAMP in the session time zone, which it accepts in the spellings of
   `java.time.ZoneId`, in grouping sets, window keys, `timestampdiff`, `nvl2` and `nullif`.
@@ -147,8 +149,6 @@ Feature: TIMESTAMP_NTZ and TIMESTAMP values in the session time zone
       | s                   | n         |
       | 2024-01-01 10:00:00 | timestamp |
 
-  # Sail labels values in a session time zone that is an offset with seconds with UTC. These values
-  # do not depend on the offset.
   Scenario: TIMESTAMP values in the session time zone +05:30:45
     Given config spark.sql.session.timeZone = +05:30:45
     When query

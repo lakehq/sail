@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 syntax = "proto3";
 
 package sail.plan;
@@ -81,7 +83,21 @@ message ExtendedPhysicalPlanNode {
     DeltaOptimizeRewriteExecNode delta_optimize_rewrite = 66;
     SeededRandomExecNode seeded_random = 67;
     IdentityGenerateExecNode identity_generate = 68;
+    TailExecNode tail = 69;
+    IcebergImportedExecNode iceberg_imported = 70;
+    bytes unsupported_iceberg_row_scan_schema = 71;
+    RangePartitionSampleExecNode range_partition_sample = 72;
+    RangePartitionResampleExecNode range_partition_resample = 73;
+    RangeSplitPointsExecNode range_split_points = 74;
+    RangeChannelExecNode range_channel = 75;
+    RangeResampleExecNode range_resample = 76;
+    RangeResampleDecisionExecNode range_resample_decision = 77;
+    HivePartitionWriteExecNode hive_partition_write = 78;
   }
+}
+
+message HivePartitionWriteExecNode {
+  bytes input = 1;
 }
 
 message IdentityGenerateExecNode {
@@ -154,18 +170,20 @@ enum StructFieldMatching {
   STRUCT_FIELD_MATCHING_NAME = 0;
   STRUCT_FIELD_MATCHING_PHYSICAL_NAME = 1;
   STRUCT_FIELD_MATCHING_FIELD_ID = 2;
+  STRUCT_FIELD_MATCHING_CASE_INSENSITIVE_NAME = 3;
 }
 
-enum SchemaEvolutionTimezoneMode {
-  SCHEMA_EVOLUTION_TIMEZONE_MODE_STRICT = 0;
-  SCHEMA_EVOLUTION_TIMEZONE_MODE_RELAXED = 1;
+enum SchemaEvolutionCastMode {
+  SCHEMA_EVOLUTION_CAST_MODE_STRICT = 0;
+  SCHEMA_EVOLUTION_CAST_MODE_RELAXED_TIMEZONE = 1;
+  SCHEMA_EVOLUTION_CAST_MODE_PARQUET = 2;
 }
 
 message CastColumnExprNode {
   bytes input_schema = 1;
   bytes target_schema = 2;
   StructFieldMatching struct_field_matching = 3;
-  SchemaEvolutionTimezoneMode timezone_mode = 4;
+  SchemaEvolutionCastMode cast_mode = 4;
 }
 
 message LambdaExprNode {
@@ -196,10 +214,19 @@ message HigherOrderUdf {
     SparkTransformValuesUdf transform_values = 11;
     SparkTransformKeysUdf transform_keys = 12;
     CoalesceLazyUdf coalesce_lazy = 13;
+    SparkMapZipWithUdf map_zip_with = 14;
+    SparkArrayZipWithUdf zip_with = 15;
   }
 }
 
 message CoalesceLazyUdf {}
+
+message SparkMapZipWithUdf {
+  bool ansi_mode = 1;
+  string session_timezone = 2;
+}
+
+message SparkArrayZipWithUdf {}
 
 message SparkArrayAggregateUdf {
   bool element_first = 1;
@@ -219,6 +246,7 @@ message SparkTransformValuesUdf {}
 
 message SparkTransformKeysUdf {
   bool last_value_wins = 1;
+  bool preserve_duplicates = 2;
 }
 
 message SparkArrayFilterUdf {
@@ -298,6 +326,9 @@ message ExtendedScalarUdf {
     UuidCastUdf uuid_cast = 41;
     SparkIntervalUdf spark_interval = 42;
     SparkSchemaOfXmlUdf spark_schema_of_xml = 43;
+    SparkToJsonUdf spark_to_json = 44;
+    SparkToJsonUdf variant_to_json = 45;
+    SparkFloatToDecimalUdf spark_float_to_decimal = 46;
   }
 }
 
@@ -382,6 +413,10 @@ message XpathTypedUdf {
   string name = 1;
 }
 
+message SparkToJsonUdf {
+  string session_timezone = 1;
+}
+
 message SparkToXmlUdf {
   string session_timezone = 1;
 }
@@ -402,6 +437,12 @@ message SparkSequenceUdf {
 
 message SparkToStringUdf {
   optional string timezone = 1;
+}
+
+message SparkFloatToDecimalUdf {
+  uint32 precision = 1;
+  int32 scale = 2;
+  bool null_on_overflow = 3;
 }
 
 message SparkDateFormatUdf {
@@ -449,6 +490,7 @@ message SparkDateUdf {
 
 message SparkVariantGetUdf {
   bool safe = 1;
+  optional string timezone = 2;
 }
 
 message SparkCeilUdf {
@@ -752,6 +794,11 @@ message SystemTableExecNode {
   optional uint64 fetch = 4;
 }
 
+message TailExecNode {
+  bytes input = 1;
+  uint64 fetch = 2;
+}
+
 message SchemaPivotExecNode {
   bytes input = 1;
   repeated string names = 2;
@@ -803,7 +850,7 @@ message ParquetExecNode {
   optional bytes predicate = 3;
   bytes output_partitioning = 4;
   StructFieldMatching struct_field_matching = 5;
-  SchemaEvolutionTimezoneMode timezone_mode = 6;
+  SchemaEvolutionCastMode cast_mode = 6;
   repeated bytes virtual_columns = 7;
 }
 
@@ -860,12 +907,14 @@ message PartitionedTopKExecNode {
   uint64 partition_prefix_len = 2;
   uint64 fetch = 3;
   PartitionedTopKWindowFnKind window_fn_kind = 4;
+  optional bytes ranking_field = 5;
 }
 
 enum PartitionedTopKWindowFnKind {
   PARTITIONED_TOP_K_WINDOW_FN_KIND_UNSPECIFIED = 0;
   PARTITIONED_TOP_K_WINDOW_FN_KIND_ROW_NUMBER = 1;
   PARTITIONED_TOP_K_WINDOW_FN_KIND_RANK = 2;
+  PARTITIONED_TOP_K_WINDOW_FN_KIND_DENSE_RANK = 3;
 }
 
 message AppendMode {}
@@ -907,6 +956,7 @@ message DeltaCommitContext {
   optional DeltaSnapshotContext base_snapshot = 1;
   repeated string identity_columns_to_track = 2;
   optional uint64 identity_writer_partitions = 3;
+  optional string transaction_json = 4;
 }
 
 message DeltaWriteContext {
@@ -1081,6 +1131,46 @@ message SeededRandomColumn {
 enum PartitionSeed {
   PARTITION_SEED_OFFSET = 0;
   PARTITION_SEED_JAVA_RANDOM = 1;
+}
+
+message RangePartitionSampleExecNode {
+  bytes input = 1;
+  uint64 sample_size = 2;
+}
+
+message RangePartitionResampleExecNode {
+  bytes input = 1;
+  double fraction = 2;
+  repeated uint64 partitions = 3;
+}
+
+message RangeSampleOptions {
+  repeated SortOptions sort_options = 1;
+  uint64 num_partitions = 2;
+  double sample_size = 3;
+  uint64 partition_sample_size = 4;
+}
+
+message RangeSplitPointsExecNode {
+  bytes sample = 1;
+  bytes resample = 2;
+  RangeSampleOptions options = 3;
+}
+
+message RangeResampleDecisionExecNode {
+  bytes sample = 1;
+  RangeSampleOptions options = 2;
+}
+
+message RangeResampleExecNode {
+  bytes input = 1;
+  bytes decisions = 2;
+}
+
+message RangeChannelExecNode {
+  bytes input = 1;
+  bytes split_points = 2;
+  LexOrdering ordering = 3;
 }
 
 message CoalesceExecNode {
@@ -1412,4 +1502,9 @@ message DeltaOptimizeGroupAssignment {
 message SparkSchemaOfXmlUdf {
   bool case_sensitive = 1;
   bool timestamp_ntz = 2;
+}
+
+message IcebergImportedExecNode {
+  bytes base_config = 1;
+  string format = 2;
 }

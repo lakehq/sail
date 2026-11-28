@@ -1,4 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
 import re
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
@@ -72,6 +75,54 @@ def test_cast_correlation_keeps_aliased_window_partition_keys(spark, cast_below_
 
 
 @pytest.mark.spark(version=">=4", reason="Uses DataFrame.scalar")
+def test_double_to_decimal_correlation_groups_by_the_rounded_key(spark):
+    previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    try:
+        outer = spark.sql("SELECT CAST(k AS DECIMAL(10,2)) AS k FROM VALUES (0.14), (0.15), (0.16) AS o(k)").alias("o")
+        inner = spark.sql("SELECT * FROM VALUES (0.141D), (0.144D), (0.145D), (0.149D) AS i(d)").alias("i")
+        matching = inner.where(F.col("i.d").cast("decimal(10,2)") == F.col("o.k").outer())
+        result = outer.select("k", matching.select(F.count("*")).scalar().alias("n")).orderBy("k")
+        assert [tuple(row) for row in result.collect()] == [
+            (Decimal("0.14"), 2),
+            (Decimal("0.15"), 2),
+            (Decimal("0.16"), 0),
+        ]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
+
+
+@pytest.mark.spark(version=">=4", reason="Uses DataFrame.scalar")
+@pytest.mark.parametrize("cast_below_window", [True, False])
+def test_double_to_decimal_correlation_keeps_aliased_window_partition_keys(spark, cast_below_window):
+    previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    try:
+        outer = spark.sql(
+            "SELECT CAST(k AS DECIMAL(10,2)) AS k, g FROM VALUES (0.14, 10), (0.14, 20), (0.15, 10), (0.16, 10) AS o(k, g)"
+        ).alias("o")
+        inner = spark.sql(
+            "SELECT * FROM VALUES (0.141D, 10, 1), (0.144D, 10, 2), (0.141D, 20, 3), (0.144D, 20, 4), (0.145D, 10, 5)"
+            " AS i(d, g, v)"
+        ).alias("i")
+        matching = inner.where(F.col("i.g") == F.col("o.g").outer())
+        if cast_below_window:
+            matching = matching.where(F.col("i.d").cast("decimal(10,2)") == F.col("o.k").outer())
+        matching = matching.alias("a").withColumn("w", F.row_number().over(Window.orderBy("v")))
+        if not cast_below_window:
+            matching = matching.where(F.col("a.d").cast("decimal(10,2)") == F.col("o.k").outer())
+        result = outer.select("k", "g", matching.select(F.max("w")).scalar().alias("n")).orderBy("k", "g")
+        assert [tuple(row) for row in result.collect()] == [
+            (Decimal("0.14"), 10, 2),
+            (Decimal("0.14"), 20, 2),
+            (Decimal("0.15"), 10, 1 if cast_below_window else 3),
+            (Decimal("0.16"), 10, None),
+        ]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
+
+
+@pytest.mark.spark(version=">=4", reason="Uses DataFrame.scalar")
 def test_cast_correlation_keeps_shared_dataframe_aliases_distinct(spark):
     source = spark.sql("SELECT * FROM VALUES ('0', 1), ('00', 2), ('1', 3) AS t(k, v)")
     outer = source.select(F.col("k").cast("long").alias("id")).alias("o")
@@ -99,7 +150,7 @@ def test_cast_correlation_evaluates_keys_after_row_elimination(spark, boundary, 
         elif boundary == "replaced_semi":
             matching = matching.select(F.lit("unrelated").alias("k"), "v").alias("a")
         if boundary in ("filter", "filtered_generator"):
-            matching = matching.alias("a").where(F.col("v") < 9)  # noqa: PLR2004
+            matching = matching.alias("a").where(F.col("v") < 9)
             if boundary == "filtered_generator":
                 matching = matching.select("k", F.explode(F.array("v", F.col("v") + 1)).alias("x"))
         else:
@@ -192,7 +243,7 @@ def test_cast_correlation_preserves_grouping_mask_width_and_capacity(spark, widt
     inner_rows = ", ".join("(" + ", ".join([k, *([str(d)] * (width - 1)), str(v)]) + ")" for k, v, d in keys)
     outer_rows = ", ".join("(" + ", ".join([identifier, k, *(["1"] * (width - 1))]) + ")" for identifier, k in outers)
     predicates.extend(f"i.g{i} = o.a{i}" for i in range(1, width))
-    if key_count == 2:  # noqa: PLR2004
+    if key_count == 2:
         predicates.append(second_key)
     # Every visible column belongs to every grouping set, so GROUPING is zero.
     # Duplicate sets and private keys widen the backend's internal grouping ID,
@@ -744,7 +795,7 @@ def test_floating_window_keys_share_completed_volatile_values(spark, correlated,
         F.lit("1").alias("tag"),
         F.col("id").alias("seq"),
         F.when((F.col("id") % 7) == 0, F.lit(None).cast("double"))
-        .when(F.expr("pmod(xxhash64(uuid()), 1000)") < 500, F.lit(float("nan")))  # noqa: PLR2004
+        .when(F.expr("pmod(xxhash64(uuid()), 1000)") < 500, F.lit(float("nan")))
         .otherwise(F.lit(-0.0))
         .alias("p"),
         F.expr("CAST(pmod(xxhash64(uuid()), 1000) AS DOUBLE) / 1000.0").alias("r"),
@@ -771,8 +822,8 @@ def test_floating_window_keys_share_completed_volatile_values(spark, correlated,
             rows = spark.sql(
                 f"SELECT seq, p, r, row_number() OVER ({window}) AS w FROM scalar_window_volatile_keys"  # noqa: S608
             ).collect()
-            assert len(rows) == 64  # noqa: PLR2004
-            assert len({row.seq for row in rows}) == 64  # noqa: PLR2004
+            assert len(rows) == 64
+            assert len({row.seq for row in rows}) == 64
             groups = {}
             for row in rows:
                 key = None if row.p is None else ("NaN" if math.isnan(row.p) else row.p)
@@ -1173,7 +1224,7 @@ def test_duplicate_grouping_sets_keep_public_grouping_id_literal_reference(spark
           GROUP BY GROUPING SETS ((k), (k), (x2, x1))
         )
     """).collect()[0]
-    assert row.n == 14  # noqa: PLR2004
+    assert row.n == 14
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark rejects this correlated grouping-set shape")
@@ -1477,3 +1528,57 @@ def test_float_string_correlation_normalizes_private_keys_and_preserves_raw_valu
     finally:
         spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
         spark.catalog.dropTempView("scalar_float_string_payloads")
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "SELECT k, (SELECT max(v) FROM i WHERE CAST(i.d AS DECIMAL(10,2)) = o.k AND uuid() <> '') FROM o",
+            [(Decimal("1.50"), 30), (Decimal("2.25"), 20), (Decimal("3.00"), None)],
+        ),
+        (
+            "SELECT k FROM o WHERE k IN"
+            " (SELECT max(CAST(d AS DECIMAL(10,2))) FROM i WHERE CAST(i.d AS DECIMAL(10,2)) = o.k)",
+            [(Decimal("1.50"),), (Decimal("2.25"),)],
+        ),
+        (
+            "SELECT k FROM o WHERE k IN"
+            " (SELECT max(CAST(d AS DECIMAL(10,2))) FROM i WHERE CAST(i.d AS DECIMAL(10,2)) = o.k GROUP BY i.g)",
+            [(Decimal("1.50"),), (Decimal("2.25"),)],
+        ),
+        (
+            "SELECT k FROM o WHERE EXISTS"
+            " (SELECT count(*) FROM i WHERE CAST(i.d AS DECIMAL(10,2)) = o.k HAVING count(*) > 1)",
+            [(Decimal("1.50"),)],
+        ),
+    ],
+    ids=["scalar_with_volatile_filter", "in_aggregate", "in_grouped_aggregate", "exists_having"],
+)
+def test_double_to_decimal_correlation_key_that_is_not_lifted(spark, query, expected):
+    previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    try:
+        spark.sql(
+            "SELECT * FROM VALUES (1.5D, 1, 10), (2.25D, 1, 20), (1.5D, 2, 30) AS i(d, g, v)"
+        ).createOrReplaceTempView("i")
+        spark.sql(
+            "SELECT CAST(k AS DECIMAL(10,2)) AS k FROM VALUES (1.50), (2.25), (3.00) AS o(k)"
+        ).createOrReplaceTempView("o")
+        assert sorted(tuple(row) for row in spark.sql(query).collect()) == expected
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
+        spark.catalog.dropTempView("i")
+        spark.catalog.dropTempView("o")
+
+
+def test_count_over_volatile_window_input_always_has_a_value(spark):
+    outer_rows = ", ".join(f"({i})" for i in range(48))
+    rows = spark.sql(f"""
+        SELECT (SELECT count(c) FROM (
+            SELECT count(*) OVER (PARTITION BY g) AS c FROM VALUES (0), (1) AS i(g)
+            WHERE i.g = o.x % 2 + CAST(pmod(xxhash64(uuid()), 2) AS INT)
+        )) AS n FROM VALUES {outer_rows} AS o(x)
+    """).collect()  # noqa: S608
+    assert len(rows) == 48
+    assert all(row.n in (0, 1, 2) for row in rows)

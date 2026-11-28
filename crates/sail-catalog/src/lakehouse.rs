@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use sail_common_datafusion::catalog::delta::{
     DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, unity_table_id_value,
 };
@@ -29,6 +31,7 @@ pub enum LakehouseCapability {
     DeltaRatifiedCommits,
     IcebergRestCommit,
     IcebergRestScanPlanning,
+    IcebergImportRegistration,
     VersionedCatalogReferences,
     CrossFormatMetadata,
     GovernancePolicies,
@@ -42,8 +45,18 @@ pub struct ResolveLakehouseTableRequest {
     pub options: Vec<(String, String)>,
 }
 
+/// Storage defaults for a table whose file partitions are registered in the catalog.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct RegisteredFileTable {
+    pub read_options: Vec<(String, String)>,
+    /// The catalog identifies a file table even when its table-level reader is unavailable.
+    pub infer_reader_from_partitions: bool,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct LakehouseResolvedTable {
+    #[serde(default)]
+    pub registered_file_table: Option<RegisteredFileTable>,
     pub status: LakehouseStatusHints,
     pub execution: LakehouseExecutionContext,
     pub runtime: Option<LakehouseRuntimeAccess>,
@@ -221,6 +234,7 @@ pub fn resolve_lakehouse_table_status(
         scan,
     );
     LakehouseResolvedTable {
+        registered_file_table: None,
         status: LakehouseStatusHints {
             lifecycle,
             format,
@@ -296,6 +310,7 @@ pub fn plan_lakehouse_create_from_requirement(
 
     LakehouseCreatePlan {
         table: LakehouseResolvedTable {
+            registered_file_table: None,
             status: LakehouseStatusHints {
                 lifecycle,
                 format,

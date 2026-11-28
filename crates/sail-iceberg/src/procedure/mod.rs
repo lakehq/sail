@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Iceberg system procedures.
 
 use std::sync::Arc;
@@ -13,9 +15,13 @@ use sail_common_datafusion::lakeprocedure::{
     LakeProcedurePlanningTarget, LakeProcedureProvider, LakeProcedureResolution,
 };
 
+mod add_files;
 mod arguments;
 mod descriptor;
+mod expire_snapshots;
+mod import_schema;
 mod logical;
+pub(crate) mod migration;
 mod rewrite_data_files;
 mod rewrite_manifests;
 pub(crate) mod snapshot;
@@ -90,6 +96,14 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     LakeProcedureAccess::MetadataCommit => None,
                 }
             }
+            LakeProcedurePlanningTarget::Catalog { .. }
+                if matches!(
+                    procedure_type,
+                    IcebergProcedureType::Migrate | IcebergProcedureType::Snapshot
+                ) =>
+            {
+                None
+            }
             LakeProcedurePlanningTarget::Catalog { .. } => {
                 return plan_err!("Iceberg system procedures require a table target");
             }
@@ -122,11 +136,35 @@ pub(crate) async fn execute_iceberg_procedure(
         );
     };
     match procedure_type {
+        IcebergProcedureType::AddFiles => {
+            let operation = add_files::AddFiles::from_invocation(&invocation)?;
+            commit_snapshot_operation(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                operation,
+                invocation.procedure.schema(),
+            )
+            .await
+        }
         IcebergProcedureType::AncestorsOf => {
             let metadata =
                 load_current_metadata(ctx, &table_url, table_properties, lakehouse_table.as_ref())
                     .await?;
             ancestors_output(&metadata, &invocation)
+        }
+        IcebergProcedureType::ExpireSnapshots => {
+            let operation = expire_snapshots::ExpireSnapshots::from_invocation(&invocation)?;
+            commit_snapshot_operation(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                operation,
+                invocation.procedure.schema(),
+            )
+            .await
         }
         IcebergProcedureType::RewriteManifests => {
             let operation = rewrite_manifests::RewriteManifests::from_invocation(&invocation)?;
@@ -219,7 +257,7 @@ mod tests {
         ));
         assert!(matches!(
             source.resolve_procedure(&namespace, "expire_snapshots"),
-            LakeProcedureResolution::Unsupported { .. }
+            LakeProcedureResolution::Supported(_)
         ));
         assert_eq!(
             source.resolve_procedure(&namespace, "not_an_iceberg_procedure"),
@@ -289,6 +327,10 @@ mod tests {
                 "set_current_snapshot",
                 "rewrite_data_files",
                 "rewrite_manifests",
+                "expire_snapshots",
+                "migrate",
+                "snapshot",
+                "add_files",
                 "ancestors_of",
                 "fast_forward",
             ]

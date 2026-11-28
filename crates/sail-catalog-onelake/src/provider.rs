@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -15,8 +17,8 @@ use sail_catalog::provider::{
     Namespace,
 };
 use sail_catalog_iceberg::{
-    IcebergRestCatalogOptions, IcebergRestCatalogProvider, REST_CATALOG_PROP_PREFIX,
-    REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE,
+    IcebergRestCatalogOptions, IcebergRestCatalogProvider, REST_CATALOG_PROP_URI,
+    REST_CATALOG_PROP_WAREHOUSE,
 };
 use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableKind, TableStatus};
@@ -87,7 +89,6 @@ impl OneLakeCatalogProvider {
                         default_catalog: catalog_name,
                         uri,
                         credentials,
-                        quote_object_name: false,
                     },
                 )?)
             }
@@ -95,15 +96,15 @@ impl OneLakeCatalogProvider {
                 let uri = ONE_LAKE_ICEBERG_ENDPOINT.to_string();
                 let mut properties = HashMap::new();
                 properties.insert(REST_CATALOG_PROP_URI.to_string(), uri);
-                properties.insert(REST_CATALOG_PROP_WAREHOUSE.to_string(), item_path.clone());
-                properties.insert(REST_CATALOG_PROP_PREFIX.to_string(), item_path);
+                properties.insert(REST_CATALOG_PROP_WAREHOUSE.to_string(), item_path);
                 Arc::new(IcebergRestCatalogProvider::new(
                     name.clone(),
                     IcebergRestCatalogOptions {
                         credentials,
                         properties,
+                        sigv4: None,
                     },
-                ))
+                )?)
             }
         };
 
@@ -282,15 +283,17 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.lakehouse_capabilities()
     }
 
-    async fn resolve_lakehouse_table(
+    async fn get_lakehouse_table(
         &self,
         database: &Namespace,
         table: &str,
         request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<LakehouseResolvedTable> {
-        self.inner
-            .resolve_lakehouse_table(database, table, request)
-            .await
+    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
+        let (status, resolved) = self
+            .inner
+            .get_lakehouse_table(database, table, request)
+            .await?;
+        Ok((self.normalize_table_status(status), resolved))
     }
 
     async fn plan_lakehouse_create(

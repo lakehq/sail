@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use datafusion::physical_plan::Metric;
 use datafusion::physical_plan::metrics::{Label, MetricValue};
 use sail_common::telemetry::KeyValue;
@@ -106,6 +108,8 @@ impl MetricEmitter for DefaultMetricEmitter {
                     )
                     .emit();
             }
+            // DataFusion derives this ratio from the partition row counts already emitted above.
+            MetricValue::Ratio { name, .. } if name == "output_rows_skew" => {}
             // Peak-memory metrics are handled only by emitters that recognize both the physical
             // operator and the DataFusion metric name.
             MetricValue::PeakMemoryUsage { .. }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 pub mod array;
 pub mod collection;
 pub mod conditional;
@@ -17,10 +19,12 @@ pub mod mixed_numeric;
 pub mod multi_expr;
 pub mod normalize_float_keys;
 pub mod predicate;
+pub mod spark_order_key;
 pub mod string;
 pub mod r#struct;
 pub mod table_input;
 pub mod url;
+mod utils;
 pub mod variant;
 pub mod vector;
 pub mod xml;

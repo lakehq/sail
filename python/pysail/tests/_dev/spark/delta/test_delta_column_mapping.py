@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import json
@@ -10,6 +12,8 @@ import pytest
 from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql.types import IntegerType, StructField, StructType
+
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -142,12 +146,12 @@ def test_create_table_with_column_mapping_name(spark, tmp_path: Path):
     assert protocol is not None, "protocol action not found in first commit"
     assert metadata is not None, "metadata action not found in first commit"
 
-    assert protocol.get("minReaderVersion", 0) >= 2  # noqa: PLR2004
-    assert protocol.get("minWriterVersion", 0) >= 5  # noqa: PLR2004
+    assert protocol.get("minReaderVersion", 0) >= 2
+    assert protocol.get("minWriterVersion", 0) >= 5
     config = metadata.get("configuration", {})
     assert config.get("delta.columnMapping.mode") == "name"
     assert "delta.columnMapping.maxColumnId" in config
-    assert int(config["delta.columnMapping.maxColumnId"]) >= 2  # noqa: PLR2004
+    assert int(config["delta.columnMapping.maxColumnId"]) >= 2
 
 
 def test_explicit_stats_columns_follow_nested_physical_names(spark, tmp_path: Path):
@@ -243,12 +247,12 @@ def test_create_and_append_with_column_mapping_id(spark, tmp_path: Path):
 
     assert protocol is not None, "protocol action not found in first commit"
     assert metadata is not None, "metadata action not found in first commit"
-    assert protocol.get("minReaderVersion", 0) >= 2  # noqa: PLR2004
-    assert protocol.get("minWriterVersion", 0) >= 5  # noqa: PLR2004
+    assert protocol.get("minReaderVersion", 0) >= 2
+    assert protocol.get("minWriterVersion", 0) >= 5
     config = metadata.get("configuration", {})
     assert config.get("delta.columnMapping.mode") == "id"
     assert "delta.columnMapping.maxColumnId" in config
-    assert int(config["delta.columnMapping.maxColumnId"]) >= 2  # noqa: PLR2004
+    assert int(config["delta.columnMapping.maxColumnId"]) >= 2
 
 
 @pytest.mark.parametrize("mapping_mode", ["name", "id"])
@@ -475,7 +479,7 @@ def test_add_new_array_struct_field(spark, tmp_path: Path):
     rows = [r.asDict(recursive=True) for r in out]
     assert rows[0]["id"] == 1
     assert rows[0]["items"] is None
-    assert rows[1]["id"] == 2  # noqa: PLR2004
+    assert rows[1]["id"] == 2
     assert isinstance(rows[1]["items"], list)
     assert len(rows[1]["items"]) == 1
     assert rows[1]["items"][0] == {"a": 10}
@@ -845,3 +849,76 @@ def test_nested_resolution_uses_only_the_configured_identity(
     row = spark.read.format("delta").load(str(table_path)).collect()[0]
 
     assert row.details.amount == expected
+
+
+@pytest.mark.parametrize("by_path", [True, False], ids=["path", "catalog"])
+def test_upgrade_existing_table_to_name_mapping(spark, tmp_path, by_path):
+    base = tmp_path / "existing"
+    spark.sql("SELECT 1 AS id, array(named_struct('v', 'old')) AS items").write.format("delta").save(str(base))
+    name = "mapping_upgrade"
+    spark.sql(f"CREATE TABLE {name} USING delta LOCATION '{escape_sql_string_literal(str(base))}'").collect()
+    path = f"delta.`{escape_sql_identifier(str(base))}`"
+    uri = f"delta.`{escape_sql_identifier(base.as_uri())}`"
+    try:
+        target = path if by_path else name
+        spark.sql(f"ALTER TABLE {uri} SET TBLPROPERTIES ('department' = 'accounting')").collect()
+        assert _latest_metadata(base)["configuration"]["department"] == "accounting"
+        spark.sql(f"ALTER TABLE {path} UNSET TBLPROPERTIES ('department')").collect()
+        assert "department" not in _latest_metadata(base)["configuration"]
+        old_files = set(base.rglob("*.parquet"))
+        spark.sql(
+            f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name', "
+            "'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')"
+        ).collect()
+        assert set(base.rglob("*.parquet")) == old_files
+        metadata = _latest_metadata(base)
+        schema = json.loads(metadata["schemaString"])
+        id_field, items = schema["fields"]
+        nested = items["type"]["elementType"]["fields"][0]
+        fields = [id_field, items, nested]
+        assert [f["metadata"]["delta.columnMapping.physicalName"] for f in fields] == ["id", "items", "v"]
+        assert sorted(f["metadata"]["delta.columnMapping.id"] for f in fields) == [1, 2, 3]
+        assert metadata["configuration"]["delta.columnMapping.maxColumnId"] == "3"
+        spark.sql(f"INSERT INTO {name} SELECT 2, array(named_struct('v', 'new'))").collect()
+        for identifier in (name, path):
+            assert spark.sql(f"SELECT id, items[0].v FROM {identifier} ORDER BY id").collect() == [  # noqa: S608
+                (1, "old"),
+                (2, "new"),
+            ]
+        for data_file in _latest_added_parquet_files(base):
+            _assert_parquet_struct_matches_delta(pq.read_schema(data_file), schema)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_reject_id_mapping_upgrade(spark, tmp_path):
+    base = tmp_path / "legacy"
+    spark.range(1).write.format("delta").save(str(base))
+    path = f"delta.`{escape_sql_identifier(str(base))}`"
+    commits = list((base / "_delta_log").glob("*.json"))
+    with pytest.raises(Exception, match="Changing column mapping mode from none to id"):
+        spark.sql(f"ALTER TABLE {path} SET TBLPROPERTIES ('delta.columnMapping.mode' = 'id')").collect()
+    assert list((base / "_delta_log").glob("*.json")) == commits
+
+
+@pytest.mark.parametrize("missing", ["id", "physicalName"])
+def test_reads_reject_incomplete_column_mapping(spark, tmp_path, missing):
+    base = tmp_path / "incomplete"
+    name = "incomplete_mapping"
+    spark.sql("SELECT named_struct('value', 1) AS nested").write.format("delta").option(
+        "delta.columnMapping.mode", "name"
+    ).save(str(base))
+    spark.sql(f"CREATE TABLE {name} USING delta LOCATION '{escape_sql_string_literal(str(base))}'").collect()
+    try:
+        metadata = _latest_metadata(base)
+        schema = json.loads(metadata["schemaString"])
+        del schema["fields"][0]["type"]["fields"][0]["metadata"][f"delta.columnMapping.{missing}"]
+        metadata["schemaString"] = json.dumps(schema)
+        log = base / "_delta_log"
+        version = max(int(file.stem) for file in log.glob("*.json")) + 1
+        (log / f"{version:020}.json").write_text(json.dumps({"metaData": metadata}) + "\n", encoding="utf-8")
+        for identifier in (name, f"delta.`{escape_sql_identifier(str(base))}`"):
+            with pytest.raises(Exception, match=r"Missing .* for mapped Delta field 'value'"):
+                spark.table(identifier).collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()

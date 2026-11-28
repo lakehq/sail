@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::mem;
 use std::sync::Arc;
 
@@ -27,10 +29,6 @@ pub struct PullUpCorrelatedFiltersAbovePartitionSensitiveNodes;
 impl OptimizerRule for PullUpCorrelatedFiltersAbovePartitionSensitiveNodes {
     fn name(&self) -> &str {
         "pull_up_correlated_filters_above_partition_sensitive_nodes"
-    }
-
-    fn supports_rewrite(&self) -> bool {
-        true
     }
 
     fn rewrite(

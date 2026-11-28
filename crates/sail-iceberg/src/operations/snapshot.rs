@@ -1,14 +1,4 @@
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -30,6 +20,23 @@ use crate::spec::{
     TableRequirement, TableUpdate,
 };
 use crate::utils::join_table_uri;
+
+/// Allocate lineage for live data in manifests carried forward from before a v3 upgrade.
+pub(crate) fn assign_parent_row_ids(
+    manifests: &mut [ManifestFile],
+    mut next: i64,
+) -> Result<i64, String> {
+    for manifest in manifests {
+        if manifest.content == ManifestContentType::Data && manifest.first_row_id.is_none() {
+            manifest.first_row_id = Some(next);
+            next = next
+                .checked_add(manifest.added_rows_count.unwrap_or(0))
+                .and_then(|n| n.checked_add(manifest.existing_rows_count.unwrap_or(0)))
+                .ok_or_else(|| "Iceberg row ID overflow".to_string())?;
+        }
+    }
+    Ok(next)
+}
 
 fn active_file_count(manifest: &crate::spec::manifest_list::ManifestFile) -> Option<i64> {
     Some(i64::from(manifest.added_files_count?) + i64::from(manifest.existing_files_count?))
@@ -310,6 +317,7 @@ struct SnapshotChanges {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RewriteStats {
+    removed_bytes: u64,
     parent_live_files: i64,
     parent_live_rows: i64,
     deleted_files: i64,
@@ -318,6 +326,7 @@ struct RewriteStats {
 
 #[derive(Debug, Default)]
 struct RemovedPositionDeletes {
+    removed_bytes: u64,
     equality_delete_files: u64,
     equality_deletes: u64,
     position_delete_files: u64,
@@ -745,6 +754,15 @@ impl<'a> SnapshotProducer<'a> {
                     Self::materialize_inherited_entry(entry.as_ref().clone(), &parent, &mut None)?;
                 entry.data_file.partition_spec_id = parent.partition_spec_id;
                 if removes(&entry.data_file) {
+                    let bytes = match entry.data_file.content_size_in_bytes {
+                        Some(size) => u64::try_from(size)
+                            .map_err(|_| "Invalid Iceberg delete content size")?,
+                        None => entry.data_file.file_size_in_bytes,
+                    };
+                    removed.removed_bytes = removed
+                        .removed_bytes
+                        .checked_add(bytes)
+                        .ok_or("Iceberg removed delete file size overflow")?;
                     let rows = if entry.data_file.content
                         == crate::spec::DataContentType::EqualityDeletes
                     {
@@ -892,6 +910,10 @@ impl<'a> SnapshotProducer<'a> {
                 )?;
                 entry.data_file.partition_spec_id = parent_manifest_file.partition_spec_id;
                 if removed_data_file_paths.contains(&entry.data_file.file_path) {
+                    stats.removed_bytes = stats
+                        .removed_bytes
+                        .checked_add(entry.data_file.file_size_in_bytes)
+                        .ok_or("Iceberg removed data file size overflow")?;
                     stats.deleted_files = stats
                         .deleted_files
                         .checked_add(1)
@@ -1236,6 +1258,16 @@ impl<'a> SnapshotProducer<'a> {
         };
 
         if let Some(stats) = rewrite_stats {
+            let removed_bytes = stats
+                .removed_bytes
+                .checked_add(removed_position_deletes.removed_bytes)
+                .ok_or("Iceberg removed file size overflow")?;
+            if update_kind == SnapshotUpdateKind::RewriteDataFiles && removed_bytes > 0 {
+                summary = summary.with_property(
+                    summary_properties::REMOVED_FILES_SIZE,
+                    removed_bytes.to_string(),
+                );
+            }
             let added_files = i64::try_from(added_data_file_count)
                 .map_err(|_| "Iceberg added data file count exceeds i64".to_string())?;
             let added_rows = i64::try_from(added_records)
@@ -1278,23 +1310,12 @@ impl<'a> SnapshotProducer<'a> {
             .sum();
         let mut row_lineage_next_row_id = self.row_lineage_start_row_id;
         let mut snapshot_added_rows = 0;
-
-        if let Some(next_row_id) = &mut row_lineage_next_row_id {
-            for entry in &mut parent_manifest_entries {
-                if matches!(entry.content, ManifestContentType::Data)
-                    && entry.first_row_id.is_none()
-                {
-                    entry.first_row_id = Some(*next_row_id);
-                    let assigned_rows = entry.added_rows_count.unwrap_or(0)
-                        + entry.existing_rows_count.unwrap_or(0);
-                    *next_row_id += assigned_rows;
-                    snapshot_added_rows += assigned_rows;
-                }
-            }
-        }
-
-        if self.row_lineage_start_row_id.is_some() {
-            snapshot_added_rows += new_added_rows;
+        if let Some(next) = &mut row_lineage_next_row_id {
+            let start = *next;
+            *next = assign_parent_row_ids(&mut parent_manifest_entries, start)?;
+            snapshot_added_rows = (*next - start)
+                .checked_add(new_added_rows)
+                .ok_or_else(|| "Iceberg added rows overflow".to_string())?;
         }
 
         let mut new_manifest_files = Vec::new();

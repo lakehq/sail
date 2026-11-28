@@ -1,4 +1,5 @@
-// [CREDIT]: https://github.com/apache/datafusion/blob/90b55e38b5de8e74a17e24bf7ea7259cbcdab022/datafusion/functions-aggregate/src/min_max.rs
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/90b55e38b5de8e74a17e24bf7ea7259cbcdab022/datafusion/functions-aggregate/src/min_max.rs
 
 //! [`Max`] and [`MaxAccumulator`] accumulator for the `max` function
 //! [`Min`] and [`MinAccumulator`] accumulator for the `min` function
@@ -16,8 +17,8 @@ use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::function::AccumulatorArgs;
 use datafusion_expr::{
-    Accumulator, AggregateUDFImpl, GroupsAccumulator, SetMonotonicity, Signature, StatisticsArgs,
-    Volatility, udaf_default_return_field,
+    Accumulator, AggregateUDFImpl, DistinctHandling, GroupsAccumulator, SetMonotonicity, Signature,
+    StatisticsArgs, Volatility, udaf_default_return_field,
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use datafusion_physical_expr::expressions;
@@ -374,11 +375,10 @@ impl AggregateUDFImpl for Max {
         SetMonotonicity::Increasing
     }
 
-    // TODO: Uncomment after DataFusion 56
-    // fn distinct_handling(&self) -> DistinctHandling {
-    //     // `MAX` is idempotent: duplicates cannot change the maximum.
-    //     DistinctHandling::Insensitive
-    // }
+    fn distinct_handling(&self) -> DistinctHandling {
+        // `MAX` is idempotent: duplicates cannot change the maximum.
+        DistinctHandling::Insensitive
+    }
 }
 
 #[derive(Debug)]
@@ -591,11 +591,10 @@ impl AggregateUDFImpl for Min {
         SetMonotonicity::Decreasing
     }
 
-    // TODO: Uncomment after DataFusion 56
-    // fn distinct_handling(&self) -> DistinctHandling {
-    //     // `MIN` is idempotent: duplicates cannot change the minimum.
-    //     DistinctHandling::Insensitive
-    // }
+    fn distinct_handling(&self) -> DistinctHandling {
+        // `MIN` is idempotent: duplicates cannot change the minimum.
+        DistinctHandling::Insensitive
+    }
 }
 
 #[derive(Debug)]

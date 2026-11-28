@@ -1,14 +1,4 @@
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,7 +28,7 @@ pub(crate) fn unity_struct_field_type_json(
     name: &str,
     data_type: &DataType,
     nullable: bool,
-    metadata: &HashMap<String, String>,
+    metadata: &arrow::datatypes::Metadata,
 ) -> CatalogResult<serde_json::Value> {
     let data_type_json = spark_data_type_json(data_type)?;
     Ok(serde_json::json!({
@@ -59,7 +49,7 @@ fn spark_struct_field_json(field: &Field) -> CatalogResult<serde_json::Value> {
 }
 
 fn spark_field_metadata_json(
-    metadata: &HashMap<String, String>,
+    metadata: &arrow::datatypes::Metadata,
 ) -> CatalogResult<serde_json::Value> {
     let mut out = if let Some(raw) = metadata.get(SPARK_METADATA_JSON_KEY) {
         match serde_json::from_str::<serde_json::Value>(raw) {
