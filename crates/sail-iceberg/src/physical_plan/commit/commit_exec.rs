@@ -520,10 +520,15 @@ impl IcebergCommitExec {
     async fn publish_filesystem_metadata_location(
         context: &Arc<TaskContext>,
         catalog_table: &[String],
+        planned_metadata_location: Option<&str>,
         new_metadata_location: &str,
     ) -> Result<()> {
         IcebergCatalogCommitCoordinator::new(context.as_ref(), catalog_table)
-            .publish_filesystem_metadata_location(new_metadata_location, MAX_COMMIT_RETRIES)
+            .publish_filesystem_metadata_location(
+                planned_metadata_location,
+                new_metadata_location,
+                MAX_COMMIT_RETRIES,
+            )
             .await
     }
 
@@ -989,6 +994,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         Self::publish_filesystem_metadata_location(
                             &context,
                             catalog_table,
+                            catalog_recorded_metadata_location.as_deref(),
                             &new_metadata_location,
                         )
                         .await
@@ -1253,6 +1259,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         Self::publish_filesystem_metadata_location(
                             &context,
                             catalog_table,
+                            catalog_recorded_metadata_location.as_deref(),
                             &new_metadata_location,
                         )
                         .await
@@ -1508,6 +1515,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     Self::publish_filesystem_metadata_location(
                         &context,
                         catalog_table,
+                        catalog_recorded_metadata_location.as_deref(),
                         metadata_location,
                     )
                     .await

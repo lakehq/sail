@@ -285,9 +285,11 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
     /// The versioned metadata file is the commit, and the catalog entry only mirrors its
     /// location. The swap therefore expects the location the entry records now, not the one seen
     /// when the write was planned, and an entry that already records this commit or a newer
-    /// version is left unchanged.
+    /// version is left unchanged. An entry that moved to a location outside the metadata
+    /// directory of this commit no longer describes the written table, so it is a conflict.
     pub(crate) async fn publish_filesystem_metadata_location(
         &self,
+        planned_metadata_location: Option<&str>,
         new_metadata_location: &str,
         max_attempts: usize,
     ) -> Result<()> {
@@ -305,6 +307,18 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 _ => vec![],
             };
             let recorded = metadata_location_from_properties(&properties);
+            if recorded.as_deref() != planned_metadata_location
+                && !recorded.as_deref().is_some_and(|recorded| {
+                    metadata_directory(recorded) == metadata_directory(new_metadata_location)
+                })
+            {
+                return Err(DataFusionError::External(Box::new(CatalogError::Conflict(
+                    format!(
+                        "the catalog entry records metadata location {} instead of a metadata file of the written table",
+                        recorded.as_deref().unwrap_or("<none>")
+                    ),
+                ))));
+            }
             if let Some(recorded) = recorded.as_deref()
                 && (recorded == new_metadata_location
                     || metadata_file_version_from_path(recorded)
@@ -360,6 +374,12 @@ fn metadata_location_update_options(
         ));
     }
     AlterTableOptions::SetTableProperties { properties }
+}
+
+fn metadata_directory(metadata_location: &str) -> Option<&str> {
+    metadata_location
+        .rsplit_once('/')
+        .map(|(directory, _)| directory)
 }
 
 pub(crate) fn is_catalog_conflict(error: &DataFusionError) -> bool {

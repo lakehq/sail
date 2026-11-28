@@ -634,6 +634,35 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
         ))
     };
 
+    let commit = |value: i64| {
+        let session = &session;
+        let lakehouse_table = &lakehouse_table;
+        let f = &f;
+        async move {
+            let file = data_file(&f.context, "old", 1, value).await?;
+            let schema = iceberg_action_schema()?;
+            let actions = datafusion::arrow::compute::concat_batches(
+                &schema,
+                &[
+                    encode_add_data_files(vec![file])?,
+                    encode_commit_meta(CommitMeta {
+                        table_uri: f.url.to_string(),
+                        row_count: 1,
+                        table_properties: vec![("metadata-location".into(), location(1)?)],
+                        lakehouse_table: Some(lakehouse_table.clone()),
+                        ..Default::default()
+                    })?,
+                ],
+            )?;
+            let input = MemorySourceConfig::try_new_exec(&[vec![actions]], schema, None)?;
+            IcebergCommitExec::new(input, f.url.clone(), None, SnapshotUpdateKind::FastAppend)
+                .execute(0, session.task_ctx())?
+                .try_collect::<Vec<_>>()
+                .await?;
+            TestResult::Ok(())
+        }
+    };
+
     // The entry records an older version than the commit: the mirror advances to the commit.
     // An entry that already records a newer version stays unchanged.
     for (value, entry, committed, mirrored) in [(1, None, 3, 3), (2, Some(9), 4, 9)] {
@@ -648,26 +677,7 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
                 )
                 .await?;
         }
-        let file = data_file(&f.context, "old", 1, value).await?;
-        let schema = iceberg_action_schema()?;
-        let actions = datafusion::arrow::compute::concat_batches(
-            &schema,
-            &[
-                encode_add_data_files(vec![file])?,
-                encode_commit_meta(CommitMeta {
-                    table_uri: f.url.to_string(),
-                    row_count: 1,
-                    table_properties: vec![("metadata-location".into(), location(1)?)],
-                    lakehouse_table: Some(lakehouse_table.clone()),
-                    ..Default::default()
-                })?,
-            ],
-        )?;
-        let input = MemorySourceConfig::try_new_exec(&[vec![actions]], schema, None)?;
-        IcebergCommitExec::new(input, f.url.clone(), None, SnapshotUpdateKind::FastAppend)
-            .execute(0, session.task_ctx())?
-            .try_collect::<Vec<_>>()
-            .await?;
+        commit(value).await?;
 
         let latest = find_latest_metadata_file(&f.context.base, &f.url).await?;
         assert_eq!(metadata_file_version_from_path(&latest), Some(committed));
@@ -677,5 +687,35 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
     let metadata =
         TableMetadata::from_json(&load_metadata_file_bytes(&f.context.base, &latest).await?)?;
     assert_eq!(rows(&f.context, &metadata).await?, vec![0, 1, 2]);
+
+    // An entry that moved to the metadata of another table, such as a table that replaced this
+    // one under the same name, or that no longer records a location although the write was
+    // planned with one, is left unchanged and the commit state is unknown.
+    let other = "file:///other/metadata/v1.metadata.json".to_string();
+    let replacements = [
+        AlterTableOptions::SetTableProperties {
+            properties: vec![("metadata-location".into(), other.clone())],
+        },
+        AlterTableOptions::UnsetTableProperties {
+            keys: vec!["metadata-location".into()],
+            if_exists: false,
+        },
+    ];
+    for (value, (replacement, expected)) in
+        (3..).zip(replacements.into_iter().zip([Some(other), None]))
+    {
+        provider.alter_table(&namespace, "t", replacement).await?;
+        let error = commit(value)
+            .await
+            .err()
+            .ok_or("commit into a replaced entry")?;
+        assert!(
+            error
+                .to_string()
+                .contains("could not update the catalog pointer"),
+            "{error}"
+        );
+        assert_eq!(recorded().await?, expected);
+    }
     Ok(())
 }
