@@ -19,7 +19,6 @@ use datafusion::physical_plan::{
 use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
-use object_store::ObjectStore;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::command::CommandOutput;
 use url::Url;
@@ -520,14 +519,12 @@ impl IcebergCommitExec {
 
     async fn publish_filesystem_metadata_location(
         context: &Arc<TaskContext>,
-        object_store: &Arc<dyn ObjectStore>,
         catalog_table: &[String],
         planned_metadata_location: Option<&str>,
         new_metadata_location: &str,
     ) -> Result<()> {
         IcebergCatalogCommitCoordinator::new(context.as_ref(), catalog_table)
             .publish_filesystem_metadata_location(
-                object_store,
                 planned_metadata_location,
                 new_metadata_location,
                 MAX_COMMIT_RETRIES,
@@ -996,7 +993,6 @@ impl ExecutionPlan for IcebergCommitExec {
                         )?;
                         Self::publish_filesystem_metadata_location(
                             &context,
-                            &object_store,
                             catalog_table,
                             catalog_recorded_metadata_location.as_deref(),
                             &new_metadata_location,
@@ -1262,7 +1258,6 @@ impl ExecutionPlan for IcebergCommitExec {
                         )?;
                         Self::publish_filesystem_metadata_location(
                             &context,
-                            &object_store,
                             catalog_table,
                             catalog_recorded_metadata_location.as_deref(),
                             &new_metadata_location,
@@ -1519,7 +1514,6 @@ impl ExecutionPlan for IcebergCommitExec {
                 } else if let Some(catalog_table) = catalog_registered_metadata_table {
                     Self::publish_filesystem_metadata_location(
                         &context,
-                        &object_store,
                         catalog_table,
                         catalog_recorded_metadata_location.as_deref(),
                         metadata_location,

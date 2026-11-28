@@ -664,9 +664,11 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
         }
     };
 
-    // The entry records an older version than the commit, or a newer version that does not
-    // exist: the mirror advances to the commit.
-    for (value, entry, committed, mirrored) in [(1, None, 3, 3), (2, Some(9), 4, 4)] {
+    // Each write is planned while the entry records version 1. The entry moved while the write
+    // ran to an older version than the commit, and the mirror advances to the commit. Or it moved
+    // to a newer version, and the mirror stays there, as it would after a newer commit published
+    // first, without checking that the file exists.
+    for (value, entry, committed, mirrored) in [(1, None, 3, 3), (2, Some(9), 4, 9)] {
         if let Some(entry) = entry {
             provider
                 .alter_table(
@@ -719,35 +721,45 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
         assert_eq!(recorded().await?, expected);
     }
 
-    // The entry records the same location as when the write was planned. Only an existing newer
-    // versioned metadata file of this table stays. A missing newer version, a file of another
-    // table, or a file named another way is replaced by the commit, as when the write was planned
-    // from that entry.
+    // The write chose its version after it read the planned location, so an entry that still
+    // records that location never records a newer commit. The commit replaces it, whether it
+    // records an existing or missing newer version, a file of another table, or a file named
+    // another way. An entry that moved to a newer file in the metadata directory, of either
+    // naming style, stays. One that moved to an older file is replaced.
     let table = vec!["memory".to_string(), "db".to_string(), "t".to_string()];
     let task = session.task_ctx();
     let coordinator = IcebergCatalogCommitCoordinator::new(task.as_ref(), &table);
-    let store: Arc<dyn object_store::ObjectStore> = f.store.clone();
-    let named = "metadata/00050-2b9c4f0e-7d1a-4f3e-9a51-6c0d8e2f1a3b.metadata.json";
-    for file in ["metadata/v20.metadata.json", named] {
-        f.context
-            .base
-            .put(
-                &Path::from(format!("table/{file}")),
-                Bytes::from("{}").into(),
-            )
-            .await?;
-    }
+    f.context
+        .base
+        .put(
+            &Path::from("table/metadata/v20.metadata.json"),
+            Bytes::from("{}").into(),
+        )
+        .await?;
+    let named = |version: i32| {
+        table_metadata_location(
+            &f.url,
+            &format!("metadata/{version:05}-2b9c4f0e-7d1a-4f3e-9a51-6c0d8e2f1a3b.metadata.json"),
+        )
+    };
+    let planned = location(5)?;
     let cases = [
-        (location(20)?, 7, location(20)?),
-        (location(30)?, 7, location(7)?),
+        (location(20)?, None, 7, location(7)?),
+        (location(30)?, None, 7, location(7)?),
         (
             "memory:///other/metadata/v40.metadata.json".to_string(),
+            None,
             8,
             location(8)?,
         ),
-        (table_metadata_location(&f.url, named)?, 9, location(9)?),
+        (named(50)?, None, 9, location(9)?),
+        (location(20)?, Some(planned.clone()), 10, location(20)?),
+        (location(30)?, Some(planned.clone()), 10, location(30)?),
+        (named(50)?, Some(planned.clone()), 10, named(50)?),
+        (location(6)?, Some(planned.clone()), 10, location(10)?),
+        (named(7)?, Some(planned.clone()), 10, location(10)?),
     ];
-    for (entry, version, expected) in cases {
+    for (entry, planned, version, expected) in cases {
         provider
             .alter_table(
                 &namespace,
@@ -758,9 +770,13 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
             )
             .await?;
         coordinator
-            .publish_filesystem_metadata_location(&store, Some(&entry), &location(version)?, 5)
+            .publish_filesystem_metadata_location(
+                Some(planned.as_deref().unwrap_or(&entry)),
+                &location(version)?,
+                5,
+            )
             .await?;
-        assert_eq!(recorded().await?, Some(expected), "{entry}");
+        assert_eq!(recorded().await?, Some(expected), "{entry} {planned:?}");
     }
     Ok(())
 }

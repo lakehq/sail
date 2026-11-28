@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use datafusion_common::{DataFusionError, Result, plan_err};
-use object_store::{ObjectStore, ObjectStoreExt};
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{LakehouseCommitOutcome, LakehouseCommitRequest};
 use sail_catalog::manager::CatalogManager;
@@ -22,7 +19,7 @@ use crate::lake_source::{
 };
 use crate::spec::catalog::TableUpdate;
 use crate::spec::{TableMetadata, TableRequirement};
-use crate::table::metadata_loader::{metadata_location_to_object_path, parse_metadata_file_name};
+use crate::table::metadata_loader::metadata_file_version_from_path;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) enum CatalogCommitOutcome {
@@ -286,19 +283,19 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
     /// Records a filesystem-authoritative commit in the catalog entry of the table.
     ///
     /// The versioned metadata file is the commit, and the catalog entry only mirrors its
-    /// location. The swap therefore expects the location the entry records now, not the one seen
-    /// when the write was planned. An entry that records an existing newer versioned metadata file
-    /// of this table is left unchanged. An entry that moved while the write ran to a location
-    /// outside the metadata directory of this commit, or to no location, no longer describes the
-    /// written table, so it is a conflict.
+    /// location, so the swap expects the location the entry records now. The write chose its
+    /// version from a listing of the metadata directory made after it read the planned location,
+    /// so an entry that still records the planned location never records a newer commit and is
+    /// replaced, whatever it records. An entry that moved while the write ran to a newer metadata
+    /// file in the metadata directory of this commit is left unchanged, so the entry never moves
+    /// back from a newer commit. An entry that moved to a location outside that directory, or to
+    /// no location, no longer describes the written table, so it is a conflict.
     pub(crate) async fn publish_filesystem_metadata_location(
         &self,
-        object_store: &Arc<dyn ObjectStore>,
         planned_metadata_location: Option<&str>,
         new_metadata_location: &str,
         max_attempts: usize,
     ) -> Result<()> {
-        let new_version = versioned_metadata_file_version(new_metadata_location);
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -315,25 +312,23 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             if recorded.as_deref() == Some(new_metadata_location) {
                 return Ok(());
             }
-            let in_metadata_directory = recorded.as_deref().is_some_and(|recorded| {
-                metadata_directory(recorded) == metadata_directory(new_metadata_location)
-            });
-            if recorded.as_deref() != planned_metadata_location && !in_metadata_directory {
-                return Err(DataFusionError::External(Box::new(CatalogError::Conflict(
-                    format!(
-                        "the catalog entry records metadata location {} instead of a metadata file of the written table",
-                        recorded.as_deref().unwrap_or("<none>")
-                    ),
-                ))));
-            }
-            if let Some(recorded) = recorded.as_deref()
-                && in_metadata_directory
-                && versioned_metadata_file_version(recorded)
-                    .zip(new_version)
+            if recorded.as_deref() != planned_metadata_location {
+                let Some(recorded) = recorded.as_deref().filter(|recorded| {
+                    metadata_directory(recorded) == metadata_directory(new_metadata_location)
+                }) else {
+                    return Err(DataFusionError::External(Box::new(CatalogError::Conflict(
+                        format!(
+                            "the catalog entry records metadata location {} instead of a metadata file of the written table",
+                            recorded.as_deref().unwrap_or("<none>")
+                        ),
+                    ))));
+                };
+                if metadata_file_version_from_path(recorded)
+                    .zip(metadata_file_version_from_path(new_metadata_location))
                     .is_some_and(|(recorded, new)| recorded > new)
-                && metadata_file_exists(object_store, recorded).await?
-            {
-                return Ok(());
+                {
+                    return Ok(());
+                }
             }
             match self
                 .update_metadata_location(&properties, recorded.as_deref(), new_metadata_location)
@@ -382,29 +377,6 @@ fn metadata_location_update_options(
         ));
     }
     AlterTableOptions::SetTableProperties { properties }
-}
-
-/// The version of a metadata file named `v<version>.metadata.json`, as written for path tables.
-fn versioned_metadata_file_version(metadata_location: &str) -> Option<i32> {
-    let file_name = metadata_location.rsplit('/').next()?;
-    if !file_name.starts_with('v') {
-        return None;
-    }
-    parse_metadata_file_name(file_name).map(|file| file.version)
-}
-
-async fn metadata_file_exists(
-    object_store: &Arc<dyn ObjectStore>,
-    metadata_location: &str,
-) -> Result<bool> {
-    match object_store
-        .head(&metadata_location_to_object_path(metadata_location)?)
-        .await
-    {
-        Ok(_) => Ok(true),
-        Err(object_store::Error::NotFound { .. }) => Ok(false),
-        Err(e) => Err(DataFusionError::External(Box::new(e))),
-    }
 }
 
 fn metadata_directory(metadata_location: &str) -> Option<&str> {
