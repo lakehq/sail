@@ -76,6 +76,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -188,6 +191,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -529,6 +535,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -641,6 +650,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -997,6 +1009,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -1111,6 +1126,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -1583,6 +1601,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -1767,6 +1788,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -2347,6 +2371,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -2470,6 +2497,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -2917,6 +2947,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -3031,6 +3064,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
