@@ -147,9 +147,11 @@ use sail_delta_lake::spec::{
 };
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
 use sail_function::aggregate::array_agg::ArrayAgg;
+use sail_function::aggregate::bit_and_or_xor::{BitwiseOperation, BitwiseOperationType};
 use sail_function::aggregate::bitmap_and_agg::BitmapAndAgg;
 use sail_function::aggregate::bitmap_construct_agg::BitmapConstructAgg;
 use sail_function::aggregate::bitmap_or_agg::BitmapOrAgg;
+use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::first_last::{FirstValue, LastValue};
 use sail_function::aggregate::grouping_id::GroupingId;
@@ -4922,11 +4924,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         let ExtendedAggregateUdf { udaf_kind } = udaf;
         match udaf_kind {
             Some(UdafKind::Standard(r#gen::StandardUdaf {})) => match name {
+                "bit_and" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
+                    BitwiseOperationType::And,
+                )))),
+                "bit_or" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
+                    BitwiseOperationType::Or,
+                )))),
+                "bit_xor" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
+                    BitwiseOperationType::Xor,
+                )))),
                 "bitmap_and_agg" => Ok(Arc::new(AggregateUDF::from(BitmapAndAgg::new()))),
                 "bitmap_construct_agg" => {
                     Ok(Arc::new(AggregateUDF::from(BitmapConstructAgg::new())))
                 }
                 "bitmap_or_agg" => Ok(Arc::new(AggregateUDF::from(BitmapOrAgg::new()))),
+                "bool_and" => Ok(Arc::new(AggregateUDF::from(BoolAnd::new()))),
+                "bool_or" => Ok(Arc::new(AggregateUDF::from(BoolOr::new()))),
                 "count_min_sketch" => Ok(Arc::new(AggregateUDF::from(CountMinSketch::new()))),
                 "grouping_id" => Ok(Arc::new(AggregateUDF::from(GroupingId::new()))),
                 "histogram_numeric" => Ok(Arc::new(AggregateUDF::from(HistogramNumeric::new()))),
@@ -5107,9 +5120,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
         let udaf_kind = if node.inner().is::<Max>()
             || node.inner().is::<Min>()
+            || node.inner().is::<BitwiseOperation>()
             || node.inner().is::<BitmapAndAgg>()
             || node.inner().is::<BitmapConstructAgg>()
             || node.inner().is::<BitmapOrAgg>()
+            || node.inner().is::<BoolAnd>()
+            || node.inner().is::<BoolOr>()
             || node.inner().is::<CountMinSketch>()
             || node.inner().is::<GroupingId>()
             || node.inner().is::<HistogramNumeric>()
@@ -7107,6 +7123,21 @@ mod tests {
         let decoded = round_trip_udaf(AggregateUDF::from(Min::new()))?;
         assert!(decoded.inner().is::<Min>());
         assert_eq!(decoded.name(), "min");
+        for (operation, name) in [
+            (BitwiseOperationType::And, "bit_and"),
+            (BitwiseOperationType::Or, "bit_or"),
+            (BitwiseOperationType::Xor, "bit_xor"),
+        ] {
+            let decoded = round_trip_udaf(AggregateUDF::from(BitwiseOperation::new(operation)))?;
+            assert!(decoded.inner().is::<BitwiseOperation>());
+            assert_eq!(decoded.name(), name);
+        }
+        let decoded = round_trip_udaf(AggregateUDF::from(BoolAnd::new()))?;
+        assert!(decoded.inner().is::<BoolAnd>());
+        assert_eq!(decoded.name(), "bool_and");
+        let decoded = round_trip_udaf(AggregateUDF::from(BoolOr::new()))?;
+        assert!(decoded.inner().is::<BoolOr>());
+        assert_eq!(decoded.name(), "bool_or");
         for is_input_pre_ordered in [false, true] {
             let decoded = round_trip_udaf(AggregateUDF::from(ArrayAgg::new(is_input_pre_ordered)))?;
             let array_agg = decoded
