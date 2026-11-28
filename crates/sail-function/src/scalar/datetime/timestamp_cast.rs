@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, AsArray, TimestampMicrosecondArray};
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
-use datafusion::arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
+use datafusion::arrow::datatypes::{
+    DataType, TimeUnit, TimestampMicrosecondType, TimestampNanosecondType,
+};
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use datafusion_expr::{Expr, ScalarUDF, cast, lit};
 use sail_common::utils::datetime::is_fixed_zero_offset_timezone;
@@ -38,7 +40,8 @@ pub fn cast_timestamp_ntz_to_ltz(expression: Expr, timezone: &Arc<str>, is_try: 
 }
 
 /// Casts the TIMESTAMP_NTZ values of `array` to TIMESTAMP values in microseconds labelled with
-/// UTC, as [`cast_timestamp_ntz_to_ltz`] does in `timezone`.
+/// UTC, as [`cast_timestamp_ntz_to_ltz`] does in `timezone`, except that nanoseconds are rounded
+/// down to microseconds first.
 pub fn cast_timestamp_ntz_array_to_ltz(array: &ArrayRef, timezone: &str) -> Result<ArrayRef> {
     let wall_clocks = to_microseconds(array)?;
     let instants = convert_microseconds(
@@ -60,12 +63,13 @@ pub fn cast_timestamp_ltz_to_ntz(expression: Expr, timezone: &str, is_try: bool)
 }
 
 /// Casts the TIMESTAMP values of `array` to TIMESTAMP_NTZ values in microseconds, as
-/// [`cast_timestamp_ltz_to_ntz`] does in `timezone`.
+/// [`cast_timestamp_ltz_to_ntz`] does in `timezone`, except that nanoseconds are rounded down to
+/// microseconds first.
 pub fn cast_timestamp_ltz_array_to_ntz(array: &ArrayRef, timezone: &str) -> Result<ArrayRef> {
     let DataType::Timestamp(_, Some(_)) = array.data_type() else {
         return exec_err!("expected TIMESTAMP values, got {}", array.data_type());
     };
-    // Arrow's cast keeps the instants, which are the wall-clock times in UTC.
+    // The instants are the wall-clock times in UTC.
     let instants = to_microseconds(array)?;
     Ok(Arc::new(convert_microseconds(
         &instants,
@@ -97,10 +101,16 @@ fn convert_microseconds(
         })
 }
 
-/// Casts timestamps to microseconds without a time zone, as the expression casts above do, so
-/// that the conversion works in microseconds whatever the unit of the input. A value out of the
-/// microsecond range fails.
+/// Casts timestamps to microseconds without a time zone, so that the conversion works in
+/// microseconds whatever the unit of the input. A value out of the microsecond range fails.
+/// Nanoseconds are rounded down, as Spark does, while Arrow's cast truncates toward zero.
 fn to_microseconds(array: &ArrayRef) -> Result<ArrayRef> {
+    if let DataType::Timestamp(TimeUnit::Nanosecond, _) = array.data_type() {
+        let micros: TimestampMicrosecondArray = array
+            .as_primitive::<TimestampNanosecondType>()
+            .unary(|nanos| nanos.div_euclid(1_000));
+        return Ok(Arc::new(micros));
+    }
     Ok(cast_with_options(
         array,
         &DataType::Timestamp(TimeUnit::Microsecond, None),
@@ -136,15 +146,15 @@ mod tests {
 
     use super::*;
 
-    fn micros(array: &ArrayRef) -> Vec<i64> {
+    fn micros(array: &ArrayRef) -> Vec<Option<i64>> {
         assert!(matches!(
             array.data_type(),
             DataType::Timestamp(TimeUnit::Microsecond, _)
         ));
         array
             .as_primitive::<TimestampMicrosecondType>()
-            .values()
-            .to_vec()
+            .iter()
+            .collect()
     }
 
     /// The casts work in microseconds, so a nanosecond value converts when the result is out of
@@ -156,13 +166,13 @@ mod tests {
         let ntz = Arc::new(TimestampNanosecondArray::from(vec![last_nanos])) as ArrayRef;
         assert_eq!(
             micros(&cast_timestamp_ntz_array_to_ltz(&ntz, "-01:00")?),
-            vec![9_223_375_636_000_000]
+            vec![Some(9_223_375_636_000_000)]
         );
         let ltz = Arc::new(TimestampNanosecondArray::from(vec![last_nanos]).with_timezone("UTC"))
             as ArrayRef;
         assert_eq!(
             micros(&cast_timestamp_ltz_array_to_ntz(&ltz, "+01:00")?),
-            vec![9_223_375_636_000_000]
+            vec![Some(9_223_375_636_000_000)]
         );
         let ntz = Arc::new(TimestampSecondArray::from(vec![i64::MAX])) as ArrayRef;
         assert!(cast_timestamp_ntz_array_to_ltz(&ntz, "UTC").is_err());
@@ -189,42 +199,77 @@ mod tests {
         .into_array(len)
     }
 
-    /// Nanosecond values with digits below a microsecond are cast to microseconds before the
-    /// conversion, as the expression casts do, including the negative values next to the
-    /// transitions of Los Angeles in 1969.
+    /// Nanoseconds are rounded down to microseconds before the conversion, as Spark does, including
+    /// the negative values next to the transitions of Los Angeles in 1969. The expression casts
+    /// truncate them toward zero instead, so they are given the rounded values.
     #[test]
-    fn array_casts_truncate_nanoseconds_as_expression_casts() -> Result<()> {
-        let mut values = vec![];
-        for nanos in [
+    fn array_casts_round_nanoseconds_down() -> Result<()> {
+        // Each value is `micros * 1_000 + nanos` with `nanos` below 1_000, which rounds down to
+        // `micros`.
+        let mut micros_values = vec![None];
+        let mut nanos_values = vec![None];
+        for base in [
             0,
-            // 1969-04-27 10:00Z and 1969-10-26 09:00Z, and the wall clocks 02:00 of these days.
-            -21_477_600_000_000_000,
-            -5_756_400_000_000_000,
-            -21_506_400_000_000_000,
-            -5_781_600_000_000_000,
+            // 1969-04-27 10:00Z and 1969-10-26 09:00Z, the wall clocks 02:00 of these days, and
+            // the wall clock 03:00 that ends the gap.
+            -21_477_600_000_000,
+            -5_756_400_000_000,
+            -21_506_400_000_000,
+            -5_781_600_000_000,
+            -21_502_800_000_000,
         ] {
-            for delta in [-1_001, -1_000, -999, -1, 1, 999, 1_001] {
-                values.push(nanos + delta);
+            for micros in [base - 2, base - 1, base, base + 1] {
+                for nanos in [0, 1, 999] {
+                    micros_values.push(Some(micros));
+                    nanos_values.push(Some(micros * 1_000 + nanos));
+                }
             }
         }
         for timezone in ["-18:00", "+05:30", "+05:30:15", "America/Los_Angeles"] {
-            let ntz = Arc::new(TimestampNanosecondArray::from(values.clone())) as ArrayRef;
+            let ntz = Arc::new(TimestampNanosecondArray::from(nanos_values.clone())) as ArrayRef;
             let expected = evaluate(
                 cast_timestamp_ntz_to_ltz(col("ts"), &Arc::from(timezone), false),
-                Arc::clone(&ntz),
+                Arc::new(TimestampMicrosecondArray::from(micros_values.clone())),
             )?;
             let actual = cast_timestamp_ntz_array_to_ltz(&ntz, timezone)?;
             assert_eq!(micros(&actual), micros(&expected), "{timezone}");
 
-            let ltz = Arc::new(TimestampNanosecondArray::from(values.clone()).with_timezone("UTC"))
-                as ArrayRef;
+            let ltz =
+                Arc::new(TimestampNanosecondArray::from(nanos_values.clone()).with_timezone("UTC"))
+                    as ArrayRef;
             let expected = evaluate(
                 cast_timestamp_ltz_to_ntz(col("ts"), timezone, false),
-                Arc::clone(&ltz),
+                Arc::new(
+                    TimestampMicrosecondArray::from(micros_values.clone()).with_timezone("UTC"),
+                ),
             )?;
             let actual = cast_timestamp_ltz_array_to_ntz(&ltz, timezone)?;
             assert_eq!(micros(&actual), micros(&expected), "{timezone}");
         }
+
+        // Values of Spark 4.3, which casts its nanosecond types to microseconds by rounding down.
+        // The wall clock 1969-04-27 02:59:59.999999999 is in the gap of Los Angeles, so it rounds
+        // down to 02:59:59.999999, which is read as 03:59:59.999999 PDT, 10:59:59.999999Z. The
+        // wall clock 1969-10-26 01:59:59.999999999 is in the overlap, so it is read as PDT.
+        let los_angeles = "America/Los_Angeles";
+        for (timezone, nanos, expected) in [
+            (los_angeles, -21_502_800_000_000_001, -21_474_000_000_001),
+            (los_angeles, -5_781_600_000_000_001, -5_756_400_000_001),
+            (los_angeles, -1, 28_799_999_999),
+            ("-18:00", -1, 64_799_999_999),
+        ] {
+            let ntz = Arc::new(TimestampNanosecondArray::from(vec![nanos])) as ArrayRef;
+            let actual = cast_timestamp_ntz_array_to_ltz(&ntz, timezone)?;
+            assert_eq!(micros(&actual), vec![Some(expected)], "{timezone} {nanos}");
+        }
+        // The instant 1969-12-31 23:59:59.999999999Z rounds down to 23:59:59.999999Z, which is
+        // 05:59:59.999999 in -18:00.
+        let ltz =
+            Arc::new(TimestampNanosecondArray::from(vec![-1]).with_timezone("UTC")) as ArrayRef;
+        assert_eq!(
+            micros(&cast_timestamp_ltz_array_to_ntz(&ltz, "-18:00")?),
+            vec![Some(-64_800_000_001)]
+        );
         Ok(())
     }
 
