@@ -157,6 +157,7 @@ def test_parquet_nested_columns_of_sorted_partitions_are_read_back_by_pyarrow(
     assert _read_files(path, partition_column="p") == _rows_by_id(nested_table)
 
 
+@pytest.mark.spark(version=">=4", reason="Uses DataFrame.toArrow")
 def test_parquet_nested_columns_are_read_back_by_sail(spark, nested_input, nested_table, tmp_path):
     path = tmp_path / "sail"
     # Sail does not read the files of a table with a dictionary column.
