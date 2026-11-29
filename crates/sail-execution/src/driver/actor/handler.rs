@@ -722,10 +722,8 @@ impl DriverActor {
                 );
                 result
             });
-            let (definition, context, session) = match definition {
-                Ok((definition, context, session)) => {
-                    (definition.clone(), context.clone(), session.clone())
-                }
+            let (definition, context, session) = match &*definition {
+                Ok((definition, context, session)) => (definition.clone(), context, session),
                 Err((message, cause)) => {
                     for key in keys {
                         ctx.send(DriverMessage::UpdateTask {
@@ -751,9 +749,17 @@ impl DriverActor {
                 })
                 .collect::<Vec<_>>();
             if let Some(worker_id) = worker_id {
-                self.worker_pool
-                    .run_task_batch(ctx, worker_id, job_id, stage, tasks, definition, session);
+                self.worker_pool.run_task_batch(
+                    ctx,
+                    worker_id,
+                    job_id,
+                    stage,
+                    tasks,
+                    definition,
+                    session.clone(),
+                );
             } else {
+                let context = context.clone();
                 let task_runner = self.task_runner.clone();
                 let driver = ctx.handle().clone();
                 ctx.spawn(async move {

@@ -8676,9 +8676,7 @@ mod tests {
         )]));
         let mut options = TableParquetOptions::default();
         options.global.metadata_size_hint = Some(12345);
-        let source = ParquetSource::new(table_schema)
-            .with_table_parquet_options(options)
-            .with_metadata_size_hint(12345);
+        let source = with_parquet_options(ParquetSource::new(table_schema), options);
         let file_scan = FileScanConfigBuilder::new(
             datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
             Arc::new(source),

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::Schema;
@@ -110,7 +111,7 @@ impl TaskRunnerActor {
     /// of the job and dropped when the job is closed (a lost `CleanUpJob` keeps it until the
     /// worker stops, like the other per-job state).
     pub(super) fn resolve_job_context(
-        job_contexts: &mut std::collections::HashMap<JobId, Arc<TaskContext>>,
+        job_contexts: &mut HashMap<JobId, Arc<TaskContext>>,
         job_id: JobId,
         worker: &TaskContext,
         session: &JobSession,

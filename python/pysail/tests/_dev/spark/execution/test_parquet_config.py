@@ -2,7 +2,6 @@
 
 import json
 import threading
-import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from email.utils import formatdate
@@ -13,152 +12,20 @@ from urllib.parse import quote, unquote, urlsplit
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from pyiceberg.manifest import (
-    DataFile,
-    DataFileContent,
-    FileFormat,
-    ManifestContent,
-    ManifestEntry,
-    ManifestEntryStatus,
-    ManifestWriterV2,
-    read_manifest_list,
-    write_manifest_list,
-)
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.schema import Schema
-from pyiceberg.typedef import Record
-from pyiceberg.types import DoubleType, IntegerType, ListType, LongType, NestedField, StructType, TimestampType
+from pyiceberg.table import StaticTable
+from pyiceberg.types import LongType, NestedField, TimestampType
 
-from pysail.testing._dev.spark.steps.iceberg import (
-    _current_snapshot,
-    _find_latest_metadata,
-    _latest_metadata_path,
-    _metadata_file_version,
-    _pyarrow_input_file,
-    _write_metadata_file,
-)
+from pysail.testing._dev.spark.steps.iceberg import _latest_metadata_path
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
-from pysail.tests._dev.spark.iceberg.utils import WindowsLocalPyArrowFileIO, create_sql_catalog
+from pysail.tests._dev.spark.iceberg.test_iceberg_equality_delete import _append_equality_delete_snapshot
+from pysail.tests._dev.spark.iceberg.utils import create_sql_catalog, pyiceberg_file_io_properties
 
 pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail worker Parquet configuration")
 
 STARTUP_METADATA_SIZE_HINT = 8192
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-
-
-class _EqualityDeleteManifestWriter(ManifestWriterV2):
-    def _with_partition(self, format_version):
-        schema = super()._with_partition(format_version)
-        data_file = schema.find_field("data_file")
-        fields = [
-            field.model_copy(update={"field_type": ListType(136, IntegerType(), element_required=True)})
-            if field.name == "equality_ids"
-            else field
-            for field in data_file.field_type.fields
-        ]
-        return Schema(
-            *[
-                field.model_copy(update={"field_type": StructType(*fields)}) if field.name == "data_file" else field
-                for field in schema.fields
-            ]
-        )
-
-    def content(self) -> ManifestContent:
-        return ManifestContent.DELETES
-
-    @property
-    def _meta(self) -> dict[str, str]:
-        meta = dict(super()._meta)
-        meta["content"] = "deletes"
-        return meta
-
-
-def _append_equality_delete(table_path: Path, schema: Schema, spec, ids: list[int]) -> Path:
-    data_dir = table_path / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    delete_path = data_dir / f"equality-delete-{uuid.uuid4().hex}.parquet"
-    delete_table = pa.table(
-        {"id": pa.array(ids, type=pa.int64())},
-        schema=pa.schema([pa.field("id", pa.int64(), metadata={b"PARQUET:field_id": b"1"})]),
-    )
-    pq.write_table(delete_table, delete_path)
-
-    metadata_dir = table_path / "metadata"
-    metadata = _find_latest_metadata(table_path)
-    parent_snapshot = _current_snapshot(metadata)
-    snapshot_id = uuid.uuid4().int & ((1 << 63) - 1)
-    sequence_number = metadata.get("last-sequence-number", 0) + 1
-    io = WindowsLocalPyArrowFileIO()
-    manifest_path = metadata_dir / f"manifest-{uuid.uuid4().hex}.avro"
-    delete_data_file = DataFile.from_args(
-        content=DataFileContent.EQUALITY_DELETES,
-        file_path=delete_path.as_uri(),
-        file_format=FileFormat.PARQUET,
-        partition=Record(),
-        record_count=len(ids),
-        file_size_in_bytes=delete_path.stat().st_size,
-        equality_ids=[1],
-    )
-    with _EqualityDeleteManifestWriter(
-        spec,
-        schema,
-        io.new_output(manifest_path.as_uri()),
-        snapshot_id,
-        "null",
-    ) as writer:
-        writer.add_entry(
-            ManifestEntry.from_args(
-                status=ManifestEntryStatus.ADDED,
-                snapshot_id=snapshot_id,
-                sequence_number=None,
-                data_file=delete_data_file,
-            )
-        )
-    delete_manifest = writer.to_manifest_file()
-
-    existing_manifests = list(read_manifest_list(_pyarrow_input_file(io, parent_snapshot["manifest-list"])))
-    manifest_list_path = metadata_dir / f"snap-{snapshot_id}-0-{uuid.uuid4().hex}.avro"
-    with write_manifest_list(
-        2,
-        io.new_output(manifest_list_path.as_uri()),
-        snapshot_id,
-        parent_snapshot["snapshot-id"],
-        sequence_number,
-        "null",
-    ) as writer:
-        writer.add_manifests([*existing_manifests, delete_manifest])
-
-    latest_metadata_path = _latest_metadata_path(table_path)
-    latest_metadata_version = _metadata_file_version(latest_metadata_path)
-    assert latest_metadata_version is not None
-    previous_updated_ms = metadata["last-updated-ms"]
-    updated_ms = int(time.time() * 1000)
-    metadata["current-snapshot-id"] = snapshot_id
-    metadata["last-sequence-number"] = sequence_number
-    metadata["last-updated-ms"] = updated_ms
-    metadata.setdefault("snapshots", []).append(
-        {
-            "snapshot-id": snapshot_id,
-            "parent-snapshot-id": parent_snapshot["snapshot-id"],
-            "sequence-number": sequence_number,
-            "timestamp-ms": updated_ms,
-            "manifest-list": manifest_list_path.as_uri(),
-            "summary": {
-                "operation": "delete",
-                "added-delete-files": "1",
-                "added-equality-delete-files": "1",
-                "added-equality-deletes": str(len(ids)),
-            },
-            "schema-id": metadata.get("current-schema-id", 0),
-        }
-    )
-    metadata.setdefault("snapshot-log", []).append({"snapshot-id": snapshot_id, "timestamp-ms": updated_ms})
-    metadata.setdefault("metadata-log", []).append(
-        {"metadata-file": latest_metadata_path.as_uri(), "timestamp-ms": previous_updated_ms}
-    )
-    metadata.setdefault("refs", {})["main"] = {"snapshot-id": snapshot_id, "type": "branch"}
-    new_metadata_path = metadata_dir / f"{latest_metadata_version + 1:05d}-{uuid.uuid4().hex}.metadata.json"
-    _write_metadata_file(new_metadata_path, metadata)
-    return delete_path
 
 
 @pytest.fixture(scope="session")
@@ -474,13 +341,15 @@ def test_scans_use_session_metadata_size_hint(remote, http_ranges, source):
                     spark.sql(f"DELETE FROM {table_name} WHERE id < 64").collect()  # noqa: S608
                     expected -= 63 * 64 // 2
                 elif source == "iceberg-equality-delete":
-                    iceberg_schema = Schema(
-                        NestedField(1, "id", LongType()),
-                        NestedField(2, "v", DoubleType()),
+                    static_table = StaticTable.from_metadata(
+                        _latest_metadata_path(table).as_uri(),
+                        properties=pyiceberg_file_io_properties(),
                     )
-                    from pyiceberg.partitioning import PartitionSpec
-
-                    _append_equality_delete(table, iceberg_schema, PartitionSpec(), list(range(64)))
+                    _append_equality_delete_snapshot(
+                        static_table,
+                        pa.table({"id": pa.array(range(64), type=pa.int64())}),
+                        [1],
+                    )
                     expected -= 63 * 64 // 2
                 files = list((table / "data").glob("*.parquet"))
             else:

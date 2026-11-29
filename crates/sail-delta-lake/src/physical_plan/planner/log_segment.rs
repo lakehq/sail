@@ -24,8 +24,7 @@ pub async fn list_log_segment_files(
     let log_store = ctx.log_store()?;
     let metadata_size_hint = ctx
         .session()
-        .config()
-        .options()
+        .config_options()
         .execution
         .parquet
         .metadata_size_hint;

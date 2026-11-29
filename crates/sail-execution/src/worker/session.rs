@@ -32,14 +32,14 @@ static DEFAULT_ENTRIES: LazyLock<BTreeMap<String, Option<String>>> =
 
 /// Non-Parquet built-in options whose DataFusion default is `Some(...)` and that cannot be
 /// cleared via `ConfigField::set` or `ConfigField::reset`.
-enum UnsettableFormatOption {
+enum ClearableFormatOption {
     Date,
     Datetime,
     Timestamp,
     Time,
 }
 
-impl UnsettableFormatOption {
+impl ClearableFormatOption {
     fn parse(key: &str) -> Result<Self> {
         match key {
             "datafusion.format.date_format" => Ok(Self::Date),
@@ -58,11 +58,6 @@ impl UnsettableFormatOption {
             Self::Time => options.format.time_format = None,
         }
     }
-}
-
-fn unset_builtin_option(options: &mut ConfigOptions, key: &str) -> Result<()> {
-    UnsettableFormatOption::parse(key)?.clear(options);
-    Ok(())
 }
 
 impl JobSession {
@@ -90,7 +85,7 @@ impl JobSession {
                     values.insert(key, value);
                 }
                 None => {
-                    UnsettableFormatOption::parse(&key)?;
+                    ClearableFormatOption::parse(&key)?;
                     unset_options.push(key);
                 }
             }
@@ -121,7 +116,7 @@ impl JobSession {
                 .map_err(|e| e.context(format!("cannot apply session option {key}")))?;
         }
         for key in &self.unset_options {
-            unset_builtin_option(&mut options, key)?;
+            ClearableFormatOption::parse(key)?.clear(&mut options);
         }
         let parquet = gen_datafusion_common::ParquetOptions::decode(self.parquet.as_slice())
             .map_err(|e| {
