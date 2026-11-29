@@ -244,7 +244,7 @@ def test_parquet_partitioned_write_keeps_sort(spark, tmp_path, key):
             values = pq.ParquetFile(path / file).read(columns=["v"]).column("v").to_pylist()
             assert values == sorted(values), (name, file)
             rows += len(values)
-        assert rows == 20_000, name  # noqa: PLR2004
+        assert rows == 20_000, name
 
 
 def test_parquet_empty_write(spark, tmp_path):
