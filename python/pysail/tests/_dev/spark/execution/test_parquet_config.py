@@ -448,8 +448,6 @@ def test_scans_use_session_metadata_size_hint(remote, http_ranges, source):
     expected = 8191 * 8192 // 2
     with spark_session_factory(remote) as sessions:
         spark = sessions.create()
-        prev_active = getattr(type(spark)._active_session, "session", None)
-        type(spark)._active_session.session = spark
         try:
             # Random doubles keep each data file larger than the startup hint.
             frame = spark.range(0, 8192, 1, 2).selectExpr("id", "rand(0) AS v")
@@ -458,7 +456,12 @@ def test_scans_use_session_metadata_size_hint(remote, http_ranges, source):
                 files = list(table.glob("*.parquet"))
             elif source == "local-checkpoint":
                 before = set((store_root / "_checkpoints").rglob("*.parquet"))
-                checkpointed = frame.localCheckpoint()
+                prev_active = type(spark).getActiveSession()
+                type(spark)._active_session.session = spark  # noqa: SLF001
+                try:
+                    checkpointed = frame.localCheckpoint()
+                finally:
+                    type(spark)._active_session.session = prev_active  # noqa: SLF001
                 files = sorted(set((store_root / "_checkpoints").rglob("*.parquet")) - before)
             elif is_iceberg:
                 spark.sql(
@@ -535,7 +538,6 @@ def test_scans_use_session_metadata_size_hint(remote, http_ranges, source):
             # The sum needs the data, which statistics cannot answer.
             assert query.selectExpr("sum(id) AS s").collect()[0].s == expected
         finally:
-            type(spark)._active_session.session = prev_active
             if is_iceberg:
                 spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
 
@@ -586,7 +588,7 @@ def test_metadata_size_hint_boundaries_and_reset(remote, http_ranges):
 
         # Boundary hint larger than file size: clamps start to 0 and reads the full file once.
         spark.sql("SET datafusion.execution.parquet.metadata_size_hint = 1048576").collect()
-        assert footer_lengths() == {(name, size) for name, size in sizes.items()}
+        assert footer_lengths() == set(sizes.items())
 
         # Explicit reader option `"0"` disables prefetch (`None`), reading the 8-byte trailer first.
         spark.sql("RESET").collect()

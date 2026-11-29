@@ -61,7 +61,7 @@ def test_worker_observes_session_expressions_and_parquet_sink_options(remote, tm
         )
         assert sorted((row.id, row.v) for row in dedup) == [(i, f"last_{i}") for i in range(4)]
         spark.sql("RESET").collect()
-        with pytest.raises(Exception, match="DUPLICATED_MAP_KEY|Duplicate map key"):
+        with pytest.raises(Exception, match=r"DUPLICATED_MAP_KEY|Duplicate map key"):
             spark.range(0, 4, 1, 2).repartition(2, "id").selectExpr(
                 "map_from_arrays(array(1, 1), array('a', 'b'))"
             ).collect()
