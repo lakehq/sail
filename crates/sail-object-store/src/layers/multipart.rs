@@ -6,7 +6,7 @@ use fastrace::Span;
 use log::debug;
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
-use object_store::{MultipartId, PutPayload, PutResult, Result};
+use object_store::{MultipartId, PutMultipartOptions, PutPayload, PutResult, Result};
 use sail_common::telemetry::{SpanAttribute, TracingFutureExt, record_error};
 use tokio::runtime::Handle;
 use tokio_util::task::AbortOnDropHandle;
@@ -44,6 +44,24 @@ impl MultipartStore for RuntimeAwareMultipartStore {
         self.handle
             .spawn(
                 async move { inner.create_multipart(&path).await }
+                    .in_span_with_recorder(span, record_error),
+            )
+            .await?
+    }
+
+    async fn create_multipart_opts(
+        &self,
+        path: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<MultipartId> {
+        debug!("create_multipart_opts: path: {path:?} opts: {opts:?}");
+        let span = span("MultipartStore::create_multipart_opts", path);
+        let inner = self.inner.clone();
+        let path = path.clone();
+        // The request is not canceled when the caller is, as in `create_multipart`.
+        self.handle
+            .spawn(
+                async move { inner.create_multipart_opts(&path, opts).await }
                     .in_span_with_recorder(span, record_error),
             )
             .await?

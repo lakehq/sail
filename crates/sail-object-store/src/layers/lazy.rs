@@ -221,6 +221,18 @@ where
             .await
     }
 
+    async fn create_multipart_opts(
+        &self,
+        path: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<MultipartId> {
+        self.inner
+            .get_or_try_init()
+            .await?
+            .create_multipart_opts(path, opts)
+            .await
+    }
+
     async fn put_part(
         &self,
         path: &Path,
