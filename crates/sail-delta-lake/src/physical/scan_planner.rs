@@ -603,7 +603,10 @@ pub(crate) fn align_delta_scan_output(
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use datafusion::arrow::array::{Int32Array, RecordBatch, StructArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+    use datafusion::execution::context::TaskContext;
+    use datafusion::physical_plan::collect;
     use datafusion::physical_plan::empty::EmptyExec;
 
     use super::*;
@@ -653,14 +656,8 @@ mod tests {
 
     #[tokio::test]
     async fn align_delta_scan_output_handles_nullable_to_non_nullable_struct() -> Result<()> {
-        use datafusion::arrow::array::{Int32Array, RecordBatch, StructArray};
-        use datafusion::execution::context::TaskContext;
-        use datafusion::physical_plan::collect;
-
-        let input_struct_fields: datafusion::arrow::datatypes::Fields =
-            vec![Field::new("a", DataType::Int32, true)].into();
-        let target_struct_fields: datafusion::arrow::datatypes::Fields =
-            vec![Field::new("a", DataType::Int32, false)].into();
+        let input_struct_fields: Fields = vec![Field::new("a", DataType::Int32, true)].into();
+        let target_struct_fields: Fields = vec![Field::new("a", DataType::Int32, false)].into();
         let input_schema = Arc::new(Schema::new(vec![Field::new(
             "s",
             DataType::Struct(input_struct_fields.clone()),

@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow_avro::reader::{Reader, ReaderBuilder};
 use datafusion::physical_expr::PhysicalExpr;
@@ -23,8 +24,13 @@ use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_stream::FileOpener;
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use object_store::ObjectStore;
-use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
+use sail_common_datafusion::schema_evolution::{
+    SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
+    find_matching_struct_field,
+};
 
 /// AvroSource holds the extra configuration that is necessary for opening avro files
 #[derive(Clone)]
@@ -33,6 +39,7 @@ pub struct AvroSource {
     batch_size: Option<usize>,
     projection: SplitProjection,
     metrics: ExecutionPlanMetricsSet,
+    field_matching: StructFieldMatching,
 }
 
 impl AvroSource {
@@ -44,7 +51,19 @@ impl AvroSource {
             table_schema,
             batch_size: None,
             metrics: ExecutionPlanMetricsSet::new(),
+            field_matching: StructFieldMatching::Name,
         }
+    }
+
+    /// Sets the field matching mode used to match columns and nested struct fields.
+    pub fn with_field_matching(mut self, field_matching: StructFieldMatching) -> Self {
+        self.field_matching = field_matching;
+        self
+    }
+
+    /// Returns the configured field matching mode.
+    pub fn field_matching(&self) -> StructFieldMatching {
+        self.field_matching
     }
 
     fn open<R: std::io::BufRead>(
@@ -74,20 +93,19 @@ impl AvroSource {
         &self,
         writer_schema: &Schema,
         target_schema: &Schema,
-    ) -> Option<Vec<usize>> {
+    ) -> Result<Option<Vec<usize>>> {
         // `arrow-avro` accepts projection ordinals against the file's writer schema,
         // while DataFusion plans projection against the logical table schema. Remap
         // projected column names to writer ordinals so reader-level pushdown still
         // preserves DataFusion's existing name-based projection semantics.
-        let projection = target_schema
-            .fields()
-            .iter()
-            .filter_map(|field| {
-                writer_schema
-                    .column_with_name(field.name())
-                    .map(|(idx, _)| idx)
-            })
-            .collect::<Vec<_>>();
+        let mut projection = Vec::with_capacity(target_schema.fields().len());
+        for field in target_schema.fields() {
+            if let Some((idx, _)) =
+                find_matching_struct_field(writer_schema.fields(), field, self.field_matching)?
+            {
+                projection.push(idx);
+            }
+        }
 
         let identity_projection = projection.len() == writer_schema.fields().len()
             && projection
@@ -95,7 +113,7 @@ impl AvroSource {
                 .enumerate()
                 .all(|(idx, value)| idx == *value);
 
-        (!identity_projection).then_some(projection)
+        Ok((!identity_projection).then_some(projection))
     }
 }
 
@@ -166,12 +184,13 @@ impl FileSource for AvroSource {
 }
 
 mod private {
-    use std::io::{BufReader, Seek};
+    use std::io::BufReader;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::io::Seek;
 
     use bytes::Buf;
     use datafusion_datasource::PartitionedFile;
     use datafusion_datasource::file_stream::FileOpenFuture;
-    use futures::StreamExt;
     use object_store::{GetResultPayload, ObjectStore, ObjectStoreExt};
 
     use super::*;
@@ -200,27 +219,10 @@ mod private {
                         let writer_projection = config.writer_projection_for_schema(
                             probe_reader.schema().as_ref(),
                             projected_file_schema.as_ref(),
-                        );
+                        )?;
                         file.rewind()?;
                         let reader = config.open(BufReader::new(file), writer_projection)?;
-                        let reader_schema = reader.schema();
-                        if reader_schema.as_ref() == projected_file_schema.as_ref() {
-                            return Ok(futures::stream::iter(reader)
-                                .map(|r| r.map_err(Into::into))
-                                .boxed());
-                        }
-                        let batch_adapter =
-                            BatchAdapterFactory::new(Arc::clone(&projected_file_schema))
-                                .with_adapter_factory(Arc::new(
-                                    SchemaEvolutionPhysicalExprAdapterFactory {},
-                                ))
-                                .make_adapter(&reader_schema)?;
-                        Ok(futures::stream::iter(reader)
-                            .map(move |r| {
-                                r.map_err(Into::into)
-                                    .and_then(|batch| batch_adapter.adapt_batch(&batch))
-                            })
-                            .boxed())
+                        adapt_avro_stream(reader, projected_file_schema, config.field_matching)
                     }
                     GetResultPayload::Stream(_) => {
                         let bytes = r.bytes().await?;
@@ -231,27 +233,10 @@ mod private {
                         let writer_projection = config.writer_projection_for_schema(
                             probe_reader.schema().as_ref(),
                             projected_file_schema.as_ref(),
-                        );
+                        )?;
                         let reader =
                             config.open(BufReader::new(bytes.reader()), writer_projection)?;
-                        let reader_schema = reader.schema();
-                        if reader_schema.as_ref() == projected_file_schema.as_ref() {
-                            return Ok(futures::stream::iter(reader)
-                                .map(|r| r.map_err(Into::into))
-                                .boxed());
-                        }
-                        let batch_adapter =
-                            BatchAdapterFactory::new(Arc::clone(&projected_file_schema))
-                                .with_adapter_factory(Arc::new(
-                                    SchemaEvolutionPhysicalExprAdapterFactory {},
-                                ))
-                                .make_adapter(&reader_schema)?;
-                        Ok(futures::stream::iter(reader)
-                            .map(move |r| {
-                                r.map_err(Into::into)
-                                    .and_then(|batch| batch_adapter.adapt_batch(&batch))
-                            })
-                            .boxed())
+                        adapt_avro_stream(reader, projected_file_schema, config.field_matching)
                     }
                 }
             }))
@@ -259,3 +244,295 @@ mod private {
     }
 }
 // SPDX-SnippetEnd
+
+fn adapt_avro_stream<R: std::io::BufRead + Send + 'static>(
+    reader: Reader<R>,
+    projected_file_schema: SchemaRef,
+    field_matching: StructFieldMatching,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    let reader_schema = reader.schema();
+    if reader_schema.as_ref() == projected_file_schema.as_ref() {
+        return Ok(futures::stream::iter(reader)
+            .map(|r| r.map_err(Into::into))
+            .boxed());
+    }
+    let batch_adapter = BatchAdapterFactory::new(projected_file_schema)
+        .with_adapter_factory(Arc::new(
+            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(field_matching),
+        ))
+        .make_adapter(&reader_schema)?;
+    Ok(futures::stream::iter(reader)
+        .map(move |r| {
+            r.map_err(Into::into)
+                .and_then(|batch| batch_adapter.adapt_batch(&batch))
+        })
+        .boxed())
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{
+        ArrayRef, AsArray, Decimal128Array, Int32Array, RecordBatch, StringArray, StructArray,
+        TimestampMicrosecondArray, UnionArray,
+    };
+    use datafusion::arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, TimeUnit};
+    use datafusion::arrow_avro::writer::WriterBuilder;
+    use datafusion::arrow_avro::writer::format::AvroOcfFormat;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion_datasource::PartitionedFile;
+    use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+    use datafusion_datasource_avro::read_avro_schema_from_reader;
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use sail_common_datafusion::schema::nullable_query_schema;
+
+    use super::*;
+
+    fn encode_avro(
+        batch: &RecordBatch,
+    ) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
+            .build::<_, AvroOcfFormat>(Vec::new())?;
+        writer.write(batch)?;
+        writer.finish()?;
+        Ok(writer.into_inner())
+    }
+
+    async fn read_avro_batches(
+        bytes: Vec<u8>,
+        target_schema: SchemaRef,
+        projection: Option<Vec<usize>>,
+        field_matching: StructFieldMatching,
+    ) -> std::result::Result<Vec<RecordBatch>, Box<dyn std::error::Error>> {
+        let file_size = bytes.len() as u64;
+        let store = Arc::new(InMemory::new());
+        let file = PartitionedFile::new("test.avro", file_size);
+        store.put(&file.object_meta.location, bytes.into()).await?;
+
+        let source = AvroSource::new(target_schema)
+            .with_field_matching(field_matching)
+            .with_batch_size(1024);
+        let mut builder =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::clone(&source));
+        if let Some(projection) = projection {
+            builder = builder.with_projection_indices(Some(projection))?;
+        }
+        let config = builder.build();
+        let opener = config.file_source.create_file_opener(store, &config, 0)?;
+        let mut stream = opener.open(file)?.await?;
+        let mut batches = Vec::new();
+        while let Some(b) = stream.next().await {
+            batches.push(b?);
+        }
+        Ok(batches)
+    }
+
+    #[tokio::test]
+    async fn avro_source_adapts_type_casts_non_null_fields_nulls_and_unions()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let struct_fields: Fields = vec![
+            Field::new(
+                "y",
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                true,
+            ),
+            Field::new("z", DataType::Int32, true),
+        ]
+        .into();
+        let union_arr: ArrayRef = Arc::new(UnionArray::try_new(
+            [
+                (0, Arc::new(Field::new("i", DataType::Int32, false))),
+                (1, Arc::new(Field::new("s", DataType::Utf8, false))),
+            ]
+            .into_iter()
+            .collect(),
+            vec![0, 1].into(),
+            Some(vec![0, 0].into()),
+            vec![
+                Arc::new(Int32Array::from(vec![7])),
+                Arc::new(StringArray::from(vec!["ok"])),
+            ],
+        )?);
+        let physical_schema = Arc::new(Schema::new(vec![
+            Field::new("req_int", DataType::Int32, false),
+            Field::new("opt_int", DataType::Int32, true),
+            Field::new("dec", DataType::Decimal128(10, 2), true),
+            Field::new("c", DataType::Struct(struct_fields.clone()), true),
+            Field::new("u", union_arr.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&physical_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![Some(10), None])),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(1234), Some(5678)])
+                        .with_precision_and_scale(10, 2)?,
+                ),
+                Arc::new(StructArray::try_new(
+                    struct_fields,
+                    vec![
+                        Arc::new(
+                            TimestampMicrosecondArray::from(vec![Some(1_000), Some(2_000)])
+                                .with_timezone("UTC"),
+                        ),
+                        Arc::new(Int32Array::from(vec![Some(100), Some(200)])),
+                    ],
+                    None,
+                )?),
+                union_arr,
+            ],
+        )?;
+
+        let bytes = encode_avro(&batch)?;
+        let inferred_schema = read_avro_schema_from_reader(&mut bytes.as_slice())?;
+        let inferred_union = inferred_schema.field_with_name("u")?.data_type().clone();
+
+        let target_schema = Arc::new(nullable_query_schema(&Schema::new(vec![
+            Field::new("req_int", DataType::Int32, false),
+            Field::new("opt_int", DataType::Int64, false),
+            Field::new("dec", DataType::Decimal128(18, 2), false),
+            Field::new(
+                "c",
+                DataType::Struct(
+                    vec![
+                        Field::new(
+                            "y",
+                            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                            false,
+                        ),
+                        Field::new("z", DataType::Int64, false),
+                    ]
+                    .into(),
+                ),
+                false,
+            ),
+            Field::new("u", inferred_union, false),
+            Field::new("missing", DataType::Utf8, false),
+        ])));
+
+        let batches = read_avro_batches(
+            bytes.clone(),
+            Arc::clone(&target_schema),
+            None,
+            StructFieldMatching::Name,
+        )
+        .await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), target_schema);
+        assert_eq!(batches[0].column(1).null_count(), 1);
+        assert_eq!(
+            batches[0].column(1).as_primitive::<Int64Type>().value(0),
+            10
+        );
+        assert_eq!(batches[0].column(5).null_count(), 2);
+
+        // Empty projection (e.g. SELECT count(*)) preserves row count.
+        let empty_batches = read_avro_batches(
+            bytes,
+            target_schema,
+            Some(vec![]),
+            StructFieldMatching::Name,
+        )
+        .await?;
+        assert_eq!(empty_batches.len(), 1);
+        assert_eq!(empty_batches[0].num_columns(), 0);
+        assert_eq!(empty_batches[0].num_rows(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn avro_source_case_insensitive_matching_handles_nested_structs_and_multi_file_casing()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let file1_struct_fields: Fields = vec![
+            Field::new("y", DataType::Int32, true),
+            Field::new("z", DataType::Int32, true),
+        ]
+        .into();
+        let file1_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int32, true),
+                Field::new("c", DataType::Struct(file1_struct_fields.clone()), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![10])),
+                Arc::new(StructArray::try_new(
+                    file1_struct_fields,
+                    vec![
+                        Arc::new(Int32Array::from(vec![100])),
+                        Arc::new(Int32Array::from(vec![200])),
+                    ],
+                    None,
+                )?),
+            ],
+        )?;
+
+        let file2_struct_fields: Fields = vec![
+            Field::new("Y", DataType::Int32, true),
+            Field::new("Z", DataType::Int32, true),
+        ]
+        .into();
+        let file2_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("K", DataType::Int32, true),
+                Field::new("C", DataType::Struct(file2_struct_fields.clone()), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![20])),
+                Arc::new(StructArray::try_new(
+                    file2_struct_fields,
+                    vec![
+                        Arc::new(Int32Array::from(vec![300])),
+                        Arc::new(Int32Array::from(vec![400])),
+                    ],
+                    None,
+                )?),
+            ],
+        )?;
+
+        let target_schema = Arc::new(nullable_query_schema(&Schema::new(vec![
+            Field::new("K", DataType::Int64, false),
+            Field::new(
+                "C",
+                DataType::Struct(
+                    vec![
+                        Field::new("Y", DataType::Int64, false),
+                        Field::new("z", DataType::Int32, false),
+                    ]
+                    .into(),
+                ),
+                false,
+            ),
+        ])));
+
+        for (batch, expected_k, expected_y) in [
+            (file1_batch, 10_i64, 100_i64),
+            (file2_batch, 20_i64, 300_i64),
+        ] {
+            let bytes = encode_avro(&batch)?;
+            let batches = read_avro_batches(
+                bytes,
+                Arc::clone(&target_schema),
+                None,
+                StructFieldMatching::CaseInsensitiveName,
+            )
+            .await?;
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].schema(), target_schema);
+            assert_eq!(
+                batches[0].column(0).as_primitive::<Int64Type>().value(0),
+                expected_k
+            );
+            assert_eq!(
+                batches[0]
+                    .column(1)
+                    .as_struct()
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .value(0),
+                expected_y
+            );
+        }
+        Ok(())
+    }
+}

@@ -16,13 +16,24 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, GetResultPayload, ObjectStore, ObjectStoreExt};
+use sail_common_datafusion::schema_evolution::StructFieldMatching;
 
 use crate::formats::arrow::ArrowSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
-use crate::listing::utils::{NanosecondTimestamps, try_merge_normalized};
+use crate::listing::utils::{NanosecondTimestamps, SchemaSampling, try_merge_normalized};
 
-#[derive(Debug, Default, Clone)]
-pub struct ArrowReadFormat;
+#[derive(Debug, Clone)]
+pub struct ArrowReadFormat {
+    matching: StructFieldMatching,
+}
+
+impl Default for ArrowReadFormat {
+    fn default() -> Self {
+        Self {
+            matching: StructFieldMatching::Name,
+        }
+    }
+}
 
 const ARROW_MAGIC: [u8; 6] = *b"ARROW1";
 const CONTINUATION_MARKER: [u8; 4] = [0xff; 4];
@@ -49,6 +60,24 @@ async fn is_object_in_arrow_ipc_file_format(
 
 #[async_trait::async_trait]
 impl ReadFormat for ArrowReadFormat {
+    fn configure_schema_inference(
+        &mut self,
+        _ctx: &dyn Session,
+        _hadoop_paths: bool,
+        case_sensitive: bool,
+    ) -> Result<SchemaSampling> {
+        self.matching = if !case_sensitive {
+            StructFieldMatching::CaseInsensitiveName
+        } else {
+            StructFieldMatching::Name
+        };
+        Ok(SchemaSampling::Sample)
+    }
+
+    fn statistics_field_matching(&self) -> StructFieldMatching {
+        self.matching
+    }
+
     async fn infer_compression(
         &self,
         _ctx: &dyn Session,
@@ -122,9 +151,9 @@ impl ReadFormat for ArrowReadFormat {
             if is_object_in_arrow_ipc_file_format(Arc::clone(&object_store), object_location)
                 .await?
             {
-                ArrowSource::new_file_source(input.schema)
+                ArrowSource::new_file_source(input.schema).with_field_matching(self.matching)
             } else {
-                ArrowSource::new_stream_file_source(input.schema)
+                ArrowSource::new_stream_file_source(input.schema).with_field_matching(self.matching)
             };
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))

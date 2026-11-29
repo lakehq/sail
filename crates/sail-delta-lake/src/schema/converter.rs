@@ -744,8 +744,9 @@ fn enrich_arrow_with_parquet_field_ids(
 mod tests {
     use std::collections::HashMap;
 
-    use datafusion::arrow::array::{Int64Array, NullArray};
+    use datafusion::arrow::array::{Int32Array, Int64Array, NullArray, TimestampMicrosecondArray};
     use datafusion::arrow::buffer::NullBuffer;
+    use datafusion::arrow::datatypes::{Fields, TimeUnit};
     use datafusion::arrow::record_batch::RecordBatchOptions;
 
     use super::*;
@@ -1081,10 +1082,7 @@ mod tests {
 
     #[test]
     fn restore_logical_record_batch_handles_nullable_physical_to_not_null_target() -> Result<()> {
-        use datafusion::arrow::array::{Int32Array, TimestampMicrosecondArray};
-        use datafusion::arrow::datatypes::TimeUnit;
-
-        let source_struct_fields: datafusion::arrow::datatypes::Fields = vec![
+        let source_struct_fields: Fields = vec![
             Field::new(
                 "y",
                 ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
@@ -1093,7 +1091,7 @@ mod tests {
             Field::new("z", ArrowDataType::Int32, true),
         ]
         .into();
-        let target_struct_fields: datafusion::arrow::datatypes::Fields = vec![
+        let target_struct_fields: Fields = vec![
             Field::new(
                 "y",
                 ArrowDataType::Timestamp(

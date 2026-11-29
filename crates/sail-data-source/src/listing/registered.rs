@@ -138,8 +138,8 @@ pub(super) async fn prepare_registered_scan(
     options: RegisteredReadOptions,
 ) -> Result<ListingTableSource> {
     let mut config = source.config().clone();
-    // Parquet uses the catalog schema and resolves physical field names for each file.
-    if config.table_paths.is_empty() || options.format == "parquet" {
+    // Parquet, Arrow, and Avro use the catalog schema and resolve physical field names per file.
+    if config.table_paths.is_empty() || matches!(options.format, "parquet" | "arrow" | "avro") {
         return ListingTableSource::try_new(config);
     }
 

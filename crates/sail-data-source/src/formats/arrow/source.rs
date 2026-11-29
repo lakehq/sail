@@ -20,14 +20,14 @@
 //! refers to the Arrow IPC stream format, not streaming I/O. Both formats can be stored
 //! in files on disk or object storage.
 
-use std::io::{Cursor, Seek};
+use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Seek;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{
-    Array, ArrayData, ArrayRef, RecordBatch, RecordBatchOptions, make_array,
-};
+use datafusion::arrow::array::{RecordBatch, RecordBatchReader};
 use datafusion::arrow::buffer::Buffer;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::ipc;
 use datafusion::arrow::ipc::reader::{FileDecoder, FileReader, StreamReader};
 use datafusion::physical_expr::PhysicalExpr;
@@ -45,8 +45,12 @@ use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion_datasource::{PartitionedFile, TableSchema, as_file_source};
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use object_store::{GetOptions, GetRange, GetResultPayload, ObjectStore, ObjectStoreExt};
-use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
+use sail_common_datafusion::schema_evolution::{
+    SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
+    find_matching_struct_field,
+};
 
 /// Enum indicating which Arrow IPC format to use
 #[derive(Clone, Copy, Debug)]
@@ -57,202 +61,11 @@ enum ArrowFormat {
     Stream,
 }
 
-fn ipc_projection_for_schema(file_schema: &Schema, target_schema: &Schema) -> Option<Vec<usize>> {
-    let projection = target_schema
-        .fields()
-        .iter()
-        .filter_map(|field| {
-            file_schema
-                .column_with_name(field.name())
-                .map(|(idx, _)| idx)
-        })
-        .collect::<Vec<_>>();
-
-    let identity_projection = projection.len() == file_schema.fields().len()
-        && projection
-            .iter()
-            .enumerate()
-            .all(|(idx, value)| idx == *value);
-
-    (!identity_projection).then_some(projection)
-}
-
-enum ArrowBatchAdapter {
-    Identity,
-    WidenNullability(SchemaRef),
-    Adapt(BatchAdapter),
-}
-
-impl ArrowBatchAdapter {
-    fn try_new(reader_schema: &SchemaRef, target_schema: &SchemaRef) -> Result<Self> {
-        if reader_schema.as_ref() == target_schema.as_ref() {
-            return Ok(Self::Identity);
-        }
-        if is_nullability_widening_schema(reader_schema.as_ref(), target_schema.as_ref()) {
-            return Ok(Self::WidenNullability(Arc::clone(target_schema)));
-        }
-        let adapter = BatchAdapterFactory::new(Arc::clone(target_schema))
-            .with_adapter_factory(Arc::new(SchemaEvolutionPhysicalExprAdapterFactory {}))
-            .make_adapter(reader_schema)?;
-        Ok(Self::Adapt(adapter))
-    }
-
-    fn adapt_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
-        match self {
-            Self::Identity => Ok(batch),
-            Self::WidenNullability(target_schema) => {
-                widen_record_batch_nullability(&batch, target_schema)
-            }
-            Self::Adapt(adapter) => adapter.adapt_batch(&batch),
-        }
-    }
-}
-
-fn is_nullability_widening_schema(source: &Schema, target: &Schema) -> bool {
-    source.fields().len() == target.fields().len()
-        && source
-            .fields()
-            .iter()
-            .zip(target.fields().iter())
-            .all(|(s, t)| is_nullability_widening_field(s, t))
-}
-
-fn is_nullability_widening_field(source: &Field, target: &Field) -> bool {
-    source.name() == target.name()
-        && source.metadata() == target.metadata()
-        && (!source.is_nullable() || target.is_nullable())
-        && is_nullability_widening_data_type(source.data_type(), target.data_type())
-}
-
-fn is_nullability_widening_data_type(source: &DataType, target: &DataType) -> bool {
-    if source == target {
-        return true;
-    }
-    match (source, target) {
-        (DataType::Struct(s), DataType::Struct(t)) => {
-            s.len() == t.len()
-                && s.iter()
-                    .zip(t.iter())
-                    .all(|(sf, tf)| is_nullability_widening_field(sf, tf))
-        }
-        (DataType::List(s), DataType::List(t))
-        | (DataType::LargeList(s), DataType::LargeList(t))
-        | (DataType::ListView(s), DataType::ListView(t))
-        | (DataType::LargeListView(s), DataType::LargeListView(t)) => {
-            is_nullability_widening_field(s, t)
-        }
-        (DataType::FixedSizeList(s, sn), DataType::FixedSizeList(t, tn)) => {
-            sn == tn && is_nullability_widening_field(s, t)
-        }
-        (DataType::Map(se, ss), DataType::Map(te, ts)) => {
-            ss == ts && is_nullability_widening_field(se, te)
-        }
-        (DataType::Dictionary(sk, sv), DataType::Dictionary(tk, tv)) => {
-            sk == tk && is_nullability_widening_data_type(sv, tv)
-        }
-        (DataType::RunEndEncoded(sr, sv), DataType::RunEndEncoded(tr, tv)) => {
-            sr == tr && is_nullability_widening_field(sv, tv)
-        }
-        (DataType::Union(sf, sm), DataType::Union(tf, tm)) => {
-            sm == tm
-                && sf.len() == tf.len()
-                && sf
-                    .iter()
-                    .zip(tf.iter())
-                    .all(|((sid, sfield), (tid, tfield))| {
-                        sid == tid && is_nullability_widening_field(sfield, tfield)
-                    })
-        }
-        _ => false,
-    }
-}
-
-fn widen_record_batch_nullability(
-    batch: &RecordBatch,
-    target_schema: &SchemaRef,
-) -> Result<RecordBatch> {
-    let columns = batch
-        .columns()
-        .iter()
-        .zip(target_schema.fields().iter())
-        .map(|(column, target_field)| widen_array_nullability(column, target_field.data_type()))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RecordBatch::try_new_with_options(
-        Arc::clone(target_schema),
-        columns,
-        &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
-    )?)
-}
-
-fn widen_array_nullability(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
-    if array.data_type() == target_type {
-        return Ok(Arc::clone(array));
-    }
-    Ok(make_array(widen_array_data_nullability(
-        array.to_data(),
-        target_type,
-    )?))
-}
-
-fn widen_array_data_nullability(data: ArrayData, target_type: &DataType) -> Result<ArrayData> {
-    if data.data_type() == target_type {
-        return Ok(data);
-    }
-    let children = match target_type {
-        DataType::Struct(fields) => data
-            .child_data()
-            .iter()
-            .zip(fields.iter())
-            .map(|(child, field)| widen_array_data_nullability(child.clone(), field.data_type()))
-            .collect::<Result<Vec<_>>>()?,
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::Map(field, _) => data
-            .child_data()
-            .iter()
-            .map(|child| widen_array_data_nullability(child.clone(), field.data_type()))
-            .collect::<Result<Vec<_>>>()?,
-        DataType::Dictionary(_, value_type) => data
-            .child_data()
-            .iter()
-            .map(|child| widen_array_data_nullability(child.clone(), value_type.as_ref()))
-            .collect::<Result<Vec<_>>>()?,
-        DataType::RunEndEncoded(_, value_field) => data
-            .child_data()
-            .iter()
-            .enumerate()
-            .map(|(index, child)| {
-                if index == 1 {
-                    widen_array_data_nullability(child.clone(), value_field.data_type())
-                } else {
-                    Ok(child.clone())
-                }
-            })
-            .collect::<Result<Vec<_>>>()?,
-        DataType::Union(fields, _) => data
-            .child_data()
-            .iter()
-            .zip(fields.iter())
-            .map(|(child, (_, field))| {
-                widen_array_data_nullability(child.clone(), field.data_type())
-            })
-            .collect::<Result<Vec<_>>>()?,
-        _ => data.child_data().to_vec(),
-    };
-    Ok(data
-        .into_builder()
-        .data_type(target_type.clone())
-        .child_data(children)
-        .build()?)
-}
-
 /// `FileOpener` for Arrow IPC stream format. Supports only sequential reading.
 pub(crate) struct ArrowStreamFileOpener {
     object_store: Arc<dyn ObjectStore>,
     projected_file_schema: SchemaRef,
+    field_matching: StructFieldMatching,
 }
 
 impl FileOpener for ArrowStreamFileOpener {
@@ -264,6 +77,7 @@ impl FileOpener for ArrowStreamFileOpener {
         }
         let object_store = Arc::clone(&self.object_store);
         let projected_file_schema = Arc::clone(&self.projected_file_schema);
+        let field_matching = self.field_matching;
 
         Ok(Box::pin(async move {
             let r = object_store
@@ -272,50 +86,23 @@ impl FileOpener for ArrowStreamFileOpener {
 
             let stream = match r.payload {
                 #[cfg(not(target_arch = "wasm32"))]
-                GetResultPayload::File(mut file, _) => {
-                    let probe = StreamReader::try_new(file.try_clone()?, None)?;
-                    let projection = ipc_projection_for_schema(
-                        probe.schema().as_ref(),
-                        projected_file_schema.as_ref(),
-                    );
-                    let reader = match projection {
-                        Some(projection) => {
-                            file.rewind()?;
-                            StreamReader::try_new(file, Some(projection))?
-                        }
-                        None => probe,
-                    };
-                    let adapter =
-                        ArrowBatchAdapter::try_new(&reader.schema(), &projected_file_schema)?;
-                    futures::stream::iter(reader)
-                        .map(move |r| {
-                            r.map_err(Into::into)
-                                .and_then(|batch| adapter.adapt_batch(batch))
-                        })
-                        .boxed()
-                }
-                GetResultPayload::Stream(_) => {
-                    let bytes = r.bytes().await?;
-                    let probe = StreamReader::try_new(Cursor::new(bytes.clone()), None)?;
-                    let projection = ipc_projection_for_schema(
-                        probe.schema().as_ref(),
-                        projected_file_schema.as_ref(),
-                    );
-                    let reader = match projection {
-                        Some(projection) => {
-                            StreamReader::try_new(Cursor::new(bytes), Some(projection))?
-                        }
-                        None => probe,
-                    };
-                    let adapter =
-                        ArrowBatchAdapter::try_new(&reader.schema(), &projected_file_schema)?;
-                    futures::stream::iter(reader)
-                        .map(move |r| {
-                            r.map_err(Into::into)
-                                .and_then(|batch| adapter.adapt_batch(batch))
-                        })
-                        .boxed()
-                }
+                GetResultPayload::File(file, _) => open_ipc_stream(
+                    file,
+                    |f| Ok(StreamReader::try_new(f.try_clone()?, None)?),
+                    |mut f, p| {
+                        f.rewind()?;
+                        Ok(StreamReader::try_new(f, Some(p))?)
+                    },
+                    &projected_file_schema,
+                    field_matching,
+                )?,
+                GetResultPayload::Stream(_) => open_ipc_stream(
+                    r.bytes().await?,
+                    |bytes| Ok(StreamReader::try_new(Cursor::new(bytes.clone()), None)?),
+                    |bytes, p| Ok(StreamReader::try_new(Cursor::new(bytes), Some(p))?),
+                    &projected_file_schema,
+                    field_matching,
+                )?,
             };
 
             Ok(stream)
@@ -327,12 +114,14 @@ impl FileOpener for ArrowStreamFileOpener {
 pub(crate) struct ArrowFileOpener {
     object_store: Arc<dyn ObjectStore>,
     projected_file_schema: SchemaRef,
+    field_matching: StructFieldMatching,
 }
 
 impl FileOpener for ArrowFileOpener {
     fn open(&self, partitioned_file: PartitionedFile) -> Result<FileOpenFuture> {
         let object_store = Arc::clone(&self.object_store);
         let projected_file_schema = Arc::clone(&self.projected_file_schema);
+        let field_matching = self.field_matching;
 
         Ok(Box::pin(async move {
             let range = partitioned_file.range.clone();
@@ -343,54 +132,23 @@ impl FileOpener for ArrowFileOpener {
                         .await?;
                     let stream = match r.payload {
                         #[cfg(not(target_arch = "wasm32"))]
-                        GetResultPayload::File(mut file, _) => {
-                            let probe = FileReader::try_new(file.try_clone()?, None)?;
-                            let projection = ipc_projection_for_schema(
-                                probe.schema().as_ref(),
-                                projected_file_schema.as_ref(),
-                            );
-                            let reader = match projection {
-                                Some(projection) => {
-                                    file.rewind()?;
-                                    FileReader::try_new(file, Some(projection))?
-                                }
-                                None => probe,
-                            };
-                            let adapter = ArrowBatchAdapter::try_new(
-                                &reader.schema(),
-                                &projected_file_schema,
-                            )?;
-                            futures::stream::iter(reader)
-                                .map(move |r| {
-                                    r.map_err(Into::into)
-                                        .and_then(|batch| adapter.adapt_batch(batch))
-                                })
-                                .boxed()
-                        }
-                        GetResultPayload::Stream(_) => {
-                            let bytes = r.bytes().await?;
-                            let probe = FileReader::try_new(Cursor::new(bytes.clone()), None)?;
-                            let projection = ipc_projection_for_schema(
-                                probe.schema().as_ref(),
-                                projected_file_schema.as_ref(),
-                            );
-                            let reader = match projection {
-                                Some(projection) => {
-                                    FileReader::try_new(Cursor::new(bytes), Some(projection))?
-                                }
-                                None => probe,
-                            };
-                            let adapter = ArrowBatchAdapter::try_new(
-                                &reader.schema(),
-                                &projected_file_schema,
-                            )?;
-                            futures::stream::iter(reader)
-                                .map(move |r| {
-                                    r.map_err(Into::into)
-                                        .and_then(|batch| adapter.adapt_batch(batch))
-                                })
-                                .boxed()
-                        }
+                        GetResultPayload::File(file, _) => open_ipc_stream(
+                            file,
+                            |f| Ok(FileReader::try_new(f.try_clone()?, None)?),
+                            |mut f, p| {
+                                f.rewind()?;
+                                Ok(FileReader::try_new(f, Some(p))?)
+                            },
+                            &projected_file_schema,
+                            field_matching,
+                        )?,
+                        GetResultPayload::Stream(_) => open_ipc_stream(
+                            r.bytes().await?,
+                            |bytes| Ok(FileReader::try_new(Cursor::new(bytes.clone()), None)?),
+                            |bytes, p| Ok(FileReader::try_new(Cursor::new(bytes), Some(p))?),
+                            &projected_file_schema,
+                            field_matching,
+                        )?,
                     };
 
                     Ok(stream)
@@ -438,13 +196,17 @@ impl FileOpener for ArrowFileOpener {
                     let projection = ipc_projection_for_schema(
                         file_schema.as_ref(),
                         projected_file_schema.as_ref(),
-                    );
+                        field_matching,
+                    )?;
                     let reader_schema = match &projection {
                         Some(indices) => Arc::new(file_schema.project(indices)?),
                         None => Arc::clone(&file_schema),
                     };
-                    let adapter =
-                        ArrowBatchAdapter::try_new(&reader_schema, &projected_file_schema)?;
+                    let adapter = ArrowBatchAdapter::try_new(
+                        &reader_schema,
+                        &projected_file_schema,
+                        field_matching,
+                    )?;
                     let mut decoder = FileDecoder::new(file_schema, footer.version());
                     if let Some(projection) = projection {
                         decoder = decoder.with_projection(projection);
@@ -525,6 +287,7 @@ pub struct ArrowSource {
     metrics: ExecutionPlanMetricsSet,
     projection: SplitProjection,
     table_schema: TableSchema,
+    field_matching: StructFieldMatching,
 }
 
 impl ArrowSource {
@@ -536,6 +299,7 @@ impl ArrowSource {
             metrics: ExecutionPlanMetricsSet::new(),
             projection: SplitProjection::unprojected(&table_schema),
             table_schema,
+            field_matching: StructFieldMatching::Name,
         }
     }
 
@@ -547,7 +311,19 @@ impl ArrowSource {
             metrics: ExecutionPlanMetricsSet::new(),
             projection: SplitProjection::unprojected(&table_schema),
             table_schema,
+            field_matching: StructFieldMatching::Name,
         }
+    }
+
+    /// Sets the field matching mode used to match columns and nested struct fields.
+    pub fn with_field_matching(mut self, field_matching: StructFieldMatching) -> Self {
+        self.field_matching = field_matching;
+        self
+    }
+
+    /// Returns the configured field matching mode.
+    pub fn field_matching(&self) -> StructFieldMatching {
+        self.field_matching
     }
 }
 
@@ -569,10 +345,12 @@ impl FileSource for ArrowSource {
             ArrowFormat::File => Arc::new(ArrowFileOpener {
                 object_store,
                 projected_file_schema,
+                field_matching: self.field_matching,
             }),
             ArrowFormat::Stream => Arc::new(ArrowStreamFileOpener {
                 object_store,
                 projected_file_schema,
+                field_matching: self.field_matching,
             }),
         };
         ProjectionOpener::try_new(split_projection, opener, self.table_schema.file_schema())
@@ -601,8 +379,20 @@ impl FileSource for ArrowSource {
         config: &FileScanConfig,
     ) -> Result<Option<FileScanConfig>> {
         match self.format {
-            ArrowFormat::Stream => Ok(None),
+            ArrowFormat::Stream => {
+                // The Arrow IPC stream format doesn't support range-based parallel reading
+                // because it lacks a footer with the information that would be needed to
+                // make range-based parallel reading practical. Without the data in the
+                // footer you would either need to read the entire file and record the
+                // offsets of the record batches and dictionaries, essentially recreating
+                // the footer's contents, or else each partition would need to read the
+                // entire file up to the correct offset which is a lot of duplicate I/O.
+                // We're opting to avoid that entirely by only acting on a single partition
+                // and reading sequentially.
+                Ok(None)
+            }
             ArrowFormat::File => {
+                // Use the default trait implementation logic for file format
                 use datafusion_datasource::file_groups::FileGroupPartitioner;
 
                 if config.file_compression_type.is_compressed() {
@@ -660,16 +450,99 @@ impl From<ArrowSource> for Arc<dyn FileSource> {
 }
 // SPDX-SnippetEnd
 
+fn ipc_projection_for_schema(
+    file_schema: &Schema,
+    target_schema: &Schema,
+    field_matching: StructFieldMatching,
+) -> Result<Option<Vec<usize>>> {
+    let mut projection = Vec::with_capacity(target_schema.fields().len());
+    for field in target_schema.fields() {
+        if let Some((idx, _)) =
+            find_matching_struct_field(file_schema.fields(), field, field_matching)?
+        {
+            projection.push(idx);
+        }
+    }
+
+    let identity_projection = projection.len() == file_schema.fields().len()
+        && projection
+            .iter()
+            .enumerate()
+            .all(|(idx, value)| idx == *value);
+
+    Ok((!identity_projection).then_some(projection))
+}
+
+enum ArrowBatchAdapter {
+    Identity,
+    Adapt(BatchAdapter),
+}
+
+impl ArrowBatchAdapter {
+    fn try_new(
+        reader_schema: &SchemaRef,
+        target_schema: &SchemaRef,
+        field_matching: StructFieldMatching,
+    ) -> Result<Self> {
+        if reader_schema.as_ref() == target_schema.as_ref() {
+            return Ok(Self::Identity);
+        }
+        let adapter = BatchAdapterFactory::new(Arc::clone(target_schema))
+            .with_adapter_factory(Arc::new(
+                SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(field_matching),
+            ))
+            .make_adapter(reader_schema)?;
+        Ok(Self::Adapt(adapter))
+    }
+
+    fn adapt_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        match self {
+            Self::Identity => Ok(batch),
+            Self::Adapt(adapter) => adapter.adapt_batch(&batch),
+        }
+    }
+}
+
+fn open_ipc_stream<S, R>(
+    state: S,
+    probe: impl FnOnce(&S) -> Result<R>,
+    reopen: impl FnOnce(S, Vec<usize>) -> Result<R>,
+    target_schema: &SchemaRef,
+    field_matching: StructFieldMatching,
+) -> Result<BoxStream<'static, Result<RecordBatch>>>
+where
+    R: RecordBatchReader + Send + 'static,
+{
+    let probed = probe(&state)?;
+    let reader = match ipc_projection_for_schema(
+        probed.schema().as_ref(),
+        target_schema.as_ref(),
+        field_matching,
+    )? {
+        Some(projection) => reopen(state, projection)?,
+        None => probed,
+    };
+    let adapter = ArrowBatchAdapter::try_new(&reader.schema(), target_schema, field_matching)?;
+    Ok(futures::stream::iter(reader)
+        .map(move |r| {
+            r.map_err(Into::into)
+                .and_then(|batch| adapter.adapt_batch(batch))
+        })
+        .boxed())
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
     use datafusion::arrow::array::{
-        AsArray, Decimal128Array, DictionaryArray, FixedSizeListArray, Int32Array, LargeListArray,
-        LargeListViewArray, ListArray, ListViewArray, MapArray, RunArray, StringArray, StructArray,
-        TimestampMicrosecondArray, UnionArray,
+        Array, ArrayRef, AsArray, Decimal128Array, DictionaryArray, FixedSizeListArray, Int32Array,
+        LargeListArray, LargeListViewArray, ListArray, ListViewArray, MapArray, RunArray,
+        StringArray, StructArray, TimestampMicrosecondArray, UnionArray, make_array,
     };
     use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-    use datafusion::arrow::datatypes::{Int32Type, Int64Type, TimeUnit, UnionMode};
+    use datafusion::arrow::datatypes::{
+        DataType, Field, Fields, Int32Type, Int64Type, TimeUnit, UnionMode,
+    };
     use datafusion::arrow::ipc::writer::{FileWriter, StreamWriter};
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
@@ -692,12 +565,13 @@ mod tests {
         Ok(Bytes::from(buf))
     }
 
-    async fn read_batches(
+    async fn read_batches_with_matching(
         bytes: Bytes,
         target_schema: SchemaRef,
         stream_format: bool,
         with_range: bool,
         projection: Option<Vec<usize>>,
+        field_matching: StructFieldMatching,
     ) -> Result<Vec<RecordBatch>> {
         let file_size = bytes.len() as u64;
         let object_store = Arc::new(InMemory::new());
@@ -710,11 +584,12 @@ mod tests {
             .put(&partitioned_file.object_meta.location, bytes.into())
             .await?;
 
-        let source: Arc<dyn FileSource> = if stream_format {
-            Arc::new(ArrowSource::new_stream_file_source(target_schema))
+        let source = if stream_format {
+            ArrowSource::new_stream_file_source(target_schema).with_field_matching(field_matching)
         } else {
-            Arc::new(ArrowSource::new_file_source(target_schema))
+            ArrowSource::new_file_source(target_schema).with_field_matching(field_matching)
         };
+        let source: Arc<dyn FileSource> = Arc::new(source);
         let mut builder =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::clone(&source));
         if let Some(projection) = projection {
@@ -730,6 +605,24 @@ mod tests {
             batches.push(batch?);
         }
         Ok(batches)
+    }
+
+    async fn read_batches(
+        bytes: Bytes,
+        target_schema: SchemaRef,
+        stream_format: bool,
+        with_range: bool,
+        projection: Option<Vec<usize>>,
+    ) -> Result<Vec<RecordBatch>> {
+        read_batches_with_matching(
+            bytes,
+            target_schema,
+            stream_format,
+            with_range,
+            projection,
+            StructFieldMatching::Name,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -886,16 +779,17 @@ mod tests {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].schema(), nullable_schema);
             assert_eq!(batches[0].num_rows(), 2);
-            let DataType::Union(_, UnionMode::Dense) = batches[0].column(9).data_type() else {
-                unreachable!()
-            };
+            assert!(matches!(
+                batches[0].column(9).data_type(),
+                DataType::Union(_, UnionMode::Dense)
+            ));
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn adapts_situation1_type_casts_reordering_and_missing_columns() -> Result<()> {
-        let physical_struct_fields: datafusion::arrow::datatypes::Fields = vec![
+    async fn adapts_type_casts_reordering_and_missing_columns_for_not_null_schema() -> Result<()> {
+        let physical_struct_fields: Fields = vec![
             Field::new(
                 "y",
                 DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
@@ -904,10 +798,45 @@ mod tests {
             Field::new("z", DataType::Int32, true),
         ]
         .into();
+        let dict_union_vals: ArrayRef = Arc::new(UnionArray::try_new(
+            [
+                (0, Arc::new(Field::new("i", DataType::Int32, false))),
+                (1, Arc::new(Field::new("s", DataType::Utf8, false))),
+            ]
+            .into_iter()
+            .collect(),
+            vec![0, 1].into(),
+            Some(vec![0, 0].into()),
+            vec![
+                Arc::new(Int32Array::from(vec![7])),
+                Arc::new(StringArray::from(vec!["ok"])),
+            ],
+        )?);
+        let dict_union: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1]),
+            dict_union_vals,
+        )?);
+        let dict_struct: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1]),
+            Arc::new(StructArray::try_new(
+                vec![
+                    Field::new("a", DataType::Int32, false),
+                    Field::new("b", DataType::Int32, false),
+                ]
+                .into(),
+                vec![
+                    Arc::new(Int32Array::from(vec![10, 20])),
+                    Arc::new(Int32Array::from(vec![30, 40])),
+                ],
+                None,
+            )?),
+        )?);
         let physical_schema = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int32, true),
             Field::new("d", DataType::Decimal128(10, 2), true),
             Field::new("c", DataType::Struct(physical_struct_fields.clone()), true),
+            Field::new("du", dict_union.data_type().clone(), false),
+            Field::new("ds", dict_struct.data_type().clone(), false),
         ]));
         let batch = RecordBatch::try_new(
             physical_schema,
@@ -928,6 +857,8 @@ mod tests {
                     ],
                     None,
                 )?),
+                dict_union,
+                dict_struct,
             ],
         )?;
 
@@ -949,6 +880,32 @@ mod tests {
             ),
             Field::new("k", DataType::Int64, false),
             Field::new("d", DataType::Decimal128(18, 2), false),
+            Field::new(
+                "du",
+                DataType::Dictionary(
+                    Box::new(DataType::Int32),
+                    Box::new(DataType::Union(
+                        [
+                            (0, Arc::new(Field::new("i", DataType::Int32, false))),
+                            (1, Arc::new(Field::new("s", DataType::Utf8, false))),
+                        ]
+                        .into_iter()
+                        .collect(),
+                        UnionMode::Dense,
+                    )),
+                ),
+                false,
+            ),
+            Field::new(
+                "ds",
+                DataType::Dictionary(
+                    Box::new(DataType::Int32),
+                    Box::new(DataType::Struct(
+                        vec![Field::new("a", DataType::Int64, false)].into(),
+                    )),
+                ),
+                false,
+            ),
             Field::new("missing", DataType::Utf8, false),
         ])));
 
@@ -972,7 +929,7 @@ mod tests {
                     .as_ref(),
                 &[10, 20]
             );
-            assert_eq!(batches[0].column(3).null_count(), 2);
+            assert_eq!(batches[0].column(5).null_count(), 2);
 
             // Empty projection (e.g. SELECT count(*)) preserves row count.
             let empty_batches = read_batches(
@@ -986,6 +943,105 @@ mod tests {
             assert_eq!(empty_batches.len(), 1);
             assert_eq!(empty_batches[0].num_columns(), 0);
             assert_eq!(empty_batches[0].num_rows(), 2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn case_insensitive_matching_handles_nested_structs_and_multi_file_casing() -> Result<()>
+    {
+        let file1_struct_fields: Fields = vec![
+            Field::new("y", DataType::Int32, true),
+            Field::new("z", DataType::Int32, true),
+        ]
+        .into();
+        let file1_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int32, true),
+                Field::new("c", DataType::Struct(file1_struct_fields.clone()), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![10])),
+                Arc::new(StructArray::try_new(
+                    file1_struct_fields,
+                    vec![
+                        Arc::new(Int32Array::from(vec![100])),
+                        Arc::new(Int32Array::from(vec![200])),
+                    ],
+                    None,
+                )?),
+            ],
+        )?;
+
+        let file2_struct_fields: Fields = vec![
+            Field::new("Y", DataType::Int32, true),
+            Field::new("Z", DataType::Int32, true),
+        ]
+        .into();
+        let file2_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("K", DataType::Int32, true),
+                Field::new("C", DataType::Struct(file2_struct_fields.clone()), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![20])),
+                Arc::new(StructArray::try_new(
+                    file2_struct_fields,
+                    vec![
+                        Arc::new(Int32Array::from(vec![300])),
+                        Arc::new(Int32Array::from(vec![400])),
+                    ],
+                    None,
+                )?),
+            ],
+        )?;
+
+        let target_schema = Arc::new(nullable_query_schema(&Schema::new(vec![
+            Field::new("K", DataType::Int64, false),
+            Field::new(
+                "C",
+                DataType::Struct(
+                    vec![
+                        Field::new("Y", DataType::Int64, false),
+                        Field::new("z", DataType::Int32, false),
+                    ]
+                    .into(),
+                ),
+                false,
+            ),
+        ])));
+
+        for (batch, expected_k, expected_y) in [
+            (file1_batch, 10_i64, 100_i64),
+            (file2_batch, 20_i64, 300_i64),
+        ] {
+            for (stream_format, with_range) in [(false, false), (false, true), (true, false)] {
+                let bytes = encode_ipc(&batch, stream_format)?;
+                let batches = read_batches_with_matching(
+                    bytes,
+                    Arc::clone(&target_schema),
+                    stream_format,
+                    with_range,
+                    None,
+                    StructFieldMatching::CaseInsensitiveName,
+                )
+                .await?;
+                assert_eq!(batches.len(), 1);
+                assert_eq!(batches[0].schema(), target_schema);
+                assert_eq!(
+                    batches[0].column(0).as_primitive::<Int64Type>().value(0),
+                    expected_k
+                );
+                assert_eq!(
+                    batches[0]
+                        .column(1)
+                        .as_struct()
+                        .column(0)
+                        .as_primitive::<Int64Type>()
+                        .value(0),
+                    expected_y
+                );
+            }
         }
         Ok(())
     }

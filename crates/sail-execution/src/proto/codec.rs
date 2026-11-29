@@ -815,14 +815,21 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 Ok(Arc::new(scan))
             }
-            NodeKind::Arrow(r#gen::ArrowExecNode { base_config }) => {
+            NodeKind::Arrow(r#gen::ArrowExecNode {
+                base_config,
+                struct_field_matching,
+            }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let field_matching = Self::try_decode_struct_field_matching(struct_field_matching)?;
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(ArrowSource::new_file_source(table_schema)),
+                    Arc::new(
+                        ArrowSource::new_file_source(table_schema)
+                            .with_field_matching(field_matching),
+                    ),
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
@@ -886,14 +893,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
-            NodeKind::Avro(r#gen::AvroExecNode { base_config }) => {
+            NodeKind::Avro(r#gen::AvroExecNode {
+                base_config,
+                struct_field_matching,
+            }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let field_matching = Self::try_decode_struct_field_matching(struct_field_matching)?;
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(AvroSource::new(table_schema)),
+                    Arc::new(AvroSource::new(table_schema).with_field_matching(field_matching)),
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
@@ -2848,13 +2859,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         base_config,
                         file_compression_type,
                     })
-                } else if file_source.is::<ArrowSource>() {
+                } else if let Some(arrow_source) = file_source.downcast_ref::<ArrowSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
                         proto_converter,
                     )?)?;
-                    NodeKind::Arrow(r#gen::ArrowExecNode { base_config })
+                    let struct_field_matching =
+                        Self::try_encode_struct_field_matching(arrow_source.field_matching());
+                    NodeKind::Arrow(r#gen::ArrowExecNode {
+                        base_config,
+                        struct_field_matching,
+                    })
                 } else if file_source.is::<IcebergImportedFileSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
@@ -2865,13 +2881,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         base_config,
                         format: "avro".into(),
                     })
-                } else if file_source.is::<AvroSource>() {
+                } else if let Some(avro_source) = file_source.downcast_ref::<AvroSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
                         proto_converter,
                     )?)?;
-                    NodeKind::Avro(r#gen::AvroExecNode { base_config })
+                    let struct_field_matching =
+                        Self::try_encode_struct_field_matching(avro_source.field_matching());
+                    NodeKind::Avro(r#gen::AvroExecNode {
+                        base_config,
+                        struct_field_matching,
+                    })
                 } else {
                     return plan_err!("unsupported data source node: {data_source:?}");
                 }

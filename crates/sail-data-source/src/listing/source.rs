@@ -237,16 +237,18 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         let has_explicit_schema = explicit_schema.is_some();
         let (schema, physical) = match explicit_schema {
             Some(schema) => {
-                // Parquet resolves requested fields per file, including case-insensitive matches.
-                let physical =
-                    if T::name() == "parquet" || (read_case_sensitive && !positional_partitions) {
-                        None
-                    } else {
-                        read_format
-                            .infer_schema(ctx, &sampled_files, compression)
-                            .await
-                            .ok()
-                    };
+                // Parquet, Arrow, and Avro resolve requested fields per file,
+                // including case-insensitive matches.
+                let physical = if matches!(T::name(), "parquet" | "arrow" | "avro")
+                    || (read_case_sensitive && !positional_partitions)
+                {
+                    None
+                } else {
+                    read_format
+                        .infer_schema(ctx, &sampled_files, compression)
+                        .await
+                        .ok()
+                };
                 // Spark matches a user-specified schema against the physical file
                 // columns case-insensitively by default (`spark.sql.caseSensitive=false`).
                 // Reconcile the user column names to the physical names up front so that both

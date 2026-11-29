@@ -43,6 +43,9 @@ pub fn nullable_query_field(field: &Field) -> Field {
 }
 
 fn nullable_query_data_type(data_type: &DataType) -> DataType {
+    if crate::variant::is_marked_variant_storage_type(data_type) {
+        return data_type.clone();
+    }
     let child = |field: &FieldRef| Arc::new(nullable_query_field(field));
     match data_type {
         DataType::Struct(fields) => DataType::Struct(fields.iter().map(child).collect()),
@@ -710,11 +713,7 @@ mod tests {
     #[test]
     fn nullable_query_schema_covers_all_arrow_types_and_preserves_invariants() {
         let custom_meta = Metadata::new().with("k", "v");
-        let leaf_non_null =
-            Arc::new(Field::new("leaf", DataType::Int32, false).with_metadata(custom_meta.clone()));
-        let leaf_nullable =
-            Arc::new(Field::new("leaf", DataType::Int32, true).with_metadata(custom_meta.clone()));
-
+        let schema_meta = Metadata::new().with("schema_key", "schema_val");
         let variant_storage = DataType::Struct(
             vec![
                 crate::variant::variant_metadata_field(DataType::Binary, false),
@@ -722,242 +721,139 @@ mod tests {
             ]
             .into(),
         );
-        let variant_marked_field = Field::new("v_marked", variant_storage, false);
-        let variant_ext_field = Field::new(
-            "v_ext",
-            DataType::Struct(
+        let variant_ext_storage = DataType::Struct(
+            vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+
+        let build_schema = |nullable: bool| {
+            let leaf = Arc::new(
+                Field::new("leaf", DataType::Int32, nullable).with_metadata(custom_meta.clone()),
+            );
+            // Invariants stay `false` regardless of `nullable`:
+            // - Map entries struct & key field
+            // - RunEndEncoded run_ends field
+            // - Extension / Variant internal storage fields
+            let map_field = Field::new(
+                "m",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Arc::new(Field::new(
+                                    "key",
+                                    DataType::Struct(vec![Arc::clone(&leaf)].into()),
+                                    false,
+                                )),
+                                Arc::new(Field::new(
+                                    "value",
+                                    DataType::List(Arc::clone(&leaf)),
+                                    nullable,
+                                )),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    true,
+                ),
+                nullable,
+            );
+            let ree_field = Field::new(
+                "ree",
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new("ends", DataType::Int32, false)),
+                    Arc::new(Field::new(
+                        "vals",
+                        DataType::Struct(vec![Arc::clone(&leaf)].into()),
+                        nullable,
+                    )),
+                ),
+                nullable,
+            );
+            let dict_field = Field::new(
+                "dict",
+                DataType::Dictionary(
+                    Box::new(DataType::Int32),
+                    Box::new(DataType::Struct(vec![Arc::clone(&leaf)].into())),
+                ),
+                nullable,
+            );
+            let dict_variant_field = Field::new(
+                "dict_variant",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(variant_storage.clone())),
+                nullable,
+            );
+            let union_dense = Field::new(
+                "ud",
+                DataType::Union(
+                    [
+                        (0, Arc::clone(&leaf)),
+                        (
+                            2,
+                            Arc::new(Field::new(
+                                "nested",
+                                DataType::List(Arc::clone(&leaf)),
+                                nullable,
+                            )),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    UnionMode::Dense,
+                ),
+                nullable,
+            );
+            let union_sparse = Field::new(
+                "us",
+                DataType::Union(
+                    [(1, Arc::clone(&leaf))].into_iter().collect(),
+                    UnionMode::Sparse,
+                ),
+                nullable,
+            );
+            let variant_marked_field = Field::new("v_marked", variant_storage.clone(), nullable);
+            let variant_ext_field = Field::new("v_ext", variant_ext_storage.clone(), nullable)
+                .with_extension_type(parquet_variant_compute::VariantType);
+            let uuid_field =
+                Field::new("u", DataType::FixedSizeBinary(16), nullable).with_extension_type(Uuid);
+
+            Schema::new_with_metadata(
                 vec![
-                    Field::new("metadata", DataType::Binary, false),
-                    Field::new("value", DataType::Binary, false),
-                ]
-                .into(),
-            ),
-            false,
-        )
-        .with_extension_type(parquet_variant_compute::VariantType);
-        let uuid_field =
-            Field::new("u", DataType::FixedSizeBinary(16), false).with_extension_type(Uuid);
-
-        let struct_key_non_null = Field::new(
-            "key",
-            DataType::Struct(vec![Arc::clone(&leaf_non_null)].into()),
-            false,
-        );
-        let struct_key_expected = Field::new(
-            "key",
-            DataType::Struct(vec![Arc::clone(&leaf_nullable)].into()),
-            false,
-        );
-        let map_field = Field::new(
-            "m",
-            DataType::Map(
-                Arc::new(Field::new(
-                    "entries",
-                    DataType::Struct(
-                        vec![
-                            Arc::new(struct_key_non_null),
-                            Arc::new(Field::new(
-                                "value",
-                                DataType::List(Arc::clone(&leaf_non_null)),
-                                false,
-                            )),
-                        ]
-                        .into(),
+                    Field::new(
+                        "s",
+                        DataType::Struct(vec![Arc::clone(&leaf)].into()),
+                        nullable,
                     ),
-                    false,
-                )),
-                true,
-            ),
-            false,
-        );
-        let map_expected = Field::new(
-            "m",
-            DataType::Map(
-                Arc::new(Field::new(
-                    "entries",
-                    DataType::Struct(
-                        vec![
-                            Arc::new(struct_key_expected),
-                            Arc::new(Field::new(
-                                "value",
-                                DataType::List(Arc::clone(&leaf_nullable)),
-                                true,
-                            )),
-                        ]
-                        .into(),
+                    Field::new("l", DataType::List(Arc::clone(&leaf)), nullable),
+                    Field::new("ll", DataType::LargeList(Arc::clone(&leaf)), nullable),
+                    Field::new(
+                        "fsl",
+                        DataType::FixedSizeList(Arc::clone(&leaf), 3),
+                        nullable,
                     ),
-                    false,
-                )),
-                true,
-            ),
-            true,
-        );
+                    Field::new("lv", DataType::ListView(Arc::clone(&leaf)), nullable),
+                    Field::new("llv", DataType::LargeListView(Arc::clone(&leaf)), nullable),
+                    map_field,
+                    dict_field,
+                    dict_variant_field,
+                    ree_field,
+                    union_dense,
+                    union_sparse,
+                    variant_marked_field,
+                    variant_ext_field,
+                    uuid_field,
+                ],
+                schema_meta.clone(),
+            )
+        };
 
-        let ree_field = Field::new(
-            "ree",
-            DataType::RunEndEncoded(
-                Arc::new(Field::new("ends", DataType::Int32, false)),
-                Arc::new(Field::new(
-                    "vals",
-                    DataType::Struct(vec![Arc::clone(&leaf_non_null)].into()),
-                    false,
-                )),
-            ),
-            false,
-        );
-        let ree_expected = Field::new(
-            "ree",
-            DataType::RunEndEncoded(
-                Arc::new(Field::new("ends", DataType::Int32, false)),
-                Arc::new(Field::new(
-                    "vals",
-                    DataType::Struct(vec![Arc::clone(&leaf_nullable)].into()),
-                    true,
-                )),
-            ),
-            true,
-        );
-
-        let dict_field = Field::new(
-            "dict",
-            DataType::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(DataType::Struct(vec![Arc::clone(&leaf_non_null)].into())),
-            ),
-            false,
-        );
-        let dict_expected = Field::new(
-            "dict",
-            DataType::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(DataType::Struct(vec![Arc::clone(&leaf_nullable)].into())),
-            ),
-            true,
-        );
-
-        let union_dense = Field::new(
-            "ud",
-            DataType::Union(
-                [
-                    (0, Arc::clone(&leaf_non_null)),
-                    (
-                        2,
-                        Arc::new(Field::new(
-                            "nested",
-                            DataType::List(Arc::clone(&leaf_non_null)),
-                            false,
-                        )),
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-                UnionMode::Dense,
-            ),
-            false,
-        );
-        let union_dense_expected = Field::new(
-            "ud",
-            DataType::Union(
-                [
-                    (0, Arc::clone(&leaf_nullable)),
-                    (
-                        2,
-                        Arc::new(Field::new(
-                            "nested",
-                            DataType::List(Arc::clone(&leaf_nullable)),
-                            true,
-                        )),
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-                UnionMode::Dense,
-            ),
-            true,
-        );
-
-        let union_sparse = Field::new(
-            "us",
-            DataType::Union(
-                [(1, Arc::clone(&leaf_non_null))].into_iter().collect(),
-                UnionMode::Sparse,
-            ),
-            false,
-        );
-        let union_sparse_expected = Field::new(
-            "us",
-            DataType::Union(
-                [(1, Arc::clone(&leaf_nullable))].into_iter().collect(),
-                UnionMode::Sparse,
-            ),
-            true,
-        );
-
-        let schema_meta = Metadata::new().with("schema_key", "schema_val");
-        let input = Schema::new_with_metadata(
-            vec![
-                Field::new(
-                    "s",
-                    DataType::Struct(vec![Arc::clone(&leaf_non_null)].into()),
-                    false,
-                ),
-                Field::new("l", DataType::List(Arc::clone(&leaf_non_null)), false),
-                Field::new("ll", DataType::LargeList(Arc::clone(&leaf_non_null)), false),
-                Field::new(
-                    "fsl",
-                    DataType::FixedSizeList(Arc::clone(&leaf_non_null), 3),
-                    false,
-                ),
-                Field::new("lv", DataType::ListView(Arc::clone(&leaf_non_null)), false),
-                Field::new(
-                    "llv",
-                    DataType::LargeListView(Arc::clone(&leaf_non_null)),
-                    false,
-                ),
-                map_field,
-                dict_field,
-                ree_field,
-                union_dense,
-                union_sparse,
-                variant_marked_field.clone(),
-                variant_ext_field.clone(),
-                uuid_field.clone(),
-            ],
-            schema_meta.clone(),
-        );
-
-        let expected = Schema::new_with_metadata(
-            vec![
-                Field::new(
-                    "s",
-                    DataType::Struct(vec![Arc::clone(&leaf_nullable)].into()),
-                    true,
-                ),
-                Field::new("l", DataType::List(Arc::clone(&leaf_nullable)), true),
-                Field::new("ll", DataType::LargeList(Arc::clone(&leaf_nullable)), true),
-                Field::new(
-                    "fsl",
-                    DataType::FixedSizeList(Arc::clone(&leaf_nullable), 3),
-                    true,
-                ),
-                Field::new("lv", DataType::ListView(Arc::clone(&leaf_nullable)), true),
-                Field::new(
-                    "llv",
-                    DataType::LargeListView(Arc::clone(&leaf_nullable)),
-                    true,
-                ),
-                map_expected,
-                dict_expected,
-                ree_expected,
-                union_dense_expected,
-                union_sparse_expected,
-                variant_marked_field.with_nullable(true),
-                variant_ext_field.with_nullable(true),
-                uuid_field.with_nullable(true),
-            ],
-            schema_meta,
-        );
-
+        let input = build_schema(false);
+        let expected = build_schema(true);
         let actual = nullable_query_schema(&input);
         assert_eq!(actual, expected);
         // Verify idempotency.
