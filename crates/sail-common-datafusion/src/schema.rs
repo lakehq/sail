@@ -9,6 +9,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Metadata, Schema};
 use datafusion_common::Result;
+use sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY;
 
 use crate::array::record_batch::{
     cast_array_positionally_recursively, cast_record_batch_positionally,
@@ -16,7 +17,7 @@ use crate::array::record_batch::{
 use crate::uuid::UUID_EXTENSION_NAME;
 
 /// Recursively widens every field in a schema to nullable while preserving
-/// schema metadata, Arrow container invariants, and logical extension storage.
+/// schema metadata, Arrow container invariants, and opaque logical storage.
 pub fn nullable_query_schema(schema: &Schema) -> Schema {
     Schema::new_with_metadata(
         schema
@@ -28,13 +29,23 @@ pub fn nullable_query_schema(schema: &Schema) -> Schema {
     )
 }
 
-/// Spark's nullable query schema for file reads and Iceberg CTAS/RTAS.
-/// Map entries/keys, RunEndEncoded run ends, and the storage layout of logical
-/// extension types retain their nullability invariants.
-pub fn nullable_query_field(field: &Field) -> Field {
-    let data_type = if field.extension_type_name().is_some()
+/// Returns `true` when `field` represents a logical type whose underlying Arrow
+/// `DataType` is an opaque storage layout whose internal nullability invariants
+/// must not be widened (Arrow extension types such as Variant/GeoArrow/UUID,
+/// marked Variant storage structs, and Spark UDTs matching
+/// `UserDefinedType.asNullable == this`).
+fn is_opaque_storage_field(field: &Field) -> bool {
+    field.extension_type_name().is_some()
+        || field.metadata().contains_key(SAIL_SPARK_UDT_METADATA_KEY)
         || crate::variant::is_variant_storage_field(field)
-    {
+}
+
+/// Spark's nullable query schema for file reads and Iceberg CTAS/RTAS.
+/// Map entries/keys, RunEndEncoded run ends, and opaque storage layouts
+/// (Arrow extension types, Variant, and Spark UDTs) retain their internal
+/// nullability invariants.
+pub fn nullable_query_field(field: &Field) -> Field {
+    let data_type = if is_opaque_storage_field(field) {
         field.data_type().clone()
     } else {
         nullable_query_data_type(field.data_type())
@@ -858,5 +869,191 @@ mod tests {
         assert_eq!(actual, expected);
         // Verify idempotency.
         assert_eq!(nullable_query_schema(&actual), expected);
+    }
+
+    #[test]
+    fn nullable_query_schema_preserves_spark_udt_storage_and_recurses_normal_metadata() -> Result<()>
+    {
+        use sail_common::spec::SPARK_METADATA_JSON_KEY;
+
+        let udt_meta = Metadata::new().with(
+            SAIL_SPARK_UDT_METADATA_KEY,
+            r#"{"pyClass":"pyspark.ml.linalg.VectorUDT"}"#,
+        );
+        let vector_storage = DataType::Struct(
+            vec![
+                Field::new("type", DataType::Int8, false),
+                Field::new("size", DataType::Int32, true),
+                Field::new(
+                    "indices",
+                    DataType::List(Arc::new(Field::new("item", DataType::Int32, false))),
+                    true,
+                ),
+                Field::new(
+                    "values",
+                    DataType::List(Arc::new(Field::new("item", DataType::Float64, false))),
+                    true,
+                ),
+            ]
+            .into(),
+        );
+        let point_udt_meta = Metadata::new().with(
+            SAIL_SPARK_UDT_METADATA_KEY,
+            r#"{"pyClass":"pysail.tests.PythonPointUDT"}"#,
+        );
+        let point_storage = DataType::List(Arc::new(Field::new("item", DataType::Float64, false)));
+        let dict_udt_storage =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(vector_storage.clone()));
+
+        let build_schema = |nullable: bool| {
+            let vector_field = |name: &str, field_nullable: bool| {
+                Arc::new(
+                    Field::new(name, vector_storage.clone(), field_nullable)
+                        .with_metadata(udt_meta.clone()),
+                )
+            };
+            let point_field = Arc::new(
+                Field::new("pt", point_storage.clone(), nullable)
+                    .with_metadata(point_udt_meta.clone()),
+            );
+            let dict_udt_field = Field::new("dict_udt", dict_udt_storage.clone(), nullable)
+                .with_metadata(udt_meta.clone());
+
+            let vec_ref = vector_field("v", nullable);
+            let normal_leaf = Arc::new(Field::new("x", DataType::Int32, nullable));
+
+            // Map with UDT keys (staying non-nullable) and UDT values (widening to nullable).
+            let map_udt_kv = Field::new(
+                "map_udt_kv",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![vector_field("key", false), vector_field("value", nullable)]
+                                .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                nullable,
+            );
+            // Map whose key is a normal Struct containing a UDT field: key stays non-nullable,
+            // inner UDT field becomes nullable with its internal storage intact.
+            let map_struct_udt_key = Field::new(
+                "map_struct_udt_key",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Arc::new(Field::new(
+                                    "key",
+                                    DataType::Struct(vec![Arc::clone(&vec_ref)].into()),
+                                    false,
+                                )),
+                                Arc::new(Field::new("value", DataType::Int32, nullable)),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                nullable,
+            );
+
+            // Control case: normal Struct carrying SPARK::metadata::json comment must still recurse.
+            let commented_struct = Field::new(
+                "commented",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, nullable)].into()),
+                nullable,
+            )
+            .with_metadata(
+                Metadata::new().with(SPARK_METADATA_JSON_KEY, r#"{"comment":"normal struct"}"#),
+            );
+
+            Schema::new(vec![
+                (*vec_ref).clone(),
+                (*point_field).clone(),
+                dict_udt_field,
+                Field::new(
+                    "s_udt",
+                    DataType::Struct(vec![Arc::clone(&vec_ref), Arc::clone(&normal_leaf)].into()),
+                    nullable,
+                ),
+                Field::new("l_udt", DataType::List(Arc::clone(&vec_ref)), nullable),
+                Field::new(
+                    "ll_udt",
+                    DataType::LargeList(Arc::clone(&vec_ref)),
+                    nullable,
+                ),
+                Field::new(
+                    "fsl_udt",
+                    DataType::FixedSizeList(Arc::clone(&vec_ref), 2),
+                    nullable,
+                ),
+                Field::new("lv_udt", DataType::ListView(Arc::clone(&vec_ref)), nullable),
+                Field::new(
+                    "llv_udt",
+                    DataType::LargeListView(Arc::clone(&vec_ref)),
+                    nullable,
+                ),
+                map_udt_kv,
+                map_struct_udt_key,
+                Field::new(
+                    "union_dense_udt",
+                    DataType::Union(
+                        [(0, Arc::clone(&vec_ref)), (1, Arc::clone(&normal_leaf))]
+                            .into_iter()
+                            .collect(),
+                        UnionMode::Dense,
+                    ),
+                    nullable,
+                ),
+                Field::new(
+                    "union_sparse_udt",
+                    DataType::Union(
+                        [(0, Arc::clone(&vec_ref))].into_iter().collect(),
+                        UnionMode::Sparse,
+                    ),
+                    nullable,
+                ),
+                Field::new(
+                    "ree_udt",
+                    DataType::RunEndEncoded(
+                        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                        Arc::clone(&vec_ref),
+                    ),
+                    nullable,
+                ),
+                Field::new(
+                    "dict_struct_udt",
+                    DataType::Dictionary(
+                        Box::new(DataType::Int32),
+                        Box::new(DataType::Struct(
+                            vec![Arc::clone(&vec_ref), Arc::clone(&normal_leaf)].into(),
+                        )),
+                    ),
+                    nullable,
+                ),
+                commented_struct,
+            ])
+        };
+
+        let input = build_schema(false);
+        let expected = build_schema(true);
+        let actual = nullable_query_schema(&input);
+        assert_eq!(actual, expected);
+        assert_eq!(nullable_query_schema(&actual), expected);
+
+        // Explicitly confirm the normal commented struct widened its inner field.
+        let commented = actual.field_with_name("commented")?;
+        assert!(commented.is_nullable());
+        assert_eq!(
+            commented.data_type(),
+            &DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into())
+        );
+        Ok(())
     }
 }

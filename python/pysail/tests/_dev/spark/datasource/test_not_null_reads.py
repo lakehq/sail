@@ -782,3 +782,154 @@ def test_arrow_ipc_list_view_and_run_end_encoded_struct_reads(spark, tmp_path):
         {"k": 1, "lv": [1, 2], "llv": [4], "s_lv": {"arr": [1, 2]}, "ree_s": {"a": 10}},
         {"k": 2, "lv": [3], "llv": [5, 6], "s_lv": {"arr": [3]}, "ree_s": {"a": 20}},
     ]
+
+
+def _assert_vector_udt_arrow_storage(pa_type: pa.DataType) -> None:
+    assert pa.types.is_struct(pa_type), f"expected struct storage for VectorUDT, got {pa_type}"
+    by_name = {pa_type.field(i).name: pa_type.field(i) for i in range(pa_type.num_fields)}
+    assert by_name["type"].nullable is False, f"VectorUDT.type must stay non-nullable: {pa_type}"
+    assert by_name["indices"].type.value_field.nullable is False, (
+        f"VectorUDT.indices element must stay non-nullable: {pa_type}"
+    )
+    assert by_name["values"].type.value_field.nullable is False, (
+        f"VectorUDT.values element must stay non-nullable: {pa_type}"
+    )
+
+
+def _assert_vector_udt_spark_metadata(udt_json: dict) -> None:
+    assert udt_json["type"] == "udt"
+    sql_type = udt_json["sqlType"]
+    by_name = {f["name"]: f for f in sql_type["fields"]}
+    assert by_name["type"]["nullable"] is False
+    assert by_name["indices"]["type"]["containsNull"] is False
+    assert by_name["values"]["type"]["containsNull"] is False
+
+
+def test_spark_udt_not_null_reads_preserve_internal_sql_type(spark, tmp_path):
+    """Explicit-schema Spark UDT reads widen outer nullability while keeping sqlType intact."""
+    from pyspark.ml.linalg import Vectors, VectorUDT
+
+    # 1. Top-level VectorUDT Parquet read with NOT NULL schema + top-level null.
+    pq_src = tmp_path / "udt_top_src"
+    write_schema = StructType([StructField("k", IntegerType(), True), StructField("v", VectorUDT(), True)])
+    dense = Vectors.dense([1.0, 2.0])
+    sparse = Vectors.sparse(3, [0, 2], [4.0, 5.0])
+    spark.createDataFrame([(1, dense), (2, None), (3, sparse)], schema=write_schema).write.parquet(str(pq_src))
+
+    read_schema = StructType([StructField("k", IntegerType(), False), StructField("v", VectorUDT(), False)])
+    df = spark.read.schema(read_schema).parquet(str(pq_src))
+    assert df.schema["k"].nullable is True
+    assert df.schema["v"].nullable is True
+    assert isinstance(df.schema["v"].dataType, VectorUDT)
+    assert df.orderBy("k").collect() == [Row(k=1, v=dense), Row(k=2, v=None), Row(k=3, v=sparse)]
+
+    view_name = f"nn_udt_view_{uuid.uuid4().hex[:8]}"
+    df.createOrReplaceTempView(view_name)
+    try:
+        assert spark.sql(f"SELECT count(v) AS cnt FROM {view_name}").collect() == [Row(cnt=2)]
+        assert spark.sql(f"SELECT count(*) AS cnt FROM {view_name} WHERE v IS NULL").collect() == [Row(cnt=1)]
+        assert df.na.drop().count() == 2
+    finally:
+        spark.catalog.dropTempView(view_name)
+
+    pq_out = tmp_path / "udt_top_out"
+    df.write.parquet(str(pq_out))
+    out_files = list(pq_out.glob("*.parquet"))
+    assert out_files
+    out_arrow_schema = pq.read_schema(out_files[0])
+    assert out_arrow_schema.field("v").nullable is True
+    _assert_vector_udt_arrow_storage(out_arrow_schema.field("v").type)
+    spark_meta_raw = pq.read_metadata(out_files[0]).metadata.get(b"org.apache.spark.sql.parquet.row.metadata")
+    if spark_meta_raw is not None:
+        spark_meta = json.loads(spark_meta_raw.decode("utf-8"))
+        v_meta = next(f for f in spark_meta["fields"] if f["name"] == "v")
+        assert v_meta["nullable"] is True
+        _assert_vector_udt_spark_metadata(v_meta["type"])
+
+    # 2. Nested VectorUDT inside Struct, Array, and Map.
+    nested_src = tmp_path / "udt_nested_src"
+    nested_write_schema = StructType(
+        [
+            StructField("k", IntegerType(), True),
+            StructField("s", StructType([StructField("v", VectorUDT(), True)]), True),
+            StructField("arr", ArrayType(VectorUDT(), containsNull=True), True),
+            StructField("mp", MapType(StringType(), VectorUDT(), valueContainsNull=True), True),
+        ]
+    )
+    spark.createDataFrame(
+        [(1, Row(v=dense), [dense, None], {"a": dense, "b": None}), (2, None, None, None)],
+        schema=nested_write_schema,
+    ).write.parquet(str(nested_src))
+
+    nested_read_schema = StructType(
+        [
+            StructField("k", IntegerType(), False),
+            StructField("s", StructType([StructField("v", VectorUDT(), False)]), False),
+            StructField("arr", ArrayType(VectorUDT(), containsNull=False), False),
+            StructField("mp", MapType(StringType(), VectorUDT(), valueContainsNull=False), False),
+        ]
+    )
+    nested_df = spark.read.schema(nested_read_schema).parquet(str(nested_src))
+    assert nested_df.schema["s"].nullable is True
+    assert nested_df.schema["s"].dataType["v"].nullable is True
+    assert nested_df.schema["arr"].nullable is True
+    assert nested_df.schema["arr"].dataType.containsNull is True
+    assert nested_df.schema["mp"].nullable is True
+    assert nested_df.schema["mp"].dataType.valueContainsNull is True
+    assert nested_df.orderBy("k").collect() == [
+        Row(k=1, s=Row(v=dense), arr=[dense, None], mp={"a": dense, "b": None}),
+        Row(k=2, s=None, arr=None, mp=None),
+    ]
+
+    nested_out = tmp_path / "udt_nested_out"
+    nested_df.write.parquet(str(nested_out))
+    nested_out_files = list(nested_out.glob("*.parquet"))
+    assert nested_out_files
+    nested_arrow_schema = pq.read_schema(nested_out_files[0])
+    _assert_vector_udt_arrow_storage(nested_arrow_schema.field("s").type.field("v").type)
+    _assert_vector_udt_arrow_storage(nested_arrow_schema.field("arr").type.value_field.type)
+    _assert_vector_udt_arrow_storage(nested_arrow_schema.field("mp").type.item_type)
+
+    # 3. JSON read with explicit VectorUDT schema: clean data succeeds, dirty null inside values errors.
+    clean_json = tmp_path / "udt_json_clean"
+    clean_json.mkdir()
+    (clean_json / "data.json").write_text(
+        json.dumps({"k": 1, "v": {"type": 1, "size": None, "indices": None, "values": [1.0, 2.0]}}) + "\n",
+        encoding="utf-8",
+    )
+    assert spark.read.schema(read_schema).json(str(clean_json)).collect() == [Row(k=1, v=dense)]
+
+    dirty_json = tmp_path / "udt_json_dirty"
+    dirty_json.mkdir()
+    (dirty_json / "data.json").write_text(
+        json.dumps({"k": 1, "v": {"type": 1, "size": None, "indices": None, "values": [1.0, None]}}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(Exception, match=r"(?i)null"):
+        spark.read.schema(read_schema).json(str(dirty_json)).collect()
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Delta Lake is not configured on default JVM Spark")
+def test_spark_udt_not_null_read_delta_write_back_preserves_sql_type(spark, tmp_path):
+    """Delta write-back after a NOT NULL VectorUDT Parquet read preserves internal sqlType nullability."""
+    from pyspark.ml.linalg import Vectors, VectorUDT
+
+    pq_src = tmp_path / "udt_delta_src"
+    dense = Vectors.dense([3.0, 4.0])
+    spark.createDataFrame(
+        [(1, dense), (2, None)],
+        schema=StructType([StructField("k", IntegerType(), True), StructField("v", VectorUDT(), True)]),
+    ).write.parquet(str(pq_src))
+
+    read_schema = StructType([StructField("k", IntegerType(), False), StructField("v", VectorUDT(), False)])
+    df = spark.read.schema(read_schema).parquet(str(pq_src))
+
+    delta_out = tmp_path / "udt_delta_out"
+    df.write.format("delta").save(str(delta_out))
+    out_files = list(delta_out.glob("*.parquet"))
+    assert out_files
+    _assert_vector_udt_arrow_storage(pq.read_schema(out_files[0]).field("v").type)
+    assert spark.read.format("delta").load(str(delta_out)).orderBy("k").collect() == [
+        Row(k=1, v=dense),
+        Row(k=2, v=None),
+    ]

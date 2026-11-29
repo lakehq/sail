@@ -69,11 +69,7 @@ pub fn field_default_array(field: &Field, rows: usize) -> Result<Option<ArrayRef
         StructFieldMatching::Name,
     )?;
     let indices = datafusion::arrow::array::UInt32Array::from(vec![0; rows]);
-    Ok(Some(datafusion::arrow::compute::take(
-        value.as_ref(),
-        &indices,
-        None,
-    )?))
+    Ok(Some(take_for_schema_evolution(&value, &indices)?))
 }
 
 fn decode_field_default_array(encoded: &str) -> Result<ArrayRef> {
@@ -191,10 +187,9 @@ impl PhysicalExpr for SchemaEvolutionDefaultExpr {
     }
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let indices = datafusion::arrow::array::UInt32Array::from(vec![0; batch.num_rows()]);
-        Ok(ColumnarValue::Array(datafusion::arrow::compute::take(
-            self.value.as_ref(),
+        Ok(ColumnarValue::Array(take_for_schema_evolution(
+            &self.value,
             &indices,
-            None,
         )?))
     }
 }
@@ -1054,25 +1049,83 @@ fn target_type_can_hold_nulls(data_type: &DataType) -> bool {
     }
 }
 
+fn is_run_ends_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int16 | DataType::Int32 | DataType::Int64
+    )
+}
+
 fn can_cast_field_with_schema_evolution(
     source: &Field,
     target: &Field,
     matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
 ) -> Result<bool> {
+    // 1. Null source
     if source.data_type() == &DataType::Null {
         return Ok(target.is_nullable() && target_type_can_hold_nulls(target.data_type()));
     }
-    if source.data_type() == target.data_type() {
-        return Ok(true);
-    }
+    // 2. Variant storage / binary variant
     if is_binary_variant_field(source) && is_binary_variant_field(target) {
         return Ok(true);
     }
     if is_variant_arrow_field(target) && is_variant_storage_type(source.data_type()) {
         return Ok(true);
     }
-
+    // 3. Same DataType
+    if source.data_type() == target.data_type() {
+        return Ok(true);
+    }
+    // 4. Target::RunEndEncoded (REE -> REE and Non-REE incl. Dict -> REE)
+    if let DataType::RunEndEncoded(to_ends, to_vals) = target.data_type() {
+        if !is_run_ends_type(to_ends.data_type()) {
+            return Ok(false);
+        }
+        if let DataType::RunEndEncoded(from_ends, from_vals) = source.data_type() {
+            return Ok(is_run_ends_type(from_ends.data_type())
+                && can_cast_types(from_ends.data_type(), to_ends.data_type())
+                && can_cast_field_with_schema_evolution(from_vals, to_vals, matching, cast_mode)?);
+        }
+        return Ok(
+            can_cast_field_with_schema_evolution(source, to_vals, matching, cast_mode)?
+                && can_cast_types(to_vals.data_type(), target.data_type()),
+        );
+    }
+    // 5. Source::RunEndEncoded (Target is non-REE; includes REE -> Dict)
+    if let DataType::RunEndEncoded(from_ends, from_vals) = source.data_type() {
+        return Ok(is_run_ends_type(from_ends.data_type())
+            && can_cast_field_with_schema_evolution(from_vals, target, matching, cast_mode)?);
+    }
+    // 6. Target::Dictionary (neither is REE; handles Dict -> Dict and Non-Dict -> Dict)
+    if let DataType::Dictionary(to_key, to_val) = target.data_type() {
+        if let DataType::Dictionary(from_key, from_val) = source.data_type() {
+            if !can_cast_types(from_key, to_key) {
+                return Ok(false);
+            }
+            let source_val_field = Field::new("value", from_val.as_ref().clone(), true);
+            let target_val_field = Field::new("value", to_val.as_ref().clone(), true);
+            return can_cast_field_with_schema_evolution(
+                &source_val_field,
+                &target_val_field,
+                matching,
+                cast_mode,
+            );
+        }
+        let value_target = Field::new(target.name(), to_val.as_ref().clone(), target.is_nullable());
+        return Ok(can_cast_field_with_schema_evolution(
+            source,
+            &value_target,
+            matching,
+            cast_mode,
+        )? && can_cast_types(to_val, target.data_type()));
+    }
+    // 7. Source::Dictionary (Target is non-Dict and non-REE)
+    if let DataType::Dictionary(_, from_val) = source.data_type() {
+        let unpacked_field = source.clone().with_data_type(from_val.as_ref().clone());
+        return can_cast_field_with_schema_evolution(&unpacked_field, target, matching, cast_mode);
+    }
+    // 8. Parquet special casts
     if cast_mode == SchemaEvolutionCastMode::Parquet
         && (parquet_temporal_storage_cast(source.data_type(), target.data_type()).is_some()
             || (source.data_type().is_decimal() && is_parquet_integer_target(target.data_type()))
@@ -1080,7 +1133,7 @@ fn can_cast_field_with_schema_evolution(
     {
         return Ok(true);
     }
-
+    // 9. Structural targets & 10. Leaf fallback
     match (source.data_type(), target.data_type()) {
         (DataType::Struct(from_fields), DataType::Struct(to_fields)) => {
             validate_struct_compatibility_with_variant(
@@ -1114,58 +1167,6 @@ fn can_cast_field_with_schema_evolution(
         (DataType::Map(from_entries, _), DataType::Map(to_entries, _)) => {
             validate_map_entries_compatibility(from_entries, to_entries, matching, cast_mode)?;
             Ok(true)
-        }
-        (DataType::Dictionary(from_key, from_val), DataType::Dictionary(to_key, to_val)) => {
-            if !can_cast_types(from_key, to_key) {
-                return Ok(false);
-            }
-            let source_val_field = Field::new("value", from_val.as_ref().clone(), true);
-            let target_val_field = Field::new("value", to_val.as_ref().clone(), true);
-            can_cast_field_with_schema_evolution(
-                &source_val_field,
-                &target_val_field,
-                matching,
-                cast_mode,
-            )
-        }
-        (DataType::Dictionary(_, from_val), _)
-            if target.data_type().is_nested()
-                || matches!(target.data_type(), DataType::RunEndEncoded(_, _))
-                || !can_cast_types(source.data_type(), target.data_type()) =>
-        {
-            let unpacked_field = source.clone().with_data_type(from_val.as_ref().clone());
-            can_cast_field_with_schema_evolution(&unpacked_field, target, matching, cast_mode)
-        }
-        (_, DataType::Dictionary(_, to_val))
-            if cast_mode != SchemaEvolutionCastMode::Strict
-                || to_val.is_nested()
-                || matches!(to_val.as_ref(), DataType::RunEndEncoded(_, _))
-                || !can_cast_types(source.data_type(), target.data_type()) =>
-        {
-            let value_target =
-                Field::new(target.name(), to_val.as_ref().clone(), target.is_nullable());
-            Ok(
-                can_cast_field_with_schema_evolution(source, &value_target, matching, cast_mode)?
-                    && can_cast_types(to_val, target.data_type()),
-            )
-        }
-        (
-            DataType::RunEndEncoded(from_ends, from_vals),
-            DataType::RunEndEncoded(to_ends, to_vals),
-        ) => Ok(can_cast_types(from_ends.data_type(), to_ends.data_type())
-            && can_cast_field_with_schema_evolution(from_vals, to_vals, matching, cast_mode)?),
-        (DataType::RunEndEncoded(_, from_vals), _) => {
-            can_cast_field_with_schema_evolution(from_vals, target, matching, cast_mode)
-        }
-        (_, DataType::RunEndEncoded(_, to_vals))
-            if cast_mode != SchemaEvolutionCastMode::Strict
-                || to_vals.data_type().is_nested()
-                || !can_cast_types(source.data_type(), target.data_type()) =>
-        {
-            Ok(
-                can_cast_field_with_schema_evolution(source, to_vals, matching, cast_mode)?
-                    && can_cast_types(to_vals.data_type(), target.data_type()),
-            )
         }
         (DataType::Union(from_fields, from_mode), DataType::Union(to_fields, to_mode)) => {
             can_cast_union_fields(
@@ -1785,6 +1786,218 @@ pub fn cast_array_with_schema_evolution_relaxed_tz(
     Ok(casted)
 }
 
+fn check_run_end_capacity(len: usize, run_end_type: &DataType) -> Result<()> {
+    let max_len = match run_end_type {
+        DataType::Int16 => i16::MAX as usize,
+        DataType::Int32 => i32::MAX as usize,
+        DataType::Int64 => i64::MAX as usize,
+        other => {
+            return exec_err!("Unsupported RunEndEncoded index type: {other}");
+        }
+    };
+    if len > max_len {
+        return Err(datafusion::arrow::error::ArrowError::CastError(format!(
+            "Run end index out of range: {len}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Returns `true` when `arrow::compute::take` can panic on `data_type` for some
+/// non-empty index arrays:
+/// - `take_run` unwraps `T::Native::from_usize(len)` on `RunEndEncoded`
+/// - `take_sparse_union_child` calls `new_null_array` on empty children, which
+///   panics on empty `Union` or `RunEndEncoded` overflow
+/// - `take_impl` recurses directly into `Struct`, `FixedSizeList`, `Union`, and `RunEndEncoded`.
+fn type_needs_take_safety_check(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::RunEndEncoded(_, _) => true,
+        DataType::Union(fields, _) => {
+            fields.is_empty()
+                || fields
+                    .iter()
+                    .any(|(_, f)| type_needs_take_safety_check(f.data_type()))
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| type_needs_take_safety_check(f.data_type())),
+        DataType::FixedSizeList(field, _) => type_needs_take_safety_check(field.data_type()),
+        _ => false,
+    }
+}
+
+fn take_for_schema_evolution(values: &ArrayRef, indices: &dyn Array) -> Result<ArrayRef> {
+    if !indices.is_empty() && type_needs_take_safety_check(values.data_type()) {
+        validate_take_safety(values.as_ref(), indices)?;
+    }
+    Ok(take(values.as_ref(), indices, None)?)
+}
+
+fn count_dense_union_arms<T: ArrowPrimitiveType>(
+    type_ids: &ScalarBuffer<i8>,
+    indices: &PrimitiveArray<T>,
+    null_type_id: Option<i8>,
+) -> [usize; 128] {
+    let mut counts = [0usize; 128];
+    for idx in indices.iter() {
+        let tid = match idx {
+            Some(i) => i.to_usize().and_then(|pos| type_ids.get(pos).copied()),
+            None => null_type_id,
+        };
+        if let Some(tid) = tid
+            && let Ok(slot) = usize::try_from(tid)
+            && let Some(count) = counts.get_mut(slot)
+        {
+            *count += 1;
+        }
+    }
+    counts
+}
+
+fn validate_take_safety(values: &dyn Array, indices: &dyn Array) -> Result<()> {
+    let take_len = indices.len();
+    match values.data_type() {
+        DataType::RunEndEncoded(run_ends, inner_values) => {
+            check_run_end_capacity(take_len, run_ends.data_type())?;
+            if type_needs_take_safety_check(inner_values.data_type()) {
+                validate_take_type_capacity(inner_values.data_type(), take_len)?;
+            }
+        }
+        DataType::Struct(fields) => {
+            if let Some(struct_array) = values.as_any().downcast_ref::<StructArray>() {
+                for (col, field) in struct_array.columns().iter().zip(fields.iter()) {
+                    if type_needs_take_safety_check(field.data_type()) {
+                        validate_take_safety(col.as_ref(), indices)?;
+                    }
+                }
+            }
+        }
+        DataType::FixedSizeList(field, size) => {
+            let size_usize = usize::try_from(*size).map_err(|_| {
+                exec_datafusion_err!("FixedSizeList size {size} cannot be negative")
+            })?;
+            let child_len = take_len
+                .checked_mul(size_usize)
+                .ok_or_else(|| exec_datafusion_err!("FixedSizeList take length overflow"))?;
+            if child_len > 0 && type_needs_take_safety_check(field.data_type()) {
+                validate_take_type_capacity(field.data_type(), child_len)?;
+            }
+        }
+        DataType::Union(fields, UnionMode::Sparse) => {
+            if fields.is_empty() {
+                return exec_err!("Cannot take {take_len} elements from an empty union type");
+            }
+            if let Some(union) = values.as_any().downcast_ref::<UnionArray>() {
+                let null_type_id = if indices.null_count() > 0 {
+                    match fields.iter().find_map(|(id, f)| {
+                        (f.is_nullable() && target_type_can_hold_nulls(f.data_type())).then_some(id)
+                    }) {
+                        Some(id) => Some(id),
+                        // Let arrow_select::take emit its standard ComputeError.
+                        None => return Ok(()),
+                    }
+                } else {
+                    None
+                };
+                let mut non_null_indices: Option<ArrayRef> = None;
+                for (tid, field) in fields.iter() {
+                    if !type_needs_take_safety_check(field.data_type()) {
+                        continue;
+                    }
+                    let child = union.child(tid);
+                    if indices.null_count() == 0 || null_type_id == Some(tid) {
+                        validate_take_safety(child.as_ref(), indices)?;
+                    } else if child.is_empty() {
+                        validate_take_type_capacity(field.data_type(), take_len)?;
+                    } else {
+                        let filled = match non_null_indices.as_ref() {
+                            Some(cached) => cached,
+                            None => non_null_indices
+                                .insert(fill_null_dictionary_keys_with_zero(indices)?),
+                        };
+                        validate_take_safety(child.as_ref(), filled.as_ref())?;
+                    }
+                }
+            }
+        }
+        DataType::Union(fields, UnionMode::Dense) => {
+            if fields.is_empty() {
+                return exec_err!("Cannot take {take_len} elements from an empty union type");
+            }
+            if let Some(union) = values.as_any().downcast_ref::<UnionArray>() {
+                let null_type_id = if indices.null_count() > 0 {
+                    match fields.iter().find_map(|(id, f)| {
+                        (f.is_nullable() && target_type_can_hold_nulls(f.data_type())).then_some(id)
+                    }) {
+                        Some(id) => Some(id),
+                        // Let arrow_select::take emit its standard ComputeError.
+                        None => return Ok(()),
+                    }
+                } else {
+                    None
+                };
+                let arm_counts = downcast_integer_array! {
+                    indices => count_dense_union_arms(union.type_ids(), indices, null_type_id),
+                    other => return exec_err!("Unsupported take index type: {other}"),
+                };
+                for (tid, field) in fields.iter() {
+                    let count = usize::try_from(tid)
+                        .ok()
+                        .and_then(|slot| arm_counts.get(slot).copied())
+                        .unwrap_or(0);
+                    if count > 0 && type_needs_take_safety_check(field.data_type()) {
+                        validate_take_type_capacity(field.data_type(), count)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_take_type_capacity(data_type: &DataType, take_len: usize) -> Result<()> {
+    match data_type {
+        DataType::RunEndEncoded(run_ends, inner_values) => {
+            check_run_end_capacity(take_len, run_ends.data_type())?;
+            if type_needs_take_safety_check(inner_values.data_type()) {
+                validate_take_type_capacity(inner_values.data_type(), take_len)?;
+            }
+        }
+        DataType::Struct(fields) => {
+            for field in fields {
+                if type_needs_take_safety_check(field.data_type()) {
+                    validate_take_type_capacity(field.data_type(), take_len)?;
+                }
+            }
+        }
+        DataType::FixedSizeList(field, size) => {
+            let size_usize = usize::try_from(*size).map_err(|_| {
+                exec_datafusion_err!("FixedSizeList size {size} cannot be negative")
+            })?;
+            let child_len = take_len
+                .checked_mul(size_usize)
+                .ok_or_else(|| exec_datafusion_err!("FixedSizeList take length overflow"))?;
+            if child_len > 0 && type_needs_take_safety_check(field.data_type()) {
+                validate_take_type_capacity(field.data_type(), child_len)?;
+            }
+        }
+        DataType::Union(fields, _) => {
+            if fields.is_empty() {
+                return exec_err!("Cannot take {take_len} elements from an empty union type");
+            }
+            for (_, field) in fields.iter() {
+                if type_needs_take_safety_check(field.data_type()) {
+                    validate_take_type_capacity(field.data_type(), take_len)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn new_null_array_for_schema_evolution(
     data_type: &DataType,
     len: usize,
@@ -1894,30 +2107,16 @@ fn new_null_array_for_schema_evolution(
                     .build()?;
                 return Ok(make_array(data));
             }
+            check_run_end_capacity(len, run_ends.data_type())?;
             let run_ends_array: ArrayRef = match run_ends.data_type() {
                 DataType::Int16 => {
-                    let end = i16::try_from(len).map_err(|_| {
-                        exec_datafusion_err!(
-                            "RunEndEncoded(Int16) null array length {len} exceeds i16::MAX"
-                        )
-                    })?;
-                    Arc::new(PrimitiveArray::<Int16Type>::from_iter_values([end]))
+                    Arc::new(PrimitiveArray::<Int16Type>::from_iter_values([len as i16]))
                 }
                 DataType::Int32 => {
-                    let end = i32::try_from(len).map_err(|_| {
-                        exec_datafusion_err!(
-                            "RunEndEncoded(Int32) null array length {len} exceeds i32::MAX"
-                        )
-                    })?;
-                    Arc::new(PrimitiveArray::<Int32Type>::from_iter_values([end]))
+                    Arc::new(PrimitiveArray::<Int32Type>::from_iter_values([len as i32]))
                 }
                 DataType::Int64 => {
-                    let end = i64::try_from(len).map_err(|_| {
-                        exec_datafusion_err!(
-                            "RunEndEncoded(Int64) null array length {len} exceeds i64::MAX"
-                        )
-                    })?;
-                    Arc::new(PrimitiveArray::<Int64Type>::from_iter_values([end]))
+                    Arc::new(PrimitiveArray::<Int64Type>::from_iter_values([len as i64]))
                 }
                 other => {
                     return exec_err!("Unsupported RunEndEncoded index type: {other}");
@@ -1977,6 +2176,7 @@ fn cast_array_with_schema_evolution_inner(
     matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
 ) -> Result<ArrayRef> {
+    // 1. Null source
     if source.data_type() == &DataType::Null {
         let has_active_rows =
             !source.is_empty() && parent_nulls.is_none_or(|mask| mask.null_count() < mask.len());
@@ -1987,6 +2187,7 @@ fn cast_array_with_schema_evolution_inner(
         );
     }
 
+    // 2. Variant storage
     if is_variant_arrow_field(target_field) && is_variant_storage_type(source.data_type()) {
         return cast_variant_array_with_schema_evolution(
             source,
@@ -1996,6 +2197,7 @@ fn cast_array_with_schema_evolution_inner(
         );
     }
 
+    // 3. Same DataType
     if source.data_type() == target_field.data_type() {
         if type_needs_same_type_nullability_check(target_field.data_type()) {
             validate_same_type_unchecked_nullability(
@@ -2008,10 +2210,51 @@ fn cast_array_with_schema_evolution_inner(
         return Ok(Arc::clone(source));
     }
 
+    // 4. Target::RunEndEncoded (REE -> REE and Non-REE incl. Dict -> REE)
+    if let DataType::RunEndEncoded(target_run_ends, target_values) = target_field.data_type() {
+        return cast_run_end_encoded_array_with_schema_evolution(
+            source,
+            source_field,
+            target_field,
+            target_run_ends,
+            target_values,
+            parent_nulls,
+            cast_options,
+            matching,
+            cast_mode,
+        );
+    }
+
+    // 5. Source::RunEndEncoded (Target is non-REE; includes REE -> Dict)
+    if let DataType::RunEndEncoded(source_run_ends, source_values) = source.data_type() {
+        return cast_from_run_end_encoded_with_schema_evolution(
+            source,
+            source_run_ends,
+            source_values,
+            target_field,
+            parent_nulls,
+            cast_options,
+            matching,
+            cast_mode,
+        );
+    }
+
+    // 6. Target::Dictionary (neither is REE; handles Dict -> Dict and Non-Dict -> Dict)
+    if matches!(target_field.data_type(), DataType::Dictionary(_, _)) {
+        return cast_dictionary_array_with_schema_evolution(
+            source,
+            source_field,
+            target_field,
+            parent_nulls,
+            cast_options,
+            matching,
+            cast_mode,
+        );
+    }
+
+    // 7. Source::Dictionary (Target is non-Dict and non-REE; preserves Strict primitive fast path)
     if let DataType::Dictionary(_, source_val) = source.data_type()
-        && !matches!(target_field.data_type(), DataType::Dictionary(_, _))
         && (target_field.data_type().is_nested()
-            || matches!(target_field.data_type(), DataType::RunEndEncoded(_, _))
             || cast_mode != SchemaEvolutionCastMode::Strict
             || !can_cast_types(source.data_type(), target_field.data_type()))
     {
@@ -2027,20 +2270,7 @@ fn cast_array_with_schema_evolution_inner(
         );
     }
 
-    if let DataType::RunEndEncoded(source_run_ends, source_values) = source.data_type()
-        && !matches!(target_field.data_type(), DataType::RunEndEncoded(_, _))
-    {
-        return cast_from_run_end_encoded_with_schema_evolution(
-            source,
-            source_run_ends,
-            source_values,
-            target_field,
-            parent_nulls,
-            cast_options,
-            matching,
-            cast_mode,
-        );
-    }
+    // 8. Parquet special casts & RelaxedTimezone timestamps
 
     if cast_mode == SchemaEvolutionCastMode::Parquet
         && let Some(width) =
@@ -2109,9 +2339,11 @@ fn cast_array_with_schema_evolution_inner(
         _ => None,
     };
 
+    // 9. Structural targets & 10. Leaf fallback
     match target_field.data_type() {
         DataType::Struct(target_fields) => cast_struct_array_with_schema_evolution(
             source,
+            target_field.name(),
             target_fields,
             parent_nulls,
             cast_options,
@@ -2220,28 +2452,6 @@ fn cast_array_with_schema_evolution_inner(
             matching,
             cast_mode,
         ),
-        DataType::Dictionary(_, _) => cast_dictionary_array_with_schema_evolution(
-            source,
-            source_field,
-            target_field,
-            parent_nulls,
-            cast_options,
-            matching,
-            cast_mode,
-        ),
-        DataType::RunEndEncoded(target_run_ends, target_values) => {
-            cast_run_end_encoded_array_with_schema_evolution(
-                source,
-                source_field,
-                target_field,
-                target_run_ends,
-                target_values,
-                parent_nulls,
-                cast_options,
-                matching,
-                cast_mode,
-            )
-        }
         _ => Ok(cast_with_options(
             source,
             target_field.data_type(),
@@ -2337,16 +2547,7 @@ fn offset_overflow_err(value: usize) -> DataFusionError {
 fn convert_offset_buffer<SrcO: OffsetSizeTrait, DstO: OffsetSizeTrait>(
     offsets: &OffsetBuffer<SrcO>,
 ) -> Result<OffsetBuffer<DstO>> {
-    let max_offset = max_offset_for::<DstO>();
-    let mut converted = Vec::with_capacity(offsets.len());
-    for offset in offsets.iter() {
-        let value = offset.as_usize();
-        if value > max_offset {
-            return Err(offset_overflow_err(value));
-        }
-        converted.push(DstO::usize_as(value));
-    }
-    Ok(OffsetBuffer::new(ScalarBuffer::from(converted)))
+    Ok(OffsetBuffer::new(convert_scalar_offsets(offsets.inner())?))
 }
 
 fn convert_scalar_offsets<SrcO: OffsetSizeTrait, DstO: OffsetSizeTrait>(
@@ -2696,11 +2897,7 @@ fn prepare_list_view_values_and_offsets<O: OffsetSizeTrait>(
     let mut new_offsets = Vec::with_capacity(len);
     let mut new_sizes = Vec::with_capacity(len);
     let mut acc = 0usize;
-    let max_offset = if O::IS_LARGE {
-        i64::MAX as usize
-    } else {
-        i32::MAX as usize
-    };
+    let max_offset = max_offset_for::<O>();
     for i in 0..len {
         let size = sizes[i];
         let size_usize = size.as_usize();
@@ -3160,6 +3357,15 @@ fn cast_from_dictionary_with_schema_evolution(
         cast_mode,
     )?;
     let keys = dict.keys();
+    if !keys.is_empty() && keys.null_count() == keys.len() {
+        let allow_non_nullable_leaf =
+            parent_nulls.is_some_and(|mask| mask.null_count() == mask.len());
+        return new_null_array_for_schema_evolution(
+            target_field.data_type(),
+            keys.len(),
+            allow_non_nullable_leaf,
+        );
+    }
     if keys.null_count() > 0
         && !target_type_can_hold_nulls(target_field.data_type())
         && let Some(mask) = parent_nulls
@@ -3173,9 +3379,9 @@ fn cast_from_dictionary_with_schema_evolution(
             );
         }
         let filled_keys = fill_null_dictionary_keys_with_zero(keys)?;
-        return Ok(take(casted_values.as_ref(), filled_keys.as_ref(), None)?);
+        return take_for_schema_evolution(&casted_values, filled_keys.as_ref());
     }
-    Ok(take(casted_values.as_ref(), keys, None)?)
+    take_for_schema_evolution(&casted_values, keys)
 }
 
 fn cast_dictionary_array_with_schema_evolution(
@@ -3221,6 +3427,14 @@ fn cast_dictionary_array_with_schema_evolution(
             dict.keys()
         } else {
             casted_keys = cast_with_options(dict.keys(), target_key, cast_options)?;
+            if casted_keys.null_count() > dict.keys().null_count() {
+                return exec_err!(
+                    "Could not convert {} dictionary indexes from {} to {}",
+                    casted_keys.null_count() - dict.keys().null_count(),
+                    source_key,
+                    target_key
+                );
+            }
             casted_keys.as_ref()
         };
         return build_dictionary_array(keys_ref, casted_values);
@@ -3258,21 +3472,13 @@ fn cast_dictionary_array_with_schema_evolution(
     )?)
 }
 
-fn slice_run_end_encoded<K: RunEndIndexType>(
+fn slice_run_end_values_and_active_mask<K: RunEndIndexType>(
     source: &ArrayRef,
     parent_nulls: Option<&NullBuffer>,
-) -> (ArrayRef, ArrayRef, Option<NullBuffer>) {
+) -> (ArrayRef, Option<NullBuffer>) {
     let run_array = source.as_run::<K>();
     let run_ends = run_array.run_ends();
     let values_slice = run_array.values_slice();
-    let run_ends_array: ArrayRef =
-        if run_ends.offset() == 0 && run_ends.len() == run_ends.max_value() {
-            Arc::new(PrimitiveArray::<K>::new(run_ends.inner().clone(), None))
-        } else {
-            Arc::new(PrimitiveArray::<K>::from_iter_values(
-                run_ends.sliced_values(),
-            ))
-        };
     let active_runs = parent_nulls.map(|mask| {
         let mut prev_end = 0usize;
         let mut builder = BooleanBufferBuilder::new(values_slice.len());
@@ -3284,6 +3490,25 @@ fn slice_run_end_encoded<K: RunEndIndexType>(
         }
         NullBuffer::new(builder.finish())
     });
+    (values_slice, active_runs)
+}
+
+fn slice_run_end_encoded<K: RunEndIndexType>(
+    source: &ArrayRef,
+    parent_nulls: Option<&NullBuffer>,
+) -> (ArrayRef, ArrayRef, Option<NullBuffer>) {
+    let run_array = source.as_run::<K>();
+    let run_ends = run_array.run_ends();
+    let run_ends_array: ArrayRef =
+        if run_ends.offset() == 0 && run_ends.len() == run_ends.max_value() {
+            Arc::new(PrimitiveArray::<K>::new(run_ends.inner().clone(), None))
+        } else {
+            Arc::new(PrimitiveArray::<K>::from_iter_values(
+                run_ends.sliced_values(),
+            ))
+        };
+    let (values_slice, active_runs) =
+        slice_run_end_values_and_active_mask::<K>(source, parent_nulls);
     (values_slice, run_ends_array, active_runs)
 }
 
@@ -3304,9 +3529,8 @@ fn expand_run_end_indices<K: RunEndIndexType>(
     Ok(datafusion::arrow::array::UInt32Array::from(indices))
 }
 
-fn cast_from_run_end_encoded_with_schema_evolution(
+fn cast_from_run_end_encoded_typed<K: RunEndIndexType>(
     source: &ArrayRef,
-    source_run_ends: &Field,
     source_values: &Field,
     target_field: &Field,
     parent_nulls: Option<&NullBuffer>,
@@ -3314,18 +3538,8 @@ fn cast_from_run_end_encoded_with_schema_evolution(
     matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
 ) -> Result<ArrayRef> {
-    let (values_slice, _, active_runs) = match source_run_ends.data_type() {
-        DataType::Int16 => slice_run_end_encoded::<Int16Type>(source, parent_nulls),
-        DataType::Int32 => slice_run_end_encoded::<Int32Type>(source, parent_nulls),
-        DataType::Int64 => slice_run_end_encoded::<Int64Type>(source, parent_nulls),
-        other => {
-            return exec_err!(
-                "Cannot cast RunEndEncoded column '{}' with run-end type {}",
-                target_field.name(),
-                other
-            );
-        }
-    };
+    let (values_slice, active_runs) =
+        slice_run_end_values_and_active_mask::<K>(source, parent_nulls);
     let casted_values = cast_array_with_schema_evolution_inner(
         &values_slice,
         Some(source_values),
@@ -3338,19 +3552,54 @@ fn cast_from_run_end_encoded_with_schema_evolution(
     if source.is_empty() {
         return Ok(casted_values);
     }
-    let indices = match source_run_ends.data_type() {
-        DataType::Int16 => expand_run_end_indices::<Int16Type>(source)?,
-        DataType::Int32 => expand_run_end_indices::<Int32Type>(source)?,
-        DataType::Int64 => expand_run_end_indices::<Int64Type>(source)?,
-        other => {
-            return exec_err!(
-                "Cannot cast RunEndEncoded column '{}' with run-end type {}",
-                target_field.name(),
-                other
-            );
-        }
-    };
-    Ok(take(casted_values.as_ref(), &indices, None)?)
+    let indices = expand_run_end_indices::<K>(source)?;
+    take_for_schema_evolution(&casted_values, &indices)
+}
+
+fn cast_from_run_end_encoded_with_schema_evolution(
+    source: &ArrayRef,
+    source_run_ends: &Field,
+    source_values: &Field,
+    target_field: &Field,
+    parent_nulls: Option<&NullBuffer>,
+    cast_options: &CastOptions,
+    matching: StructFieldMatching,
+    cast_mode: SchemaEvolutionCastMode,
+) -> Result<ArrayRef> {
+    match source_run_ends.data_type() {
+        DataType::Int16 => cast_from_run_end_encoded_typed::<Int16Type>(
+            source,
+            source_values,
+            target_field,
+            parent_nulls,
+            cast_options,
+            matching,
+            cast_mode,
+        ),
+        DataType::Int32 => cast_from_run_end_encoded_typed::<Int32Type>(
+            source,
+            source_values,
+            target_field,
+            parent_nulls,
+            cast_options,
+            matching,
+            cast_mode,
+        ),
+        DataType::Int64 => cast_from_run_end_encoded_typed::<Int64Type>(
+            source,
+            source_values,
+            target_field,
+            parent_nulls,
+            cast_options,
+            matching,
+            cast_mode,
+        ),
+        other => exec_err!(
+            "Cannot cast RunEndEncoded column '{}' with run-end type {}",
+            target_field.name(),
+            other
+        ),
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -3365,6 +3614,7 @@ fn cast_run_end_encoded_array_with_schema_evolution(
     matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
 ) -> Result<ArrayRef> {
+    check_run_end_capacity(source.len(), target_run_ends.data_type())?;
     let DataType::RunEndEncoded(source_run_ends, source_values) = source.data_type() else {
         let casted_values = cast_array_with_schema_evolution_inner(
             source,
@@ -3460,10 +3710,16 @@ fn validate_same_type_unchecked_nullability(
             }
         }
         DataType::RunEndEncoded(run_ends, values) => {
-            let (values_slice, _, active_runs) = match run_ends.data_type() {
-                DataType::Int16 => slice_run_end_encoded::<Int16Type>(array, parent_nulls),
-                DataType::Int32 => slice_run_end_encoded::<Int32Type>(array, parent_nulls),
-                DataType::Int64 => slice_run_end_encoded::<Int64Type>(array, parent_nulls),
+            let (values_slice, active_runs) = match run_ends.data_type() {
+                DataType::Int16 => {
+                    slice_run_end_values_and_active_mask::<Int16Type>(array, parent_nulls)
+                }
+                DataType::Int32 => {
+                    slice_run_end_values_and_active_mask::<Int32Type>(array, parent_nulls)
+                }
+                DataType::Int64 => {
+                    slice_run_end_values_and_active_mask::<Int64Type>(array, parent_nulls)
+                }
                 _ => return Ok(()),
             };
             validate_run_end_values_nullability(
@@ -3634,6 +3890,7 @@ fn cast_variant_array_with_schema_evolution(
     let unshredded = Arc::new(unshredded.into_inner()) as ArrayRef;
     cast_struct_array_to_fields(
         &unshredded,
+        target_field.name(),
         target_fields,
         parent_nulls,
         cast_options,
@@ -3644,6 +3901,7 @@ fn cast_variant_array_with_schema_evolution(
 
 fn cast_struct_array_with_schema_evolution(
     source: &ArrayRef,
+    column_name: &str,
     target_fields: &[Arc<Field>],
     parent_nulls: Option<&NullBuffer>,
     cast_options: &CastOptions,
@@ -3672,6 +3930,7 @@ fn cast_struct_array_with_schema_evolution(
     )?;
     cast_struct_array_to_fields(
         source,
+        column_name,
         target_fields,
         parent_nulls,
         cast_options,
@@ -3682,6 +3941,7 @@ fn cast_struct_array_with_schema_evolution(
 
 fn cast_struct_array_to_fields(
     source: &ArrayRef,
+    column_name: &str,
     target_fields: &[Arc<Field>],
     parent_nulls: Option<&NullBuffer>,
     cast_options: &CastOptions,
@@ -3726,7 +3986,7 @@ fn cast_struct_array_to_fields(
         validate_child_field_logical_nullability(
             &child_array,
             target_child.as_ref(),
-            target_child.name(),
+            column_name,
             effective_nulls.as_ref(),
         )?;
         arrays.push(child_array);
@@ -6162,7 +6422,7 @@ mod tests {
         let empty_schema = Arc::new(Schema::empty());
         let empty_batch = RecordBatch::new_empty(Arc::clone(&empty_schema));
 
-        // CASE1a: same-type Int32(None) -> Int32 NOT NULL on 0-row batch.
+        // Same-type Int32(None) -> Int32 NOT NULL on 0-row batch.
         let expr_1a = SchemaEvolutionCastColumnExpr::from_parts(
             Arc::new(Literal::new(ScalarValue::Int32(None))),
             Arc::new(Field::new("c", DataType::Int32, true)),
@@ -6181,7 +6441,7 @@ mod tests {
             vec![out_1a],
         )?;
 
-        // CASE1b: cross-type Int32(None) -> Int64 NOT NULL on 0-row batch.
+        // Cross-type Int32(None) -> Int64 NOT NULL on 0-row batch.
         let expr_1b = SchemaEvolutionCastColumnExpr::from_parts(
             Arc::new(Literal::new(ScalarValue::Int32(None))),
             Arc::new(Field::new("c", DataType::Int32, true)),
@@ -6200,7 +6460,7 @@ mod tests {
             vec![out_1b],
         )?;
 
-        // CASE1c: same-type Struct(None) -> Struct<a: Int32 NOT NULL> NOT NULL on 0-row batch.
+        // Same-type Struct(None) -> Struct<a: Int32 NOT NULL> NOT NULL on 0-row batch.
         let struct_fields: Fields = vec![Field::new("a", DataType::Int32, false)].into();
         let struct_scalar =
             ScalarValue::Struct(Arc::new(StructArray::new_null(struct_fields.clone(), 1)));
@@ -6274,7 +6534,7 @@ mod tests {
             Arc::new(Field::new("vals", DataType::Int32, false)),
         );
 
-        // CASE3a: Int32 (nullable, 0 nulls) -> REE(values NOT NULL) via adapter + RecordBatch::try_new.
+        // Int32 (nullable, 0 nulls) -> REE(values NOT NULL) via adapter + RecordBatch::try_new.
         let physical_schema = Arc::new(Schema::new(vec![Field::new("r", DataType::Int32, true)]));
         let logical_schema = Arc::new(Schema::new(vec![Field::new("r", ree_nn_ty.clone(), false)]));
         let adapter = SchemaEvolutionPhysicalExprAdapterFactory {}
@@ -6293,7 +6553,7 @@ mod tests {
         assert_eq!(out.logical_null_count(), 0);
         RecordBatch::try_new(logical_schema, vec![out])?;
 
-        // CASE3b: Dictionary(Int32, Int32) with unmasked null key -> nullable REE(values NOT NULL) fails.
+        // Dictionary(Int32, Int32) with unmasked null key -> nullable REE(values NOT NULL) fails.
         let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
             Int32Array::from(vec![Some(0), None]),
             Arc::new(Int32Array::from(vec![10])),
@@ -6301,7 +6561,7 @@ mod tests {
         let ree_nullable_target = Field::new("r", ree_nn_ty.clone(), true);
         assert!(cast_by_name(&dict, &ree_nullable_target).is_err());
 
-        // T3b: Struct<r: Int32 nullable> with parent-masked null -> Struct<r: REE(values NOT NULL) NOT NULL>.
+        // Struct<r: Int32 nullable> with parent-masked null -> Struct<r: REE(values NOT NULL) NOT NULL>.
         let masked_struct: ArrayRef = Arc::new(StructArray::try_new(
             vec![Field::new("r", DataType::Int32, true)].into(),
             vec![Arc::new(Int32Array::from(vec![Some(10), None]))],
@@ -6374,7 +6634,7 @@ mod tests {
             Arc::new(Int32Array::from(vec![Some(1), None])),
         )?);
 
-        // CASE2a: IPC List<Dict NOT NULL> with value null (accepted by ArrayData::validate_nulls & IPC StreamReader).
+        // IPC List<Dict NOT NULL> with value null (accepted by ArrayData::validate_nulls & IPC StreamReader).
         let list_dict_field = Field::new(
             "l",
             DataType::List(Arc::new(Field::new("item", dict_ty.clone(), false))),
@@ -6405,7 +6665,7 @@ mod tests {
             .unwrap()?;
         assert!(cast_by_name(roundtripped.column(0), &list_dict_field).is_err());
 
-        // CASE2b: IPC ListView<Int32 NOT NULL> with null element (unchecked by Arrow IPC).
+        // IPC ListView<Int32 NOT NULL> with null element (unchecked by Arrow IPC).
         let lv_nn_field = Field::new(
             "lv",
             DataType::ListView(Arc::new(Field::new("item", DataType::Int32, false))),
@@ -6433,7 +6693,7 @@ mod tests {
             .unwrap()?;
         assert!(cast_by_name(lv_roundtripped.column(0), &lv_nn_field).is_err());
 
-        // CASE2c: Struct<d: Dict(Union(0: Int32 nullable, 1: Int32 NOT NULL)) NOT NULL> with logical null in arm 0.
+        // Struct<d: Dict(Union(0: Int32 nullable, 1: Int32 NOT NULL)) NOT NULL> with logical null in arm 0.
         let union_fields: UnionFields = [
             (0, Arc::new(Field::new("a", DataType::Int32, true))),
             (1, Arc::new(Field::new("b", DataType::Int32, false))),
@@ -6469,7 +6729,7 @@ mod tests {
         );
         assert!(cast_by_name(&struct_dict_union, &struct_dict_union_field).is_err());
 
-        // T2a/c/e/f/g: nested Struct<Dict NN>, FixedSizeList<Dict NN>, Map<Dict NN key>, Struct<Union NN>, Struct<REE NN>.
+        // Nested Struct<Dict NN>, FixedSizeList<Dict NN>, Map<Dict NN key>, Struct<Union NN>, Struct<REE NN>.
         let struct_dict_field = Field::new(
             "s",
             DataType::Struct(vec![Field::new("d", dict_ty.clone(), false)].into()),
@@ -6590,7 +6850,7 @@ mod tests {
         );
         assert!(cast_by_name(&struct_ree, &struct_ree_field).is_err());
 
-        // CASE4: project_parquet_path get_field(s, 'u') where u is Union(0: Int32 NOT NULL) with null.
+        // project_parquet_path get_field(s, 'u') where u is Union(0: Int32 NOT NULL) with null.
         let nn_union_fields: UnionFields = [(0, Arc::new(Field::new("a", DataType::Int32, false)))]
             .into_iter()
             .collect();
@@ -6683,7 +6943,7 @@ mod tests {
         );
         assert!(list_arr.is_null(2));
 
-        // 2. CASE3e: LargeListView(null row [null]) -> ListView<Int32 NOT NULL>.
+        // 2. LargeListView(null row [null]) -> ListView<Int32 NOT NULL>.
         let llv: ArrayRef = Arc::new(LargeListViewArray::try_new(
             Arc::new(Field::new("item", DataType::Int32, true)),
             ScalarBuffer::from(vec![0_i64, 1]),
@@ -6709,7 +6969,7 @@ mod tests {
         );
         assert!(lv_out.is_null(1));
 
-        // 3. CASE3c: Struct<arr: List> with parent-masked [null] -> Struct<arr: ListView<Int32 NOT NULL>>.
+        // 3. Struct<arr: List> with parent-masked [null] -> Struct<arr: ListView<Int32 NOT NULL>>.
         let inner_list: ArrayRef = Arc::new(ListArray::try_new(
             Arc::new(Field::new("item", DataType::Int32, true)),
             OffsetBuffer::from_lengths([1, 1]),
@@ -6809,6 +7069,518 @@ mod tests {
 
         // Unmasked null run fails cleanly.
         assert!(cast_by_name(&ree_full, &target_struct_nn).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_and_run_end_encoded_dispatch_boundary_and_overflow() -> Result<()> {
+        use datafusion::arrow::array::Int16Array;
+        use datafusion::physical_expr_adapter::BatchAdapterFactory;
+
+        let ree_i16_i32_ty = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", DataType::Int32, true)),
+        );
+        let ree_i16_i64_nn_ty = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", DataType::Int64, false)),
+        );
+        let ree_i16_utf8_ty = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", DataType::Utf8, true)),
+        );
+
+        // Dictionary(Int32, Int32) len 32_767 -> REE(Int16, Int32): Ok with exact values.
+        let dict_32767: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0; 32_767]),
+            Arc::new(Int32Array::from(vec![42])),
+        )?);
+        let target_i16_i32 = Field::new("r", ree_i16_i32_ty.clone(), true);
+        let casted_32767 = cast_by_name(&dict_32767, &target_i16_i32)?;
+        assert_eq!(casted_32767.len(), 32_767);
+        assert_eq!(casted_32767.data_type(), &ree_i16_i32_ty);
+        let run_32767 = casted_32767.as_run::<Int16Type>();
+        assert_eq!(run_32767.run_ends().values(), &[32_767_i16]);
+        assert_eq!(
+            run_32767
+                .values()
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[42]
+        );
+
+        // Dictionary(Int32, Int32) len 32_768 & 40_000 (1 run and alternating) -> REE(Int16, *): clean Err.
+        let target_i16_i64_nn = Field::new("r", ree_i16_i64_nn_ty, false);
+        for (len, alternating) in [(32_768, false), (40_000, false), (40_000, true)] {
+            let keys: Vec<i32> = if alternating {
+                (0..len).map(|i| (i % 2) as i32).collect()
+            } else {
+                vec![0; len]
+            };
+            let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(keys),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            )?);
+            let err1 = cast_by_name(&dict, &target_i16_i32).unwrap_err();
+            assert!(
+                err1.to_string().contains("Run end index out of range"),
+                "unexpected error for len={len}: {err1}"
+            );
+            let err2 = cast_by_name(&dict, &target_i16_i64_nn).unwrap_err();
+            assert!(
+                err2.to_string().contains("Run end index out of range"),
+                "unexpected error for len={len}: {err2}"
+            );
+        }
+
+        // Dictionary(Int32, Utf8) len 40_000 -> REE(Int16, Utf8): clean Err.
+        let dict_utf8_40k: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0; 40_000]),
+            Arc::new(StringArray::from(vec!["hello"])),
+        )?);
+        let err =
+            cast_by_name(&dict_utf8_40k, &Field::new("r", ree_i16_utf8_ty, true)).unwrap_err();
+        assert!(err.to_string().contains("Run end index out of range"));
+
+        // Dictionary(Int32, REE(Int16, Int32)) -> REE(Int16, Int32/Int64): len 32_768 Err, len 10 Ok.
+        let inner_ree: ArrayRef = Arc::new(RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![1, 2]),
+            &Int32Array::from(vec![7, 9]),
+        )?);
+        let dict_ree_32768: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0; 32_768]),
+            Arc::clone(&inner_ree),
+        )?);
+        assert!(
+            cast_by_name(&dict_ree_32768, &target_i16_i32)
+                .unwrap_err()
+                .to_string()
+                .contains("Run end index out of range")
+        );
+        let dict_ree_10: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 0, 1, 1, 1, 0, 0, 0, 1, 1]),
+            inner_ree,
+        )?);
+        let casted_dict_ree = cast_by_name(&dict_ree_10, &target_i16_i64_nn)?;
+        assert_eq!(casted_dict_ree.len(), 10);
+        let run_out = casted_dict_ree.as_run::<Int16Type>();
+        assert_eq!(run_out.run_ends().values(), &[2, 5, 8, 10]);
+        assert_eq!(
+            run_out
+                .values()
+                .as_primitive::<Int64Type>()
+                .values()
+                .as_ref(),
+            &[7_i64, 9, 7, 9]
+        );
+
+        // Struct<r: Dict(Int32, Int32)> with masked null rows -> Struct<r: REE(Int16, Int32 NOT NULL)>.
+        let ree_i16_i32_nn_ty = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", DataType::Int32, false)),
+        );
+        let target_struct_ree_nn = Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("r", ree_i16_i32_nn_ty, false)].into()),
+            true,
+        );
+        let make_masked_dict_struct = |masked_count: usize| -> Result<ArrayRef> {
+            let mut keys = Vec::with_capacity(1 + masked_count);
+            let mut validity = Vec::with_capacity(1 + masked_count);
+            keys.push(Some(0));
+            validity.push(true);
+            keys.resize(1 + masked_count, None);
+            validity.resize(1 + masked_count, false);
+            let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(keys),
+                Arc::new(Int32Array::from(vec![99])),
+            )?);
+            Ok(Arc::new(StructArray::try_new(
+                vec![Field::new("r", dict.data_type().clone(), true)].into(),
+                vec![dict],
+                Some(NullBuffer::from(validity)),
+            )?))
+        };
+        assert!(
+            cast_by_name(&make_masked_dict_struct(32_767)?, &target_struct_ree_nn)
+                .unwrap_err()
+                .to_string()
+                .contains("Run end index out of range")
+        );
+        let ok_masked = cast_by_name(&make_masked_dict_struct(5)?, &target_struct_ree_nn)?;
+        assert_eq!(ok_masked.len(), 6);
+        assert!(ok_masked.is_valid(0));
+        assert!(ok_masked.is_null(1));
+
+        // Dict(Int32, Int32) empty values + all-null keys -> REE(Int16, Int32 NULL): len 2 Ok, len 32_768 Err.
+        let dict_empty_2: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![None, None]),
+            Arc::new(Int32Array::from(Vec::<i32>::new())),
+        )?);
+        let out_empty_2 = cast_by_name(&dict_empty_2, &target_i16_i32)?;
+        assert_eq!(out_empty_2.len(), 2);
+        assert_eq!(out_empty_2.logical_null_count(), 2);
+        let dict_empty_32768: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![None; 32_768]),
+            Arc::new(Int32Array::from(Vec::<i32>::new())),
+        )?);
+        assert!(
+            cast_by_name(&dict_empty_32768, &target_i16_i32)
+                .unwrap_err()
+                .to_string()
+                .contains("Run end index out of range")
+        );
+
+        // Dict(Int32, Timestamp(ms, None)) -> REE(Int16, Timestamp(us, Some("UTC"))) under RelaxedTimezone.
+        let dict_ts: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 0, 1]),
+            Arc::new(TimestampMillisecondArray::from(vec![1_000, 2_000])),
+        )?);
+        let target_ree_ts = Field::new(
+            "ts",
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int16, false)),
+                Arc::new(Field::new(
+                    "values",
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                    true,
+                )),
+            ),
+            true,
+        );
+        let casted_ts = cast_array_with_schema_evolution_relaxed_tz(
+            &dict_ts,
+            &target_ree_ts,
+            &DEFAULT_CAST_OPTIONS,
+            StructFieldMatching::Name,
+        )?;
+        assert_eq!(casted_ts.len(), 3);
+        let ts_run = casted_ts.as_run::<Int16Type>();
+        assert_eq!(ts_run.run_ends().values(), &[2, 3]);
+        assert_eq!(
+            ts_run
+                .values()
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1_000_000, 2_000_000]
+        );
+
+        // REE(Int32, Int32) len 40_000 -> REE(Int16, Int32) with safe: true returns clean Err.
+        let ree_i32_40k: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![40_000]),
+            &Int32Array::from(vec![5]),
+        )?);
+        let safe_opts = CastOptions {
+            safe: true,
+            ..Default::default()
+        };
+        let err_safe_ree = cast_array_with_schema_evolution(
+            &ree_i32_40k,
+            &target_i16_i32,
+            &safe_opts,
+            StructFieldMatching::Name,
+        )
+        .unwrap_err();
+        assert!(
+            err_safe_ree
+                .to_string()
+                .contains("Run end index out of range")
+        );
+
+        // Dict(Int32, Int32) with key 200 -> Dict(Int8, Int64) with safe: true returns clean Err.
+        let vals_201: Vec<i32> = (0..201).collect();
+        let dict_key_200: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 200]),
+            Arc::new(Int32Array::from(vals_201)),
+        )?);
+        let target_dict_i8 = Field::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64)),
+            true,
+        );
+        let err_dict_overflow = cast_array_with_schema_evolution(
+            &dict_key_200,
+            &target_dict_i8,
+            &safe_opts,
+            StructFieldMatching::Name,
+        )
+        .unwrap_err();
+        assert!(
+            err_dict_overflow
+                .to_string()
+                .contains("Could not convert 1 dictionary indexes"),
+            "unexpected error: {err_dict_overflow}"
+        );
+
+        // REE(Int32, Int32) -> Dictionary(Int32, Int64): full, sliced, and empty.
+        let ree_src: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![2, 5]),
+            &Int32Array::from(vec![10, 20]),
+        )?);
+        let target_dict_i32 = Field::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64)),
+            true,
+        );
+        assert!(can_cast_field_with_schema_evolution(
+            &Field::new("d", ree_src.data_type().clone(), true),
+            &target_dict_i32,
+            StructFieldMatching::Name,
+            SchemaEvolutionCastMode::Strict,
+        )?);
+        let casted_ree_dict = cast_by_name(&ree_src.slice(1, 3), &target_dict_i32)?;
+        assert_eq!(casted_ree_dict.len(), 3);
+        let unpacked =
+            cast_with_options(&casted_ree_dict, &DataType::Int64, &DEFAULT_CAST_OPTIONS)?;
+        assert_eq!(
+            unpacked.as_primitive::<Int64Type>().values().as_ref(),
+            &[10_i64, 20, 20]
+        );
+        let empty_ree_dict = cast_by_name(&ree_src.slice(2, 0), &target_dict_i32)?;
+        assert_eq!(empty_ree_dict.len(), 0);
+        assert_eq!(empty_ree_dict.data_type(), target_dict_i32.data_type());
+
+        // BatchAdapterFactory + SchemaEvolutionPhysicalExprAdapterFactory path (Arrow/Avro).
+        let dict_32768: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0; 32_768]),
+            Arc::new(Int32Array::from(vec![1])),
+        )?);
+        let physical_schema = Arc::new(Schema::new(vec![Field::new(
+            "r",
+            dict_32768.data_type().clone(),
+            true,
+        )]));
+        let logical_schema = Arc::new(Schema::new(vec![target_i16_i32]));
+        let batch_adapter = BatchAdapterFactory::new(logical_schema)
+            .with_adapter_factory(Arc::new(SchemaEvolutionPhysicalExprAdapterFactory {}))
+            .make_adapter(&physical_schema)?;
+        let batch = RecordBatch::try_new(physical_schema, vec![dict_32768])?;
+        let batch_err = batch_adapter.adapt_batch(&batch).unwrap_err();
+        assert!(
+            batch_err.to_string().contains("Run end index out of range"),
+            "unexpected BatchAdapter error: {batch_err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn take_for_schema_evolution_guards_nested_ree_fsl_union_and_defaults() -> Result<()> {
+        use datafusion::arrow::array::Int16Array;
+
+        let ree_i16_i32_vals: ArrayRef = Arc::new(RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![1]),
+            &Int32Array::from(vec![7]),
+        )?);
+        let ree_i16_i64_ty = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", DataType::Int64, true)),
+        );
+
+        // 1. Dict(Int32, Struct<r: REE(Int16, Int32)>) len 32_768 -> Struct<r: REE(Int16, Int64)>: clean Err.
+        let struct_ree_val: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("r", ree_i16_i32_vals.data_type().clone(), true)].into(),
+            vec![Arc::clone(&ree_i16_i32_vals)],
+            None,
+        )?);
+        let dict_struct_ree: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0; 32_768]),
+            Arc::clone(&struct_ree_val),
+        )?);
+        let target_struct_ree = Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("r", ree_i16_i64_ty.clone(), true)].into()),
+            true,
+        );
+        let err = cast_by_name(&dict_struct_ree, &target_struct_ree).unwrap_err();
+        assert!(err.to_string().contains("Run end index out of range"));
+
+        // 2. REE(Int32, Struct<r: REE(Int16, Int32)>) len 32_768 -> Struct<r: REE(Int16, Int64)>: clean Err.
+        let ree_struct_ree: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![32_768]),
+            &struct_ree_val,
+        )?);
+        let err = cast_by_name(&ree_struct_ree, &target_struct_ree).unwrap_err();
+        assert!(err.to_string().contains("Run end index out of range"));
+
+        // 3. Dict(Int32, FixedSizeList<REE(Int16, Int32), 2>) -> FixedSizeList<REE(Int16, Int64), 2>:
+        //    len 16_384 (child len 32_768) Err; len 16_383 (child len 32_766) Ok.
+        let ree_len2: ArrayRef = Arc::new(RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![2]),
+            &Int32Array::from(vec![5]),
+        )?);
+        let fsl_ree_val: ArrayRef = Arc::new(FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", ree_len2.data_type().clone(), true)),
+            2,
+            ree_len2,
+            None,
+        )?);
+        let target_fsl_ree = Field::new(
+            "f",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", ree_i16_i64_ty.clone(), true)),
+                2,
+            ),
+            true,
+        );
+        let dict_fsl_overflow: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0; 16_384]),
+            Arc::clone(&fsl_ree_val),
+        )?);
+        assert!(
+            cast_by_name(&dict_fsl_overflow, &target_fsl_ree)
+                .unwrap_err()
+                .to_string()
+                .contains("Run end index out of range")
+        );
+        let dict_fsl_ok: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0; 16_383]),
+            fsl_ree_val,
+        )?);
+        let out_fsl = cast_by_name(&dict_fsl_ok, &target_fsl_ree)?;
+        assert_eq!(out_fsl.len(), 16_383);
+
+        // 4. Dict(Int32, Union(Sparse, 0: REE(Int16, Int32))) len 32_768 -> Union(Sparse, 0: REE(Int16, Int64)): Err.
+        let sparse_src_fields: UnionFields = [(
+            0,
+            Arc::new(Field::new("r", ree_i16_i32_vals.data_type().clone(), true)),
+        )]
+        .into_iter()
+        .collect();
+        let sparse_union_val: ArrayRef = Arc::new(UnionArray::try_new(
+            sparse_src_fields,
+            vec![0_i8].into(),
+            None,
+            vec![Arc::clone(&ree_i16_i32_vals)],
+        )?);
+        let dict_sparse_union: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0; 32_768]),
+            sparse_union_val,
+        )?);
+        let target_sparse_union = Field::new(
+            "u",
+            DataType::Union(
+                [(0, Arc::new(Field::new("r", ree_i16_i64_ty.clone(), true)))]
+                    .into_iter()
+                    .collect(),
+                UnionMode::Sparse,
+            ),
+            true,
+        );
+        assert!(
+            cast_by_name(&dict_sparse_union, &target_sparse_union)
+                .unwrap_err()
+                .to_string()
+                .contains("Run end index out of range")
+        );
+
+        // 5. Dict(Int32, Union(Dense, 0: REE(Int16, Int32), 1: Int32)) len 40_000:
+        //    all arm 0 -> clean Err; 10 arm 0 + 39_990 arm 1 -> Ok (zero false positives).
+        let dense_src_fields: UnionFields = [
+            (
+                0,
+                Arc::new(Field::new("r", ree_i16_i32_vals.data_type().clone(), true)),
+            ),
+            (1, Arc::new(Field::new("i", DataType::Int32, true))),
+        ]
+        .into_iter()
+        .collect();
+        let dense_union_val: ArrayRef = Arc::new(UnionArray::try_new(
+            dense_src_fields,
+            vec![0_i8, 1_i8].into(),
+            Some(vec![0_i32, 0_i32].into()),
+            vec![
+                Arc::clone(&ree_i16_i32_vals),
+                Arc::new(Int32Array::from(vec![123])),
+            ],
+        )?);
+        let target_dense_union = Field::new(
+            "u",
+            DataType::Union(
+                [
+                    (0, Arc::new(Field::new("r", ree_i16_i64_ty, true))),
+                    (1, Arc::new(Field::new("i", DataType::Int64, true))),
+                ]
+                .into_iter()
+                .collect(),
+                UnionMode::Dense,
+            ),
+            true,
+        );
+        let dict_dense_overflow: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0; 40_000]),
+            Arc::clone(&dense_union_val),
+        )?);
+        assert!(
+            cast_by_name(&dict_dense_overflow, &target_dense_union)
+                .unwrap_err()
+                .to_string()
+                .contains("Run end index out of range")
+        );
+        let mut mixed_keys = vec![0_i32; 10];
+        mixed_keys.resize(40_000, 1_i32);
+        let dict_dense_ok: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(mixed_keys),
+            dense_union_val,
+        )?);
+        let out_dense = cast_by_name(&dict_dense_ok, &target_dense_union)?;
+        assert_eq!(out_dense.len(), 40_000);
+        let out_dense_union = out_dense.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(out_dense_union.child(0).len(), 10);
+        assert_eq!(out_dense_union.child(1).len(), 39_990);
+
+        // 6. Dict(Int32, Struct<r: REE(Int32, Int32 NOT NULL)>) with empty values + all-null keys -> Ok.
+        let ree_i32_nn_ty = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Int32, false)),
+        );
+        let empty_struct_ree_val = new_null_array_for_schema_evolution(
+            &DataType::Struct(vec![Field::new("r", ree_i32_nn_ty.clone(), false)].into()),
+            0,
+            true,
+        )?;
+        let dict_all_null: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![None, None]),
+            empty_struct_ree_val,
+        )?);
+        let target_nullable_struct_ree_nn = Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("r", ree_i32_nn_ty, false)].into()),
+            true,
+        );
+        let out_all_null = cast_by_name(&dict_all_null, &target_nullable_struct_ree_nn)?;
+        assert_eq!(out_all_null.len(), 2);
+        assert_eq!(out_all_null.null_count(), 2);
+
+        // 7. SchemaEvolutionDefaultExpr / field_default_array with REE(Int16, Int32) default on 32_768 rows.
+        let default_ree_field = Field::new(
+            "r",
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int16, false)),
+                Arc::new(Field::new("values", DataType::Int32, true)),
+            ),
+            true,
+        )
+        .with_metadata(HashMap::from([(
+            FIELD_DEFAULT_METADATA_KEY.to_string(),
+            encode_field_default(&ScalarValue::Int32(Some(7)))?,
+        )]));
+        let default_err = field_default_array(&default_ree_field, 32_768).unwrap_err();
+        assert!(
+            default_err
+                .to_string()
+                .contains("Run end index out of range")
+        );
+        let default_expr = SchemaEvolutionDefaultExpr::try_new(Arc::new(default_ree_field))?;
+        let batch_32768 = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1; 32_768]))],
+        )?;
+        let eval_err = default_expr.evaluate(&batch_32768).unwrap_err();
+        assert!(eval_err.to_string().contains("Run end index out of range"));
         Ok(())
     }
 }
