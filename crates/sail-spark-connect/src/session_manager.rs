@@ -6,7 +6,7 @@ use std::time::Duration;
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::prelude::SessionConfig;
 use sail_common::actor::ActorSystem;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
@@ -20,7 +20,7 @@ use sail_session::session_factory::{
     ServerSessionFactory, ServerSessionInfo, ServerSessionMutator, SessionFactory,
 };
 use sail_session::session_manager::{
-    ServerSessionFactoryFn, SessionManager, create_session_manager_from_factory,
+    ServerSessionFactoryFn, SessionManager, create_session_manager,
 };
 
 use crate::error::SparkResult;
@@ -95,31 +95,6 @@ impl ServerSessionMutator for SparkSessionMutator {
     }
 }
 
-/// Records the DataFusion options a Spark session starts with, which a RESET of a native option
-/// restores, once the session factory has built the session, so that they include the changes
-/// of every mutator that wraps [`SparkSessionMutator`].
-pub(crate) fn record_initial_native_config(context: &SessionContext) {
-    let state = context.state_ref();
-    let state = state.read();
-    if let Some(spark) = state.config().get_extension::<SparkSession>() {
-        spark.set_initial_native_config(state.config_options().clone());
-    }
-}
-
-/// A session factory that records the DataFusion options each session starts with before the
-/// session manager hands the session to any request.
-struct SparkSessionFactory {
-    inner: Box<dyn SessionFactory<ServerSessionInfo>>,
-}
-
-impl SessionFactory<ServerSessionInfo> for SparkSessionFactory {
-    fn create(&mut self, info: ServerSessionInfo) -> Result<SessionContext> {
-        let context = self.inner.create(info)?;
-        record_initial_native_config(&context);
-        Ok(context)
-    }
-}
-
 /// The session factory used by the Spark Connect server by default.
 pub fn create_spark_session_factory(
     config: Arc<AppConfig>,
@@ -146,13 +121,10 @@ pub async fn create_spark_session_manager_with_factory(
     system: &mut ActorSystem,
     session_factory_fn: ServerSessionFactoryFn,
 ) -> SparkResult<SessionManager> {
-    let session_factory = Box::new(SparkSessionFactory {
-        inner: session_factory_fn(config.clone(), runtime.clone()),
-    });
-    Ok(create_session_manager_from_factory(
+    Ok(create_session_manager(
         config.clone(),
         runtime,
-        session_factory,
+        session_factory_fn,
         Duration::from_secs(config.spark.session_timeout_secs),
         system,
     )

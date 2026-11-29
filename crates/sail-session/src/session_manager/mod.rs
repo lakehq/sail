@@ -138,19 +138,6 @@ pub async fn create_session_manager(
     system: &mut ActorSystem,
 ) -> SessionResult<SessionManager> {
     let session_factory = session_factory_fn(config.clone(), runtime.clone());
-    create_session_manager_from_factory(config, runtime, session_factory, session_timeout, system)
-        .await
-}
-
-/// Creates the session manager with a session factory the caller has already built,
-/// for a caller that needs to wrap the factory that a [`ServerSessionFactoryFn`] returns.
-pub async fn create_session_manager_from_factory(
-    config: Arc<AppConfig>,
-    runtime: RuntimeHandle,
-    session_factory: Box<dyn SessionFactory<ServerSessionInfo>>,
-    session_timeout: Duration,
-    system: &mut ActorSystem,
-) -> SessionResult<SessionManager> {
     let job_runner_factory = Box::new(ServerSessionJobRunnerFactory::new(
         config.clone(),
         runtime.clone(),

@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::sync::Arc;
 
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::config::{ConfigEntry, ConfigField, ConfigOptions};
+use datafusion::common::config::{ConfigField, ConfigOptions, Visit};
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
 use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::session::config::InitialConfigOptions;
 use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_plan::resolver::PlanResolver;
 use sail_sql_analyzer::parser::parse_native_config_value;
@@ -142,26 +145,66 @@ async fn execute_native_config(
     Ok(())
 }
 
+fn builtin_config_entries(options: &ConfigOptions) -> BTreeMap<String, Option<String>> {
+    struct Visitor(BTreeMap<String, Option<String>>);
+
+    impl Visit for Visitor {
+        fn some<V: Display>(&mut self, key: &str, value: V, _description: &'static str) {
+            self.0.insert(key.to_string(), Some(value.to_string()));
+        }
+
+        fn none(&mut self, key: &str, _description: &'static str) {
+            self.0.insert(key.to_string(), None);
+        }
+    }
+
+    let mut visitor = Visitor(BTreeMap::new());
+    options.visit(&mut visitor, "datafusion", "");
+    visitor.0
+}
+
+fn has_builtin_config_value(options: &ConfigOptions, key: &str) -> bool {
+    struct Visitor<'a> {
+        key: &'a str,
+        has_value: bool,
+    }
+
+    impl Visit for Visitor<'_> {
+        fn some<V: Display>(&mut self, key: &str, _value: V, _description: &'static str) {
+            if key == self.key {
+                self.has_value = true;
+            }
+        }
+
+        fn none(&mut self, key: &str, _description: &'static str) {
+            if key == self.key {
+                self.has_value = false;
+            }
+        }
+    }
+
+    let mut visitor = Visitor {
+        key,
+        has_value: false,
+    };
+    options.visit(&mut visitor, "datafusion", "");
+    visitor.has_value
+}
+
 /// Restores the value a native option had when the session started, as Spark's RESET does,
 /// rather than DataFusion's default, which differs from Sail's for some options. The Parquet
 /// `binary_as_string` option follows `spark.sql.parquet.binaryAsString` again, which gives its
-/// startup value while that key is unset. A key that names no single session option, such as a
-/// group of options or a `datafusion.runtime.*` setting, uses DataFusion's reset, as does a
-/// session whose factory recorded no startup options.
+/// startup value while that key is unset. Any other key that names no single session option, such
+/// as a group of options or a `datafusion.runtime.*` setting, uses DataFusion's reset, as does a
+/// session without [`InitialConfigOptions`] attached.
 async fn reset_native_config(
     ctx: &SessionContext,
     spark: &SparkSession,
     key: &str,
 ) -> SparkResult<()> {
-    let initial = spark.initial_native_config();
-    let entries = initial.map(|initial| initial.entries()).unwrap_or_default();
     if key == DATAFUSION_PARQUET_BINARY_AS_STRING_KEY {
         sync_parquet_binary_as_string(ctx, spark)?;
-    } else if let Some(initial) = initial
-        && let Some(entry) = entries.iter().find(|entry| entry.key == key)
-    {
-        restore_native_options(ctx, initial, &entries, entry)?;
-    } else {
+    } else if !restore_initial_native_option(ctx, key)? {
         execute_native_config(
             ctx,
             spec::CommandNode::ResetVariable {
@@ -190,52 +233,71 @@ fn update_config_dependent_functions(state: &mut SessionState) -> SparkResult<()
     Ok(())
 }
 
-/// Restores the startup value of a session option. Setting some options also sets others, as
+/// Restores the startup value of a built-in DataFusion session option, returning `false` when the
+/// session has no [`InitialConfigOptions`] or `key` is not a built-in session option.
+///
+/// Setting some options also sets others, as
 /// `datafusion.optimizer.enable_dynamic_filter_pushdown` does for the dynamic filter options it
-/// stands for, so each option that setting the key to its startup value changes in a copy of the
-/// startup options also gets its own startup value back, whatever its current value.
-fn restore_native_options(
-    ctx: &SessionContext,
-    initial: &ConfigOptions,
-    entries: &[ConfigEntry],
-    entry: &ConfigEntry,
-) -> SparkResult<()> {
-    let key = entry.key.as_str();
-    let state_ref = ctx.state_ref();
-    let mut state = state_ref.write();
-    let options = state.config_mut().options_mut();
-    let Some(value) = entry.value.as_deref() else {
+/// stands for, so each built-in option that setting the key to its startup value changes in a copy
+/// of the startup options also gets its own startup value back, whatever its current value.
+fn restore_initial_native_option(ctx: &SessionContext, key: &str) -> SparkResult<bool> {
+    let Some(initial) = ctx
+        .state_ref()
+        .read()
+        .config()
+        .get_extension::<InitialConfigOptions>()
+    else {
+        return Ok(false);
+    };
+    let entries = builtin_config_entries(initial.options());
+    let Some(start_value) = entries.get(key) else {
+        return Ok(false);
+    };
+    let Some(value) = start_value.as_deref() else {
         // `set` cannot give an option no value. An option that starts without one gets
         // DataFusion's default if it has a value now, and keeps no value otherwise, since a reset
         // would give it one.
-        if options
-            .entries()
-            .into_iter()
-            .any(|current| current.key == key && current.value.is_some())
-        {
-            options.reset(key)?;
+        let state_ref = ctx.state_ref();
+        let mut state = state_ref.write();
+        if has_builtin_config_value(state.config_options(), key) {
+            state.config_mut().options_mut().reset(key)?;
+            update_config_dependent_functions(&mut state)?;
         }
-        return update_config_dependent_functions(&mut state);
+        return Ok(true);
     };
-    let mut probe = initial.clone();
+    let mut probe = initial.options().clone();
     probe.set(key, value)?;
+    let probed = builtin_config_entries(&probe);
+    let side_effects: Vec<(&str, &str)> = entries
+        .iter()
+        .filter_map(|(other_key, other_start)| {
+            if other_key != key
+                && probed.get(other_key) != Some(other_start)
+                && let Some(other_value) = other_start.as_deref()
+            {
+                Some((other_key.as_str(), other_value))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let state_ref = ctx.state_ref();
+    let mut state = state_ref.write();
+    let options = state.config_mut().options_mut();
     options.set(key, value)?;
-    for (start, probed) in entries.iter().zip(probe.entries()) {
-        if probed.value != start.value
-            && let Some(value) = &start.value
-        {
-            options.set(&start.key, value)?;
-        }
+    for (other_key, other_value) in side_effects {
+        options.set(other_key, other_value)?;
     }
-    update_config_dependent_functions(&mut state)
+    update_config_dependent_functions(&mut state)?;
+    Ok(true)
 }
 
 /// Mirrors `spark.sql.parquet.binaryAsString` onto the DataFusion session configuration, which is
 /// where Parquet read options take their session defaults from. Sail otherwise keeps the key in the
 /// Spark session only, so setting it has no effect on reads. The value set in the session overrides
 /// the value the session started with, and unsetting it restores that value, which is the Sail
-/// `parquet.binary_as_string` option unless a mutator wrapping `SparkSessionMutator` changed it. A
-/// read option still overrides both, since option layers are merged after the session defaults.
+/// `parquet.binary_as_string` option unless a mutator or factory changed it. A read option still
+/// overrides both, since option layers are merged after the session defaults.
 ///
 /// The DataFusion write lock is taken before the Spark session value is read, so that two
 /// concurrent requests cannot interleave their read and their write and leave the mirror holding
@@ -247,10 +309,11 @@ fn sync_parquet_binary_as_string(ctx: &SessionContext, spark: &SparkSession) -> 
     let mut state = state_ref.write();
     let value = match spark.get_config_if_set(key)? {
         Some(value) => value.trim().to_lowercase().parse::<bool>()?,
-        None => spark
-            .initial_native_config()
+        None => state
+            .config()
+            .get_extension::<InitialConfigOptions>()
             .map_or(spark.options().parquet_binary_as_string, |initial| {
-                initial.execution.parquet.binary_as_string
+                initial.options().execution.parquet.binary_as_string
             }),
     };
     state
@@ -451,9 +514,11 @@ pub(crate) fn handle_config_is_modifiable(
 #[cfg(test)]
 mod tests {
     use std::any::Any;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use datafusion::common::ScalarValue;
+    use datafusion::common::config::{ConfigEntry, ConfigExtension, ExtensionOptions};
+    use datafusion::common::{DataFusionError, ScalarValue};
     use datafusion::execution::SessionStateBuilder;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::logical_expr::{
@@ -467,13 +532,14 @@ mod tests {
     use sail_session::session_factory::{
         ServerSessionFactory, ServerSessionInfo, ServerSessionMutator, SessionFactory,
     };
+    use sail_session::session_manager::create_session_manager;
 
     use super::*;
     use crate::session::SparkSessionOptions;
     use crate::session_manager::tests::test_runtime;
     use crate::session_manager::{
-        SparkSessionMutator, create_spark_session_manager_with_factory,
-        record_initial_native_config,
+        SparkSessionMutator, create_spark_session_factory,
+        create_spark_session_manager_with_factory,
     };
 
     const KEY: &str = SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING;
@@ -495,10 +561,10 @@ mod tests {
         test_context_with_config(parquet_binary_as_string, config)
     }
 
-    /// Creates a session that starts with the given DataFusion configuration.
-    fn test_context_with_config(
+    fn build_test_context(
         parquet_binary_as_string: bool,
         mut config: SessionConfig,
+        attach_initial: bool,
     ) -> SparkResult<SessionContext> {
         // The session configuration reads the PySpark version through the Python interpreter,
         // which a test binary has to initialize itself. Each test runs in its own process under
@@ -516,9 +582,20 @@ mod tests {
                 parquet_binary_as_string,
             },
         )?);
-        let ctx = SessionContext::new_with_config(config.with_extension(spark));
-        record_initial_native_config(&ctx);
-        Ok(ctx)
+        let mut config = config.with_extension(spark);
+        if attach_initial {
+            let initial = Arc::new(InitialConfigOptions::new(config.options().clone()));
+            config = config.with_extension(initial);
+        }
+        Ok(SessionContext::new_with_config(config))
+    }
+
+    /// Creates a session that starts with the given DataFusion configuration.
+    fn test_context_with_config(
+        parquet_binary_as_string: bool,
+        config: SessionConfig,
+    ) -> SparkResult<SessionContext> {
+        build_test_context(parquet_binary_as_string, config, true)
     }
 
     fn set(ctx: &SessionContext, value: &str) -> SparkResult<ConfigResponse> {
@@ -1044,5 +1121,261 @@ mod tests {
             assert_startup_values(&ctx);
             Ok(())
         })
+    }
+
+    #[derive(Debug, Clone)]
+    struct RotatingReadOnlyExtension {
+        flip: Arc<AtomicBool>,
+        set_calls: Arc<AtomicUsize>,
+    }
+
+    impl ExtensionOptions for RotatingReadOnlyExtension {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn cloned(&self) -> Box<dyn ExtensionOptions> {
+            Box::new(self.clone())
+        }
+
+        fn set(&mut self, key: &str, _value: &str) -> datafusion::common::Result<()> {
+            self.set_calls.fetch_add(1, Ordering::SeqCst);
+            Err(DataFusionError::Configuration(format!(
+                "read-only extension key: {key}"
+            )))
+        }
+
+        fn entries(&self) -> Vec<ConfigEntry> {
+            let first = ConfigEntry {
+                key: "embedder.alpha".to_string(),
+                value: Some("1".to_string()),
+                description: "",
+            };
+            let second = ConfigEntry {
+                key: "embedder.beta".to_string(),
+                value: Some("2".to_string()),
+                description: "",
+            };
+            if self.flip.fetch_xor(true, Ordering::SeqCst) {
+                vec![second, first]
+            } else {
+                vec![first, second]
+            }
+        }
+    }
+
+    impl ConfigExtension for RotatingReadOnlyExtension {
+        const PREFIX: &'static str = "embedder";
+    }
+
+    /// A RESET of a built-in native option ignores registered `ConfigExtension` entries, even when
+    /// an extension returns entries in non-deterministic order and rejects `set`.
+    #[tokio::test]
+    async fn test_reset_ignores_nondeterministic_read_only_config_extension() -> SparkResult<()> {
+        const ALL: &str = "datafusion.optimizer.enable_dynamic_filter_pushdown";
+        const JOIN: &str = "datafusion.optimizer.enable_join_dynamic_filter_pushdown";
+        let set_calls = Arc::new(AtomicUsize::new(0));
+        let extension = RotatingReadOnlyExtension {
+            flip: Arc::new(AtomicBool::new(false)),
+            set_calls: Arc::clone(&set_calls),
+        };
+        let mut config = SessionConfig::new();
+        config.options_mut().extensions.insert(extension);
+        config.options_mut().set(COERCE_INT96, "us")?;
+        config.options_mut().set(JOIN, "false")?;
+        let ctx = test_context_with_config(false, config)?;
+
+        handle_sql_config(&ctx, &set_native_plan(COERCE_INT96, "ms")).await?;
+        handle_sql_config(&ctx, &reset_plan(COERCE_INT96)).await?;
+        assert_eq!(native_value(&ctx, COERCE_INT96).as_deref(), Some("us"));
+
+        handle_sql_config(&ctx, &set_native_plan(ALL, "false")).await?;
+        handle_sql_config(&ctx, &reset_plan(ALL)).await?;
+        assert_eq!(native_value(&ctx, ALL).as_deref(), Some("true"));
+        assert_eq!(native_value(&ctx, JOIN).as_deref(), Some("false"));
+        assert_eq!(set_calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    /// A RESET restores startup values even when sessions are created through
+    /// `sail_session::session_manager::create_session_manager` directly.
+    #[test]
+    fn test_reset_with_direct_create_session_manager() -> Result<(), Box<dyn std::error::Error>> {
+        Python::initialize();
+        let (config, runtime) = test_runtime()?;
+        let mut system = ActorSystem::new();
+        let handle = runtime.primary().clone();
+        handle.block_on(async {
+            let timeout = Duration::from_secs(config.spark.session_timeout_secs);
+
+            let default_manager = create_session_manager(
+                config.clone(),
+                runtime.clone(),
+                create_spark_session_factory,
+                timeout,
+                &mut system,
+            )
+            .await?;
+            let default_ctx = default_manager
+                .get_or_create_session_context("direct-default".to_string(), "user".to_string())
+                .await?;
+            handle_sql_config(&default_ctx, &set_native_plan(IGNORE_SUBDIRECTORY, "true")).await?;
+            handle_sql_config(&default_ctx, &set_native_plan(COERCE_INT96, "ms")).await?;
+            handle_sql_config(&default_ctx, &reset_plan(IGNORE_SUBDIRECTORY)).await?;
+            handle_sql_config(&default_ctx, &reset_plan(COERCE_INT96)).await?;
+            assert_eq!(
+                native_value(&default_ctx, IGNORE_SUBDIRECTORY).as_deref(),
+                Some("false")
+            );
+            assert_eq!(
+                native_value(&default_ctx, COERCE_INT96).as_deref(),
+                Some("us")
+            );
+
+            let wrapping_manager = create_session_manager(
+                config,
+                runtime,
+                wrapping_session_factory,
+                timeout,
+                &mut system,
+            )
+            .await?;
+            let wrapping_ctx = wrapping_manager
+                .get_or_create_session_context("direct-wrapping".to_string(), "user".to_string())
+                .await?;
+            for (key, value) in [
+                (IGNORE_SUBDIRECTORY, "false"),
+                (COERCE_INT96, "s"),
+                (DATAFUSION_PARQUET_BINARY_AS_STRING_KEY, "false"),
+            ] {
+                handle_sql_config(&wrapping_ctx, &set_native_plan(key, value)).await?;
+            }
+            handle_sql_config(&wrapping_ctx, &reset_all_plan()).await?;
+            for (key, value) in WRAPPER_OPTIONS {
+                assert_eq!(
+                    native_value(&wrapping_ctx, key).as_deref(),
+                    Some(value),
+                    "{key}"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    const OUTER_FACTORY_OPTIONS: [(&str, &str); 3] = [
+        (IGNORE_SUBDIRECTORY, "true"),
+        (COERCE_INT96, "ns"),
+        (DATAFUSION_PARQUET_BINARY_AS_STRING_KEY, "true"),
+    ];
+
+    struct OuterMutatingSessionFactory {
+        inner: Box<dyn SessionFactory<ServerSessionInfo>>,
+    }
+
+    impl SessionFactory<ServerSessionInfo> for OuterMutatingSessionFactory {
+        fn create(
+            &mut self,
+            info: ServerSessionInfo,
+        ) -> datafusion::common::Result<SessionContext> {
+            let context = self.inner.create(info)?;
+            {
+                let state_ref = context.state_ref();
+                let mut state = state_ref.write();
+                let options = state.config_mut().options_mut();
+                for (key, value) in OUTER_FACTORY_OPTIONS {
+                    options.set(key, value)?;
+                }
+            }
+            Ok(context)
+        }
+    }
+
+    fn outer_wrapping_session_factory(
+        config: Arc<AppConfig>,
+        runtime: RuntimeHandle,
+    ) -> Box<dyn SessionFactory<ServerSessionInfo>> {
+        Box::new(OuterMutatingSessionFactory {
+            inner: create_spark_session_factory(config, runtime),
+        })
+    }
+
+    /// A RESET restores the final startup values mutated by an outer `SessionFactory` wrapper
+    /// after `ServerSessionFactory::create` returns.
+    #[test]
+    fn test_reset_restores_the_startup_value_an_outer_session_factory_sets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        Python::initialize();
+        let (config, runtime) = test_runtime()?;
+        let mut system = ActorSystem::new();
+        let handle = runtime.primary().clone();
+        handle.block_on(async {
+            let manager = create_spark_session_manager_with_factory(
+                config,
+                runtime,
+                &mut system,
+                outer_wrapping_session_factory,
+            )
+            .await?;
+            let ctx = manager
+                .get_or_create_session_context("outer-factory".to_string(), "user".to_string())
+                .await?;
+            for (key, value) in [
+                (IGNORE_SUBDIRECTORY, "false"),
+                (COERCE_INT96, "s"),
+                (DATAFUSION_PARQUET_BINARY_AS_STRING_KEY, "false"),
+            ] {
+                handle_sql_config(&ctx, &set_native_plan(key, value)).await?;
+                assert_eq!(native_value(&ctx, key).as_deref(), Some(value));
+            }
+            for (key, value) in OUTER_FACTORY_OPTIONS {
+                handle_sql_config(&ctx, &reset_plan(key)).await?;
+                assert_eq!(native_value(&ctx, key).as_deref(), Some(value), "{key}");
+            }
+            set(&ctx, "false")?;
+            assert!(!mirrored_value(&ctx));
+            handle_config_unset(&ctx, vec![KEY.to_string()])?;
+            assert!(mirrored_value(&ctx));
+            Ok(())
+        })
+    }
+
+    /// Without `InitialConfigOptions` attached, `binary_as_string` falls back to
+    /// `SparkSessionOptions::parquet_binary_as_string` (while still following
+    /// `spark.sql.parquet.binaryAsString` when set), and other native options fall back to
+    /// DataFusion's default reset.
+    #[tokio::test]
+    async fn test_reset_without_initial_config_options_falls_back() -> SparkResult<()> {
+        let mut config = SessionConfig::new();
+        config.options_mut().set(COERCE_INT96, "us")?;
+        let ctx = build_test_context(true, config, false)?;
+
+        handle_sql_config(
+            &ctx,
+            &set_native_plan(DATAFUSION_PARQUET_BINARY_AS_STRING_KEY, "false"),
+        )
+        .await?;
+        assert!(!mirrored_value(&ctx));
+        handle_sql_config(&ctx, &reset_plan(DATAFUSION_PARQUET_BINARY_AS_STRING_KEY)).await?;
+        assert!(mirrored_value(&ctx));
+
+        set(&ctx, "false")?;
+        assert!(!mirrored_value(&ctx));
+        handle_sql_config(
+            &ctx,
+            &set_native_plan(DATAFUSION_PARQUET_BINARY_AS_STRING_KEY, "true"),
+        )
+        .await?;
+        handle_sql_config(&ctx, &reset_plan(DATAFUSION_PARQUET_BINARY_AS_STRING_KEY)).await?;
+        assert!(!mirrored_value(&ctx));
+        handle_config_unset(&ctx, vec![KEY.to_string()])?;
+        assert!(mirrored_value(&ctx));
+
+        handle_sql_config(&ctx, &reset_plan(COERCE_INT96)).await?;
+        assert_eq!(native_value(&ctx, COERCE_INT96), None);
+        Ok(())
     }
 }

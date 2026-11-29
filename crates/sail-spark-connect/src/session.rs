@@ -2,10 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use datafusion::common::config::ConfigOptions;
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::StringifiedPlan;
@@ -27,8 +26,8 @@ use crate::streaming::{
 pub(crate) struct SparkSessionOptions {
     pub execution_heartbeat_interval: Duration,
     /// The Sail `parquet.binary_as_string` option, which applies while
-    /// `spark.sql.parquet.binaryAsString` is not set in a session whose factory recorded no
-    /// startup options.
+    /// `spark.sql.parquet.binaryAsString` is unset in a session without `InitialConfigOptions`
+    /// attached.
     pub parquet_binary_as_string: bool,
 }
 
@@ -40,8 +39,6 @@ pub(crate) struct SparkSession {
     session_id: String,
     user_id: String,
     options: SparkSessionOptions,
-    /// The DataFusion options the session starts with, which a RESET of a native option restores.
-    initial_native_config: OnceLock<Arc<ConfigOptions>>,
     state: Mutex<SparkSessionState>,
 }
 
@@ -101,7 +98,6 @@ impl SparkSession {
             session_id,
             user_id,
             options,
-            initial_native_config: OnceLock::new(),
             state: Mutex::new(SparkSessionState::try_new()?),
         };
         extension.set_config(vec![ConfigKeyValue {
@@ -125,17 +121,6 @@ impl SparkSession {
 
     pub(crate) fn options(&self) -> &SparkSessionOptions {
         &self.options
-    }
-
-    /// Returns the DataFusion options the session started with, which the session factory
-    /// records once it has built the session.
-    pub(crate) fn initial_native_config(&self) -> Option<&Arc<ConfigOptions>> {
-        self.initial_native_config.get()
-    }
-
-    /// Records the DataFusion options the session starts with. Only the first call has an effect.
-    pub(crate) fn set_initial_native_config(&self, options: Arc<ConfigOptions>) {
-        let _ = self.initial_native_config.set(options);
     }
 
     pub(crate) fn plan_config(&self) -> SparkResult<Arc<PlanConfig>> {
