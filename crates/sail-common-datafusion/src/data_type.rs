@@ -47,22 +47,32 @@ pub fn contains_dictionary(data_type: &adt::DataType) -> bool {
 /// Returns the data type with the type of the values in place of each
 /// dictionary, at any depth. The fields of a union are returned as they are.
 pub fn without_dictionaries(data_type: &adt::DataType) -> adt::DataType {
+    map_dictionaries(data_type, &|_, values| values)
+}
+
+/// Returns the data type with each dictionary, at any depth, replaced by
+/// the data type that the function returns for the type of its keys and
+/// the converted type of its values. The fields of a union are returned as they are.
+pub fn map_dictionaries(
+    data_type: &adt::DataType,
+    f: &impl Fn(&adt::DataType, adt::DataType) -> adt::DataType,
+) -> adt::DataType {
     use adt::DataType;
-    let plain = |field: &adt::FieldRef| -> adt::FieldRef {
-        let data_type = without_dictionaries(field.data_type());
+    let map = |field: &adt::FieldRef| -> adt::FieldRef {
+        let data_type = map_dictionaries(field.data_type(), f);
         Arc::new(field.as_ref().clone().with_data_type(data_type))
     };
     match data_type {
-        DataType::Dictionary(_, values) => without_dictionaries(values),
-        DataType::List(field) => DataType::List(plain(field)),
-        DataType::LargeList(field) => DataType::LargeList(plain(field)),
-        DataType::ListView(field) => DataType::ListView(plain(field)),
-        DataType::LargeListView(field) => DataType::LargeListView(plain(field)),
-        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(plain(field), *size),
-        DataType::Map(field, sorted) => DataType::Map(plain(field), *sorted),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(plain).collect()),
+        DataType::Dictionary(keys, values) => f(keys, map_dictionaries(values, f)),
+        DataType::List(field) => DataType::List(map(field)),
+        DataType::LargeList(field) => DataType::LargeList(map(field)),
+        DataType::ListView(field) => DataType::ListView(map(field)),
+        DataType::LargeListView(field) => DataType::LargeListView(map(field)),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(map(field), *size),
+        DataType::Map(field, sorted) => DataType::Map(map(field), *sorted),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(map).collect()),
         DataType::RunEndEncoded(run_ends, values) => {
-            DataType::RunEndEncoded(Arc::clone(run_ends), plain(values))
+            DataType::RunEndEncoded(Arc::clone(run_ends), map(values))
         }
         other => other.clone(),
     }

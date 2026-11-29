@@ -131,10 +131,6 @@ pub(super) struct ColumnEncoder {
     /// The last rows of the row group that receives rows, when they have arrived
     /// in batches of few rows that are not combined yet.
     small: SmallBatches,
-    /// Whether batches of few rows are combined. They are not when a column
-    /// is a dictionary or has a dictionary at any depth, since batches with
-    /// different dictionaries cannot always be combined into one batch.
-    combines_small: bool,
     /// The rows of the row group that receives rows which no job has received.
     pending: Slab,
     /// The row group that receives rows, once it has column writers.
@@ -350,10 +346,6 @@ impl ColumnEncoder {
         }
         let slab_bytes = resources.slab_bytes(schema.fields().len());
         let input_column_bytes = vec![0; schema.fields().len()];
-        let combines_small = !schema
-            .fields()
-            .iter()
-            .any(|field| contains_dictionary(field.data_type()));
         Ok(Self {
             writer,
             buffer,
@@ -363,7 +355,6 @@ impl ColumnEncoder {
             upload_chunk_size: upload_chunk_size.max(1),
             schema,
             small: SmallBatches::default(),
-            combines_small,
             pending: Slab::default(),
             open: None,
             sealed: VecDeque::new(),
@@ -452,7 +443,7 @@ impl ColumnEncoder {
         let mut rest = batch.clone();
         while rest.num_rows() > 0 {
             let mut rows = rest.num_rows().min(self.row_group_room());
-            if rows < SMALL_BATCH_ROWS && self.combines_small {
+            if rows < SMALL_BATCH_ROWS && !has_dictionary(&rest) {
                 // The size of the values of each batch is not computed, since that
                 // takes longer than the batch does once the batches are combined.
                 let row_bytes = match self.input_rows {
@@ -1025,6 +1016,17 @@ fn column_sizes(batch: &RecordBatch) -> Vec<usize> {
         .iter()
         .map(|x| logical_size(x.as_ref()))
         .collect()
+}
+
+/// Returns whether a column of the batch is a dictionary or has a dictionary
+/// at any depth. Such batches are not combined, since batches with different
+/// dictionaries cannot always be combined into one batch. The rows of a column
+/// that the file records as a dictionary can be the values of the dictionary.
+fn has_dictionary(batch: &RecordBatch) -> bool {
+    batch
+        .columns()
+        .iter()
+        .any(|column| contains_dictionary(column.data_type()))
 }
 
 /// Combines the batches into one batch, or returns nothing if there is

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
-    FixedSizeBinaryArray, FixedSizeListArray, Float64Array, Int8Array, Int32Array, Int64Array,
-    Int64Builder, IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
+    FixedSizeBinaryArray, FixedSizeListArray, Float64Array, Int32Array, Int64Array, Int64Builder,
+    IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeListArray,
     LargeListViewArray, ListArray, ListViewArray, MapArray, MapBuilder, NullArray, PrimitiveArray,
     RecordBatch, RecordBatchOptions, RunArray, StringArray, StringBuilder, StringViewArray,
     StructArray, UInt32Array, UnionArray, make_array, new_null_array,
@@ -58,9 +58,7 @@ use datafusion::physical_plan::{
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::parquet_config::DFParquetCompression;
-use datafusion_common::{
-    DataFusionError, Result, ScalarValue, internal_datafusion_err, internal_err,
-};
+use datafusion_common::{DataFusionError, Result, ScalarValue, internal_datafusion_err};
 use datafusion_datasource::ListingTableUrl;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
@@ -68,17 +66,19 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use sail_common_datafusion::data_type::{contains_dictionary, without_dictionaries};
+use sail_common_datafusion::data_type::{
+    contains_dictionary, map_dictionaries, without_dictionaries,
+};
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use uuid::Uuid;
 
 use crate::formats::parquet::write::distribute_by_partition_columns;
-use crate::formats::parquet::writer::dictionary::with_dictionaries;
 use crate::formats::parquet::writer::encoder::{logical_size, row_group_byte_limit};
 use crate::formats::parquet::writer::exec::ParquetWriteExec;
 use crate::formats::parquet::writer::file::{MAX_UPLOAD_CONCURRENCY, ParquetFileWriter};
 use crate::formats::parquet::writer::resources::{EncodeBudget, EncodeResources};
+use crate::formats::parquet::writer::schema::file_schema;
 use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
@@ -1119,14 +1119,15 @@ fn reference_file(
     batch: &RecordBatch,
 ) -> Result<Vec<u8>, datafusion::parquet::errors::ParquetError> {
     let mut options = options.clone();
-    options.arrow_schema(&batch.schema());
+    let schema = file_schema(&batch.schema());
+    options.arrow_schema(&schema);
     options.global.write_batch_size = options.global.data_page_row_count_limit.clamp(1, 1024);
     let props = WriterPropertiesBuilder::try_from(&options)
         .map_err(|e| datafusion::parquet::errors::ParquetError::General(e.to_string()))?
         .build();
     let mut writer = ArrowWriter::try_new_with_options(
         vec![],
-        batch.schema(),
+        schema,
         ArrowWriterOptions::new().with_properties(props),
     )?;
     writer.write(batch)?;
@@ -4709,7 +4710,7 @@ fn reference_file_of_batches(
     options: &TableParquetOptions,
     batches: &[RecordBatch],
 ) -> Result<Vec<u8>> {
-    let schema = batches[0].schema();
+    let schema = file_schema(&batches[0].schema());
     let mut options = options.clone();
     options.arrow_schema(&schema);
     options.global.write_batch_size = options.global.data_page_row_count_limit.clamp(1, 1024);
@@ -5782,77 +5783,6 @@ fn test_logical_size_of_arrays() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_small_batches_with_dictionaries_of_their_own_are_written() -> Result<()> {
-    // Each batch has a dictionary of its own with 100 values, for a column of
-    // dictionary values with 8-bit keys and for a column of lists of such values.
-    // The 40 batches have 4,000 dictionary values together, which is more than
-    // keys of 8 bits can refer to, so the batches cannot be combined.
-    let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
-    let item = Arc::new(Field::new_list_field(dictionary.clone(), false));
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("d", dictionary, false),
-        Field::new("l", DataType::FixedSizeList(Arc::clone(&item), 1), false),
-    ]));
-    let batches = (0..40)
-        .map(|batch| {
-            let values: StringArray = (0..100).map(|x| Some(format!("{batch}-{x}"))).collect();
-            let dictionary = || {
-                let keys = Int8Array::from_iter_values((0..200).map(|x| (x % 100) as i8));
-                DictionaryArray::new(keys, Arc::new(values.clone()))
-            };
-            let d: ArrayRef = Arc::new(dictionary());
-            let l: ArrayRef = Arc::new(FixedSizeListArray::try_new(
-                Arc::clone(&item),
-                1,
-                Arc::new(dictionary()),
-                None,
-            )?);
-            Ok(RecordBatch::try_new(Arc::clone(&schema), vec![d, l])?)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let expected: Vec<_> = (0..40)
-        .flat_map(|batch| (0..200).map(move |x| format!("{batch}-{}", x % 100)))
-        .collect();
-    for budget in budget_cases(&batches) {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let mut task = test_task(Arc::clone(&store), 0);
-        task.budget = budget;
-        run_task(task, &schema, batches.clone()).await?;
-        let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
-        // The file has the values of the batches in the order of the rows.
-        // The values are read as strings, since the dictionary of a row group
-        // has more values than the keys of the columns can refer to.
-        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let reader =
-            ParquetRecordBatchReaderBuilder::try_new_with_options(data, options)?.build()?;
-        let mut flat = vec![];
-        let mut nested = vec![];
-        for batch in reader {
-            let batch = batch?;
-            let column = cast(batch.column(0), &DataType::Utf8)?;
-            flat.extend(
-                column
-                    .as_string::<i32>()
-                    .iter()
-                    .flatten()
-                    .map(str::to_string),
-            );
-            let column = cast(batch.column(1).as_list::<i32>().values(), &DataType::Utf8)?;
-            nested.extend(
-                column
-                    .as_string::<i32>()
-                    .iter()
-                    .flatten()
-                    .map(str::to_string),
-            );
-        }
-        assert!(flat == expected);
-        assert!(nested == expected);
-    }
-    Ok(())
-}
-
 #[test]
 fn test_row_group_byte_limit_follows_the_largest_column() {
     const MB: usize = 1024 * 1024;
@@ -6681,86 +6611,10 @@ fn nested_type_cases() -> Result<Vec<DataType>> {
     Ok(types)
 }
 
-/// Returns whether the data type is or contains a data type that the writer
-/// rejects although the Arrow writer of version 60.2.0 writes it: a 32-bit
-/// decimal with a precision of one, and a dictionary whose values are binary
-/// values of a fixed size, views, dictionaries, runs of equal values or nested values.
-/// The Arrow writer of version 59.2.0 failed or panicked for these data types
-/// or wrote a wrong file for them.
-fn is_rejected_and_written_by_arrow_writer(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Decimal32(precision, _) => *precision <= 1,
-        DataType::Dictionary(_, value) => {
-            matches!(
-                value.as_ref(),
-                DataType::FixedSizeBinary(_)
-                    | DataType::Utf8View
-                    | DataType::BinaryView
-                    | DataType::Dictionary(_, _)
-                    | DataType::RunEndEncoded(_, _)
-            ) || value.is_nested()
-                || is_rejected_and_written_by_arrow_writer(value)
-        }
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::Map(field, _)
-        | DataType::RunEndEncoded(_, field) => {
-            is_rejected_and_written_by_arrow_writer(field.data_type())
-        }
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|field| is_rejected_and_written_by_arrow_writer(field.data_type())),
-        _ => false,
-    }
-}
-
-/// The Arrow writer of version 59.2.0 wrote the binary values of a dictionary
-/// with their lengths to a Parquet column of values of a fixed size, so the file
-/// had other values for every reader that did not take the data type from
-/// the Arrow schema, and the writer rejects the data type. The Arrow writer
-/// of version 60.2.0 writes the values correctly. The writer rejects
-/// the data type until it is tested with the writer.
-#[test]
-fn test_dictionary_of_fixed_size_binary_is_rejected() -> Result<()> {
-    let values =
-        FixedSizeBinaryArray::try_from_iter([b"abc".to_vec(), b"xyz".to_vec()].into_iter())?;
-    let keys = Int32Array::from(vec![Some(0), None, Some(1), Some(0)]);
-    let column: ArrayRef = Arc::new(DictionaryArray::new(keys, Arc::new(values)));
-    let expected = cast(&column, &DataType::FixedSizeBinary(3))?;
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "c",
-        column.data_type().clone(),
-        true,
-    )]));
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])?;
-    let mut writer = ArrowWriter::try_new(vec![], Arc::clone(&schema), None)?;
-    writer.write(&batch)?;
-    let data = Bytes::from(writer.into_inner()?);
-    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(data, options)?;
-    let batches = reader.build()?.collect::<Result<Vec<_>, _>>()?;
-    let actual = concat_batches(&batches[0].schema(), &batches)?;
-    assert_eq!(actual.column(0).data_type(), &DataType::FixedSizeBinary(3));
-    assert_eq!(actual.column(0).to_data(), expected.to_data());
-
-    let Err(e) = write_exec(&[vec![]], &schema, None, false) else {
-        return Err(internal_datafusion_err!("expected an error"));
-    };
-    assert_eq!(
-        e.strip_backtrace(),
-        "This feature is not implemented: Parquet write does not support the data type \
-         Dictionary(Int32, FixedSizeBinary(3)) of column c"
-    );
-    Ok(())
-}
-
 /// The data types that the writer rejects are exactly the data types
-/// that the Arrow writer fails or panics for, and the data types of
-/// [`is_rejected_and_written_by_arrow_writer`], and a write of such
-/// a data type fails before a file is created.
+/// that the Arrow writer fails or panics for, and a write of such a data
+/// type fails before a file is created. The file of every other data type
+/// is the file that the Arrow writer writes for the rows.
 #[tokio::test]
 async fn test_arrow_type_support() -> Result<()> {
     let base = StringArray::from(vec![Some("1"), None, Some("3"), Some("1")]);
@@ -6780,8 +6634,14 @@ async fn test_arrow_type_support() -> Result<()> {
             })
             .await
         };
-        let is_supported =
-            matches!(expected, Ok(Ok(_))) && !is_rejected_and_written_by_arrow_writer(&data_type);
+        let is_supported = matches!(expected, Ok(Ok(_)));
+        // The plan of a partitioned write replaces the dictionaries of
+        // every data type that is written with their values.
+        let plain = without_dictionaries(&data_type);
+        assert!(
+            !is_supported || can_cast_types(&data_type, &plain),
+            "{data_type}"
+        );
         let mut inputs = vec![vec![], vec![new_null_array(&data_type, 4)]];
         if can_cast_types(&DataType::Utf8, &data_type)
             && let Ok(values) = cast(&base, &data_type)
@@ -6796,6 +6656,10 @@ async fn test_arrow_type_support() -> Result<()> {
             let rows: usize = batches.iter().map(|x| x.num_rows()).sum();
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let task = test_task(Arc::clone(&store), 0);
+            let reference = match (is_supported, batches.as_slice()) {
+                (true, [batch]) => Some(reference_file(&task.options, batch)?),
+                _ => None,
+            };
             let actual = {
                 let schema = Arc::clone(&schema);
                 tokio::spawn(async move { run_task(task, &schema, batches).await })
@@ -6815,9 +6679,13 @@ async fn test_arrow_type_support() -> Result<()> {
                     assert_eq!(files.len(), 1, "{data_type}");
                     assert_eq!(
                         manifest_rows(&manifest)?,
-                        vec![(0, Some(name), files[0].1, rows as u64)],
+                        vec![(0, Some(name.clone()), files[0].1, rows as u64)],
                         "{data_type}"
                     );
+                    if let Some(reference) = reference {
+                        let data = read_bytes(store.as_ref(), &name).await?;
+                        assert!(data == reference, "{data_type}");
+                    }
                 }
                 Err(e) => {
                     assert!(!is_supported, "{data_type}: {e}");
@@ -6839,7 +6707,7 @@ async fn test_arrow_type_support() -> Result<()> {
         }
     }
     assert!(supported > 500, "{supported}");
-    assert!(unsupported > 100, "{unsupported}");
+    assert!(unsupported > 80, "{unsupported}");
     Ok(())
 }
 
@@ -6860,10 +6728,6 @@ fn test_write_plan_rejects_unsupported_column_types() -> Result<()> {
             DataType::Interval(IntervalUnit::MonthDayNano),
             "Parquet write does not support the data type Interval(MonthDayNano) of column c",
         ),
-        (
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View)),
-            "Parquet write does not support the data type Dictionary(Int32, Utf8View) of column c",
-        ),
     ] {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int64, true),
@@ -6880,265 +6744,700 @@ fn test_write_plan_rejects_unsupported_column_types() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn test_rows_are_returned_to_dictionaries_at_the_limit_of_the_keys() -> Result<()> {
-    // Keys of 8 bits refer to 128 values when they are signed and to 256 values
-    // when they are not. One more value does not fit in one dictionary.
-    let cases = [
-        (DataType::Int8, 128, 1),
-        (DataType::Int8, 129, 2),
-        (DataType::Int8, 1000, 8),
-        (DataType::UInt8, 256, 1),
-        (DataType::UInt8, 257, 2),
-        (DataType::Int16, 1000, 1),
+/// The key types of dictionaries.
+const DICTIONARY_KEY_TYPES: [DataType; 8] = [
+    DataType::Int8,
+    DataType::Int16,
+    DataType::Int32,
+    DataType::Int64,
+    DataType::UInt8,
+    DataType::UInt16,
+    DataType::UInt32,
+    DataType::UInt64,
+];
+
+/// The data types of the values of dictionaries that the tests write.
+fn dictionary_value_types() -> Vec<DataType> {
+    let mut types = vec![
+        DataType::Boolean,
+        DataType::Int8,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::Float16,
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Decimal32(9, 2),
+        DataType::Decimal64(18, 2),
+        DataType::Decimal128(38, 2),
+        DataType::Decimal256(76, 2),
+        DataType::Date32,
+        DataType::Date64,
+        DataType::Time32(TimeUnit::Second),
+        DataType::Time32(TimeUnit::Millisecond),
+        DataType::Time64(TimeUnit::Microsecond),
+        DataType::Time64(TimeUnit::Nanosecond),
+        DataType::Interval(IntervalUnit::YearMonth),
+        DataType::Interval(IntervalUnit::DayTime),
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::BinaryView,
+        DataType::FixedSizeBinary(4),
     ];
-    for (keys, values, expected) in cases {
-        let dictionary = DataType::Dictionary(Box::new(keys), Box::new(DataType::Utf8));
-        let item = Arc::new(Field::new_list_field(dictionary.clone(), true));
-        let fields = vec![Field::new("x", dictionary.clone(), true)];
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("d", dictionary, true),
-            Field::new("l", DataType::List(Arc::clone(&item)), true),
-            Field::new("s", DataType::Struct(fields.into()), true),
-            Field::new("w", DataType::ListView(Arc::clone(&item)), true),
-            Field::new("v", DataType::Int64, false),
-        ]));
-        let strings: StringArray = (0..values).map(|x| Some(format!("value {x}"))).collect();
-        let strings: ArrayRef = Arc::new(strings);
-        let plain = Schema::new(
-            schema
-                .fields()
-                .iter()
-                .map(|x| {
-                    let data_type = without_dictionaries(x.data_type());
-                    x.as_ref().clone().with_data_type(data_type)
-                })
-                .collect::<Vec<_>>(),
-        );
-        let DataType::List(list_field) = plain.field(1).data_type().clone() else {
-            return internal_err!("the list column is not a list");
-        };
-        let DataType::Struct(struct_fields) = plain.field(2).data_type().clone() else {
-            return internal_err!("the struct column is not a struct");
-        };
-        assert_eq!(list_field.data_type(), &DataType::Utf8);
-        let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(1, values));
-        let rows = RecordBatch::try_new(
-            Arc::new(plain),
-            vec![
-                Arc::clone(&strings),
-                Arc::new(ListArray::try_new(
-                    Arc::clone(&list_field),
-                    offsets,
-                    Arc::clone(&strings),
-                    None,
-                )?),
-                Arc::new(StructArray::try_new(
-                    struct_fields,
-                    vec![Arc::clone(&strings)],
-                    None,
-                )?),
-                // The lists of the rows are in the reverse order in the array of their values.
-                Arc::new(ListViewArray::try_new(
-                    Arc::clone(&list_field),
-                    (0..values as i32).rev().collect(),
-                    std::iter::repeat_n(1, values).collect(),
-                    Arc::clone(&strings),
-                    None,
-                )?),
-                Arc::new(Int64Array::from_iter_values(0..values as i64)),
-            ],
-        )?;
-        let batches = with_dictionaries(rows.clone(), &schema)?;
-        assert_eq!(batches.len(), expected, "{schema}");
-        let mut start = 0;
-        for batch in &batches {
-            assert_eq!(batch.schema(), schema);
-            let columns = batch
-                .columns()
-                .iter()
-                .zip(rows.schema().fields())
-                .map(|(column, field)| Ok(cast(column, field.data_type())?))
-                .collect::<Result<Vec<_>>>()?;
-            let batch = RecordBatch::try_new(rows.schema(), columns)?;
-            assert_eq!(batch, rows.slice(start, batch.num_rows()));
-            start += batch.num_rows();
+    for unit in [
+        TimeUnit::Second,
+        TimeUnit::Millisecond,
+        TimeUnit::Microsecond,
+        TimeUnit::Nanosecond,
+    ] {
+        types.push(DataType::Timestamp(unit, None));
+        types.push(DataType::Timestamp(unit, Some("+08:00".into())));
+        types.push(DataType::Duration(unit));
+    }
+    types
+}
+
+/// Returns distinct values of the data type for the numbers, as far as
+/// the data type has that many values.
+fn dictionary_values(data_type: &DataType, numbers: std::ops::Range<usize>) -> Result<ArrayRef> {
+    let int32 = Int32Array::from_iter_values(numbers.clone().map(|x| x as i32));
+    let values: ArrayRef = match data_type {
+        DataType::Boolean => Arc::new(BooleanArray::from_iter(
+            numbers.map(|x| Some(x.is_multiple_of(2))),
+        )),
+        DataType::Int8 | DataType::UInt8 => {
+            let values = Int32Array::from_iter_values(numbers.map(|x| (x % 100) as i32));
+            cast(&values, data_type)?
         }
-        assert_eq!(start, values);
+        DataType::Date32 | DataType::Time32(_) => cast(&int32, data_type)?,
+        // The Parquet type of a date has no time of day.
+        DataType::Date64 => cast(&cast(&int32, &DataType::Date32)?, data_type)?,
+        DataType::Interval(IntervalUnit::YearMonth) => Arc::new(IntervalYearMonthArray::from(
+            numbers.map(|x| x as i32).collect::<Vec<_>>(),
+        )),
+        DataType::Interval(IntervalUnit::DayTime) => Arc::new(IntervalDayTimeArray::from(
+            numbers
+                .map(|x| IntervalDayTime::new(x as i32, -(x as i32)))
+                .collect::<Vec<_>>(),
+        )),
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => {
+            // Some values are longer than the values that a view has inline.
+            let values: StringArray = numbers
+                .map(|x| Some(format!("value {x}{}", "-".repeat(x % 20))))
+                .collect();
+            cast(&values, data_type)?
+        }
+        DataType::FixedSizeBinary(_) => Arc::new(FixedSizeBinaryArray::try_from_iter(
+            numbers.map(|x| (x as u32).to_be_bytes().to_vec()),
+        )?),
+        _ => cast(&cast(&int32, &DataType::Int64)?, data_type)?,
+    };
+    Ok(values)
+}
+
+/// Returns a dictionary with keys of the data type, whose rows refer to
+/// the values in turn. Every eleventh row has no value if the rows can be without one.
+fn dictionary_of(
+    keys: &DataType,
+    values: &ArrayRef,
+    rows: usize,
+    nullable: bool,
+) -> Result<ArrayRef> {
+    let indices: UInt32Array = (0..rows)
+        .map(|x| (!nullable || x % 11 != 10).then_some((x % values.len()) as u32))
+        .collect();
+    let data_type =
+        DataType::Dictionary(Box::new(keys.clone()), Box::new(values.data_type().clone()));
+    let data = cast(&indices, keys)?
+        .to_data()
+        .into_builder()
+        .data_type(data_type)
+        .add_child_data(values.to_data())
+        .build()?;
+    Ok(make_array(data))
+}
+
+/// Returns the array with the values of each dictionary in place of
+/// the dictionary, at any depth.
+fn without_dictionary_arrays(array: &ArrayRef) -> Result<ArrayRef> {
+    let data_type = array.data_type();
+    if let DataType::Dictionary(_, _) = data_type {
+        let dictionary = array.as_any_dictionary();
+        let values = take(dictionary.values(), dictionary.keys(), None)?;
+        return without_dictionary_arrays(&values);
+    }
+    if !contains_dictionary(data_type) {
+        return Ok(Arc::clone(array));
+    }
+    let data = array.to_data();
+    let children = data
+        .child_data()
+        .iter()
+        .map(|x| Ok(without_dictionary_arrays(&make_array(x.clone()))?.to_data()))
+        .collect::<Result<Vec<_>>>()?;
+    let data = data
+        .into_builder()
+        .data_type(without_dictionaries(data_type))
+        .child_data(children)
+        .build()?;
+    Ok(make_array(data))
+}
+
+/// Columns that have a dictionary with the keys and the values of the data types
+/// at the top and inside each data type that has children. The columns have
+/// `rows` rows, and each row refers to one or two of the values `numbers`.
+fn dictionary_columns(
+    keys: &DataType,
+    values: &DataType,
+    numbers: std::ops::Range<usize>,
+    rows: usize,
+) -> Result<Vec<(&'static str, ArrayRef)>> {
+    let values = dictionary_values(values, numbers)?;
+    let flat = dictionary_of(keys, &values, rows, true)?;
+    let two = dictionary_of(keys, &values, 2 * rows, true)?;
+    let required = dictionary_of(keys, &values, rows, false)?;
+    let item = Arc::new(Field::new_list_field(two.data_type().clone(), true));
+    let valid = NullBuffer::from((0..rows).map(|x| x % 7 != 3).collect::<Vec<_>>());
+    let lists: ArrayRef = Arc::new(ListArray::try_new(
+        Arc::clone(&item),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(2, rows)),
+        Arc::clone(&two),
+        Some(valid.clone()),
+    )?);
+    let structs = |column: &ArrayRef| -> Result<ArrayRef> {
+        let fields = vec![Field::new("x", column.data_type().clone(), true)];
+        Ok(Arc::new(StructArray::try_new(
+            fields.into(),
+            vec![Arc::clone(column)],
+            Some(NullBuffer::from(
+                (0..column.len()).map(|x| x % 5 != 2).collect::<Vec<_>>(),
+            )),
+        )?))
+    };
+    let map = |keys: ArrayRef, values: ArrayRef| -> Result<ArrayRef> {
+        let fields = vec![
+            Field::new("key", keys.data_type().clone(), false),
+            Field::new("value", values.data_type().clone(), true),
+        ];
+        let entries = StructArray::try_new(fields.into(), vec![keys, values], None)?;
+        let field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        Ok(Arc::new(MapArray::try_new(
+            field,
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, rows)),
+            entries,
+            None,
+            false,
+        )?))
+    };
+    let numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows as i64));
+    let nested = structs(&two)?;
+    let nested_item = Arc::new(Field::new_list_field(nested.data_type().clone(), true));
+    Ok(vec![
+        ("flat", Arc::clone(&flat)),
+        ("list", Arc::clone(&lists)),
+        (
+            "large_list",
+            Arc::new(LargeListArray::try_new(
+                Arc::clone(&item),
+                OffsetBuffer::from_lengths(std::iter::repeat_n(2, rows)),
+                Arc::clone(&two),
+                Some(valid.clone()),
+            )?) as ArrayRef,
+        ),
+        (
+            "list_view",
+            Arc::new(ListViewArray::try_new(
+                Arc::clone(&item),
+                (0..rows as i32).map(|x| 2 * x).collect(),
+                std::iter::repeat_n(2, rows).collect(),
+                Arc::clone(&two),
+                Some(valid.clone()),
+            )?) as ArrayRef,
+        ),
+        (
+            "large_list_view",
+            Arc::new(LargeListViewArray::try_new(
+                Arc::clone(&item),
+                (0..rows as i64).map(|x| 2 * x).collect(),
+                std::iter::repeat_n(2, rows).collect(),
+                Arc::clone(&two),
+                Some(valid.clone()),
+            )?) as ArrayRef,
+        ),
+        (
+            "fixed_size_list",
+            Arc::new(FixedSizeListArray::try_new(
+                Arc::clone(&item),
+                2,
+                Arc::clone(&two),
+                Some(valid),
+            )?) as ArrayRef,
+        ),
+        ("struct", structs(&flat)?),
+        ("map_value", map(Arc::clone(&numbers), Arc::clone(&flat))?),
+        ("map_key", map(required, numbers)?),
+        (
+            "list_of_struct",
+            Arc::new(ListArray::try_new(
+                nested_item,
+                OffsetBuffer::from_lengths(std::iter::repeat_n(2, rows)),
+                nested,
+                None,
+            )?) as ArrayRef,
+        ),
+        ("struct_of_list", structs(&lists)?),
+        (
+            "dictionary_of_dictionary",
+            dictionary_of(&DataType::Int32, &flat, rows, true)?,
+        ),
+        (
+            "dictionary_of_list",
+            dictionary_of(keys, &lists.slice(0, rows.min(100)), rows, true)?,
+        ),
+    ])
+}
+
+/// A batch of the columns.
+fn batch_of_columns(columns: Vec<(&'static str, ArrayRef)>) -> Result<RecordBatch> {
+    let fields: Vec<_> = columns
+        .iter()
+        .map(|(name, column)| Field::new(*name, column.data_type().clone(), true))
+        .collect();
+    let columns = columns.into_iter().map(|(_, column)| column).collect();
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns,
+    )?)
+}
+
+/// Batches with the columns of [`dictionary_columns`], where each batch has
+/// dictionaries of its own with `count` values that no other batch has.
+fn dictionary_batches(
+    keys: &DataType,
+    values: &DataType,
+    batches: usize,
+    count: usize,
+    rows: usize,
+) -> Result<Vec<RecordBatch>> {
+    (0..batches)
+        .map(|x| {
+            batch_of_columns(dictionary_columns(
+                keys,
+                values,
+                x * count..(x + 1) * count,
+                rows,
+            )?)
+        })
+        .collect()
+}
+
+/// The data type with keys of 32 bits in place of the narrower keys of dictionaries.
+fn with_wide_keys(data_type: &DataType) -> DataType {
+    map_dictionaries(data_type, &|keys, values| {
+        let keys = match keys {
+            DataType::Int8 | DataType::Int16 => DataType::Int32,
+            DataType::UInt8 | DataType::UInt16 => DataType::UInt32,
+            keys => keys.clone(),
+        };
+        DataType::Dictionary(Box::new(keys), Box::new(values))
+    })
+}
+
+/// Returns whether the Arrow reader of the `parquet` crate in version 60.2.0
+/// reads a column that a file records as a dictionary of values of the data type.
+/// It fails for the other data types, and panics for boolean values, also for
+/// the files of the Arrow writer.
+fn arrow_reader_creates_dictionaries(values: &DataType) -> bool {
+    !matches!(
+        values,
+        DataType::Boolean
+            | DataType::Float16
+            | DataType::Interval(_)
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    )
+}
+
+#[test]
+fn test_arrow_reader_creates_dictionaries_of_most_types() -> Result<()> {
+    for values in dictionary_value_types() {
+        let column = dictionary_of(
+            &DataType::Int32,
+            &dictionary_values(&values, 0..100)?,
+            220,
+            true,
+        )?;
+        let batch = batch_of_columns(vec![("c", column)])?;
+        let mut writer = ArrowWriter::try_new(vec![], batch.schema(), None)?;
+        writer.write(&batch)?;
+        let data = Bytes::from(writer.into_inner()?);
+        let rows = std::panic::catch_unwind(|| read_parquet(data));
+        match rows {
+            Ok(Ok((_, rows))) => {
+                assert!(arrow_reader_creates_dictionaries(&values), "{values}");
+                assert_eq!(rows.columns(), batch.columns(), "{values}");
+            }
+            _ => assert!(!arrow_reader_creates_dictionaries(&values), "{values}"),
+        }
+    }
+    Ok(())
+}
+
+/// Reads the columns of a file that has rows of the schema, in which the values
+/// of dictionaries have the data type, and returns them with the values of
+/// dictionaries in place of the dictionaries.
+///
+/// The file must record the data types of the schema with dictionary keys that
+/// can refer to the values of all rows, and its Parquet schema must be the one
+/// that the Arrow writer creates for the schema. The file is read with the data
+/// types that it records, if the Arrow reader creates dictionaries of the values,
+/// and with the values in place of dictionaries.
+fn read_file_values(data: Bytes, schema: &Schema, values: &DataType) -> Result<Vec<ArrayRef>> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone())?;
+    let reference = ArrowWriter::try_new(vec![], Arc::new(schema.clone()), None)?;
+    let reference = Bytes::from(reference.into_inner()?);
+    let reference = ParquetRecordBatchReaderBuilder::try_new(reference)?;
+    assert_eq!(
+        builder.parquet_schema().root_schema(),
+        reference.parquet_schema().root_schema(),
+        "{schema}"
+    );
+    for (actual, expected) in builder.schema().fields().iter().zip(schema.fields()) {
+        // The Arrow reader does not create dictionaries of dictionaries and of lists.
+        if !expected.name().starts_with("dictionary_of") {
+            let expected = with_wide_keys(expected.data_type());
+            assert_eq!(actual.data_type(), &expected, "{schema}");
+        }
+    }
+    let plain: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|x| {
+            let data_type = without_dictionaries(x.data_type());
+            x.as_ref().clone().with_data_type(data_type)
+        })
+        .collect();
+    let options = ArrowReaderOptions::new().with_schema(Arc::new(Schema::new(plain)));
+    let mut readers = vec![ParquetRecordBatchReaderBuilder::try_new_with_options(
+        data, options,
+    )?];
+    if arrow_reader_creates_dictionaries(values) {
+        readers.push(builder);
+    }
+    let mut columns: Vec<Vec<ArrayRef>> = vec![];
+    for reader in readers {
+        let batches = reader.build()?.collect::<Result<Vec<_>, _>>()?;
+        let read = (0..schema.fields().len())
+            .map(|i| {
+                let column: Vec<_> = batches.iter().map(|x| x.column(i).as_ref()).collect();
+                without_dictionary_arrays(&concat(&column)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(first) = columns.first() {
+            assert_eq!(&read, first, "{schema}");
+        }
+        columns.push(read);
+    }
+    columns
+        .pop()
+        .ok_or_else(|| internal_datafusion_err!("the file is not read"))
+}
+
+/// Checks that the file has the rows of the batches with their values.
+/// See [`read_file_values`].
+fn check_file_has_values(data: Bytes, batches: &[RecordBatch], values: &DataType) -> Result<()> {
+    let schema = batches[0].schema();
+    let actual = read_file_values(data, &schema, values)?;
+    for (i, (field, actual)) in schema.fields().iter().zip(&actual).enumerate() {
+        let expected = batches
+            .iter()
+            .map(|x| without_dictionary_arrays(x.column(i)))
+            .collect::<Result<Vec<_>>>()?;
+        let expected: Vec<_> = expected.iter().map(|x| x.as_ref()).collect();
+        assert_eq!(actual, &concat(&expected)?, "{} of {schema}", field.name());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_dictionaries_of_all_types_are_written_with_their_values() -> Result<()> {
+    // Each batch has dictionaries of its own with 100 values, so the rows of
+    // a file refer to more values than keys of 8 bits can refer to.
+    for values in dictionary_value_types() {
+        for keys in &DICTIONARY_KEY_TYPES {
+            let batches = dictionary_batches(keys, &values, 3, 100, 220)?;
+            let schema = batches[0].schema();
+            // The file is the file of the Arrow writer for the batches, however
+            // the rows are divided among the jobs that encode them.
+            let budgets = match (&values, keys) {
+                (DataType::Utf8, DataType::Int8) => budget_cases(&batches),
+                _ => vec![EncodeBudget::new(TEST_BUDGET)],
+            };
+            // Content-defined chunking does not depend on the keys.
+            let chunkings: &[bool] = match keys {
+                DataType::Int8 => &[false, true],
+                _ => &[false],
+            };
+            for &chunking in chunkings {
+                for budget in &budgets {
+                    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                    let mut task = test_task(Arc::clone(&store), 0);
+                    task.options.global.content_defined_chunking.enabled = chunking;
+                    task.budget = Arc::clone(budget);
+                    let expected = reference_file_of_batches(&task.options, &batches)?;
+                    run_task(task, &schema, batches.clone()).await?;
+                    let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
+                    assert!(data == expected, "{schema}, chunking {chunking}");
+                    check_file_has_values(data, &batches, &values)?;
+                }
+            }
+        }
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> Result<()> {
-    // Each batch has dictionaries of its own, with as many values as the keys
-    // of 8 bits can refer to. The rows are distributed by the partition column
-    // and sorted by it in the plan, and the rows of the last two partition keys
-    // of a task are sorted in the task as well. Each key has rows of all batches,
-    // which refer to more values than one dictionary can have.
-    let int8 = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
-    let uint8 = DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8));
-    let item = Arc::new(Field::new_list_field(int8.clone(), true));
-    let fields: datafusion::arrow::datatypes::Fields =
-        vec![Field::new("x", uint8.clone(), true)].into();
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("p", int8.clone(), false),
-        Field::new("v", DataType::Int64, false),
-        Field::new("d", int8, true),
-        Field::new("u", uint8, true),
-        Field::new("l", DataType::List(Arc::clone(&item)), true),
-        Field::new("s", DataType::Struct(fields.clone()), true),
-    ]));
-    let rows = 256;
-    let keys = 12;
-    let batches = (0..20)
-        .map(|batch| {
-            let p: StringArray = (0..keys).map(|x| Some(format!("key {x:02}"))).collect();
-            let p = DictionaryArray::new(
-                Int8Array::from_iter_values((0..rows).map(|x| (x % keys) as i8)),
-                Arc::new(p),
-            );
-            let v = Int64Array::from_iter_values((0..rows as i64).map(|x| batch * 1000 + x));
-            let values = |count: usize| -> ArrayRef {
-                let values: StringArray =
-                    (0..count).map(|x| Some(format!("{batch}-{x}"))).collect();
-                Arc::new(values)
-            };
-            let d = DictionaryArray::new(
-                Int8Array::from_iter((0..rows).map(|x| (x % 7 != 0).then_some((x % 128) as i8))),
-                values(128),
-            );
-            let u = || {
-                DictionaryArray::new(
-                    datafusion::arrow::array::UInt8Array::from_iter_values(
-                        (0..rows).map(|x| x as u8),
-                    ),
-                    values(256),
-                )
-            };
-            let l = ListArray::try_new(
-                Arc::clone(&item),
-                OffsetBuffer::from_lengths(std::iter::repeat_n(1, rows)),
-                Arc::new(d.clone()),
-                None,
-            )?;
-            let s = StructArray::try_new(fields.clone(), vec![Arc::new(u())], None)?;
-            Ok(RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(p),
-                    Arc::new(v),
-                    Arc::new(d),
-                    Arc::new(u()),
-                    Arc::new(l),
-                    Arc::new(s),
-                ],
-            )?)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // The rows of each directory as text, without dictionaries.
-    let lines = |batch: &RecordBatch| -> Result<Vec<String>> {
-        let columns = batch
-            .columns()
+async fn test_dictionaries_with_more_values_than_keys_of_16_bits_are_written() -> Result<()> {
+    for values in [DataType::Utf8, DataType::Int64] {
+        for keys in [DataType::Int16, DataType::UInt16] {
+            // The columns with the dictionaries at the top and in a list.
+            let batches = dictionary_batches(&keys, &values, 3, 22_000, 22_000)?
+                .iter()
+                .map(|x| Ok(x.project(&[0, 1])?))
+                .collect::<Result<Vec<_>>>()?;
+            let schema = batches[0].schema();
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let task = test_task(Arc::clone(&store), 0);
+            run_task(task, &schema, batches.clone()).await?;
+            let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
+            check_file_has_values(data, &batches, &values)?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_values_of_dictionaries_are_written_to_dictionary_columns() -> Result<()> {
+    // The rows of a partitioned write arrive with the values of dictionaries
+    // in place of the dictionaries, in batches of few rows that are combined.
+    for values in dictionary_value_types() {
+        let keys = DataType::Int8;
+        let batches = dictionary_batches(&keys, &values, 3, 100, 220)?;
+        let schema = batches[0].schema();
+        let rows = batches
             .iter()
-            .map(|x| Ok(cast(x, &without_dictionaries(x.data_type()))?))
+            .map(|batch| {
+                let columns = batch
+                    .columns()
+                    .iter()
+                    .map(without_dictionary_arrays)
+                    .collect::<Result<Vec<_>>>()?;
+                let fields: Vec<_> = schema
+                    .fields()
+                    .iter()
+                    .zip(&columns)
+                    .map(|(field, column)| {
+                        field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(column.data_type().clone())
+                    })
+                    .collect();
+                Ok(RecordBatch::try_new(
+                    Arc::new(Schema::new(fields)),
+                    columns,
+                )?)
+            })
             .collect::<Result<Vec<_>>>()?;
-        let batch = RecordBatch::try_from_iter(
-            columns
-                .into_iter()
-                .enumerate()
-                .map(|(i, x)| (format!("c{i}"), x)),
-        )?;
-        let text = pretty_format_batches(&[batch])?.to_string();
-        Ok(text
-            .lines()
-            .skip(3)
-            .filter(|x| !x.starts_with('+'))
-            // The width of a column depends on the values of the batch.
-            .map(|x| x.split('|').map(str::trim).collect::<Vec<_>>().join("|"))
-            .collect())
-    };
-    let mut expected = DirectoryRows::new();
-    for batch in &batches {
-        let data = batch.project(&[1, 2, 3, 4, 5])?;
-        for (row, line) in lines(&data)?.into_iter().enumerate() {
-            let directory = format!("table/p=key {:02}", row % keys);
-            expected.entry(directory).or_default().push(line);
+        for chunking in [false, true] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let mut task = test_task(Arc::clone(&store), 0);
+            task.options.global.content_defined_chunking.enabled = chunking;
+            run_task(task, &schema, rows.clone()).await?;
+            let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
+            check_file_has_values(data, &batches, &values)?;
         }
     }
-    let (ctx, store) = memory_context()?;
-    let partitions: Vec<_> = batches.chunks(5).map(|x| x.to_vec()).collect();
-    let input = MemorySourceConfig::try_new_exec(&partitions, Arc::clone(&schema), None)?;
-    let input = distribute_by_partition_columns(input, &["p".to_string()], 2)?;
-    // The distributed rows have no dictionaries, and the distribution is the input
-    // of the plan that replaces them, so that the optimizer adds no repartition.
-    assert!(input.children()[0].is::<KeyDistributionExec>());
-    assert!(
-        !input
-            .schema()
-            .fields()
-            .iter()
-            .any(|x| contains_dictionary(x.data_type()))
-    );
-    let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("p", 0)))]);
-    let writer = ParquetWriteExec::try_new(
-        input,
-        ObjectStoreUrl::parse("memory://")?,
-        Path::from("table"),
-        WRITE_ID,
-        vec!["p".to_string()],
-        TableParquetOptions::default(),
-        ".parquet".to_string(),
-        ordering,
-        false,
-        NonZeroUsize::new(3).ok_or_else(|| internal_datafusion_err!("zero"))?,
-    )?
-    .try_with_schema(Arc::clone(&schema))?;
-    let mut config = ConfigOptions::default();
-    config.execution.target_partitions = 2;
-    let plan = EnsureRequirements::new().optimize(commit_exec(Arc::new(writer))?, &config)?;
-    check_plan_tree_sanity(&plan, &config.optimizer)?;
-    let display = datafusion::physical_plan::displayable(plan.as_ref())
-        .indent(true)
-        .to_string();
-    assert!(display.contains("SortExec"), "{display}");
-    assert!(display.contains("KeyDistributionExec"), "{display}");
-    let output = collect(plan, ctx.task_ctx()).await?;
-    assert_eq!(count_value(&output)?, vec![20 * rows as u64]);
-    let mut actual = DirectoryRows::new();
-    let files = list_files(store.as_ref()).await?;
-    let files: Vec<_> = files
-        .into_iter()
-        .filter(|(file, _)| !file.ends_with("_SUCCESS"))
-        .collect();
-    assert_eq!(files.len(), keys);
-    for (file, _) in files {
-        // The files have the data types of the input.
-        let data = read_bytes(store.as_ref(), &file).await?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(data)?;
-        assert_eq!(
-            builder.schema().fields()[..],
-            schema.fields()[1..],
-            "{file}"
-        );
-        let (directory, _) = file
-            .rsplit_once('/')
-            .ok_or_else(|| internal_datafusion_err!("invalid file path: {file}"))?;
-        let data = read_bytes(store.as_ref(), &file).await?;
-        // The dictionary of a row group can have more values than the keys of
-        // the column can refer to, so the values are read without dictionaries.
-        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let reader =
-            ParquetRecordBatchReaderBuilder::try_new_with_options(data, options)?.build()?;
-        for batch in reader {
-            let rows = actual.entry(directory.to_string()).or_default();
-            rows.extend(lines(&batch?)?);
+    Ok(())
+}
+
+/// The rows of the columns as text, with the values of dictionaries in place
+/// of the dictionaries.
+fn row_lines(columns: &[ArrayRef]) -> Result<Vec<String>> {
+    let columns = columns
+        .iter()
+        .map(without_dictionary_arrays)
+        .collect::<Result<Vec<_>>>()?;
+    let rows = columns.first().map_or(0, |x| x.len());
+    (0..rows)
+        .map(|row| {
+            let values = columns
+                .iter()
+                .map(|x| array_value_to_string(x, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(values.join("|"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> Result<()> {
+    // Each batch has dictionaries of its own with 100 values. The rows are
+    // distributed by the partition column. They are sorted by it in the plan
+    // when the write has an ordering, and otherwise the rows of the partition
+    // keys that a task has no open file for are sorted in the task. Each key
+    // has rows of all batches, which refer to more values than keys of 8 bits
+    // can refer to.
+    let key_count = 12;
+    let rows = 240;
+    for values in dictionary_value_types() {
+        // The rows of all data types are sorted in the task, and the rows of
+        // some data types are sorted in the plan and have other keys as well.
+        let cases: &[(DataType, bool)] = match values {
+            DataType::Utf8 | DataType::Int64 | DataType::Boolean => &[
+                (DataType::Int8, false),
+                (DataType::Int8, true),
+                (DataType::UInt16, false),
+                (DataType::Int64, true),
+            ],
+            _ => &[(DataType::Int8, false)],
+        };
+        for (keys, sorted) in cases {
+            let sorted = *sorted;
+            let batches = (0..6)
+                .map(|batch| {
+                    let mut columns =
+                        dictionary_columns(keys, &values, batch * 100..(batch + 1) * 100, rows)?;
+                    let p: StringArray = (0..key_count)
+                        .map(|x| Some(format!("key {x:02}")))
+                        .collect();
+                    let p: ArrayRef = Arc::new(p);
+                    let id =
+                        Int64Array::from_iter_values((0..rows).map(|x| (batch * 1000 + x) as i64));
+                    columns.insert(0, ("id", Arc::new(id)));
+                    columns.insert(0, ("p", dictionary_of(keys, &p, rows, false)?));
+                    batch_of_columns(columns)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let schema = batches[0].schema();
+            let files_columns: Vec<_> = (1..schema.fields().len()).collect();
+            let mut expected = DirectoryRows::new();
+            for batch in &batches {
+                for (row, line) in row_lines(&batch.columns()[1..])?.into_iter().enumerate() {
+                    let directory = format!("table/p=key {:02}", row % key_count);
+                    expected.entry(directory).or_default().push(line);
+                }
+            }
+            {
+                let (ctx, store) = memory_context()?;
+                let partitions: Vec<_> = batches.chunks(3).map(|x| x.to_vec()).collect();
+                let input =
+                    MemorySourceConfig::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+                let input = distribute_by_partition_columns(input, &["p".to_string()], 2)?;
+                // The distributed rows have no dictionaries, and the distribution is the input
+                // of the plan that replaces them, so that the optimizer adds no repartition.
+                assert!(input.children()[0].is::<KeyDistributionExec>());
+                assert!(
+                    !input
+                        .schema()
+                        .fields()
+                        .iter()
+                        .any(|x| contains_dictionary(x.data_type())),
+                    "{schema}"
+                );
+                let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(
+                    Column::new("p", 0),
+                ))])
+                .filter(|_| sorted);
+                let writer = ParquetWriteExec::try_new(
+                    input,
+                    ObjectStoreUrl::parse("memory://")?,
+                    Path::from("table"),
+                    WRITE_ID,
+                    vec!["p".to_string()],
+                    TableParquetOptions::default(),
+                    ".parquet".to_string(),
+                    ordering,
+                    false,
+                    NonZeroUsize::new(3).ok_or_else(|| internal_datafusion_err!("zero"))?,
+                )?
+                .try_with_schema(Arc::clone(&schema))?;
+                let mut config = ConfigOptions::default();
+                config.execution.target_partitions = 2;
+                let plan =
+                    EnsureRequirements::new().optimize(commit_exec(Arc::new(writer))?, &config)?;
+                check_plan_tree_sanity(&plan, &config.optimizer)?;
+                let display = datafusion::physical_plan::displayable(plan.as_ref())
+                    .indent(true)
+                    .to_string();
+                assert_eq!(display.contains("SortExec"), sorted, "{display}");
+                assert!(display.contains("KeyDistributionExec"), "{display}");
+                let output = collect(plan, ctx.task_ctx()).await?;
+                assert_eq!(count_value(&output)?, vec![(6 * rows) as u64]);
+                let files = list_files(store.as_ref()).await?;
+                let files: Vec<_> = files
+                    .into_iter()
+                    .filter(|(file, _)| !file.ends_with("_SUCCESS"))
+                    .collect();
+                assert_eq!(files.len(), key_count);
+                let mut actual = DirectoryRows::new();
+                for (file, _) in files {
+                    let (directory, _) = file
+                        .rsplit_once('/')
+                        .ok_or_else(|| internal_datafusion_err!("invalid file path: {file}"))?;
+                    let data = read_bytes(store.as_ref(), &file).await?;
+                    let columns =
+                        read_file_values(data, &schema.project(&files_columns)?, &values)?;
+                    let rows = actual.entry(directory.to_string()).or_default();
+                    rows.extend(row_lines(&columns)?);
+                }
+                for rows in actual.values_mut().chain(expected.values_mut()) {
+                    rows.sort();
+                }
+                assert!(actual == expected, "{schema}, sorted {sorted}");
+            }
         }
     }
-    for rows in actual.values_mut().chain(expected.values_mut()) {
-        rows.sort();
-    }
-    assert!(actual == expected);
+    Ok(())
+}
+
+/// The Arrow writer writes the binary values of a dictionary to a Parquet
+/// column of values of a fixed size, which a reader that does not take the data
+/// types from the Arrow schema in the file reads as they were written.
+#[tokio::test]
+async fn test_dictionary_of_fixed_size_binary_is_read_without_arrow_schema() -> Result<()> {
+    let values =
+        FixedSizeBinaryArray::try_from_iter([b"abc".to_vec(), b"xyz".to_vec()].into_iter())?;
+    let keys = Int32Array::from(vec![Some(0), None, Some(1), Some(0)]);
+    let column: ArrayRef = Arc::new(DictionaryArray::new(keys, Arc::new(values)));
+    let expected = cast(&column, &DataType::FixedSizeBinary(3))?;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "c",
+        column.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])?;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    run_task(test_task(Arc::clone(&store), 0), &schema, vec![batch]).await?;
+    let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(data, options)?;
+    let batches = reader.build()?.collect::<Result<Vec<_>, _>>()?;
+    let actual = concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(actual.column(0).data_type(), &DataType::FixedSizeBinary(3));
+    assert_eq!(actual.column(0).to_data(), expected.to_data());
     Ok(())
 }
 

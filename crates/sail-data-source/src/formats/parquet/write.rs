@@ -3,20 +3,22 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::Session;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{Column, cast as cast_expr};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::parquet_config::DFParquetCompression;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err, plan_err};
+use sail_common_datafusion::data_type::{contains_dictionary, without_dictionaries};
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 
-use crate::formats::parquet::writer::dictionary::without_dictionary_columns;
 use crate::formats::parquet::writer::exec::ParquetWriteExec;
 use crate::formats::parquet::writer::partition::formats_partition_values;
 use crate::listing::commit::FileWriteCommitExec;
@@ -115,8 +117,9 @@ impl WriteFormat for ParquetWriteFormat {
 /// The distributed rows have the values of dictionaries in place of
 /// the dictionaries, since the sort of the rows that the write can require,
 /// and the sort in the writer, combine batches, and batches with dictionaries
-/// of their own cannot always be combined. The writer returns the rows to
-/// the data types of the input. The dictionaries are replaced above the
+/// of their own cannot always be combined. The writer writes the values to
+/// the files as they are, since a column of a Parquet file has the values
+/// of a dictionary and not its keys. The dictionaries are replaced above the
 /// distribution and not below it, where the optimizer would repartition
 /// the input of the computed columns and the partitions of the query would be lost.
 ///
@@ -144,6 +147,41 @@ pub(super) fn distribute_by_partition_columns(
         })
         .collect::<Result<Vec<_>>>()?;
     without_dictionary_columns(Arc::new(KeyDistributionExec::new(input, keys, partitions)))
+}
+
+/// Returns the data type with the type of the values in place of each
+/// dictionary at any depth, if the data type has a dictionary and Arrow
+/// converts its arrays to that data type.
+fn plain_type(data_type: &DataType) -> Option<DataType> {
+    if !contains_dictionary(data_type) {
+        return None;
+    }
+    let plain = without_dictionaries(data_type);
+    can_cast_types(data_type, &plain).then_some(plain)
+}
+
+/// Returns the plan whose columns have the values of dictionaries in place of
+/// the dictionaries, or the plan itself if none of its columns is converted.
+/// The columns keep their names and their order.
+fn without_dictionary_columns(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let fields = schema.fields();
+    if !fields.iter().any(|x| plain_type(x.data_type()).is_some()) {
+        return Ok(input);
+    }
+    let columns = fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
+            let column = match plain_type(field.data_type()) {
+                Some(data_type) => cast_expr(column, &schema, data_type)?,
+                None => column,
+            };
+            Ok((column, field.name().clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(ProjectionExec::try_new(columns, input)?))
 }
 
 /// Returns the ordering of the input if the input is sorted by the query.

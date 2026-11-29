@@ -23,11 +23,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::formats::parquet::writer::dictionary::with_dictionaries;
 use crate::formats::parquet::writer::file::{MAX_UPLOAD_CONCURRENCY, ParquetFileWriter};
 use crate::formats::parquet::writer::partition::{PartitionRouter, PartitionedWriter};
 use crate::formats::parquet::writer::resources::{EncodeBudget, EncodeResources};
-use crate::formats::parquet::writer::schema::check_file_columns;
+use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
 use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
 use crate::listing::commit::{WriteCancellation, manifest_batch, panic_message};
 use crate::listing::part_file::part_file_name;
@@ -232,7 +231,8 @@ impl Drop for AbandonGuard {
     }
 }
 
-/// Creates the files of a writer task. All files have the same schema.
+/// Creates the files of a writer task. All files have the same schema,
+/// which is the schema of the data with the dictionary keys of the files.
 pub(super) struct FileFactory {
     files: Arc<TaskFiles>,
     partition: usize,
@@ -257,6 +257,7 @@ impl FileFactory {
         resources: Arc<EncodeResources>,
     ) -> Result<Self> {
         let mut options = task.options;
+        let schema = file_schema(&schema);
         let skip_arrow_metadata = options.global.skip_arrow_metadata;
         if !skip_arrow_metadata {
             options.arrow_schema(&schema);
@@ -422,18 +423,7 @@ impl DirectoryWriter {
         batch: &RecordBatch,
         written: &mut Vec<StagedFile>,
     ) -> Result<()> {
-        for batch in with_dictionaries(batch.clone(), &factory.schema)? {
-            self.write_rows(factory, batch, written).await?;
-        }
-        Ok(())
-    }
-
-    async fn write_rows(
-        &mut self,
-        factory: &FileFactory,
-        mut batch: RecordBatch,
-        written: &mut Vec<StagedFile>,
-    ) -> Result<()> {
+        let mut batch = batch.clone();
         loop {
             let writer = self.open(factory)?;
             // The rows that the file cannot take are written to the next file,
