@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Utc;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
@@ -15,9 +14,8 @@ use futures::{FutureExt, future};
 use indexmap::{IndexMap, IndexSet};
 use log::{debug, warn};
 use sail_common::actor::ActorContext;
-use sail_common_datafusion::error::CommonErrorCause;
-use sail_common_datafusion::extension::TaskCommitMessage;
-use sail_data_source::listing::commit::FileWriteCommitExec;
+use sail_common_datafusion::error::{CommitStateUnknownError, CommonErrorCause};
+use sail_data_source::listing::commit::job_commit;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
@@ -63,15 +61,9 @@ impl JobScheduler {
             "job {job_id} execution plan\n{}",
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
-        // The commits of the job are known before any of its tasks runs, so
+        // The commit of the job is known before any of its tasks runs, so
         // that the work of every task can be removed when the job fails.
-        let mut commits = vec![];
-        plan.apply(|node| {
-            if let Some(commit) = node.downcast_ref::<FileWriteCommitExec>() {
-                commits.push(commit.job_commit(&context)?);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        let commit = job_commit(&plan, &context)?;
         let graph = JobGraph::try_new(
             plan,
             crate::job_graph::JobGraphOptions {
@@ -83,7 +75,7 @@ impl JobScheduler {
         let (output, stream) =
             build_job_output(ctx, job_id, graph.schema().clone(), self.shutdown.clone());
         let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
-        descriptor.commits.commits = commits;
+        descriptor.commits.commit = commit;
         self.jobs.insert(job_id, descriptor);
 
         if let Some(job) = self.jobs.get(&job_id) {
@@ -120,7 +112,7 @@ impl JobScheduler {
     pub fn add_commit_messages(
         &mut self,
         key: &TaskKey,
-        messages: Vec<TaskCommitMessage>,
+        messages: Vec<Vec<u8>>,
     ) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
         if messages.is_empty() {
             return None;
@@ -140,10 +132,10 @@ impl JobScheduler {
         None
     }
 
-    /// Ends the commits of a job, and returns the work that runs them when
-    /// the job has succeeded, or that aborts them otherwise.
+    /// Ends the commit of a job, and returns the work that runs it when
+    /// the job has succeeded, or that aborts it otherwise.
     ///
-    /// The commits are run with the messages of the last attempt of each task.
+    /// The commit is run with the messages of the last attempt of each task.
     /// A job has succeeded when the last attempt of each of its tasks has
     /// succeeded, and each attempt has read the last attempts of its inputs.
     /// The messages of all other attempts are aborted.
@@ -155,11 +147,10 @@ impl JobScheduler {
         let Some(job) = self.jobs.get_mut(&job_id) else {
             return future::ready(Ok(())).boxed();
         };
-        if job.commits.ended || job.commits.commits.is_empty() {
-            job.commits.ended = true;
+        let ended = std::mem::replace(&mut job.commits.ended, true);
+        let Some(commit) = job.commits.commit.clone().filter(|_| !ended) else {
             return future::ready(Ok(())).boxed();
-        }
-        job.commits.ended = true;
+        };
         let succeeded =
             outcome == JobOutputOutcome::Completed && matches!(job.state, JobState::Draining);
         let mut committed = vec![];
@@ -178,16 +169,20 @@ impl JobScheduler {
         }
         if succeeded {
             let abort = job.commits.abort(aborted, false);
-            let commit = job.commits.commit(committed);
-            // The commits run in a task of their own from here on, so that
-            // they run to their end when the driver stops in the meantime.
+            // The commit runs in a task of its own from here on, so that
+            // it runs to its end when the driver stops in the meantime.
             let work = tokio::spawn(async move {
                 abort.await;
-                commit.await
+                commit.commit(committed).await
             });
             async move {
                 work.await.unwrap_or_else(|e| {
-                    datafusion::common::exec_err!("the commits of the job have not ended: {e}")
+                    Err(datafusion::common::DataFusionError::External(Box::new(
+                        CommitStateUnknownError::with_source(
+                            "the commit of the job has not ended",
+                            e,
+                        ),
+                    )))
                 })
             }
             .boxed()

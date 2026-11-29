@@ -9,7 +9,6 @@ use datafusion::execution::{SessionState, TaskContext};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::{Result, internal_datafusion_err};
 use futures::future::BoxFuture;
-use uuid::Uuid;
 
 pub trait SessionExtension: Send + Sync + 'static {
     fn name() -> &'static str;
@@ -121,16 +120,9 @@ impl TaskAttempt {
     }
 }
 
-/// What a task tells the commit of its job when the task has succeeded,
-/// for example the files that the task has staged for a write.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskCommitMessage {
-    /// The [`JobCommit::id`] of the commit that the message is for.
-    pub commit: Uuid,
-    pub payload: Vec<u8>,
-}
-
-/// The commit messages of one attempt of a task.
+/// The commit messages of one attempt of a task. A message is what the task
+/// tells the commit of its job when the task has succeeded, for example
+/// the files that the task has staged for a write.
 ///
 /// Whoever runs the task puts this in the session configuration of the task
 /// context, takes the messages when the task has ended, and gives them to
@@ -140,7 +132,7 @@ pub struct TaskCommitMessage {
 #[derive(Debug)]
 pub struct TaskCommitMessages {
     /// `None` when the task has ended.
-    messages: Mutex<Option<Vec<TaskCommitMessage>>>,
+    messages: Mutex<Option<Vec<Vec<u8>>>>,
 }
 
 impl Default for TaskCommitMessages {
@@ -157,12 +149,12 @@ impl TaskCommitMessages {
         context.session_config().get_extension::<Self>()
     }
 
-    fn messages(&self) -> MutexGuard<'_, Option<Vec<TaskCommitMessage>>> {
+    fn messages(&self) -> MutexGuard<'_, Option<Vec<Vec<u8>>>> {
         self.messages.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Adds a message, or returns it when the task has ended.
-    pub fn add(&self, message: TaskCommitMessage) -> Result<(), TaskCommitMessage> {
+    pub fn add(&self, message: Vec<u8>) -> Result<(), Vec<u8>> {
         match &mut *self.messages() {
             Some(messages) => {
                 messages.push(message);
@@ -173,7 +165,7 @@ impl TaskCommitMessages {
     }
 
     /// Ends the task and returns its messages. No message is added after this.
-    pub fn end(&self) -> Vec<TaskCommitMessage> {
+    pub fn end(&self) -> Vec<Vec<u8>> {
         self.messages().take().unwrap_or_default()
     }
 }
@@ -187,15 +179,14 @@ impl TaskCommitMessages {
 /// and with all messages when the job has failed or is canceled, also for
 /// a message that arrives after the job has ended.
 pub trait JobCommit: Debug + Send + Sync {
-    fn id(&self) -> Uuid;
-
     /// Makes the work of the tasks visible. The returned work runs to its end
     /// in a task of its own once it is polled.
     fn commit(&self, messages: Vec<Vec<u8>>) -> BoxFuture<'static, Result<()>>;
 
-    /// Removes the work of the tasks. `ended` tells whether the job has ended,
-    /// so that no task of the job is still working. The work starts when
-    /// the returned future is polled, and it runs to its end from then on.
+    /// Removes the work of the tasks. `ended` tells whether the job has ended.
+    /// Tasks of the job that are canceled can still be working then, and they
+    /// remove their own work. The work starts when the returned future is
+    /// polled, and it runs to its end from then on.
     fn abort(&self, messages: Vec<Vec<u8>>, ended: bool) -> BoxFuture<'static, ()>;
 }
 
@@ -203,11 +194,8 @@ pub trait JobCommit: Debug + Send + Sync {
 mod tests {
     use super::*;
 
-    fn message(payload: &[u8]) -> TaskCommitMessage {
-        TaskCommitMessage {
-            commit: Uuid::from_u128(1),
-            payload: payload.to_vec(),
-        }
+    fn message(payload: &[u8]) -> Vec<u8> {
+        payload.to_vec()
     }
 
     #[test]
@@ -219,11 +207,11 @@ mod tests {
         assert_eq!(messages.end(), vec![message(b"a"), message(b"b")]);
         // A message that is added after the end is returned to its sender.
         assert_eq!(messages.add(message(b"c")), Err(message(b"c")));
-        assert_eq!(messages.end(), vec![]);
+        assert!(messages.end().is_empty());
 
         // A task without messages.
         let messages = TaskCommitMessages::default();
-        assert_eq!(messages.end(), vec![]);
+        assert!(messages.end().is_empty());
         assert_eq!(messages.add(message(b"a")), Err(message(b"a")));
     }
 

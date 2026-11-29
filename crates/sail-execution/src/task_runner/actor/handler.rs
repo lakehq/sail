@@ -10,9 +10,7 @@ use log::{error, warn};
 use prost::Message;
 use sail_common::actor::{ActorAction, ActorContext};
 use sail_common_datafusion::error::CommonErrorCause;
-use sail_common_datafusion::extension::{
-    TaskCommitMessage, TaskCommitMessages, task_context_with_extension,
-};
+use sail_common_datafusion::extension::{TaskCommitMessages, task_context_with_extension};
 use tokio::sync::oneshot;
 
 use crate::driver::{DriverMessage, TaskStatus};
@@ -114,7 +112,7 @@ impl TaskRunnerActor {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
-        commit_messages: Vec<TaskCommitMessage>,
+        commit_messages: Vec<Vec<u8>>,
     ) -> ActorAction {
         if !matches!(status, TaskStatus::Running) {
             self.signals.remove(&key);

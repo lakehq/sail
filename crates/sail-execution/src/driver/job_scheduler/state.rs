@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlanProperties;
 use sail_common_datafusion::error::CommonErrorCause;
-use sail_common_datafusion::extension::{JobCommit, TaskCommitMessage};
+use sail_common_datafusion::extension::JobCommit;
 
 use crate::driver::job_scheduler::topology::JobTopology;
 use crate::driver::output::{JobOutputManager, JobOutputOutcome};
@@ -26,67 +26,33 @@ pub struct JobDescriptor {
     pub commits: JobCommits,
 }
 
-/// The commits of a job, and the commit messages of its task attempts.
+/// The commit of a job, and the commit messages of its task attempts.
 #[derive(Default)]
 pub struct JobCommits {
-    pub commits: Vec<Arc<dyn JobCommit>>,
+    pub commit: Option<Arc<dyn JobCommit>>,
     /// The commit messages of the task attempts that have ended,
     /// by stage, partition and attempt.
-    pub messages: HashMap<(usize, usize, usize), Vec<TaskCommitMessage>>,
-    /// Whether the commits are run or aborted. The messages that arrive
+    pub messages: HashMap<(usize, usize, usize), Vec<Vec<u8>>>,
+    /// Whether the commit is run or aborted. The messages that arrive
     /// after that are aborted.
     pub ended: bool,
 }
 
 impl JobCommits {
-    /// Returns the payloads of the messages for the commit.
-    fn payloads(commit: &Arc<dyn JobCommit>, messages: &[TaskCommitMessage]) -> Vec<Vec<u8>> {
-        messages
-            .iter()
-            .filter(|message| message.commit == commit.id())
-            .map(|message| message.payload.clone())
-            .collect()
-    }
-
     /// Aborts the messages. The work has started when this returns.
     pub fn abort(
         &self,
-        messages: Vec<TaskCommitMessage>,
+        messages: Vec<Vec<u8>>,
         ended: bool,
     ) -> impl Future<Output = ()> + Send + 'static + use<> {
-        let work: Vec<_> = self
-            .commits
-            .iter()
-            .map(|commit| tokio::spawn(commit.abort(Self::payloads(commit, &messages), ended)))
-            .collect();
+        let work = self
+            .commit
+            .as_ref()
+            .map(|commit| tokio::spawn(commit.abort(messages, ended)));
         async move {
-            for work in work {
+            if let Some(work) = work {
                 let _ = work.await;
             }
-        }
-    }
-
-    /// Runs the commits with the messages. The first error is returned, and
-    /// the commits after it are aborted.
-    pub fn commit(
-        &self,
-        messages: Vec<TaskCommitMessage>,
-    ) -> impl Future<Output = datafusion::common::Result<()>> + Send + 'static + use<> {
-        let commits: Vec<_> = self
-            .commits
-            .iter()
-            .map(|commit| (Arc::clone(commit), Self::payloads(commit, &messages)))
-            .collect();
-        async move {
-            let mut result = Ok(());
-            for (commit, payloads) in commits {
-                if result.is_ok() {
-                    result = commit.commit(payloads).await;
-                } else {
-                    commit.abort(payloads, true).await;
-                }
-            }
-            result
         }
     }
 }

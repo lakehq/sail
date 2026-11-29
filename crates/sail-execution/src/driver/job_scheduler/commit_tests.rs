@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests of the commits of a job: which commit messages of the task attempts
+//! Tests of the commit of a job: which commit messages of the task attempts
 //! are committed, and which are aborted, when the job has ended.
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,10 +18,9 @@ use sail_common::actor::{ActorContext, ActorSystem};
 use sail_common::config::{AppConfig, SystemCatalogStore};
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::error::CommonErrorCause;
-use sail_common_datafusion::extension::{JobCommit, TaskCommitMessage};
+use sail_common_datafusion::extension::JobCommit;
 use sail_telemetry::events::SystemEventReporter;
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 
 use super::core::tests::event_reporter;
 use super::{JobScheduler, JobSchedulerOptions, TaskState};
@@ -34,29 +33,20 @@ use crate::worker_manager::{WorkerLaunchOptions, WorkerManager};
 pub(crate) type TestError = Box<dyn std::error::Error>;
 
 /// A call of a commit of a job. The payloads are sorted.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CommitCall {
-    Commit {
-        commit: u128,
-        payloads: Vec<String>,
-    },
-    Abort {
-        commit: u128,
-        payloads: Vec<String>,
-        ended: bool,
-    },
+    Commit { payloads: Vec<String> },
+    Abort { payloads: Vec<String>, ended: bool },
 }
 
-pub(crate) fn commit(commit: u128, payloads: &[&str]) -> CommitCall {
+pub(crate) fn commit(payloads: &[&str]) -> CommitCall {
     CommitCall::Commit {
-        commit,
         payloads: sorted(payloads.iter().map(|x| x.to_string())),
     }
 }
 
-pub(crate) fn abort(commit: u128, payloads: &[&str], ended: bool) -> CommitCall {
+pub(crate) fn abort(payloads: &[&str], ended: bool) -> CommitCall {
     CommitCall::Abort {
-        commit,
         payloads: sorted(payloads.iter().map(|x| x.to_string())),
         ended,
     }
@@ -68,7 +58,7 @@ fn sorted<T: Ord>(items: impl IntoIterator<Item = T>) -> Vec<T> {
     items
 }
 
-/// The calls of the commits of a job, in the order in which their work has run.
+/// The calls of the commit of a job, in the order in which their work has run.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommitCalls(Arc<Mutex<Vec<CommitCall>>>);
 
@@ -89,7 +79,6 @@ impl CommitCalls {
 /// A commit of a job that records its calls.
 #[derive(Debug)]
 pub(crate) struct RecordingCommit {
-    id: u128,
     /// The error of the commit, if the commit fails.
     error: Option<String>,
     /// The commit ends when it has a permit, if this is set.
@@ -98,9 +87,8 @@ pub(crate) struct RecordingCommit {
 }
 
 impl RecordingCommit {
-    pub(crate) fn new(id: u128, calls: &CommitCalls) -> Self {
+    pub(crate) fn new(calls: &CommitCalls) -> Self {
         Self {
-            id,
             error: None,
             gate: None,
             calls: calls.clone(),
@@ -127,16 +115,11 @@ impl RecordingCommit {
 }
 
 impl JobCommit for RecordingCommit {
-    fn id(&self) -> Uuid {
-        Uuid::from_u128(self.id)
-    }
-
     fn commit(&self, messages: Vec<Vec<u8>>) -> BoxFuture<'static, Result<()>> {
-        let (commit, calls) = (self.id, self.calls.clone());
+        let calls = self.calls.clone();
         let (error, gate) = (self.error.clone(), self.gate.clone());
         async move {
             calls.record(CommitCall::Commit {
-                commit,
                 payloads: Self::payloads(messages),
             });
             if let Some(gate) = gate {
@@ -151,10 +134,9 @@ impl JobCommit for RecordingCommit {
     }
 
     fn abort(&self, messages: Vec<Vec<u8>>, ended: bool) -> BoxFuture<'static, ()> {
-        let (commit, calls) = (self.id, self.calls.clone());
+        let calls = self.calls.clone();
         async move {
             calls.record(CommitCall::Abort {
-                commit,
                 payloads: Self::payloads(messages),
                 ended,
             });
@@ -163,11 +145,8 @@ impl JobCommit for RecordingCommit {
     }
 }
 
-pub(crate) fn message(commit: u128, payload: &str) -> TaskCommitMessage {
-    TaskCommitMessage {
-        commit: Uuid::from_u128(commit),
-        payload: payload.as_bytes().to_vec(),
-    }
+pub(crate) fn message(payload: &str) -> Vec<u8> {
+    payload.as_bytes().to_vec()
 }
 
 /// A worker manager whose workers never start, so that the tests decide
@@ -226,19 +205,16 @@ pub(crate) fn plan() -> std::result::Result<Arc<dyn ExecutionPlan>, TestError> {
 /// The tasks of [`plan`].
 pub(crate) const TASKS: [(usize, usize); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
 
-/// Accepts a job of [`plan`] with the commits, which a plan gives a job only
+/// Accepts a job of [`plan`] with the commit, which a plan gives a job only
 /// through the write that it contains.
 pub(crate) fn accept_job(
     scheduler: &mut JobScheduler,
     ctx: &mut ActorContext<DriverActor>,
-    commits: Vec<RecordingCommit>,
+    commit: RecordingCommit,
 ) -> std::result::Result<(JobId, SendableRecordBatchStream), TestError> {
     let (job_id, output) = scheduler.accept_job(ctx, plan()?, Arc::new(TaskContext::default()))?;
     let job = scheduler.jobs.get_mut(&job_id).ok_or("missing job")?;
-    job.commits.commits = commits
-        .into_iter()
-        .map(|x| Arc::new(x) as Arc<dyn JobCommit>)
-        .collect();
+    job.commits.commit = Some(Arc::new(commit));
     Ok((job_id, output))
 }
 
@@ -268,19 +244,18 @@ struct Job {
 }
 
 impl Job {
-    /// Accepts a job with one commit, whose identifier is 1, and creates
-    /// the first attempt of each task.
+    /// Accepts a job with a commit, and creates the first attempt of each task.
     fn try_new(name: &str, task_max_attempts: usize) -> std::result::Result<Self, TestError> {
         let calls = CommitCalls::default();
-        let commits = vec![RecordingCommit::new(1, &calls)];
-        Self::with_commits(name, task_max_attempts, calls, commits)
+        let commit = RecordingCommit::new(&calls);
+        Self::with_commit(name, task_max_attempts, calls, commit)
     }
 
-    fn with_commits(
+    fn with_commit(
         name: &str,
         task_max_attempts: usize,
         calls: CommitCalls,
-        commits: Vec<RecordingCommit>,
+        commit: RecordingCommit,
     ) -> std::result::Result<Self, TestError> {
         let (options, components) = driver_options(name, task_max_attempts)?;
         let mut scheduler = JobScheduler::new(
@@ -290,7 +265,7 @@ impl Job {
         let mut system = ActorSystem::new();
         let driver = system.spawn::<DriverActor>((options, components));
         let mut ctx = ActorContext::new(&driver);
-        let (job_id, output) = accept_job(&mut scheduler, &mut ctx, commits)?;
+        let (job_id, output) = accept_job(&mut scheduler, &mut ctx, commit)?;
         scheduler.refresh_job(job_id);
         let job = Self {
             scheduler,
@@ -317,12 +292,12 @@ impl Job {
 
     /// Handles the status of a task attempt as the driver does, which records
     /// the commit messages before the status. Returns whether the messages
-    /// were aborted since the commits of the job have ended.
+    /// were aborted since the commit of the job has ended.
     async fn report(
         &mut self,
         task: (usize, usize, usize),
         state: TaskState,
-        messages: Vec<TaskCommitMessage>,
+        messages: Vec<Vec<u8>>,
     ) -> bool {
         let key = self.key(task);
         let late = match self.scheduler.add_commit_messages(&key, messages) {
@@ -345,7 +320,7 @@ impl Job {
         let mut payloads = vec![];
         for (stage, partition) in TASKS {
             let payload = format!("s{stage}p{partition}a{attempt}");
-            let messages = vec![message(1, &payload)];
+            let messages = vec![message(&payload)];
             let late = self
                 .report((stage, partition, attempt), TaskState::Succeeded, messages)
                 .await;
@@ -392,7 +367,7 @@ async fn commit_gets_the_messages_of_the_last_attempt_of_each_task_once()
         ((1, 1, 0), vec!["s1p1"]),
     ];
     for (task, payloads) in report {
-        let messages = payloads.iter().map(|x| message(1, x)).collect();
+        let messages = payloads.iter().map(|x| message(x)).collect();
         assert!(!job.report(task, TaskState::Succeeded, messages).await);
     }
     assert_eq!(job.status(), "DRAINING");
@@ -407,8 +382,8 @@ async fn commit_gets_the_messages_of_the_last_attempt_of_each_task_once()
         job.calls.take(),
         vec![
             // No attempt is superseded.
-            abort(1, &[], false),
-            commit(1, &["s0p0", "s0p1-x", "s0p1-y", "s1p1"]),
+            abort(&[], false),
+            commit(&["s0p0", "s0p1-x", "s0p1-y", "s1p1"]),
         ]
     );
     Ok(())
@@ -421,11 +396,11 @@ async fn messages_of_superseded_attempts_are_aborted_and_not_committed()
     // An attempt that has succeeded and an attempt that has failed have both
     // reported files. The failure gives every task of the region a new attempt.
     let late = job
-        .report((0, 0, 0), TaskState::Succeeded, vec![message(1, "s0p0a0")])
+        .report((0, 0, 0), TaskState::Succeeded, vec![message("s0p0a0")])
         .await;
     assert!(!late);
     let late = job
-        .report((0, 1, 0), TaskState::Failed, vec![message(1, "s0p1a0")])
+        .report((0, 1, 0), TaskState::Failed, vec![message("s0p1a0")])
         .await;
     assert!(!late);
     for (stage, partition) in TASKS {
@@ -434,7 +409,7 @@ async fn messages_of_superseded_attempts_are_aborted_and_not_committed()
     // An attempt that the driver has canceled reports the files it has staged.
     job.assert_state((1, 0, 0), "CANCELED");
     let late = job
-        .report((1, 0, 0), TaskState::Canceled, vec![message(1, "s1p0a0")])
+        .report((1, 0, 0), TaskState::Canceled, vec![message("s1p0a0")])
         .await;
     assert!(!late);
 
@@ -444,8 +419,8 @@ async fn messages_of_superseded_attempts_are_aborted_and_not_committed()
     assert_eq!(
         job.calls.take(),
         vec![
-            abort(1, &["s0p0a0", "s0p1a0", "s1p0a0"], false),
-            commit(1, &strs(&last)),
+            abort(&["s0p0a0", "s0p1a0", "s1p0a0"], false),
+            commit(&strs(&last)),
         ]
     );
     Ok(())
@@ -465,14 +440,14 @@ async fn late_success_of_an_attempt_that_the_driver_has_failed_is_not_committed(
 
     // The attempt of the lost worker and its replacement have both staged files.
     let late = job
-        .report((0, 1, 0), TaskState::Succeeded, vec![message(1, "s0p1a0")])
+        .report((0, 1, 0), TaskState::Succeeded, vec![message("s0p1a0")])
         .await;
     assert!(!late);
     job.assert_state((0, 1, 0), "FAILED");
     let last = job.succeed_all(1).await;
     // The success of an attempt that is superseded arrives after its replacement.
     let late = job
-        .report((1, 1, 0), TaskState::Succeeded, vec![message(1, "s1p1a0")])
+        .report((1, 1, 0), TaskState::Succeeded, vec![message("s1p1a0")])
         .await;
     assert!(!late);
 
@@ -480,10 +455,7 @@ async fn late_success_of_an_attempt_that_the_driver_has_failed_is_not_committed(
     job.end(JobOutputOutcome::Completed).await?;
     assert_eq!(
         job.calls.take(),
-        vec![
-            abort(1, &["s0p1a0", "s1p1a0"], false),
-            commit(1, &strs(&last)),
-        ]
+        vec![abort(&["s0p1a0", "s1p1a0"], false), commit(&strs(&last)),]
     );
     Ok(())
 }
@@ -502,7 +474,7 @@ async fn messages_of_attempts_that_the_job_does_not_have_are_aborted()
         let key = job.key(task);
         assert!(
             job.scheduler
-                .add_commit_messages(&key, vec![message(1, payload)])
+                .add_commit_messages(&key, vec![message(payload)])
                 .is_none()
         );
     }
@@ -510,8 +482,8 @@ async fn messages_of_attempts_that_the_job_does_not_have_are_aborted()
     assert_eq!(
         job.calls.take(),
         vec![
-            abort(1, &["attempt", "task", "stage"], false),
-            commit(1, &strs(&last)),
+            abort(&["attempt", "task", "stage"], false),
+            commit(&strs(&last)),
         ]
     );
     Ok(())
@@ -522,11 +494,11 @@ async fn failed_job_aborts_every_message_as_ended() -> std::result::Result<(), T
     // No task is attempted again.
     let mut job = Job::try_new("commit-failed-job", 1)?;
     let late = job
-        .report((0, 0, 0), TaskState::Succeeded, vec![message(1, "s0p0")])
+        .report((0, 0, 0), TaskState::Succeeded, vec![message("s0p0")])
         .await;
     assert!(!late);
     let late = job
-        .report((0, 1, 0), TaskState::Failed, vec![message(1, "s0p1")])
+        .report((0, 1, 0), TaskState::Failed, vec![message("s0p1")])
         .await;
     assert!(!late);
     assert_eq!(job.status(), "FAILED");
@@ -535,7 +507,7 @@ async fn failed_job_aborts_every_message_as_ended() -> std::result::Result<(), T
 
     job.end(JobOutputOutcome::Failed).await?;
     assert_eq!(job.status(), "FAILED");
-    assert_eq!(job.calls.take(), vec![abort(1, &["s0p0", "s0p1"], true)]);
+    assert_eq!(job.calls.take(), vec![abort(&["s0p0", "s0p1"], true)]);
     Ok(())
 }
 
@@ -556,7 +528,7 @@ async fn job_whose_output_has_not_completed_aborts_every_message_as_ended()
                 payloads
             } else {
                 let late = job
-                    .report((0, 0, 0), TaskState::Succeeded, vec![message(1, "s0p0")])
+                    .report((0, 0, 0), TaskState::Succeeded, vec![message("s0p0")])
                     .await;
                 assert!(!late);
                 assert_eq!(job.status(), "RUNNING");
@@ -564,7 +536,7 @@ async fn job_whose_output_has_not_completed_aborts_every_message_as_ended()
             };
             job.end(outcome).await?;
             assert_eq!(job.status(), status);
-            assert_eq!(job.calls.take(), vec![abort(1, &strs(&payloads), true)]);
+            assert_eq!(job.calls.take(), vec![abort(&strs(&payloads), true)]);
         }
     }
     Ok(())
@@ -578,7 +550,7 @@ async fn job_without_messages_that_has_not_succeeded_is_aborted_as_ended()
     for outcome in [JobOutputOutcome::Canceled, JobOutputOutcome::Failed] {
         let mut job = Job::try_new("commit-no-messages", 4)?;
         job.end(outcome).await?;
-        assert_eq!(job.calls.take(), vec![abort(1, &[], true)]);
+        assert_eq!(job.calls.take(), vec![abort(&[], true)]);
     }
     Ok(())
 }
@@ -589,13 +561,13 @@ async fn completed_output_of_a_job_that_has_not_succeeded_is_not_committed()
     for failed in [false, true] {
         let mut job = Job::try_new("commit-completed-not-draining", 1)?;
         let late = job
-            .report((0, 0, 0), TaskState::Succeeded, vec![message(1, "s0p0")])
+            .report((0, 0, 0), TaskState::Succeeded, vec![message("s0p0")])
             .await;
         assert!(!late);
         let mut payloads = vec!["s0p0"];
         if failed {
             let late = job
-                .report((0, 1, 0), TaskState::Failed, vec![message(1, "s0p1")])
+                .report((0, 1, 0), TaskState::Failed, vec![message("s0p1")])
                 .await;
             assert!(!late);
             payloads.push("s0p1");
@@ -608,7 +580,7 @@ async fn completed_output_of_a_job_that_has_not_succeeded_is_not_committed()
             matches!(&result, Err(e) if e.to_string().contains("the job is not committed")),
             "{result:?}"
         );
-        assert_eq!(job.calls.take(), vec![abort(1, &payloads, true)]);
+        assert_eq!(job.calls.take(), vec![abort(&payloads, true)]);
     }
     Ok(())
 }
@@ -626,7 +598,7 @@ async fn commits_of_a_job_end_once() -> std::result::Result<(), TestError> {
     job.end(JobOutputOutcome::Completed).await?;
     assert_eq!(
         job.calls.take(),
-        vec![abort(1, &[], false), commit(1, &strs(&last))]
+        vec![abort(&[], false), commit(&strs(&last))]
     );
     for outcome in outcomes {
         job.end(outcome).await?;
@@ -639,7 +611,7 @@ async fn commits_of_a_job_end_once() -> std::result::Result<(), TestError> {
     let mut job = Job::try_new("commit-end-twice", 4)?;
     let last = job.succeed_all(0).await;
     job.end(JobOutputOutcome::Canceled).await?;
-    assert_eq!(job.calls.take(), vec![abort(1, &strs(&last), true)]);
+    assert_eq!(job.calls.take(), vec![abort(&strs(&last), true)]);
     for outcome in outcomes {
         job.end(outcome).await?;
         settle().await;
@@ -656,20 +628,20 @@ async fn messages_that_arrive_after_the_job_has_ended_are_aborted()
     // runs reports its files after the commit.
     let mut job = Job::try_new("commit-late-message", 4)?;
     let late = job
-        .report((0, 1, 0), TaskState::Failed, vec![message(1, "s0p1a0")])
+        .report((0, 1, 0), TaskState::Failed, vec![message("s0p1a0")])
         .await;
     assert!(!late);
     let last = job.succeed_all(1).await;
     job.end(JobOutputOutcome::Completed).await?;
     assert_eq!(
         job.calls.take(),
-        vec![abort(1, &["s0p1a0"], false), commit(1, &strs(&last))]
+        vec![abort(&["s0p1a0"], false), commit(&strs(&last))]
     );
     let late = job
-        .report((1, 0, 0), TaskState::Canceled, vec![message(1, "s1p0a0")])
+        .report((1, 0, 0), TaskState::Canceled, vec![message("s1p0a0")])
         .await;
     assert!(late);
-    assert_eq!(job.calls.take(), vec![abort(1, &["s1p0a0"], false)]);
+    assert_eq!(job.calls.take(), vec![abort(&["s1p0a0"], false)]);
     // A message that has no content needs no abort.
     assert!(!job.report((1, 1, 0), TaskState::Canceled, vec![]).await);
     settle().await;
@@ -679,164 +651,43 @@ async fn messages_that_arrive_after_the_job_has_ended_are_aborted()
     // and they report their files after that.
     let mut job = Job::try_new("commit-late-message", 4)?;
     job.end(JobOutputOutcome::Canceled).await?;
-    assert_eq!(job.calls.take(), vec![abort(1, &[], true)]);
+    assert_eq!(job.calls.take(), vec![abort(&[], true)]);
     for (stage, partition) in TASKS {
         let payload = format!("s{stage}p{partition}");
         let late = job
             .report(
                 (stage, partition, 0),
                 TaskState::Canceled,
-                vec![message(1, &payload)],
+                vec![message(&payload)],
             )
             .await;
         assert!(late);
-        assert_eq!(job.calls.take(), vec![abort(1, &[&payload], false)]);
+        assert_eq!(job.calls.take(), vec![abort(&[&payload], false)]);
     }
     Ok(())
 }
 
-fn two_commits(name: &str, errors: [Option<&str>; 2]) -> std::result::Result<Job, TestError> {
+#[tokio::test]
+async fn commit_that_fails_returns_its_error_and_is_not_run_again()
+-> std::result::Result<(), TestError> {
     let calls = CommitCalls::default();
-    let commits = [1, 2]
-        .into_iter()
-        .zip(errors)
-        .map(|(id, error)| {
-            let commit = RecordingCommit::new(id, &calls);
-            match error {
-                Some(error) => commit.with_error(error),
-                None => commit,
-            }
-        })
-        .collect();
-    Job::with_commits(name, 4, calls, commits)
-}
-
-/// Every task succeeds at its second attempt, and every attempt reports
-/// a message for each of the two commits.
-async fn run_with_two_commits(job: &mut Job) {
-    let late = job
-        .report(
-            (0, 0, 0),
-            TaskState::Failed,
-            vec![message(1, "one-a0"), message(2, "two-a0")],
-        )
-        .await;
-    assert!(!late);
-    for (stage, partition) in TASKS {
-        let messages = vec![
-            message(2, &format!("two-s{stage}p{partition}")),
-            message(1, &format!("one-s{stage}p{partition}")),
-        ];
-        let late = job
-            .report((stage, partition, 1), TaskState::Succeeded, messages)
-            .await;
-        assert!(!late);
-    }
-    assert_eq!(job.status(), "DRAINING");
-}
-
-const ONE: [&str; 4] = ["one-s0p0", "one-s0p1", "one-s1p0", "one-s1p1"];
-const TWO: [&str; 4] = ["two-s0p0", "two-s0p1", "two-s1p0", "two-s1p1"];
-
-#[tokio::test]
-async fn messages_are_given_to_the_commit_that_they_name() -> std::result::Result<(), TestError> {
-    let mut job = two_commits("commit-routing", [None, None])?;
-    run_with_two_commits(&mut job).await;
-    // A message that names no commit of the job is given to none.
-    let key = job.key((0, 0, 5));
-    assert!(
-        job.scheduler
-            .add_commit_messages(&key, vec![message(3, "three")])
-            .is_none()
-    );
-    job.end(JobOutputOutcome::Completed).await?;
-    assert_eq!(
-        job.calls.take(),
-        vec![
-            abort(1, &["one-a0"], false),
-            abort(2, &["two-a0"], false),
-            commit(1, &ONE),
-            commit(2, &TWO),
-        ]
-    );
-    // A late message is aborted by its commit.
-    let late = job
-        .report((0, 1, 0), TaskState::Canceled, vec![message(2, "two-late")])
-        .await;
-    assert!(late);
-    assert_eq!(
-        sorted(job.calls.take()),
-        sorted([abort(1, &[], false), abort(2, &["two-late"], false)])
-    );
-
-    // A job that fails.
-    let mut job = two_commits("commit-routing", [None, None])?;
-    run_with_two_commits(&mut job).await;
-    job.end(JobOutputOutcome::Failed).await?;
-    let mut one = ONE.to_vec();
-    one.push("one-a0");
-    let mut two = TWO.to_vec();
-    two.push("two-a0");
-    assert_eq!(
-        job.calls.take(),
-        vec![abort(1, &one, true), abort(2, &two, true)]
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn commit_that_fails_aborts_the_commits_after_it() -> std::result::Result<(), TestError> {
-    // The first commit fails: the second is aborted and never runs.
-    let mut job = two_commits("commit-failure", [Some("first commit failure"), None])?;
-    run_with_two_commits(&mut job).await;
+    let failing = RecordingCommit::new(&calls).with_error("commit failure");
+    let mut job = Job::with_commit("commit-failure", 4, calls, failing)?;
+    let last = job.succeed_all(0).await;
     let result = job.end(JobOutputOutcome::Completed).await;
     assert!(
-        matches!(&result, Err(e) if e.to_string().contains("first commit failure")),
+        matches!(&result, Err(e) if e.to_string().contains("commit failure")),
         "{result:?}"
     );
+    assert_eq!(job.status(), "FAILED");
     assert_eq!(
         job.calls.take(),
-        vec![
-            abort(1, &["one-a0"], false),
-            abort(2, &["two-a0"], false),
-            commit(1, &ONE),
-            abort(2, &TWO, true),
-        ]
+        vec![abort(&[], false), commit(&strs(&last))]
     );
-    // The commits have ended, so nothing runs them again.
+    // The commit has ended, so nothing runs it again.
     job.end(JobOutputOutcome::Completed).await?;
     settle().await;
     assert_eq!(job.calls.take(), vec![]);
-
-    // Both commits fail: the error of the first is returned.
-    let mut job = two_commits(
-        "commit-failure",
-        [Some("first commit failure"), Some("second commit failure")],
-    )?;
-    run_with_two_commits(&mut job).await;
-    let result = job.end(JobOutputOutcome::Completed).await;
-    assert!(
-        matches!(&result, Err(e) if e.to_string().contains("first commit failure")),
-        "{result:?}"
-    );
-
-    // The second commit fails: the first has run, and the error is returned.
-    let mut job = two_commits("commit-failure", [None, Some("second commit failure")])?;
-    run_with_two_commits(&mut job).await;
-    let result = job.end(JobOutputOutcome::Completed).await;
-    assert!(
-        matches!(&result, Err(e) if e.to_string().contains("second commit failure")),
-        "{result:?}"
-    );
-    assert_eq!(
-        job.calls.take(),
-        vec![
-            abort(1, &["one-a0"], false),
-            abort(2, &["two-a0"], false),
-            commit(1, &ONE),
-            commit(2, &TWO),
-        ]
-    );
     Ok(())
 }
 
@@ -849,7 +700,7 @@ async fn scheduler_that_stops_aborts_the_messages_that_it_holds()
             job.succeed_all(0).await
         } else {
             let late = job
-                .report((0, 0, 0), TaskState::Succeeded, vec![message(1, "s0p0")])
+                .report((0, 0, 0), TaskState::Succeeded, vec![message("s0p0")])
                 .await;
             assert!(!late);
             vec!["s0p0".to_string()]
@@ -857,19 +708,19 @@ async fn scheduler_that_stops_aborts_the_messages_that_it_holds()
         job.scheduler.stop();
         assert_eq!(job.status(), "CANCELED");
         settle().await;
-        assert_eq!(job.calls.take(), vec![abort(1, &strs(&payloads), true)]);
+        assert_eq!(job.calls.take(), vec![abort(&strs(&payloads), true)]);
 
-        // The job has ended for its commits: the output of the job that ends
+        // The job has ended for its commit: the output of the job that ends
         // after that commits nothing, and a late message is aborted.
         job.end(JobOutputOutcome::Completed).await?;
         job.scheduler.stop();
         settle().await;
         assert_eq!(job.calls.take(), vec![]);
         let late = job
-            .report((1, 1, 0), TaskState::Canceled, vec![message(1, "late")])
+            .report((1, 1, 0), TaskState::Canceled, vec![message("late")])
             .await;
         assert!(late);
-        assert_eq!(job.calls.take(), vec![abort(1, &["late"], false)]);
+        assert_eq!(job.calls.take(), vec![abort(&["late"], false)]);
     }
     Ok(())
 }
@@ -882,7 +733,7 @@ async fn scheduler_that_stops_does_not_abort_a_job_that_has_ended()
     job.end(JobOutputOutcome::Completed).await?;
     assert_eq!(
         job.calls.take(),
-        vec![abort(1, &[], false), commit(1, &strs(&last))]
+        vec![abort(&[], false), commit(&strs(&last))]
     );
     job.scheduler.stop();
     settle().await;

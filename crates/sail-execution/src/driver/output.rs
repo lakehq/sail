@@ -117,8 +117,8 @@ pub fn build_job_output(
             () = shutdown.cancelled() => return,
             outcome = forward_job_output(JobOutputStream::new(receiver), &tx) => outcome,
         };
-        // The commits of a job that has completed are run before the job ends,
-        // so that the job has failed when they fail.
+        // The commit of a job that has completed is run before the job ends,
+        // so that the job has failed when it fails.
         let mut failure = None;
         if outcome == JobOutputOutcome::Completed {
             let (sender, result) = oneshot::channel();
@@ -147,7 +147,7 @@ pub fn build_job_output(
         let _ = handle
             .send(DriverMessage::CleanUpJob { job_id, outcome })
             .await;
-        // The client sees the error of the commits in place of the end of the job.
+        // The client sees the error of the commit in place of the end of the job.
         if let Some(e) = failure {
             let _ = tx.send(Err(e)).await;
         }
@@ -758,8 +758,8 @@ mod tests {
     }
 
     /// The client of a job whose output has completed sees the end of the job
-    /// only when the driver has run the commits of the job. A driver that has
-    /// stopped does not run them, so the job does not end as one that has succeeded.
+    /// only when the driver has run the commit of the job. A driver that has
+    /// stopped does not run it, so the job does not end as one that has succeeded.
     #[tokio::test]
     async fn completed_output_fails_when_the_driver_has_not_ended_the_job()
     -> std::result::Result<(), TestError> {
@@ -792,7 +792,7 @@ mod tests {
         .await
     }
 
-    /// The commits of a job whose output has failed are aborted, and their
+    /// The commit of a job whose output has failed is aborted, and its
     /// result is not a part of the output.
     #[tokio::test]
     async fn failed_output_ends_with_its_error_only() -> std::result::Result<(), TestError> {

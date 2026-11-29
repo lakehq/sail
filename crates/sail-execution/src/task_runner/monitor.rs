@@ -202,8 +202,6 @@ mod tests {
     use datafusion::common::DataFusionError;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::{Stream, future};
-    use sail_common_datafusion::extension::TaskCommitMessage;
-    use uuid::Uuid;
 
     use super::*;
     use crate::id::JobId;
@@ -344,11 +342,8 @@ mod tests {
         Ok(())
     }
 
-    fn commit_message(payload: &str) -> TaskCommitMessage {
-        TaskCommitMessage {
-            commit: Uuid::from_u128(7),
-            payload: payload.as_bytes().to_vec(),
-        }
+    fn commit_message(payload: &str) -> Vec<u8> {
+        payload.as_bytes().to_vec()
     }
 
     /// Returns the stream of a task that gives its commit message when it is
@@ -370,9 +365,7 @@ mod tests {
     }
 
     /// Returns the status and the commit messages of a task status message.
-    fn task_status(
-        message: TaskRunnerMessage,
-    ) -> Result<(TaskStatus, Vec<TaskCommitMessage>), String> {
+    fn task_status(message: TaskRunnerMessage) -> Result<(TaskStatus, Vec<Vec<u8>>), String> {
         match message {
             TaskRunnerMessage::ReportTaskStatus {
                 key,

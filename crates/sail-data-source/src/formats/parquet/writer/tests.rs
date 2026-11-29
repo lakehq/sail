@@ -84,7 +84,7 @@ use crate::formats::parquet::writer::schema::file_schema;
 use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
-use crate::listing::commit::{FileWriteCommitExec, count_batch, count_schema};
+use crate::listing::commit::{FileWriteCommitExec, count_batch, count_schema, job_commit};
 use crate::listing::staging::{Publisher, StagedFile, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
 
@@ -296,8 +296,7 @@ fn message_files(messages: &TaskCommitMessages) -> Result<Vec<StagedFile>> {
             messages.len()
         ));
     };
-    assert_eq!(message.commit, WRITE_ID);
-    serde_json::from_slice(&message.payload).map_err(|e| internal_datafusion_err!("{e}"))
+    serde_json::from_slice(message).map_err(|e| internal_datafusion_err!("{e}"))
 }
 
 /// Reads the output of a writer task to its end, and returns the staged files
@@ -3715,7 +3714,7 @@ async fn test_write_that_is_attempted_again_publishes_one_attempt() -> Result<()
         let mut counts = count_value(&output)?;
         counts.sort();
         assert_eq!(counts, vec![5, 7]);
-        let first: Vec<_> = first.end().into_iter().map(|x| x.payload).collect();
+        let first = first.end();
         assert_eq!(first.len(), 2);
         let staged = match mode {
             Mode::Rename => vec!["table/_staged-*", "table/_staged-*"],
@@ -3743,7 +3742,11 @@ async fn test_write_that_is_attempted_again_publishes_one_attempt() -> Result<()
 
         // The commit messages of the first attempt are aborted, which does not
         // remove the files that are published at their locations.
-        commit.job_commit(&ctx.task_ctx())?.abort(first, true).await;
+        let commit: Arc<dyn ExecutionPlan> = Arc::new(commit);
+        job_commit(&commit, &ctx.task_ctx())?
+            .ok_or_else(|| internal_datafusion_err!("missing commit"))?
+            .abort(first, true)
+            .await;
         assert_eq!(store.objects().await?, files, "{mode:?}");
         assert_eq!(store.open_uploads(), Vec::<String>::new());
         let (_, data) = read_parquet(read_bytes(store.inner().as_ref(), &files[2]).await?)?;
@@ -4343,7 +4346,7 @@ async fn test_task_whose_commit_message_is_refused_removes_staged_files() -> Res
         let store = FaultStore::new();
         let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
         let mut stream = Box::pin(write_stream(fault_task(&store, mode), input));
-        assert_eq!(stream.messages.end(), vec![]);
+        assert!(stream.messages.end().is_empty());
         let result = stream.next().await;
         assert!(
             matches!(&result, Some(Err(DataFusionError::Execution(e))) if e.contains("the write is canceled")),
@@ -4358,7 +4361,7 @@ async fn test_task_whose_commit_message_is_refused_removes_staged_files() -> Res
         };
         assert_eq!(store.count(removal), 2, "{mode:?}");
         assert_eq!(store.count(mode.publish_request()), 0);
-        assert_eq!(stream.messages.end(), vec![]);
+        assert!(stream.messages.end().is_empty());
     }
     Ok(())
 }

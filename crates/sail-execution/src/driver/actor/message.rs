@@ -12,7 +12,6 @@ use sail_celeborn::lifecycle::LifecycleManagerActor;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
 use sail_common_datafusion::error::CommonErrorCause;
-use sail_common_datafusion::extension::TaskCommitMessage;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -63,14 +62,14 @@ pub enum DriverMessage {
         context: Arc<TaskContext>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     },
-    /// Runs the commits of a job whose output has completed. The job has
+    /// Runs the commit of a job whose output has completed. The job has
     /// its final status only when it is cleaned up after that.
     CommitJob {
         job_id: JobId,
         result: oneshot::Sender<datafusion::common::Result<()>>,
     },
-    /// Ends a job with the outcome. The commits of a job that have not been
-    /// run are aborted.
+    /// Ends a job with the outcome. The commit of a job that has not been
+    /// run is aborted.
     CleanUpJob {
         job_id: JobId,
         outcome: JobOutputOutcome,
@@ -80,8 +79,8 @@ pub enum DriverMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
-        /// What the task attempt tells the commits of its job, when it has ended.
-        commit_messages: Vec<TaskCommitMessage>,
+        /// What the task attempt tells the commit of its job, when it has ended.
+        commit_messages: Vec<Vec<u8>>,
         /// The sequence number from the worker,
         /// or [None] if it is a forced update within the driver.
         sequence: Option<u64>,

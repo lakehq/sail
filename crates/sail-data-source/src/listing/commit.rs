@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
@@ -24,7 +24,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::{
-    JobCommit, TaskCommitMessage, TaskCommitMessages, task_context_with_extension,
+    JobCommit, TaskCommitMessages, task_context_with_extension,
 };
 use uuid::Uuid;
 
@@ -41,13 +41,9 @@ const SUCCESS_FILE_NAME: &str = "_SUCCESS";
 /// and it does not own the files after that. The commit of the write receives
 /// the messages of the tasks that have succeeded, and it publishes or removes
 /// their files. The files are not known to the commit in any other way.
-pub fn commit_message(write_id: Uuid, files: &[StagedFile]) -> Result<TaskCommitMessage> {
-    let payload = serde_json::to_vec(files)
-        .map_err(|e| internal_datafusion_err!("invalid commit message of a writer task: {e}"))?;
-    Ok(TaskCommitMessage {
-        commit: write_id,
-        payload,
-    })
+pub fn commit_message(files: &[StagedFile]) -> Result<Vec<u8>> {
+    serde_json::to_vec(files)
+        .map_err(|e| internal_datafusion_err!("invalid commit message of a writer task: {e}"))
 }
 
 /// Returns the staged files of the commit messages of writer tasks, and
@@ -399,10 +395,6 @@ impl WriteCommit {
 }
 
 impl JobCommit for WriteCommit {
-    fn id(&self) -> Uuid {
-        self.write_id
-    }
-
     fn commit(&self, messages: Vec<Vec<u8>>) -> BoxFuture<'static, Result<()>> {
         let commit = self.clone();
         run_to_end(async move {
@@ -472,7 +464,7 @@ fn commit_state_unknown(
 ///
 /// When the plan is executed for a job, the job runner has given the commit
 /// messages of each task a place in the task context, and it owns the commit:
-/// it takes [`Self::job_commit`] from the plan before the job starts, commits
+/// it takes the [`job_commit`] of the plan before the job starts, commits
 /// with the messages of the tasks when the job has succeeded, and aborts
 /// otherwise. This operator only returns the number of rows then.
 ///
@@ -567,12 +559,25 @@ impl FileWriteCommitExec {
             write_success_file: self.write_success_file,
         })
     }
+}
 
-    /// Returns the commit of the write, for a job runner that runs the plan
-    /// with the task context.
-    pub fn job_commit(&self, context: &TaskContext) -> Result<Arc<dyn JobCommit>> {
-        Ok(Arc::new(self.write_commit(context)?))
-    }
+/// Returns the commit of the write of the plan, if the plan has a write,
+/// for a job runner that runs the plan with the task context.
+pub fn job_commit(
+    plan: &Arc<dyn ExecutionPlan>,
+    context: &TaskContext,
+) -> Result<Option<Arc<dyn JobCommit>>> {
+    let mut commit: Option<Arc<dyn JobCommit>> = None;
+    plan.apply(|node| {
+        if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
+            if commit.is_some() {
+                return internal_err!("a plan must not have more than one write to commit");
+            }
+            commit = Some(Arc::new(write.write_commit(context)?));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(commit)
 }
 
 /// The commit of a write that is executed without a job. The staged files
@@ -583,25 +588,15 @@ struct LocalCommit {
     messages: Arc<TaskCommitMessages>,
 }
 
-impl LocalCommit {
-    fn payloads(&self) -> Vec<Vec<u8>> {
-        let messages = self.messages.end();
-        messages
-            .into_iter()
-            .map(|message| message.payload)
-            .collect()
-    }
-}
-
 impl Drop for LocalCommit {
     fn drop(&mut self) {
-        let payloads = self.payloads();
-        if payloads.is_empty() {
+        let messages = self.messages.end();
+        if messages.is_empty() {
             return;
         }
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(self.commit.abort(payloads, false));
+                runtime.spawn(self.commit.abort(messages, false));
             }
             Err(e) => log::warn!(
                 "the staged files of the write {} to {} are not removed: {e}",
@@ -736,7 +731,7 @@ impl ExecutionPlan for FileWriteCommitExec {
             // stops the writer tasks. A writer task that stages its files
             // after that keeps them, and removes them itself.
             let count = count_rows(input).await?;
-            local.commit.commit(local.payloads()).await?;
+            local.commit.commit(local.messages.end()).await?;
             count_batch(count)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
@@ -930,7 +925,7 @@ mod tests {
     /// The payload of the commit message of a writer task with the files.
     fn message(files: &[&StagedFile]) -> Result<Vec<u8>> {
         let files: Vec<StagedFile> = files.iter().map(|x| (*x).clone()).collect();
-        Ok(commit_message(WRITE_ID, &files)?.payload)
+        commit_message(&files)
     }
 
     fn is_state_unknown(error: &DataFusionError) -> bool {
@@ -967,16 +962,12 @@ mod tests {
                 },
             },
         ];
-        let message = commit_message(WRITE_ID, &files)?;
-        assert_eq!(message.commit, WRITE_ID);
-        assert_eq!(
-            staged_files(std::slice::from_ref(&message.payload)).0,
-            files
-        );
+        let message = commit_message(&files)?;
+        assert_eq!(staged_files(std::slice::from_ref(&message)).0, files);
         // The files of the messages of all tasks, also of a task without files.
-        let empty = commit_message(WRITE_ID, &[])?.payload;
-        let first = commit_message(WRITE_ID, &files[..1])?.payload;
-        let second = commit_message(WRITE_ID, &files[1..])?.payload;
+        let empty = commit_message(&[])?;
+        let first = commit_message(&files[..1])?;
+        let second = commit_message(&files[1..])?;
         assert_eq!(staged_files(&[first, empty.clone(), second]).0, files);
         assert_eq!(staged_files(&[empty]).0, vec![]);
         assert_eq!(staged_files(&[]).0, vec![]);
@@ -985,7 +976,7 @@ mod tests {
             b"".to_vec(),
             b"{}".to_vec(),
             b"[{\"location\":\"table/a.parquet\"}]".to_vec(),
-            message.payload[..message.payload.len() - 1].to_vec(),
+            message[..message.len() - 1].to_vec(),
         ] {
             let (files, result) = staged_files(&[payload]);
             assert_eq!(files, vec![]);
@@ -1702,7 +1693,7 @@ mod tests {
                 Some(Arc::clone(&messages));
             let outputs = stream::iter(self.tasks.clone()).map(move |files| {
                 let count = files.iter().map(|file| file.num_rows).sum();
-                match messages.add(commit_message(WRITE_ID, &files)?) {
+                match messages.add(commit_message(&files)?) {
                     Ok(()) => count_batch(count),
                     Err(_) => exec_err!("the write is canceled"),
                 }
@@ -1767,7 +1758,7 @@ mod tests {
             assert_eq!(write.store.open_uploads(), Vec::<String>::new());
             // The messages have ended with the input.
             let d = write.stage("table/d.parquet").await?;
-            let late = commit_message(WRITE_ID, std::slice::from_ref(&d))?;
+            let late = commit_message(std::slice::from_ref(&d))?;
             assert_eq!(input.messages()?.add(late.clone()), Err(late));
         }
         Ok(())
@@ -1804,7 +1795,7 @@ mod tests {
                 "{mode:?}"
             );
             let c = write.stage("table/c.parquet").await?;
-            let late = commit_message(WRITE_ID, std::slice::from_ref(&c))?;
+            let late = commit_message(std::slice::from_ref(&c))?;
             assert_eq!(input.messages()?.add(late.clone()), Err(late));
         }
         Ok(())
@@ -1846,7 +1837,7 @@ mod tests {
             drop(output);
             write.store.wait_for(&[]).await?;
             let b = write.stage("table/b.parquet").await?;
-            let late = commit_message(WRITE_ID, std::slice::from_ref(&b))?;
+            let late = commit_message(std::slice::from_ref(&b))?;
             assert_eq!(messages.add(late.clone()), Err(late));
             assert_eq!(write.store.count(mode.publish_request()), 0);
         }
@@ -1861,13 +1852,13 @@ mod tests {
             let a = write.stage("table/a.parquet").await?;
             let b = write.stage("table/b.parquet").await?;
             let input = TestInput::new(vec![vec![a.clone()], vec![b.clone()]], End::Ends);
-            let plan = commit_exec(&input, true)?;
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_exec(&input, true)?);
             let messages = Arc::new(TaskCommitMessages::default());
             let context =
                 task_context_with_extension(write.context()?.as_ref(), Arc::clone(&messages));
             write.store.clear_requests();
-            let job_commit = plan.job_commit(&context)?;
-            assert_eq!(job_commit.id(), WRITE_ID);
+            let job_commit = job_commit(&plan, &context)?
+                .ok_or_else(|| internal_datafusion_err!("missing commit"))?;
             assert_eq!(
                 count(plan.execute(0, Arc::clone(&context))?).await?,
                 vec![20]
@@ -1877,21 +1868,40 @@ mod tests {
             assert_eq!(write.store.open_uploads().len(), write.staged_uploads(2));
             // The messages of the input are the messages of the job.
             let messages: Vec<_> = messages.end();
-            assert_eq!(
-                messages,
-                vec![
-                    commit_message(WRITE_ID, &[a])?,
-                    commit_message(WRITE_ID, &[b])?
-                ]
-            );
-            job_commit
-                .commit(messages.into_iter().map(|x| x.payload).collect())
-                .await?;
+            assert_eq!(messages, vec![commit_message(&[a])?, commit_message(&[b])?]);
+            job_commit.commit(messages).await?;
             assert_eq!(
                 write.store.objects().await?,
                 vec!["table/_SUCCESS", "table/a.parquet", "table/b.parquet"]
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_job_commit_of_a_plan() -> Result<()> {
+        let write = TestWrite::new(Mode::Rename);
+        let context = write.context()?;
+        // A plan without a write has no commit.
+        let input: Arc<dyn ExecutionPlan> = TestInput::new(vec![], End::Ends);
+        assert!(job_commit(&input, &context)?.is_none());
+        let plan = |input: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(FileWriteCommitExec::new(
+                input,
+                ObjectStoreUrl::parse("memory://")?,
+                Path::from("table"),
+                WRITE_ID,
+            )))
+        };
+        let one = plan(input)?;
+        assert!(job_commit(&one, &context)?.is_some());
+        // A job has one commit, so a plan with two writes is not accepted.
+        let two = plan(one)?;
+        let result = job_commit(&two, &context);
+        assert!(
+            matches!(&result, Err(e) if e.to_string().contains("more than one write")),
+            "{result:?}"
+        );
         Ok(())
     }
 }

@@ -631,7 +631,6 @@ pub fn write_partition(
                     task.write_id,
                 ));
                 let guard = AbandonGuard(Arc::clone(&files));
-                let write_id = task.write_id;
                 let messages = TaskCommitMessages::of(&task.context);
                 let written =
                     AssertUnwindSafe(write_files(task, files, input, reservation, metrics))
@@ -652,7 +651,7 @@ pub fn write_partition(
                         );
                     };
                     let count = written.iter().map(|file| file.num_rows).sum();
-                    match messages.add(commit_message(write_id, &written)?) {
+                    match messages.add(commit_message(&written)?) {
                         Ok(()) => {
                             guard.0.release();
                             count_batch(count)
