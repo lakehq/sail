@@ -6,6 +6,7 @@ use datafusion::arrow::array::StringArray;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::{ConfigEntry, ConfigField, ConfigOptions};
+use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
 use sail_common::utils::datetime::get_system_timezone;
@@ -172,6 +173,22 @@ async fn reset_native_config(
     spark.remove_native_config_key(key)
 }
 
+/// Rebuilds the scalar functions that depend on the session options from the options the session
+/// has now, as DataFusion's SET and RESET do after they change an option. Every change to the
+/// DataFusion options that does not go through DataFusion calls it while holding the write lock.
+fn update_config_dependent_functions(state: &mut SessionState) -> SparkResult<()> {
+    let options = state.config().options();
+    let functions: Vec<_> = state
+        .scalar_functions()
+        .values()
+        .filter_map(|function| function.inner().with_updated_config(options).map(Arc::new))
+        .collect();
+    for function in functions {
+        state.register_udf(function)?;
+    }
+    Ok(())
+}
+
 /// Restores the startup value of a session option. Setting some options also sets others, as
 /// `datafusion.optimizer.enable_dynamic_filter_pushdown` does for the dynamic filter options it
 /// stands for, so each option that setting the key to its startup value changes in a copy of the
@@ -197,7 +214,7 @@ fn restore_native_options(
         {
             options.reset(key)?;
         }
-        return Ok(());
+        return update_config_dependent_functions(&mut state);
     };
     let mut probe = initial.clone();
     probe.set(key, value)?;
@@ -209,7 +226,7 @@ fn restore_native_options(
             options.set(&start.key, value)?;
         }
     }
-    Ok(())
+    update_config_dependent_functions(&mut state)
 }
 
 /// Mirrors `spark.sql.parquet.binaryAsString` onto the DataFusion session configuration, which is
@@ -241,7 +258,7 @@ fn sync_parquet_binary_as_string(ctx: &SessionContext, spark: &SparkSession) -> 
         .execution
         .parquet
         .binary_as_string = value;
-    Ok(())
+    update_config_dependent_functions(&mut state)
 }
 
 pub(crate) fn handle_config_get(
@@ -402,7 +419,7 @@ fn sync_session_timezone(ctx: &SessionContext, spark: &SparkSession) -> SparkRes
     let mut state = state.write();
     let config = spark.plan_config()?;
     set_spark_session_time_zone(state.config_mut().options_mut(), &config.session_timezone)?;
-    Ok(())
+    update_config_dependent_functions(&mut state)
 }
 
 pub(crate) fn handle_config_is_modifiable(
@@ -432,10 +449,15 @@ pub(crate) fn handle_config_is_modifiable(
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::time::Duration;
 
+    use datafusion::common::ScalarValue;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
     use datafusion::prelude::SessionConfig;
     use pyo3::Python;
     use sail_common::actor::ActorSystem;
@@ -668,6 +690,119 @@ mod tests {
                 assert_eq!(native_value(&ctx, key).as_deref(), Some(value), "{key}");
             }
         }
+        Ok(())
+    }
+
+    /// A scalar function that depends on the session options, as DataFusion's `now` depends on
+    /// the session time zone.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ConfigFunc {
+        signature: Signature,
+        batch_size: usize,
+        time_zone: Option<String>,
+    }
+
+    impl ConfigFunc {
+        fn new(options: &ConfigOptions) -> Self {
+            Self {
+                signature: Signature::nullary(Volatility::Stable),
+                batch_size: options.execution.batch_size.into(),
+                time_zone: options
+                    .execution
+                    .time_zone
+                    .as_ref()
+                    .map(|zone| zone.as_str().to_string()),
+            }
+        }
+    }
+
+    impl ScalarUDFImpl for ConfigFunc {
+        fn name(&self) -> &str {
+            "config_func"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
+            Ok(DataType::Utf8)
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: ScalarFunctionArgs,
+        ) -> datafusion::common::Result<ColumnarValue> {
+            Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+                self.batch_size.to_string(),
+            ))))
+        }
+
+        fn with_updated_config(&self, options: &ConfigOptions) -> Option<ScalarUDF> {
+            Some(Self::new(options).into())
+        }
+    }
+
+    /// Registers a [`ConfigFunc`] built from the options the session has now.
+    fn register_config_func(ctx: &SessionContext) {
+        let function = ConfigFunc::new(ctx.state_ref().read().config_options());
+        ctx.register_udf(function.into());
+    }
+
+    /// Returns the batch size and the time zone the registered [`ConfigFunc`] was built with.
+    fn config_func_options(ctx: &SessionContext) -> Option<(usize, Option<String>)> {
+        let state = ctx.state_ref();
+        let state = state.read();
+        let function: &dyn Any = state
+            .scalar_functions()
+            .get("config_func")?
+            .inner()
+            .as_ref();
+        function
+            .downcast_ref::<ConfigFunc>()
+            .map(|function| (function.batch_size, function.time_zone.clone()))
+    }
+
+    /// A RESET of a native option rebuilds the scalar functions that depend on the session
+    /// options, as DataFusion's RESET does, so that they see the restored value.
+    #[tokio::test]
+    async fn test_reset_of_a_native_option_updates_config_dependent_functions() -> SparkResult<()> {
+        const BATCH_SIZE: &str = "datafusion.execution.batch_size";
+        let ctx = test_context_with_options(false, &[(BATCH_SIZE, "100")])?;
+        register_config_func(&ctx);
+        handle_sql_config(&ctx, &set_native_plan(BATCH_SIZE, "200")).await?;
+        assert_eq!(config_func_options(&ctx).map(|(size, _)| size), Some(200));
+        handle_sql_config(&ctx, &reset_plan(BATCH_SIZE)).await?;
+        assert_eq!(config_func_options(&ctx).map(|(size, _)| size), Some(100));
+        Ok(())
+    }
+
+    /// Setting the session time zone rebuilds the scalar functions that depend on the session
+    /// options, as DataFusion's SET does, so that they see the new DataFusion time zone.
+    #[test]
+    fn test_set_of_the_session_time_zone_updates_config_dependent_functions() -> SparkResult<()> {
+        let ctx = test_context(false)?;
+        register_config_func(&ctx);
+        handle_config_set(
+            &ctx,
+            vec![KeyValue {
+                key: SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE.to_string(),
+                value: Some("+05:00".to_string()),
+            }],
+        )?;
+        let time_zone = ctx
+            .state_ref()
+            .read()
+            .config_options()
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|zone| zone.as_str().to_string());
+        assert!(time_zone.is_some());
+        assert_eq!(
+            config_func_options(&ctx).map(|(_, zone)| zone),
+            Some(time_zone)
+        );
         Ok(())
     }
 
