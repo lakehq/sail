@@ -20,7 +20,7 @@ use sail_session::session_factory::{
     ServerSessionFactory, ServerSessionInfo, ServerSessionMutator, SessionFactory,
 };
 use sail_session::session_manager::{
-    ServerSessionFactoryFn, SessionManager, create_session_manager,
+    ServerSessionFactoryFn, SessionManager, create_session_manager_from_factory,
 };
 
 use crate::error::SparkResult;
@@ -146,14 +146,13 @@ pub async fn create_spark_session_manager_with_factory(
     system: &mut ActorSystem,
     session_factory_fn: ServerSessionFactoryFn,
 ) -> SparkResult<SessionManager> {
-    Ok(create_session_manager(
+    let session_factory = Box::new(SparkSessionFactory {
+        inner: session_factory_fn(config.clone(), runtime.clone()),
+    });
+    Ok(create_session_manager_from_factory(
         config.clone(),
         runtime,
-        move |config, runtime| -> Box<dyn SessionFactory<ServerSessionInfo>> {
-            Box::new(SparkSessionFactory {
-                inner: session_factory_fn(config, runtime),
-            })
-        },
+        session_factory,
         Duration::from_secs(config.spark.session_timeout_secs),
         system,
     )
