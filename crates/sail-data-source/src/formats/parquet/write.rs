@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::datasource::file_format::parquet::ParquetFormat;
+use datafusion::datasource::file_format::parquet::{ParquetFormat, ParquetSink};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::{DataFusionError, GetExt, Result};
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_format::FileFormat;
+use datafusion_datasource::sink::DataSinkExec;
 
 use crate::listing::source::{ListingSinkInput, WriteFormat};
 use crate::options::r#gen::ParquetWriteOptions;
@@ -32,8 +33,25 @@ impl WriteFormat for ParquetWriteFormat {
             .clone()
             .into_table_options()
             .map_err(DataFusionError::from)?;
-        let format = ParquetFormat::default().with_options(options);
         input.sink.file_extension = self.file_extension()?;
+        // DataFusion 56.0.0 records an Arrow field index as the Parquet `sorting_columns`
+        // index, which points at the wrong leaf column once a field is nested. Leave the
+        // sorting columns out for such a schema, but keep the ordering requirement.
+        if input
+            .sink
+            .output_schema()
+            .fields()
+            .iter()
+            .any(|field| field.data_type().is_nested())
+        {
+            let sink = Arc::new(ParquetSink::new(input.sink, options));
+            return Ok(Arc::new(DataSinkExec::new(
+                input.input,
+                sink,
+                input.sort_order,
+            )));
+        }
+        let format = ParquetFormat::default().with_options(options);
         format
             .create_writer_physical_plan(input.input, ctx, input.sink, input.sort_order)
             .await
