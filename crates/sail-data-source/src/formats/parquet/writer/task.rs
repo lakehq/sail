@@ -19,6 +19,7 @@ use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
 use futures::{FutureExt, Stream, StreamExt};
 use object_store::path::Path;
 use sail_common_datafusion::data_type::contains_dictionary;
+use sail_common_datafusion::extension::TaskCommitMessages;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -28,7 +29,7 @@ use crate::formats::parquet::writer::partition::{PartitionRouter, PartitionedWri
 use crate::formats::parquet::writer::resources::{EncodeBudget, EncodeResources};
 use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
 use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
-use crate::listing::commit::{WriteCancellation, manifest_batch, panic_message};
+use crate::listing::commit::{commit_message, count_batch, panic_message};
 use crate::listing::part_file::part_file_name;
 use crate::listing::staging::{Publisher, StagedFile};
 
@@ -47,8 +48,6 @@ pub struct ParquetWriteTask {
     pub write_id: Uuid,
     /// The index of the writer partition of the task.
     pub partition: usize,
-    /// The number of writer partitions.
-    pub partitions: usize,
     /// The file name suffix such as `.zstd.parquet`.
     pub file_suffix: String,
     /// The columns whose values determine the directory of each row.
@@ -110,24 +109,23 @@ impl ParquetWriteMetrics {
 
 /// The files that a writer task has staged and not reported.
 ///
-/// The task owns these files until its manifest is taken. It removes them
-/// when it fails or is canceled before that. None of the files is visible
-/// to the readers of the table in either case. The files stay in the object
-/// store as staged files when the process is stopped, or when the manifest
-/// was taken and no commit of the write receives it.
+/// The task owns these files until it has added its commit message.
+/// It removes them when it fails or is canceled before that. None of the files
+/// is visible to the readers of the table in either case. The files stay in
+/// the object store as staged files when the process is stopped.
 struct TaskFiles {
     publisher: Publisher,
     table_path: Path,
     write_id: Uuid,
     state: Mutex<TaskFilesState>,
-    /// Canceled when the task has ended without returning its manifest.
+    /// Canceled when the task has ended without adding its commit message.
     abandoned: CancellationToken,
 }
 
 #[derive(Default)]
 struct TaskFilesState {
     staged: Vec<StagedFile>,
-    /// Whether the task has ended without returning its manifest.
+    /// Whether the task has ended without adding its commit message.
     abandoned: bool,
 }
 
@@ -186,8 +184,8 @@ impl TaskFiles {
         })
     }
 
-    /// The manifest of the task was taken, so the commit of the write owns
-    /// the files from here on.
+    /// The commit message of the task is added, so the commit of the write
+    /// owns the files from here on.
     fn release(&self) {
         self.state().staged.clear();
     }
@@ -594,18 +592,16 @@ where
 
 /// Writes one input partition.
 ///
-/// The stream has a single item, which is the manifest of the task.
-/// The task has staged the files of the manifest, and none of them is visible
-/// to the readers of the table. The commit of the write owns the files once
-/// the stream is read to its end after the manifest, which shows that
-/// the manifest was taken. If the task fails, or if the stream is dropped
-/// before that, the task removes what it has staged. The task also fails
-/// when the commit of the write runs in the same process and cancels the write.
+/// The stream has a single item, which is the number of rows written.
+/// The task has staged the files, and none of them is visible to the readers
+/// of the table. Before the item is returned, the task adds its commit
+/// message, which lists the files, to the [`TaskCommitMessages`] of its task
+/// context, and the commit of the write owns the files from then on.
+/// If the task fails, if the stream is dropped before that, or if the message
+/// is refused since the task has been ended, the task removes what it has
+/// staged.
 ///
-/// A panic of the task or of its input is returned as an error. The commit
-/// of a write reads the manifests of all writer tasks to the end of its input
-/// after an error, which it cannot do after a panic of its input, and
-/// the files of a manifest that was taken and not read stay staged for good.
+/// A panic of the task or of its input is returned as an error.
 pub fn write_partition(
     task: ParquetWriteTask,
     input: SendableRecordBatchStream,
@@ -621,7 +617,6 @@ pub fn write_partition(
                 ParquetWriteMetrics,
             )>,
         ),
-        Written(AbandonGuard),
         Ended,
     }
 
@@ -636,37 +631,36 @@ pub fn write_partition(
                     task.write_id,
                 ));
                 let guard = AbandonGuard(Arc::clone(&files));
-                let canceled = WriteCancellation::of(&task.context);
-                // The other writer tasks of the write are read to their end
-                // after an error of this task, and not after a panic.
+                let write_id = task.write_id;
+                let messages = TaskCommitMessages::of(&task.context);
                 let written =
                     AssertUnwindSafe(write_files(task, files, input, reservation, metrics))
                         .catch_unwind()
-                        .map(|written| match written {
-                            Ok(written) => written,
-                            Err(panic) => internal_err!(
+                        .await
+                        .unwrap_or_else(|panic| {
+                            internal_err!(
                                 "a writer task of the write has panicked: {}",
                                 panic_message(panic.as_ref())
-                            ),
+                            )
                         });
-                let written = match canceled {
-                    // The commit of the write runs in this process and stops the task.
-                    Some(canceled) => tokio::select! {
-                        biased;
-                        () = canceled.canceled() => exec_err!("the write is canceled"),
-                        written = written => written,
-                    },
-                    None => written.await,
-                };
-                match written {
-                    Ok(manifest) => Some((Ok(manifest), State::Written(guard))),
-                    Err(e) => Some((Err(e), State::Ended)),
-                }
-            }
-            State::Written(guard) => {
-                // The reader has taken the manifest and asked for more.
-                guard.0.release();
-                None
+                // The commit of the write owns the files once it has the commit
+                // message of the task. The task removes them in any other case.
+                let reported = written.and_then(|written| {
+                    let Some(messages) = messages else {
+                        return internal_err!(
+                            "a writer task is executed without the commit of its write"
+                        );
+                    };
+                    let count = written.iter().map(|file| file.num_rows).sum();
+                    match messages.add(commit_message(write_id, &written)?) {
+                        Ok(()) => {
+                            guard.0.release();
+                            count_batch(count)
+                        }
+                        Err(_) => exec_err!("the write is canceled"),
+                    }
+                });
+                Some((reported, State::Ended))
             }
             State::Ended => None,
         }
@@ -691,16 +685,15 @@ async fn write_rows(
     Ok(())
 }
 
-/// Writes the files of one input partition and returns the manifest of the task.
+/// Writes the files of one input partition and returns the staged files.
 async fn write_files(
     task: ParquetWriteTask,
     files: Arc<TaskFiles>,
     mut input: SendableRecordBatchStream,
     reservation: MemoryReservation,
     metrics: ParquetWriteMetrics,
-) -> Result<RecordBatch> {
+) -> Result<Vec<StagedFile>> {
     let partition = task.partition;
-    let partitions = task.partitions;
     let input_schema = input.schema();
     let (mut output, schema) = if task.partition_columns.is_empty() {
         let output = DirectoryWriter::new(task.table_path.clone());
@@ -823,5 +816,5 @@ async fn write_files(
     for file in &written {
         metrics.record(file);
     }
-    manifest_batch(partition, partitions, &written)
+    Ok(written)
 }

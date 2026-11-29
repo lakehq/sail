@@ -5,7 +5,7 @@
 //!
 //! A writer task never creates an object that a reader of the table can see.
 //! It uploads each file in one of two ways, and reports how the file is
-//! published in its manifest.
+//! published in its commit message.
 //!
 //!   1. **Rename.** The file is written to a hidden name in the table
 //!      directory, and the commit renames it to its location. This is used for
@@ -27,21 +27,20 @@
 //! the requests of a direct write and the rename.
 //!
 //! Each staged file has one owner that removes it when it is not published.
-//! A writer task owns what it has staged until its manifest is taken, and it
-//! removes that when it fails or is canceled. The commit owns the files of
-//! every manifest that reaches its input, also when the commit is canceled,
-//! since it reads its input to the end in a task of its own. In a job whose
-//! tasks can be attempted again, the commit hands the files that it has
-//! received to the job, which publishes them when it has succeeded and
-//! removes them otherwise. The remaining
-//! cases leave objects behind that no reader can see: a process that is
-//! killed, a writer task that the driver has given up on and that completes
-//! later, and a manifest that never reaches a commit after its writer task
-//! has handed it over, which happens when the commit of the write is not
-//! started, or when the output of the writer task is discarded before
-//! the commit has asked for it. These are objects with the name
-//! `_staged-<write id>-<random id>` in the table directory, or multipart
-//! uploads that are not completed. Nothing lists and removes them. An object store
+//! A writer task owns what it has staged until it has given its commit
+//! message to whoever runs the task, and it removes that when it fails or is
+//! canceled before. From then on the files belong to the commit of the write,
+//! which publishes the files of the task attempts that count when the job of
+//! the write has succeeded, and which removes the files of all other commit
+//! messages. When the job has ended, the commit also lists the table directory
+//! and deletes the objects with the name `_staged-<write id>-<random id>`
+//! that are left, which are of the writer tasks whose process was killed.
+//!
+//! Two cases leave something behind that no reader can see. If the process
+//! that runs the job is killed, the staged objects of the write stay in
+//! the table directory. If any process is killed while it uploads a file with
+//! a multipart upload, the upload is not completed, and nothing lists and
+//! removes it. An object store
 //! keeps the parts of such an upload and charges for them until the upload
 //! is aborted, and it has no listing of them that is available here. The
 //! bucket therefore needs a lifecycle rule that aborts incomplete multipart
@@ -80,6 +79,7 @@ use object_store::{
     WriteMultipart,
 };
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -98,6 +98,19 @@ pub(crate) fn is_staged_name(name: &str) -> bool {
         .starts_with(STAGED_NAME_PREFIX)
 }
 
+/// The start of the names of the objects that the write stages.
+fn staged_name_prefix(write_id: &Uuid) -> String {
+    format!("{STAGED_NAME_PREFIX}{}-", write_id.as_hyphenated())
+}
+
+/// Returns whether the name is the name of an object that the write has
+/// staged, in the sense of [`is_staged_name`].
+pub(crate) fn is_staged_name_of_write(name: &str, write_id: &Uuid) -> bool {
+    name.strip_prefix('.')
+        .unwrap_or(name)
+        .starts_with(&staged_name_prefix(write_id))
+}
+
 /// The number of files that are published or removed at the same time.
 ///
 /// A file is published with one small request, and the commit publishes
@@ -113,11 +126,29 @@ pub(crate) fn is_staged_name(name: &str) -> bool {
 /// any number from 8 to 512.
 pub(crate) const PUBLISH_CONCURRENCY: usize = 64;
 
+/// The paths of the staged files in a commit message are strings.
+mod path_string {
+    use object_store::path::Path;
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(path.as_ref())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Path, D::Error> {
+        Path::parse(String::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
 /// How a file that a writer task has uploaded becomes visible.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Publish {
     /// The file is an object at a hidden location, which is renamed.
-    Rename { staged: Path },
+    Rename {
+        #[serde(with = "path_string")]
+        staged: Path,
+    },
     /// The parts of the file are uploaded, and the upload is completed.
     Multipart {
         upload_id: String,
@@ -127,9 +158,10 @@ pub enum Publish {
 }
 
 /// A file that a writer task has uploaded and that no reader can see yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedFile {
     /// The location that the file has when it is published.
+    #[serde(with = "path_string")]
     pub location: Path,
     pub size: u64,
     pub num_rows: u64,
@@ -202,8 +234,8 @@ impl Publisher {
                 // The name is unique to the file, so that no attempt of
                 // a writer task writes to the object of another attempt.
                 let name = format!(
-                    "{STAGED_NAME_PREFIX}{}-{}",
-                    write_id.as_hyphenated(),
+                    "{}{}",
+                    staged_name_prefix(write_id),
                     Uuid::new_v4().as_hyphenated()
                 );
                 let staged = table_path.clone().join(name);

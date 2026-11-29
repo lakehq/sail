@@ -11,6 +11,7 @@ use log::{debug, error, info, warn};
 use sail_celeborn::lifecycle::{LifecycleManagerActor, LocalLifecycleManager};
 use sail_common::actor::{ActorAction, ActorContext, ActorHandle};
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::extension::TaskCommitMessage;
 use sail_physical_plan::range_split::range_split_from_batches;
 use sail_python_udf::error::PyErrExtractor;
 use tokio::sync::oneshot;
@@ -232,7 +233,14 @@ impl DriverActor {
         ctx: &mut ActorContext<Self>,
         job_id: JobId,
         outcome: JobOutputOutcome,
+        committed: oneshot::Sender<datafusion::common::Result<()>>,
     ) -> ActorAction {
+        // The job has ended for its commits from here on, so the commit
+        // messages that arrive later are aborted.
+        let commits = self.job_scheduler.end_job_commits(job_id, outcome);
+        ctx.spawn(async move {
+            let _ = committed.send(commits.await);
+        });
         self.clean_up_job(ctx, job_id, outcome);
         self.run_tasks(ctx);
         self.reconcile_worker_demands(ctx);
@@ -246,6 +254,7 @@ impl DriverActor {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        commit_messages: Vec<TaskCommitMessage>,
         sequence: Option<u64>,
     ) -> ActorAction {
         if let Some(sequence) = sequence {
@@ -255,10 +264,18 @@ impl DriverActor {
                 .is_some_and(|s| sequence <= *s)
             {
                 // The task status update is outdated, so we skip the remaining logic.
+                // Its commit messages are those of the update that was handled.
                 warn!("{} sequence {sequence} is stale", TaskKeyDisplay(&key));
                 return ActorAction::Continue;
             }
             self.task_sequences.insert(key.clone(), sequence);
+        }
+        // The commit messages are recorded before the status can end the job.
+        if let Some(abort) = self
+            .job_scheduler
+            .add_commit_messages(&key, commit_messages)
+        {
+            ctx.spawn(abort);
         }
         match status {
             TaskStatus::Running => {
@@ -353,6 +370,7 @@ impl DriverActor {
                     status: TaskStatus::Failed,
                     message: Some(message),
                     cause: Some(cause),
+                    commit_messages: vec![],
                     sequence: None,
                 })
             }
@@ -441,6 +459,7 @@ impl DriverActor {
                             status: TaskStatus::Failed,
                             message: Some(e.to_string()),
                             cause: Some(CommonErrorCause::new::<PyErrExtractor>(&e)),
+                            commit_messages: vec![],
                             sequence: None,
                         });
                     }
@@ -691,6 +710,7 @@ impl DriverActor {
                         status: TaskStatus::Failed,
                         message: Some("task region not found".into()),
                         cause: None,
+                        commit_messages: vec![],
                         sequence: None,
                     });
                     continue;
@@ -731,6 +751,7 @@ impl DriverActor {
                             status: TaskStatus::Failed,
                             message: Some(message.clone()),
                             cause: Some(cause.clone()),
+                            commit_messages: vec![],
                             sequence: None,
                         });
                     }
@@ -787,6 +808,7 @@ impl DriverActor {
                                     status: TaskStatus::Failed,
                                     message: Some(error.to_string()),
                                     cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
+                                    commit_messages: vec![],
                                     sequence: None,
                                 })
                                 .await;
@@ -847,5 +869,292 @@ impl DriverActor {
             ctx.send_with_delay(DriverMessage::RetryWorkerDemand { request }, request.delay);
         }
         self.reconcile_worker_demands(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::execution::SendableRecordBatchStream;
+    use sail_common::actor::{Actor, ActorContext, ActorSystem};
+    use sail_common_datafusion::extension::TaskCommitMessage;
+    use tokio::sync::oneshot::error::TryRecvError;
+    use tokio::sync::{Semaphore, oneshot};
+
+    use crate::driver::job_scheduler::commit_tests::{
+        CommitCalls, RecordingCommit, TASKS, TestError, abort, accept_job, commit, driver_options,
+        job_status, message, settle,
+    };
+    use crate::driver::output::JobOutputOutcome;
+    use crate::driver::{DriverActor, TaskStatus};
+    use crate::id::{JobId, TaskKey};
+
+    /// A driver with a job of two stages with two partitions each, whose
+    /// tasks are not run, so that the test decides what they report.
+    struct Driver {
+        actor: DriverActor,
+        ctx: ActorContext<DriverActor>,
+        job_id: JobId,
+        calls: CommitCalls,
+        _output: SendableRecordBatchStream,
+        _system: ActorSystem,
+    }
+
+    impl Driver {
+        /// Accepts a job with one commit, whose identifier is 1.
+        fn try_new(
+            name: &str,
+            commit: impl FnOnce(RecordingCommit) -> RecordingCommit,
+        ) -> Result<Self, TestError> {
+            let calls = CommitCalls::default();
+            let mut system = ActorSystem::new();
+            // The messages that the driver sends to itself go to another driver,
+            // which does not have the job, so that the test decides their order.
+            let other = system.spawn::<DriverActor>(driver_options(name, 4)?);
+            let mut ctx = ActorContext::new(&other);
+            let mut actor = DriverActor::new(driver_options(name, 4)?);
+            let commits = vec![commit(RecordingCommit::new(1, &calls))];
+            let (job_id, output) = accept_job(&mut actor.job_scheduler, &mut ctx, commits)?;
+            actor.refresh_job(&mut ctx, job_id);
+            actor.run_tasks(&mut ctx);
+            Ok(Self {
+                actor,
+                ctx,
+                job_id,
+                calls,
+                _output: output,
+                _system: system,
+            })
+        }
+
+        /// Handles the status of a task attempt that a worker reports.
+        fn report(
+            &mut self,
+            (stage, partition, attempt): (usize, usize, usize),
+            status: TaskStatus,
+            messages: Vec<TaskCommitMessage>,
+            sequence: u64,
+        ) {
+            let key = TaskKey {
+                job_id: self.job_id,
+                stage,
+                partition,
+                attempt,
+            };
+            let _ = self.actor.handle_update_task(
+                &mut self.ctx,
+                key,
+                status,
+                None,
+                None,
+                messages,
+                Some(sequence),
+            );
+        }
+
+        /// Every task attempt succeeds with one message, whose payload names
+        /// the task attempt. Each report is delivered as many times as told,
+        /// with the sequence of the task. Returns the payloads.
+        fn succeed_all(&mut self, attempt: usize, deliveries: usize) -> Vec<String> {
+            let mut payloads = vec![];
+            for (sequence, (stage, partition)) in TASKS.into_iter().enumerate() {
+                let payload = format!("s{stage}p{partition}a{attempt}");
+                for _ in 0..deliveries {
+                    self.report(
+                        (stage, partition, attempt),
+                        TaskStatus::Succeeded,
+                        vec![message(1, &payload)],
+                        10 + sequence as u64,
+                    );
+                }
+                payloads.push(payload);
+            }
+            payloads
+        }
+
+        /// Handles the end of the output of the job. Returns the receiver
+        /// of the result of the commits.
+        fn end(
+            &mut self,
+            outcome: JobOutputOutcome,
+        ) -> oneshot::Receiver<datafusion::common::Result<()>> {
+            let (committed, result) = oneshot::channel();
+            let _ = self
+                .actor
+                .handle_clean_up_job(&mut self.ctx, self.job_id, outcome, committed);
+            result
+        }
+
+        fn status(&self) -> &'static str {
+            job_status(&self.actor.job_scheduler, self.job_id)
+        }
+    }
+
+    fn strs(payloads: &[String]) -> Vec<&str> {
+        payloads.iter().map(String::as_str).collect()
+    }
+
+    /// A worker sends a report again, with the same sequence, when it has not
+    /// seen the response of the driver. The messages of the report are not
+    /// recorded again and not aborted, since the first delivery has given them
+    /// to the commits of the job.
+    #[tokio::test]
+    async fn task_report_that_is_delivered_twice_is_recorded_once() -> Result<(), TestError> {
+        let mut driver = Driver::try_new("commit-duplicate-report", |commit| commit)?;
+        // An attempt fails, and every task gets a second attempt.
+        for _ in 0..2 {
+            driver.report((0, 0, 0), TaskStatus::Failed, vec![message(1, "s0p0a0")], 1);
+        }
+        let last = driver.succeed_all(1, 2);
+        assert_eq!(driver.status(), "DRAINING");
+        settle().await;
+        assert_eq!(driver.calls.take(), vec![]);
+
+        driver.end(JobOutputOutcome::Completed).await??;
+        assert_eq!(driver.status(), "SUCCEEDED");
+        assert_eq!(
+            driver.calls.take(),
+            vec![abort(1, &["s0p0a0"], false), commit(1, &strs(&last))]
+        );
+
+        // The reports are delivered again when the job has ended. The files
+        // of the last attempts are committed, so nothing aborts them.
+        driver.succeed_all(1, 1);
+        driver.report((0, 0, 0), TaskStatus::Failed, vec![message(1, "s0p0a0")], 1);
+        settle().await;
+        assert_eq!(driver.calls.take(), vec![]);
+
+        // A report that the driver has not handled before is aborted once.
+        for _ in 0..2 {
+            driver.report(
+                (1, 0, 0),
+                TaskStatus::Canceled,
+                vec![message(1, "s1p0a0")],
+                2,
+            );
+        }
+        settle().await;
+        assert_eq!(driver.calls.take(), vec![abort(1, &["s1p0a0"], false)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn end_of_a_job_reports_the_result_of_its_commit_when_the_commit_has_ended()
+    -> Result<(), TestError> {
+        for error in [None, Some("commit failure")] {
+            let gate = Arc::new(Semaphore::new(0));
+            let mut driver = Driver::try_new("commit-result", |commit| {
+                let commit = commit.with_gate(&gate);
+                match error {
+                    Some(error) => commit.with_error(error),
+                    None => commit,
+                }
+            })?;
+            let last = driver.succeed_all(0, 1);
+            let mut result = driver.end(JobOutputOutcome::Completed);
+            // The commit runs, and nothing is reported before it has ended.
+            settle().await;
+            assert_eq!(
+                driver.calls.take(),
+                vec![abort(1, &[], false), commit(1, &strs(&last))]
+            );
+            assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
+            gate.add_permits(1);
+            let result = result.await?;
+            match error {
+                Some(error) => assert!(
+                    matches!(&result, Err(e) if e.to_string().contains(error)),
+                    "{result:?}"
+                ),
+                None => assert!(result.is_ok(), "{result:?}"),
+            }
+            settle().await;
+            assert_eq!(driver.calls.take(), vec![]);
+        }
+        Ok(())
+    }
+
+    /// The client cancels the job while the last task succeeds.
+    #[tokio::test]
+    async fn job_that_is_canceled_while_its_tasks_succeed_commits_nothing() -> Result<(), TestError>
+    {
+        // The job ends before the report of the last task.
+        let mut driver = Driver::try_new("commit-cancel-race", |commit| commit)?;
+        for (sequence, task) in [(0, 0, 0), (0, 1, 0), (1, 0, 0)].into_iter().enumerate() {
+            let payload = format!("task{sequence}");
+            driver.report(
+                task,
+                TaskStatus::Succeeded,
+                vec![message(1, &payload)],
+                sequence as u64,
+            );
+        }
+        assert_eq!(driver.status(), "RUNNING");
+        driver.end(JobOutputOutcome::Canceled).await??;
+        assert_eq!(driver.status(), "CANCELED");
+        assert_eq!(
+            driver.calls.take(),
+            vec![abort(1, &["task0", "task1", "task2"], true)]
+        );
+        driver.report(
+            (1, 1, 0),
+            TaskStatus::Succeeded,
+            vec![message(1, "task3")],
+            3,
+        );
+        settle().await;
+        assert_eq!(driver.calls.take(), vec![abort(1, &["task3"], false)]);
+        assert_eq!(driver.status(), "CANCELED");
+
+        // The job ends after the report of the last task.
+        for outcome in [JobOutputOutcome::Canceled, JobOutputOutcome::Failed] {
+            let mut driver = Driver::try_new("commit-cancel-race", |commit| commit)?;
+            let last = driver.succeed_all(0, 1);
+            assert_eq!(driver.status(), "DRAINING");
+            driver.end(outcome).await??;
+            assert_eq!(driver.calls.take(), vec![abort(1, &strs(&last), true)]);
+        }
+        Ok(())
+    }
+
+    /// Every task has succeeded and the driver has ended the job. The driver
+    /// then stops before the work that it has spawned is polled. The commit
+    /// runs in a task of its own, so the messages are still committed.
+    #[tokio::test]
+    async fn driver_that_stops_after_the_job_has_ended_still_commits_the_messages()
+    -> Result<(), TestError> {
+        let mut driver = Driver::try_new("commit-stop-before-commit", |commit| commit)?;
+        let last = driver.succeed_all(0, 1);
+        let result = driver.end(JobOutputOutcome::Completed);
+        // The driver stops: `ActorRunner` drops the context of the actor, and
+        // the actor stops its scheduler.
+        let Driver {
+            mut actor,
+            ctx,
+            calls,
+            ..
+        } = driver;
+        drop(ctx);
+        actor.job_scheduler.stop();
+        settle().await;
+        // Nothing is left to receive the result of the commit.
+        assert!(result.await.is_err());
+        let calls = calls.take();
+        let handled = |payload: &String| {
+            calls.iter().any(|call| match call {
+                crate::driver::job_scheduler::commit_tests::CommitCall::Commit {
+                    payloads, ..
+                }
+                | crate::driver::job_scheduler::commit_tests::CommitCall::Abort {
+                    payloads, ..
+                } => payloads.contains(payload),
+            })
+        };
+        assert!(
+            last.iter().all(handled),
+            "messages {last:?} are neither committed nor aborted: {calls:?}"
+        );
+        Ok(())
     }
 }

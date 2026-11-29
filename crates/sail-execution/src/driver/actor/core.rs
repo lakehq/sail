@@ -169,16 +169,21 @@ impl Actor for DriverActor {
                 context,
                 result,
             } => self.handle_execute_job(ctx, plan, context, result),
-            DriverMessage::CleanUpJob { job_id, outcome } => {
-                self.handle_clean_up_job(ctx, job_id, outcome)
-            }
+            DriverMessage::CleanUpJob {
+                job_id,
+                outcome,
+                committed,
+            } => self.handle_clean_up_job(ctx, job_id, outcome, committed),
             DriverMessage::UpdateTask {
                 key,
                 status,
                 message,
                 cause,
+                commit_messages,
                 sequence,
-            } => self.handle_update_task(ctx, key, status, message, cause, sequence),
+            } => {
+                self.handle_update_task(ctx, key, status, message, cause, commit_messages, sequence)
+            }
             DriverMessage::ProbePendingTask { key } => self.handle_probe_pending_task(ctx, key),
             DriverMessage::RangeSplitPointsRead {
                 job_id,

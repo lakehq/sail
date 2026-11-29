@@ -12,6 +12,7 @@ use sail_celeborn::lifecycle::LifecycleManagerActor;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::extension::TaskCommitMessage;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -65,12 +66,17 @@ pub enum DriverMessage {
     CleanUpJob {
         job_id: JobId,
         outcome: JobOutputOutcome,
+        /// Receives the result of the commits of the job, which are run when
+        /// the job has succeeded, and which are aborted otherwise.
+        committed: oneshot::Sender<datafusion::common::Result<()>>,
     },
     UpdateTask {
         key: TaskKey,
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        /// What the task attempt tells the commits of its job, when it has ended.
+        commit_messages: Vec<TaskCommitMessage>,
         /// The sequence number from the worker,
         /// or [None] if it is a forced update within the driver.
         sequence: Option<u64>,
@@ -226,6 +232,7 @@ impl SpanAssociation for DriverMessage {
                 status,
                 message,
                 cause,
+                commit_messages: _,
                 sequence: _,
             } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));

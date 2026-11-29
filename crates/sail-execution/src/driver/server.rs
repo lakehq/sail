@@ -5,8 +5,10 @@ use std::sync::Arc;
 use log::debug;
 use opentelemetry_proto::tonic::metrics::v1::ResourceMetrics;
 use prost::Message;
+use sail_common_datafusion::extension::TaskCommitMessage;
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
+use uuid::Uuid;
 
 use crate::driver::r#gen::driver_service_server::DriverService;
 use crate::driver::r#gen::{
@@ -15,7 +17,7 @@ use crate::driver::r#gen::{
     ReportWorkerHeartbeatResponse, ReportWorkerKnownPeersRequest, ReportWorkerKnownPeersResponse,
 };
 use crate::driver::{DriverMessage, DriverRegistryAccessor, r#gen};
-use crate::error::ExecutionError;
+use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{DriverId, TaskKey, WorkerId};
 
 pub struct DriverServer {
@@ -129,6 +131,7 @@ impl DriverService for DriverServer {
             status,
             message,
             cause,
+            commit_messages,
             sequence,
         } = request;
         let status = r#gen::TaskStatus::try_from(status).map_err(ExecutionError::from)?;
@@ -136,6 +139,17 @@ impl DriverService for DriverServer {
             .map(|x| serde_json::from_str(&x))
             .transpose()
             .map_err(ExecutionError::from)?;
+        let commit_messages = commit_messages
+            .into_iter()
+            .map(|x| {
+                Ok(TaskCommitMessage {
+                    commit: Uuid::from_slice(&x.commit).map_err(|e| {
+                        ExecutionError::InvalidArgument(format!("invalid commit: {e}"))
+                    })?,
+                    payload: x.payload,
+                })
+            })
+            .collect::<ExecutionResult<Vec<_>>>()?;
         let message = DriverMessage::UpdateTask {
             key: TaskKey {
                 job_id: job_id.into(),
@@ -146,6 +160,7 @@ impl DriverService for DriverServer {
             status: status.into(),
             message,
             cause,
+            commit_messages,
             sequence: Some(sequence),
         };
         self.registry

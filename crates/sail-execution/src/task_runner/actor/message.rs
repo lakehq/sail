@@ -7,6 +7,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::execution::TaskContext;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::extension::TaskCommitMessage;
 use tokio::sync::oneshot;
 
 use crate::driver::TaskStatus;
@@ -35,6 +36,8 @@ pub enum TaskRunnerMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        /// What the task attempt tells the commits of its job, when it has ended.
+        commit_messages: Vec<TaskCommitMessage>,
     },
     ProbePendingLocalStream {
         key: TaskStreamKey,
@@ -170,6 +173,7 @@ impl SpanAssociation for TaskRunnerMessage {
                 status,
                 message,
                 cause,
+                commit_messages: _,
             } => {
                 properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
                 properties.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));

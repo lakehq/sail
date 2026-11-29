@@ -4,15 +4,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Utc;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
+use futures::future::BoxFuture;
+use futures::{FutureExt, future};
 use indexmap::{IndexMap, IndexSet};
 use log::{debug, warn};
 use sail_common::actor::ActorContext;
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::extension::TaskCommitMessage;
+use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
@@ -58,6 +63,15 @@ impl JobScheduler {
             "job {job_id} execution plan\n{}",
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
+        // The commits of the job are known before any of its tasks runs, so
+        // that the work of every task can be removed when the job fails.
+        let mut commits = vec![];
+        plan.apply(|node| {
+            if let Some(commit) = node.downcast_ref::<FileWriteCommitExec>() {
+                commits.push(commit.job_commit(&context)?);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
         let graph = JobGraph::try_new(
             plan,
             crate::job_graph::JobGraphOptions {
@@ -68,7 +82,8 @@ impl JobScheduler {
 
         let (output, stream) =
             build_job_output(ctx, job_id, graph.schema().clone(), self.shutdown.clone());
-        let descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
+        let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
+        descriptor.commits.commits = commits;
         self.jobs.insert(job_id, descriptor);
 
         if let Some(job) = self.jobs.get(&job_id) {
@@ -98,6 +113,99 @@ impl JobScheduler {
         }
 
         Ok((job_id, stream))
+    }
+
+    /// Records the commit messages of a task attempt that has ended.
+    /// Returns the work that aborts the messages when the job has ended.
+    pub fn add_commit_messages(
+        &mut self,
+        key: &TaskKey,
+        messages: Vec<TaskCommitMessage>,
+    ) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
+        if messages.is_empty() {
+            return None;
+        }
+        let Some(job) = self.jobs.get_mut(&key.job_id) else {
+            warn!("{} not found for its commit messages", TaskKeyDisplay(key));
+            return None;
+        };
+        if job.commits.ended {
+            return Some(job.commits.abort(messages, false));
+        }
+        job.commits
+            .messages
+            .entry((key.stage, key.partition, key.attempt))
+            .or_default()
+            .extend(messages);
+        None
+    }
+
+    /// Ends the commits of a job, and returns the work that runs them when
+    /// the job has succeeded, or that aborts them otherwise.
+    ///
+    /// The commits are run with the messages of the last attempt of each task.
+    /// A job has succeeded when the last attempt of each of its tasks has
+    /// succeeded, and each attempt has read the last attempts of its inputs.
+    /// The messages of all other attempts are aborted.
+    pub fn end_job_commits(
+        &mut self,
+        job_id: JobId,
+        outcome: JobOutputOutcome,
+    ) -> BoxFuture<'static, datafusion::common::Result<()>> {
+        let Some(job) = self.jobs.get_mut(&job_id) else {
+            return future::ready(Ok(())).boxed();
+        };
+        if job.commits.ended || job.commits.commits.is_empty() {
+            job.commits.ended = true;
+            return future::ready(Ok(())).boxed();
+        }
+        job.commits.ended = true;
+        let succeeded =
+            outcome == JobOutputOutcome::Completed && matches!(job.state, JobState::Draining);
+        let mut committed = vec![];
+        let mut aborted = vec![];
+        for ((stage, partition, attempt), messages) in job.commits.messages.drain() {
+            let last = job
+                .stages
+                .get(stage)
+                .and_then(|stage| stage.tasks.get(partition))
+                .is_some_and(|task| task.attempts.len() == attempt + 1);
+            if succeeded && last {
+                committed.extend(messages);
+            } else {
+                aborted.extend(messages);
+            }
+        }
+        if succeeded {
+            let abort = job.commits.abort(aborted, false);
+            let commit = job.commits.commit(committed);
+            // The commits run in a task of their own from here on, so that
+            // they run to their end when the driver stops in the meantime.
+            let work = tokio::spawn(async move {
+                abort.await;
+                commit.await
+            });
+            async move {
+                work.await.unwrap_or_else(|e| {
+                    datafusion::common::exec_err!("the commits of the job have not ended: {e}")
+                })
+            }
+            .boxed()
+        } else {
+            let abort = job.commits.abort(aborted, true);
+            let completed = outcome == JobOutputOutcome::Completed;
+            async move {
+                abort.await;
+                if completed {
+                    datafusion::common::exec_err!(
+                        "the job is not committed: its output has ended before the job has succeeded"
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+            .boxed()
+        }
     }
 
     pub fn update_task(
@@ -827,6 +935,11 @@ impl JobScheduler {
         let session_id = self.options.session_id.clone();
         for (job_id, job) in self.jobs.iter_mut() {
             let job_id = u64::from(*job_id);
+            if !job.commits.ended {
+                job.commits.ended = true;
+                let messages = job.commits.messages.drain().flat_map(|(_, x)| x).collect();
+                drop(job.commits.abort(messages, true));
+            }
             if matches!(job.state, JobState::Running { .. } | JobState::Draining) {
                 job.state = JobState::Canceled;
                 event_reporter.report(SystemEvent::JobUpdated {

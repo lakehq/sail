@@ -70,6 +70,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use sail_common_datafusion::data_type::{
     contains_dictionary, map_dictionaries, without_dictionaries,
 };
+use sail_common_datafusion::extension::{TaskCommitMessages, task_context_with_extension};
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use uuid::Uuid;
@@ -83,8 +84,8 @@ use crate::formats::parquet::writer::schema::file_schema;
 use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
-use crate::listing::commit::{FileWriteCommitExec, manifest_files, manifest_schema};
-use crate::listing::staging::{Publisher, StagedUpload};
+use crate::listing::commit::{FileWriteCommitExec, count_batch, count_schema};
+use crate::listing::staging::{Publisher, StagedFile, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
 
 const WRITE_ID: Uuid = Uuid::from_u128(0x0f1e2d3c_4b5a_4978_8a9b_acbdcedfe0f1);
@@ -95,7 +96,6 @@ fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask 
         table_path: Path::from("table"),
         write_id: WRITE_ID,
         partition,
-        partitions: partition + 1,
         file_suffix: ".parquet".to_string(),
         partition_columns: vec![],
         options: TableParquetOptions::default(),
@@ -165,7 +165,7 @@ async fn run_task(
     task: ParquetWriteTask,
     schema: &SchemaRef,
     batches: Vec<RecordBatch>,
-) -> Result<RecordBatch> {
+) -> Result<Vec<StagedFile>> {
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     run_task_with_pool(task, schema, batches, &pool).await
 }
@@ -175,7 +175,7 @@ async fn run_task_with_pool(
     schema: &SchemaRef,
     batches: Vec<RecordBatch>,
     pool: &Arc<dyn MemoryPool>,
-) -> Result<RecordBatch> {
+) -> Result<Vec<StagedFile>> {
     // The memory pool of a task is the memory pool of its context.
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(pool))
@@ -185,21 +185,21 @@ async fn run_task_with_pool(
     let metrics = ExecutionPlanMetricsSet::new();
     let partition = task.partition;
     let publisher = task.publisher.clone();
-    let manifest = read_manifest(write_partition(
+    let files = read_files(task_stream(
         task,
         test_stream(schema, batches),
         reservation,
         ParquetWriteMetrics::new(&metrics, partition),
     ))
     .await?;
-    publish_manifest(&publisher, &manifest).await?;
-    Ok(manifest)
+    publish_files(&publisher, &files).await?;
+    Ok(files)
 }
 
-/// Publishes the files of the manifest of a writer task, as the commit of the write does.
-async fn publish_manifest(publisher: &Publisher, manifest: &RecordBatch) -> Result<()> {
-    for file in manifest_files(manifest)? {
-        publisher.publish(&file).await?;
+/// Publishes the staged files of a writer task, as the commit of the write does.
+async fn publish_files(publisher: &Publisher, files: &[StagedFile]) -> Result<()> {
+    for file in files {
+        publisher.publish(file).await?;
     }
     Ok(())
 }
@@ -238,14 +238,14 @@ async fn run_task_for_metric(
     let metrics = ExecutionPlanMetricsSet::new();
     let partition = task.partition;
     let publisher = task.publisher.clone();
-    let manifest = read_manifest(write_partition(
+    let files = read_files(task_stream(
         task,
         test_stream(schema, batches),
         reservation,
         ParquetWriteMetrics::new(&metrics, partition),
     ))
     .await?;
-    publish_manifest(&publisher, &manifest).await?;
+    publish_files(&publisher, &files).await?;
     metrics
         .clone_inner()
         .sum_by_name(metric)
@@ -253,43 +253,73 @@ async fn run_task_for_metric(
         .ok_or_else(|| internal_datafusion_err!("missing metric {metric}"))
 }
 
-/// Reads the stream of a writer task to its end and returns the manifest.
-async fn read_manifest(stream: impl Stream<Item = Result<RecordBatch>>) -> Result<RecordBatch> {
-    let mut manifests: Vec<_> = stream.try_collect().await?;
-    assert_eq!(manifests.len(), 1);
-    manifests
-        .pop()
-        .ok_or_else(|| internal_datafusion_err!("missing manifest"))
+/// The output of a writer task, and the commit messages that the task
+/// gives to whoever runs it.
+struct TaskStream {
+    stream: BoxStream<'static, Result<RecordBatch>>,
+    messages: Arc<TaskCommitMessages>,
 }
 
-/// A row of the manifest: partition, path, size, and number of rows.
-type ManifestRow = (u64, Option<String>, u64, u64);
+impl Stream for TaskStream {
+    type Item = Result<RecordBatch>;
 
-fn manifest_rows(manifest: &RecordBatch) -> Result<Vec<ManifestRow>> {
-    use datafusion_common::cast::{as_string_array, as_uint64_array};
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.stream.poll_next_unpin(cx)
+    }
+}
 
-    let partition = as_uint64_array(manifest.column(0))?;
-    let files = as_uint64_array(manifest.column(2))?;
-    let path = as_string_array(manifest.column(3))?;
-    let size = as_uint64_array(manifest.column(4))?;
-    let num_rows = as_uint64_array(manifest.column(5))?;
-    Ok((0..manifest.num_rows())
-        .map(|i| {
-            // Each row has the number of files of the manifest.
-            let rows = if path.is_valid(i) {
-                manifest.num_rows()
-            } else {
-                0
-            };
-            assert_eq!(files.value(i), rows as u64);
-            (
-                partition.value(i),
-                path.is_valid(i).then(|| path.value(i).to_string()),
-                size.value(i),
-                num_rows.value(i),
-            )
-        })
-        .collect())
+/// Executes a writer task as a job runner does, which gives the task
+/// a place for its commit message in its task context.
+fn task_stream(
+    mut task: ParquetWriteTask,
+    input: SendableRecordBatchStream,
+    reservation: MemoryReservation,
+    metrics: ParquetWriteMetrics,
+) -> TaskStream {
+    let messages = Arc::new(TaskCommitMessages::default());
+    task.context = task_context_with_extension(&task.context, Arc::clone(&messages));
+    TaskStream {
+        stream: write_partition(task, input, reservation, metrics).boxed(),
+        messages,
+    }
+}
+
+/// The staged files of the commit messages that a writer task has given.
+fn message_files(messages: &TaskCommitMessages) -> Result<Vec<StagedFile>> {
+    let messages = messages.end();
+    let [message] = messages.as_slice() else {
+        return Err(internal_datafusion_err!(
+            "expected one commit message but found {}",
+            messages.len()
+        ));
+    };
+    assert_eq!(message.commit, WRITE_ID);
+    serde_json::from_slice(&message.payload).map_err(|e| internal_datafusion_err!("{e}"))
+}
+
+/// Reads the output of a writer task to its end, and returns the staged files
+/// of its commit message.
+async fn read_files(output: TaskStream) -> Result<Vec<StagedFile>> {
+    let TaskStream { stream, messages } = output;
+    let batches: Vec<_> = stream.try_collect().await?;
+    let files = message_files(&messages)?;
+    // The output is one row with the number of rows of the files.
+    let count = files.iter().map(|file| file.num_rows).sum();
+    assert_eq!(batches, vec![count_batch(count)?]);
+    Ok(files)
+}
+
+/// A staged file: the location, size, and number of rows.
+type FileRow = (String, u64, u64);
+
+fn file_rows(files: &[StagedFile]) -> Vec<FileRow> {
+    files
+        .iter()
+        .map(|file| (file.location.to_string(), file.size, file.num_rows))
+        .collect()
 }
 
 async fn list_files(store: &dyn ObjectStore) -> Result<Vec<(String, u64)>> {
@@ -334,15 +364,12 @@ async fn check_one_file_per_stream(store: Arc<dyn ObjectStore>) -> Result<()> {
         int_batch(&schema, 0..0)?,
         int_batch(&schema, 10..25)?,
     ];
-    let manifest = run_task(test_task(Arc::clone(&store), 3), &schema, batches).await?;
+    let staged = run_task(test_task(Arc::clone(&store), 3), &schema, batches).await?;
     let files = list_files(store.as_ref()).await?;
     let name = file_name(3, 0, ".parquet");
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].0, name);
-    assert_eq!(
-        manifest_rows(&manifest)?,
-        vec![(3, Some(name.clone()), files[0].1, 25)]
-    );
+    assert_eq!(file_rows(&staged), vec![(name.clone(), files[0].1, 25)]);
     let (_, data) = read_parquet(read_bytes(store.as_ref(), &name).await?)?;
     assert_eq!(data, int_batch(&schema, 0..25)?);
     Ok(())
@@ -376,13 +403,10 @@ async fn test_upload_larger_than_buffer() -> Result<()> {
         int_batch(&schema, 0..5000)?,
         int_batch(&schema, 5000..10000)?,
     ];
-    let manifest = run_task(task, &schema, batches).await?;
+    let staged = run_task(task, &schema, batches).await?;
     let files = list_files(store.as_ref()).await?;
     let name = file_name(0, 0, ".parquet");
-    assert_eq!(
-        manifest_rows(&manifest)?,
-        vec![(0, Some(name.clone()), files[0].1, 10000)]
-    );
+    assert_eq!(file_rows(&staged), vec![(name.clone(), files[0].1, 10000)]);
     assert!(files[0].1 > 1024 * 10);
     let (_, data) = read_parquet(read_bytes(store.as_ref(), &name).await?)?;
     assert_eq!(data, int_batch(&schema, 0..10000)?);
@@ -401,7 +425,7 @@ async fn test_row_limit_starts_new_file() -> Result<()> {
         int_batch(&schema, 7..14)?,
         int_batch(&schema, 14..21)?,
     ];
-    let manifest = run_task(task, &schema, batches).await?;
+    let staged = run_task(task, &schema, batches).await?;
     let files = list_files(store.as_ref()).await?;
     let first = file_name(1, 0, ".parquet");
     let second = file_name(1, 1, ".parquet");
@@ -409,11 +433,11 @@ async fn test_row_limit_starts_new_file() -> Result<()> {
     // No file has more rows than the limit. The batch with which a file
     // reaches the limit is divided, and its other rows are in the next file.
     assert_eq!(
-        manifest_rows(&manifest)?,
+        file_rows(&staged),
         vec![
-            (1, Some(first.clone()), files[0].1, 10),
-            (1, Some(second.clone()), files[1].1, 10),
-            (1, Some(third.clone()), files[2].1, 1),
+            (first.clone(), files[0].1, 10),
+            (second.clone(), files[1].1, 10),
+            (third.clone(), files[2].1, 1),
         ]
     );
     let (metadata, data) = read_parquet(read_bytes(store.as_ref(), &first).await?)?;
@@ -446,17 +470,17 @@ async fn test_row_limit_divides_batches() -> Result<()> {
         let mut task = test_task(Arc::clone(&store), 0);
         task.max_records_per_file = limit;
         task.options.global.max_row_group_size = 100;
-        let manifest = manifest_rows(&run_task(task, &schema, batches.clone()).await?)?;
-        let rows: Vec<_> = manifest.iter().map(|x| x.3).collect();
+        let files = file_rows(&run_task(task, &schema, batches.clone()).await?);
+        let rows: Vec<_> = files.iter().map(|x| x.2).collect();
         assert_eq!(rows, expected, "limit {limit}");
         // The files have the rows in the order of the input,
         // and the files are in that order by their names.
         let mut start = 0;
-        for (counter, file) in manifest.iter().enumerate() {
+        for (counter, file) in files.iter().enumerate() {
             let name = file_name(0, counter, ".parquet");
-            assert_eq!(file.1.as_ref(), Some(&name));
+            assert_eq!(file.0, name);
             let (_, data) = read_parquet(read_bytes(store.as_ref(), &name).await?)?;
-            let end = start + file.3 as i64;
+            let end = start + file.2 as i64;
             assert_eq!(data, int_batch(&schema, start..end)?);
             start = end;
         }
@@ -467,8 +491,8 @@ async fn test_row_limit_divides_batches() -> Result<()> {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut task = test_task(Arc::clone(&store), 0);
     task.max_records_per_file = 1;
-    let manifest = run_task(task, &schema, vec![int_batch(&schema, 0..3)?]).await?;
-    let rows: Vec<_> = manifest_rows(&manifest)?.iter().map(|x| x.3).collect();
+    let staged = run_task(task, &schema, vec![int_batch(&schema, 0..3)?]).await?;
+    let rows: Vec<_> = file_rows(&staged).iter().map(|x| x.2).collect();
     assert_eq!(rows, vec![1, 1, 1]);
     Ok(())
 }
@@ -500,21 +524,21 @@ async fn test_file_size_limit_starts_new_file() -> Result<()> {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut task = new_task(&store);
         task.max_file_size = limit;
-        let manifest = manifest_rows(&run_task(task, &schema, batches.clone()).await?)?;
-        assert!(manifest.len() > 1, "{manifest:?}");
+        let files = file_rows(&run_task(task, &schema, batches.clone()).await?);
+        assert!(files.len() > 1, "{files:?}");
         let mut start = 0;
-        for (counter, file) in manifest.iter().enumerate() {
+        for (counter, file) in files.iter().enumerate() {
             let name = file_name(0, counter, ".parquet");
-            assert_eq!(file.1.as_ref(), Some(&name));
+            assert_eq!(file.0, name);
             // The row group at which a file ends depends on the row groups
             // that are in the file when the size is checked.
-            assert_eq!(file.3 % 1000, 0);
-            if counter + 1 < manifest.len() {
-                assert!(file.2 + 2 * row_group >= limit, "{chunking} {manifest:?}");
+            assert_eq!(file.2 % 1000, 0);
+            if counter + 1 < files.len() {
+                assert!(file.1 + 2 * row_group >= limit, "{chunking} {files:?}");
             }
-            assert!(file.2 <= limit + 2 * row_group, "{chunking} {manifest:?}");
+            assert!(file.1 <= limit + 2 * row_group, "{chunking} {files:?}");
             let (_, data) = read_parquet(read_bytes(store.as_ref(), &name).await?)?;
-            let end = start + file.3 as i64;
+            let end = start + file.2 as i64;
             assert_eq!(data, int_batch(&schema, start..end)?);
             start = end;
         }
@@ -530,11 +554,11 @@ async fn test_row_limit_at_end_of_input() -> Result<()> {
     let mut task = test_task(Arc::clone(&store), 0);
     task.max_records_per_file = 10;
     task.options.global.max_row_group_size = 5;
-    let manifest = run_task(task, &schema, vec![int_batch(&schema, 0..10)?]).await?;
+    let staged = run_task(task, &schema, vec![int_batch(&schema, 0..10)?]).await?;
     let files = list_files(store.as_ref()).await?;
     assert_eq!(
-        manifest_rows(&manifest)?,
-        vec![(0, Some(file_name(0, 0, ".parquet")), files[0].1, 10)]
+        file_rows(&staged),
+        vec![(file_name(0, 0, ".parquet"), files[0].1, 10)]
     );
     assert_eq!(files.len(), 1);
     Ok(())
@@ -548,13 +572,10 @@ async fn test_empty_first_partition_writes_schema_file() -> Result<()> {
         Field::new("b", DataType::Utf8, true),
     ]));
     for batches in [vec![], vec![RecordBatch::new_empty(Arc::clone(&schema))]] {
-        let manifest = run_task(test_task(Arc::clone(&store), 0), &schema, batches).await?;
+        let staged = run_task(test_task(Arc::clone(&store), 0), &schema, batches).await?;
         let files = list_files(store.as_ref()).await?;
         let name = file_name(0, 0, ".parquet");
-        assert_eq!(
-            manifest_rows(&manifest)?,
-            vec![(0, Some(name.clone()), files[0].1, 0)]
-        );
+        assert_eq!(file_rows(&staged), vec![(name.clone(), files[0].1, 0)]);
         let (metadata, data) = read_parquet(read_bytes(store.as_ref(), &name).await?)?;
         assert_eq!(metadata.file_metadata().num_rows(), 0);
         assert_eq!(data.num_rows(), 0);
@@ -568,8 +589,8 @@ async fn test_empty_other_partition_writes_no_file() -> Result<()> {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let schema = int_schema();
     for batches in [vec![], vec![int_batch(&schema, 0..0)?]] {
-        let manifest = run_task(test_task(Arc::clone(&store), 2), &schema, batches).await?;
-        assert_eq!(manifest_rows(&manifest)?, vec![(2, None, 0, 0)]);
+        let staged = run_task(test_task(Arc::clone(&store), 2), &schema, batches).await?;
+        assert_eq!(file_rows(&staged), vec![]);
         assert_eq!(list_files(store.as_ref()).await?, vec![]);
     }
     Ok(())
@@ -581,14 +602,11 @@ async fn test_suffix_in_file_name() -> Result<()> {
     let schema = int_schema();
     let mut task = test_task(Arc::clone(&store), 12);
     task.file_suffix = ".zstd.parquet".to_string();
-    let manifest = run_task(task, &schema, vec![int_batch(&schema, 0..3)?]).await?;
+    let staged = run_task(task, &schema, vec![int_batch(&schema, 0..3)?]).await?;
     let name = format!("table/part-00012-{WRITE_ID}-c000.zstd.parquet");
     let files = list_files(store.as_ref()).await?;
     assert_eq!(files[0].0, name);
-    assert_eq!(
-        manifest_rows(&manifest)?,
-        vec![(12, Some(name), files[0].1, 3)]
-    );
+    assert_eq!(file_rows(&staged), vec![(name, files[0].1, 3)]);
     Ok(())
 }
 
@@ -605,7 +623,7 @@ async fn test_failed_input_leaves_no_file() -> Result<()> {
     ));
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let metrics = ExecutionPlanMetricsSet::new();
-    let result = read_manifest(write_partition(
+    let result = read_files(task_stream(
         test_task(Arc::clone(&store), 0),
         input,
         MemoryConsumer::new("test").register(&pool),
@@ -715,14 +733,14 @@ async fn test_metrics() -> Result<()> {
     let metrics = ExecutionPlanMetricsSet::new();
     let task = test_task(Arc::clone(&store), 0);
     let publisher = task.publisher.clone();
-    let manifest = read_manifest(write_partition(
+    let staged = read_files(task_stream(
         task,
         test_stream(&schema, vec![int_batch(&schema, 0..3)?]),
         MemoryConsumer::new("test").register(&pool),
         ParquetWriteMetrics::new(&metrics, 0),
     ))
     .await?;
-    publish_manifest(&publisher, &manifest).await?;
+    publish_files(&publisher, &staged).await?;
     let files = list_files(store.as_ref()).await?;
     let metrics = metrics.clone_inner();
     let value = |name: &str| {
@@ -1182,16 +1200,11 @@ async fn test_arrow_types() -> Result<()> {
         }
         let expected = reference_file(&task_options, &batch);
         match (expected, actual) {
-            (Ok(expected), Ok(manifest)) => {
+            (Ok(expected), Ok(staged)) => {
                 let name = file_name(i, 0, ".parquet");
                 assert_eq!(
-                    manifest_rows(&manifest)?,
-                    vec![(
-                        i as u64,
-                        Some(name.clone()),
-                        expected.len() as u64,
-                        batch.num_rows() as u64
-                    )],
+                    file_rows(&staged),
+                    vec![(name.clone(), expected.len() as u64, batch.num_rows() as u64)],
                     "{data_type}"
                 );
                 let data = read_bytes(store.as_ref(), &name).await?;
@@ -1210,7 +1223,7 @@ async fn test_arrow_types() -> Result<()> {
                 return Err(internal_datafusion_err!(
                     "different outcomes for {data_type}: {:?} and {:?}",
                     expected.map(|x| x.len()),
-                    actual.map(|x| x.num_rows())
+                    actual.map(|x| x.len())
                 ));
             }
         }
@@ -2033,7 +2046,7 @@ async fn test_partition_columns_are_not_written() -> Result<()> {
     ];
     // The directories follow the order of the partition columns of the task.
     let task = partition_task(Arc::clone(&store), 4, &["b", "a"]);
-    let manifest = run_task(task, &schema, batches).await?;
+    let staged = run_task(task, &schema, batches).await?;
     let files = list_files(store.as_ref()).await?;
     let name = |directory: &str| format!("table/{directory}/part-00004-{WRITE_ID}.c000.parquet");
     assert_eq!(
@@ -2045,15 +2058,15 @@ async fn test_partition_columns_are_not_written() -> Result<()> {
             name("b=y/a=2"),
         ]
     );
-    let mut rows = manifest_rows(&manifest)?;
+    let mut rows = file_rows(&staged);
     rows.sort();
     assert_eq!(
         rows,
         vec![
-            (4, Some(name("b=x/a=1")), files[0].1, 3),
-            (4, Some(name("b=x/a=2")), files[1].1, 1),
-            (4, Some(name("b=y/a=1")), files[2].1, 1),
-            (4, Some(name("b=y/a=2")), files[3].1, 1),
+            (name("b=x/a=1"), files[0].1, 3),
+            (name("b=x/a=2"), files[1].1, 1),
+            (name("b=y/a=1"), files[2].1, 1),
+            (name("b=y/a=2"), files[3].1, 1),
         ]
     );
     let file_schema = Arc::new(schema.project(&[0, 2])?);
@@ -2072,13 +2085,10 @@ async fn test_partition_single_value_batch() -> Result<()> {
     let schema = partitioned_schema();
     let batch = partitioned_batch(&[(1, 7, "x"), (2, 7, "x"), (3, 7, "x")])?;
     let task = partition_task(Arc::clone(&store), 0, &["a", "b"]);
-    let manifest = run_task(task, &schema, vec![batch.clone()]).await?;
+    let staged = run_task(task, &schema, vec![batch.clone()]).await?;
     let name = format!("table/a=7/b=x/part-00000-{WRITE_ID}.c000.parquet");
     let files = list_files(store.as_ref()).await?;
-    assert_eq!(
-        manifest_rows(&manifest)?,
-        vec![(0, Some(name.clone()), files[0].1, 3)]
-    );
+    assert_eq!(file_rows(&staged), vec![(name.clone(), files[0].1, 3)]);
     let (_, data) = read_parquet(read_bytes(store.as_ref(), &name).await?)?;
     assert_eq!(data, batch.project(&[0, 2])?);
     Ok(())
@@ -2263,19 +2273,19 @@ async fn test_partition_open_file_limit() -> Result<()> {
     ];
     let mut task = partition_task(Arc::clone(&store), 0, &["a"]);
     task.max_open_files = 2;
-    let manifest = run_task(task, &schema, batches.clone()).await?;
+    let staged = run_task(task, &schema, batches.clone()).await?;
     let files = list_files(store.as_ref()).await?;
     // No file is completed to make room for another one, so each directory has one file.
     let name = |a: i32| format!("table/a={a}/part-00000-{WRITE_ID}.c000.parquet");
-    let mut rows = manifest_rows(&manifest)?;
+    let mut rows = file_rows(&staged);
     rows.sort();
     assert_eq!(
         rows,
         vec![
-            (0, Some(name(1)), files[0].1, 4),
-            (0, Some(name(2)), files[1].1, 2),
-            (0, Some(name(3)), files[2].1, 2),
-            (0, Some(name(4)), files[3].1, 1),
+            (name(1), files[0].1, 4),
+            (name(2), files[1].1, 2),
+            (name(3), files[2].1, 2),
+            (name(4), files[3].1, 1),
         ]
     );
     assert_eq!(files.len(), 4);
@@ -3022,8 +3032,8 @@ async fn test_partition_empty_input_writes_no_file() -> Result<()> {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let schema = partitioned_schema();
     let task = partition_task(Arc::clone(&store), 0, &["a"]);
-    let manifest = run_task(task, &schema, vec![partitioned_batch(&[])?]).await?;
-    assert_eq!(manifest_rows(&manifest)?, vec![(0, None, 0, 0)]);
+    let staged = run_task(task, &schema, vec![partitioned_batch(&[])?]).await?;
+    assert_eq!(file_rows(&staged), vec![]);
     assert_eq!(list_files(store.as_ref()).await?, vec![]);
     Ok(())
 }
@@ -3139,7 +3149,7 @@ async fn test_write_and_commit_plan() -> Result<()> {
         writer.properties().output_partitioning().partition_count(),
         3
     );
-    assert_eq!(writer.schema(), manifest_schema());
+    assert_eq!(writer.schema(), count_schema());
     assert_eq!(writer.benefits_from_input_partitioning(), vec![false]);
     assert_eq!(writer.required_input_ordering(), vec![None]);
     assert!(matches!(
@@ -3381,10 +3391,11 @@ impl datafusion::physical_plan::streaming::PartitionStream for TestInput {
     }
 }
 
-/// The manifests of the writer tasks that have ended wait in the input of
-/// the commit when the write is canceled, as they do in the input that
-/// reads them from other workers, which collects them into larger batches.
-/// The writer tasks that are running are stopped.
+/// The writer task that has ended has given its commit message to the commit
+/// of the write when the write is canceled, and its output waits in the input
+/// of the commit, as it does in the input that reads it from other workers,
+/// which collects the outputs into larger batches. The commit removes the files
+/// of the message, and the writer tasks that are running are stopped.
 #[tokio::test]
 #[expect(deprecated)]
 async fn test_canceled_write_removes_the_files_of_all_writer_tasks() -> Result<()> {
@@ -3421,12 +3432,12 @@ async fn test_canceled_write_removes_the_files_of_all_writer_tasks() -> Result<(
             false,
             NonZeroUsize::MIN,
         )?;
-        let manifests = CoalesceBatchesExec::new(
+        let counts = CoalesceBatchesExec::new(
             Arc::new(CoalescePartitionsExec::new(Arc::new(writer))),
             ctx.task_ctx().session_config().batch_size(),
         );
         let plan = Arc::new(FileWriteCommitExec::new(
-            Arc::new(manifests),
+            Arc::new(counts),
             ObjectStoreUrl::parse("memory://")?,
             Path::from("table"),
             WRITE_ID,
@@ -3442,7 +3453,7 @@ async fn test_canceled_write_removes_the_files_of_all_writer_tasks() -> Result<(
 }
 
 /// An input partition that panics after another writer task has staged a file
-/// and has had the time to hand its manifest over.
+/// and has had the time to give its commit message.
 #[derive(Debug)]
 struct PanickingInput {
     schema: SchemaRef,
@@ -3475,9 +3486,9 @@ impl datafusion::physical_plan::streaming::PartitionStream for PanickingInput {
     }
 }
 
-/// The manifest of a writer task that has ended waits in the input of
-/// the commit when another writer task panics. The panic is an error of
-/// its task, so the commit reads the manifest and removes its file.
+/// A writer task that has ended has given its commit message when another
+/// writer task panics. The panic is an error of its task, so the commit
+/// fails and removes the files of the message.
 #[tokio::test]
 #[expect(deprecated)]
 async fn test_panic_of_a_writer_task_removes_the_files_of_all_writer_tasks() -> Result<()> {
@@ -3513,12 +3524,12 @@ async fn test_panic_of_a_writer_task_removes_the_files_of_all_writer_tasks() -> 
             false,
             NonZeroUsize::MIN,
         )?;
-        let manifests = CoalesceBatchesExec::new(
+        let counts = CoalesceBatchesExec::new(
             Arc::new(CoalescePartitionsExec::new(Arc::new(writer))),
             ctx.task_ctx().session_config().batch_size(),
         );
         let plan = Arc::new(FileWriteCommitExec::new(
-            Arc::new(manifests),
+            Arc::new(counts),
             ObjectStoreUrl::parse("memory://")?,
             Path::from("table"),
             WRITE_ID,
@@ -3673,7 +3684,9 @@ async fn test_failed_or_canceled_write_stops_the_distribution_of_its_rows() -> R
 }
 
 /// The tasks of a partition are attempted again when the write fails,
-/// and the files of all attempts have the same names.
+/// and the files of all attempts have the same names. The job runner aborts
+/// the commit messages of the attempts that do not count, which can be after
+/// the files of another attempt are published at the same locations.
 #[tokio::test]
 async fn test_write_that_is_attempted_again_publishes_one_attempt() -> Result<()> {
     for mode in Mode::ALL {
@@ -3684,39 +3697,57 @@ async fn test_write_that_is_attempted_again_publishes_one_attempt() -> Result<()
             vec![int_batch(&schema, 5..12)?],
         ];
         let writer = Arc::new(write_exec(&partitions, &schema, None, false)?);
-
-        // The first attempt stages its files, and its manifests reach no commit.
-        collect(
+        let commit = FileWriteCommitExec::new(
             Arc::new(CoalescePartitionsExec::new(Arc::clone(&writer) as _)),
-            ctx.task_ctx(),
+            ObjectStoreUrl::parse("memory://")?,
+            Path::from("table"),
+            WRITE_ID,
+        );
+
+        // The first attempt stages its files, and it gives its commit messages
+        // to the job runner, which does not commit them.
+        let first = Arc::new(TaskCommitMessages::default());
+        let output = collect(
+            Arc::new(CoalescePartitionsExec::new(Arc::clone(&writer) as _)),
+            task_context_with_extension(&ctx.task_ctx(), Arc::clone(&first)),
         )
         .await?;
+        let mut counts = count_value(&output)?;
+        counts.sort();
+        assert_eq!(counts, vec![5, 7]);
+        let first: Vec<_> = first.end().into_iter().map(|x| x.payload).collect();
+        assert_eq!(first.len(), 2);
         let staged = match mode {
             Mode::Rename => vec!["table/_staged-*", "table/_staged-*"],
             Mode::Multipart => vec![],
         };
         assert_eq!(store.objects().await?, staged, "{mode:?}");
 
-        let output = collect(commit_exec(writer)?, ctx.task_ctx()).await?;
+        let output = collect(Arc::new(commit.clone()), ctx.task_ctx()).await?;
         assert_eq!(count_value(&output)?, vec![12]);
-        // The files of the first attempt are not visible. They stay as staged
-        // files, since no commit has received their manifests.
-        let mut expected = vec!["table/_SUCCESS".to_string()];
-        expected.extend(staged.iter().map(|x| x.to_string()));
-        expected.extend([
+        // The files of the first attempt are not visible. The commit removes
+        // the staged objects of the write that are left in the table directory,
+        // and the uploads of the first attempt stay open.
+        let files = vec![
+            "table/_SUCCESS".to_string(),
             file_name(0, 0, ".zstd.parquet"),
             file_name(1, 0, ".zstd.parquet"),
-        ]);
-        assert_eq!(store.objects().await?, expected, "{mode:?}");
+        ];
+        assert_eq!(store.objects().await?, files, "{mode:?}");
         let uploads = match mode {
             Mode::Rename => vec![],
-            Mode::Multipart => vec![
-                file_name(0, 0, ".zstd.parquet"),
-                file_name(1, 0, ".zstd.parquet"),
-            ],
+            Mode::Multipart => files[1..].to_vec(),
         };
         assert_eq!(store.open_uploads(), uploads);
         assert_eq!(store.count(mode.publish_request()), 2);
+
+        // The commit messages of the first attempt are aborted, which does not
+        // remove the files that are published at their locations.
+        commit.job_commit(&ctx.task_ctx())?.abort(first, true).await;
+        assert_eq!(store.objects().await?, files, "{mode:?}");
+        assert_eq!(store.open_uploads(), Vec::<String>::new());
+        let (_, data) = read_parquet(read_bytes(store.inner().as_ref(), &files[2]).await?)?;
+        assert_eq!(data, int_batch(&schema, 5..12)?);
     }
     Ok(())
 }
@@ -4010,8 +4041,9 @@ async fn test_write_plan_passes_file_limits() -> Result<()> {
             .downcast_ref::<ParquetWriteExec>()
             .map(|x| (x.max_records_per_file(), x.max_file_size()));
         assert_eq!(limits, Some((max_records_per_file, max_file_size)));
-        collect(writer, ctx.task_ctx()).await?;
-        assert_eq!(list_files(store.as_ref()).await?.len(), files);
+        collect(commit_exec(writer)?, ctx.task_ctx()).await?;
+        // The table has the files and the `_SUCCESS` file.
+        assert_eq!(list_files(store.as_ref()).await?.len(), files + 1);
     }
     Ok(())
 }
@@ -4138,13 +4170,10 @@ fn two_file_task(store: Arc<dyn ObjectStore>) -> ParquetWriteTask {
     task
 }
 
-fn write_stream(
-    task: ParquetWriteTask,
-    input: SendableRecordBatchStream,
-) -> impl Stream<Item = Result<RecordBatch>> + Send {
+fn write_stream(task: ParquetWriteTask, input: SendableRecordBatchStream) -> TaskStream {
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let metrics = ExecutionPlanMetricsSet::new();
-    write_partition(
+    task_stream(
         task,
         input,
         MemoryConsumer::new("test").register(&pool),
@@ -4274,38 +4303,96 @@ async fn test_canceled_task_removes_staged_files() -> Result<()> {
     Ok(())
 }
 
+/// A writer task owns what it has staged until it has given its commit message.
 #[tokio::test]
-async fn test_task_owns_staged_files_until_its_manifest_is_taken() -> Result<()> {
+async fn test_task_gives_its_staged_files_to_the_commit_with_its_message() -> Result<()> {
     for mode in Mode::ALL {
         let schema = int_schema();
         let files = [file_name(0, 0, ".parquet"), file_name(0, 1, ".parquet")];
-
-        // The reader stops after the manifest, so the manifest may not have been taken.
         let store = FaultStore::new();
         let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
-        let mut stream = Box::pin(write_stream(fault_task(&store, mode), input));
-        assert!(matches!(stream.next().await, Some(Ok(_))));
-        wait_for_staged(&store, mode, 2).await?;
-        drop(stream);
-        store.wait_for(&[]).await?;
-
-        // The reader reads the stream to its end, so the task leaves the files
+        let mut stream = write_stream(fault_task(&store, mode), input);
+        assert_eq!(stream.next().await.transpose()?, Some(count_batch(21)?));
+        // The reader stops after the output, and the task leaves the files
         // to the commit of the write.
-        let store = FaultStore::new();
-        let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
-        let mut stream = Box::pin(write_stream(fault_task(&store, mode), input));
-        let manifest = match stream.next().await {
-            Some(Ok(manifest)) => manifest,
-            _ => return Err(internal_datafusion_err!("missing manifest")),
-        };
-        assert!(stream.next().await.is_none());
-        drop(stream);
+        drop(stream.stream);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         wait_for_staged(&store, mode, 2).await?;
+        let staged = message_files(&stream.messages)?;
+        assert_eq!(
+            staged
+                .iter()
+                .map(|file| file.location.to_string())
+                .collect::<Vec<_>>(),
+            files
+        );
         // No reader sees the files before they are published.
-        publish_manifest(&store.publisher(mode), &manifest).await?;
+        publish_files(&store.publisher(mode), &staged).await?;
         assert_eq!(store.objects().await?, files);
         assert_eq!(store.open_uploads(), Vec::<String>::new());
+    }
+    Ok(())
+}
+
+/// A writer task whose commit message is refused, since the task has ended
+/// for whoever runs it, fails and removes what it has staged.
+#[tokio::test]
+async fn test_task_whose_commit_message_is_refused_removes_staged_files() -> Result<()> {
+    for mode in Mode::ALL {
+        let schema = int_schema();
+        let store = FaultStore::new();
+        let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
+        let mut stream = Box::pin(write_stream(fault_task(&store, mode), input));
+        assert_eq!(stream.messages.end(), vec![]);
+        let result = stream.next().await;
+        assert!(
+            matches!(&result, Some(Err(DataFusionError::Execution(e))) if e.contains("the write is canceled")),
+            "{mode:?} {result:?}"
+        );
+        assert!(stream.next().await.is_none());
+        store.wait_for(&[]).await?;
+        // The files were staged and are removed.
+        let removal = match mode {
+            Mode::Rename => "DELETE",
+            Mode::Multipart => "ABORT",
+        };
+        assert_eq!(store.count(removal), 2, "{mode:?}");
+        assert_eq!(store.count(mode.publish_request()), 0);
+        assert_eq!(stream.messages.end(), vec![]);
+    }
+    Ok(())
+}
+
+/// A writer task that is executed without a place for its commit message
+/// fails and removes what it has staged.
+#[tokio::test]
+async fn test_task_without_commit_messages_removes_staged_files() -> Result<()> {
+    for mode in Mode::ALL {
+        let schema = int_schema();
+        let store = FaultStore::new();
+        let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let metrics = ExecutionPlanMetricsSet::new();
+        let task = fault_task(&store, mode);
+        assert!(TaskCommitMessages::of(&task.context).is_none());
+        let stream = write_partition(
+            task,
+            input,
+            MemoryConsumer::new("test").register(&pool),
+            ParquetWriteMetrics::new(&metrics, 0),
+        );
+        let result: Result<Vec<_>> = stream.try_collect().await;
+        assert!(
+            matches!(&result, Err(DataFusionError::Internal(e)) if e.contains("a writer task is executed without the commit of its write")),
+            "{mode:?} {result:?}"
+        );
+        store.wait_for(&[]).await?;
+        let removal = match mode {
+            Mode::Rename => "DELETE",
+            Mode::Multipart => "ABORT",
+        };
+        assert_eq!(store.count(removal), 2, "{mode:?}");
+        assert_eq!(store.count(mode.publish_request()), 0);
     }
     Ok(())
 }
@@ -4472,7 +4559,7 @@ async fn test_task_removes_staged_files_when_a_request_fails() -> Result<()> {
             let mut task = large_file_task(&store, mode);
             task.max_records_per_file = 240_000;
             let input = test_stream(&schema, large_batches(&schema, 30)?);
-            let result = read_manifest(write_stream(task, input)).await;
+            let result = read_files(write_stream(task, input)).await;
             let message = format!("{request} failure");
             assert!(
                 matches!(&result, Err(e) if e.to_string().contains(&message)),
@@ -4552,15 +4639,15 @@ async fn test_partitioned_task_stages_the_files_of_all_directories() -> Result<(
             let store = FaultStore::new();
             let task = fault_partition_task(&store, mode, max_open_files, clustered);
             let input = test_stream(&schema, batches.clone());
-            let manifest = read_manifest(write_stream(task, input)).await?;
-            // The manifest has the files of all directories, also the files that were
-            // completed while the task was writing other files, and none is visible.
-            let rows = manifest_rows(&manifest)?;
+            let staged = read_files(write_stream(task, input)).await?;
+            // The commit message has the files of all directories, also the files that
+            // were completed while the task was writing other files, and none is visible.
+            let rows = file_rows(&staged);
             assert_eq!(rows.len(), 40, "{case}");
-            assert_eq!(rows.iter().map(|x| x.3).sum::<u64>(), 1000, "{case}");
+            assert_eq!(rows.iter().map(|x| x.2).sum::<u64>(), 1000, "{case}");
             wait_for_staged(&store, mode, 40).await?;
             assert_eq!(store.count(mode.publish_request()), 0, "{case}");
-            publish_manifest(&store.publisher(mode), &manifest).await?;
+            publish_files(&store.publisher(mode), &staged).await?;
             assert_eq!(store.open_uploads(), Vec::<String>::new(), "{case}");
             check_one_file_per_key(store.inner().as_ref(), &batches).await?;
         }
@@ -4588,7 +4675,7 @@ async fn test_partitioned_task_that_fails_or_is_canceled_leaves_nothing() -> Res
             let case = format!("{mode:?} {name} with an input that fails");
             let store = FaultStore::new();
             let input = task_input(&schema, batches.clone(), true);
-            let result = read_manifest(write_stream(task(&store), input)).await;
+            let result = read_files(write_stream(task(&store), input)).await;
             assert!(
                 matches!(&result, Err(e) if e.to_string().contains("input failure")),
                 "{case} {result:?}"
@@ -4606,7 +4693,7 @@ async fn test_partitioned_task_that_fails_or_is_canceled_leaves_nothing() -> Res
                 let store = FaultStore::new();
                 store.fail(request, skip);
                 let input = test_stream(&schema, batches.clone());
-                let result = read_manifest(write_stream(task(&store), input)).await;
+                let result = read_files(write_stream(task(&store), input)).await;
                 let message = format!("{request} failure");
                 assert!(
                     matches!(&result, Err(e) if e.to_string().contains(&message)),
@@ -4667,7 +4754,7 @@ async fn test_partitioned_task_counts_the_memory_of_files_that_are_being_complet
         task.options.global.compression = Some(DFParquetCompression::Uncompressed);
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         let metrics = ExecutionPlanMetricsSet::new();
-        let mut stream = Box::pin(write_partition(
+        let mut stream = Box::pin(task_stream(
             task,
             input,
             MemoryConsumer::new("test").register(&pool),
@@ -4745,14 +4832,13 @@ async fn test_large_file_is_staged_and_published() -> Result<()> {
     for mode in Mode::ALL {
         let store = FaultStore::new();
         let task = large_file_task(&store, mode);
-        let manifest =
-            read_manifest(write_stream(task, test_stream(&schema, batches.clone()))).await?;
+        let staged = read_files(write_stream(task, test_stream(&schema, batches.clone()))).await?;
         let name = file_name(0, 0, ".parquet");
         // The file is not visible, and the upload is open.
         wait_for_staged(&store, mode, 1).await?;
-        let rows = manifest_rows(&manifest)?;
+        let rows = file_rows(&staged);
         assert_eq!(rows.len(), 1);
-        let size = rows[0].2;
+        let size = rows[0].1;
         if mode == Mode::Multipart {
             let parts: Vec<_> = store
                 .requests()
@@ -4774,7 +4860,7 @@ async fn test_large_file_is_staged_and_published() -> Result<()> {
             assert_eq!(parts, expected);
             assert_eq!(store.count("CREATE"), 1);
         }
-        publish_manifest(&store.publisher(mode), &manifest).await?;
+        publish_files(&store.publisher(mode), &staged).await?;
         assert_eq!(store.objects().await?, vec![name.clone()]);
         assert_eq!(store.open_uploads(), Vec::<String>::new());
         let data = read_bytes(store.inner().as_ref(), &name).await?;
@@ -5005,11 +5091,11 @@ async fn test_jobs_write_the_file_of_the_arrow_writer() -> Result<()> {
             task.budget = budget;
             // The upload buffer is small, so that the file is uploaded in parts.
             task.buffer_size = 64 * 1024;
-            let manifest = run_task(task, &schema, batches.clone()).await?;
+            let staged = run_task(task, &schema, batches.clone()).await?;
             let name = file_name(0, 0, ".parquet");
             assert_eq!(
-                manifest_rows(&manifest)?,
-                vec![(0, Some(name.clone()), expected.len() as u64, rows as u64)],
+                file_rows(&staged),
+                vec![(name.clone(), expected.len() as u64, rows as u64)],
                 "{case}"
             );
             let data = read_bytes(store.as_ref(), &name).await?;
@@ -5033,21 +5119,21 @@ async fn test_jobs_with_row_limit_and_partitions() -> Result<()> {
     let mut task = partition_task(Arc::clone(&store), 0, &["a"]);
     task.max_records_per_file = 2000;
     task.options.global.max_row_group_size = 1500;
-    let manifest = run_task(task, &schema, vec![partitioned_batch(&rows)?]).await?;
-    let mut manifest = manifest_rows(&manifest)?;
-    manifest.sort();
+    let staged = run_task(task, &schema, vec![partitioned_batch(&rows)?]).await?;
+    let mut staged = file_rows(&staged);
+    staged.sort();
     let files = list_files(store.as_ref()).await?;
     // Each directory has 2500 rows, and the row limit applies to
     // the files of each directory.
     let name =
         |a: i32, counter: usize| format!("table/a={a}/part-00000-{WRITE_ID}.c{counter:03}.parquet");
     assert_eq!(
-        manifest,
+        staged,
         vec![
-            (0, Some(name(0, 0)), files[0].1, 2000),
-            (0, Some(name(0, 1)), files[1].1, 500),
-            (0, Some(name(1, 0)), files[2].1, 2000),
-            (0, Some(name(1, 1)), files[3].1, 500),
+            (name(0, 0), files[0].1, 2000),
+            (name(0, 1), files[1].1, 500),
+            (name(1, 0), files[2].1, 2000),
+            (name(1, 1), files[3].1, 500),
         ]
     );
     let directories = read_directories(store.as_ref()).await?;
@@ -5375,11 +5461,11 @@ async fn test_row_groups_end_where_the_options_say() -> Result<()> {
             let mut task = test_task(Arc::clone(&store), 0);
             task.options = options.clone();
             task.budget = budget;
-            let manifest = run_task(task, &schema, batches.clone()).await?;
+            let staged = run_task(task, &schema, batches.clone()).await?;
             let data = read_bytes(store.as_ref(), &name).await?;
             assert_eq!(
-                manifest_rows(&manifest)?,
-                vec![(0, Some(name.clone()), data.len() as u64, rows as u64)],
+                file_rows(&staged),
+                vec![(name.clone(), data.len() as u64, rows as u64)],
                 "case {i}"
             );
             files.push(data);
@@ -5659,17 +5745,17 @@ async fn test_budget_does_not_change_the_files_of_a_file_row_limit() -> Result<(
         task.budget = budget;
         task.max_records_per_file = 1000;
         task.options.global.max_row_group_size = 300;
-        let manifest = run_task(task, &schema, batches.clone()).await?;
+        let staged = run_task(task, &schema, batches.clone()).await?;
         let mut files = vec![];
         for (name, _) in list_files(store.as_ref()).await? {
             let data = read_bytes(store.as_ref(), &name).await?;
             files.push((name, data));
         }
-        outputs.push((manifest_rows(&manifest)?, files));
+        outputs.push((file_rows(&staged), files));
     }
     // A file is completed when it has 1000 rows,
     // and the next file receives rows while the file is completed.
-    let rows: Vec<_> = outputs[0].0.iter().map(|x| x.3).collect();
+    let rows: Vec<_> = outputs[0].0.iter().map(|x| x.2).collect();
     assert_eq!(rows, vec![1000; 5]);
     for output in &outputs[1..] {
         assert!(output == &outputs[0]);
@@ -6368,8 +6454,8 @@ async fn test_task_does_not_poll_slow_input_while_waiting() -> Result<()> {
         task.options = options.clone();
         task.budget = budget;
         let publisher = task.publisher.clone();
-        let manifest = read_manifest(write_stream(task, input)).await?;
-        publish_manifest(&publisher, &manifest).await?;
+        let staged = read_files(write_stream(task, input)).await?;
+        publish_files(&publisher, &staged).await?;
         let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
         assert!(data == expected, "{case}");
         // The input is polled when a batch is requested and when the batch is ready.
@@ -6581,11 +6667,11 @@ async fn test_file_size_limit_waits_for_the_first_row_group() -> Result<()> {
     task.options.global.dictionary_enabled = Some(false);
     task.options.global.compression = Some(DFParquetCompression::Uncompressed);
     task.max_file_size = 400_000;
-    let manifest = manifest_rows(&run_task(task, &schema, batches).await?)?;
-    let rows: Vec<_> = manifest.iter().map(|x| x.3).collect();
-    assert_eq!(rows, vec![50_000; 8], "{manifest:?}");
-    for file in &manifest {
-        assert!(file.2 >= 400_000 && file.2 < 420_000, "{manifest:?}");
+    let files = file_rows(&run_task(task, &schema, batches).await?);
+    let rows: Vec<_> = files.iter().map(|x| x.2).collect();
+    assert_eq!(rows, vec![50_000; 8], "{files:?}");
+    for file in &files {
+        assert!(file.1 >= 400_000 && file.1 < 420_000, "{files:?}");
     }
     Ok(())
 }
@@ -6776,14 +6862,14 @@ async fn test_arrow_type_support() -> Result<()> {
                     })?
             };
             match actual {
-                Ok(manifest) => {
+                Ok(staged) => {
                     assert!(is_supported, "{data_type}");
                     let name = file_name(0, 0, ".parquet");
                     let files = list_files(store.as_ref()).await?;
                     assert_eq!(files.len(), 1, "{data_type}");
                     assert_eq!(
-                        manifest_rows(&manifest)?,
-                        vec![(0, Some(name.clone()), files[0].1, rows as u64)],
+                        file_rows(&staged),
+                        vec![(name.clone(), files[0].1, rows as u64)],
                         "{data_type}"
                     );
                     if let Some(reference) = reference {

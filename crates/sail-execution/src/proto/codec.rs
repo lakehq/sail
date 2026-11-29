@@ -10352,12 +10352,12 @@ mod tests {
     #[test]
     fn test_round_trip_file_write_commit_plan() -> Result<()> {
         use datafusion::physical_plan::empty::EmptyExec;
-        use sail_data_source::listing::commit::manifest_schema;
+        use sail_data_source::listing::commit::count_schema;
 
         let write_id = uuid::Uuid::from_u128(42);
         for overwrite in [false, true] {
             let commit = FileWriteCommitExec::new(
-                Arc::new(EmptyExec::new(manifest_schema())),
+                Arc::new(EmptyExec::new(count_schema())),
                 datafusion::execution::object_store::ObjectStoreUrl::parse("s3://bucket")?,
                 object_store::path::Path::from("warehouse/table"),
                 write_id,
@@ -10378,7 +10378,7 @@ mod tests {
             assert_eq!(decoded.write_id(), &write_id);
             assert_eq!(decoded.overwrite(), overwrite);
             assert_eq!(decoded.write_success_file(), !overwrite);
-            assert_eq!(decoded.input().schema(), manifest_schema());
+            assert_eq!(decoded.input().schema(), count_schema());
             assert_eq!(decoded.schema().field(0).name(), "count");
         }
         Ok(())

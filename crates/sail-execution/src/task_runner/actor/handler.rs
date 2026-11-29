@@ -10,6 +10,9 @@ use log::{error, warn};
 use prost::Message;
 use sail_common::actor::{ActorAction, ActorContext};
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::extension::{
+    TaskCommitMessage, TaskCommitMessages, task_context_with_extension,
+};
 use tokio::sync::oneshot;
 
 use crate::driver::{DriverMessage, TaskStatus};
@@ -67,6 +70,7 @@ impl TaskRunnerActor {
         self.tasks.record_batch(job_id, stage, &tasks);
         for task in tasks {
             let key = task.task_key(job_id, stage);
+            let commit_messages = Arc::new(TaskCommitMessages::default());
             let stream = TaskPreparation {
                 session_id: self.session_id.clone(),
                 handle: ctx.handle().clone(),
@@ -76,11 +80,14 @@ impl TaskRunnerActor {
                 key.clone(),
                 definition.clone(),
                 proto.clone(),
-                context.clone(),
+                task_context_with_extension(&context, Arc::clone(&commit_messages)),
             );
             let (tx, rx) = oneshot::channel();
             self.signals.insert(key.clone(), tx);
-            ctx.spawn(TaskMonitor::new(ctx.handle().clone(), key, stream, rx).supervise());
+            ctx.spawn(
+                TaskMonitor::new(ctx.handle().clone(), key, stream, rx, commit_messages)
+                    .supervise(),
+            );
         }
         Ok(())
     }
@@ -107,6 +114,7 @@ impl TaskRunnerActor {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        commit_messages: Vec<TaskCommitMessage>,
     ) -> ActorAction {
         if !matches!(status, TaskStatus::Running) {
             self.signals.remove(&key);
@@ -121,6 +129,7 @@ impl TaskRunnerActor {
                             status,
                             message,
                             cause,
+                            commit_messages,
                             sequence: None,
                         })
                         .await;
@@ -151,9 +160,17 @@ impl TaskRunnerActor {
                             let key = key.clone();
                             let message = message.clone();
                             let cause = cause.clone();
+                            let commit_messages = commit_messages.clone();
                             async move {
                                 driver
-                                    .report_task_status(key, status, message, cause, seq)
+                                    .report_task_status(
+                                        key,
+                                        status,
+                                        message,
+                                        cause,
+                                        commit_messages,
+                                        seq,
+                                    )
                                     .await
                             }
                         })

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::extension::TaskCommitMessage;
 use tonic::Request;
 
 use crate::driver::r#gen::celeborn_lifecycle_manager_service_client::CelebornLifecycleManagerServiceClient;
@@ -250,6 +251,7 @@ impl DriverClient {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        commit_messages: Vec<TaskCommitMessage>,
         sequence: u64,
     ) -> ExecutionResult<()> {
         let cause = cause
@@ -268,6 +270,13 @@ impl DriverClient {
             status: r#gen::TaskStatus::from(status) as i32,
             message,
             cause,
+            commit_messages: commit_messages
+                .into_iter()
+                .map(|x| r#gen::TaskCommitMessage {
+                    commit: x.commit.as_bytes().to_vec(),
+                    payload: x.payload,
+                })
+                .collect(),
             sequence,
         });
         let response = self.inner.get().await?.report_task_status(request).await?;
