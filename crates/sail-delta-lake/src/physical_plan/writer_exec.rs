@@ -841,7 +841,7 @@ impl DeltaWriterExec {
             // The input is grouped by its partition values, which the writer may cast to the
             // table types afterwards. A cast does not keep the grouping in general (TIMESTAMP to
             // TIMESTAMP_NTZ in a time zone with daylight saving time), so a partition may then
-            // re-appear and gets another file.
+            // re-appear and get another file, which `DeltaWriter::new` rejects in debug builds.
             let input_schema = stream.schema();
             let table_schema = logical_schema_for_mapping
                 .as_ref()
