@@ -744,8 +744,9 @@ fn enrich_arrow_with_parquet_field_ids(
 mod tests {
     use std::collections::HashMap;
 
-    use datafusion::arrow::array::{Int64Array, NullArray};
+    use datafusion::arrow::array::{Int32Array, Int64Array, NullArray, TimestampMicrosecondArray};
     use datafusion::arrow::buffer::NullBuffer;
+    use datafusion::arrow::datatypes::{Fields, TimeUnit};
     use datafusion::arrow::record_batch::RecordBatchOptions;
 
     use super::*;
@@ -1077,5 +1078,87 @@ mod tests {
             adapt_array_to_physical_field(&source, &logical, &physical).expect("adaptation");
 
         assert_eq!(adapted.null_count(), 1);
+    }
+
+    #[test]
+    fn restore_logical_record_batch_handles_nullable_physical_to_not_null_target() -> Result<()> {
+        let source_struct_fields: Fields = vec![
+            Field::new(
+                "y",
+                ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                true,
+            ),
+            Field::new("z", ArrowDataType::Int32, true),
+        ]
+        .into();
+        let target_struct_fields: Fields = vec![
+            Field::new(
+                "y",
+                ArrowDataType::Timestamp(
+                    TimeUnit::Microsecond,
+                    Some(Arc::from("America/New_York")),
+                ),
+                false,
+            ),
+            Field::new("z", ArrowDataType::Int64, false),
+        ]
+        .into();
+
+        let source_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", ArrowDataType::Int32, true),
+            Field::new(
+                "c",
+                ArrowDataType::Struct(source_struct_fields.clone()),
+                true,
+            ),
+        ]));
+        let target_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", ArrowDataType::Int64, false),
+            Field::new("c", ArrowDataType::Struct(target_struct_fields), false),
+        ]));
+
+        let clean_batch = RecordBatch::try_new(
+            Arc::clone(&source_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+                Arc::new(StructArray::try_new(
+                    source_struct_fields.clone(),
+                    vec![
+                        Arc::new(
+                            TimestampMicrosecondArray::from(vec![Some(1_000), Some(2_000)])
+                                .with_timezone("UTC"),
+                        ),
+                        Arc::new(Int32Array::from(vec![Some(10), Some(20)])),
+                    ],
+                    None,
+                )?),
+            ],
+        )?;
+        let restored =
+            restore_logical_record_batch(&clean_batch, &target_schema, ColumnMappingMode::None)?;
+        assert_eq!(restored.schema(), target_schema);
+
+        let dirty_batch = RecordBatch::try_new(
+            source_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), None])),
+                Arc::new(StructArray::try_new(
+                    source_struct_fields,
+                    vec![
+                        Arc::new(
+                            TimestampMicrosecondArray::from(vec![Some(1_000), Some(2_000)])
+                                .with_timezone("UTC"),
+                        ),
+                        Arc::new(Int32Array::from(vec![Some(10), Some(20)])),
+                    ],
+                    None,
+                )?),
+            ],
+        )?;
+        assert!(
+            restore_logical_record_batch(&dirty_batch, &target_schema, ColumnMappingMode::None)
+                .is_err()
+        );
+        Ok(())
     }
 }

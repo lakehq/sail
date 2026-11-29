@@ -16,6 +16,7 @@ use sail_common::actor::ActorHandle;
 use sail_common::config::{AppConfig, ExecutionMode};
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::activity::ActivityTracker;
+use sail_common_datafusion::session::config::InitialConfigOptions;
 use sail_common_datafusion::session::job::{JobRunner, JobService};
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shared_cte::SharedCteConfig;
@@ -86,7 +87,11 @@ impl ServerSessionFactory {
 
 impl SessionFactory<ServerSessionInfo> for ServerSessionFactory {
     fn create(&mut self, mut info: ServerSessionInfo) -> Result<SessionContext> {
-        let state = self.create_session_state(&mut info)?;
+        let mut state = self.create_session_state(&mut info)?;
+        let initial = Arc::clone(state.config_options());
+        state
+            .config_mut()
+            .set_extension(Arc::new(InitialConfigOptions::new(initial)));
         let context = SessionContext::new_with_state(state);
 
         // Register the `first_value` UDAF since the `replace_distinct_aggregate` optimizer rule

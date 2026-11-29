@@ -336,7 +336,9 @@ impl ScanByDataFilesState {
             .map(|field| {
                 let index = read_schema.index_of(field.name())?;
                 let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-                let expression = if read_schema.field(index).data_type() == field.data_type() {
+                let expression = if read_schema.field(index).data_type() == field.data_type()
+                    && read_schema.field(index).is_nullable() == field.is_nullable()
+                {
                     column
                 } else {
                     Arc::new(SchemaEvolutionCastColumnExpr::new_with_matching(

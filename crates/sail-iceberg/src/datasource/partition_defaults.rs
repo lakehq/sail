@@ -297,7 +297,9 @@ pub(crate) fn create_data_scan_with_partition_defaults(
             .enumerate()
             .map(|(index, field)| {
                 let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-                let column = if scan_schema.field(index).data_type() == field.data_type() {
+                let column = if scan_schema.field(index).data_type() == field.data_type()
+                    && scan_schema.field(index).is_nullable() == field.is_nullable()
+                {
                     column
                 } else {
                     Arc::new(SchemaEvolutionCastColumnExpr::new_with_matching(

@@ -130,14 +130,21 @@ def http_ranges(tmp_path):
 
 @pytest.mark.parametrize("table_format", ["delta", "iceberg"])
 @pytest.mark.parametrize("metadata_as_data", [False, True])
-# The session resolution must also reach Delta and Iceberg scans that workers build.
+# The session resolution must reach Delta and Iceberg scans that workers build, and RESET restores
+# the resolution the session started with (Sail's rather than DataFusion's default).
 @pytest.mark.parametrize(
     ("statements", "fraction"),
     [
         ([], "678901"),
         (["SET datafusion.execution.parquet.coerce_int96 = 'ms'"], "678"),
+        (["RESET datafusion.execution.parquet.coerce_int96"], "678901"),
+        (
+            ["SET datafusion.execution.parquet.coerce_int96 = 'ms'", "RESET datafusion.execution.parquet.coerce_int96"],
+            "678901",
+        ),
+        (["SET datafusion.execution.parquet.coerce_int96 = 'ms'", "RESET"], "678901"),
     ],
-    ids=["startup", "set"],
+    ids=["startup", "set", "reset", "set-and-reset", "set-and-reset-all"],
 )
 def test_lake_int96_timestamp_resolution(remote, tmp_path, table_format, metadata_as_data, statements, fraction):
     path = tmp_path / "timestamps.parquet"
@@ -212,6 +219,9 @@ def test_lake_int96_timestamp_resolution(remote, tmp_path, table_format, metadat
             spark = sessions.create()
             for statement in statements:
                 spark.sql(statement).collect()
+            # A plain RESET sets the session time zone back to the system one, so the expected
+            # timestamps need UTC again, as the session factory sets it.
+            spark.conf.set("spark.sql.session.timeZone", "UTC")
             query = (
                 spark.read.format(table_format)
                 .option("metadataAsDataRead", str(metadata_as_data).lower())
