@@ -86,9 +86,20 @@ message ExtendedPhysicalPlanNode {
     TailExecNode tail = 69;
     IcebergImportedExecNode iceberg_imported = 70;
     bytes unsupported_iceberg_row_scan_schema = 71;
-    ParquetWriteExecNode parquet_write = 72;
-    FileWriteCommitExecNode file_write_commit = 73;
+    RangePartitionSampleExecNode range_partition_sample = 72;
+    RangePartitionResampleExecNode range_partition_resample = 73;
+    RangeSplitPointsExecNode range_split_points = 74;
+    RangeChannelExecNode range_channel = 75;
+    RangeResampleExecNode range_resample = 76;
+    RangeResampleDecisionExecNode range_resample_decision = 77;
+    HivePartitionWriteExecNode hive_partition_write = 78;
+    ParquetWriteExecNode parquet_write = 79;
+    FileWriteCommitExecNode file_write_commit = 80;
   }
+}
+
+message HivePartitionWriteExecNode {
+  bytes input = 1;
 }
 
 message IdentityGenerateExecNode {
@@ -317,6 +328,9 @@ message ExtendedScalarUdf {
     UuidCastUdf uuid_cast = 41;
     SparkIntervalUdf spark_interval = 42;
     SparkSchemaOfXmlUdf spark_schema_of_xml = 43;
+    SparkToJsonUdf spark_to_json = 44;
+    SparkToJsonUdf variant_to_json = 45;
+    SparkFloatToDecimalUdf spark_float_to_decimal = 46;
   }
 }
 
@@ -401,6 +415,10 @@ message XpathTypedUdf {
   string name = 1;
 }
 
+message SparkToJsonUdf {
+  string session_timezone = 1;
+}
+
 message SparkToXmlUdf {
   string session_timezone = 1;
 }
@@ -421,6 +439,12 @@ message SparkSequenceUdf {
 
 message SparkToStringUdf {
   optional string timezone = 1;
+}
+
+message SparkFloatToDecimalUdf {
+  uint32 precision = 1;
+  int32 scale = 2;
+  bool null_on_overflow = 3;
 }
 
 message SparkDateFormatUdf {
@@ -885,12 +909,14 @@ message PartitionedTopKExecNode {
   uint64 partition_prefix_len = 2;
   uint64 fetch = 3;
   PartitionedTopKWindowFnKind window_fn_kind = 4;
+  optional bytes ranking_field = 5;
 }
 
 enum PartitionedTopKWindowFnKind {
   PARTITIONED_TOP_K_WINDOW_FN_KIND_UNSPECIFIED = 0;
   PARTITIONED_TOP_K_WINDOW_FN_KIND_ROW_NUMBER = 1;
   PARTITIONED_TOP_K_WINDOW_FN_KIND_RANK = 2;
+  PARTITIONED_TOP_K_WINDOW_FN_KIND_DENSE_RANK = 3;
 }
 
 message AppendMode {}
@@ -1132,6 +1158,46 @@ message SeededRandomColumn {
 enum PartitionSeed {
   PARTITION_SEED_OFFSET = 0;
   PARTITION_SEED_JAVA_RANDOM = 1;
+}
+
+message RangePartitionSampleExecNode {
+  bytes input = 1;
+  uint64 sample_size = 2;
+}
+
+message RangePartitionResampleExecNode {
+  bytes input = 1;
+  double fraction = 2;
+  repeated uint64 partitions = 3;
+}
+
+message RangeSampleOptions {
+  repeated SortOptions sort_options = 1;
+  uint64 num_partitions = 2;
+  double sample_size = 3;
+  uint64 partition_sample_size = 4;
+}
+
+message RangeSplitPointsExecNode {
+  bytes sample = 1;
+  bytes resample = 2;
+  RangeSampleOptions options = 3;
+}
+
+message RangeResampleDecisionExecNode {
+  bytes sample = 1;
+  RangeSampleOptions options = 2;
+}
+
+message RangeResampleExecNode {
+  bytes input = 1;
+  bytes decisions = 2;
+}
+
+message RangeChannelExecNode {
+  bytes input = 1;
+  bytes split_points = 2;
+  LexOrdering ordering = 3;
 }
 
 message CoalesceExecNode {

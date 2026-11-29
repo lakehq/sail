@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::Session;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
@@ -11,15 +12,16 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_common::config::TableParquetOptions;
+use datafusion_common::parquet_config::DFParquetCompression;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err, plan_err};
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 
 use crate::formats::parquet::writer::dictionary::without_dictionary_columns;
 use crate::formats::parquet::writer::exec::ParquetWriteExec;
+use crate::formats::parquet::writer::partition::formats_partition_values;
 use crate::listing::commit::FileWriteCommitExec;
 use crate::listing::source::{ListingSinkInput, WriteFormat};
 use crate::options::r#gen::ParquetWriteOptions;
-use crate::utils::split_parquet_compression_string;
 
 #[derive(Debug, Clone)]
 pub struct ParquetWriteFormat {
@@ -101,6 +103,10 @@ impl WriteFormat for ParquetWriteFormat {
     fn replaces_existing_files(&self) -> bool {
         true
     }
+
+    fn formats_partition_values(&self) -> Option<fn(&DataType) -> bool> {
+        Some(formats_partition_values)
+    }
 }
 
 /// Returns the input with its rows distributed by the partition columns, so that
@@ -165,17 +171,14 @@ fn sorted_input_ordering(input: &Arc<dyn ExecutionPlan>) -> Option<LexOrdering> 
 /// The codecs have the file extensions that Spark writes, which are the extensions of
 /// `org.apache.parquet.hadoop.metadata.CompressionCodecName` in parquet-java.
 fn file_suffix(options: &TableParquetOptions) -> Result<String> {
-    let Some(compression) = &options.global.compression else {
-        return Ok(".parquet".to_string());
-    };
-    let (codec, _level) = split_parquet_compression_string(&compression.to_lowercase())?;
-    let codec = match codec.as_str() {
-        "uncompressed" => return Ok(".parquet".to_string()),
-        "gzip" => "gz",
-        "brotli" => "br",
-        "lz4" => "lz4hadoop",
-        "lz4_raw" => "lz4raw",
-        codec => codec,
+    let codec = match options.global.compression {
+        None | Some(DFParquetCompression::Uncompressed) => return Ok(".parquet".to_string()),
+        Some(DFParquetCompression::Snappy) => "snappy",
+        Some(DFParquetCompression::Gzip(_)) => "gz",
+        Some(DFParquetCompression::Brotli(_)) => "br",
+        Some(DFParquetCompression::Lz4) => "lz4hadoop",
+        Some(DFParquetCompression::Zstd(_)) => "zstd",
+        Some(DFParquetCompression::Lz4Raw) => "lz4raw",
     };
     Ok(format!(".{codec}.parquet"))
 }
@@ -192,6 +195,7 @@ mod tests {
     use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 
     use super::*;
+    use crate::formats::parquet::options::parse_parquet_compression;
 
     #[test]
     fn test_file_suffix() -> Result<()> {
@@ -210,9 +214,8 @@ mod tests {
             (Some("brotli(3)"), ".br.parquet"),
             (Some("zstd"), ".zstd.parquet"),
             (Some("gzip"), ".gz.parquet"),
-            (Some("lzo"), ".lzo.parquet"),
         ] {
-            options.global.compression = compression.map(|x| x.to_string());
+            options.global.compression = compression.map(parse_parquet_compression).transpose()?;
             assert_eq!(file_suffix(&options)?, suffix, "{compression:?}");
         }
         Ok(())

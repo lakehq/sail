@@ -330,6 +330,33 @@ fn fill_missing_values(column: &ArrayRef) -> Result<ArrayRef> {
     Ok(cast(&values, column.data_type())?)
 }
 
+/// Returns whether [`compute_partition_keys_by_row`] formats the values
+/// of a partition column of the data type. The values of a dictionary
+/// are formatted, since the write replaces the dictionary by its values.
+pub(in crate::formats::parquet) fn formats_partition_values(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Boolean
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float16
+        | DataType::Float32
+        | DataType::Float64 => true,
+        DataType::Dictionary(_, value_type) => formats_partition_values(value_type),
+        _ => false,
+    }
+}
+
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/500744d5c25499055e3b2ca46b022bc425989203/datafusion/datasource/src/write/demux.rs#L373-L541

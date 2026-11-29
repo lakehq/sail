@@ -5,7 +5,7 @@ mod encoder;
 pub mod exec;
 pub mod file;
 mod list_view;
-mod partition;
+pub(super) mod partition;
 pub mod resources;
 mod schema;
 mod sorting;

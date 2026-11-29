@@ -47,7 +47,7 @@ use datafusion::physical_expr::{Distribution, PhysicalExpr};
 use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Time};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -57,6 +57,7 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::config::TableParquetOptions;
+use datafusion_common::parquet_config::DFParquetCompression;
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, internal_datafusion_err, internal_err,
 };
@@ -370,7 +371,7 @@ async fn test_upload_larger_than_buffer() -> Result<()> {
     let schema = int_schema();
     let mut task = test_task(Arc::clone(&store), 0);
     task.buffer_size = 1024;
-    task.options.global.compression = Some("uncompressed".to_string());
+    task.options.global.compression = Some(DFParquetCompression::Uncompressed);
     let batches = vec![
         int_batch(&schema, 0..5000)?,
         int_batch(&schema, 5000..10000)?,
@@ -484,7 +485,7 @@ async fn test_file_size_limit_starts_new_file() -> Result<()> {
             let mut task = test_task(Arc::clone(store), 0);
             task.options.global.max_row_group_size = 1000;
             task.options.global.dictionary_enabled = Some(false);
-            task.options.global.compression = Some("uncompressed".to_string());
+            task.options.global.compression = Some(DFParquetCompression::Uncompressed);
             task.options.global.content_defined_chunking.enabled = chunking;
             task
         };
@@ -692,7 +693,7 @@ async fn test_memory_limit_ends_row_groups_of_all_directories_early() -> Result<
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
     let mut task = partition_task(Arc::clone(&store), 0, &["p"]);
     task.budget = EncodeBudget::new(0);
-    task.options.global.compression = Some("uncompressed".to_string());
+    task.options.global.compression = Some(DFParquetCompression::Uncompressed);
     task.options.global.dictionary_enabled = Some(false);
     run_task_with_pool(task, &schema, batches.clone(), &pool).await?;
     assert_eq!(pool.reserved(), 0);
@@ -785,12 +786,16 @@ async fn test_page_row_limit_is_checked_within_the_limit() -> Result<()> {
         let metadata = Arc::clone(builder.metadata());
         assert_eq!(metadata.num_row_groups(), 1);
         let index = metadata
-            .offset_index()
+            .page_index()
             .ok_or_else(|| internal_datafusion_err!("missing offset index"))?;
-        let actual: Vec<usize> = index[0]
-            .iter()
-            .map(|column| column.page_locations().len())
-            .collect();
+        let actual = (0..metadata.row_group(0).num_columns())
+            .map(|column| {
+                let column = index
+                    .offset_index(0, column)
+                    .ok_or_else(|| internal_datafusion_err!("missing offset index"))?;
+                Ok(column.page_locations().len())
+            })
+            .collect::<Result<Vec<usize>>>()?;
         assert_eq!(actual, pages, "limit {limit} {size_limit:?}");
         let batches = builder.build()?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(concat_batches(&schema, &batches)?, batch(rows)?);
@@ -829,7 +834,7 @@ async fn test_options_reach_file_metadata() -> Result<()> {
 
     let mut task = test_task(Arc::clone(&store), 0);
     task.options.global.created_by = "sail version test".to_string();
-    task.options.global.compression = Some("snappy".to_string());
+    task.options.global.compression = Some(DFParquetCompression::Snappy);
     task.options.global.max_row_group_size = 4;
     task.ordering = Some(ordering);
     task.write_sorting_columns = true;
@@ -2796,7 +2801,8 @@ fn partitioned_write_plan(
     let mut config = ConfigOptions::default();
     config.execution.target_partitions = target_partitions;
     let plan = EnsureRequirements::new().optimize(commit_exec(Arc::new(writer))?, &config)?;
-    SanityCheckPlan::new().optimize(plan, &config)
+    check_plan_tree_sanity(&plan, &config.optimizer)?;
+    Ok(plan)
 }
 
 /// Returns the input of the writer in the plan.
@@ -4553,7 +4559,7 @@ async fn test_partitioned_task_counts_the_memory_of_files_that_are_being_complet
         // The encoded data of a file that waits for the object store is counted,
         // and it has the size of the values when it is not compressed.
         task.options.global.dictionary_enabled = Some(false);
-        task.options.global.compression = Some("uncompressed".to_string());
+        task.options.global.compression = Some(DFParquetCompression::Uncompressed);
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         let metrics = ExecutionPlanMetricsSet::new();
         let mut stream = Box::pin(write_partition(
@@ -4832,7 +4838,7 @@ async fn test_row_group_byte_limit_is_the_size_of_the_values() -> Result<()> {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut task = test_task(Arc::clone(&store), 0);
         task.options.global.dictionary_enabled = Some(false);
-        task.options.global.compression = Some("uncompressed".to_string());
+        task.options.global.compression = Some(DFParquetCompression::Uncompressed);
         task.options.global.data_pagesize_limit = 4096;
         task.options.global.max_row_group_bytes = Some(limit.to_string().parse()?);
         run_task(task, &schema, batches.clone()).await?;
@@ -4878,7 +4884,7 @@ async fn test_jobs_write_the_file_of_the_arrow_writer() -> Result<()> {
     by_rows.global.data_page_row_count_limit = 64;
     let mut small = TableParquetOptions::default();
     small.global.max_row_group_size = 700;
-    small.global.compression = Some("snappy".to_string());
+    small.global.compression = Some(DFParquetCompression::Snappy);
     let mut plain = TableParquetOptions::default();
     plain.global.dictionary_enabled = Some(false);
     plain.global.writer_version = "2.0".parse()?;
@@ -5190,11 +5196,11 @@ async fn test_list_views_in_any_order_are_written_with_content_defined_chunking(
     Ok(())
 }
 
-/// The Arrow writer of version 59.2.0 panics with content-defined chunking
-/// for a boolean column with the writer version 2.0 when a chunk ends where
-/// a data page ends. The write fails with an error that says so.
+/// The Arrow writer of version 59.2.0 panicked with content-defined chunking
+/// for a boolean column with the writer version 2.0 when a chunk ended where
+/// a data page ended. The Arrow writer of version 60.2.0 writes the column.
 #[tokio::test]
-async fn test_panic_of_content_defined_chunking_is_reported_as_not_supported() -> Result<()> {
+async fn test_boolean_column_is_written_with_content_defined_chunking() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, false)]));
     let mut rng = TestRng(7);
     let values: BooleanArray = (0..500_000)
@@ -5208,19 +5214,10 @@ async fn test_panic_of_content_defined_chunking_is_reported_as_not_supported() -
     task.options.global.content_defined_chunking.enabled = true;
     task.options.global.content_defined_chunking.min_chunk_size = 8 * 1024;
     task.options.global.content_defined_chunking.max_chunk_size = 16 * 1024;
-    let result = run_task(task, &schema, vec![batch]).await;
-    assert!(
-        matches!(
-            &result,
-            Err(e) if e.to_string().contains(
-                "Parquet write with content-defined chunking does not support this data \
-                with these options: the Arrow writer has failed with: \
-                RLE value encoder is not initialized"
-            )
-        ),
-        "{result:?}"
-    );
-    assert_eq!(list_files(store.as_ref()).await?, vec![]);
+    run_task(task, &schema, vec![batch.clone()]).await?;
+    let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
+    let (_, rows) = read_parquet(data)?;
+    assert_eq!(rows.columns(), batch.columns());
     Ok(())
 }
 
@@ -6548,7 +6545,7 @@ async fn test_file_size_limit_waits_for_the_first_row_group() -> Result<()> {
     let mut task = test_task(Arc::clone(&store), 0);
     task.options.global.max_row_group_size = 10_000;
     task.options.global.dictionary_enabled = Some(false);
-    task.options.global.compression = Some("uncompressed".to_string());
+    task.options.global.compression = Some(DFParquetCompression::Uncompressed);
     task.max_file_size = 400_000;
     let manifest = manifest_rows(&run_task(task, &schema, batches).await?)?;
     let rows: Vec<_> = manifest.iter().map(|x| x.3).collect();
@@ -6684,13 +6681,25 @@ fn nested_type_cases() -> Result<Vec<DataType>> {
     Ok(types)
 }
 
-/// Returns whether the data type is or contains a dictionary
-/// whose values are binary values of a fixed size.
-fn has_dictionary_of_fixed_size_binary(data_type: &DataType) -> bool {
+/// Returns whether the data type is or contains a data type that the writer
+/// rejects although the Arrow writer of version 60.2.0 writes it: a 32-bit
+/// decimal with a precision of one, and a dictionary whose values are binary
+/// values of a fixed size, views, dictionaries, runs of equal values or nested values.
+/// The Arrow writer of version 59.2.0 failed or panicked for these data types
+/// or wrote a wrong file for them.
+fn is_rejected_and_written_by_arrow_writer(data_type: &DataType) -> bool {
     match data_type {
+        DataType::Decimal32(precision, _) => *precision <= 1,
         DataType::Dictionary(_, value) => {
-            matches!(value.as_ref(), DataType::FixedSizeBinary(_))
-                || has_dictionary_of_fixed_size_binary(value)
+            matches!(
+                value.as_ref(),
+                DataType::FixedSizeBinary(_)
+                    | DataType::Utf8View
+                    | DataType::BinaryView
+                    | DataType::Dictionary(_, _)
+                    | DataType::RunEndEncoded(_, _)
+            ) || value.is_nested()
+                || is_rejected_and_written_by_arrow_writer(value)
         }
         DataType::List(field)
         | DataType::LargeList(field)
@@ -6699,23 +6708,23 @@ fn has_dictionary_of_fixed_size_binary(data_type: &DataType) -> bool {
         | DataType::FixedSizeList(field, _)
         | DataType::Map(field, _)
         | DataType::RunEndEncoded(_, field) => {
-            has_dictionary_of_fixed_size_binary(field.data_type())
+            is_rejected_and_written_by_arrow_writer(field.data_type())
         }
         DataType::Struct(fields) => fields
             .iter()
-            .any(|field| has_dictionary_of_fixed_size_binary(field.data_type())),
+            .any(|field| is_rejected_and_written_by_arrow_writer(field.data_type())),
         _ => false,
     }
 }
 
-/// The Arrow writer writes the binary values of a dictionary with their lengths
-/// to a Parquet column of values of a fixed size, so the file has other values
-/// for every reader that does not take the data type from the Arrow schema.
-/// The writer therefore rejects the data type. When this test fails after an
-/// upgrade of the `parquet` crate, the Arrow writer writes the values correctly
-/// and the data type can be accepted.
+/// The Arrow writer of version 59.2.0 wrote the binary values of a dictionary
+/// with their lengths to a Parquet column of values of a fixed size, so the file
+/// had other values for every reader that did not take the data type from
+/// the Arrow schema, and the writer rejects the data type. The Arrow writer
+/// of version 60.2.0 writes the values correctly. The writer rejects
+/// the data type until it is tested with the writer.
 #[test]
-fn test_dictionary_of_fixed_size_binary_is_written_wrong_by_arrow_writer() -> Result<()> {
+fn test_dictionary_of_fixed_size_binary_is_rejected() -> Result<()> {
     let values =
         FixedSizeBinaryArray::try_from_iter([b"abc".to_vec(), b"xyz".to_vec()].into_iter())?;
     let keys = Int32Array::from(vec![Some(0), None, Some(1), Some(0)]);
@@ -6735,7 +6744,7 @@ fn test_dictionary_of_fixed_size_binary_is_written_wrong_by_arrow_writer() -> Re
     let batches = reader.build()?.collect::<Result<Vec<_>, _>>()?;
     let actual = concat_batches(&batches[0].schema(), &batches)?;
     assert_eq!(actual.column(0).data_type(), &DataType::FixedSizeBinary(3));
-    assert_ne!(actual.column(0).to_data(), expected.to_data());
+    assert_eq!(actual.column(0).to_data(), expected.to_data());
 
     let Err(e) = write_exec(&[vec![]], &schema, None, false) else {
         return Err(internal_datafusion_err!("expected an error"));
@@ -6749,8 +6758,9 @@ fn test_dictionary_of_fixed_size_binary_is_written_wrong_by_arrow_writer() -> Re
 }
 
 /// The data types that the writer rejects are exactly the data types
-/// that the Arrow writer fails or panics for or writes a wrong file for,
-/// and a write of such a data type fails before a file is created.
+/// that the Arrow writer fails or panics for, and the data types of
+/// [`is_rejected_and_written_by_arrow_writer`], and a write of such
+/// a data type fails before a file is created.
 #[tokio::test]
 async fn test_arrow_type_support() -> Result<()> {
     let base = StringArray::from(vec![Some("1"), None, Some("3"), Some("1")]);
@@ -6770,10 +6780,8 @@ async fn test_arrow_type_support() -> Result<()> {
             })
             .await
         };
-        // The Arrow writer writes a wrong file for a dictionary of binary values
-        // of a fixed size, which the writer rejects as well.
         let is_supported =
-            matches!(expected, Ok(Ok(_))) && !has_dictionary_of_fixed_size_binary(&data_type);
+            matches!(expected, Ok(Ok(_))) && !is_rejected_and_written_by_arrow_writer(&data_type);
         let mut inputs = vec![vec![], vec![new_null_array(&data_type, 4)]];
         if can_cast_types(&DataType::Utf8, &data_type)
             && let Ok(values) = cast(&base, &data_type)
@@ -7089,7 +7097,7 @@ async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> R
     let mut config = ConfigOptions::default();
     config.execution.target_partitions = 2;
     let plan = EnsureRequirements::new().optimize(commit_exec(Arc::new(writer))?, &config)?;
-    let plan = SanityCheckPlan::new().optimize(plan, &config)?;
+    check_plan_tree_sanity(&plan, &config.optimizer)?;
     let display = datafusion::physical_plan::displayable(plan.as_ref())
         .indent(true)
         .to_string();

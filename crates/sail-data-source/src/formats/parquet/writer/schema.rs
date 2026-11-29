@@ -31,11 +31,11 @@ pub(super) fn check_file_columns<'a>(columns: impl IntoIterator<Item = &'a Field
 /// if the data type is or contains one.
 ///
 /// These are the data types that the Arrow writer of the `parquet` crate in
-/// version 59.2.0 fails or panics for, or writes a wrong file for. Later versions
-/// write a 32-bit decimal with a precision of one, and dictionaries of binary
-/// values of a fixed size and of nested values, so the data types are to be
-/// compared with the Arrow writer again when the crate is upgraded.
-/// The tests fail when the Arrow writer and this function disagree.
+/// version 59.2.0 fails or panics for, or writes a wrong file for. The Arrow
+/// writer of version 60.2.0 writes a 32-bit decimal with a precision of one,
+/// and dictionaries of binary values of a fixed size, of views, of dictionaries,
+/// of runs of equal values and of nested values, which are still rejected here.
+/// The tests fail when the Arrow writer and this function disagree in another way.
 fn find_unsupported_type(data_type: &DataType) -> Option<&DataType> {
     let unsupported = match data_type {
         DataType::Union(_, _) | DataType::Interval(IntervalUnit::MonthDayNano) => true,

@@ -8,7 +8,7 @@ use object_store::path::Path;
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
 use crate::catalog_support::commit::{
     CatalogCommitOutcome, CatalogTableInfo, IcebergCatalogCommitCoordinator,
-    IcebergCatalogCommitMode, catalog_requirements,
+    IcebergCatalogCommitMode, catalog_requirements, is_catalog_conflict,
 };
 use crate::io::StoreContext;
 use crate::lake_source::{
@@ -216,7 +216,7 @@ pub(crate) async fn commit_snapshot_operation(
                         &store_context,
                         table_url,
                         &metadata,
-                        output_schema.clone(),
+                        crate::procedure::add_files::ImportOutput::AddFiles(output_schema.clone()),
                     )
                     .await?
             }
@@ -614,19 +614,13 @@ fn validate_expiration_response(
     })
 }
 
-fn is_catalog_conflict(error: &DataFusionError) -> bool {
-    matches!(error, DataFusionError::External(error)
-        if matches!(error.downcast_ref::<sail_catalog::error::CatalogError>(),
-            Some(sail_catalog::error::CatalogError::Conflict(_))))
-}
-
 fn procedure_commit_conflict() -> DataFusionError {
     DataFusionError::Execution(format!(
         "Iceberg procedure commit failed after {MAX_PROCEDURE_COMMIT_RETRIES} retries due to concurrent metadata updates"
     ))
 }
 
-async fn stage_manifests(
+pub(crate) async fn stage_manifests(
     store: &StoreContext,
     manifests: &[(String, Vec<u8>)],
 ) -> Result<CreatedPathCleanup> {

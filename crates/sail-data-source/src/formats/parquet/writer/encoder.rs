@@ -1150,7 +1150,10 @@ pub(super) fn logical_size(array: &dyn Array) -> usize {
         _ => {
             let data = array.to_data();
             match data.get_slice_memory_size() {
-                Ok(size) => size + view_data_size(&data),
+                Ok(size) => {
+                    let (values, buffers) = view_data_size(&data);
+                    size.saturating_sub(buffers) + values
+                }
                 Err(_) => array.get_array_memory_size(),
             }
         }
@@ -1175,24 +1178,33 @@ fn list_view_size<O: OffsetSizeTrait>(list: &GenericListViewArray<O>) -> usize {
 
 /// The range of the values of a list array in the array of its values.
 fn offset_range<O: OffsetSizeTrait>(offsets: &OffsetBuffer<O>) -> (usize, usize) {
-    let start = offsets.first().map_or(0, |x| x.as_usize());
-    let end = offsets.last().map_or(start, |x| x.as_usize());
+    let start = offsets.first().as_usize();
+    let end = offsets.last().as_usize();
     (start, end.max(start))
 }
 
 /// The size of the values of view arrays that are stored outside the views,
-/// which the size of a slice of the array data does not include.
-fn view_data_size(data: &ArrayData) -> usize {
+/// and the size of the buffers that hold these values. The size of a slice
+/// of the array data has the buffers in full and not the values of its rows,
+/// although the buffers are shared with the other rows of the array
+/// that the array data is a slice of.
+fn view_data_size(data: &ArrayData) -> (usize, usize) {
     let own = match data.data_type() {
-        DataType::Utf8View | DataType::BinaryView => data
-            .buffer::<u128>(0)
-            .iter()
-            .take(data.len())
-            .map(|view| *view as u32 as usize)
-            .filter(|length| *length > 12)
-            .sum(),
-        _ => 0,
+        DataType::Utf8View | DataType::BinaryView => {
+            let values = data
+                .buffer::<u128>(0)
+                .iter()
+                .take(data.len())
+                .map(|view| *view as u32 as usize)
+                .filter(|length| *length > 12)
+                .sum();
+            let buffers = data.buffers().iter().skip(1).map(|x| x.capacity()).sum();
+            (values, buffers)
+        }
+        _ => (0, 0),
     };
-    let children: usize = data.child_data().iter().map(view_data_size).sum();
-    own + children
+    data.child_data()
+        .iter()
+        .map(view_data_size)
+        .fold(own, |sum, x| (sum.0 + x.0, sum.1 + x.1))
 }

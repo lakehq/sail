@@ -142,7 +142,7 @@ fn with_dictionary(array: &ArrayRef, data_type: &DataType) -> Result<ArrayRef, A
         DataType::Map(field, sorted) => {
             let map = array.as_map();
             let (start, offsets) = rebased_offsets(map.offsets());
-            let length = offsets.last().map_or(0, |x| x.as_usize());
+            let length = offsets.last().as_usize();
             let entries: ArrayRef = Arc::new(map.entries().slice(start, length));
             let entries = with_dictionary(&entries, field.data_type())?;
             let map = MapArray::try_new(
@@ -206,7 +206,7 @@ fn dictionary_of_rows(array: &ArrayRef, keys: &DataType) -> Result<ArrayRef, Arr
 /// Returns the offset of the first value of a list array in the array of its
 /// values, and the offsets of the lists from that value on.
 fn rebased_offsets<O: OffsetSizeTrait>(offsets: &OffsetBuffer<O>) -> (usize, OffsetBuffer<O>) {
-    let start = offsets.first().map_or(0, |x| x.as_usize());
+    let start = offsets.first().as_usize();
     (start, OffsetBuffer::from_lengths(offsets.lengths()))
 }
 
@@ -216,7 +216,7 @@ fn list_with_dictionary<O: OffsetSizeTrait>(
 ) -> Result<ArrayRef, ArrowError> {
     let list = array.as_list::<O>();
     let (start, offsets) = rebased_offsets(list.offsets());
-    let length = offsets.last().map_or(0, |x| x.as_usize());
+    let length = offsets.last().as_usize();
     let values = list.values().slice(start, length);
     let values = with_dictionary(&values, field.data_type())?;
     let list =

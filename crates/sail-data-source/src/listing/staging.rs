@@ -623,6 +623,7 @@ impl MultipartUpload for DeferredUpload {
         Ok(PutResult {
             e_tag: None,
             version: None,
+            extensions: Default::default(),
         })
     }
 

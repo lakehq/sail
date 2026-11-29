@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::{DataType, Field, Metadata};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::helpers::evaluate_partition_prefix;
 use datafusion::logical_expr::execution_props::ExecutionProps;
@@ -226,7 +226,7 @@ pub async fn pruned_partition_list<'a>(
                 .iter()
                 .map(|(n, d)| Field::new(n, d.clone(), true))
                 .collect(),
-            Default::default(),
+            Metadata::new(),
         )?;
 
         let null_partition_name = DEFAULT_PARTITION_NAME;
