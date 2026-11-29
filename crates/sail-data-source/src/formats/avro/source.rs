@@ -99,10 +99,13 @@ impl AvroSource {
         // projected column names to writer ordinals so reader-level pushdown still
         // preserves DataFusion's existing name-based projection semantics.
         let mut projection = Vec::with_capacity(target_schema.fields().len());
+        let mut seen = vec![false; writer_schema.fields().len()];
         for field in target_schema.fields() {
             if let Some((idx, _)) =
                 find_matching_struct_field(writer_schema.fields(), field, self.field_matching)?
+                && !seen[idx]
             {
+                seen[idx] = true;
                 projection.push(idx);
             }
         }
@@ -535,6 +538,153 @@ mod tests {
                 expected_y
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn avro_source_deduplicates_case_insensitive_duplicate_logical_columns()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::datatypes::Int32Type;
+
+        let physical_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&physical_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![7])),
+            ],
+        )?;
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+        ]));
+        let source = AvroSource::new(Arc::clone(&target_schema))
+            .with_field_matching(StructFieldMatching::CaseInsensitiveName);
+        assert_eq!(
+            source
+                .writer_projection_for_schema(physical_schema.as_ref(), target_schema.as_ref(),)?,
+            Some(vec![1])
+        );
+
+        let bytes = encode_avro(&batch)?;
+        let batches = read_avro_batches(
+            bytes,
+            Arc::clone(&target_schema),
+            None,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), target_schema);
+        assert_eq!(batches[0].column(0).as_primitive::<Int32Type>().value(0), 7);
+        assert_eq!(batches[0].column(1).as_primitive::<Int32Type>().value(0), 7);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn avro_source_inferred_mixed_case_multi_file_reads()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::Array;
+        use datafusion::arrow::datatypes::Int32Type;
+
+        use crate::listing::utils::{NanosecondTimestamps, try_merge_normalized_with_matching};
+
+        let f1_struct: Fields = vec![Field::new("x", DataType::Int32, true)].into();
+        let f1_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("s", DataType::Struct(f1_struct.clone()), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![10])),
+                Arc::new(StructArray::try_new(
+                    f1_struct,
+                    vec![Arc::new(Int32Array::from(vec![10]))],
+                    None,
+                )?),
+            ],
+        )?;
+        let f2_struct: Fields = vec![Field::new("X", DataType::Int32, true)].into();
+        let f2_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("A", DataType::Int32, true),
+                Field::new("s", DataType::Struct(f2_struct.clone()), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![20])),
+                Arc::new(StructArray::try_new(
+                    f2_struct,
+                    vec![Arc::new(Int32Array::from(vec![20]))],
+                    None,
+                )?),
+            ],
+        )?;
+
+        let f1_bytes = encode_avro(&f1_batch)?;
+        let f2_bytes = encode_avro(&f2_batch)?;
+        let s1 = read_avro_schema_from_reader(&mut f1_bytes.as_slice())?;
+        let s2 = read_avro_schema_from_reader(&mut f2_bytes.as_slice())?;
+
+        let merged_ci = Arc::new(try_merge_normalized_with_matching(
+            [s1.clone(), s2.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )?);
+        assert_eq!(merged_ci.fields().len(), 2);
+        let DataType::Struct(merged_s) = merged_ci.field(1).data_type() else {
+            return Err("expected struct".into());
+        };
+        assert_eq!(merged_s.len(), 1);
+        for (bytes, expected) in [(f1_bytes.clone(), 10_i32), (f2_bytes.clone(), 20_i32)] {
+            let out = read_avro_batches(
+                bytes,
+                Arc::clone(&merged_ci),
+                None,
+                StructFieldMatching::CaseInsensitiveName,
+            )
+            .await?;
+            assert_eq!(
+                out[0].column(0).as_primitive::<Int32Type>().value(0),
+                expected
+            );
+            assert_eq!(
+                out[0]
+                    .column(1)
+                    .as_struct()
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .value(0),
+                expected
+            );
+        }
+
+        let merged_cs = Arc::new(try_merge_normalized_with_matching(
+            [s1, s2],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::Name,
+        )?);
+        assert_eq!(merged_cs.fields().len(), 3);
+        let out_f1 = read_avro_batches(
+            f1_bytes,
+            Arc::clone(&merged_cs),
+            None,
+            StructFieldMatching::Name,
+        )
+        .await?;
+        assert_eq!(out_f1[0].column(0).as_primitive::<Int32Type>().value(0), 10);
+        assert!(out_f1[0].column(2).is_null(0));
+        let out_f2 = read_avro_batches(
+            f2_bytes,
+            Arc::clone(&merged_cs),
+            None,
+            StructFieldMatching::Name,
+        )
+        .await?;
+        assert!(out_f2[0].column(0).is_null(0));
+        assert_eq!(out_f2[0].column(2).as_primitive::<Int32Type>().value(0), 20);
         Ok(())
     }
 }

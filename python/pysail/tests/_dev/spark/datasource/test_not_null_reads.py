@@ -18,6 +18,7 @@ from pyiceberg.schema import Schema as IcebergSchema
 from pyiceberg.typedef import Record
 from pyiceberg.types import IntegerType as IcebergIntegerType
 from pyiceberg.types import NestedField
+from pyiceberg.types import StructType as IcebergStructType
 from pyspark.sql import Row
 from pyspark.sql.types import (
     ArrayType,
@@ -663,3 +664,121 @@ def test_parquet_hive_default_partition_not_null(spark, tmp_path):
             {"k": 5, "s": {"p": 10}},
             {"k": 6, "s": {"p": 10}},
         ]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Arrow IPC and spark-avro are Sail-tested extensions")
+def test_arrow_and_avro_inferred_mixed_case_multi_file_reads(spark, tmp_path):
+    """Multi-file mixed-case top-level and nested-struct Avro & Arrow reads honor caseSensitive."""
+    arrow_dir = tmp_path / "arrow_mixed_case"
+    f1_arrow = pa.table(
+        {
+            "k": pa.array([1], type=pa.int32()),
+            "a": pa.array([10], type=pa.int32()),
+            "s": pa.array([{"x": 10}], type=pa.struct([pa.field("x", pa.int32())])),
+        }
+    )
+    f2_arrow = pa.table(
+        {
+            "k": pa.array([2], type=pa.int32()),
+            "A": pa.array([20], type=pa.int32()),
+            "s": pa.array([{"X": 20}], type=pa.struct([pa.field("X", pa.int32())])),
+        }
+    )
+    _write_arrow_ipc(arrow_dir / "f1.arrow", f1_arrow)
+    _write_arrow_ipc(arrow_dir / "f2.arrow", f2_arrow)
+
+    avro_dir = tmp_path / "avro_mixed_case"
+    avro_s1 = IcebergSchema(
+        NestedField(1, "k", IcebergIntegerType(), required=False),
+        NestedField(2, "a", IcebergIntegerType(), required=False),
+        NestedField(
+            3,
+            "s",
+            IcebergStructType(NestedField(4, "x", IcebergIntegerType(), required=False)),
+            required=False,
+        ),
+    )
+    avro_s2 = IcebergSchema(
+        NestedField(1, "k", IcebergIntegerType(), required=False),
+        NestedField(2, "A", IcebergIntegerType(), required=False),
+        NestedField(
+            3,
+            "s",
+            IcebergStructType(NestedField(4, "X", IcebergIntegerType(), required=False)),
+            required=False,
+        ),
+    )
+    _write_avro(avro_dir / "f1.avro", avro_s1, [Record(1, 10, Record(10))])
+    _write_avro(avro_dir / "f2.avro", avro_s2, [Record(2, 20, Record(20))])
+
+    prev_cs = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        # caseSensitive=false: merges `a`/`A` and nested `s.x`/`s.X` into single fields without duplication.
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        for fmt, directory in [("arrow", arrow_dir), ("avro", avro_dir)]:
+            df = spark.read.format(fmt).load(str(directory))
+            assert len(df.schema.fields) == 3, f"{fmt}: unexpected schema {df.schema}"
+            s_field = next(f for f in df.schema.fields if f.name.lower() == "s")
+            assert len(s_field.dataType.fields) == 1, f"{fmt}: duplicated struct fields {s_field}"
+            assert df.selectExpr("k", "a", "s.x AS x").orderBy("k").collect() == [
+                Row(k=1, a=10, x=10),
+                Row(k=2, a=20, x=20),
+            ]
+
+        # caseSensitive=true: preserves distinct top-level and nested struct casings.
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        for fmt, directory in [("arrow", arrow_dir), ("avro", avro_dir)]:
+            df = spark.read.format(fmt).load(str(directory))
+            assert len(df.schema.fields) == 4, f"{fmt}: unexpected cs schema {df.schema}"
+            s_field = next(f for f in df.schema.fields if f.name == "s")
+            assert {f.name for f in s_field.dataType.fields} == {"x", "X"}
+            rows = [r.asDict(recursive=True) for r in df.orderBy("k").collect()]
+            assert rows == [
+                {"k": 1, "a": 10, "A": None, "s": {"x": 10, "X": None}},
+                {"k": 2, "a": None, "A": 20, "s": {"x": None, "X": 20}},
+            ]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", prev_cs)
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Arrow IPC format is a Sail extension")
+def test_arrow_ipc_list_view_and_run_end_encoded_struct_reads(spark, tmp_path):
+    """Arrow IPC ListView, LargeListView, and RunEndEncoded(Struct) cast cleanly to Spark types."""
+    arrow_dir = tmp_path / "arrow_lv_ree"
+    lv_arr = pa.array([[1, 2], [3]], type=pa.list_view(pa.int32()))
+    llv_arr = pa.array([[4], [5, 6]], type=pa.large_list_view(pa.int32()))
+    s_lv_arr = pa.StructArray.from_arrays([lv_arr], names=["arr"])
+    ree_vals = pa.array([{"a": 10}, {"a": 20}], type=pa.struct([pa.field("a", pa.int32())]))
+    ree_arr = pa.RunEndEncodedArray.from_arrays(pa.array([1, 2], type=pa.int32()), ree_vals)
+
+    table = pa.table(
+        {
+            "k": pa.array([1, 2], type=pa.int32()),
+            "lv": lv_arr,
+            "llv": llv_arr,
+            "s_lv": s_lv_arr,
+            "ree_s": ree_arr,
+        }
+    )
+    _write_arrow_ipc(arrow_dir / "part-0.arrow", table)
+
+    schema = StructType(
+        [
+            StructField("k", IntegerType(), False),
+            StructField("lv", ArrayType(LongType(), containsNull=False), False),
+            StructField("llv", ArrayType(LongType(), containsNull=False), False),
+            StructField(
+                "s_lv",
+                StructType([StructField("arr", ArrayType(LongType(), containsNull=False), False)]),
+                False,
+            ),
+            StructField("ree_s", StructType([StructField("a", LongType(), False)]), False),
+        ]
+    )
+    df = spark.read.format("arrow").schema(schema).load(str(arrow_dir))
+    _assert_all_nullable(df.schema)
+    rows = [r.asDict(recursive=True) for r in df.orderBy("k").collect()]
+    assert rows == [
+        {"k": 1, "lv": [1, 2], "llv": [4], "s_lv": {"arr": [1, 2]}, "ree_s": {"a": 10}},
+        {"k": 2, "lv": [3], "llv": [5, 6], "s_lv": {"arr": [3]}, "ree_s": {"a": 20}},
+    ]

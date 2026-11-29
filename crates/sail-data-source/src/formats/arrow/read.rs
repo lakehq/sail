@@ -20,7 +20,9 @@ use sail_common_datafusion::schema_evolution::StructFieldMatching;
 
 use crate::formats::arrow::ArrowSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
-use crate::listing::utils::{NanosecondTimestamps, SchemaSampling, try_merge_normalized};
+use crate::listing::utils::{
+    NanosecondTimestamps, SchemaSampling, try_merge_normalized_with_matching,
+};
 
 #[derive(Debug, Default, Clone)]
 pub struct ArrowReadFormat {
@@ -87,7 +89,6 @@ impl ReadFormat for ArrowReadFormat {
         files: &[ListingFileSample<'_>],
         _compression: CompressionTypeVariant,
     ) -> Result<SchemaRef> {
-        let _ = self;
         let mut schemas = vec![];
         for group in files {
             for object in &group.objects {
@@ -117,9 +118,10 @@ impl ReadFormat for ArrowReadFormat {
                 schemas.push(schema.as_ref().clone());
             }
         }
-        Ok(Arc::new(try_merge_normalized(
+        Ok(Arc::new(try_merge_normalized_with_matching(
             schemas,
             NanosecondTimestamps::Report,
+            self.matching,
         )?))
     }
     // SPDX-SnippetEnd

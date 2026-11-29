@@ -659,7 +659,7 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         }
         let target = logical.as_ref().clone().with_data_type(requested.clone());
         validate_parquet_field(logical.name(), &target, physical, self.matching)?;
-        if requested == physical.data_type() {
+        if requested == physical.data_type() && !field_needs_same_type_nullability_check(&target) {
             return Ok(Some(leaf));
         }
         Ok(Some(self.apply_type_cast(leaf, &target, physical)?.data))
@@ -1094,8 +1094,13 @@ fn can_cast_field_with_schema_evolution(
         (
             DataType::List(from_elem)
             | DataType::LargeList(from_elem)
-            | DataType::FixedSizeList(from_elem, _),
-            DataType::List(to_elem) | DataType::LargeList(to_elem),
+            | DataType::FixedSizeList(from_elem, _)
+            | DataType::ListView(from_elem)
+            | DataType::LargeListView(from_elem),
+            DataType::List(to_elem)
+            | DataType::LargeList(to_elem)
+            | DataType::ListView(to_elem)
+            | DataType::LargeListView(to_elem),
         ) => can_cast_field_with_schema_evolution(from_elem, to_elem, matching, cast_mode),
         (
             DataType::FixedSizeList(from_elem, from_len),
@@ -1104,10 +1109,6 @@ fn can_cast_field_with_schema_evolution(
             if from_len != to_len {
                 return Ok(false);
             }
-            can_cast_field_with_schema_evolution(from_elem, to_elem, matching, cast_mode)
-        }
-        (DataType::ListView(from_elem), DataType::ListView(to_elem))
-        | (DataType::LargeListView(from_elem), DataType::LargeListView(to_elem)) => {
             can_cast_field_with_schema_evolution(from_elem, to_elem, matching, cast_mode)
         }
         (DataType::Map(from_entries, _), DataType::Map(to_entries, _)) => {
@@ -1153,6 +1154,19 @@ fn can_cast_field_with_schema_evolution(
             DataType::RunEndEncoded(to_ends, to_vals),
         ) => Ok(can_cast_types(from_ends.data_type(), to_ends.data_type())
             && can_cast_field_with_schema_evolution(from_vals, to_vals, matching, cast_mode)?),
+        (DataType::RunEndEncoded(_, from_vals), _) => {
+            can_cast_field_with_schema_evolution(from_vals, target, matching, cast_mode)
+        }
+        (_, DataType::RunEndEncoded(_, to_vals))
+            if cast_mode != SchemaEvolutionCastMode::Strict
+                || to_vals.data_type().is_nested()
+                || !can_cast_types(source.data_type(), target.data_type()) =>
+        {
+            Ok(
+                can_cast_field_with_schema_evolution(source, to_vals, matching, cast_mode)?
+                    && can_cast_types(to_vals.data_type(), target.data_type()),
+            )
+        }
         (DataType::Union(from_fields, from_mode), DataType::Union(to_fields, to_mode)) => {
             can_cast_union_fields(
                 from_fields,
@@ -1547,6 +1561,9 @@ impl PhysicalExpr for SchemaEvolutionCastColumnExpr {
         let value = self.expr.evaluate(batch)?;
         match value {
             ColumnarValue::Array(array) => Ok(ColumnarValue::Array(self.cast_array(&array)?)),
+            ColumnarValue::Scalar(_) if batch.num_rows() == 0 => Ok(ColumnarValue::Array(
+                new_null_array_for_schema_evolution(self.target_field.data_type(), 0, true)?,
+            )),
             ColumnarValue::Scalar(scalar)
                 if scalar.data_type() == *self.target_field.data_type()
                     && !field_needs_same_type_nullability_check(self.target_field.as_ref()) =>
@@ -1658,19 +1675,42 @@ fn type_has_non_nullable_constraint(data_type: &DataType) -> bool {
     }
 }
 
-/// Returns `true` when `field` requires runtime nullability validation even when
-/// the physical and logical data types are identical.
-///
-/// Arrow's `RecordBatch::try_new` only validates `array.null_count() == 0` for
-/// non-nullable fields, which misses logical nulls carried in `Dictionary` values,
-/// `Union` children, or `RunEndEncoded` values, as well as nested `Union` /
-/// `RunEndEncoded` non-nullable child fields.
-pub fn field_needs_same_type_nullability_check(field: &Field) -> bool {
-    (!field.is_nullable()
+fn field_needs_logical_null_check(field: &Field) -> bool {
+    !field.is_nullable()
         && matches!(
             field.data_type(),
             DataType::Dictionary(_, _) | DataType::Union(_, _) | DataType::RunEndEncoded(_, _)
-        ))
+        )
+}
+
+fn validate_child_field_logical_nullability(
+    child: &ArrayRef,
+    child_field: &Field,
+    column_name: &str,
+    parent_nulls: Option<&NullBuffer>,
+) -> Result<()> {
+    if field_needs_logical_null_check(child_field) && has_unmasked_nulls(child, parent_nulls) {
+        return exec_err!(
+            "Column '{}' field '{}' is declared as non-nullable but contains null values",
+            column_name,
+            child_field.name()
+        );
+    }
+    Ok(())
+}
+
+/// Returns `true` when `field` requires runtime nullability validation even when
+/// the physical and logical data types are identical.
+///
+/// Arrow's `RecordBatch::try_new` and `ArrayData::validate_nulls` only validate
+/// physical `nulls()` (not `logical_nulls()`) on `Struct`, `List`, `LargeList`,
+/// `FixedSizeList`, and `Map` children, and omit `ListView`, `LargeListView`,
+/// `Union`, and `RunEndEncoded` altogether. Thus non-nullable `Dictionary`,
+/// `Union`, and `RunEndEncoded` fields (top-level or nested) and non-nullable
+/// children of `ListView`, `LargeListView`, `Union`, and `RunEndEncoded` need
+/// explicit runtime validation.
+pub fn field_needs_same_type_nullability_check(field: &Field) -> bool {
+    field_needs_logical_null_check(field)
         || type_needs_same_type_nullability_check(field.data_type())
 }
 
@@ -1682,8 +1722,8 @@ pub fn schema_needs_same_type_nullability_check(schema: &Schema) -> bool {
         .any(|field| field_needs_same_type_nullability_check(field))
 }
 
-/// Returns `true` when `data_type` is or contains a `Union` or `RunEndEncoded`
-/// whose Arrow constructors do not enforce non-nullable child fields on their own.
+/// Returns `true` when `data_type` is or contains a child field whose nullability
+/// is not fully enforced by Arrow's `ArrayData::validate_nulls` / `RecordBatch::try_new`.
 fn type_needs_same_type_nullability_check(data_type: &DataType) -> bool {
     match data_type {
         DataType::Union(fields, _) => fields.iter().any(|(_, f)| {
@@ -1692,15 +1732,16 @@ fn type_needs_same_type_nullability_check(data_type: &DataType) -> bool {
         DataType::RunEndEncoded(_, values) => {
             !values.is_nullable() || type_needs_same_type_nullability_check(values.data_type())
         }
+        DataType::ListView(elem) | DataType::LargeListView(elem) => {
+            !elem.is_nullable() || type_needs_same_type_nullability_check(elem.data_type())
+        }
         DataType::Struct(fields) => fields
             .iter()
-            .any(|f| type_needs_same_type_nullability_check(f.data_type())),
+            .any(|f| field_needs_same_type_nullability_check(f)),
         DataType::List(f)
         | DataType::LargeList(f)
         | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::Map(f, _) => type_needs_same_type_nullability_check(f.data_type()),
+        | DataType::Map(f, _) => field_needs_same_type_nullability_check(f),
         DataType::Dictionary(_, v) => type_needs_same_type_nullability_check(v),
         _ => false,
     }
@@ -1986,6 +2027,21 @@ fn cast_array_with_schema_evolution_inner(
         );
     }
 
+    if let DataType::RunEndEncoded(source_run_ends, source_values) = source.data_type()
+        && !matches!(target_field.data_type(), DataType::RunEndEncoded(_, _))
+    {
+        return cast_from_run_end_encoded_with_schema_evolution(
+            source,
+            source_run_ends,
+            source_values,
+            target_field,
+            parent_nulls,
+            cast_options,
+            matching,
+            cast_mode,
+        );
+    }
+
     if cast_mode == SchemaEvolutionCastMode::Parquet
         && let Some(width) =
             source_field.and_then(|field| fixed_decimal_byte_width(field, target_field.data_type()))
@@ -2044,25 +2100,6 @@ fn cast_array_with_schema_evolution_inner(
         return cast_array_recursively(&scaled, target_field.data_type());
     }
 
-    // Convert only offsets here so nested values retain schema-evolution field matching.
-    let offset_cast = match (source.data_type(), target_field.data_type()) {
-        (DataType::LargeList(element) | DataType::FixedSizeList(element, _), DataType::List(_)) => {
-            Some(cast_with_options(
-                source,
-                &DataType::List(Arc::clone(element)),
-                cast_options,
-            )?)
-        }
-        (DataType::List(element) | DataType::FixedSizeList(element, _), DataType::LargeList(_)) => {
-            Some(cast_with_options(
-                source,
-                &DataType::LargeList(Arc::clone(element)),
-                cast_options,
-            )?)
-        }
-        _ => None,
-    };
-    let source = offset_cast.as_ref().unwrap_or(source);
     let element_field = match source.data_type() {
         DataType::List(element)
         | DataType::LargeList(element)
@@ -2084,6 +2121,7 @@ fn cast_array_with_schema_evolution_inner(
         DataType::List(target_elem) => cast_list_array_with_schema_evolution::<i32>(
             source,
             element_field,
+            target_field.name(),
             target_elem,
             parent_nulls,
             cast_options,
@@ -2093,6 +2131,7 @@ fn cast_array_with_schema_evolution_inner(
         DataType::LargeList(target_elem) => cast_list_array_with_schema_evolution::<i64>(
             source,
             element_field,
+            target_field.name(),
             target_elem,
             parent_nulls,
             cast_options,
@@ -2126,6 +2165,12 @@ fn cast_array_with_schema_evolution_inner(
                 cast_options,
                 matching,
                 cast_mode,
+            )?;
+            validate_child_field_logical_nullability(
+                &casted_values,
+                target_elem.as_ref(),
+                target_field.name(),
+                expanded_nulls.as_ref(),
             )?;
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 Arc::clone(target_elem),
@@ -2167,6 +2212,7 @@ fn cast_array_with_schema_evolution_inner(
         ),
         DataType::Map(target_entries, ordered) => cast_map_array_with_schema_evolution(
             source,
+            target_field.name(),
             target_entries,
             *ordered,
             parent_nulls,
@@ -2186,6 +2232,7 @@ fn cast_array_with_schema_evolution_inner(
         DataType::RunEndEncoded(target_run_ends, target_values) => {
             cast_run_end_encoded_array_with_schema_evolution(
                 source,
+                source_field,
                 target_field,
                 target_run_ends,
                 target_values,
@@ -2272,27 +2319,276 @@ fn concat_array_slices(template: &ArrayRef, mut slices: Vec<ArrayRef>) -> Result
     }
 }
 
+fn max_offset_for<O: OffsetSizeTrait>() -> usize {
+    if O::IS_LARGE {
+        i64::MAX as usize
+    } else {
+        i32::MAX as usize
+    }
+}
+
+fn offset_overflow_err(value: usize) -> DataFusionError {
+    datafusion::arrow::error::ArrowError::ComputeError(format!(
+        "Offset overflow: {value} exceeds offset type capacity"
+    ))
+    .into()
+}
+
+fn convert_offset_buffer<SrcO: OffsetSizeTrait, DstO: OffsetSizeTrait>(
+    offsets: &OffsetBuffer<SrcO>,
+) -> Result<OffsetBuffer<DstO>> {
+    let max_offset = max_offset_for::<DstO>();
+    let mut converted = Vec::with_capacity(offsets.len());
+    for offset in offsets.iter() {
+        let value = offset.as_usize();
+        if value > max_offset {
+            return Err(offset_overflow_err(value));
+        }
+        converted.push(DstO::usize_as(value));
+    }
+    Ok(OffsetBuffer::new(ScalarBuffer::from(converted)))
+}
+
+fn convert_scalar_offsets<SrcO: OffsetSizeTrait, DstO: OffsetSizeTrait>(
+    values: &ScalarBuffer<SrcO>,
+) -> Result<ScalarBuffer<DstO>> {
+    let max_offset = max_offset_for::<DstO>();
+    let mut converted = Vec::with_capacity(values.len());
+    for value in values.iter() {
+        let v = value.as_usize();
+        if v > max_offset {
+            return Err(offset_overflow_err(v));
+        }
+        converted.push(DstO::usize_as(v));
+    }
+    Ok(ScalarBuffer::from(converted))
+}
+
+fn list_view_to_list_values_and_offsets<SrcO: OffsetSizeTrait, DstO: OffsetSizeTrait>(
+    offsets: &ScalarBuffer<SrcO>,
+    sizes: &ScalarBuffer<SrcO>,
+    values: &ArrayRef,
+    effective_nulls: Option<&NullBuffer>,
+) -> Result<(ArrayRef, OffsetBuffer<DstO>)> {
+    let len = offsets.len();
+    if len == 0 {
+        return Ok((values.slice(0, 0), OffsetBuffer::new_empty()));
+    }
+    let max_offset = max_offset_for::<DstO>();
+    let mut min_start = usize::MAX;
+    let mut max_end = 0usize;
+    let mut expected_next = 0usize;
+    let mut has_valid_non_empty = false;
+    let mut contiguous = true;
+    for i in 0..len {
+        let size = sizes[i].as_usize();
+        if size == 0 || effective_nulls.is_some_and(|n| n.is_null(i)) {
+            continue;
+        }
+        let off = offsets[i].as_usize();
+        let end = off
+            .checked_add(size)
+            .ok_or_else(|| exec_datafusion_err!("ListView offset + size overflow at row {i}"))?;
+        if !has_valid_non_empty {
+            has_valid_non_empty = true;
+            min_start = off;
+            max_end = end;
+            expected_next = end;
+        } else {
+            if off != expected_next {
+                contiguous = false;
+            }
+            min_start = min_start.min(off);
+            max_end = max_end.max(end);
+            expected_next = end;
+        }
+    }
+    if !has_valid_non_empty {
+        return Ok((
+            values.slice(0, 0),
+            OffsetBuffer::new(ScalarBuffer::from(vec![DstO::usize_as(0); len + 1])),
+        ));
+    }
+    if contiguous {
+        let span = max_end - min_start;
+        if span > max_offset {
+            return Err(offset_overflow_err(span));
+        }
+        let sliced_values = if min_start == 0 && max_end == values.len() {
+            Arc::clone(values)
+        } else {
+            values.slice(min_start, span)
+        };
+        let mut new_offsets = Vec::with_capacity(len + 1);
+        let mut acc = 0usize;
+        new_offsets.push(DstO::usize_as(0));
+        for i in 0..len {
+            let size = sizes[i].as_usize();
+            if size > 0 && effective_nulls.is_none_or(|n| n.is_valid(i)) {
+                acc += size;
+            }
+            new_offsets.push(DstO::usize_as(acc));
+        }
+        return Ok((
+            sliced_values,
+            OffsetBuffer::new(ScalarBuffer::from(new_offsets)),
+        ));
+    }
+    let mut slices = Vec::new();
+    let mut new_offsets = Vec::with_capacity(len + 1);
+    let mut acc = 0usize;
+    new_offsets.push(DstO::usize_as(0));
+    for i in 0..len {
+        let size = sizes[i].as_usize();
+        if size > 0 && effective_nulls.is_none_or(|n| n.is_valid(i)) {
+            let next_acc = acc
+                .checked_add(size)
+                .ok_or_else(|| exec_datafusion_err!("List offset overflow"))?;
+            if next_acc > max_offset {
+                return Err(offset_overflow_err(next_acc));
+            }
+            slices.push(values.slice(offsets[i].as_usize(), size));
+            acc = next_acc;
+        }
+        new_offsets.push(DstO::usize_as(acc));
+    }
+    let compacted = concat_array_slices(values, slices)?;
+    Ok((
+        compacted,
+        OffsetBuffer::new(ScalarBuffer::from(new_offsets)),
+    ))
+}
+
+fn extract_list_values_and_offsets<O: OffsetSizeTrait>(
+    source: &ArrayRef,
+    parent_nulls: Option<&NullBuffer>,
+    needs_null_cleanup: bool,
+) -> Result<(ArrayRef, OffsetBuffer<O>, Option<NullBuffer>)> {
+    if let Some(source_list) = source.as_any().downcast_ref::<GenericListArray<O>>() {
+        let effective_nulls = NullBuffer::union(parent_nulls, source_list.nulls());
+        let (values, offsets) = prepare_list_values_and_offsets(
+            source_list.offsets(),
+            source_list.values(),
+            effective_nulls.as_ref(),
+            needs_null_cleanup,
+        )?;
+        return Ok((values, offsets, effective_nulls));
+    }
+    if let Some(source_list) = source.as_any().downcast_ref::<ListArray>() {
+        let effective_nulls = NullBuffer::union(parent_nulls, source_list.nulls());
+        let (values, offsets) = prepare_list_values_and_offsets(
+            source_list.offsets(),
+            source_list.values(),
+            effective_nulls.as_ref(),
+            needs_null_cleanup,
+        )?;
+        return Ok((values, convert_offset_buffer(&offsets)?, effective_nulls));
+    }
+    if let Some(source_list) = source.as_any().downcast_ref::<LargeListArray>() {
+        let effective_nulls = NullBuffer::union(parent_nulls, source_list.nulls());
+        let (values, offsets) = prepare_list_values_and_offsets(
+            source_list.offsets(),
+            source_list.values(),
+            effective_nulls.as_ref(),
+            needs_null_cleanup,
+        )?;
+        return Ok((values, convert_offset_buffer(&offsets)?, effective_nulls));
+    }
+    if let Some(fsl) = source.as_any().downcast_ref::<FixedSizeListArray>() {
+        let effective_nulls = NullBuffer::union(parent_nulls, fsl.nulls());
+        let size = usize::try_from(fsl.value_length()).map_err(|_| {
+            exec_datafusion_err!(
+                "FixedSizeList size {} cannot be negative",
+                fsl.value_length()
+            )
+        })?;
+        let len = fsl.len();
+        let max_offset = max_offset_for::<O>();
+        let values = fsl.values();
+        let has_null_rows = needs_null_cleanup
+            && size > 0
+            && effective_nulls.as_ref().is_some_and(|n| n.null_count() > 0);
+        if !has_null_rows {
+            let total = len
+                .checked_mul(size)
+                .ok_or_else(|| exec_datafusion_err!("List offset overflow"))?;
+            if total > max_offset {
+                return Err(offset_overflow_err(total));
+            }
+            let mut offsets = Vec::with_capacity(len + 1);
+            for i in 0..=len {
+                offsets.push(O::usize_as(i * size));
+            }
+            return Ok((
+                Arc::clone(values),
+                OffsetBuffer::new(ScalarBuffer::from(offsets)),
+                effective_nulls,
+            ));
+        }
+        let mut slices = Vec::new();
+        let mut new_offsets = Vec::with_capacity(len + 1);
+        let mut acc = 0usize;
+        new_offsets.push(O::usize_as(0));
+        for i in 0..len {
+            if effective_nulls.as_ref().is_none_or(|n| n.is_valid(i)) {
+                let next_acc = acc
+                    .checked_add(size)
+                    .ok_or_else(|| exec_datafusion_err!("List offset overflow"))?;
+                if next_acc > max_offset {
+                    return Err(offset_overflow_err(next_acc));
+                }
+                slices.push(values.slice(i * size, size));
+                acc = next_acc;
+            }
+            new_offsets.push(O::usize_as(acc));
+        }
+        let compacted = concat_array_slices(values, slices)?;
+        return Ok((
+            compacted,
+            OffsetBuffer::new(ScalarBuffer::from(new_offsets)),
+            effective_nulls,
+        ));
+    }
+    if let Some(lv) = source.as_any().downcast_ref::<GenericListViewArray<i32>>() {
+        let effective_nulls = NullBuffer::union(parent_nulls, lv.nulls());
+        let (values, offsets) = list_view_to_list_values_and_offsets::<i32, O>(
+            lv.offsets(),
+            lv.sizes(),
+            lv.values(),
+            effective_nulls.as_ref(),
+        )?;
+        return Ok((values, offsets, effective_nulls));
+    }
+    if let Some(llv) = source.as_any().downcast_ref::<GenericListViewArray<i64>>() {
+        let effective_nulls = NullBuffer::union(parent_nulls, llv.nulls());
+        let (values, offsets) = list_view_to_list_values_and_offsets::<i64, O>(
+            llv.offsets(),
+            llv.sizes(),
+            llv.values(),
+            effective_nulls.as_ref(),
+        )?;
+        return Ok((values, offsets, effective_nulls));
+    }
+    let kind = if O::IS_LARGE { "large list" } else { "list" };
+    exec_err!(
+        "Cannot cast column of type {} to {kind} type. Source must be a {kind} to cast to {kind}.",
+        source.data_type()
+    )
+}
+
 fn cast_list_array_with_schema_evolution<O: OffsetSizeTrait>(
     source: &ArrayRef,
     source_elem: Option<&Field>,
+    column_name: &str,
     target_elem: &Arc<Field>,
     parent_nulls: Option<&NullBuffer>,
     cast_options: &CastOptions,
     matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
 ) -> Result<ArrayRef> {
-    let Some(source_list) = source.as_any().downcast_ref::<GenericListArray<O>>() else {
-        let kind = if O::IS_LARGE { "large list" } else { "list" };
-        return exec_err!(
-            "Cannot cast column of type {} to {kind} type. Source must be a {kind} to cast to {kind}.",
-            source.data_type()
-        );
-    };
-    let effective_nulls = NullBuffer::union(parent_nulls, source_list.nulls());
-    let (prepared_values, prepared_offsets) = prepare_list_values_and_offsets(
-        source_list.offsets(),
-        source_list.values(),
-        effective_nulls.as_ref(),
+    let (prepared_values, prepared_offsets, effective_nulls) = extract_list_values_and_offsets::<O>(
+        source,
+        parent_nulls,
         field_has_non_nullable_constraint(target_elem),
     )?;
     let casted_values = cast_array_with_schema_evolution_inner(
@@ -2303,6 +2599,12 @@ fn cast_list_array_with_schema_evolution<O: OffsetSizeTrait>(
         cast_options,
         matching,
         cast_mode,
+    )?;
+    validate_child_field_logical_nullability(
+        &casted_values,
+        target_elem.as_ref(),
+        column_name,
+        None,
     )?;
     Ok(Arc::new(GenericListArray::<O>::try_new(
         Arc::clone(target_elem),
@@ -2429,6 +2731,85 @@ fn prepare_list_view_values_and_offsets<O: OffsetSizeTrait>(
     ))
 }
 
+struct ExtractedListView<O: OffsetSizeTrait> {
+    values: ArrayRef,
+    offsets: ScalarBuffer<O>,
+    sizes: ScalarBuffer<O>,
+    nulls: Option<NullBuffer>,
+}
+
+fn extract_list_view_values_and_offsets<O: OffsetSizeTrait>(
+    source: &ArrayRef,
+    parent_nulls: Option<&NullBuffer>,
+    needs_null_cleanup: bool,
+) -> Result<Option<ExtractedListView<O>>> {
+    if let Some(source_list) = source.as_any().downcast_ref::<GenericListViewArray<O>>() {
+        let nulls = NullBuffer::union(parent_nulls, source_list.nulls());
+        let (values, offsets, sizes) = prepare_list_view_values_and_offsets(
+            source_list.offsets(),
+            source_list.sizes(),
+            source_list.values(),
+            nulls.as_ref(),
+            needs_null_cleanup,
+        )?;
+        return Ok(Some(ExtractedListView {
+            values,
+            offsets,
+            sizes,
+            nulls,
+        }));
+    }
+    if let Some(source_list) = source.as_any().downcast_ref::<GenericListViewArray<i32>>() {
+        let nulls = NullBuffer::union(parent_nulls, source_list.nulls());
+        let (values, offsets, sizes) = prepare_list_view_values_and_offsets(
+            source_list.offsets(),
+            source_list.sizes(),
+            source_list.values(),
+            nulls.as_ref(),
+            needs_null_cleanup,
+        )?;
+        return Ok(Some(ExtractedListView {
+            values,
+            offsets: convert_scalar_offsets(&offsets)?,
+            sizes: convert_scalar_offsets(&sizes)?,
+            nulls,
+        }));
+    }
+    if let Some(source_list) = source.as_any().downcast_ref::<GenericListViewArray<i64>>() {
+        let nulls = NullBuffer::union(parent_nulls, source_list.nulls());
+        let (values, offsets, sizes) = prepare_list_view_values_and_offsets(
+            source_list.offsets(),
+            source_list.sizes(),
+            source_list.values(),
+            nulls.as_ref(),
+            needs_null_cleanup,
+        )?;
+        return Ok(Some(ExtractedListView {
+            values,
+            offsets: convert_scalar_offsets(&offsets)?,
+            sizes: convert_scalar_offsets(&sizes)?,
+            nulls,
+        }));
+    }
+    if matches!(
+        source.data_type(),
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
+    ) {
+        let (values, offsets, nulls) =
+            extract_list_values_and_offsets::<O>(source, parent_nulls, needs_null_cleanup)?;
+        let len = offsets.len().saturating_sub(1);
+        let lv_offsets = offsets.inner().slice(0, len);
+        let lv_sizes = ScalarBuffer::from_iter(offsets.windows(2).map(|w| w[1] - w[0]));
+        return Ok(Some(ExtractedListView {
+            values,
+            offsets: lv_offsets,
+            sizes: lv_sizes,
+            nulls,
+        }));
+    }
+    Ok(None)
+}
+
 fn cast_list_view_array_with_schema_evolution<O: OffsetSizeTrait>(
     source: &ArrayRef,
     source_elem: Option<&Field>,
@@ -2439,21 +2820,23 @@ fn cast_list_view_array_with_schema_evolution<O: OffsetSizeTrait>(
     matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
 ) -> Result<ArrayRef> {
-    let Some(source_list) = source.as_any().downcast_ref::<GenericListViewArray<O>>() else {
+    let Some(ExtractedListView {
+        values: prepared_values,
+        offsets: prepared_offsets,
+        sizes: prepared_sizes,
+        nulls: effective_nulls,
+    }) = extract_list_view_values_and_offsets::<O>(
+        source,
+        parent_nulls,
+        field_has_non_nullable_constraint(target_elem),
+    )?
+    else {
         return Ok(cast_with_options(
             source,
             target_field.data_type(),
             cast_options,
         )?);
     };
-    let effective_nulls = NullBuffer::union(parent_nulls, source_list.nulls());
-    let (prepared_values, prepared_offsets, prepared_sizes) = prepare_list_view_values_and_offsets(
-        source_list.offsets(),
-        source_list.sizes(),
-        source_list.values(),
-        effective_nulls.as_ref(),
-        field_has_non_nullable_constraint(target_elem),
-    )?;
     let casted_values = cast_array_with_schema_evolution_inner(
         &prepared_values,
         source_elem,
@@ -2462,6 +2845,12 @@ fn cast_list_view_array_with_schema_evolution<O: OffsetSizeTrait>(
         cast_options,
         matching,
         cast_mode,
+    )?;
+    validate_child_field_logical_nullability(
+        &casted_values,
+        target_elem.as_ref(),
+        target_field.name(),
+        None,
     )?;
     Ok(Arc::new(GenericListViewArray::<O>::try_new(
         Arc::clone(target_elem),
@@ -2614,6 +3003,7 @@ fn cast_union_array_with_schema_evolution(
 
 fn cast_map_array_with_schema_evolution(
     source: &ArrayRef,
+    column_name: &str,
     target_entries: &Arc<Field>,
     ordered: bool,
     parent_nulls: Option<&NullBuffer>,
@@ -2654,22 +3044,30 @@ fn cast_map_array_with_schema_evolution(
 
     for (index, target_child) in target_kv_fields.iter().enumerate() {
         kv_fields.push(Arc::clone(target_child));
-        match map_entry_index(prepared_entries.fields(), index, target_child, cast_mode) {
-            Some(i) => kv_arrays.push(cast_array_with_schema_evolution_inner(
-                prepared_entries.column(i),
-                Some(&prepared_entries.fields()[i]),
-                target_child.as_ref(),
-                None,
-                cast_options,
-                matching,
-                cast_mode,
-            )?),
-            None => kv_arrays.push(new_null_array_for_schema_evolution(
-                target_child.data_type(),
-                num_entries,
-                false,
-            )?),
-        }
+        let kv_array =
+            match map_entry_index(prepared_entries.fields(), index, target_child, cast_mode) {
+                Some(i) => cast_array_with_schema_evolution_inner(
+                    prepared_entries.column(i),
+                    Some(&prepared_entries.fields()[i]),
+                    target_child.as_ref(),
+                    None,
+                    cast_options,
+                    matching,
+                    cast_mode,
+                )?,
+                None => new_null_array_for_schema_evolution(
+                    target_child.data_type(),
+                    num_entries,
+                    false,
+                )?,
+            };
+        validate_child_field_logical_nullability(
+            &kv_array,
+            target_child.as_ref(),
+            column_name,
+            None,
+        )?;
+        kv_arrays.push(kv_array);
     }
 
     let new_entries = StructArray::try_new(kv_fields.into(), kv_arrays, None)?;
@@ -2889,8 +3287,76 @@ fn slice_run_end_encoded<K: RunEndIndexType>(
     (values_slice, run_ends_array, active_runs)
 }
 
+fn expand_run_end_indices<K: RunEndIndexType>(
+    source: &ArrayRef,
+) -> Result<datafusion::arrow::array::UInt32Array> {
+    let run_array = source.as_run::<K>();
+    let mut indices = Vec::with_capacity(run_array.len());
+    let mut prev_end = 0usize;
+    for (phys_idx, end) in run_array.run_ends().sliced_values().enumerate() {
+        let phys_idx = u32::try_from(phys_idx).map_err(|_| {
+            exec_datafusion_err!("RunEndEncoded run count {phys_idx} exceeds u32::MAX")
+        })?;
+        let end = end.as_usize();
+        indices.resize(indices.len() + (end - prev_end), phys_idx);
+        prev_end = end;
+    }
+    Ok(datafusion::arrow::array::UInt32Array::from(indices))
+}
+
+fn cast_from_run_end_encoded_with_schema_evolution(
+    source: &ArrayRef,
+    source_run_ends: &Field,
+    source_values: &Field,
+    target_field: &Field,
+    parent_nulls: Option<&NullBuffer>,
+    cast_options: &CastOptions,
+    matching: StructFieldMatching,
+    cast_mode: SchemaEvolutionCastMode,
+) -> Result<ArrayRef> {
+    let (values_slice, _, active_runs) = match source_run_ends.data_type() {
+        DataType::Int16 => slice_run_end_encoded::<Int16Type>(source, parent_nulls),
+        DataType::Int32 => slice_run_end_encoded::<Int32Type>(source, parent_nulls),
+        DataType::Int64 => slice_run_end_encoded::<Int64Type>(source, parent_nulls),
+        other => {
+            return exec_err!(
+                "Cannot cast RunEndEncoded column '{}' with run-end type {}",
+                target_field.name(),
+                other
+            );
+        }
+    };
+    let casted_values = cast_array_with_schema_evolution_inner(
+        &values_slice,
+        Some(source_values),
+        target_field,
+        active_runs.as_ref(),
+        cast_options,
+        matching,
+        cast_mode,
+    )?;
+    if source.is_empty() {
+        return Ok(casted_values);
+    }
+    let indices = match source_run_ends.data_type() {
+        DataType::Int16 => expand_run_end_indices::<Int16Type>(source)?,
+        DataType::Int32 => expand_run_end_indices::<Int32Type>(source)?,
+        DataType::Int64 => expand_run_end_indices::<Int64Type>(source)?,
+        other => {
+            return exec_err!(
+                "Cannot cast RunEndEncoded column '{}' with run-end type {}",
+                target_field.name(),
+                other
+            );
+        }
+    };
+    Ok(take(casted_values.as_ref(), &indices, None)?)
+}
+
+#[expect(clippy::too_many_arguments)]
 fn cast_run_end_encoded_array_with_schema_evolution(
     source: &ArrayRef,
+    source_field: Option<&Field>,
     target_field: &Field,
     target_run_ends: &Field,
     target_values: &Field,
@@ -2900,14 +3366,28 @@ fn cast_run_end_encoded_array_with_schema_evolution(
     cast_mode: SchemaEvolutionCastMode,
 ) -> Result<ArrayRef> {
     let DataType::RunEndEncoded(source_run_ends, source_values) = source.data_type() else {
-        let casted = cast_with_options(source, target_field.data_type(), cast_options)?;
+        let casted_values = cast_array_with_schema_evolution_inner(
+            source,
+            source_field,
+            target_values,
+            parent_nulls,
+            cast_options,
+            matching,
+            cast_mode,
+        )?;
         validate_run_end_values_nullability(
-            &casted,
+            &casted_values,
             target_field.name(),
             target_values,
             parent_nulls,
         )?;
-        return Ok(casted);
+        let encoded = cast_with_options(&casted_values, target_field.data_type(), cast_options)?;
+        let encoded_data = encoded.to_data();
+        let data = ArrayData::builder(target_field.data_type().clone())
+            .len(encoded_data.len())
+            .child_data(encoded_data.child_data().to_vec())
+            .build()?;
+        return Ok(make_array(data));
     };
     let (values_slice, run_ends_array, active_runs) = match source_run_ends.data_type() {
         DataType::Int16 => slice_run_end_encoded::<Int16Type>(source, parent_nulls),
@@ -3005,6 +3485,12 @@ fn validate_same_type_unchecked_nullability(
             if let Some(s) = array.as_any().downcast_ref::<StructArray>() {
                 let effective = NullBuffer::union(parent_nulls, s.nulls());
                 for (col, field) in s.columns().iter().zip(fields.iter()) {
+                    validate_child_field_logical_nullability(
+                        col,
+                        field.as_ref(),
+                        column_name,
+                        effective.as_ref(),
+                    )?;
                     if type_needs_same_type_nullability_check(field.data_type()) {
                         validate_same_type_unchecked_nullability(
                             col,
@@ -3016,42 +3502,38 @@ fn validate_same_type_unchecked_nullability(
                 }
             }
         }
-        DataType::List(elem) => validate_same_type_list_nullability::<i32>(
-            array,
-            elem.data_type(),
-            column_name,
-            parent_nulls,
-        )?,
-        DataType::LargeList(elem) => validate_same_type_list_nullability::<i64>(
-            array,
-            elem.data_type(),
-            column_name,
-            parent_nulls,
-        )?,
+        DataType::List(elem) => {
+            validate_same_type_list_nullability::<i32>(array, elem, column_name, parent_nulls)?
+        }
+        DataType::LargeList(elem) => {
+            validate_same_type_list_nullability::<i64>(array, elem, column_name, parent_nulls)?
+        }
         DataType::FixedSizeList(elem, size) => {
             if let Some(list) = array.as_any().downcast_ref::<FixedSizeListArray>() {
                 let effective = NullBuffer::union(parent_nulls, list.nulls());
                 let expanded = effective.as_ref().map(|n| n.expand(*size as usize));
-                validate_same_type_unchecked_nullability(
+                validate_child_field_logical_nullability(
                     list.values(),
-                    elem.data_type(),
+                    elem.as_ref(),
                     column_name,
                     expanded.as_ref(),
                 )?;
+                if type_needs_same_type_nullability_check(elem.data_type()) {
+                    validate_same_type_unchecked_nullability(
+                        list.values(),
+                        elem.data_type(),
+                        column_name,
+                        expanded.as_ref(),
+                    )?;
+                }
             }
         }
-        DataType::ListView(elem) => validate_same_type_list_view_nullability::<i32>(
-            array,
-            elem.data_type(),
-            column_name,
-            parent_nulls,
-        )?,
-        DataType::LargeListView(elem) => validate_same_type_list_view_nullability::<i64>(
-            array,
-            elem.data_type(),
-            column_name,
-            parent_nulls,
-        )?,
+        DataType::ListView(elem) => {
+            validate_same_type_list_view_nullability::<i32>(array, elem, column_name, parent_nulls)?
+        }
+        DataType::LargeListView(elem) => {
+            validate_same_type_list_view_nullability::<i64>(array, elem, column_name, parent_nulls)?
+        }
         DataType::Map(entries, _) => {
             if let Some(map) = array.as_any().downcast_ref::<MapArray>() {
                 let effective = NullBuffer::union(parent_nulls, map.nulls());
@@ -3086,7 +3568,7 @@ fn validate_same_type_unchecked_nullability(
 
 fn validate_same_type_list_nullability<O: OffsetSizeTrait>(
     array: &ArrayRef,
-    elem_type: &DataType,
+    elem: &Field,
     column_name: &str,
     parent_nulls: Option<&NullBuffer>,
 ) -> Result<()> {
@@ -3098,14 +3580,17 @@ fn validate_same_type_list_nullability<O: OffsetSizeTrait>(
             effective.as_ref(),
             true,
         )?;
-        validate_same_type_unchecked_nullability(&values, elem_type, column_name, None)?;
+        validate_child_field_logical_nullability(&values, elem, column_name, None)?;
+        if type_needs_same_type_nullability_check(elem.data_type()) {
+            validate_same_type_unchecked_nullability(&values, elem.data_type(), column_name, None)?;
+        }
     }
     Ok(())
 }
 
 fn validate_same_type_list_view_nullability<O: OffsetSizeTrait>(
     array: &ArrayRef,
-    elem_type: &DataType,
+    elem: &Field,
     column_name: &str,
     parent_nulls: Option<&NullBuffer>,
 ) -> Result<()> {
@@ -3118,7 +3603,16 @@ fn validate_same_type_list_view_nullability<O: OffsetSizeTrait>(
             effective.as_ref(),
             true,
         )?;
-        validate_same_type_unchecked_nullability(&values, elem_type, column_name, None)?;
+        if !elem.is_nullable() && has_unmasked_nulls(&values, None) {
+            return exec_err!(
+                "Column '{}' list element field '{}' is declared as non-nullable but contains null values",
+                column_name,
+                elem.name()
+            );
+        }
+        if type_needs_same_type_nullability_check(elem.data_type()) {
+            validate_same_type_unchecked_nullability(&values, elem.data_type(), column_name, None)?;
+        }
     }
     Ok(())
 }
@@ -3207,9 +3701,9 @@ fn cast_struct_array_to_fields(
 
     for target_child in target_fields {
         fields.push(Arc::clone(target_child));
-        match find_matching_struct_field(source_struct.fields(), target_child, matching)? {
-            Some((source_index, source_child)) => {
-                arrays.push(cast_array_with_schema_evolution_inner(
+        let child_array =
+            match find_matching_struct_field(source_struct.fields(), target_child, matching)? {
+                Some((source_index, source_child)) => cast_array_with_schema_evolution_inner(
                     source_struct.column(source_index),
                     Some(source_child),
                     target_child.as_ref(),
@@ -3217,19 +3711,25 @@ fn cast_struct_array_to_fields(
                     cast_options,
                     matching,
                     cast_mode,
-                )?);
-            }
-            None => arrays.push(match field_default_array(target_child, num_rows)? {
-                Some(value) => value,
-                None => new_null_array_for_schema_evolution(
-                    target_child.data_type(),
-                    num_rows,
-                    effective_nulls
-                        .as_ref()
-                        .is_some_and(|nulls| nulls.null_count() == num_rows),
                 )?,
-            }),
-        }
+                None => match field_default_array(target_child, num_rows)? {
+                    Some(value) => value,
+                    None => new_null_array_for_schema_evolution(
+                        target_child.data_type(),
+                        num_rows,
+                        effective_nulls
+                            .as_ref()
+                            .is_some_and(|nulls| nulls.null_count() == num_rows),
+                    )?,
+                },
+            };
+        validate_child_field_logical_nullability(
+            &child_array,
+            target_child.as_ref(),
+            target_child.name(),
+            effective_nulls.as_ref(),
+        )?;
+        arrays.push(child_array);
     }
 
     Ok(Arc::new(StructArray::try_new_with_length(
@@ -5654,6 +6154,661 @@ mod tests {
             err.to_string().contains("overflow"),
             "expected overflow error, got: {err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_zero_row_batch_with_null_scalar_succeeds_for_non_nullable_targets() -> Result<()> {
+        let empty_schema = Arc::new(Schema::empty());
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&empty_schema));
+
+        // CASE1a: same-type Int32(None) -> Int32 NOT NULL on 0-row batch.
+        let expr_1a = SchemaEvolutionCastColumnExpr::from_parts(
+            Arc::new(Literal::new(ScalarValue::Int32(None))),
+            Arc::new(Field::new("c", DataType::Int32, true)),
+            Arc::new(Field::new("c", DataType::Int32, false)),
+            None,
+            StructFieldMatching::Name,
+            SchemaEvolutionCastMode::Strict,
+        );
+        let out_1a = expr_1a
+            .evaluate(&empty_batch)?
+            .into_array(empty_batch.num_rows())?;
+        assert_eq!(out_1a.len(), 0);
+        assert_eq!(out_1a.data_type(), &DataType::Int32);
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("c", DataType::Int32, false)])),
+            vec![out_1a],
+        )?;
+
+        // CASE1b: cross-type Int32(None) -> Int64 NOT NULL on 0-row batch.
+        let expr_1b = SchemaEvolutionCastColumnExpr::from_parts(
+            Arc::new(Literal::new(ScalarValue::Int32(None))),
+            Arc::new(Field::new("c", DataType::Int32, true)),
+            Arc::new(Field::new("c", DataType::Int64, false)),
+            None,
+            StructFieldMatching::Name,
+            SchemaEvolutionCastMode::Strict,
+        );
+        let out_1b = expr_1b
+            .evaluate(&empty_batch)?
+            .into_array(empty_batch.num_rows())?;
+        assert_eq!(out_1b.len(), 0);
+        assert_eq!(out_1b.data_type(), &DataType::Int64);
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("c", DataType::Int64, false)])),
+            vec![out_1b],
+        )?;
+
+        // CASE1c: same-type Struct(None) -> Struct<a: Int32 NOT NULL> NOT NULL on 0-row batch.
+        let struct_fields: Fields = vec![Field::new("a", DataType::Int32, false)].into();
+        let struct_scalar =
+            ScalarValue::Struct(Arc::new(StructArray::new_null(struct_fields.clone(), 1)));
+        let expr_1c = SchemaEvolutionCastColumnExpr::from_parts(
+            Arc::new(Literal::new(struct_scalar)),
+            Arc::new(Field::new(
+                "s",
+                DataType::Struct(struct_fields.clone()),
+                true,
+            )),
+            Arc::new(Field::new(
+                "s",
+                DataType::Struct(struct_fields.clone()),
+                false,
+            )),
+            None,
+            StructFieldMatching::Name,
+            SchemaEvolutionCastMode::Strict,
+        );
+        let out_1c = expr_1c
+            .evaluate(&empty_batch)?
+            .into_array(empty_batch.num_rows())?;
+        assert_eq!(out_1c.len(), 0);
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "s",
+                DataType::Struct(struct_fields),
+                false,
+            )])),
+            vec![out_1c],
+        )?;
+
+        // Also RunEndEncoded(values NOT NULL) preserves exact target DataType on 0-row batch.
+        let ree_ty = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Int32, false)),
+        );
+        let expr_ree = SchemaEvolutionCastColumnExpr::from_parts(
+            Arc::new(Literal::new(ScalarValue::Int32(None))),
+            Arc::new(Field::new("r", DataType::Int32, true)),
+            Arc::new(Field::new("r", ree_ty.clone(), false)),
+            None,
+            StructFieldMatching::Name,
+            SchemaEvolutionCastMode::Strict,
+        );
+        let out_ree = expr_ree
+            .evaluate(&empty_batch)?
+            .into_array(empty_batch.num_rows())?;
+        assert_eq!(out_ree.len(), 0);
+        assert_eq!(out_ree.data_type(), &ree_ty);
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("r", ree_ty, false)])),
+            vec![out_ree],
+        )?;
+
+        // Non-empty batch still rejects null scalar for non-nullable target.
+        let one_row_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )?;
+        assert!(expr_1a.evaluate(&one_row_batch).is_err());
+        assert!(expr_1b.evaluate(&one_row_batch).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn non_ree_to_ree_preserves_non_nullable_values_type_and_rejects_dict_null_keys() -> Result<()>
+    {
+        let ree_nn_ty = DataType::RunEndEncoded(
+            Arc::new(Field::new("ends", DataType::Int32, false)),
+            Arc::new(Field::new("vals", DataType::Int32, false)),
+        );
+
+        // CASE3a: Int32 (nullable, 0 nulls) -> REE(values NOT NULL) via adapter + RecordBatch::try_new.
+        let physical_schema = Arc::new(Schema::new(vec![Field::new("r", DataType::Int32, true)]));
+        let logical_schema = Arc::new(Schema::new(vec![Field::new("r", ree_nn_ty.clone(), false)]));
+        let adapter = SchemaEvolutionPhysicalExprAdapterFactory {}
+            .create(Arc::clone(&logical_schema), Arc::clone(&physical_schema))?;
+        let rewritten = adapter.rewrite(Arc::new(Column::new("r", 0)))?;
+        let batch = RecordBatch::try_new(
+            physical_schema,
+            vec![Arc::new(Int32Array::from(vec![
+                Some(10),
+                Some(10),
+                Some(20),
+            ]))],
+        )?;
+        let out = rewritten.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(out.data_type(), &ree_nn_ty);
+        assert_eq!(out.logical_null_count(), 0);
+        RecordBatch::try_new(logical_schema, vec![out])?;
+
+        // CASE3b: Dictionary(Int32, Int32) with unmasked null key -> nullable REE(values NOT NULL) fails.
+        let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None]),
+            Arc::new(Int32Array::from(vec![10])),
+        )?);
+        let ree_nullable_target = Field::new("r", ree_nn_ty.clone(), true);
+        assert!(cast_by_name(&dict, &ree_nullable_target).is_err());
+
+        // T3b: Struct<r: Int32 nullable> with parent-masked null -> Struct<r: REE(values NOT NULL) NOT NULL>.
+        let masked_struct: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("r", DataType::Int32, true)].into(),
+            vec![Arc::new(Int32Array::from(vec![Some(10), None]))],
+            Some(NullBuffer::from(vec![true, false])),
+        )?);
+        let struct_target = Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("r", ree_nn_ty.clone(), false)].into()),
+            true,
+        );
+        let casted_struct = cast_by_name(&masked_struct, &struct_target)?;
+        assert_eq!(casted_struct.data_type(), struct_target.data_type());
+        assert!(casted_struct.is_valid(0));
+        assert!(casted_struct.is_null(1));
+
+        // Unmasked null inside valid struct row fails cleanly.
+        let unmasked_struct: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("r", DataType::Int32, true)].into(),
+            vec![Arc::new(Int32Array::from(vec![Some(10), None]))],
+            None,
+        )?);
+        assert!(cast_by_name(&unmasked_struct, &struct_target).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn same_type_nullability_validation_covers_nested_containers_and_project_parquet_path()
+    -> Result<()> {
+        // Normal Parquet types still skip same-type nullability checks (zero overhead).
+        let normal_parquet_field = Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("a", DataType::Int32, false),
+                    Field::new(
+                        "l",
+                        DataType::List(Arc::new(Field::new("item", DataType::Int32, false))),
+                        false,
+                    ),
+                    Field::new(
+                        "m",
+                        DataType::Map(
+                            Arc::new(Field::new(
+                                "entries",
+                                DataType::Struct(
+                                    vec![
+                                        Field::new("key", DataType::Utf8, false),
+                                        Field::new("value", DataType::Int32, false),
+                                    ]
+                                    .into(),
+                                ),
+                                false,
+                            )),
+                            false,
+                        ),
+                        false,
+                    ),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        assert!(!field_needs_same_type_nullability_check(
+            &normal_parquet_field
+        ));
+
+        let dict_ty = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32));
+        let dirty_dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1]),
+            Arc::new(Int32Array::from(vec![Some(1), None])),
+        )?);
+
+        // CASE2a: IPC List<Dict NOT NULL> with value null (accepted by ArrayData::validate_nulls & IPC StreamReader).
+        let list_dict_field = Field::new(
+            "l",
+            DataType::List(Arc::new(Field::new("item", dict_ty.clone(), false))),
+            true,
+        );
+        assert!(field_needs_same_type_nullability_check(&list_dict_field));
+        let raw_list_dict_data = ArrayData::builder(list_dict_field.data_type().clone())
+            .len(1)
+            .add_buffer(
+                OffsetBuffer::<i32>::from_lengths([2])
+                    .into_inner()
+                    .into_inner(),
+            )
+            .add_child_data(dirty_dict.to_data())
+            .build()?;
+        let list_dict_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![list_dict_field.clone()])),
+            vec![make_array(raw_list_dict_data)],
+        )?;
+        let mut ipc_buf = Vec::new();
+        {
+            let mut w = StreamWriter::try_new(&mut ipc_buf, &list_dict_batch.schema())?;
+            w.write(&list_dict_batch)?;
+            w.finish()?;
+        }
+        let roundtripped = StreamReader::try_new(Cursor::new(ipc_buf), None)?
+            .next()
+            .unwrap()?;
+        assert!(cast_by_name(roundtripped.column(0), &list_dict_field).is_err());
+
+        // CASE2b: IPC ListView<Int32 NOT NULL> with null element (unchecked by Arrow IPC).
+        let lv_nn_field = Field::new(
+            "lv",
+            DataType::ListView(Arc::new(Field::new("item", DataType::Int32, false))),
+            true,
+        );
+        assert!(field_needs_same_type_nullability_check(&lv_nn_field));
+        let raw_lv_data = ArrayData::builder(lv_nn_field.data_type().clone())
+            .len(1)
+            .add_buffer(ScalarBuffer::from(vec![0_i32]).into_inner())
+            .add_buffer(ScalarBuffer::from(vec![2_i32]).into_inner())
+            .add_child_data(Int32Array::from(vec![Some(1), None]).to_data())
+            .build()?;
+        let lv_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![lv_nn_field.clone()])),
+            vec![make_array(raw_lv_data)],
+        )?;
+        let mut lv_ipc_buf = Vec::new();
+        {
+            let mut w = StreamWriter::try_new(&mut lv_ipc_buf, &lv_batch.schema())?;
+            w.write(&lv_batch)?;
+            w.finish()?;
+        }
+        let lv_roundtripped = StreamReader::try_new(Cursor::new(lv_ipc_buf), None)?
+            .next()
+            .unwrap()?;
+        assert!(cast_by_name(lv_roundtripped.column(0), &lv_nn_field).is_err());
+
+        // CASE2c: Struct<d: Dict(Union(0: Int32 nullable, 1: Int32 NOT NULL)) NOT NULL> with logical null in arm 0.
+        let union_fields: UnionFields = [
+            (0, Arc::new(Field::new("a", DataType::Int32, true))),
+            (1, Arc::new(Field::new("b", DataType::Int32, false))),
+        ]
+        .into_iter()
+        .collect();
+        let union_vals: ArrayRef = Arc::new(UnionArray::try_new(
+            union_fields.clone(),
+            vec![0_i8].into(),
+            Some(vec![0_i32].into()),
+            vec![
+                Arc::new(Int32Array::from(vec![None])),
+                Arc::new(Int32Array::from(Vec::<i32>::new())),
+            ],
+        )?);
+        let dict_union: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0]),
+            union_vals,
+        )?);
+        let struct_dict_union_field = Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("d", dict_union.data_type().clone(), false)].into()),
+            true,
+        );
+        assert!(field_needs_same_type_nullability_check(
+            &struct_dict_union_field
+        ));
+        let struct_dict_union = make_array(
+            ArrayData::builder(struct_dict_union_field.data_type().clone())
+                .len(1)
+                .add_child_data(dict_union.to_data())
+                .build()?,
+        );
+        assert!(cast_by_name(&struct_dict_union, &struct_dict_union_field).is_err());
+
+        // T2a/c/e/f/g: nested Struct<Dict NN>, FixedSizeList<Dict NN>, Map<Dict NN key>, Struct<Union NN>, Struct<REE NN>.
+        let struct_dict_field = Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("d", dict_ty.clone(), false)].into()),
+            true,
+        );
+        assert!(field_needs_same_type_nullability_check(&struct_dict_field));
+        let struct_dict = make_array(
+            ArrayData::builder(struct_dict_field.data_type().clone())
+                .len(2)
+                .add_child_data(dirty_dict.to_data())
+                .build()?,
+        );
+        assert!(cast_by_name(&struct_dict, &struct_dict_field).is_err());
+
+        let fsl_dict_field = Field::new(
+            "fsl",
+            DataType::FixedSizeList(Arc::new(Field::new("item", dict_ty.clone(), false)), 2),
+            true,
+        );
+        assert!(field_needs_same_type_nullability_check(&fsl_dict_field));
+        let fsl_dict = make_array(
+            ArrayData::builder(fsl_dict_field.data_type().clone())
+                .len(1)
+                .add_child_data(dirty_dict.to_data())
+                .build()?,
+        );
+        assert!(cast_by_name(&fsl_dict, &fsl_dict_field).is_err());
+
+        let map_entries_fields: Fields = vec![
+            Field::new("key", dict_ty.clone(), false),
+            Field::new("value", DataType::Int32, true),
+        ]
+        .into();
+        let map_entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(map_entries_fields.clone()),
+            false,
+        ));
+        let map_dict_field = Field::new(
+            "m",
+            DataType::Map(Arc::clone(&map_entries_field), false),
+            true,
+        );
+        assert!(field_needs_same_type_nullability_check(&map_dict_field));
+        let map_entries_data = ArrayData::builder(DataType::Struct(map_entries_fields))
+            .len(2)
+            .add_child_data(dirty_dict.to_data())
+            .add_child_data(Int32Array::from(vec![10, 20]).to_data())
+            .build()?;
+        let map_dict = make_array(
+            ArrayData::builder(map_dict_field.data_type().clone())
+                .len(1)
+                .add_buffer(
+                    OffsetBuffer::<i32>::from_lengths([2])
+                        .into_inner()
+                        .into_inner(),
+                )
+                .add_child_data(map_entries_data)
+                .build()?,
+        );
+        assert!(cast_by_name(&map_dict, &map_dict_field).is_err());
+
+        // Struct<u: Union(0: Int32 nullable) NOT NULL> with null in arm 0.
+        let nullable_union_fields: UnionFields =
+            [(0, Arc::new(Field::new("a", DataType::Int32, true)))]
+                .into_iter()
+                .collect();
+        let union_with_null: ArrayRef = Arc::new(UnionArray::try_new(
+            nullable_union_fields.clone(),
+            vec![0_i8].into(),
+            None,
+            vec![Arc::new(Int32Array::from(vec![None]))],
+        )?);
+        let struct_union_field = Field::new(
+            "s",
+            DataType::Struct(
+                vec![Field::new(
+                    "u",
+                    DataType::Union(nullable_union_fields, UnionMode::Sparse),
+                    false,
+                )]
+                .into(),
+            ),
+            true,
+        );
+        assert!(field_needs_same_type_nullability_check(&struct_union_field));
+        let struct_union = make_array(
+            ArrayData::builder(struct_union_field.data_type().clone())
+                .len(1)
+                .add_child_data(union_with_null.to_data())
+                .build()?,
+        );
+        assert!(cast_by_name(&struct_union, &struct_union_field).is_err());
+
+        // Struct<r: REE(values nullable) NOT NULL> with null value.
+        let ree_nullable_vals: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1]),
+            &Int32Array::from(vec![None]),
+        )?);
+        let struct_ree_field = Field::new(
+            "s",
+            DataType::Struct(
+                vec![Field::new(
+                    "r",
+                    ree_nullable_vals.data_type().clone(),
+                    false,
+                )]
+                .into(),
+            ),
+            true,
+        );
+        assert!(field_needs_same_type_nullability_check(&struct_ree_field));
+        let struct_ree = make_array(
+            ArrayData::builder(struct_ree_field.data_type().clone())
+                .len(1)
+                .add_child_data(ree_nullable_vals.to_data())
+                .build()?,
+        );
+        assert!(cast_by_name(&struct_ree, &struct_ree_field).is_err());
+
+        // CASE4: project_parquet_path get_field(s, 'u') where u is Union(0: Int32 NOT NULL) with null.
+        let nn_union_fields: UnionFields = [(0, Arc::new(Field::new("a", DataType::Int32, false)))]
+            .into_iter()
+            .collect();
+        let nn_union_ty = DataType::Union(nn_union_fields.clone(), UnionMode::Sparse);
+        let nn_union_with_null: ArrayRef = Arc::new(UnionArray::try_new(
+            nn_union_fields,
+            vec![0_i8].into(),
+            None,
+            vec![Arc::new(Int32Array::from(vec![None]))],
+        )?);
+        let s_fields: Fields = vec![Field::new("u", nn_union_ty, true)].into();
+        let s_schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(s_fields.clone()),
+            true,
+        )]));
+        let parquet_adapter =
+            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::with_cast_mode(
+                StructFieldMatching::Name,
+                SchemaEvolutionCastMode::Parquet,
+            )
+            .create(Arc::clone(&s_schema), Arc::clone(&s_schema))?;
+        let get_field_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(datafusion::functions::core::get_field().as_ref().clone()),
+            vec![
+                Arc::new(Column::new("s", 0)),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some("u".to_string())))),
+            ],
+            s_schema.as_ref(),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        )?);
+        let rewritten = parquet_adapter.rewrite(get_field_expr)?;
+        assert!(
+            rewritten
+                .downcast_ref::<SchemaEvolutionCastColumnExpr>()
+                .is_some(),
+            "expected project_parquet_path to wrap Union(NN) in SchemaEvolutionCastColumnExpr"
+        );
+        let s_batch = RecordBatch::try_new(
+            s_schema,
+            vec![Arc::new(StructArray::try_new(
+                s_fields,
+                vec![nn_union_with_null],
+                None,
+            )?)],
+        )?;
+        assert!(rewritten.evaluate(&s_batch).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cross_container_list_view_and_run_end_encoded_casts_preserve_parent_nulls() -> Result<()> {
+        // 1. Out-of-order ListView(nullable, with null row pointing to [null]) -> List<Int64 NOT NULL>.
+        let lv: ArrayRef = Arc::new(ListViewArray::try_new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            ScalarBuffer::from(vec![2_i32, 0, 1]),
+            ScalarBuffer::from(vec![2_i32, 1, 1]),
+            Arc::new(Int32Array::from(vec![Some(10), None, Some(30), Some(40)])),
+            Some(NullBuffer::from(vec![true, true, false])),
+        )?);
+        let target_list = Field::new(
+            "l",
+            DataType::List(Arc::new(Field::new("item", DataType::Int64, false))),
+            true,
+        );
+        assert!(can_cast_field_with_schema_evolution(
+            &Field::new("l", lv.data_type().clone(), true),
+            &target_list,
+            StructFieldMatching::Name,
+            SchemaEvolutionCastMode::Strict,
+        )?);
+        let casted_list = cast_by_name(&lv, &target_list)?;
+        let list_arr = casted_list.as_list::<i32>();
+        assert_eq!(list_arr.len(), 3);
+        assert_eq!(
+            list_arr
+                .value(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .as_ref(),
+            &[30, 40]
+        );
+        assert_eq!(
+            list_arr
+                .value(1)
+                .as_primitive::<Int64Type>()
+                .values()
+                .as_ref(),
+            &[10]
+        );
+        assert!(list_arr.is_null(2));
+
+        // 2. CASE3e: LargeListView(null row [null]) -> ListView<Int32 NOT NULL>.
+        let llv: ArrayRef = Arc::new(LargeListViewArray::try_new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            ScalarBuffer::from(vec![0_i64, 1]),
+            ScalarBuffer::from(vec![1_i64, 1]),
+            Arc::new(Int32Array::from(vec![Some(5), None])),
+            Some(NullBuffer::from(vec![true, false])),
+        )?);
+        let target_lv_nn = Field::new(
+            "lv",
+            DataType::ListView(Arc::new(Field::new("item", DataType::Int32, false))),
+            true,
+        );
+        let casted_lv = cast_by_name(&llv, &target_lv_nn)?;
+        let lv_out = casted_lv.as_any().downcast_ref::<ListViewArray>().unwrap();
+        assert_eq!(lv_out.len(), 2);
+        assert_eq!(
+            lv_out
+                .value(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[5]
+        );
+        assert!(lv_out.is_null(1));
+
+        // 3. CASE3c: Struct<arr: List> with parent-masked [null] -> Struct<arr: ListView<Int32 NOT NULL>>.
+        let inner_list: ArrayRef = Arc::new(ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            OffsetBuffer::from_lengths([1, 1]),
+            Arc::new(Int32Array::from(vec![Some(7), None])),
+            None,
+        )?);
+        let masked_struct: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("arr", inner_list.data_type().clone(), true)].into(),
+            vec![inner_list],
+            Some(NullBuffer::from(vec![true, false])),
+        )?);
+        let target_struct_lv = Field::new(
+            "s",
+            DataType::Struct(
+                vec![Field::new(
+                    "arr",
+                    DataType::ListView(Arc::new(Field::new("item", DataType::Int32, false))),
+                    true,
+                )]
+                .into(),
+            ),
+            true,
+        );
+        let casted_struct_lv = cast_by_name(&masked_struct, &target_struct_lv)?;
+        assert!(casted_struct_lv.is_valid(0));
+        assert!(casted_struct_lv.is_null(1));
+        let inner_lv = casted_struct_lv
+            .as_struct()
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListViewArray>()
+            .unwrap();
+        assert_eq!(
+            inner_lv
+                .value(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[7]
+        );
+
+        // 4. RunEndEncoded(Int32, Struct<a: Int32>) -> Struct<a: Int64 NOT NULL> (sliced + parent-masked).
+        let ree_vals = StructArray::try_new(
+            vec![Field::new("a", DataType::Int32, true)].into(),
+            vec![Arc::new(Int32Array::from(vec![Some(1), Some(2), None]))],
+            None,
+        )?;
+        let ree_full: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![2, 4, 5]),
+            &ree_vals,
+        )?);
+        let ree_sliced = ree_full.slice(1, 3); // values: [1, 2, 2]
+        let target_struct_nn = Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("a", DataType::Int64, false)].into()),
+            false,
+        );
+        let casted_ree = cast_by_name(&ree_sliced, &target_struct_nn)?;
+        assert_eq!(casted_ree.len(), 3);
+        assert_eq!(
+            casted_ree
+                .as_struct()
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .as_ref(),
+            &[1_i64, 2, 2]
+        );
+
+        // Empty sliced REE at non-zero offset -> Struct<a: Int64 NOT NULL>.
+        let ree_empty = ree_full.slice(2, 0);
+        let casted_empty = cast_by_name(&ree_empty, &target_struct_nn)?;
+        assert_eq!(casted_empty.len(), 0);
+        assert_eq!(casted_empty.data_type(), target_struct_nn.data_type());
+
+        // Parent-masked null run inside outer Struct succeeds; unmasked null run fails.
+        let outer_ree_struct: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("inner", ree_full.data_type().clone(), true)].into(),
+            vec![Arc::clone(&ree_full)],
+            Some(NullBuffer::from(vec![true, true, true, true, false])),
+        )?);
+        let outer_target = Field::new(
+            "outer",
+            DataType::Struct(
+                vec![Field::new(
+                    "inner",
+                    DataType::Struct(vec![Field::new("a", DataType::Int64, false)].into()),
+                    true,
+                )]
+                .into(),
+            ),
+            true,
+        );
+        let casted_outer = cast_by_name(&outer_ree_struct, &outer_target)?;
+        assert_eq!(casted_outer.len(), 5);
+        assert!(casted_outer.is_null(4));
+
+        // Unmasked null run fails cleanly.
+        assert!(cast_by_name(&ree_full, &target_struct_nn).is_err());
         Ok(())
     }
 }

@@ -456,10 +456,13 @@ fn ipc_projection_for_schema(
     field_matching: StructFieldMatching,
 ) -> Result<Option<Vec<usize>>> {
     let mut projection = Vec::with_capacity(target_schema.fields().len());
+    let mut seen = vec![false; file_schema.fields().len()];
     for field in target_schema.fields() {
         if let Some((idx, _)) =
             find_matching_struct_field(file_schema.fields(), field, field_matching)?
+            && !seen[idx]
         {
+            seen[idx] = true;
             projection.push(idx);
         }
     }
@@ -1071,6 +1074,297 @@ mod tests {
                 err.to_string().contains("non-nullable"),
                 "expected non-nullable error, got: {err}"
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ipc_projection_deduplicates_case_insensitive_duplicate_logical_columns() -> Result<()>
+    {
+        let physical_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&physical_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![7])),
+            ],
+        )?;
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+        ]));
+        assert_eq!(
+            ipc_projection_for_schema(
+                physical_schema.as_ref(),
+                target_schema.as_ref(),
+                StructFieldMatching::CaseInsensitiveName,
+            )?,
+            Some(vec![1])
+        );
+        for (stream_format, with_range) in [(false, false), (false, true), (true, false)] {
+            let bytes = encode_ipc(&batch, stream_format)?;
+            let batches = read_batches_with_matching(
+                bytes,
+                Arc::clone(&target_schema),
+                stream_format,
+                with_range,
+                None,
+                StructFieldMatching::CaseInsensitiveName,
+            )
+            .await?;
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].schema(), target_schema);
+            assert_eq!(batches[0].column(0).as_primitive::<Int32Type>().value(0), 7);
+            assert_eq!(batches[0].column(1).as_primitive::<Int32Type>().value(0), 7);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn arrow_source_inferred_mixed_case_multi_file_reads() -> Result<()> {
+        use crate::listing::utils::{NanosecondTimestamps, try_merge_normalized_with_matching};
+
+        let f1_struct: Fields = vec![Field::new("x", DataType::Int32, true)].into();
+        let f1_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("s", DataType::Struct(f1_struct.clone()), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![10])),
+                Arc::new(StructArray::try_new(
+                    f1_struct,
+                    vec![Arc::new(Int32Array::from(vec![10]))],
+                    None,
+                )?),
+            ],
+        )?;
+        let f2_struct: Fields = vec![Field::new("X", DataType::Int32, true)].into();
+        let f2_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("A", DataType::Int32, true),
+                Field::new("s", DataType::Struct(f2_struct.clone()), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![20])),
+                Arc::new(StructArray::try_new(
+                    f2_struct,
+                    vec![Arc::new(Int32Array::from(vec![20]))],
+                    None,
+                )?),
+            ],
+        )?;
+
+        let merged_ci = Arc::new(try_merge_normalized_with_matching(
+            [
+                f1_batch.schema().as_ref().clone(),
+                f2_batch.schema().as_ref().clone(),
+            ],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )?);
+        assert_eq!(merged_ci.fields().len(), 2);
+        let DataType::Struct(merged_s) = merged_ci.field(1).data_type() else {
+            return Err(exec_datafusion_err!("expected struct"));
+        };
+        assert_eq!(merged_s.len(), 1);
+        for (batch, expected) in [(&f1_batch, 10_i32), (&f2_batch, 20_i32)] {
+            for stream_format in [false, true] {
+                let bytes = encode_ipc(batch, stream_format)?;
+                let out = read_batches_with_matching(
+                    bytes,
+                    Arc::clone(&merged_ci),
+                    stream_format,
+                    false,
+                    None,
+                    StructFieldMatching::CaseInsensitiveName,
+                )
+                .await?;
+                assert_eq!(
+                    out[0].column(0).as_primitive::<Int32Type>().value(0),
+                    expected
+                );
+                assert_eq!(
+                    out[0]
+                        .column(1)
+                        .as_struct()
+                        .column(0)
+                        .as_primitive::<Int32Type>()
+                        .value(0),
+                    expected
+                );
+            }
+        }
+
+        let merged_cs = Arc::new(try_merge_normalized_with_matching(
+            [
+                f1_batch.schema().as_ref().clone(),
+                f2_batch.schema().as_ref().clone(),
+            ],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::Name,
+        )?);
+        assert_eq!(merged_cs.fields().len(), 3);
+        let out_f1 = read_batches_with_matching(
+            encode_ipc(&f1_batch, false)?,
+            Arc::clone(&merged_cs),
+            false,
+            false,
+            None,
+            StructFieldMatching::Name,
+        )
+        .await?;
+        assert_eq!(out_f1[0].column(0).as_primitive::<Int32Type>().value(0), 10);
+        assert!(out_f1[0].column(2).is_null(0));
+        let out_f2 = read_batches_with_matching(
+            encode_ipc(&f2_batch, false)?,
+            Arc::clone(&merged_cs),
+            false,
+            false,
+            None,
+            StructFieldMatching::Name,
+        )
+        .await?;
+        assert!(out_f2[0].column(0).is_null(0));
+        assert_eq!(out_f2[0].column(2).as_primitive::<Int32Type>().value(0), 20);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn arrow_source_adapts_list_view_and_run_end_encoded_struct_to_spark_types() -> Result<()>
+    {
+        let lv: ArrayRef = Arc::new(ListViewArray::try_new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            ScalarBuffer::from(vec![0_i32, 2]),
+            ScalarBuffer::from(vec![2_i32, 1]),
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            None,
+        )?);
+        let llv: ArrayRef = Arc::new(LargeListViewArray::try_new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            ScalarBuffer::from(vec![0_i64, 1]),
+            ScalarBuffer::from(vec![1_i64, 2]),
+            Arc::new(Int32Array::from(vec![4, 5, 6])),
+            None,
+        )?);
+        let nested_lv_struct: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("arr", lv.data_type().clone(), true)].into(),
+            vec![Arc::clone(&lv)],
+            None,
+        )?);
+        let ree_struct_vals = StructArray::try_new(
+            vec![Field::new("a", DataType::Int32, true)].into(),
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+            None,
+        )?;
+        let ree_struct: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1, 2]),
+            &ree_struct_vals,
+        )?);
+
+        let physical_schema = Arc::new(Schema::new(vec![
+            Field::new("lv", lv.data_type().clone(), true),
+            Field::new("llv", llv.data_type().clone(), true),
+            Field::new("s_lv", nested_lv_struct.data_type().clone(), true),
+            Field::new("ree_s", ree_struct.data_type().clone(), true),
+        ]));
+        let batch =
+            RecordBatch::try_new(physical_schema, vec![lv, llv, nested_lv_struct, ree_struct])?;
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "lv",
+                DataType::List(Arc::new(Field::new("item", DataType::Int64, false))),
+                false,
+            ),
+            Field::new(
+                "llv",
+                DataType::List(Arc::new(Field::new("item", DataType::Int64, false))),
+                false,
+            ),
+            Field::new(
+                "s_lv",
+                DataType::Struct(
+                    vec![Field::new(
+                        "arr",
+                        DataType::List(Arc::new(Field::new("item", DataType::Int64, false))),
+                        false,
+                    )]
+                    .into(),
+                ),
+                false,
+            ),
+            Field::new(
+                "ree_s",
+                DataType::Struct(vec![Field::new("a", DataType::Int64, false)].into()),
+                false,
+            ),
+        ]));
+
+        for (stream_format, with_range) in [(false, false), (false, true), (true, false)] {
+            let bytes = encode_ipc(&batch, stream_format)?;
+            let batches = read_batches(
+                bytes,
+                Arc::clone(&target_schema),
+                stream_format,
+                with_range,
+                None,
+            )
+            .await?;
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].schema(), target_schema);
+            let lv_out = batches[0].column(0).as_list::<i32>();
+            assert_eq!(
+                lv_out
+                    .value(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .as_ref(),
+                &[1, 2]
+            );
+            assert_eq!(
+                lv_out
+                    .value(1)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .as_ref(),
+                &[3]
+            );
+            let llv_out = batches[0].column(1).as_list::<i32>();
+            assert_eq!(
+                llv_out
+                    .value(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .as_ref(),
+                &[4]
+            );
+            assert_eq!(
+                llv_out
+                    .value(1)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .as_ref(),
+                &[5, 6]
+            );
+            let s_lv_out = batches[0].column(2).as_struct().column(0).as_list::<i32>();
+            assert_eq!(
+                s_lv_out
+                    .value(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .as_ref(),
+                &[1, 2]
+            );
+            let ree_s_out = batches[0]
+                .column(3)
+                .as_struct()
+                .column(0)
+                .as_primitive::<Int64Type>();
+            assert_eq!(ree_s_out.values().as_ref(), &[10, 20]);
         }
         Ok(())
     }

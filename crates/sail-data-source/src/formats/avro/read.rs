@@ -13,7 +13,9 @@ use sail_common_datafusion::schema_evolution::StructFieldMatching;
 
 use crate::formats::avro::AvroSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
-use crate::listing::utils::{NanosecondTimestamps, SchemaSampling, try_merge_normalized};
+use crate::listing::utils::{
+    NanosecondTimestamps, SchemaSampling, try_merge_normalized_with_matching,
+};
 
 #[derive(Debug, Default, Clone)]
 pub struct AvroReadFormat {
@@ -74,9 +76,10 @@ impl ReadFormat for AvroReadFormat {
                 schemas.push(schema);
             }
         }
-        Ok(Arc::new(try_merge_normalized(
+        Ok(Arc::new(try_merge_normalized_with_matching(
             schemas,
             NanosecondTimestamps::Report,
+            self.matching,
         )?))
     }
     // SPDX-SnippetEnd
