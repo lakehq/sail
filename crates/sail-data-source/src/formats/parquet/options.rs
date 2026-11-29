@@ -196,48 +196,6 @@ impl ParquetWriteOptions {
                     .map_err(|error| invalid_write_option("compression", value, error))
             })
             .transpose()?;
-        // The Arrow writer panics for the values that are rejected here.
-        // The other options are parsed to values that it accepts.
-        let invalid = |key: &str, value: String, cause: &str| DataSourceError::InvalidOption {
-            key: key.to_string(),
-            value,
-            cause: Some(cause.to_string()),
-        };
-        if max_row_group_size == 0 {
-            return Err(invalid(
-                "max_row_group_size",
-                max_row_group_size.to_string(),
-                "a row group has at least one row",
-            ));
-        }
-        if let Some(fpp) = bloom_filter_fpp
-            && !(fpp > 0.0 && fpp < 1.0)
-        {
-            return Err(invalid(
-                "bloom_filter_fpp",
-                fpp.to_string(),
-                "the false positive probability is greater than 0 and less than 1",
-            ));
-        }
-        if content_defined_chunking_enabled {
-            if content_defined_chunking_min_chunk_size == 0 {
-                return Err(invalid(
-                    "content_defined_chunking_min_chunk_size",
-                    content_defined_chunking_min_chunk_size.to_string(),
-                    "the minimum chunk size is greater than 0",
-                ));
-            }
-            if content_defined_chunking_max_chunk_size <= content_defined_chunking_min_chunk_size
-                || i64::try_from(content_defined_chunking_max_chunk_size).is_err()
-            {
-                return Err(invalid(
-                    "content_defined_chunking_max_chunk_size",
-                    content_defined_chunking_max_chunk_size.to_string(),
-                    "the maximum chunk size is greater than the minimum chunk size \
-                    and less than 2^63",
-                ));
-            }
-        }
         // `parse_optional_non_zero_usize` maps `0` to `None`, so the value is never zero here.
         let max_row_group_bytes = max_row_group_bytes
             .map(MaxRowGroupBytes::try_new)
@@ -776,52 +734,19 @@ mod tests {
             "{result:?}"
         );
 
-        // The values that the Arrow writer panics for are rejected.
-        for (options, error) in [
-            (
-                vec![("max_row_group_size", "0")],
-                "invalid option: max_row_group_size: 0 (a row group has at least one row)",
-            ),
-            (
-                vec![("bloom_filter_fpp", "0")],
-                "invalid option: bloom_filter_fpp: 0 \
-                (the false positive probability is greater than 0 and less than 1)",
-            ),
-            (
-                vec![("bloom_filter_on_write", "true"), ("bloom_filter_fpp", "1")],
-                "invalid option: bloom_filter_fpp: 1 \
-                (the false positive probability is greater than 0 and less than 1)",
-            ),
-            (
-                vec![("bloom_filter_fpp", "NaN")],
-                "invalid option: bloom_filter_fpp: NaN \
-                (the false positive probability is greater than 0 and less than 1)",
-            ),
-            (
-                vec![
-                    ("content_defined_chunking_enabled", "true"),
-                    ("content_defined_chunking_min_chunk_size", "0"),
-                ],
-                "invalid option: content_defined_chunking_min_chunk_size: 0 \
-                (the minimum chunk size is greater than 0)",
-            ),
-            (
-                vec![
-                    ("content_defined_chunking_enabled", "true"),
-                    ("content_defined_chunking_min_chunk_size", "64"),
-                    ("content_defined_chunking_max_chunk_size", "64"),
-                ],
-                "invalid option: content_defined_chunking_max_chunk_size: 64 \
-                (the maximum chunk size is greater than the minimum chunk size \
-                and less than 2^63)",
-            ),
-        ] {
-            let result = ParquetWriteOptions::resolve(&state, vec![option_list(&options)])
-                .and_then(|x| x.into_table_options());
-            assert!(
-                matches!(&result, Err(e) if e.to_string() == error),
-                "{result:?}"
-            );
+        // The false positive probability is not used when bloom filters are
+        // not written, so a value that the Arrow writer rejects does not fail the write.
+        for fpp in ["0", "1", "-0.1", "1.5", "NaN"] {
+            let options = ParquetWriteOptions::resolve(
+                &state,
+                vec![option_list(&[
+                    ("bloom_filter_on_write", "false"),
+                    ("bloom_filter_fpp", fpp),
+                ])],
+            )
+            .and_then(|x| x.into_table_options())
+            .map_err(datafusion_common::DataFusionError::from)?;
+            assert_eq!(options.global.bloom_filter_fpp, None, "{fpp}");
         }
         // The sizes of the chunks are not checked when the chunking is not enabled,
         // and the limits of zero that mean no limit are accepted.

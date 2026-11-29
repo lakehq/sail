@@ -753,6 +753,24 @@ def test_parquet_write_with_bloom_filter(spark, tmpdir):
     assert size(path) > size(str(tmpdir / "bloom_filter_on"))
 
 
+def test_parquet_write_with_invalid_bloom_filter_fpp(spark, tmp_path):
+    df = spark.range(0, 100, 1, 2)
+    # The false positive probability is not used when bloom filters are not written.
+    path = tmp_path / "bloom_filter_off"
+    df.write.option("bloom_filter_on_write", "false").option("bloom_filter_fpp", "1.5").parquet(str(path))
+    assert spark.read.parquet(str(path)).count() == 100
+
+    # The write fails without leaving a file, staged or published,
+    # and the next write succeeds.
+    path = tmp_path / "bloom_filter_on"
+    with pytest.raises(Exception, match=r"fpp must be between 0\.0 and 1\.0 exclusive, got 1\.5"):
+        df.write.option("bloom_filter_on_write", "true").option("bloom_filter_fpp", "1.5").parquet(str(path))
+    assert not [p for p in path.rglob("*") if p.is_file()]
+    path = tmp_path / "next"
+    df.write.option("bloom_filter_on_write", "true").option("bloom_filter_fpp", "0.5").parquet(str(path))
+    assert spark.read.parquet(str(path)).count() == 100
+
+
 def test_parquet_write_with_path_option(spark, tmpdir):
     """Test that df.write.format("parquet").option("path", path).save() works (issue #811)."""
     data = [(1, "Alice"), (2, "Bob")]
