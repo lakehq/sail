@@ -228,18 +228,35 @@ impl DriverActor {
         ActorAction::Continue
     }
 
+    pub(super) fn handle_commit_job(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        job_id: JobId,
+        result: oneshot::Sender<datafusion::common::Result<()>>,
+    ) -> ActorAction {
+        // The job has ended for its commits from here on, so the commit
+        // messages that arrive later are aborted. The job keeps its status
+        // until it is cleaned up with the result of the commits.
+        let commits = self
+            .job_scheduler
+            .end_job_commits(job_id, JobOutputOutcome::Completed);
+        ctx.spawn(async move {
+            let _ = result.send(commits.await);
+        });
+        ActorAction::Continue
+    }
+
     pub(super) fn handle_clean_up_job(
         &mut self,
         ctx: &mut ActorContext<Self>,
         job_id: JobId,
         outcome: JobOutputOutcome,
-        committed: oneshot::Sender<datafusion::common::Result<()>>,
     ) -> ActorAction {
-        // The job has ended for its commits from here on, so the commit
-        // messages that arrive later are aborted.
+        // The commits of a job that has failed or is canceled are aborted.
+        // Nothing is left to do here for the commits that have been run.
         let commits = self.job_scheduler.end_job_commits(job_id, outcome);
         ctx.spawn(async move {
-            let _ = committed.send(commits.await);
+            let _ = commits.await;
         });
         self.clean_up_job(ctx, job_id, outcome);
         self.run_tasks(ctx);
@@ -973,17 +990,34 @@ mod tests {
             payloads
         }
 
-        /// Handles the end of the output of the job. Returns the receiver
-        /// of the result of the commits.
-        fn end(
-            &mut self,
-            outcome: JobOutputOutcome,
-        ) -> oneshot::Receiver<datafusion::common::Result<()>> {
-            let (committed, result) = oneshot::channel();
+        /// Handles the request of the output of the job, which has completed,
+        /// for its commits. Returns the receiver of the result of the commits.
+        fn commit(&mut self) -> oneshot::Receiver<datafusion::common::Result<()>> {
+            let (sender, result) = oneshot::channel();
             let _ = self
                 .actor
-                .handle_clean_up_job(&mut self.ctx, self.job_id, outcome, committed);
+                .handle_commit_job(&mut self.ctx, self.job_id, sender);
             result
+        }
+
+        /// Ends the job as its output does when it has ended with the outcome.
+        /// Returns the result of the commits of a job that has completed.
+        async fn end(
+            &mut self,
+            outcome: JobOutputOutcome,
+        ) -> Result<datafusion::common::Result<()>, TestError> {
+            let result = match outcome {
+                JobOutputOutcome::Completed => self.commit().await?,
+                JobOutputOutcome::Failed | JobOutputOutcome::Canceled => Ok(()),
+            };
+            let outcome = match result {
+                Ok(()) => outcome,
+                Err(_) => JobOutputOutcome::Failed,
+            };
+            let _ = self
+                .actor
+                .handle_clean_up_job(&mut self.ctx, self.job_id, outcome);
+            Ok(result)
         }
 
         fn status(&self) -> &'static str {
@@ -1052,7 +1086,7 @@ mod tests {
                 }
             })?;
             let last = driver.succeed_all(0, 1);
-            let mut result = driver.end(JobOutputOutcome::Completed);
+            let mut result = driver.commit();
             // The commit runs, and nothing is reported before it has ended.
             settle().await;
             assert_eq!(
@@ -1060,6 +1094,7 @@ mod tests {
                 vec![abort(1, &[], false), commit(1, &strs(&last))]
             );
             assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
+            assert_eq!(driver.status(), "DRAINING");
             gate.add_permits(1);
             let result = result.await?;
             match error {
@@ -1069,13 +1104,32 @@ mod tests {
                 ),
                 None => assert!(result.is_ok(), "{result:?}"),
             }
+            // The job has no final status before it is cleaned up.
+            assert_eq!(driver.status(), "DRAINING");
             settle().await;
             assert_eq!(driver.calls.take(), vec![]);
         }
         Ok(())
     }
 
-    /// The client cancels the job while the last task succeeds.
+    /// A job has succeeded only when its commit has. The job of a write whose
+    /// files cannot be published has failed, as the write has.
+    #[tokio::test]
+    async fn job_has_failed_when_its_commit_has_failed() -> Result<(), TestError> {
+        let mut driver = Driver::try_new("commit-failure-status", |commit| {
+            commit.with_error("commit failure")
+        })?;
+        driver.succeed_all(0, 1);
+        assert_eq!(driver.status(), "DRAINING");
+        let result = driver.end(JobOutputOutcome::Completed).await?;
+        assert!(
+            matches!(&result, Err(e) if e.to_string().contains("commit failure")),
+            "{result:?}"
+        );
+        assert_eq!(driver.status(), "FAILED");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn job_that_is_canceled_while_its_tasks_succeed_commits_nothing() -> Result<(), TestError>
     {
@@ -1092,6 +1146,7 @@ mod tests {
         }
         assert_eq!(driver.status(), "RUNNING");
         driver.end(JobOutputOutcome::Canceled).await??;
+        settle().await;
         assert_eq!(driver.status(), "CANCELED");
         assert_eq!(
             driver.calls.take(),
@@ -1113,6 +1168,7 @@ mod tests {
             let last = driver.succeed_all(0, 1);
             assert_eq!(driver.status(), "DRAINING");
             driver.end(outcome).await??;
+            settle().await;
             assert_eq!(driver.calls.take(), vec![abort(1, &strs(&last), true)]);
         }
         Ok(())
@@ -1126,7 +1182,7 @@ mod tests {
     -> Result<(), TestError> {
         let mut driver = Driver::try_new("commit-stop-before-commit", |commit| commit)?;
         let last = driver.succeed_all(0, 1);
-        let result = driver.end(JobOutputOutcome::Completed);
+        let result = driver.commit();
         // The driver stops: `ActorRunner` drops the context of the actor, and
         // the actor stops its scheduler.
         let Driver {

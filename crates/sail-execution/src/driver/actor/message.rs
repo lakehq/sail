@@ -63,12 +63,17 @@ pub enum DriverMessage {
         context: Arc<TaskContext>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     },
+    /// Runs the commits of a job whose output has completed. The job has
+    /// its final status only when it is cleaned up after that.
+    CommitJob {
+        job_id: JobId,
+        result: oneshot::Sender<datafusion::common::Result<()>>,
+    },
+    /// Ends a job with the outcome. The commits of a job that have not been
+    /// run are aborted.
     CleanUpJob {
         job_id: JobId,
         outcome: JobOutputOutcome,
-        /// Receives the result of the commits of the job, which are run when
-        /// the job has succeeded, and which are aborted otherwise.
-        committed: oneshot::Sender<datafusion::common::Result<()>>,
     },
     UpdateTask {
         key: TaskKey,
@@ -164,6 +169,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::ProbeIdleWorker { .. } => "ProbeIdleWorker",
             DriverMessage::ProbeLostWorker { .. } => "ProbeLostWorker",
             DriverMessage::ExecuteJob { .. } => "ExecuteJob",
+            DriverMessage::CommitJob { .. } => "CommitJob",
             DriverMessage::CleanUpJob { .. } => "CleanUpJob",
             DriverMessage::UpdateTask { .. } => "UpdateTask",
             DriverMessage::ProbePendingTask { .. } => "ProbePendingTask",
@@ -218,7 +224,7 @@ impl SpanAssociation for DriverMessage {
                 context: _,
                 result: _,
             } => {}
-            DriverMessage::CleanUpJob { job_id, .. } => {
+            DriverMessage::CommitJob { job_id, .. } | DriverMessage::CleanUpJob { job_id, .. } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
             }
             DriverMessage::UpdateTask {

@@ -357,9 +357,13 @@ impl Job {
 
     /// Ends the job as the driver does when the output of the job has ended.
     async fn end(&mut self, outcome: JobOutputOutcome) -> Result<()> {
-        let commits = self.scheduler.end_job_commits(self.job_id, outcome);
+        let result = self.scheduler.end_job_commits(self.job_id, outcome).await;
+        let outcome = match result {
+            Ok(()) => outcome,
+            Err(_) => JobOutputOutcome::Failed,
+        };
         self.scheduler.clean_up_job(self.job_id, outcome);
-        commits.await
+        result
     }
 
     fn status(&self) -> &'static str {

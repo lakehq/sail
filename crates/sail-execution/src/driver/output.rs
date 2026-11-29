@@ -117,28 +117,39 @@ pub fn build_job_output(
             () = shutdown.cancelled() => return,
             outcome = forward_job_output(JobOutputStream::new(receiver), &tx) => outcome,
         };
+        // The commits of a job that has completed are run before the job ends,
+        // so that the job has failed when they fail.
+        let mut failure = None;
+        if outcome == JobOutputOutcome::Completed {
+            let (sender, result) = oneshot::channel();
+            let _ = handle
+                .send(DriverMessage::CommitJob {
+                    job_id,
+                    result: sender,
+                })
+                .await;
+            failure = result
+                .await
+                .unwrap_or_else(|_| {
+                    datafusion::common::exec_err!(
+                        "the job is not committed: the driver has stopped before the job has ended"
+                    )
+                })
+                .err();
+        }
+        let outcome = match failure {
+            Some(_) => JobOutputOutcome::Failed,
+            None => outcome,
+        };
         // Output errors and consumer cancellation can precede terminal task updates.
         // Tell the scheduler why output ended so cleanup records the correct job status.
-        // Keep `tx` alive until the commits of the job have ended, before signaling EOF to the client.
-        let (committed, result) = oneshot::channel();
+        // Keep `tx` alive until cleanup has been sent, before signaling EOF to the client.
         let _ = handle
-            .send(DriverMessage::CleanUpJob {
-                job_id,
-                outcome,
-                committed,
-            })
+            .send(DriverMessage::CleanUpJob { job_id, outcome })
             .await;
-        // The client sees the end of a job that has succeeded when the commits
-        // of the job are done, or it sees their error.
-        if outcome == JobOutputOutcome::Completed {
-            let result = result.await.unwrap_or_else(|_| {
-                datafusion::common::exec_err!(
-                    "the job is not committed: the driver has stopped before the job has ended"
-                )
-            });
-            if let Err(e) = result {
-                let _ = tx.send(Err(e)).await;
-            }
+        // The client sees the error of the commits in place of the end of the job.
+        if let Some(e) = failure {
+            let _ = tx.send(Err(e)).await;
         }
     });
     (
