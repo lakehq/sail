@@ -15,7 +15,7 @@ use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, transform_binary_to_string, transform_schema_to_view,
 };
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
@@ -168,14 +168,8 @@ async fn infer_parquet_checkpoint_schema(
     file_metadata_cache: &Arc<FileMetadataCache>,
     objects: &[ObjectMeta],
 ) -> Result<SchemaRef> {
-    let format = ParquetFormat::default().with_metadata_size_hint(
-        state
-            .config()
-            .options()
-            .execution
-            .parquet
-            .metadata_size_hint,
-    );
+    let format = ParquetFormat::default()
+        .with_metadata_size_hint(state.config_options().execution.parquet.metadata_size_hint);
     let coerce_int96 = format.coerce_int96().map(Into::into);
     let coerce_int96_tz = format
         .options()
@@ -511,19 +505,16 @@ pub async fn build_delta_log_datasource_scans_with_options(
         let mut parquet_options = TableParquetOptions::default();
         parquet_options.global.metadata_size_hint = ctx
             .session()
-            .config()
-            .options()
+            .config_options()
             .execution
             .parquet
             .metadata_size_hint;
-        let mut source = with_parquet_options(
-            datafusion::datasource::physical_plan::ParquetSource::new(table_schema.clone()),
-            parquet_options,
-        )
-        .with_parquet_file_reader_factory(Arc::new(CachedParquetFileReaderFactory::new(
-            Arc::clone(&store),
-            metadata_cache,
-        )));
+        let mut source =
+            with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
+                .with_parquet_file_reader_factory(Arc::new(CachedParquetFileReaderFactory::new(
+                    Arc::clone(&store),
+                    metadata_cache,
+                )));
         if let Some(predicate) = &options.parquet_predicate {
             source = source.with_predicate(Arc::clone(predicate));
         }

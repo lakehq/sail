@@ -378,7 +378,7 @@ pub async fn build_file_scan_config(
 
     // Configure Parquet source with pushdown filter
     let parquet_options = TableParquetOptions {
-        global: session.config().options().execution.parquet.clone(),
+        global: session.config_options().execution.parquet.clone(),
         ..Default::default()
     };
 

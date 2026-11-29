@@ -718,7 +718,7 @@ impl IcebergScan {
         let parquet_options = crate::datasource::parquet::parquet_options(
             &self.arrow_schema,
             nan_free,
-            session.config().options().execution.parquet.clone(),
+            session.config_options().execution.parquet.clone(),
         );
         let schema = TableSchema::builder(self.arrow_schema.clone());
         let schema = if self.file_column_name.is_some() {
@@ -741,7 +741,7 @@ impl IcebergScan {
         let parquet_options = crate::datasource::parquet::parquet_options(
             &self.arrow_schema,
             false,
-            session.config().options().execution.parquet.clone(),
+            session.config_options().execution.parquet.clone(),
         );
         let table_schema = TableSchema::builder(self.arrow_schema.clone())
             .with_table_partition_cols(vec![

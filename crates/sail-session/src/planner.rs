@@ -400,7 +400,7 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 ))))
             } else {
                 let parquet_options = TableParquetOptions {
-                    global: session.config().options().execution.parquet.clone(),
+                    global: session.config_options().execution.parquet.clone(),
                     ..Default::default()
                 };
                 let source = with_parquet_options(
