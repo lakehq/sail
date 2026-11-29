@@ -210,3 +210,83 @@ def test_delta_append_casts_nanosecond_timestamp_past_the_nanosecond_range(
     _ = session_timezone
     rows = append_nanosecond_parquet(spark, tmp_path, -9_223_372_036_000_000_000, "UTC", "TIMESTAMP_NTZ")
     assert rows == [(1, wall_clock)]
+
+
+def sql_options(options):
+    if not options:
+        return ""
+    items = ", ".join(f"'{key}' '{value}'" for key, value in options.items())
+    return f"OPTIONS ({items}) "
+
+
+TABLE_REPLACEMENTS = {
+    "replace-table-as-select": lambda spark, name, query, options: spark.sql(
+        f"REPLACE TABLE {name} USING delta {sql_options(options)}AS {query}"
+    ),
+    "create-or-replace-table-as-select": lambda spark, name, query, options: spark.sql(
+        f"CREATE OR REPLACE TABLE {name} USING delta {sql_options(options)}AS {query}"
+    ),
+    "writeto-replace": lambda spark, name, query, options: spark.sql(query)
+    .writeTo(name)
+    .using("delta")
+    .options(**options)
+    .replace(),
+    "writeto-create-or-replace": lambda spark, name, query, options: spark.sql(query)
+    .writeTo(name)
+    .using("delta")
+    .options(**options)
+    .createOrReplace(),
+    "save-as-table-overwrite": lambda spark, name, query, options: spark.sql(query)
+    .write.format("delta")
+    .mode("overwrite")
+    .options(**options)
+    .saveAsTable(name),
+}
+
+
+# The existing column type and the query values of the other timestamp type that replace it.
+REPLACED_TIMESTAMP_COLUMNS = {
+    # The second instant is the second 2024-11-03 01:30:00 in Los Angeles (PST).
+    "timestamp-replaces-timestamp-ntz": (
+        "TIMESTAMP_NTZ",
+        ["timestamp_seconds(1730622600)", "timestamp_seconds(1730626200)"],
+    ),
+    # The second wall clock does not occur in Los Angeles.
+    "timestamp-ntz-replaces-timestamp": (
+        "TIMESTAMP",
+        ["TIMESTAMP_NTZ '2024-11-03 01:30:00'", "TIMESTAMP_NTZ '2024-03-10 02:30:00'"],
+    ),
+}
+
+
+@pytest.mark.parametrize("session_timezone", ["America/Los_Angeles", "Asia/Tokyo", "+05:30:15", "UTC"], indirect=True)
+@pytest.mark.parametrize("column", list(REPLACED_TIMESTAMP_COLUMNS))
+@pytest.mark.parametrize("options", [{}, {"overwriteSchema": "false"}], ids=["default", "no-schema-overwrite"])
+@pytest.mark.parametrize("replace", list(TABLE_REPLACEMENTS))
+def test_delta_table_replacement_keeps_timestamp_values_for_reads_by_name(
+    spark, tmp_path, session_timezone, column, options, replace
+):
+    """Replacing a Delta table without overwriting its schema keeps the timestamp type of the column in the
+    Delta log, while the catalog entry takes the other timestamp type of the query. The microseconds of the
+    values are stored unchanged, so the table read by name returns the values, also after a second replacement."""
+    _ = session_timezone
+    table_type, values = REPLACED_TIMESTAMP_COLUMNS[column]
+    path = tmp_path / "table"
+    spark.sql(
+        f"CREATE TABLE ts_replace (id INT, ts {table_type}) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    columns = [
+        "id",
+        "typeof(ts) AS type",
+        "CAST(ts AS STRING) AS value",
+        "unix_micros(CAST(ts AS TIMESTAMP)) AS micros",
+    ]
+    try:
+        for id_, value in enumerate(values, start=1):
+            query = f"SELECT {id_} AS id, {value} AS ts"
+            expected = spark.sql(query).selectExpr(*columns).collect()
+            TABLE_REPLACEMENTS[replace](spark, "ts_replace", query, options)
+            assert spark.table("ts_replace").selectExpr(*columns).collect() == expected
+    finally:
+        spark.sql("DROP TABLE IF EXISTS ts_replace").collect()

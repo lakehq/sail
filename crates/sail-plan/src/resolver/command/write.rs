@@ -36,7 +36,9 @@ use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::parse_absolute_directory_url;
-use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
+use sail_function::scalar::datetime::timestamp_cast::{
+    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz, session_wall_clock,
+};
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
 
@@ -704,6 +706,23 @@ impl PlanResolver<'_> {
                             sink_info.lakehouse_table = Some(execution.clone());
                         }
                         table_replacement = Some(replacement);
+                    }
+                    // The input is kept as it is when `overwriteSchema` or `mergeSchema` lets the
+                    // Delta writer change the schema of the Delta log.
+                    if let Some(info) = info.as_ref().filter(|info| {
+                        info.format.eq_ignore_ascii_case("delta")
+                            && write_format.eq_ignore_ascii_case("delta")
+                            && matches!(mode, WriteMode::Replace { .. })
+                            && !Self::is_true_option(
+                                &sink_info.options,
+                                &["overwriteSchema", "overwrite_schema"],
+                            )
+                            && !Self::is_true_option(
+                                &sink_info.options,
+                                &["mergeSchema", "merge_schema"],
+                            )
+                    }) {
+                        input = Self::keep_timestamp_microseconds(input, &info.columns)?;
                     }
                     if table_replacement.is_none() {
                         // A retried Delta overwrite may be a no-op. In that case
@@ -1960,6 +1979,65 @@ impl PlanResolver<'_> {
                 num_buckets,
             }
         }))
+    }
+
+    /// Casts the timestamp columns of the input that replaces an existing Delta table to the other
+    /// timestamp type that the Delta log has for them, keeping their microseconds.
+    ///
+    /// Without `overwriteSchema`, the replacement keeps the schema of the Delta log, while the
+    /// catalog entry takes the types of the input. A read by name then takes the stored
+    /// microseconds of a TIMESTAMP_NTZ column as a TIMESTAMP value, and the reverse. So the
+    /// microseconds of the input are stored unchanged, rather than cast in the session time zone
+    /// by the Delta writer.
+    fn keep_timestamp_microseconds(
+        input: LogicalPlan,
+        table_columns: &[TableColumnStatus],
+    ) -> PlanResult<LogicalPlan> {
+        let mut changed = false;
+        let exprs = input
+            .schema()
+            .iter()
+            .map(|(qualifier, field)| {
+                let expr = col(Column::from((qualifier, field)));
+                let table_type = table_columns
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(field.name()))
+                    .map(|column| &column.data_type);
+                // The casts in UTC keep the microseconds.
+                let value = match (field.data_type(), table_type) {
+                    (DataType::Timestamp(_, Some(_)), Some(DataType::Timestamp(_, None))) => {
+                        cast_timestamp_ltz_to_ntz(expr, "UTC", false)
+                    }
+                    (DataType::Timestamp(_, None), Some(DataType::Timestamp(_, Some(_)))) => {
+                        cast_timestamp_ntz_to_ltz(expr, &Arc::from("UTC"), false)
+                    }
+                    _ => return expr,
+                };
+                changed = true;
+                value.alias(field.name())
+            })
+            .collect::<Vec<_>>();
+        if !changed {
+            return Ok(input);
+        }
+        Ok(LogicalPlanBuilder::from(input).project(exprs)?.build()?)
+    }
+
+    /// Returns whether the boolean write option with one of the `keys` is true, taking its last
+    /// value in the option lists, as a data source resolves its options.
+    fn is_true_option(options: &[OptionLayer], keys: &[&str]) -> bool {
+        options
+            .iter()
+            .rev()
+            .flat_map(|layer| {
+                let items: &[(String, String)] = match layer {
+                    OptionLayer::OptionList { items } => items,
+                    _ => &[],
+                };
+                items.iter().rev()
+            })
+            .find(|(key, _)| keys.iter().any(|k| key.eq_ignore_ascii_case(k)))
+            .is_some_and(|(_, value)| matches!(value.to_ascii_lowercase().as_str(), "true" | "1"))
     }
 
     fn has_truthy_option(options: &[OptionLayer], keys: &[&str]) -> bool {
