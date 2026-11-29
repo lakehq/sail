@@ -91,12 +91,6 @@ pub(crate) async fn handle_sql_config(
                 reset_native_config(ctx, &spark, key).await?;
                 return Ok(Some(RecordBatch::new_empty(Arc::new(Schema::empty()))));
             }
-            if variable.is_none() {
-                // Only reset native settings changed by SQL, preserving Sail's other defaults.
-                for key in spark.native_config_keys()? {
-                    reset_native_config(ctx, &spark, &key).await?;
-                }
-            }
             let keys = match &variable {
                 Some(key) => vec![key.clone()],
                 None => spark
@@ -118,6 +112,15 @@ pub(crate) async fn handle_sql_config(
                         value: Some(get_system_timezone()?),
                     }],
                 )?;
+            }
+            if variable.is_none() {
+                // Only reset native settings changed by SQL, preserving Sail's other defaults.
+                // Spark keys are unset first so `sync_parquet_binary_as_string` sees
+                // `spark.sql.parquet.binaryAsString` already unset and never transiently flips
+                // `datafusion.execution.parquet.binary_as_string` to the stale Spark value.
+                for key in spark.native_config_keys()? {
+                    reset_native_config(ctx, &spark, &key).await?;
+                }
             }
             Ok(Some(RecordBatch::new_empty(Arc::new(Schema::empty()))))
         }
@@ -1376,6 +1379,64 @@ mod tests {
 
         handle_sql_config(&ctx, &reset_plan(COERCE_INT96)).await?;
         assert_eq!(native_value(&ctx, COERCE_INT96), None);
+        Ok(())
+    }
+
+    /// Plain `RESET` unsets Spark keys before resetting tracked native keys, so a concurrent
+    /// reader never transiently observes a stale `spark.sql.parquet.binaryAsString` value when
+    /// `datafusion.execution.parquet.binary_as_string` already matches the startup value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_reset_all_does_not_transiently_flip_binary_as_string() -> SparkResult<()> {
+        const MEMORY_LIMIT: &str = "datafusion.runtime.memory_limit";
+        for startup in [false, true] {
+            let stale_spark = !startup;
+            let ctx = test_context(startup)?;
+            for _ in 0..50 {
+                set(&ctx, &stale_spark.to_string())?;
+                handle_sql_config(
+                    &ctx,
+                    &set_native_plan(
+                        DATAFUSION_PARQUET_BINARY_AS_STRING_KEY,
+                        &startup.to_string(),
+                    ),
+                )
+                .await?;
+                handle_sql_config(&ctx, &set_native_plan(MEMORY_LIMIT, "100M")).await?;
+                assert_eq!(mirrored_value(&ctx), startup);
+
+                let observed_stale = Arc::new(AtomicBool::new(false));
+                let done = Arc::new(AtomicBool::new(false));
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let reader = {
+                    let ctx = ctx.clone();
+                    let observed_stale = Arc::clone(&observed_stale);
+                    let done = Arc::clone(&done);
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        while !done.load(Ordering::Acquire) {
+                            if mirrored_value(&ctx) == stale_spark {
+                                observed_stale.store(true, Ordering::Release);
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                };
+
+                barrier.wait().await;
+                let reset_result = handle_sql_config(&ctx, &reset_all_plan()).await;
+                done.store(true, Ordering::Release);
+                reader.await?;
+                reset_result?;
+
+                assert!(
+                    !observed_stale.load(Ordering::Acquire),
+                    "concurrent reader observed stale Spark binary_as_string={stale_spark} during RESET (startup={startup})"
+                );
+                assert_eq!(mirrored_value(&ctx), startup);
+                assert_eq!(session_value(&ctx)?, None);
+            }
+        }
         Ok(())
     }
 }
