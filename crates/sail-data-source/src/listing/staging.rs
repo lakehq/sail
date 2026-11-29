@@ -20,11 +20,13 @@
 //!      Storage, and the in-memory object store. A rename copies the data
 //!      in these object stores.
 //!
-//! A file of any size takes three requests with a multipart upload, which are
-//! the creation of the upload and one part in the writer task, and
-//! the completion in the commit. Two of them could only be saved by writing
-//! the object where readers can see it. With a rename, a file takes
-//! the requests of a direct write and the rename.
+//! A file of one part takes three requests with a multipart upload to Amazon
+//! S3 and Google Cloud Storage, which are the creation of the upload and
+//! the part in the writer task, and the completion in the commit. It takes
+//! two requests to Azure Blob Storage, where the creation of an upload sends
+//! no request. A direct write takes one request, and the others could only be
+//! saved by writing the object where readers can see it. With a rename,
+//! a file takes the requests of a direct write and the rename.
 //!
 //! Each staged file has one owner that removes it when it is not published.
 //! A writer task owns what it has staged until it has given its commit
@@ -32,7 +34,8 @@
 //! canceled before. From then on the files belong to the commit of the write,
 //! which publishes the files of the task attempts that count when the job of
 //! the write has succeeded, and which removes the files of all other commit
-//! messages. When the job has ended, the commit also lists the table directory
+//! messages. When the job has failed, is canceled, or has attempted a task
+//! more than once, the commit also lists the table directory
 //! and deletes the objects with the name `_staged-<write id>-<random id>`
 //! that are left, which are of the writer tasks whose process was killed.
 //!

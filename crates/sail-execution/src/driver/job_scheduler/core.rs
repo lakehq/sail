@@ -169,11 +169,23 @@ impl JobScheduler {
         }
         if succeeded {
             let abort = job.commits.abort(aborted, false);
+            // A task attempt that has not reported its messages, since its
+            // worker was lost, is followed by another attempt of the task.
+            // Only then can the job have work that no message tells of.
+            let retried = job
+                .stages
+                .iter()
+                .flat_map(|stage| &stage.tasks)
+                .any(|task| task.attempts.len() > 1);
             // The commit runs in a task of its own from here on, so that
             // it runs to its end when the driver stops in the meantime.
             let work = tokio::spawn(async move {
                 abort.await;
-                commit.commit(committed).await
+                let result = commit.commit(committed).await;
+                if retried {
+                    commit.abort(vec![], true).await;
+                }
+                result
             });
             async move {
                 work.await.unwrap_or_else(|e| {

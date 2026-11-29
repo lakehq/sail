@@ -158,14 +158,10 @@ impl WriteCommit {
         Ok((locations, has_success_file))
     }
 
-    /// Publishes the files at the indices. Returns the indices of the files
-    /// that are not published, each with its error.
-    async fn publish_files(
-        &self,
-        files: &[StagedFile],
-        indices: impl Iterator<Item = usize>,
-    ) -> Vec<(usize, DataFusionError)> {
-        stream::iter(indices)
+    /// Publishes the files. Returns the indices of the files that are not
+    /// published, each with its error.
+    async fn publish_files(&self, files: &[StagedFile]) -> Vec<(usize, DataFusionError)> {
+        stream::iter(0..files.len())
             .map(|i| async move {
                 let result = match files.get(i) {
                     Some(file) => self.publisher.publish(file).await,
@@ -186,10 +182,7 @@ impl WriteCommit {
     ///   1. A write that overwrites lists the old content of the table
     ///      directory and deletes its `_SUCCESS` file. A failure up to here
     ///      leaves the table as it was, and the staged files are removed.
-    ///   2. The files are published. The files that are not published
-    ///      at first are tried once more when the other files have been
-    ///      tried, since the files are staged durably and a file can be
-    ///      published any number of times. If files remain, the files
+    ///   2. The files are published. If some of them are not, the files
     ///      that were published are deleted, the others are removed,
     ///      and the `_SUCCESS` file is written again if it was deleted.
     ///      The table is then as it was, unless a reader has seen some of
@@ -248,11 +241,7 @@ impl WriteCommit {
             }
         };
 
-        let mut failed = self.publish_files(&files, 0..files.len()).await;
-        if !failed.is_empty() {
-            let indices: Vec<usize> = failed.iter().map(|(i, _)| *i).collect();
-            failed = self.publish_files(&files, indices.into_iter()).await;
-        }
+        let failed = self.publish_files(&files).await;
         if !failed.is_empty() {
             return Err(self.undo(files, failed, had_success_file).await);
         }
@@ -346,7 +335,8 @@ impl WriteCommit {
 
     /// Removes the staged objects of the write that are in the table directory.
     ///
-    /// This runs when the job of the write has ended. The objects that are left
+    /// This runs when the job of the write has ended, unless the job has
+    /// succeeded with one attempt of each task. The objects that are left
     /// then are of the writer tasks that have not reported their files, since
     /// their process was stopped. The uploads of such a task to an object store
     /// with multipart uploads are not objects, and they stay open.
@@ -399,15 +389,13 @@ impl JobCommit for WriteCommit {
         let commit = self.clone();
         run_to_end(async move {
             let (files, valid) = staged_files(&messages);
-            let result = match valid {
+            match valid {
                 Ok(()) => commit.clone().publish(files).await,
                 Err(e) => {
                     commit.remove(files).await;
                     Err(e)
                 }
-            };
-            commit.remove_leftover().await;
-            result
+            }
         })
         .boxed()
     }
@@ -1258,35 +1246,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_commit_publishes_again_after_a_failure() -> Result<()> {
-        for mode in Mode::ALL {
-            let write = TestWrite::new(mode);
-            let a = write.stage("table/a.parquet").await?;
-            let b = write.stage("table/b.parquet").await?;
-            let c = write.stage("table/c.parquet").await?;
-            // The second request to publish a file fails once.
-            write.store.fail(mode.publish_request(), 1);
-            write.commit(vec![message(&[&a, &b, &c])?]).await?;
-            assert_eq!(write.store.count(mode.publish_request()), 4);
-            // The location is checked after the failure.
-            assert_eq!(write.store.count("HEAD"), 1);
-            assert_eq!(write.store.count("DELETE"), 0);
-            assert_eq!(write.store.count("ABORT"), 0);
-            assert_eq!(
-                write.store.objects().await?,
-                vec![
-                    "table/_SUCCESS",
-                    "table/a.parquet",
-                    "table/b.parquet",
-                    "table/c.parquet"
-                ]
-            );
-            assert_eq!(write.store.open_uploads(), Vec::<String>::new());
-        }
-        Ok(())
-    }
-
     /// A request that is sent again after its response was lost fails,
     /// since the file is published already.
     #[tokio::test]
@@ -1346,10 +1305,10 @@ mod tests {
                 let message = error.to_string();
                 assert!(message.contains("as it was before the write"), "{message}");
                 assert!(message.contains("failure"), "{message}");
-                // The file is tried twice. The files that were published are
-                // deleted, and the staged file is removed.
+                // The files that were published are deleted, and the staged
+                // file is removed.
                 let requests = write.requests();
-                assert_eq!(write.store.count(mode.publish_request()), 4);
+                assert_eq!(write.store.count(mode.publish_request()), 3);
                 for request in [
                     write.abort_request("table/b.parquet"),
                     "DELETE table/a.parquet".to_string(),

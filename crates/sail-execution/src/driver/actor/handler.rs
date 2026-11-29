@@ -1047,7 +1047,11 @@ mod tests {
         assert_eq!(driver.status(), "SUCCEEDED");
         assert_eq!(
             driver.calls.take(),
-            vec![abort(&["s0p0a0"], false), commit(&strs(&last))]
+            vec![
+                abort(&["s0p0a0"], false),
+                commit(&strs(&last)),
+                abort(&[], true),
+            ]
         );
 
         // The reports are delivered again when the job has ended. The files

@@ -3724,15 +3724,16 @@ async fn test_write_that_is_attempted_again_publishes_one_attempt() -> Result<()
 
         let output = collect(Arc::new(commit.clone()), ctx.task_ctx()).await?;
         assert_eq!(count_value(&output)?, vec![12]);
-        // The files of the first attempt are not visible. The commit removes
-        // the staged objects of the write that are left in the table directory,
-        // and the uploads of the first attempt stay open.
+        // The files of the first attempt are not visible. Its staged objects
+        // and its uploads are left to whoever has its commit messages.
         let files = vec![
             "table/_SUCCESS".to_string(),
             file_name(0, 0, ".zstd.parquet"),
             file_name(1, 0, ".zstd.parquet"),
         ];
-        assert_eq!(store.objects().await?, files, "{mode:?}");
+        let mut objects = files.clone();
+        objects.splice(1..1, staged.iter().map(|x| x.to_string()));
+        assert_eq!(store.objects().await?, objects, "{mode:?}");
         let uploads = match mode {
             Mode::Rename => vec![],
             Mode::Multipart => files[1..].to_vec(),

@@ -205,9 +205,11 @@ pub trait JobCommit: Debug + Send + Sync {
     /// in a task of its own once it is polled.
     fn commit(&self, messages: Vec<Vec<u8>>) -> BoxFuture<'static, Result<()>>;
 
-    /// Removes the work of the tasks. `ended` tells whether the job has ended.
-    /// Tasks of the job that are canceled can still be working then, and they
-    /// remove their own work. The work starts when the returned future is
+    /// Removes the work of the tasks. `ended` tells whether the job has ended,
+    /// and the work of the tasks that have not sent a message is removed as
+    /// well then. This is also called with no messages after the commit of
+    /// a job that has attempted a task more than once. Tasks of the job that
+    /// are canceled can still be working then, and they remove their own work. The work starts when the returned future is
     /// polled, and it runs to its end from then on.
     fn abort(&self, messages: Vec<Vec<u8>>, ended: bool) -> BoxFuture<'static, ()>;
 }

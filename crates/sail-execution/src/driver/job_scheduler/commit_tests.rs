@@ -416,11 +416,14 @@ async fn messages_of_superseded_attempts_are_aborted_and_not_committed()
     let last = job.succeed_all(1).await;
     assert_eq!(job.status(), "DRAINING");
     job.end(JobOutputOutcome::Completed).await?;
+    // A job that has attempted a task again can have work of an attempt
+    // that has not reported, which is removed after the commit.
     assert_eq!(
         job.calls.take(),
         vec![
             abort(&["s0p0a0", "s0p1a0", "s1p0a0"], false),
             commit(&strs(&last)),
+            abort(&[], true),
         ]
     );
     Ok(())
@@ -455,7 +458,11 @@ async fn late_success_of_an_attempt_that_the_driver_has_failed_is_not_committed(
     job.end(JobOutputOutcome::Completed).await?;
     assert_eq!(
         job.calls.take(),
-        vec![abort(&["s0p1a0", "s1p1a0"], false), commit(&strs(&last)),]
+        vec![
+            abort(&["s0p1a0", "s1p1a0"], false),
+            commit(&strs(&last)),
+            abort(&[], true),
+        ]
     );
     Ok(())
 }
@@ -635,7 +642,11 @@ async fn messages_that_arrive_after_the_job_has_ended_are_aborted()
     job.end(JobOutputOutcome::Completed).await?;
     assert_eq!(
         job.calls.take(),
-        vec![abort(&["s0p1a0"], false), commit(&strs(&last))]
+        vec![
+            abort(&["s0p1a0"], false),
+            commit(&strs(&last)),
+            abort(&[], true),
+        ]
     );
     let late = job
         .report((1, 0, 0), TaskState::Canceled, vec![message("s1p0a0")])
