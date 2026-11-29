@@ -9,6 +9,7 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use log::{error, warn};
 use prost::Message;
 use sail_common::actor::{ActorAction, ActorContext};
+use sail_common::config::GRPC_MAX_MESSAGE_LENGTH_DEFAULT;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::extension::{TaskCommitMessages, task_context_with_extension};
 use tokio::sync::oneshot;
@@ -23,6 +24,10 @@ use crate::task_runner::monitor::TaskMonitor;
 use crate::task_runner::preparation::TaskPreparation;
 use crate::task_runner::{TaskRunnerActor, TaskRunnerPlacement};
 use crate::worker::{WorkerLocation, WorkerMessage};
+
+/// The bytes of a task status report that are kept for everything but
+/// the commit messages of the task, such as the message of an error.
+const TASK_STATUS_REPORT_RESERVE: usize = 1024 * 1024;
 
 impl TaskRunnerActor {
     pub(super) fn handle_run_task_batch(
@@ -68,7 +73,10 @@ impl TaskRunnerActor {
         self.tasks.record_batch(job_id, stage, &tasks);
         for task in tasks {
             let key = task.task_key(job_id, stage);
-            let commit_messages = Arc::new(TaskCommitMessages::default());
+            // The messages are a part of the last status report of the task.
+            let commit_messages = Arc::new(TaskCommitMessages::with_limit(
+                GRPC_MAX_MESSAGE_LENGTH_DEFAULT - TASK_STATUS_REPORT_RESERVE,
+            ));
             let stream = TaskPreparation {
                 session_id: self.session_id.clone(),
                 handle: ctx.handle().clone(),

@@ -19,7 +19,7 @@ use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
 use futures::{FutureExt, Stream, StreamExt};
 use object_store::path::Path;
 use sail_common_datafusion::data_type::contains_dictionary;
-use sail_common_datafusion::extension::TaskCommitMessages;
+use sail_common_datafusion::extension::{TaskCommitMessageRefusal, TaskCommitMessages};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -656,7 +656,15 @@ pub fn write_partition(
                             guard.0.release();
                             count_batch(count)
                         }
-                        Err(_) => exec_err!("the write is canceled"),
+                        Err(TaskCommitMessageRefusal::TaskEnded) => {
+                            exec_err!("the write is canceled")
+                        }
+                        Err(TaskCommitMessageRefusal::TooLarge { limit }) => exec_err!(
+                            "a writer task of the write has written {} files, and the list of \
+                            its files is larger than the {limit} bytes that a task can report: \
+                            the write must have fewer files for each task",
+                            written.len()
+                        ),
                     }
                 });
                 Some((reported, State::Ended))

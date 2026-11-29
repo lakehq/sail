@@ -128,22 +128,42 @@ impl TaskAttempt {
 /// context, takes the messages when the task has ended, and gives them to
 /// the commit of the job, which is run or aborted when the job has ended.
 /// A message that is added belongs to the job from then on. A message that
-/// is refused, since the task has ended already, stays with its sender.
+/// is refused stays with its sender.
 #[derive(Debug)]
 pub struct TaskCommitMessages {
     /// `None` when the task has ended.
     messages: Mutex<Option<Vec<Vec<u8>>>>,
+    /// The largest number of bytes that the messages of the task can have.
+    limit: usize,
+}
+
+/// Why a commit message of a task is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskCommitMessageRefusal {
+    /// The task has ended already.
+    TaskEnded,
+    /// The messages of the task would have more bytes than whoever runs
+    /// the task can take, which is the limit.
+    TooLarge { limit: usize },
 }
 
 impl Default for TaskCommitMessages {
     fn default() -> Self {
-        Self {
-            messages: Mutex::new(Some(vec![])),
-        }
+        Self::with_limit(usize::MAX)
     }
 }
 
 impl TaskCommitMessages {
+    /// Creates the commit messages of a task whose runner can take at most
+    /// `limit` bytes of messages, for example since it sends them in a request
+    /// of a limited size.
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            messages: Mutex::new(Some(vec![])),
+            limit,
+        }
+    }
+
     /// Returns the commit messages of the task that the task context is for.
     pub fn of(context: &TaskContext) -> Option<Arc<Self>> {
         context.session_config().get_extension::<Self>()
@@ -153,15 +173,17 @@ impl TaskCommitMessages {
         self.messages.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Adds a message, or returns it when the task has ended.
-    pub fn add(&self, message: Vec<u8>) -> Result<(), Vec<u8>> {
-        match &mut *self.messages() {
-            Some(messages) => {
-                messages.push(message);
-                Ok(())
-            }
-            None => Err(message),
+    /// Adds a message, or refuses it.
+    pub fn add(&self, message: Vec<u8>) -> Result<(), TaskCommitMessageRefusal> {
+        let Some(messages) = &mut *self.messages() else {
+            return Err(TaskCommitMessageRefusal::TaskEnded);
+        };
+        let size: usize = messages.iter().map(Vec::len).sum();
+        if size.saturating_add(message.len()) > self.limit {
+            return Err(TaskCommitMessageRefusal::TooLarge { limit: self.limit });
         }
+        messages.push(message);
+        Ok(())
     }
 
     /// Ends the task and returns its messages. No message is added after this.
@@ -205,14 +227,27 @@ mod tests {
         assert_eq!(messages.add(message(b"b")), Ok(()));
         // The messages are returned in the order in which they were added.
         assert_eq!(messages.end(), vec![message(b"a"), message(b"b")]);
-        // A message that is added after the end is returned to its sender.
-        assert_eq!(messages.add(message(b"c")), Err(message(b"c")));
+        // A message that is added after the end is refused.
+        let ended = Err(TaskCommitMessageRefusal::TaskEnded);
+        assert_eq!(messages.add(message(b"c")), ended);
         assert!(messages.end().is_empty());
 
         // A task without messages.
         let messages = TaskCommitMessages::default();
         assert!(messages.end().is_empty());
-        assert_eq!(messages.add(message(b"a")), Err(message(b"a")));
+        assert_eq!(messages.add(message(b"a")), ended);
+    }
+
+    #[test]
+    fn test_task_commit_messages_with_limit() {
+        let messages = TaskCommitMessages::with_limit(3);
+        let too_large = Err(TaskCommitMessageRefusal::TooLarge { limit: 3 });
+        assert_eq!(messages.add(message(b"abcd")), too_large);
+        assert_eq!(messages.add(message(b"ab")), Ok(()));
+        // The limit is for all messages of the task together.
+        assert_eq!(messages.add(message(b"cd")), too_large);
+        assert_eq!(messages.add(message(b"c")), Ok(()));
+        assert_eq!(messages.end(), vec![message(b"ab"), message(b"c")]);
     }
 
     #[test]

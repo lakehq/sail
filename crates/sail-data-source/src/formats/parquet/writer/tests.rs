@@ -4366,6 +4366,49 @@ async fn test_task_whose_commit_message_is_refused_removes_staged_files() -> Res
     Ok(())
 }
 
+/// A writer task whose commit message is larger than what its runner can
+/// report fails with the number of its files, and removes what it has staged.
+#[tokio::test]
+async fn test_task_whose_commit_message_is_too_large_removes_staged_files() -> Result<()> {
+    for mode in Mode::ALL {
+        let schema = int_schema();
+        let store = FaultStore::new();
+        let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
+        let mut task = fault_task(&store, mode);
+        let messages = Arc::new(TaskCommitMessages::with_limit(16));
+        task.context = task_context_with_extension(&task.context, Arc::clone(&messages));
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut stream = write_partition(
+            task,
+            input,
+            MemoryConsumer::new("test").register(&pool),
+            ParquetWriteMetrics::new(&metrics, 0),
+        )
+        .boxed();
+        let result = stream.next().await;
+        assert!(
+            matches!(
+                &result,
+                Some(Err(DataFusionError::Execution(e)))
+                    if e.contains("has written 2 files")
+                        && e.contains("larger than the 16 bytes that a task can report")
+            ),
+            "{mode:?} {result:?}"
+        );
+        assert!(stream.next().await.is_none());
+        store.wait_for(&[]).await?;
+        let removal = match mode {
+            Mode::Rename => "DELETE",
+            Mode::Multipart => "ABORT",
+        };
+        assert_eq!(store.count(removal), 2, "{mode:?}");
+        assert_eq!(store.count(mode.publish_request()), 0);
+        assert!(messages.end().is_empty());
+    }
+    Ok(())
+}
+
 /// A writer task that is executed without a place for its commit message
 /// fails and removes what it has staged.
 #[tokio::test]

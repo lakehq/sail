@@ -746,6 +746,7 @@ mod tests {
     use datafusion::prelude::SessionConfig;
     use futures::stream::BoxStream;
     use object_store::multipart::MultipartStore;
+    use sail_common_datafusion::extension::TaskCommitMessageRefusal;
     use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 
     use super::*;
@@ -1759,7 +1760,10 @@ mod tests {
             // The messages have ended with the input.
             let d = write.stage("table/d.parquet").await?;
             let late = commit_message(std::slice::from_ref(&d))?;
-            assert_eq!(input.messages()?.add(late.clone()), Err(late));
+            assert_eq!(
+                input.messages()?.add(late),
+                Err(TaskCommitMessageRefusal::TaskEnded)
+            );
         }
         Ok(())
     }
@@ -1796,7 +1800,10 @@ mod tests {
             );
             let c = write.stage("table/c.parquet").await?;
             let late = commit_message(std::slice::from_ref(&c))?;
-            assert_eq!(input.messages()?.add(late.clone()), Err(late));
+            assert_eq!(
+                input.messages()?.add(late),
+                Err(TaskCommitMessageRefusal::TaskEnded)
+            );
         }
         Ok(())
     }
@@ -1838,7 +1845,7 @@ mod tests {
             write.store.wait_for(&[]).await?;
             let b = write.stage("table/b.parquet").await?;
             let late = commit_message(std::slice::from_ref(&b))?;
-            assert_eq!(messages.add(late.clone()), Err(late));
+            assert_eq!(messages.add(late), Err(TaskCommitMessageRefusal::TaskEnded));
             assert_eq!(write.store.count(mode.publish_request()), 0);
         }
         Ok(())

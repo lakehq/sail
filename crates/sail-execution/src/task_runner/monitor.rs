@@ -202,6 +202,7 @@ mod tests {
     use datafusion::common::DataFusionError;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::{Stream, future};
+    use sail_common_datafusion::extension::TaskCommitMessageRefusal;
 
     use super::*;
     use crate::id::JobId;
@@ -480,7 +481,7 @@ mod tests {
         // The sender keeps the message, which no status reports.
         assert_eq!(
             messages.add(commit_message("late")),
-            Err(commit_message("late"))
+            Err(TaskCommitMessageRefusal::TaskEnded)
         );
         // A second status of the task, as after a panic of the monitor that
         // has sent the first, does not report the messages again.
