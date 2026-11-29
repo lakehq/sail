@@ -132,6 +132,30 @@ pub fn apply_cluster_constraints(options: &mut ConfigOptions) {
     options.optimizer.enable_join_dynamic_filter_pushdown = false;
 }
 
+/// Reapplies [`apply_cluster_constraints`] to a job's driver task context when a session
+/// command (such as `SET datafusion.optimizer.enable_dynamic_filter_pushdown = true`) has
+/// re-enabled an option that cluster execution must keep disabled.
+pub(crate) fn constrain_job_context(context: Arc<TaskContext>) -> Arc<TaskContext> {
+    let options = context.session_config().options();
+    if !options.execution.enable_nlj_coordinated_fallback
+        && !options.optimizer.enable_join_dynamic_filter_pushdown
+    {
+        return context;
+    }
+    let mut config = context.session_config().clone();
+    apply_cluster_constraints(config.options_mut());
+    Arc::new(TaskContext::new(
+        context.task_id(),
+        context.session_id(),
+        config,
+        context.scalar_functions().clone(),
+        context.higher_order_functions().clone(),
+        context.aggregate_functions().clone(),
+        context.window_functions().clone(),
+        context.runtime_env(),
+    ))
+}
+
 pub struct ClusterJobRunner {
     driver: DriverHandle,
     shuffle_backend: ShuffleBackendKind,

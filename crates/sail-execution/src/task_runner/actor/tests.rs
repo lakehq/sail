@@ -15,9 +15,10 @@ use sail_common::runtime::RuntimeHandle;
 use tokio::sync::oneshot;
 
 use crate::driver::job_scheduler::event_reporter;
-use crate::driver::{DriverActor, DriverComponents, DriverOptions};
-use crate::error::ExecutionResult;
-use crate::id::{DriverId, JobId, TaskAttempt, TaskKey, TaskStreamKeySet};
+use crate::driver::{DriverActor, DriverClientSet, DriverComponents, DriverOptions};
+use crate::error::{ExecutionError, ExecutionResult};
+use crate::id::{DriverId, JobId, TaskAttempt, TaskKey, TaskStreamKeySet, WorkerId};
+use crate::rpc::ClientOptions;
 use crate::stream::local::LocalStreamManager;
 use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamSink, TaskStreamWriteState};
@@ -29,6 +30,8 @@ use crate::task_runner::{
     TaskRunnerMessage, TaskRunnerPlacement,
 };
 use crate::worker::r#gen::JobSession;
+use crate::worker::peer_tracker::{PeerTracker, PeerTrackerOptions};
+use crate::worker::{WorkerActor, WorkerOptions};
 use crate::worker_manager::LocalWorkerManager;
 
 type TestError = Box<dyn std::error::Error>;
@@ -362,22 +365,154 @@ async fn reader_that_joins_a_released_stream_gets_a_creation_timeout_of_its_own(
     .await
 }
 
-#[tokio::test]
-async fn job_context_is_created_once_per_job_and_dropped_when_the_job_closes()
--> Result<(), TestError> {
-    let mut system = ActorSystem::new();
-    let mut runner = TaskRunnerActor::new(components(&mut system, "job-context")?);
-    let worker = TaskContext::default();
-    let mut driver = ConfigOptions::default();
-    driver.execution.parquet.metadata_size_hint = Some(128);
-    let session = JobSession::capture(&driver)?;
-    let job_id = JobId::from(1);
+fn worker_components(
+    system: &mut ActorSystem,
+    name: &str,
+    context: Arc<TaskContext>,
+) -> Result<TaskRunnerComponents, TestError> {
+    let mut config = AppConfig::load()?;
+    config.cluster.task_stream_creation_timeout_secs = 1;
+    config.catalog.system.store = SystemCatalogStore::Memory;
+    config.telemetry.export_traces = false;
+    config.telemetry.export_metrics = false;
+    config.telemetry.export_logs = false;
+    let handle = tokio::runtime::Handle::current();
+    let runtime = RuntimeHandle::new(handle.clone(), handle);
+    let worker_options = WorkerOptions::new(&config, runtime, SessionContext::new());
+    let local_streams = LocalStreamManager::new((&worker_options).into());
+    let driver = DriverClientSet::new(
+        DriverId::from(1),
+        ClientOptions {
+            enable_tls: false,
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            flight_connection_count: std::num::NonZeroUsize::MIN,
+            flight_initial_stream_window_size: None,
+            flight_initial_connection_window_size: None,
+        },
+    );
+    let peers = Box::new(PeerTracker::new(PeerTrackerOptions::from(&worker_options)));
+    let retry_strategy = worker_options.rpc_retry_strategy.clone();
+    let worker = system.spawn::<WorkerActor>(worker_options);
+    Ok(TaskRunnerComponents {
+        session_id: name.to_string(),
+        extensions: TaskRunnerExtensions {
+            local_streams,
+            storage_streams: None,
+            celeborn_streams: None,
+        },
+        placement: TaskRunnerPlacement::Worker {
+            worker_id: WorkerId::from(1),
+            sequence: 42,
+            driver,
+            worker,
+            peers,
+            retry_strategy,
+            context,
+        },
+    })
+}
 
-    let first = runner.job_context(job_id, &worker, &session)?;
-    let second = runner.job_context(job_id, &worker, &session)?;
-    assert!(Arc::ptr_eq(&first, &second));
+#[tokio::test]
+async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_invalid_plans()
+-> Result<(), TestError> {
+    use datafusion::common::config::ConfigNonZeroUsize;
+    use sail_common_datafusion::session::time_zone::{
+        session_time_zone, set_spark_session_time_zone,
+    };
+
+    let mut system = ActorSystem::new();
+    let worker = Arc::new(TaskContext::default());
+    let mut runner = TaskRunnerActor::new(worker_components(&mut system, "job-context", worker)?);
+    let handle = task_runner(&mut system, "job-context-handle")?;
+    let mut ctx = ActorContext::new(&handle);
+
+    let mut driver1 = ConfigOptions::default();
+    driver1.execution.batch_size = ConfigNonZeroUsize::try_new(16)?;
+    driver1.execution.parquet.metadata_size_hint = Some(128);
+    set_spark_session_time_zone(&mut driver1, "+02:00")?;
+    let session1 = Arc::new(JobSession::capture(&driver1)?);
+
+    let mut driver2 = ConfigOptions::default();
+    driver2.execution.batch_size = ConfigNonZeroUsize::try_new(64)?;
+    driver2.execution.parquet.metadata_size_hint = Some(512);
+    set_spark_session_time_zone(&mut driver2, "-07:00")?;
+    let session2 = Arc::new(JobSession::capture(&driver2)?);
+
+    let job1 = JobId::from(1);
+    let job2 = JobId::from(2);
+    let job3 = JobId::from(3);
+
+    // Malformed PhysicalPlanNode bytes must be rejected before populating `job_contexts`.
+    let invalid_definition = Arc::new(TaskDefinition {
+        plan: Arc::from(vec![0xff]),
+        inputs: vec![],
+        output: TaskOutput {
+            distribution: TaskOutputDistribution::RoundRobinBatch { channels: 1 },
+            locator: TaskOutputLocator::Blocking,
+        },
+    });
+    let invalid_output = runner.handle_run_task_batch(
+        &mut ctx,
+        job3,
+        0,
+        vec![TaskAttempt {
+            partition: 0,
+            attempt: 0,
+        }],
+        invalid_definition,
+        TaskBatchContext::Worker(Arc::clone(&session1)),
+        vec![],
+    );
+    assert!(matches!(
+        invalid_output,
+        Err(ExecutionError::InvalidArgument(_))
+    ));
+    assert!(runner.job_contexts.is_empty());
+
+    // Interleaved batches for JobId(1) and JobId(2) create one isolated context per job.
+    let worker_ref = match &runner.placement {
+        TaskRunnerPlacement::Worker { context, .. } => Arc::clone(context),
+        TaskRunnerPlacement::Driver { .. } => unreachable!(),
+    };
+    let first_1 = TaskRunnerActor::resolve_job_context(
+        &mut runner.job_contexts,
+        job1,
+        &worker_ref,
+        &session1,
+    )?;
+    let first_2 = TaskRunnerActor::resolve_job_context(
+        &mut runner.job_contexts,
+        job2,
+        &worker_ref,
+        &session2,
+    )?;
+    let second_1 = TaskRunnerActor::resolve_job_context(
+        &mut runner.job_contexts,
+        job1,
+        &worker_ref,
+        &session1,
+    )?;
+    let second_2 = TaskRunnerActor::resolve_job_context(
+        &mut runner.job_contexts,
+        job2,
+        &worker_ref,
+        &session2,
+    )?;
+    assert!(Arc::ptr_eq(&first_1, &second_1));
+    assert!(Arc::ptr_eq(&first_2, &second_2));
+    assert!(!Arc::ptr_eq(&first_1, &first_2));
     assert_eq!(
-        first
+        first_1
+            .session_config()
+            .options()
+            .execution
+            .batch_size
+            .get(),
+        16
+    );
+    assert_eq!(
+        first_1
             .session_config()
             .options()
             .execution
@@ -385,37 +520,64 @@ async fn job_context_is_created_once_per_job_and_dropped_when_the_job_closes()
             .metadata_size_hint,
         Some(128)
     );
+    assert_eq!(
+        session_time_zone(first_1.session_config().options()),
+        Some("+02:00")
+    );
+    assert_eq!(
+        first_2
+            .session_config()
+            .options()
+            .execution
+            .batch_size
+            .get(),
+        64
+    );
+    assert_eq!(
+        first_2
+            .session_config()
+            .options()
+            .execution
+            .parquet
+            .metadata_size_hint,
+        Some(512)
+    );
+    assert_eq!(
+        session_time_zone(first_2.session_config().options()),
+        Some("-07:00")
+    );
 
-    runner.handle_close_job(job_id);
-    assert!(runner.job_contexts.is_empty());
+    // Closing JobId(1) drops only JobId(1)'s context while keeping JobId(2) active.
+    runner.handle_close_job(job1);
+    assert!(!runner.job_contexts.contains_key(&job1));
+    assert!(Arc::ptr_eq(&runner.job_contexts[&job2], &first_2));
 
-    // A task batch that arrives after the job is closed must not create the context again.
-    let handle = task_runner(&mut system, "job-context-handle")?;
-    let mut ctx = ActorContext::new(&handle);
-    let definition = TaskDefinition {
+    // A late task batch arriving after JobId(1) is closed must not recreate its context.
+    let empty_definition = Arc::new(TaskDefinition {
         plan: Arc::from(Vec::new()),
         inputs: vec![],
         output: TaskOutput {
             distribution: TaskOutputDistribution::RoundRobinBatch { channels: 1 },
             locator: TaskOutputLocator::Blocking,
         },
-    };
-    let output = runner.handle_run_task_batch(
+    });
+    let late_output = runner.handle_run_task_batch(
         &mut ctx,
-        job_id,
+        job1,
         0,
         vec![TaskAttempt {
             partition: 0,
             attempt: 0,
         }],
-        Arc::new(definition),
-        TaskBatchContext::Worker {
-            worker: Arc::new(worker),
-            session: Arc::new(session),
-        },
+        empty_definition,
+        TaskBatchContext::Worker(session1),
         vec![],
     );
-    assert!(output.is_err());
+    assert!(late_output.is_err());
+    assert!(!runner.job_contexts.contains_key(&job1));
+    assert_eq!(runner.job_contexts.len(), 1);
+
+    runner.handle_close_job(job2);
     assert!(runner.job_contexts.is_empty());
     Ok(())
 }

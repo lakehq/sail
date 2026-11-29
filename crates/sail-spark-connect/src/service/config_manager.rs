@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -13,7 +12,7 @@ use datafusion::prelude::SessionContext;
 use sail_common::spec;
 use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::session::config::InitialConfigOptions;
+use sail_common_datafusion::session::config::{InitialConfigOptions, builtin_config_entries};
 use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_plan::resolver::PlanResolver;
 use sail_sql_analyzer::parser::parse_native_config_value;
@@ -146,24 +145,6 @@ async fn execute_native_config(
     let plan = resolver.resolve_named_plan(plan).await?.plan;
     ctx.execute_logical_plan(plan).await?;
     Ok(())
-}
-
-fn builtin_config_entries(options: &ConfigOptions) -> BTreeMap<String, Option<String>> {
-    struct Visitor(BTreeMap<String, Option<String>>);
-
-    impl Visit for Visitor {
-        fn some<V: Display>(&mut self, key: &str, value: V, _description: &'static str) {
-            self.0.insert(key.to_string(), Some(value.to_string()));
-        }
-
-        fn none(&mut self, key: &str, _description: &'static str) {
-            self.0.insert(key.to_string(), None);
-        }
-    }
-
-    let mut visitor = Visitor(BTreeMap::new());
-    options.visit(&mut visitor, "datafusion", "");
-    visitor.0
 }
 
 fn has_builtin_config_value(options: &ConfigOptions, key: &str) -> bool {

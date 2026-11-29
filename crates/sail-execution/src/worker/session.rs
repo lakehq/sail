@@ -3,10 +3,11 @@
 //! The driver session settings shipped with each job to workers.
 //!
 //! A job runs with the settings of the driver session at the time the job was submitted. Tasks
-//! that run on the driver use that session directly. Tasks that run on a worker get a task context
-//! that the worker builds from these settings once per job (see [`create_job_context`]).
+//! that run on the driver use that session directly (with cluster constraints reapplied). Tasks
+//! that run on a worker get a task context that the worker builds from these settings once per job
+//! (see [`create_job_context`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use datafusion::common::config::{ConfigField, ConfigOptions, ParquetOptions};
@@ -14,7 +15,10 @@ use datafusion::common::{Result, internal_datafusion_err, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
 use prost::Message;
-use sail_common_datafusion::session::time_zone::{session_time_zone, set_spark_session_time_zone};
+use sail_common_datafusion::session::config::builtin_config_entries;
+use sail_common_datafusion::session::time_zone::{
+    insert_spark_session_time_zone, spark_session_time_zone,
+};
 
 use crate::job_runner::apply_cluster_constraints;
 use crate::worker::r#gen::JobSession;
@@ -22,58 +26,90 @@ use crate::worker::r#gen::JobSession;
 const DATAFUSION_PREFIX: &str = "datafusion.";
 const PARQUET_PREFIX: &str = "datafusion.execution.parquet.";
 
-/// The value of each DataFusion option in its default configuration.
-static DEFAULT_ENTRIES: LazyLock<HashMap<String, Option<String>>> =
-    LazyLock::new(|| entry_values(&ConfigOptions::default()).collect());
+/// The value of each built-in DataFusion option in its default configuration.
+static DEFAULT_ENTRIES: LazyLock<BTreeMap<String, Option<String>>> =
+    LazyLock::new(|| builtin_config_entries(&ConfigOptions::default()));
 
-/// Returns the key and the printed value of each option.
-fn entry_values(options: &ConfigOptions) -> impl Iterator<Item = (String, Option<String>)> {
-    options
-        .entries()
-        .into_iter()
-        .map(|entry| (entry.key, entry.value))
+/// Non-Parquet built-in options whose DataFusion default is `Some(...)` and that cannot be
+/// cleared via `ConfigField::set` or `ConfigField::reset`.
+enum UnsettableFormatOption {
+    Date,
+    Datetime,
+    Timestamp,
+    Time,
+}
+
+impl UnsettableFormatOption {
+    fn parse(key: &str) -> Result<Self> {
+        match key {
+            "datafusion.format.date_format" => Ok(Self::Date),
+            "datafusion.format.datetime_format" => Ok(Self::Datetime),
+            "datafusion.format.timestamp_format" => Ok(Self::Timestamp),
+            "datafusion.format.time_format" => Ok(Self::Time),
+            _ => internal_err!("cannot ship the unset session option {key} to workers"),
+        }
+    }
+
+    fn clear(self, options: &mut ConfigOptions) {
+        match self {
+            Self::Date => options.format.date_format = None,
+            Self::Datetime => options.format.datetime_format = None,
+            Self::Timestamp => options.format.timestamp_format = None,
+            Self::Time => options.format.time_format = None,
+        }
+    }
+}
+
+fn unset_builtin_option(options: &mut ConfigOptions, key: &str) -> Result<()> {
+    UnsettableFormatOption::parse(key)?.clear(options);
+    Ok(())
 }
 
 impl JobSession {
     /// Captures the settings of a driver session.
     ///
-    /// Only options that differ from the DataFusion defaults are captured by key, since the
-    /// worker applies them on top of the defaults. The Parquet options are captured as a whole,
-    /// since some of them cannot be unset by key. The Spark session time zone is kept in a
-    /// configuration extension that has no entries, so it is captured separately, with the full
-    /// offset precision that the Arrow label in `datafusion.execution.time_zone` may lose. Other
-    /// configuration extensions are not shipped; one that operators read on workers needs its own
-    /// field, like the Spark session time zone.
+    /// Only built-in `datafusion.*` options that differ from the DataFusion defaults are captured
+    /// by key, since the worker applies them on top of the defaults. Non-Parquet options whose
+    /// defaults are set (`Some`) and that were cleared to `None` are recorded in `unset_options`.
+    /// The Parquet options are captured as a whole via protobuf. The `SparkSessionTimeZone`
+    /// extension (when present on the session) is captured separately in `spark_time_zone` with
+    /// full offset precision without conflating it with `datafusion.execution.time_zone`. Other
+    /// configuration extensions are not visited or shipped.
     pub(crate) fn capture(options: &ConfigOptions) -> Result<Self> {
         let mut values = HashMap::new();
-        for (key, value) in entry_values(options) {
-            if !key.starts_with(DATAFUSION_PREFIX) || key.starts_with(PARQUET_PREFIX) {
+        let mut unset_options = Vec::new();
+        for (key, value) in builtin_config_entries(options) {
+            if key.starts_with(PARQUET_PREFIX) {
                 continue;
             }
             if DEFAULT_ENTRIES.get(&key) == Some(&value) {
                 continue;
             }
-            let Some(value) = value else {
-                return internal_err!("cannot ship the unset session option {key} to workers");
-            };
-            values.insert(key, value);
+            match value {
+                Some(value) => {
+                    values.insert(key, value);
+                }
+                None => {
+                    UnsettableFormatOption::parse(&key)?;
+                    unset_options.push(key);
+                }
+            }
         }
         let parquet = gen_datafusion_common::ParquetOptions::try_from(&options.execution.parquet)?
             .encode_to_vec();
         Ok(Self {
             options: values,
             parquet,
-            spark_time_zone: session_time_zone(options).map(ToString::to_string),
+            spark_time_zone: spark_session_time_zone(options).map(ToString::to_string),
+            unset_options,
         })
     }
 
     /// Returns the options of the driver session.
     pub(crate) fn config_options(&self) -> Result<ConfigOptions> {
         let mut options = ConfigOptions::default();
-        // Setting the Spark session time zone also sets `datafusion.execution.time_zone`, which
-        // the options below then set to the value of the driver session.
         if let Some(time_zone) = &self.spark_time_zone {
-            set_spark_session_time_zone(&mut options, time_zone)?;
+            insert_spark_session_time_zone(&mut options, time_zone);
         }
         for (key, value) in &self.options {
             let Some(field) = key.strip_prefix(DATAFUSION_PREFIX) else {
@@ -83,6 +119,9 @@ impl JobSession {
             // some keys to several fields.
             ConfigField::set(&mut options, field, value)
                 .map_err(|e| e.context(format!("cannot apply session option {key}")))?;
+        }
+        for key in &self.unset_options {
+            unset_builtin_option(&mut options, key)?;
         }
         let parquet = gen_datafusion_common::ParquetOptions::decode(self.parquet.as_slice())
             .map_err(|e| {
@@ -139,10 +178,17 @@ pub(crate) fn create_job_context(worker: &TaskContext, mut options: ConfigOption
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::sync::Arc;
 
     use datafusion::common::config::{
-        ConfigNonZeroUsize, MaxRowGroupBytes, ParquetCdcOptions, SpillCompression,
+        CatalogOptions, ConfigDurationFormat, ConfigEntry, ConfigExtension,
+        ConfigFilterSelectivity, ConfigMinTwoUsize, ConfigNonZeroUsize, Dialect, ExecutionOptions,
+        ExplainOptions, ExtensionOptions, FormatOptions, MapKeyDedupPolicy, MaxRowGroupBytes,
+        OptimizerOptions, ParquetCdcOptions, SparkOptions, SpillCompression, SqlParserOptions,
+    };
+    use datafusion::common::format::{
+        ExplainAnalyzeCategories, ExplainFormat, MetricCategory, MetricType,
     };
     use datafusion::common::parquet_config::{
         DFParquetCompression, DFParquetEncoding, DFParquetStatistics, DFParquetWriterVersion,
@@ -151,18 +197,55 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
     use sail_common_datafusion::extension::SessionExtensionAccessor;
     use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
+    use sail_common_datafusion::session::time_zone::{
+        session_time_zone, set_spark_session_time_zone,
+    };
 
     use super::*;
+    use crate::job_runner::constrain_job_context;
 
-    fn entries(options: &ConfigOptions) -> Vec<(String, Option<String>)> {
-        entry_values(options).collect()
+    #[derive(Clone, Debug)]
+    struct PanickingExtension;
+
+    impl ConfigExtension for PanickingExtension {
+        const PREFIX: &'static str = "test_panicking_extension";
+    }
+
+    impl ExtensionOptions for PanickingExtension {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn cloned(&self) -> Box<dyn ExtensionOptions> {
+            Box::new(self.clone())
+        }
+
+        fn set(&mut self, key: &str, _value: &str) -> Result<()> {
+            internal_err!("unexpected set on {key}")
+        }
+
+        fn entries(&self) -> Vec<ConfigEntry> {
+            unreachable!("JobSession::capture must not visit custom ConfigExtension::entries")
+        }
+    }
+
+    fn round_trip(driver: &ConfigOptions) -> Result<(JobSession, ConfigOptions)> {
+        let encoded = JobSession::capture(driver)?.encode_to_vec();
+        let session =
+            JobSession::decode(encoded.as_slice()).map_err(|e| internal_datafusion_err!("{e}"))?;
+        let options = session.config_options()?;
+        Ok((session, options))
     }
 
     /// The options are shipped by their printed values, so each printed value must set the
     /// option to the same value. Options that are unset by default are never shipped unset.
     #[test]
     fn printed_option_values_set_the_same_values() -> Result<()> {
-        let defaults = entries(&ConfigOptions::default());
+        let defaults = builtin_config_entries(&ConfigOptions::default());
         for (key, value) in &defaults {
             if key.starts_with(PARQUET_PREFIX) {
                 continue;
@@ -172,51 +255,22 @@ mod tests {
             };
             let mut options = ConfigOptions::default();
             ConfigField::set(&mut options, field, value)?;
-            assert_eq!(entries(&options), defaults, "option {key} = {value}");
+            assert_eq!(
+                builtin_config_entries(&options),
+                defaults,
+                "option {key} = {value}"
+            );
         }
         Ok(())
     }
 
+    /// Every built-in `ConfigOptions` sub-struct (including `FormatOptions` `None` values and
+    /// all `ParquetOptions` fields) must round-trip cleanly to workers without touching custom
+    /// `ConfigExtension`s. Exhaustive struct literals fail to compile if DataFusion adds a new
+    /// field, ensuring its transport (including `None`) is verified here.
     #[test]
-    fn job_session_round_trips_driver_options() -> Result<()> {
-        let mut driver = ConfigOptions::default();
-        driver.execution.batch_size = ConfigNonZeroUsize::try_new(7)?;
-        driver.execution.target_partitions = 3;
-        driver.execution.collect_statistics = false;
-        driver.execution.spill_compression = SpillCompression::Zstd;
-        driver.execution.enable_nlj_coordinated_fallback = false;
-        driver.catalog.create_default_catalog_and_schema = false;
-        driver.catalog.information_schema = false;
-        driver.optimizer.prefer_hash_join = false;
-        driver.optimizer.enable_join_dynamic_filter_pushdown = false;
-        driver.execution.parquet.metadata_size_hint = None;
-        driver.execution.parquet.coerce_int96 = Some(DFTimeUnit::Nanosecond);
-        driver.execution.parquet.binary_as_string = true;
-        driver.execution.parquet.compression = None;
-        set_spark_session_time_zone(&mut driver, "+05:30:15")?;
-
-        let session = JobSession::decode(JobSession::capture(&driver)?.encode_to_vec().as_slice())
-            .map_err(|e| internal_datafusion_err!("{e}"))?;
-        assert!(
-            session
-                .options
-                .keys()
-                .all(|key| !key.starts_with(PARQUET_PREFIX))
-        );
-        let options = session.config_options()?;
-
-        assert_eq!(entries(&options), entries(&driver));
-        assert_eq!(options.execution.parquet, driver.execution.parquet);
-        assert_eq!(session_time_zone(&options), Some("+05:30:15"));
-        assert!(!options.optimizer.enable_join_dynamic_filter_pushdown);
-        assert!(options.optimizer.enable_topk_dynamic_filter_pushdown);
-        Ok(())
-    }
-
-    /// Every Parquet option must reach workers. The struct literal fails to compile when
-    /// DataFusion adds an option, so that its transport is checked here.
-    #[test]
-    fn job_session_round_trips_every_parquet_option() -> Result<()> {
+    fn job_session_round_trips_every_builtin_and_parquet_option() -> Result<()> {
+        let default_exec = ExecutionOptions::default();
         let parquet = ParquetOptions {
             enable_page_index: false,
             pruning: false,
@@ -263,11 +317,180 @@ mod tests {
                 norm_level: 1,
             },
         };
-        assert_ne!(parquet, ParquetOptions::default());
-        let mut driver = ConfigOptions::default();
-        driver.execution.parquet = parquet;
-        let options = JobSession::capture(&driver)?.config_options()?;
-        assert_eq!(options.execution.parquet, driver.execution.parquet);
+        let catalog = CatalogOptions {
+            create_default_catalog_and_schema: false,
+            default_catalog: "custom_catalog".to_string(),
+            default_schema: "custom_schema".to_string(),
+            information_schema: true,
+            partition_information_schema: true,
+            location: Some("/tmp/catalog".to_string()),
+            format: Some("parquet".to_string()),
+            has_header: false,
+            newlines_in_values: true,
+        };
+        let sql_parser = SqlParserOptions {
+            parse_float_as_decimal: true,
+            enable_ident_normalization: false,
+            enable_options_value_normalization: true,
+            dialect: Dialect::Spark,
+            support_varchar_with_length: false,
+            map_string_types_to_utf8view: false,
+            collect_spans: true,
+            recursion_limit: ConfigNonZeroUsize::try_new(25)?,
+            default_null_ordering: "nulls_first".to_string(),
+            enable_subquery_sort_elimination: false,
+        };
+        let execution = ExecutionOptions {
+            batch_size: ConfigNonZeroUsize::try_new(7)?,
+            perfect_hash_join_small_build_threshold: 512,
+            perfect_hash_join_min_key_density: 0.25,
+            coalesce_batches: false,
+            collect_statistics: false,
+            target_partitions: default_exec.target_partitions + 1,
+            time_zone: Some("+05:30".parse()?),
+            parquet,
+            planning_concurrency: default_exec.planning_concurrency + 1,
+            skip_physical_aggregate_schema_check: true,
+            enable_migration_aggregate: false,
+            spill_compression: SpillCompression::Zstd,
+            sort_spill_reservation_bytes: 2048,
+            sort_in_place_threshold_bytes: 1024,
+            sort_pushdown_buffer_capacity: 4096,
+            max_spill_file_size_bytes: ConfigNonZeroUsize::try_new(65536)?,
+            enable_nlj_coordinated_fallback: false,
+            meta_fetch_concurrency: ConfigNonZeroUsize::try_new(8)?,
+            minimum_parallel_output_files: ConfigNonZeroUsize::try_new(2)?,
+            soft_max_rows_per_output_file: ConfigNonZeroUsize::try_new(1000)?,
+            soft_max_bytes_per_output_file: ConfigNonZeroUsize::try_new(65536)?,
+            max_buffered_batches_per_output_file: ConfigMinTwoUsize::try_new(4)?,
+            listing_table_ignore_subdirectory: false,
+            listing_table_factory_infer_partitions: false,
+            listing_table_hive_default_partition_name: "__NULL__".to_string(),
+            enable_recursive_ctes: false,
+            split_file_groups_by_statistics: true,
+            keep_partition_by_columns: true,
+            enable_file_stream_work_stealing: false,
+            skip_partial_aggregation_probe_ratio_threshold: 0.5,
+            skip_partial_aggregation_probe_rows_threshold: 500,
+            use_row_number_estimates_to_optimize_partitioning: true,
+            enforce_batch_size_in_joins: true,
+            objectstore_writer_buffer_size: 8192,
+            enable_ansi_mode: true,
+            hash_join_buffering_capacity: 4096,
+        };
+        let optimizer = OptimizerOptions {
+            enable_distinct_aggregation_soft_limit: false,
+            enable_round_robin_repartition: false,
+            enable_topk_aggregation: false,
+            enable_window_limits: false,
+            enable_window_topn: true,
+            enable_topk_repartition: false,
+            enable_topk_dynamic_filter_pushdown: false,
+            enable_physical_uncorrelated_scalar_subquery: false,
+            enable_join_dynamic_filter_pushdown: false,
+            enable_aggregate_dynamic_filter_pushdown: false,
+            enable_dynamic_filter_pushdown: false,
+            filter_null_join_keys: true,
+            repartition_aggregations: false,
+            repartition_file_min_size: 4096,
+            repartition_joins: false,
+            allow_symmetric_joins_without_pruning: false,
+            repartition_file_scans: false,
+            preserve_file_partitions: 2,
+            repartition_windows: false,
+            repartition_sorts: false,
+            subset_repartition_threshold: 8,
+            prefer_existing_sort: true,
+            skip_failed_rules: true,
+            max_passes: 5,
+            top_down_join_key_reordering: false,
+            join_reordering: false,
+            use_statistics_registry: true,
+            prefer_hash_join: false,
+            enable_piecewise_merge_join: true,
+            hash_join_single_partition_threshold: 2048,
+            hash_join_single_partition_threshold_rows: 256,
+            hash_join_inlist_pushdown_max_size: 4096,
+            hash_join_inlist_pushdown_max_distinct_values: 32,
+            default_filter_selectivity: ConfigFilterSelectivity::try_new(42)?,
+            prefer_existing_union: true,
+            expand_views_at_output: true,
+            enable_sort_pushdown: false,
+            enable_leaf_expression_pushdown: false,
+            enable_unions_to_filter: true,
+        };
+        let explain = ExplainOptions {
+            logical_plan_only: true,
+            physical_plan_only: true,
+            show_statistics: true,
+            show_sizes: false,
+            show_schema: true,
+            format: ExplainFormat::Tree,
+            tree_maximum_render_width: 120,
+            analyze_level: MetricType::Summary,
+            analyze_categories: ExplainAnalyzeCategories::Only(vec![
+                MetricCategory::Rows,
+                MetricCategory::Bytes,
+            ]),
+        };
+        let format_unset = FormatOptions {
+            safe: false,
+            null: "NULL".to_string(),
+            date_format: None,
+            datetime_format: None,
+            timestamp_format: None,
+            timestamp_tz_format: Some("%Y-%m-%d %H:%M:%S%:z".to_string()),
+            time_format: None,
+            duration_format: ConfigDurationFormat::Iso8601,
+            types_info: true,
+        };
+        let format_set = FormatOptions {
+            safe: false,
+            null: String::new(),
+            date_format: Some("%Y/%m/%d".to_string()),
+            datetime_format: Some("%Y/%m/%d %H:%M:%S".to_string()),
+            timestamp_format: Some("%Y/%m/%d %H:%M:%S%.f".to_string()),
+            timestamp_tz_format: Some("%Y/%m/%d %H:%M:%S%:z".to_string()),
+            time_format: Some("%H:%M:%S".to_string()),
+            duration_format: ConfigDurationFormat::Iso8601,
+            types_info: true,
+        };
+        let spark = SparkOptions {
+            map_key_dedup_policy: MapKeyDedupPolicy::LastWin,
+        };
+
+        for format in [format_unset, format_set] {
+            let mut driver = ConfigOptions::default();
+            driver.catalog = catalog.clone();
+            driver.sql_parser = sql_parser.clone();
+            driver.execution = execution.clone();
+            driver.optimizer = optimizer.clone();
+            driver.explain = explain.clone();
+            driver.format = format;
+            driver.spark = spark.clone();
+            driver.extensions.insert(PanickingExtension);
+            set_spark_session_time_zone(&mut driver, "+05:30:15")?;
+
+            let (session, options) = round_trip(&driver)?;
+            assert!(
+                session
+                    .options
+                    .keys()
+                    .all(|key| !key.starts_with(PARQUET_PREFIX))
+            );
+            assert!(
+                format!("{session:?}").contains(&format!("({} bytes)]", session.parquet.len()))
+            );
+            assert_eq!(options.catalog, driver.catalog);
+            assert_eq!(options.sql_parser, driver.sql_parser);
+            assert_eq!(options.execution, driver.execution);
+            assert_eq!(options.optimizer, driver.optimizer);
+            assert_eq!(options.explain, driver.explain);
+            assert_eq!(options.format, driver.format);
+            assert_eq!(options.spark, driver.spark);
+            assert_eq!(spark_session_time_zone(&options), Some("+05:30:15"));
+            assert_eq!(session_time_zone(&options), Some("+05:30:15"));
+        }
         Ok(())
     }
 
@@ -275,22 +498,45 @@ mod tests {
     fn job_session_without_changes_has_no_options() -> Result<()> {
         let session = JobSession::capture(&ConfigOptions::default())?;
         assert!(session.options.is_empty());
+        assert!(session.unset_options.is_empty());
         assert_eq!(session.spark_time_zone, None);
         assert_eq!(
-            entries(&session.config_options()?),
-            entries(&ConfigOptions::default())
+            builtin_config_entries(&session.config_options()?),
+            builtin_config_entries(&ConfigOptions::default())
         );
         Ok(())
     }
 
-    /// The worker gets both the Spark session time zone and the DataFusion time zone of the
-    /// driver session, including a session that has only the latter (such as a Flight SQL
-    /// session), so its tasks use the same time zone as the driver.
+    /// `SparkSessionTimeZone` and `datafusion.execution.time_zone` round-trip orthogonally:
+    /// Flight SQL sessions without `SparkSessionTimeZone` do not fabricate the extension on
+    /// workers, and sessions with `SparkSessionTimeZone` but `execution.time_zone = None` keep
+    /// `execution.time_zone = None` on workers.
     #[test]
-    fn job_session_ships_the_session_time_zone() -> Result<()> {
+    fn job_session_ships_time_zones_orthogonally() -> Result<()> {
         let mut flight = ConfigOptions::default();
         flight.execution.time_zone = Some("America/Los_Angeles".parse()?);
-        let mut drivers = vec![flight];
+        let (flight_session, flight_options) = round_trip(&flight)?;
+        assert_eq!(flight_session.spark_time_zone, None);
+        assert_eq!(spark_session_time_zone(&flight_options), None);
+        assert_eq!(
+            flight_options.execution.time_zone,
+            flight.execution.time_zone
+        );
+        assert_eq!(
+            session_time_zone(&flight_options),
+            Some("America/Los_Angeles")
+        );
+
+        let mut ext_only = ConfigOptions::default();
+        insert_spark_session_time_zone(&mut ext_only, "+05:30:15");
+        assert_eq!(ext_only.execution.time_zone, None);
+        let (_, ext_only_options) = round_trip(&ext_only)?;
+        assert_eq!(
+            spark_session_time_zone(&ext_only_options),
+            Some("+05:30:15")
+        );
+        assert_eq!(ext_only_options.execution.time_zone, None);
+
         for time_zone in [
             "America/Los_Angeles",
             "PST",
@@ -301,10 +547,8 @@ mod tests {
         ] {
             let mut driver = ConfigOptions::default();
             set_spark_session_time_zone(&mut driver, time_zone)?;
-            drivers.push(driver);
-        }
-        for driver in drivers {
-            let options = JobSession::capture(&driver)?.config_options()?;
+            let (_, options) = round_trip(&driver)?;
+            assert_eq!(spark_session_time_zone(&options), Some(time_zone));
             assert_eq!(session_time_zone(&options), session_time_zone(&driver));
             assert_eq!(options.execution.time_zone, driver.execution.time_zone);
         }
@@ -312,12 +556,33 @@ mod tests {
     }
 
     #[test]
-    fn job_session_rejects_unknown_options() {
-        let session = JobSession {
-            options: HashMap::from([("datafusion.execution.unknown".to_string(), "1".to_string())]),
-            ..Default::default()
-        };
-        assert!(session.config_options().is_err());
+    fn job_session_rejects_unknown_or_corrupt_options() {
+        for session in [
+            JobSession {
+                options: HashMap::from([(
+                    "datafusion.execution.unknown".to_string(),
+                    "1".to_string(),
+                )]),
+                ..Default::default()
+            },
+            JobSession {
+                options: HashMap::from([(
+                    "spark.sql.ansi.enabled".to_string(),
+                    "true".to_string(),
+                )]),
+                ..Default::default()
+            },
+            JobSession {
+                unset_options: vec!["datafusion.execution.batch_size".to_string()],
+                ..Default::default()
+            },
+            JobSession {
+                parquet: vec![0xff],
+                ..Default::default()
+            },
+        ] {
+            assert!(session.config_options().is_err());
+        }
     }
 
     #[test]
@@ -363,6 +628,49 @@ mod tests {
         assert_eq!(
             job.scalar_functions().len(),
             worker.scalar_functions().len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn constrain_job_context_is_zero_alloc_when_already_constrained() -> Result<()> {
+        let mut config =
+            SessionConfig::new().with_extension(Arc::new(ShuffleWriteConfig::new(2048)));
+        apply_cluster_constraints(config.options_mut());
+        let already = SessionContext::new_with_config(config).task_ctx();
+        let constrained = constrain_job_context(Arc::clone(&already));
+        assert!(Arc::ptr_eq(&already, &constrained));
+
+        let mut config =
+            SessionConfig::new().with_extension(Arc::new(ShuffleWriteConfig::new(2048)));
+        config.options_mut().set(
+            "datafusion.optimizer.enable_dynamic_filter_pushdown",
+            "true",
+        )?;
+        let unconstrained = SessionContext::new_with_config(config).task_ctx();
+        assert!(
+            unconstrained
+                .session_config()
+                .options()
+                .optimizer
+                .enable_join_dynamic_filter_pushdown
+        );
+
+        let constrained = constrain_job_context(Arc::clone(&unconstrained));
+        assert!(!Arc::ptr_eq(&unconstrained, &constrained));
+        let options = constrained.session_config().options();
+        assert!(!options.execution.enable_nlj_coordinated_fallback);
+        assert!(!options.optimizer.enable_join_dynamic_filter_pushdown);
+        assert!(options.optimizer.enable_topk_dynamic_filter_pushdown);
+        assert!(options.optimizer.enable_aggregate_dynamic_filter_pushdown);
+        assert_eq!(constrained.session_id(), unconstrained.session_id());
+        assert!(Arc::ptr_eq(
+            &constrained.runtime_env(),
+            &unconstrained.runtime_env()
+        ));
+        assert_eq!(
+            constrained.extension::<ShuffleWriteConfig>()?.buffer_size(),
+            2048
         );
         Ok(())
     }

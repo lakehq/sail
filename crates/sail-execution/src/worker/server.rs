@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use datafusion::execution::TaskContext;
 use log::debug;
 use prost::Message;
 use sail_common::actor::ActorHandle;
@@ -22,19 +21,16 @@ use crate::worker::{WorkerActor, WorkerMessage};
 pub struct WorkerServer {
     worker: ActorHandle<WorkerActor>,
     task_runner: ActorHandle<TaskRunnerActor>,
-    context: Arc<TaskContext>,
 }
 
 impl WorkerServer {
     pub fn new(
         worker: ActorHandle<WorkerActor>,
         task_runner: ActorHandle<TaskRunnerActor>,
-        context: Arc<TaskContext>,
     ) -> Self {
         Self {
             worker,
             task_runner,
-            context,
         }
     }
 }
@@ -82,10 +78,7 @@ impl WorkerService for WorkerServer {
                 stage,
                 tasks,
                 definition: Arc::new(TaskDefinition::try_from(definition)?),
-                context: TaskBatchContext::Worker {
-                    worker: self.context.clone(),
-                    session: Arc::new(session),
-                },
+                context: TaskBatchContext::Worker(Arc::new(session)),
                 peers,
                 result,
             })

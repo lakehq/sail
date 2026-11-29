@@ -22,12 +22,9 @@ use crate::worker::r#gen::JobSession;
 pub enum TaskBatchContext {
     /// The task context of the job, for tasks that run on the driver.
     Driver(Arc<TaskContext>),
-    /// The task context of the worker session and the driver session settings of the job,
-    /// from which the worker builds the task context of the job.
-    Worker {
-        worker: Arc<TaskContext>,
-        session: Arc<JobSession>,
-    },
+    /// The driver session settings of the job, from which the worker builds
+    /// the task context of the job.
+    Worker(Arc<JobSession>),
 }
 
 pub enum TaskRunnerMessage {

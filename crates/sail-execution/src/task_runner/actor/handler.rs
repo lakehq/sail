@@ -60,18 +60,23 @@ impl TaskRunnerActor {
         if !self.tasks.check_batch(job_id, stage, &tasks)? {
             return Ok(());
         }
-        // The plan must be decoded with the job context, since decoding captures its options.
-        let context = match context {
-            TaskBatchContext::Driver(context) => context,
-            TaskBatchContext::Worker { worker, session } => {
-                self.job_context(job_id, &worker, &session)?
-            }
-        };
         // Validate shared descriptions before admitting any task. Only descriptions are shared;
         // every task gets a fresh converter, executable plan, and shuffle reader/writer.
         let proto = Arc::new(PhysicalPlanNode::decode(definition.plan.as_ref()).map_err(
             |error| ExecutionError::InvalidArgument(format!("invalid physical plan: {error}")),
         )?);
+        // Build the job context so task preparation converts the plan with the job's options.
+        let context = match context {
+            TaskBatchContext::Driver(context) => context,
+            TaskBatchContext::Worker(session) => {
+                let TaskRunnerPlacement::Worker { context, .. } = &self.placement else {
+                    return Err(ExecutionError::InternalError(
+                        "worker task batch sent to driver task runner".to_string(),
+                    ));
+                };
+                Self::resolve_job_context(&mut self.job_contexts, job_id, context, &session)?
+            }
+        };
         self.tasks.record_batch(job_id, stage, &tasks);
         for task in tasks {
             let key = task.task_key(job_id, stage);
@@ -104,17 +109,17 @@ impl TaskRunnerActor {
     /// Returns the task context of a job on a worker, which is created on the first task batch
     /// of the job and dropped when the job is closed (a lost `CleanUpJob` keeps it until the
     /// worker stops, like the other per-job state).
-    pub(super) fn job_context(
-        &mut self,
+    pub(super) fn resolve_job_context(
+        job_contexts: &mut std::collections::HashMap<JobId, Arc<TaskContext>>,
         job_id: JobId,
         worker: &TaskContext,
         session: &JobSession,
     ) -> ExecutionResult<Arc<TaskContext>> {
-        if let Some(context) = self.job_contexts.get(&job_id) {
+        if let Some(context) = job_contexts.get(&job_id) {
             return Ok(context.clone());
         }
         let context = Arc::new(create_job_context(worker, session.config_options()?));
-        self.job_contexts.insert(job_id, context.clone());
+        job_contexts.insert(job_id, context.clone());
         Ok(context)
     }
 
