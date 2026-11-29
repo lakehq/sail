@@ -912,10 +912,8 @@ mod tests {
                         .with_metadata(udt_meta.clone()),
                 )
             };
-            let point_field = Arc::new(
-                Field::new("pt", point_storage.clone(), nullable)
-                    .with_metadata(point_udt_meta.clone()),
-            );
+            let point_field = Field::new("pt", point_storage.clone(), nullable)
+                .with_metadata(point_udt_meta.clone());
             let dict_udt_field = Field::new("dict_udt", dict_udt_storage.clone(), nullable)
                 .with_metadata(udt_meta.clone());
 
@@ -975,7 +973,7 @@ mod tests {
 
             Schema::new(vec![
                 (*vec_ref).clone(),
-                (*point_field).clone(),
+                point_field,
                 dict_udt_field,
                 Field::new(
                     "s_udt",

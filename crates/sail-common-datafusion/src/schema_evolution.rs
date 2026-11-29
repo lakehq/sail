@@ -1827,7 +1827,82 @@ fn type_needs_take_safety_check(data_type: &DataType) -> bool {
     }
 }
 
+/// Returns `true` when `arrow::compute::take` rejects null `indices` for `data_type`.
+///
+/// Arrow's `take` propagates null indices into `Struct`, non-zero-length `FixedSizeList`,
+/// `Union`, and `RunEndEncoded` children, where a non-nullable `RunEndEncoded` or a `Union`
+/// without a null-capable arm rejects them even when an enclosing `Struct` or `FixedSizeList`
+/// (or outer `parent_nulls`) masks those rows.
+fn type_rejects_null_take_indices(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Union(fields, _) => match fields
+            .iter()
+            .find(|(_, field)| field.is_nullable() && target_type_can_hold_nulls(field.data_type()))
+        {
+            Some((_, field)) => type_rejects_null_take_indices(field.data_type()),
+            None => true,
+        },
+        DataType::RunEndEncoded(_, values) => {
+            !values.is_nullable() || type_rejects_null_take_indices(values.data_type())
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| type_rejects_null_take_indices(field.data_type())),
+        DataType::FixedSizeList(field, size) => {
+            *size > 0 && type_rejects_null_take_indices(field.data_type())
+        }
+        _ => false,
+    }
+}
+
 fn take_for_schema_evolution(values: &ArrayRef, indices: &dyn Array) -> Result<ArrayRef> {
+    if indices.null_count() > 0 && !values.is_empty() {
+        if let (Some(_), DataType::Struct(_)) = (
+            values.as_any().downcast_ref::<StructArray>(),
+            values.data_type(),
+        ) && type_rejects_null_take_indices(values.data_type())
+        {
+            let filled = fill_null_dictionary_keys_with_zero(indices)?;
+            let taken = take_for_schema_evolution(values, filled.as_ref())?;
+            let taken_struct = taken
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    exec_datafusion_err!("Expected StructArray from take on StructArray")
+                })?;
+            let combined_nulls = NullBuffer::union(taken_struct.nulls(), indices.nulls());
+            return Ok(Arc::new(StructArray::try_new_with_length(
+                taken_struct.fields().clone(),
+                taken_struct.columns().to_vec(),
+                combined_nulls,
+                taken_struct.len(),
+            )?));
+        }
+        if let (Some(_), DataType::FixedSizeList(elem_field, _)) = (
+            values.as_any().downcast_ref::<FixedSizeListArray>(),
+            values.data_type(),
+        ) && type_rejects_null_take_indices(values.data_type())
+        {
+            let filled = fill_null_dictionary_keys_with_zero(indices)?;
+            let taken = take_for_schema_evolution(values, filled.as_ref())?;
+            let taken_fsl = taken
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| {
+                    exec_datafusion_err!(
+                        "Expected FixedSizeListArray from take on FixedSizeListArray"
+                    )
+                })?;
+            let combined_nulls = NullBuffer::union(taken_fsl.nulls(), indices.nulls());
+            return Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                Arc::clone(elem_field),
+                taken_fsl.value_length(),
+                Arc::clone(taken_fsl.values()),
+                combined_nulls,
+                taken_fsl.len(),
+            )?));
+        }
+    }
     if !indices.is_empty() && type_needs_take_safety_check(values.data_type()) {
         validate_take_safety(values.as_ref(), indices)?;
     }
@@ -1858,12 +1933,6 @@ fn count_dense_union_arms<T: ArrowPrimitiveType>(
 fn validate_take_safety(values: &dyn Array, indices: &dyn Array) -> Result<()> {
     let take_len = indices.len();
     match values.data_type() {
-        DataType::RunEndEncoded(run_ends, inner_values) => {
-            check_run_end_capacity(take_len, run_ends.data_type())?;
-            if type_needs_take_safety_check(inner_values.data_type()) {
-                validate_take_type_capacity(inner_values.data_type(), take_len)?;
-            }
-        }
         DataType::Struct(fields) => {
             if let Some(struct_array) = values.as_any().downcast_ref::<StructArray>() {
                 for (col, field) in struct_array.columns().iter().zip(fields.iter()) {
@@ -1873,86 +1942,64 @@ fn validate_take_safety(values: &dyn Array, indices: &dyn Array) -> Result<()> {
                 }
             }
         }
-        DataType::FixedSizeList(field, size) => {
-            let size_usize = usize::try_from(*size).map_err(|_| {
-                exec_datafusion_err!("FixedSizeList size {size} cannot be negative")
-            })?;
-            let child_len = take_len
-                .checked_mul(size_usize)
-                .ok_or_else(|| exec_datafusion_err!("FixedSizeList take length overflow"))?;
-            if child_len > 0 && type_needs_take_safety_check(field.data_type()) {
-                validate_take_type_capacity(field.data_type(), child_len)?;
-            }
-        }
-        DataType::Union(fields, UnionMode::Sparse) => {
+        DataType::Union(fields, mode) => {
             if fields.is_empty() {
                 return exec_err!("Cannot take {take_len} elements from an empty union type");
             }
-            if let Some(union) = values.as_any().downcast_ref::<UnionArray>() {
-                let null_type_id = if indices.null_count() > 0 {
-                    match fields.iter().find_map(|(id, f)| {
-                        (f.is_nullable() && target_type_can_hold_nulls(f.data_type())).then_some(id)
-                    }) {
-                        Some(id) => Some(id),
-                        // Let arrow_select::take emit its standard ComputeError.
-                        None => return Ok(()),
-                    }
-                } else {
-                    None
+            let Some(union) = values.as_any().downcast_ref::<UnionArray>() else {
+                return Ok(());
+            };
+            let null_type_id = if indices.null_count() > 0 {
+                let Some(id) = fields.iter().find_map(|(id, f)| {
+                    (f.is_nullable() && target_type_can_hold_nulls(f.data_type())).then_some(id)
+                }) else {
+                    // Let arrow_select::take emit its standard ComputeError.
+                    return Ok(());
                 };
-                let mut non_null_indices: Option<ArrayRef> = None;
-                for (tid, field) in fields.iter() {
-                    if !type_needs_take_safety_check(field.data_type()) {
-                        continue;
+                Some(id)
+            } else {
+                None
+            };
+            match mode {
+                UnionMode::Sparse => {
+                    let mut non_null_indices: Option<ArrayRef> = None;
+                    for (tid, field) in fields.iter() {
+                        if !type_needs_take_safety_check(field.data_type()) {
+                            continue;
+                        }
+                        let child = union.child(tid);
+                        if indices.null_count() == 0 || null_type_id == Some(tid) {
+                            validate_take_safety(child.as_ref(), indices)?;
+                        } else if child.is_empty() {
+                            validate_take_type_capacity(field.data_type(), take_len)?;
+                        } else {
+                            let filled = match non_null_indices.as_ref() {
+                                Some(cached) => cached,
+                                None => non_null_indices
+                                    .insert(fill_null_dictionary_keys_with_zero(indices)?),
+                            };
+                            validate_take_safety(child.as_ref(), filled.as_ref())?;
+                        }
                     }
-                    let child = union.child(tid);
-                    if indices.null_count() == 0 || null_type_id == Some(tid) {
-                        validate_take_safety(child.as_ref(), indices)?;
-                    } else if child.is_empty() {
-                        validate_take_type_capacity(field.data_type(), take_len)?;
-                    } else {
-                        let filled = match non_null_indices.as_ref() {
-                            Some(cached) => cached,
-                            None => non_null_indices
-                                .insert(fill_null_dictionary_keys_with_zero(indices)?),
-                        };
-                        validate_take_safety(child.as_ref(), filled.as_ref())?;
+                }
+                UnionMode::Dense => {
+                    let arm_counts = downcast_integer_array! {
+                        indices => count_dense_union_arms(union.type_ids(), indices, null_type_id),
+                        other => return exec_err!("Unsupported take index type: {other}"),
+                    };
+                    for (tid, field) in fields.iter() {
+                        let count = usize::try_from(tid)
+                            .ok()
+                            .and_then(|slot| arm_counts.get(slot).copied())
+                            .unwrap_or(0);
+                        if count > 0 && type_needs_take_safety_check(field.data_type()) {
+                            validate_take_type_capacity(field.data_type(), count)?;
+                        }
                     }
                 }
             }
         }
-        DataType::Union(fields, UnionMode::Dense) => {
-            if fields.is_empty() {
-                return exec_err!("Cannot take {take_len} elements from an empty union type");
-            }
-            if let Some(union) = values.as_any().downcast_ref::<UnionArray>() {
-                let null_type_id = if indices.null_count() > 0 {
-                    match fields.iter().find_map(|(id, f)| {
-                        (f.is_nullable() && target_type_can_hold_nulls(f.data_type())).then_some(id)
-                    }) {
-                        Some(id) => Some(id),
-                        // Let arrow_select::take emit its standard ComputeError.
-                        None => return Ok(()),
-                    }
-                } else {
-                    None
-                };
-                let arm_counts = downcast_integer_array! {
-                    indices => count_dense_union_arms(union.type_ids(), indices, null_type_id),
-                    other => return exec_err!("Unsupported take index type: {other}"),
-                };
-                for (tid, field) in fields.iter() {
-                    let count = usize::try_from(tid)
-                        .ok()
-                        .and_then(|slot| arm_counts.get(slot).copied())
-                        .unwrap_or(0);
-                    if count > 0 && type_needs_take_safety_check(field.data_type()) {
-                        validate_take_type_capacity(field.data_type(), count)?;
-                    }
-                }
-            }
-        }
-        _ => {}
+        other => validate_take_type_capacity(other, take_len)?,
     }
     Ok(())
 }
@@ -2815,19 +2862,28 @@ fn cast_list_array_with_schema_evolution<O: OffsetSizeTrait>(
     )?))
 }
 
-fn prepare_list_view_values_and_offsets<O: OffsetSizeTrait>(
+enum ActiveListViewCoverage {
+    /// No active non-empty rows exist.
+    Empty,
+    /// Active elements cover the entire contiguous span `[start..end)` with no uncovered gaps.
+    Contiguous { start: usize, end: usize },
+    /// Active elements cover disjoint sorted non-adjacent intervals within `[min_start..max_end)`.
+    Gapped {
+        min_start: usize,
+        max_end: usize,
+        intervals: Vec<(usize, usize)>,
+    },
+}
+
+fn compute_list_view_coverage<O: OffsetSizeTrait>(
     offsets: &ScalarBuffer<O>,
     sizes: &ScalarBuffer<O>,
-    values: &ArrayRef,
+    values_len: usize,
     effective_nulls: Option<&NullBuffer>,
-    needs_null_cleanup: bool,
-) -> Result<(ArrayRef, ScalarBuffer<O>, ScalarBuffer<O>)> {
+) -> Result<(ActiveListViewCoverage, bool)> {
     let len = offsets.len();
-    let mut min_start = usize::MAX;
-    let mut max_end = 0usize;
-    let mut expected_next = 0usize;
-    let mut has_valid_non_empty = false;
-    let mut contiguous = true;
+    let mut single: Option<(usize, usize)> = None;
+    let mut intervals: Option<Vec<(usize, usize)>> = None;
     let mut has_null_nonzero = false;
 
     for i in 0..len {
@@ -2843,89 +2899,182 @@ fn prepare_list_view_values_and_offsets<O: OffsetSizeTrait>(
         let end = off
             .checked_add(size)
             .ok_or_else(|| exec_datafusion_err!("ListView offset + size overflow at row {i}"))?;
-        if !has_valid_non_empty {
-            has_valid_non_empty = true;
-            min_start = off;
-            max_end = end;
-            expected_next = end;
-        } else {
-            if off != expected_next {
-                contiguous = false;
-            }
-            min_start = min_start.min(off);
-            max_end = max_end.max(end);
-            expected_next = end;
+        if end > values_len {
+            return exec_err!(
+                "ListView slice [{off}..{end}) exceeds values length {values_len} at row {i}"
+            );
         }
-    }
-
-    if !has_valid_non_empty {
-        if values.is_empty() && !has_null_nonzero {
-            return Ok((Arc::clone(values), offsets.clone(), sizes.clone()));
-        }
-        let zeros = ScalarBuffer::from(vec![O::usize_as(0); len]);
-        return Ok((values.slice(0, 0), zeros.clone(), zeros));
-    }
-
-    let can_slice_without_compacting = !needs_null_cleanup || (!has_null_nonzero && contiguous);
-    if can_slice_without_compacting {
-        if !has_null_nonzero && min_start == 0 && max_end == values.len() {
-            return Ok((Arc::clone(values), offsets.clone(), sizes.clone()));
-        }
-        let sliced_values = values.slice(min_start, max_end - min_start);
-        let min_start_o = O::usize_as(min_start);
-        let mut new_offsets = Vec::with_capacity(len);
-        let mut new_sizes = Vec::with_capacity(len);
-        for i in 0..len {
-            let size = sizes[i];
-            let is_valid = effective_nulls.is_none_or(|nulls| nulls.is_valid(i));
-            if !is_valid || size.as_usize() == 0 {
-                new_offsets.push(O::usize_as(0));
-                new_sizes.push(O::usize_as(0));
+        if let Some(ref mut vec) = intervals {
+            vec.push((off, end));
+        } else if let Some((cur_start, cur_end)) = single {
+            if off <= cur_end && end >= cur_start {
+                single = Some((cur_start.min(off), cur_end.max(end)));
             } else {
-                new_offsets.push(offsets[i] - min_start_o);
-                new_sizes.push(size);
+                intervals = Some(vec![(cur_start, cur_end), (off, end)]);
             }
+        } else {
+            single = Some((off, end));
         }
-        return Ok((
-            sliced_values,
-            ScalarBuffer::from(new_offsets),
-            ScalarBuffer::from(new_sizes),
-        ));
     }
 
-    let mut slices = Vec::new();
+    let coverage = if let Some(mut vec) = intervals {
+        vec.sort_unstable_by_key(|&(start, _)| start);
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(vec.len());
+        for (start, end) in vec {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        if merged.len() == 1 {
+            ActiveListViewCoverage::Contiguous {
+                start: merged[0].0,
+                end: merged[0].1,
+            }
+        } else {
+            let min_start = merged[0].0;
+            let max_end = merged[merged.len() - 1].1;
+            ActiveListViewCoverage::Gapped {
+                min_start,
+                max_end,
+                intervals: merged,
+            }
+        }
+    } else if let Some((start, end)) = single {
+        ActiveListViewCoverage::Contiguous { start, end }
+    } else {
+        ActiveListViewCoverage::Empty
+    };
+
+    Ok((coverage, has_null_nonzero))
+}
+
+fn build_active_mask_from_intervals(
+    min_start: usize,
+    max_end: usize,
+    intervals: &[(usize, usize)],
+) -> NullBuffer {
+    let mut builder = BooleanBufferBuilder::new(max_end - min_start);
+    let mut cursor = min_start;
+    for &(start, end) in intervals {
+        if start > cursor {
+            builder.append_n(start - cursor, false);
+        }
+        builder.append_n(end - start, true);
+        cursor = end;
+    }
+    NullBuffer::new(builder.finish())
+}
+
+fn rebase_list_view_offsets_and_sizes<O: OffsetSizeTrait>(
+    offsets: &ScalarBuffer<O>,
+    sizes: &ScalarBuffer<O>,
+    min_start: usize,
+    effective_nulls: Option<&NullBuffer>,
+) -> (ScalarBuffer<O>, ScalarBuffer<O>) {
+    let len = offsets.len();
+    let min_start_o = O::usize_as(min_start);
     let mut new_offsets = Vec::with_capacity(len);
     let mut new_sizes = Vec::with_capacity(len);
-    let mut acc = 0usize;
-    let max_offset = max_offset_for::<O>();
     for i in 0..len {
         let size = sizes[i];
-        let size_usize = size.as_usize();
         let is_valid = effective_nulls.is_none_or(|nulls| nulls.is_valid(i));
-        if is_valid && size_usize > 0 {
-            let next_acc = acc.checked_add(size_usize).ok_or_else(|| {
-                exec_datafusion_err!("ListView offset overflow while compacting values")
-            })?;
-            if next_acc > max_offset {
-                return exec_err!(
-                    "ListView offset overflow: compacted length {next_acc} exceeds offset type capacity"
-                );
-            }
-            slices.push(values.slice(offsets[i].as_usize(), size_usize));
-            new_offsets.push(O::usize_as(acc));
-            new_sizes.push(size);
-            acc = next_acc;
-        } else {
+        if !is_valid || size.as_usize() == 0 {
             new_offsets.push(O::usize_as(0));
             new_sizes.push(O::usize_as(0));
+        } else {
+            new_offsets.push(offsets[i] - min_start_o);
+            new_sizes.push(size);
         }
     }
-    let compacted = concat_array_slices(values, slices)?;
-    Ok((
-        compacted,
+    (
         ScalarBuffer::from(new_offsets),
         ScalarBuffer::from(new_sizes),
-    ))
+    )
+}
+
+fn prepare_list_view_values_and_offsets<O: OffsetSizeTrait>(
+    offsets: &ScalarBuffer<O>,
+    sizes: &ScalarBuffer<O>,
+    values: &ArrayRef,
+    effective_nulls: Option<&NullBuffer>,
+    needs_null_cleanup: bool,
+) -> Result<(ArrayRef, ScalarBuffer<O>, ScalarBuffer<O>)> {
+    let len = offsets.len();
+    let (coverage, has_null_nonzero) =
+        compute_list_view_coverage(offsets, sizes, values.len(), effective_nulls)?;
+
+    match coverage {
+        ActiveListViewCoverage::Empty => {
+            if values.is_empty() && !has_null_nonzero {
+                return Ok((Arc::clone(values), offsets.clone(), sizes.clone()));
+            }
+            let zeros = ScalarBuffer::from(vec![O::usize_as(0); len]);
+            Ok((values.slice(0, 0), zeros.clone(), zeros))
+        }
+        ActiveListViewCoverage::Contiguous { start, end } => {
+            if !has_null_nonzero && start == 0 && end == values.len() {
+                return Ok((Arc::clone(values), offsets.clone(), sizes.clone()));
+            }
+            let sliced_values = values.slice(start, end - start);
+            let (new_offsets, new_sizes) =
+                rebase_list_view_offsets_and_sizes(offsets, sizes, start, effective_nulls);
+            Ok((sliced_values, new_offsets, new_sizes))
+        }
+        ActiveListViewCoverage::Gapped {
+            min_start,
+            max_end,
+            intervals,
+        } => {
+            if !needs_null_cleanup {
+                if !has_null_nonzero && min_start == 0 && max_end == values.len() {
+                    return Ok((Arc::clone(values), offsets.clone(), sizes.clone()));
+                }
+                let sliced_values = values.slice(min_start, max_end - min_start);
+                let (new_offsets, new_sizes) =
+                    rebase_list_view_offsets_and_sizes(offsets, sizes, min_start, effective_nulls);
+                return Ok((sliced_values, new_offsets, new_sizes));
+            }
+            // Compact only the disjoint active intervals so overlapping rows keep sharing
+            // backing values without duplicating elements or overflowing offset capacity.
+            let mut slices = Vec::with_capacity(intervals.len());
+            let mut interval_new_starts = Vec::with_capacity(intervals.len());
+            let mut acc = 0usize;
+            for &(start, end) in &intervals {
+                interval_new_starts.push(acc);
+                slices.push(values.slice(start, end - start));
+                acc += end - start;
+            }
+            let compacted = concat_array_slices(values, slices)?;
+            let mut new_offsets = Vec::with_capacity(len);
+            let mut new_sizes = Vec::with_capacity(len);
+            for i in 0..len {
+                let size = sizes[i];
+                let size_usize = size.as_usize();
+                let is_valid = effective_nulls.is_none_or(|nulls| nulls.is_valid(i));
+                if is_valid && size_usize > 0 {
+                    let off = offsets[i].as_usize();
+                    let idx = intervals
+                        .partition_point(|&(start, _)| start <= off)
+                        .saturating_sub(1);
+                    let remapped = interval_new_starts[idx] + (off - intervals[idx].0);
+                    new_offsets.push(O::usize_as(remapped));
+                    new_sizes.push(size);
+                } else {
+                    new_offsets.push(O::usize_as(0));
+                    new_sizes.push(O::usize_as(0));
+                }
+            }
+            Ok((
+                compacted,
+                ScalarBuffer::from(new_offsets),
+                ScalarBuffer::from(new_sizes),
+            ))
+        }
+    }
 }
 
 struct ExtractedListView<O: OffsetSizeTrait> {
@@ -3367,17 +3516,14 @@ fn cast_from_dictionary_with_schema_evolution(
         );
     }
     if keys.null_count() > 0
-        && !target_type_can_hold_nulls(target_field.data_type())
+        && matches!(
+            target_field.data_type(),
+            DataType::Union(_, _) | DataType::RunEndEncoded(_, _)
+        )
+        && type_rejects_null_take_indices(target_field.data_type())
         && let Some(mask) = parent_nulls
         && keys.nulls().is_some_and(|kn| mask.contains(kn))
     {
-        if casted_values.is_empty() {
-            return new_null_array_for_schema_evolution(
-                target_field.data_type(),
-                source.len(),
-                true,
-            );
-        }
         let filled_keys = fill_null_dictionary_keys_with_zero(keys)?;
         return take_for_schema_evolution(&casted_values, filled_keys.as_ref());
     }
@@ -3850,25 +3996,59 @@ fn validate_same_type_list_view_nullability<O: OffsetSizeTrait>(
     column_name: &str,
     parent_nulls: Option<&NullBuffer>,
 ) -> Result<()> {
-    if let Some(list) = array.as_any().downcast_ref::<GenericListViewArray<O>>() {
-        let effective = NullBuffer::union(parent_nulls, list.nulls());
-        let (values, _, _) = prepare_list_view_values_and_offsets(
-            list.offsets(),
-            list.sizes(),
-            list.values(),
-            effective.as_ref(),
-            true,
+    let Some(list) = array.as_any().downcast_ref::<GenericListViewArray<O>>() else {
+        return Ok(());
+    };
+    let needs_elem_null_check = !elem.is_nullable();
+    let needs_deep_check = type_needs_same_type_nullability_check(elem.data_type());
+    if !needs_elem_null_check && !needs_deep_check {
+        return Ok(());
+    }
+    let values = list.values();
+    if !needs_deep_check && values.logical_null_count() == 0 {
+        return Ok(());
+    }
+    let effective = NullBuffer::union(parent_nulls, list.nulls());
+    let (coverage, _) = compute_list_view_coverage(
+        list.offsets(),
+        list.sizes(),
+        values.len(),
+        effective.as_ref(),
+    )?;
+    let (values_slice, active_mask) = match coverage {
+        ActiveListViewCoverage::Empty => return Ok(()),
+        ActiveListViewCoverage::Contiguous { start, end } => {
+            let slice = if start == 0 && end == values.len() {
+                Arc::clone(values)
+            } else {
+                values.slice(start, end - start)
+            };
+            (slice, None)
+        }
+        ActiveListViewCoverage::Gapped {
+            min_start,
+            max_end,
+            intervals,
+        } => {
+            let slice = values.slice(min_start, max_end - min_start);
+            let mask = build_active_mask_from_intervals(min_start, max_end, &intervals);
+            (slice, Some(mask))
+        }
+    };
+    if needs_elem_null_check && has_unmasked_nulls(&values_slice, active_mask.as_ref()) {
+        return exec_err!(
+            "Column '{}' list element field '{}' is declared as non-nullable but contains null values",
+            column_name,
+            elem.name()
+        );
+    }
+    if needs_deep_check {
+        validate_same_type_unchecked_nullability(
+            &values_slice,
+            elem.data_type(),
+            column_name,
+            active_mask.as_ref(),
         )?;
-        if !elem.is_nullable() && has_unmasked_nulls(&values, None) {
-            return exec_err!(
-                "Column '{}' list element field '{}' is declared as non-nullable but contains null values",
-                column_name,
-                elem.name()
-            );
-        }
-        if type_needs_same_type_nullability_check(elem.data_type()) {
-            validate_same_type_unchecked_nullability(&values, elem.data_type(), column_name, None)?;
-        }
     }
     Ok(())
 }
@@ -4006,7 +4186,7 @@ mod tests {
     use std::collections::HashMap;
 
     use datafusion::arrow::array::{
-        BinaryViewArray, Decimal128Array, Int32Array, Int64Array, LargeListViewArray,
+        BinaryViewArray, Decimal128Array, Int16Array, Int32Array, Int64Array, LargeListViewArray,
         ListViewArray, NullArray, RunArray, StringArray, TimestampMicrosecondArray,
         TimestampMillisecondArray,
     };
@@ -6378,7 +6558,7 @@ mod tests {
     }
 
     #[test]
-    fn list_view_slices_unreferenced_slots_and_guards_compaction_overflow() -> Result<()> {
+    fn list_view_slices_unreferenced_slots_and_preserves_overlapping_views() -> Result<()> {
         // 1. Sliced ListView with unreferenced slot "bad" casts cleanly to nullable ListView<Int64>.
         let values: ArrayRef = Arc::new(StringArray::from(vec!["bad", "42"]));
         let list_view = ListViewArray::try_new(
@@ -6402,18 +6582,17 @@ mod tests {
             &[42_i64]
         );
 
-        // 2. Overlapping ListView compaction detects i32 offset overflow cleanly.
+        // 2. Overlapping ListView preserves shared backing values without compacting or overflowing i32.
         let backing_len = 1_048_576usize;
-        let rows = 2049usize; // 2049 * 1_048_576 = 2_148_532_224 > i32::MAX
+        let rows = 2049usize; // 2049 * 1_048_576 = 2_148_532_224 > i32::MAX if naively compacted
         let backing: ArrayRef = Arc::new(Int32Array::from(vec![1_i32; backing_len]));
         let offsets = ScalarBuffer::from(vec![0_i32; rows]);
         let sizes = ScalarBuffer::from(vec![backing_len as i32; rows]);
-        let err = prepare_list_view_values_and_offsets(&offsets, &sizes, &backing, None, true)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("overflow"),
-            "expected overflow error, got: {err}"
-        );
+        let (prepared_values, prepared_offsets, prepared_sizes) =
+            prepare_list_view_values_and_offsets(&offsets, &sizes, &backing, None, true)?;
+        assert_eq!(prepared_values.len(), backing_len);
+        assert_eq!(prepared_offsets.len(), rows);
+        assert_eq!(prepared_sizes.len(), rows);
         Ok(())
     }
 
@@ -7074,7 +7253,6 @@ mod tests {
 
     #[test]
     fn dictionary_and_run_end_encoded_dispatch_boundary_and_overflow() -> Result<()> {
-        use datafusion::arrow::array::Int16Array;
         use datafusion::physical_expr_adapter::BatchAdapterFactory;
 
         let ree_i16_i32_ty = DataType::RunEndEncoded(
@@ -7369,8 +7547,6 @@ mod tests {
 
     #[test]
     fn take_for_schema_evolution_guards_nested_ree_fsl_union_and_defaults() -> Result<()> {
-        use datafusion::arrow::array::Int16Array;
-
         let ree_i16_i32_vals: ArrayRef = Arc::new(RunArray::<Int16Type>::try_new(
             &Int16Array::from(vec![1]),
             &Int32Array::from(vec![7]),
@@ -7581,6 +7757,647 @@ mod tests {
         )?;
         let eval_err = default_expr.evaluate(&batch_32768).unwrap_err();
         assert!(eval_err.to_string().contains("Run end index out of range"));
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_list_view_avoids_compaction_and_offset_overflow() -> Result<()> {
+        use datafusion::physical_expr_adapter::BatchAdapterFactory;
+
+        // 1,001 rows all viewing [0..2_147_484]: sum of sizes = 2_149_631_484 > i32::MAX,
+        // while the backing values buffer is only 2_147_484 elements (~8.5 MB).
+        let shared_len = 2_147_484_usize;
+        let num_rows = 1_001_usize;
+        let shared_i32_values: ArrayRef = Arc::new(Int32Array::from(vec![7_i32; shared_len]));
+        let item_i32_nn = Arc::new(Field::new("item", DataType::Int32, false));
+        let item_i32_null = Arc::new(Field::new("item", DataType::Int32, true));
+        let item_i64_nn = Arc::new(Field::new("item", DataType::Int64, false));
+
+        let lv_nn: ArrayRef = Arc::new(ListViewArray::try_new(
+            Arc::clone(&item_i32_nn),
+            ScalarBuffer::from(vec![0_i32; num_rows]),
+            ScalarBuffer::from(vec![shared_len as i32; num_rows]),
+            Arc::clone(&shared_i32_values),
+            None,
+        )?);
+        let target_lv_i32_nn = Field::new("lv", DataType::ListView(Arc::clone(&item_i32_nn)), true);
+        let target_lv_i64_nn = Field::new("lv", DataType::ListView(Arc::clone(&item_i64_nn)), true);
+
+        // R1.1: Same-type ListView<Int32 NOT NULL> -> ListView<Int32 NOT NULL>
+        let out_same = cast_by_name(&lv_nn, &target_lv_i32_nn)?;
+        let out_same_lv = out_same.as_any().downcast_ref::<ListViewArray>().unwrap();
+        assert_eq!(out_same_lv.len(), num_rows);
+        assert_eq!(out_same_lv.values().len(), shared_len);
+
+        // R1.2: Cast ListView<Int32 NOT NULL> -> ListView<Int64 NOT NULL>
+        let out_cast = cast_by_name(&lv_nn, &target_lv_i64_nn)?;
+        let out_cast_lv = out_cast.as_any().downcast_ref::<ListViewArray>().unwrap();
+        assert_eq!(out_cast_lv.len(), num_rows);
+        assert_eq!(out_cast_lv.values().len(), shared_len);
+
+        // R1.3: Cast ListView<Int32 NULL> (0 nulls) -> ListView<Int64 NOT NULL>
+        let lv_nullable: ArrayRef = Arc::new(ListViewArray::try_new(
+            Arc::clone(&item_i32_null),
+            ScalarBuffer::from(vec![0_i32; num_rows]),
+            ScalarBuffer::from(vec![shared_len as i32; num_rows]),
+            Arc::clone(&shared_i32_values),
+            None,
+        )?);
+        let out_null_to_nn = cast_by_name(&lv_nullable, &target_lv_i64_nn)?;
+        assert_eq!(
+            out_null_to_nn
+                .as_any()
+                .downcast_ref::<ListViewArray>()
+                .unwrap()
+                .values()
+                .len(),
+            shared_len
+        );
+
+        // R1.4: SchemaEvolutionPhysicalExprAdapterFactory / BatchAdapter same-type ListView<Int32 NOT NULL>
+        let phys_schema = Arc::new(Schema::new(vec![target_lv_i32_nn.clone()]));
+        let batch_adapter = BatchAdapterFactory::new(Arc::clone(&phys_schema))
+            .with_adapter_factory(Arc::new(SchemaEvolutionPhysicalExprAdapterFactory {}))
+            .make_adapter(&phys_schema)?;
+        let batch = RecordBatch::try_new(phys_schema, vec![Arc::clone(&lv_nn)])?;
+        let adapted = batch_adapter.adapt_batch(&batch)?;
+        assert_eq!(adapted.num_rows(), num_rows);
+        assert_eq!(
+            adapted
+                .column(0)
+                .as_any()
+                .downcast_ref::<ListViewArray>()
+                .unwrap()
+                .values()
+                .len(),
+            shared_len
+        );
+
+        // R6.1: Same-type Struct<lv: ListView<Int32 NOT NULL>>
+        let struct_lv: ArrayRef = Arc::new(StructArray::try_new(
+            vec![target_lv_i32_nn.clone()].into(),
+            vec![Arc::clone(&lv_nn)],
+            None,
+        )?);
+        let target_struct_lv = Field::new(
+            "s",
+            DataType::Struct(vec![target_lv_i32_nn.clone()].into()),
+            true,
+        );
+        let out_struct = cast_by_name(&struct_lv, &target_struct_lv)?;
+        assert_eq!(out_struct.len(), num_rows);
+
+        // R7.1: Overlapping LargeListView<Int32 NOT NULL> -> ListView<Int32 NOT NULL>
+        let llv_nn: ArrayRef = Arc::new(LargeListViewArray::try_new(
+            Arc::clone(&item_i32_nn),
+            ScalarBuffer::from(vec![0_i64; num_rows]),
+            ScalarBuffer::from(vec![shared_len as i64; num_rows]),
+            Arc::clone(&shared_i32_values),
+            None,
+        )?);
+        let out_llv_to_lv = cast_by_name(&llv_nn, &target_lv_i32_nn)?;
+        let out_llv_to_lv = out_llv_to_lv
+            .as_any()
+            .downcast_ref::<ListViewArray>()
+            .unwrap();
+        assert_eq!(out_llv_to_lv.len(), num_rows);
+        assert_eq!(out_llv_to_lv.values().len(), shared_len);
+
+        // R1.6: Zero memory amplification on 4,000 overlapping rows sharing 4 elements
+        let small_lv: ArrayRef = Arc::new(ListViewArray::try_new(
+            Arc::clone(&item_i32_nn),
+            ScalarBuffer::from(vec![0_i32; 4_000]),
+            ScalarBuffer::from(vec![4_i32; 4_000]),
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+            None,
+        )?);
+        let out_small = cast_by_name(&small_lv, &target_lv_i64_nn)?;
+        let out_small_lv = out_small.as_any().downcast_ref::<ListViewArray>().unwrap();
+        assert_eq!(out_small_lv.len(), 4_000);
+        assert_eq!(out_small_lv.values().len(), 4);
+
+        // Overlapping ListView<Map<Int32 NOT NULL, Int32> NOT NULL> (empty maps, 0 nulls)
+        let map_entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Int32, false),
+                    Field::new("value", DataType::Int32, true),
+                ]
+                .into(),
+            ),
+            false,
+        ));
+        let empty_map_entries = StructArray::try_new(
+            vec![
+                Field::new("key", DataType::Int32, false),
+                Field::new("value", DataType::Int32, true),
+            ]
+            .into(),
+            vec![
+                Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
+                Arc::new(Int32Array::from(Vec::<Option<i32>>::new())) as ArrayRef,
+            ],
+            None,
+        )?;
+        let map_values: ArrayRef = Arc::new(MapArray::try_new(
+            Arc::clone(&map_entries_field),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32; shared_len + 1])),
+            empty_map_entries,
+            None,
+            false,
+        )?);
+        let map_item_field = Arc::new(Field::new(
+            "item",
+            DataType::Map(map_entries_field, false),
+            false,
+        ));
+        let lv_map: ArrayRef = Arc::new(ListViewArray::try_new(
+            Arc::clone(&map_item_field),
+            ScalarBuffer::from(vec![0_i32; num_rows]),
+            ScalarBuffer::from(vec![shared_len as i32; num_rows]),
+            map_values,
+            None,
+        )?);
+        let target_lv_map = Field::new("lv_map", DataType::ListView(map_item_field), true);
+        let out_lv_map = cast_by_name(&lv_map, &target_lv_map)?;
+        assert_eq!(
+            out_lv_map
+                .as_any()
+                .downcast_ref::<ListViewArray>()
+                .unwrap()
+                .values()
+                .len(),
+            shared_len
+        );
+
+        // Gapped overlapping ListView with an unreferenced NULL in the gap succeeds cleanly
+        // (both same-type and cast) without duplicating overlapping rows.
+        let gapped_vals: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(1),
+            Some(2),
+            None, // unreferenced gap
+            Some(3),
+            Some(4),
+        ]));
+        let mut gapped_offsets = Vec::with_capacity(200);
+        let mut gapped_sizes = Vec::with_capacity(200);
+        for i in 0..200 {
+            if i % 2 == 0 {
+                gapped_offsets.push(0_i32);
+                gapped_sizes.push(2_i32);
+            } else {
+                gapped_offsets.push(3_i32);
+                gapped_sizes.push(2_i32);
+            }
+        }
+        let gapped_lv: ArrayRef = Arc::new(ListViewArray::try_new(
+            Arc::clone(&item_i32_null),
+            ScalarBuffer::from(gapped_offsets.clone()),
+            ScalarBuffer::from(gapped_sizes.clone()),
+            Arc::clone(&gapped_vals),
+            None,
+        )?);
+        let out_gapped_cast = cast_by_name(&gapped_lv, &target_lv_i64_nn)?;
+        let out_gapped_cast_lv = out_gapped_cast
+            .as_any()
+            .downcast_ref::<ListViewArray>()
+            .unwrap();
+        assert_eq!(out_gapped_cast_lv.len(), 200);
+        assert_eq!(out_gapped_cast_lv.values().len(), 4);
+        assert_eq!(
+            out_gapped_cast_lv
+                .values()
+                .as_primitive::<Int64Type>()
+                .values()
+                .as_ref(),
+            &[1_i64, 2, 3, 4]
+        );
+        assert_eq!(out_gapped_cast_lv.value_offsets()[0], 0);
+        assert_eq!(out_gapped_cast_lv.value_offsets()[1], 2);
+
+        // Same-type validation on gapped ListView with unreferenced NULL in gap succeeds.
+        let gapped_same_lv: ArrayRef = Arc::new(ListViewArray::try_new(
+            Arc::clone(&item_i32_null),
+            ScalarBuffer::from(gapped_offsets),
+            ScalarBuffer::from(gapped_sizes),
+            Arc::clone(&gapped_vals),
+            None,
+        )?);
+        validate_same_type_list_view_nullability::<i32>(
+            &gapped_same_lv,
+            item_i32_nn.as_ref(),
+            "lv",
+            None,
+        )?;
+
+        // Active NULL inside ListView is still rejected cleanly on both cast and same-type paths.
+        let active_null_lv: ArrayRef = Arc::new(ListViewArray::try_new(
+            Arc::clone(&item_i32_null),
+            ScalarBuffer::from(vec![0_i32, 3_i32]),
+            ScalarBuffer::from(vec![3_i32, 2_i32]), // row 0 includes index 2 (NULL)
+            gapped_vals,
+            None,
+        )?);
+        assert!(cast_by_name(&active_null_lv, &target_lv_i64_nn).is_err());
+        let err = validate_same_type_list_view_nullability::<i32>(
+            &active_null_lv,
+            item_i32_nn.as_ref(),
+            "lv",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("declared as non-nullable"));
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_null_keys_into_struct_or_fsl_wrapping_non_nullable_union_or_ree() -> Result<()> {
+        let union_i32_nn_fields: UnionFields =
+            [(0, Arc::new(Field::new("a", DataType::Int32, false)))]
+                .into_iter()
+                .collect();
+        let union_i64_nn_fields: UnionFields =
+            [(0, Arc::new(Field::new("a", DataType::Int64, false)))]
+                .into_iter()
+                .collect();
+        let ree_i64_nn_ty = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Int64, false)),
+        );
+
+        let union_sparse_1: ArrayRef = Arc::new(UnionArray::try_new(
+            union_i32_nn_fields.clone(),
+            vec![0_i8].into(),
+            None,
+            vec![Arc::new(Int32Array::from(vec![42])) as ArrayRef],
+        )?);
+        let union_dense_1: ArrayRef = Arc::new(UnionArray::try_new(
+            union_i32_nn_fields.clone(),
+            vec![0_i8].into(),
+            Some(vec![0_i32].into()),
+            vec![Arc::new(Int32Array::from(vec![42])) as ArrayRef],
+        )?);
+        let ree_1: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1]),
+            &Int32Array::from(vec![42]),
+        )?);
+
+        // G1.1: Dict<Int32, Struct<u: Union(Sparse & Dense, 0: Int32 NN) NN>> -> nullable Struct
+        for (mode, union_val) in [
+            (UnionMode::Sparse, Arc::clone(&union_sparse_1)),
+            (UnionMode::Dense, Arc::clone(&union_dense_1)),
+        ] {
+            let struct_val: ArrayRef = Arc::new(StructArray::try_new(
+                vec![Field::new("u", union_val.data_type().clone(), false)].into(),
+                vec![union_val],
+                None,
+            )?);
+            let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![Some(0), None]),
+                struct_val,
+            )?);
+            let target_nullable = Field::new(
+                "s",
+                DataType::Struct(
+                    vec![Field::new(
+                        "u",
+                        DataType::Union(union_i64_nn_fields.clone(), mode),
+                        false,
+                    )]
+                    .into(),
+                ),
+                true,
+            );
+            let out = cast_by_name(&dict, &target_nullable)?;
+            assert_eq!(out.len(), 2);
+            assert!(out.is_valid(0));
+            assert!(out.is_null(1));
+
+            // Unmasked null key into NON-nullable Struct fails with clean non-nullable error.
+            let target_nn = target_nullable.clone().with_nullable(false);
+            let err = cast_by_name(&dict, &target_nn).unwrap_err();
+            assert!(
+                err.to_string().contains("declared as non-nullable"),
+                "unexpected error: {err}"
+            );
+
+            // H2.1: Outer Struct masking row 1 allows Dict -> non-nullable & nullable Struct<u: Union NN>.
+            for inner_nullable in [false, true] {
+                let outer: ArrayRef = Arc::new(StructArray::try_new(
+                    vec![Field::new("x", dict.data_type().clone(), true)].into(),
+                    vec![Arc::clone(&dict)],
+                    Some(NullBuffer::from(vec![true, false])),
+                )?);
+                let outer_target = Field::new(
+                    "outer",
+                    DataType::Struct(
+                        vec![
+                            target_nullable
+                                .clone()
+                                .with_name("x")
+                                .with_nullable(inner_nullable),
+                        ]
+                        .into(),
+                    ),
+                    true,
+                );
+                let out_outer = cast_by_name(&outer, &outer_target)?;
+                assert_eq!(out_outer.len(), 2);
+                assert!(out_outer.is_valid(0));
+                assert!(out_outer.is_null(1));
+            }
+        }
+
+        // G1.2 + H2.2: Dict<Int32, Struct<r: REE<Int32, Int32 NN> NN>> -> nullable & parent-masked Struct
+        let struct_ree_val: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("r", ree_1.data_type().clone(), false)].into(),
+            vec![Arc::clone(&ree_1)],
+            None,
+        )?);
+        let dict_struct_ree: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None]),
+            struct_ree_val,
+        )?);
+        let target_struct_ree = Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("r", ree_i64_nn_ty.clone(), false)].into()),
+            true,
+        );
+        let out_ree = cast_by_name(&dict_struct_ree, &target_struct_ree)?;
+        assert_eq!(out_ree.len(), 2);
+        assert!(out_ree.is_valid(0));
+        assert!(out_ree.is_null(1));
+
+        for inner_nullable in [false, true] {
+            let outer: ArrayRef = Arc::new(StructArray::try_new(
+                vec![Field::new("x", dict_struct_ree.data_type().clone(), true)].into(),
+                vec![Arc::clone(&dict_struct_ree)],
+                Some(NullBuffer::from(vec![true, false])),
+            )?);
+            let outer_target = Field::new(
+                "outer",
+                DataType::Struct(
+                    vec![
+                        target_struct_ree
+                            .clone()
+                            .with_name("x")
+                            .with_nullable(inner_nullable),
+                    ]
+                    .into(),
+                ),
+                true,
+            );
+            let out_outer = cast_by_name(&outer, &outer_target)?;
+            assert_eq!(out_outer.len(), 2);
+            assert!(out_outer.is_valid(0));
+            assert!(out_outer.is_null(1));
+        }
+
+        // Deeply nested: Dict -> nullable Struct<inner: Struct<u: Union NN> NN>
+        let inner_struct: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("u", union_sparse_1.data_type().clone(), false)].into(),
+            vec![Arc::clone(&union_sparse_1)],
+            None,
+        )?);
+        let nested_struct: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("inner", inner_struct.data_type().clone(), false)].into(),
+            vec![inner_struct],
+            None,
+        )?);
+        let dict_nested: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None]),
+            nested_struct,
+        )?);
+        let target_nested = Field::new(
+            "outer",
+            DataType::Struct(
+                vec![Field::new(
+                    "inner",
+                    DataType::Struct(
+                        vec![Field::new(
+                            "u",
+                            DataType::Union(union_i64_nn_fields.clone(), UnionMode::Sparse),
+                            false,
+                        )]
+                        .into(),
+                    ),
+                    false,
+                )]
+                .into(),
+            ),
+            true,
+        );
+        let out_nested = cast_by_name(&dict_nested, &target_nested)?;
+        assert_eq!(out_nested.len(), 2);
+        assert!(out_nested.is_valid(0));
+        assert!(out_nested.is_null(1));
+
+        // G1.3: Dict<Int32, FixedSizeList<Union(0: Int32 NN) NN, 2>> -> nullable & parent-masked FSL
+        let union_2: ArrayRef = Arc::new(UnionArray::try_new(
+            union_i32_nn_fields,
+            vec![0_i8, 0_i8].into(),
+            None,
+            vec![Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef],
+        )?);
+        let fsl_union_val: ArrayRef = Arc::new(FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", union_2.data_type().clone(), false)),
+            2,
+            union_2,
+            None,
+        )?);
+        let dict_fsl_union: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None]),
+            fsl_union_val,
+        )?);
+        let target_fsl_union = Field::new(
+            "f",
+            DataType::FixedSizeList(
+                Arc::new(Field::new(
+                    "item",
+                    DataType::Union(union_i64_nn_fields, UnionMode::Sparse),
+                    false,
+                )),
+                2,
+            ),
+            true,
+        );
+        let out_fsl_union = cast_by_name(&dict_fsl_union, &target_fsl_union)?;
+        assert_eq!(out_fsl_union.len(), 2);
+        assert!(out_fsl_union.is_valid(0));
+        assert!(out_fsl_union.is_null(1));
+
+        let outer_fsl_union: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("f", dict_fsl_union.data_type().clone(), true)].into(),
+            vec![dict_fsl_union],
+            Some(NullBuffer::from(vec![true, false])),
+        )?);
+        let outer_fsl_union_target = Field::new(
+            "s",
+            DataType::Struct(vec![target_fsl_union.with_nullable(false)].into()),
+            true,
+        );
+        let out_outer_fsl_union = cast_by_name(&outer_fsl_union, &outer_fsl_union_target)?;
+        assert_eq!(out_outer_fsl_union.len(), 2);
+        assert!(out_outer_fsl_union.is_valid(0));
+        assert!(out_outer_fsl_union.is_null(1));
+
+        // G1.4: Dict<Int32, FixedSizeList<REE<Int32, Int32 NN> NN, 2>> -> nullable & parent-masked FSL
+        let ree_2: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![2]),
+            &Int32Array::from(vec![77]),
+        )?);
+        let fsl_ree_val: ArrayRef = Arc::new(FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", ree_2.data_type().clone(), false)),
+            2,
+            ree_2,
+            None,
+        )?);
+        let dict_fsl_ree: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None]),
+            fsl_ree_val,
+        )?);
+        let target_fsl_ree = Field::new(
+            "f",
+            DataType::FixedSizeList(Arc::new(Field::new("item", ree_i64_nn_ty, false)), 2),
+            true,
+        );
+        let out_fsl_ree = cast_by_name(&dict_fsl_ree, &target_fsl_ree)?;
+        assert_eq!(out_fsl_ree.len(), 2);
+        assert!(out_fsl_ree.is_valid(0));
+        assert!(out_fsl_ree.is_null(1));
+
+        let outer_fsl_ree: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("f", dict_fsl_ree.data_type().clone(), true)].into(),
+            vec![dict_fsl_ree],
+            Some(NullBuffer::from(vec![true, false])),
+        )?);
+        let outer_fsl_ree_target = Field::new(
+            "s",
+            DataType::Struct(vec![target_fsl_ree.with_nullable(false)].into()),
+            true,
+        );
+        let out_outer_fsl_ree = cast_by_name(&outer_fsl_ree, &outer_fsl_ree_target)?;
+        assert_eq!(out_outer_fsl_ree.len(), 2);
+        assert!(out_outer_fsl_ree.is_valid(0));
+        assert!(out_outer_fsl_ree.is_null(1));
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_null_keys_union_first_nullable_arm_rejects_null_take_indices() -> Result<()> {
+        // Arrow's union_null_type_id selects the FIRST nullable arm that can hold nulls
+        // (matching `target_type_can_hold_nulls`), even when that arm is a Struct/FSL whose
+        // descendant rejects null take indices and a later arm (e.g. Int64 NULL) would accept
+        // them. Both `Dict -> nullable Struct<u: U>` and parent-masked `Dict -> U` must succeed
+        // for Sparse and Dense unions.
+        let inner_union_i32_nn_fields: UnionFields =
+            [(0, Arc::new(Field::new("a", DataType::Int32, false)))]
+                .into_iter()
+                .collect();
+        let inner_union_i64_nn_fields: UnionFields =
+            [(0, Arc::new(Field::new("a", DataType::Int64, false)))]
+                .into_iter()
+                .collect();
+
+        for mode in [UnionMode::Sparse, UnionMode::Dense] {
+            let inner_offsets = matches!(mode, UnionMode::Dense).then(|| vec![0_i32].into());
+            let inner_union_val: ArrayRef = Arc::new(UnionArray::try_new(
+                inner_union_i32_nn_fields.clone(),
+                vec![0_i8].into(),
+                inner_offsets,
+                vec![Arc::new(Int32Array::from(vec![42])) as ArrayRef],
+            )?);
+            let arm0_struct_val: ArrayRef = Arc::new(StructArray::try_new(
+                vec![Field::new("u", inner_union_val.data_type().clone(), false)].into(),
+                vec![inner_union_val],
+                None,
+            )?);
+            let arm1_int_val: ArrayRef = Arc::new(Int32Array::from(vec![7]));
+
+            let src_union_fields: UnionFields = [
+                (
+                    0,
+                    Arc::new(Field::new("s", arm0_struct_val.data_type().clone(), true)),
+                ),
+                (1, Arc::new(Field::new("i", DataType::Int32, true))),
+            ]
+            .into_iter()
+            .collect();
+            let outer_offsets = matches!(mode, UnionMode::Dense).then(|| vec![0_i32].into());
+            let union_val: ArrayRef = Arc::new(UnionArray::try_new(
+                src_union_fields,
+                vec![0_i8].into(),
+                outer_offsets,
+                vec![arm0_struct_val, arm1_int_val],
+            )?);
+
+            let target_union_fields: UnionFields = [
+                (
+                    0,
+                    Arc::new(Field::new(
+                        "s",
+                        DataType::Struct(
+                            vec![Field::new(
+                                "u",
+                                DataType::Union(inner_union_i64_nn_fields.clone(), mode),
+                                false,
+                            )]
+                            .into(),
+                        ),
+                        true,
+                    )),
+                ),
+                (1, Arc::new(Field::new("i", DataType::Int64, true))),
+            ]
+            .into_iter()
+            .collect();
+            let target_union_ty = DataType::Union(target_union_fields, mode);
+
+            // 1. Dict<Int32, Struct<u: U_i32>> -> nullable Struct<u: U_i64>
+            let struct_val: ArrayRef = Arc::new(StructArray::try_new(
+                vec![Field::new("u", union_val.data_type().clone(), true)].into(),
+                vec![Arc::clone(&union_val)],
+                None,
+            )?);
+            let dict_struct: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![Some(0), None]),
+                struct_val,
+            )?);
+            let target_nullable_struct = Field::new(
+                "outer",
+                DataType::Struct(vec![Field::new("u", target_union_ty.clone(), true)].into()),
+                true,
+            );
+            let out_struct = cast_by_name(&dict_struct, &target_nullable_struct)?;
+            assert_eq!(out_struct.len(), 2);
+            assert!(out_struct.is_valid(0));
+            assert!(out_struct.is_null(1));
+
+            // 2. Parent-masked Struct<u: Dict<Int32, U_i32>> -> Struct<u: U_i64>
+            let dict_union: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![Some(0), None]),
+                union_val,
+            )?);
+            for inner_nullable in [false, true] {
+                let outer_masked: ArrayRef = Arc::new(StructArray::try_new(
+                    vec![Field::new("u", dict_union.data_type().clone(), true)].into(),
+                    vec![Arc::clone(&dict_union)],
+                    Some(NullBuffer::from(vec![true, false])),
+                )?);
+                let target_outer_masked = Field::new(
+                    "outer",
+                    DataType::Struct(
+                        vec![Field::new("u", target_union_ty.clone(), inner_nullable)].into(),
+                    ),
+                    true,
+                );
+                let out_masked = cast_by_name(&outer_masked, &target_outer_masked)?;
+                assert_eq!(out_masked.len(), 2);
+                assert!(out_masked.is_valid(0));
+                assert!(out_masked.is_null(1));
+            }
+        }
         Ok(())
     }
 }

@@ -933,3 +933,122 @@ def test_spark_udt_not_null_read_delta_write_back_preserves_sql_type(spark, tmp_
         Row(k=1, v=dense),
         Row(k=2, v=None),
     ]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Arrow IPC format is a Sail extension")
+def test_arrow_ipc_duplicate_column_names_case_insensitive(spark, tmp_path):
+    """Arrow IPC files with duplicate exact column names merge cleanly under caseSensitive=false."""
+    from pyarrow import ipc
+
+    dup_schema = pa.schema(
+        [
+            pa.field("a", pa.int32()),
+            pa.field("a", pa.int32()),
+            pa.field("b", pa.int32()),
+        ]
+    )
+    dup_batch = pa.record_batch(
+        [pa.array([1], pa.int32()), pa.array([2], pa.int32()), pa.array([3], pa.int32())],
+        schema=dup_schema,
+    )
+
+    # 1. Single Arrow IPC file with duplicate identical-type columns [a, a, b].
+    single_file_dir = tmp_path / "arrow_dup_single_file"
+    single_file_dir.mkdir()
+    with (single_file_dir / "part-0.arrow").open("wb") as f, ipc.new_file(f, dup_schema) as w:
+        w.write_batch(dup_batch)
+
+    # 2. Single Arrow IPC stream with duplicate identical-type columns [a, a, b].
+    single_stream_dir = tmp_path / "arrow_dup_single_stream"
+    single_stream_dir.mkdir()
+    with (single_stream_dir / "part-0.arrows").open("wb") as f, ipc.new_stream(f, dup_schema) as w:
+        w.write_batch(dup_batch)
+
+    # 3. Single Arrow IPC file with conflicting duplicate column types [a: int32, a: string, b: int32].
+    conflict_schema = pa.schema(
+        [
+            pa.field("a", pa.int32()),
+            pa.field("a", pa.string()),
+            pa.field("b", pa.int32()),
+        ]
+    )
+    conflict_batch = pa.record_batch(
+        [pa.array([1], pa.int32()), pa.array(["two"], pa.string()), pa.array([3], pa.int32())],
+        schema=conflict_schema,
+    )
+    conflict_dir = tmp_path / "arrow_dup_conflict"
+    conflict_dir.mkdir()
+    with (conflict_dir / "part-0.arrow").open("wb") as f, ipc.new_file(f, conflict_schema) as w:
+        w.write_batch(conflict_batch)
+
+    # 4. Two Arrow IPC files: [a, a, b] + [a, b].
+    two_file_dir = tmp_path / "arrow_dup_two_files"
+    two_file_dir.mkdir()
+    with (two_file_dir / "part-0.arrow").open("wb") as f, ipc.new_file(f, dup_schema) as w:
+        w.write_batch(dup_batch)
+    clean_schema = pa.schema([pa.field("a", pa.int32()), pa.field("b", pa.int32())])
+    clean_batch = pa.record_batch(
+        [pa.array([10], pa.int32()), pa.array([20], pa.int32())],
+        schema=clean_schema,
+    )
+    with (two_file_dir / "part-1.arrow").open("wb") as f, ipc.new_file(f, clean_schema) as w:
+        w.write_batch(clean_batch)
+
+    prev_cs = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        for directory in (single_file_dir, single_stream_dir):
+            df = spark.read.format("arrow").load(str(directory))
+            assert df.count() == 1
+            assert df.select("b").collect() == [Row(b=3)]
+
+        with pytest.raises(Exception, match="Fail to merge schema field 'a'"):
+            spark.read.format("arrow").load(str(conflict_dir)).select("b").collect()
+
+        df_two = spark.read.format("arrow").load(str(two_file_dir))
+        assert df_two.count() == 2
+        assert df_two.select("b").orderBy("b").collect() == [Row(b=3), Row(b=20)]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", prev_cs)
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Arrow IPC format is a Sail extension")
+def test_arrow_ipc_overlapping_list_view_map_no_compaction_overflow(spark, tmp_path):
+    """Overlapping ListView<Map<Int32 NOT NULL, Int32> NOT NULL> reads without offset overflow."""
+    from pyarrow import ipc
+    from pyspark.sql import functions
+
+    shared_len = 2_147_484
+    num_rows = 1_001
+    map_offsets = pa.array([0] * (shared_len + 1), type=pa.int32())
+    map_keys = pa.array([], type=pa.int32())
+    map_items = pa.array([], type=pa.int32())
+    map_arr = pa.MapArray.from_arrays(map_offsets, map_keys, map_items)
+    lv_type = pa.list_view(pa.field("item", map_arr.type, nullable=False))
+    lv_arr = pa.Array.from_buffers(
+        lv_type,
+        num_rows,
+        [
+            None,
+            pa.array([0] * num_rows, type=pa.int32()).buffers()[1],
+            pa.array([shared_len] * num_rows, type=pa.int32()).buffers()[1],
+        ],
+        children=[map_arr],
+    )
+    batch = pa.record_batch(
+        [pa.array(range(num_rows), type=pa.int32()), lv_arr],
+        schema=pa.schema([pa.field("id", pa.int32()), pa.field("lv", lv_type)]),
+    )
+    arrow_dir = tmp_path / "arrow_overlapping_lv_map"
+    arrow_dir.mkdir()
+    with (arrow_dir / "part-0.arrow").open("wb") as f, ipc.new_file(f, batch.schema) as w:
+        w.write_batch(batch)
+
+    rows = (
+        spark.read.format("arrow")
+        .load(str(arrow_dir))
+        .filter("id = 0")
+        .select("id", functions.size("lv").alias("sz"))
+        .collect()
+    )
+    assert rows == [Row(id=0, sz=shared_len)]
