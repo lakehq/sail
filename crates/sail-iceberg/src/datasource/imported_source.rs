@@ -146,7 +146,9 @@ impl FileOpener for ImportedOpener {
             Ok(batches
                 .map(move |batch| {
                     let adapted = adapter.adapt_batch(&batch?)?;
-                    if adapted.schema().as_ref() == target.as_ref() {
+                    if Arc::ptr_eq(adapted.schema_ref(), &target)
+                        || adapted.schema_ref().as_ref() == target.as_ref()
+                    {
                         Ok(adapted)
                     } else {
                         Ok(RecordBatch::try_new_with_options(

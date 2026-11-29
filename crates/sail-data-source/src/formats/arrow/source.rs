@@ -49,7 +49,7 @@ use futures::stream::BoxStream;
 use object_store::{GetOptions, GetRange, GetResultPayload, ObjectStore, ObjectStoreExt};
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
-    find_matching_struct_field, schema_needs_same_type_nullability_check,
+    project_file_schema_indices, schema_needs_same_type_nullability_check,
 };
 
 /// Enum indicating which Arrow IPC format to use
@@ -455,25 +455,7 @@ fn ipc_projection_for_schema(
     target_schema: &Schema,
     field_matching: StructFieldMatching,
 ) -> Result<Option<Vec<usize>>> {
-    let mut projection = Vec::with_capacity(target_schema.fields().len());
-    let mut seen = vec![false; file_schema.fields().len()];
-    for field in target_schema.fields() {
-        if let Some((idx, _)) =
-            find_matching_struct_field(file_schema.fields(), field, field_matching)?
-            && !seen[idx]
-        {
-            seen[idx] = true;
-            projection.push(idx);
-        }
-    }
-
-    let identity_projection = projection.len() == file_schema.fields().len()
-        && projection
-            .iter()
-            .enumerate()
-            .all(|(idx, value)| idx == *value);
-
-    Ok((!identity_projection).then_some(projection))
+    project_file_schema_indices(file_schema, target_schema, field_matching)
 }
 
 enum ArrowBatchAdapter {
@@ -1366,6 +1348,96 @@ mod tests {
                 .as_primitive::<Int64Type>();
             assert_eq!(ree_s_out.values().as_ref(), &[10, 20]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ipc_projection_handles_ambiguity_unicode_dedup_and_wide_schemas() -> Result<()> {
+        // Ambiguity error parity under CaseInsensitiveName; unqueried ambiguity does not error.
+        let file_schema = Schema::new(vec![
+            Field::new("foo", DataType::Int32, true),
+            Field::new("FOO", DataType::Int32, true),
+            Field::new("über", DataType::Int32, true),
+            Field::new("i\u{307}d", DataType::Int32, true),
+        ]);
+        let unicode_target = Schema::new(vec![
+            Field::new("ÜBER", DataType::Int32, true),
+            Field::new("İD", DataType::Int32, true),
+            Field::new("über", DataType::Int32, true),
+        ]);
+        assert_eq!(
+            ipc_projection_for_schema(
+                &file_schema,
+                &unicode_target,
+                StructFieldMatching::CaseInsensitiveName,
+            )?,
+            Some(vec![2, 3])
+        );
+        let ambig_target = Schema::new(vec![
+            Field::new("ÜBER", DataType::Int32, true),
+            Field::new("Foo", DataType::Int32, true),
+        ]);
+        let Err(err) = ipc_projection_for_schema(
+            &file_schema,
+            &ambig_target,
+            StructFieldMatching::CaseInsensitiveName,
+        ) else {
+            return Err(exec_datafusion_err!("expected ambiguity error"));
+        };
+        assert!(
+            err.to_string()
+                .contains("Multiple physical fields match 'Foo'"),
+            "unexpected error: {err}"
+        );
+
+        // Duplicate projection dedup under Name matching.
+        let dedup_target = Schema::new(vec![
+            Field::new("FOO", DataType::Int32, true),
+            Field::new("FOO", DataType::Int32, true),
+        ]);
+        assert_eq!(
+            ipc_projection_for_schema(&file_schema, &dedup_target, StructFieldMatching::Name)?,
+            Some(vec![1])
+        );
+
+        // Wide schema (2,000 columns): identity returns None; reversed/subset returns exact indices.
+        const WIDTH: usize = 2_000;
+        let wide_file = Schema::new(
+            (0..WIDTH)
+                .map(|i| Field::new(format!("col_{i}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        let wide_upper = Schema::new(
+            (0..WIDTH)
+                .map(|i| Field::new(format!("COL_{i}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            ipc_projection_for_schema(
+                &wide_file,
+                &wide_upper,
+                StructFieldMatching::CaseInsensitiveName,
+            )?,
+            None
+        );
+        let wide_reversed = Schema::new(
+            (0..WIDTH)
+                .rev()
+                .map(|i| Field::new(format!("COL_{i}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            ipc_projection_for_schema(
+                &wide_file,
+                &wide_reversed,
+                StructFieldMatching::CaseInsensitiveName,
+            )?,
+            Some((0..WIDTH).rev().collect())
+        );
+        assert_eq!(
+            ipc_projection_for_schema(&wide_file, &wide_file, StructFieldMatching::Name)?,
+            None
+        );
         Ok(())
     }
 }

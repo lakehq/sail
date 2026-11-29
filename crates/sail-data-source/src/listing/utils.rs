@@ -19,7 +19,7 @@ use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use sail_cache::scope::listing_table_ref;
-use sail_common_datafusion::schema_evolution::{StructFieldMatching, find_matching_struct_field};
+use sail_common_datafusion::schema_evolution::{StructFieldIndex, StructFieldMatching};
 use sail_common_datafusion::session::config::SessionConfigService;
 
 use crate::listing::partition::{BasePathOptions, PartitionDiscovery};
@@ -116,12 +116,6 @@ fn align_schema_for_merge(
     ))
 }
 
-#[derive(Debug, Clone, Copy)]
-enum BaseFieldSlot {
-    Single(usize),
-    Ambiguous,
-}
-
 fn align_struct_fields_for_merge(
     base_fields: &Fields,
     incoming_fields: &Fields,
@@ -130,32 +124,11 @@ fn align_struct_fields_for_merge(
     if incoming_fields.is_empty() {
         return Ok(Fields::empty());
     }
-    let case_insensitive_index =
-        (matching == StructFieldMatching::CaseInsensitiveName).then(|| {
-            let mut index = HashMap::with_capacity(base_fields.len());
-            for (idx, field) in base_fields.iter().enumerate() {
-                index
-                    .entry(field.name().to_lowercase())
-                    .and_modify(|slot| *slot = BaseFieldSlot::Ambiguous)
-                    .or_insert(BaseFieldSlot::Single(idx));
-            }
-            index
-        });
+    let index = StructFieldIndex::new(base_fields, matching);
     let mut matched_base = vec![false; base_fields.len()];
     let mut aligned = Vec::with_capacity(incoming_fields.len());
     for field in incoming_fields {
-        let matched = if let Some(index) = &case_insensitive_index {
-            match index.get(&field.name().to_lowercase()) {
-                Some(&BaseFieldSlot::Single(base_idx)) => Some((base_idx, &base_fields[base_idx])),
-                Some(BaseFieldSlot::Ambiguous) => {
-                    return exec_err!("Multiple physical fields match '{}'", field.name());
-                }
-                None => None,
-            }
-        } else {
-            find_matching_struct_field(base_fields, field, matching)?
-        };
-        if let Some((base_idx, base_field)) = matched {
+        if let Some((base_idx, base_field)) = index.find_matching_field(field)? {
             if matched_base[base_idx] {
                 return exec_err!("Multiple physical fields match '{}'", base_field.name());
             }
@@ -782,6 +755,7 @@ mod tests {
     use object_store::PutPayload;
     use object_store::memory::InMemory;
     use sail_cache::scope::scoped_listing_url;
+    use sail_common_datafusion::schema_evolution::find_matching_struct_field;
 
     use super::*;
 

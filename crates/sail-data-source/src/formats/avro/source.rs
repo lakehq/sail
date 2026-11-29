@@ -29,7 +29,7 @@ use futures::stream::BoxStream;
 use object_store::ObjectStore;
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
-    find_matching_struct_field, schema_needs_same_type_nullability_check,
+    project_file_schema_indices, schema_needs_same_type_nullability_check,
 };
 
 /// AvroSource holds the extra configuration that is necessary for opening avro files
@@ -98,25 +98,7 @@ impl AvroSource {
         // while DataFusion plans projection against the logical table schema. Remap
         // projected column names to writer ordinals so reader-level pushdown still
         // preserves DataFusion's existing name-based projection semantics.
-        let mut projection = Vec::with_capacity(target_schema.fields().len());
-        let mut seen = vec![false; writer_schema.fields().len()];
-        for field in target_schema.fields() {
-            if let Some((idx, _)) =
-                find_matching_struct_field(writer_schema.fields(), field, self.field_matching)?
-                && !seen[idx]
-            {
-                seen[idx] = true;
-                projection.push(idx);
-            }
-        }
-
-        let identity_projection = projection.len() == writer_schema.fields().len()
-            && projection
-                .iter()
-                .enumerate()
-                .all(|(idx, value)| idx == *value);
-
-        Ok((!identity_projection).then_some(projection))
+        project_file_schema_indices(writer_schema, target_schema, self.field_matching)
     }
 }
 
@@ -685,6 +667,89 @@ mod tests {
         .await?;
         assert!(out_f2[0].column(0).is_null(0));
         assert_eq!(out_f2[0].column(2).as_primitive::<Int32Type>().value(0), 20);
+        Ok(())
+    }
+
+    #[test]
+    fn writer_projection_handles_ambiguity_unicode_dedup_and_wide_schemas()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Ambiguity error parity under CaseInsensitiveName; unqueried ambiguity does not error.
+        let writer_schema = Schema::new(vec![
+            Field::new("foo", DataType::Int32, true),
+            Field::new("FOO", DataType::Int32, true),
+            Field::new("über", DataType::Int32, true),
+            Field::new("i\u{307}d", DataType::Int32, true),
+        ]);
+        let unicode_target = Arc::new(Schema::new(vec![
+            Field::new("ÜBER", DataType::Int32, true),
+            Field::new("İD", DataType::Int32, true),
+            Field::new("über", DataType::Int32, true),
+        ]));
+        let ci_source = AvroSource::new(Arc::clone(&unicode_target))
+            .with_field_matching(StructFieldMatching::CaseInsensitiveName);
+        assert_eq!(
+            ci_source.writer_projection_for_schema(&writer_schema, unicode_target.as_ref())?,
+            Some(vec![2, 3])
+        );
+        let ambig_target = Schema::new(vec![
+            Field::new("ÜBER", DataType::Int32, true),
+            Field::new("Foo", DataType::Int32, true),
+        ]);
+        let Err(err) = ci_source.writer_projection_for_schema(&writer_schema, &ambig_target) else {
+            return Err("expected ambiguity error".into());
+        };
+        assert!(
+            err.to_string()
+                .contains("Multiple physical fields match 'Foo'"),
+            "unexpected error: {err}"
+        );
+
+        // Duplicate projection dedup under Name matching.
+        let dedup_target = Arc::new(Schema::new(vec![
+            Field::new("FOO", DataType::Int32, true),
+            Field::new("FOO", DataType::Int32, true),
+        ]));
+        let cs_source = AvroSource::new(Arc::clone(&dedup_target))
+            .with_field_matching(StructFieldMatching::Name);
+        assert_eq!(
+            cs_source.writer_projection_for_schema(&writer_schema, dedup_target.as_ref())?,
+            Some(vec![1])
+        );
+
+        // Wide schema (2,000 columns): identity returns None; reversed returns exact indices.
+        const WIDTH: usize = 2_000;
+        let wide_writer = Schema::new(
+            (0..WIDTH)
+                .map(|i| Field::new(format!("col_{i}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        let wide_upper = Arc::new(Schema::new(
+            (0..WIDTH)
+                .map(|i| Field::new(format!("COL_{i}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        ));
+        let wide_ci_source = AvroSource::new(Arc::clone(&wide_upper))
+            .with_field_matching(StructFieldMatching::CaseInsensitiveName);
+        assert_eq!(
+            wide_ci_source.writer_projection_for_schema(&wide_writer, wide_upper.as_ref())?,
+            None
+        );
+        let wide_reversed = Schema::new(
+            (0..WIDTH)
+                .rev()
+                .map(|i| Field::new(format!("COL_{i}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            wide_ci_source.writer_projection_for_schema(&wide_writer, &wide_reversed)?,
+            Some((0..WIDTH).rev().collect())
+        );
+        let wide_cs_source = AvroSource::new(Arc::new(wide_writer.clone()))
+            .with_field_matching(StructFieldMatching::Name);
+        assert_eq!(
+            wide_cs_source.writer_projection_for_schema(&wide_writer, &wide_writer)?,
+            None
+        );
         Ok(())
     }
 }
