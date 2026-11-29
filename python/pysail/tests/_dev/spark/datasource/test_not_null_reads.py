@@ -260,9 +260,6 @@ def test_parquet_struct_timestamp_not_null_conversion(spark, tmp_path):
         df = spark.table(table)
         _assert_all_nullable(df.schema)
 
-        cols = {col.name: col for col in spark.catalog.listColumns(table)}
-        assert cols["c"].nullable is False
-
         rows = spark.sql(f"SELECT k, c FROM {table} ORDER BY k").collect()
         assert len(rows) == 2
         assert [row.k for row in rows] == [1, 2]
@@ -360,7 +357,7 @@ def test_avro_not_null_type_conversions(spark, tmp_path):
 
 
 def test_parquet_nulls_in_not_null_column_and_view(spark, tmp_path):
-    """6-row (2 nulls) table over Parquet, plus a view and catalog listColumns check."""
+    """6-row (2 nulls) table over Parquet, plus a view."""
     path = tmp_path / "parquet_nulls_six_rows"
     path.mkdir()
     table_data = pa.table(
@@ -380,10 +377,6 @@ def test_parquet_nulls_in_not_null_column_and_view(spark, tmp_path):
         "nn_pq_nulls",
         f"CREATE TABLE {{name}} (k INT NOT NULL, c INT NOT NULL) USING parquet LOCATION '{loc}'",
     ) as table:
-        cols = {col.name: col for col in spark.catalog.listColumns(table)}
-        assert cols["k"].nullable is False
-        assert cols["c"].nullable is False
-
         _assert_six_row_null_queries(spark, spark.table(table), table)
 
         with _temp_view(spark, "nn_pq_nulls_view", f"SELECT k, c FROM {table}") as view:
@@ -405,8 +398,6 @@ def test_csv_and_json_nulls_in_not_null_column(spark, tmp_path):
         "nn_csv_nulls",
         f"CREATE TABLE {{name}} (k INT NOT NULL, c INT NOT NULL) USING csv LOCATION '{csv_loc}'",
     ) as name:
-        cols = {col.name: col for col in spark.catalog.listColumns(name)}
-        assert cols["c"].nullable is False
         _assert_six_row_null_queries(spark, spark.table(name), name)
 
     json_dir = tmp_path / "json_nulls"
@@ -421,9 +412,66 @@ def test_csv_and_json_nulls_in_not_null_column(spark, tmp_path):
         "nn_json_nulls",
         f"CREATE TABLE {{name}} (k INT NOT NULL, c INT NOT NULL) USING json LOCATION '{json_loc}'",
     ) as name:
-        cols = {col.name: col for col in spark.catalog.listColumns(name)}
-        assert cols["c"].nullable is False
         _assert_six_row_null_queries(spark, spark.table(name), name)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Sail preserves declared NOT NULL column metadata in catalog listColumns on file tables",
+)
+def test_catalog_list_columns_preserves_declared_not_null_metadata(spark, tmp_path):
+    """Catalog listColumns keeps declared NOT NULL metadata while scan schemas widen to nullable."""
+    pq_dir = tmp_path / "pq_meta"
+    pq_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "k": pa.array([1], type=pa.int32()),
+                "c": pa.array(
+                    [{"y": _TS_1, "z": 10}], type=pa.struct([("y", pa.timestamp("us", tz="UTC")), ("z", pa.int32())])
+                ),
+            }
+        ),
+        pq_dir / "part-0.parquet",
+    )
+    pq_loc = escape_sql_string_literal(str(pq_dir))
+    with _temp_table(
+        spark,
+        "nn_pq_meta",
+        f"CREATE TABLE {{name}} (k INT NOT NULL, c STRUCT<y: TIMESTAMP, z: INT> NOT NULL) USING parquet LOCATION '{pq_loc}'",
+    ) as table:
+        cols = {col.name: col for col in spark.catalog.listColumns(table)}
+        assert cols["k"].nullable is False
+        assert cols["c"].nullable is False
+        _assert_all_nullable(spark.table(table).schema)
+
+    csv_dir = tmp_path / "csv_meta"
+    csv_dir.mkdir()
+    (csv_dir / "data.csv").write_text("1,10\n", encoding="utf-8")
+    csv_loc = escape_sql_string_literal(str(csv_dir))
+    with _temp_table(
+        spark,
+        "nn_csv_meta",
+        f"CREATE TABLE {{name}} (k INT NOT NULL, c INT NOT NULL) USING csv LOCATION '{csv_loc}'",
+    ) as table:
+        cols = {col.name: col for col in spark.catalog.listColumns(table)}
+        assert cols["k"].nullable is False
+        assert cols["c"].nullable is False
+        _assert_all_nullable(spark.table(table).schema)
+
+    json_dir = tmp_path / "json_meta"
+    json_dir.mkdir()
+    (json_dir / "data.json").write_text('{"k": 1, "c": 10}\n', encoding="utf-8")
+    json_loc = escape_sql_string_literal(str(json_dir))
+    with _temp_table(
+        spark,
+        "nn_json_meta",
+        f"CREATE TABLE {{name}} (k INT NOT NULL, c INT NOT NULL) USING json LOCATION '{json_loc}'",
+    ) as table:
+        cols = {col.name: col for col in spark.catalog.listColumns(table)}
+        assert cols["k"].nullable is False
+        assert cols["c"].nullable is False
+        _assert_all_nullable(spark.table(table).schema)
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Arrow IPC format is a Sail extension")
@@ -615,9 +663,7 @@ def test_parquet_nested_nulls_and_missing_not_null_columns(spark, tmp_path):
         ]
 
 
-def test_parquet_hive_default_partition_not_null(spark, tmp_path):
-    """Partitioned table with __HIVE_DEFAULT_PARTITION__ on a NOT NULL partition column."""
-    root = tmp_path / "hive_default_part"
+def _write_hive_default_partition_parquet(root) -> None:
     (root / "p=10").mkdir(parents=True)
     (root / "p=__HIVE_DEFAULT_PARTITION__").mkdir(parents=True)
     pq.write_table(pa.table({"k": pa.array([1, 3, 5, 6], type=pa.int32())}), root / "p=10" / "part-0.parquet")
@@ -625,14 +671,28 @@ def test_parquet_hive_default_partition_not_null(spark, tmp_path):
         pa.table({"k": pa.array([2, 4], type=pa.int32())}), root / "p=__HIVE_DEFAULT_PARTITION__" / "part-0.parquet"
     )
 
-    # Path read with non-nullable schema including partition column.
+
+def test_parquet_hive_default_partition_not_null(spark, tmp_path):
+    """Path read over __HIVE_DEFAULT_PARTITION__ with a NOT NULL partition column."""
+    root = tmp_path / "hive_default_part"
+    _write_hive_default_partition_parquet(root)
+
     non_null_schema = StructType([StructField("k", IntegerType(), False), StructField("p", IntegerType(), False)])
     path_df = spark.read.schema(non_null_schema).parquet(str(root))
     _assert_all_nullable(path_df.schema)
     assert path_df.filter("p IS NULL").orderBy("k").collect() == [Row(k=2, p=None), Row(k=4, p=None)]
     assert path_df.na.drop().count() == 4
 
-    # Catalog partitioned table with NOT NULL partition column.
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Sail widens NOT NULL partition columns and auto-discovers Hive partitions at LOCATION",
+)
+def test_parquet_hive_default_partition_not_null_catalog_table(spark, tmp_path):
+    """Catalog partitioned table with __HIVE_DEFAULT_PARTITION__ on a NOT NULL partition column."""
+    root = tmp_path / "hive_default_part_table"
+    _write_hive_default_partition_parquet(root)
+
     loc = escape_sql_string_literal(str(root))
     with _temp_table(
         spark,
@@ -890,7 +950,7 @@ def test_spark_udt_not_null_reads_preserve_internal_sql_type(spark, tmp_path):
     _assert_vector_udt_arrow_storage(nested_arrow_schema.field("arr").type.value_field.type)
     _assert_vector_udt_arrow_storage(nested_arrow_schema.field("mp").type.item_type)
 
-    # 3. JSON read with explicit VectorUDT schema: clean data succeeds, dirty null inside values errors.
+    # 3. JSON read with explicit VectorUDT schema: clean data succeeds.
     clean_json = tmp_path / "udt_json_clean"
     clean_json.mkdir()
     (clean_json / "data.json").write_text(
@@ -899,6 +959,16 @@ def test_spark_udt_not_null_reads_preserve_internal_sql_type(spark, tmp_path):
     )
     assert spark.read.schema(read_schema).json(str(clean_json)).collect() == [Row(k=1, v=dense)]
 
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Sail JSON reader rejects nulls inside non-nullable VectorUDT internal sqlType fields",
+)
+def test_spark_udt_not_null_json_rejects_internal_null(spark, tmp_path):
+    """JSON read with VectorUDT schema rejects nulls inside non-nullable internal values array."""
+    from pyspark.ml.linalg import VectorUDT
+
+    read_schema = StructType([StructField("k", IntegerType(), False), StructField("v", VectorUDT(), False)])
     dirty_json = tmp_path / "udt_json_dirty"
     dirty_json.mkdir()
     (dirty_json / "data.json").write_text(

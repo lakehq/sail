@@ -116,17 +116,46 @@ fn align_schema_for_merge(
     ))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BaseFieldSlot {
+    Single(usize),
+    Ambiguous,
+}
+
 fn align_struct_fields_for_merge(
     base_fields: &Fields,
     incoming_fields: &Fields,
     matching: StructFieldMatching,
 ) -> Result<Fields> {
+    if incoming_fields.is_empty() {
+        return Ok(Fields::empty());
+    }
+    let case_insensitive_index =
+        (matching == StructFieldMatching::CaseInsensitiveName).then(|| {
+            let mut index = HashMap::with_capacity(base_fields.len());
+            for (idx, field) in base_fields.iter().enumerate() {
+                index
+                    .entry(field.name().to_lowercase())
+                    .and_modify(|slot| *slot = BaseFieldSlot::Ambiguous)
+                    .or_insert(BaseFieldSlot::Single(idx));
+            }
+            index
+        });
     let mut matched_base = vec![false; base_fields.len()];
     let mut aligned = Vec::with_capacity(incoming_fields.len());
     for field in incoming_fields {
-        if let Some((base_idx, base_field)) =
+        let matched = if let Some(index) = &case_insensitive_index {
+            match index.get(&field.name().to_lowercase()) {
+                Some(&BaseFieldSlot::Single(base_idx)) => Some((base_idx, &base_fields[base_idx])),
+                Some(BaseFieldSlot::Ambiguous) => {
+                    return exec_err!("Multiple physical fields match '{}'", field.name());
+                }
+                None => None,
+            }
+        } else {
             find_matching_struct_field(base_fields, field, matching)?
-        {
+        };
+        if let Some((base_idx, base_field)) = matched {
             if matched_base[base_idx] {
                 return exec_err!("Multiple physical fields match '{}'", base_field.name());
             }
@@ -1235,6 +1264,197 @@ mod tests {
                 .contains("Multiple physical fields match"),
             "unexpected error: {err_nested_dup}"
         );
+    }
+
+    #[test]
+    fn test_align_struct_fields_for_merge_ambiguity_and_unmatched() {
+        // Duplicate normalized key in base_fields: when matched by incoming, error matches
+        // `find_matching_struct_field` verbatim (reporting the incoming field's name).
+        let base_dup: Fields = vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]
+        .into();
+        let incoming_match: Fields = vec![Field::new("A", DataType::Int32, true)].into();
+        let expected_err = find_matching_struct_field(
+            &base_dup,
+            &incoming_match[0],
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        let actual_err = align_struct_fields_for_merge(
+            &base_dup,
+            &incoming_match,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert_eq!(actual_err.to_string(), expected_err.to_string());
+        assert!(
+            actual_err
+                .to_string()
+                .contains("Multiple physical fields match 'A'"),
+            "unexpected error: {actual_err}"
+        );
+
+        // Duplicate normalized key in base_fields that NO incoming field matches produces no
+        // spurious error, matching `find_matching_struct_field`.
+        let incoming_unmatched: Fields = vec![
+            Field::new("B", DataType::Int32, true),
+            Field::new("c", DataType::Utf8, true),
+        ]
+        .into();
+        let aligned = align_struct_fields_for_merge(
+            &base_dup,
+            &incoming_unmatched,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(aligned.len(), 2);
+        assert_eq!(aligned[0].name(), "b");
+        assert_eq!(aligned[1].name(), "c");
+
+        let merged_unmatched = try_merge_normalized_with_matching(
+            [
+                Schema::new(base_dup.clone()),
+                Schema::new(incoming_unmatched),
+            ],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let merged_names: Vec<&str> = merged_unmatched
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(merged_names, vec!["a", "A", "b", "c"]);
+
+        // Duplicate normalized key in incoming_fields matching the same base field reports
+        // the base field's name.
+        let base_single: Fields = vec![Field::new("Col", DataType::Int32, true)].into();
+        let incoming_dup: Fields = vec![
+            Field::new("col", DataType::Int32, true),
+            Field::new("COL", DataType::Int32, true),
+        ]
+        .into();
+        let err_incoming = align_struct_fields_for_merge(
+            &base_single,
+            &incoming_dup,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_incoming
+                .to_string()
+                .contains("Multiple physical fields match 'Col'"),
+            "unexpected error: {err_incoming}"
+        );
+
+        // Empty incoming_fields returns empty without failing on base duplicates.
+        let empty = align_struct_fields_for_merge(
+            &base_dup,
+            &Fields::empty(),
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+
+        // Non-CaseInsensitiveName fallback matches exact names only.
+        let aligned_name =
+            align_struct_fields_for_merge(&base_single, &incoming_dup, StructFieldMatching::Name)
+                .unwrap();
+        assert_eq!(aligned_name.len(), 2);
+        assert_eq!(aligned_name[0].name(), "col");
+        assert_eq!(aligned_name[1].name(), "COL");
+    }
+
+    #[test]
+    fn test_try_merge_normalized_with_matching_unicode_case_insensitive() {
+        // Unicode casing uses `str::to_lowercase()`, matching `find_matching_struct_field`.
+        let s1 = Schema::new(vec![
+            Field::new("Ä", DataType::Int32, true),
+            Field::new("Ω", DataType::Int32, true),
+            Field::new("Σ", DataType::Int32, true),
+            Field::new("ß", DataType::Int32, true),
+            Field::new("İ", DataType::Int32, true),
+        ]);
+        let s2 = Schema::new(vec![
+            Field::new("ä", DataType::Int32, true),
+            Field::new("ω", DataType::Int32, true),
+            Field::new("σ", DataType::Int32, true),
+            Field::new("SS", DataType::Int32, true),
+            Field::new("i", DataType::Int32, true),
+        ]);
+        let merged = try_merge_normalized_with_matching(
+            [s1, s2],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let names: Vec<&str> = merged.fields().iter().map(|f| f.name().as_str()).collect();
+        // Ä/ä, Ω/ω, Σ/σ fold together; ß != ss and İ ("i\u{307}") != i stay distinct.
+        assert_eq!(names, vec!["Ä", "Ω", "Σ", "ß", "İ", "SS", "i"]);
+
+        // Duplicate Unicode keys in base behave identically when matched vs unmatched.
+        let base_unicode_dup = Schema::new(vec![
+            Field::new("Ä", DataType::Int32, true),
+            Field::new("ä", DataType::Int32, true),
+            Field::new("Ω", DataType::Int32, true),
+        ]);
+        let unmatched = Schema::new(vec![Field::new("ω", DataType::Int32, true)]);
+        let merged_ok = try_merge_normalized_with_matching(
+            [base_unicode_dup.clone(), unmatched],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let ok_names: Vec<&str> = merged_ok
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(ok_names, vec!["Ä", "ä", "Ω"]);
+
+        let matched = Schema::new(vec![Field::new("ä", DataType::Int32, true)]);
+        let err = try_merge_normalized_with_matching(
+            [base_unicode_dup, matched],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Multiple physical fields match 'ä'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_try_merge_normalized_with_matching_wide_schema() {
+        const NUM_COLS: usize = 2_000;
+        let base_fields: Vec<Field> = (0..NUM_COLS)
+            .map(|i| Field::new(format!("col_{i}"), DataType::Int32, true))
+            .collect();
+        // Second file lists all columns in reverse order with uppercase names plus one new column.
+        let mut incoming_fields: Vec<Field> = (0..NUM_COLS)
+            .rev()
+            .map(|i| Field::new(format!("COL_{i}"), DataType::Int32, true))
+            .collect();
+        incoming_fields.push(Field::new("extra_col", DataType::Utf8, true));
+
+        let merged = try_merge_normalized_with_matching(
+            [Schema::new(base_fields), Schema::new(incoming_fields)],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+
+        assert_eq!(merged.fields().len(), NUM_COLS + 1);
+        for i in 0..NUM_COLS {
+            assert_eq!(merged.field(i).name(), &format!("col_{i}"));
+        }
+        assert_eq!(merged.field(NUM_COLS).name(), "extra_col");
     }
 
     #[tokio::test]
