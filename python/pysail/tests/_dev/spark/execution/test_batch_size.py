@@ -27,12 +27,25 @@ def remote(batch_size):
 
 
 @pytest.mark.spark(cross_version=True)
-# A session override must reach the worker that runs the scan, not only the driver.
-@pytest.mark.parametrize("session_batch_size", [None, 64])
-def test_python_datasource_respects_execution_batch_size(remote, batch_size, session_batch_size):
+# A session override must reach the worker that runs the scan, and RESET restores Sail's startup
+# batch size rather than DataFusion's default (8192).
+@pytest.mark.parametrize(
+    ("statements", "override"),
+    [
+        ([], None),
+        (["SET datafusion.execution.batch_size = 64"], 64),
+        (
+            ["SET datafusion.execution.batch_size = 64", "RESET datafusion.execution.batch_size"],
+            None,
+        ),
+        (["SET datafusion.execution.batch_size = 64", "RESET"], None),
+    ],
+    ids=["startup", "set", "set-and-reset", "set-and-reset-all"],
+)
+def test_python_datasource_respects_execution_batch_size(remote, batch_size, statements, override):
     from pyspark.sql import datasource
 
-    expected_batch_size = session_batch_size or batch_size
+    expected_batch_size = override or batch_size
     row_count = expected_batch_size * 3 + 7
 
     class RowReader(datasource.DataSourceReader):
@@ -60,8 +73,8 @@ def test_python_datasource_respects_execution_batch_size(remote, batch_size, ses
 
     with spark_session_factory(remote) as sessions:
         spark = sessions.create()
-        if session_batch_size is not None:
-            spark.sql(f"SET datafusion.execution.batch_size = {session_batch_size}").collect()
+        for statement in statements:
+            spark.sql(statement).collect()
         spark.dataSource.register(RowSource)
         rows = spark.read.format(RowSource.name()).load().mapInArrow(batch_lengths, "length long").collect()
     # Each of the two partitions yields three full batches and a remainder.
