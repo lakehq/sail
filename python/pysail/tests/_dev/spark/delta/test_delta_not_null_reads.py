@@ -93,9 +93,9 @@ def _write_delta_table(
     )
 
 
-def test_delta_situation1_optional_parquet_conversions(spark, tmp_path):
+def test_delta_optional_parquet_not_null_conversions(spark, tmp_path):
     """Delta table with NOT NULL columns backed by OPTIONAL Parquet needing type conversions."""
-    path = tmp_path / "delta_s1_conversions"
+    path = tmp_path / "delta_not_null_conversions"
     schema_fields = [
         {"name": "k", "type": "integer", "nullable": False, "metadata": {}},
         {"name": "w", "type": "long", "nullable": False, "metadata": {}},
@@ -163,9 +163,9 @@ def test_delta_situation1_optional_parquet_conversions(spark, tmp_path):
 
 
 @pytest.mark.parametrize("column_mapping", ["name", "id"])
-def test_delta_situation1_column_mapping_and_cdf(spark, tmp_path, column_mapping):
+def test_delta_column_mapping_and_cdf_not_null_conversions(spark, tmp_path, column_mapping):
     """Delta column mapping (name/id) + CDF with OPTIONAL Parquet backing NOT NULL columns."""
-    path = tmp_path / f"delta_s1_cm_{column_mapping}"
+    path = tmp_path / f"delta_cm_{column_mapping}"
     schema_fields = [
         {
             "name": "k",
@@ -265,9 +265,9 @@ def test_delta_situation1_column_mapping_and_cdf(spark, tmp_path, column_mapping
     ]
 
 
-def test_delta_situation2_dirty_parquet_nulls_fail_cleanly(spark, tmp_path):
+def test_delta_nulls_in_not_null_column_fail_cleanly(spark, tmp_path):
     """Dirty Parquet containing NULLs in Delta NOT NULL columns preserves schema and fails cleanly."""
-    path = tmp_path / "delta_s2_dirty"
+    path = tmp_path / "delta_dirty_nulls"
     schema_fields = [
         {"name": "k", "type": "integer", "nullable": False, "metadata": {}},
         {"name": "c", "type": "integer", "nullable": False, "metadata": {}},

@@ -29,7 +29,7 @@ use futures::stream::BoxStream;
 use object_store::ObjectStore;
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
-    find_matching_struct_field,
+    find_matching_struct_field, schema_needs_same_type_nullability_check,
 };
 
 /// AvroSource holds the extra configuration that is necessary for opening avro files
@@ -251,7 +251,9 @@ fn adapt_avro_stream<R: std::io::BufRead + Send + 'static>(
     field_matching: StructFieldMatching,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let reader_schema = reader.schema();
-    if reader_schema.as_ref() == projected_file_schema.as_ref() {
+    if reader_schema.as_ref() == projected_file_schema.as_ref()
+        && !schema_needs_same_type_nullability_check(projected_file_schema.as_ref())
+    {
         return Ok(futures::stream::iter(reader)
             .map(|r| r.map_err(Into::into))
             .boxed());

@@ -49,7 +49,7 @@ use futures::stream::BoxStream;
 use object_store::{GetOptions, GetRange, GetResultPayload, ObjectStore, ObjectStoreExt};
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
-    find_matching_struct_field,
+    find_matching_struct_field, schema_needs_same_type_nullability_check,
 };
 
 /// Enum indicating which Arrow IPC format to use
@@ -484,7 +484,9 @@ impl ArrowBatchAdapter {
         target_schema: &SchemaRef,
         field_matching: StructFieldMatching,
     ) -> Result<Self> {
-        if reader_schema.as_ref() == target_schema.as_ref() {
+        if reader_schema.as_ref() == target_schema.as_ref()
+            && !schema_needs_same_type_nullability_check(target_schema.as_ref())
+        {
             return Ok(Self::Identity);
         }
         let adapter = BatchAdapterFactory::new(Arc::clone(target_schema))
@@ -1042,6 +1044,33 @@ mod tests {
                     expected_y
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn arrow_source_rejects_same_type_non_nullable_dictionary_with_value_null() -> Result<()>
+    {
+        let dict_ty = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32));
+        let schema = Arc::new(Schema::new(vec![Field::new("d", dict_ty, false)]));
+        let dirty_dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1]),
+            Arc::new(Int32Array::from(vec![Some(10), None])),
+        )?);
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![dirty_dict])?;
+        for stream_format in [false, true] {
+            let bytes = encode_ipc(&batch, stream_format)?;
+            let Err(err) =
+                read_batches(bytes, Arc::clone(&schema), stream_format, false, None).await
+            else {
+                return Err(exec_datafusion_err!(
+                    "expected non-nullable error for stream_format={stream_format}"
+                ));
+            };
+            assert!(
+                err.to_string().contains("non-nullable"),
+                "expected non-nullable error, got: {err}"
+            );
         }
         Ok(())
     }

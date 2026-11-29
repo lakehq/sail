@@ -22,17 +22,9 @@ use crate::formats::arrow::ArrowSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{NanosecondTimestamps, SchemaSampling, try_merge_normalized};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct ArrowReadFormat {
     matching: StructFieldMatching,
-}
-
-impl Default for ArrowReadFormat {
-    fn default() -> Self {
-        Self {
-            matching: StructFieldMatching::Name,
-        }
-    }
 }
 
 const ARROW_MAGIC: [u8; 6] = *b"ARROW1";

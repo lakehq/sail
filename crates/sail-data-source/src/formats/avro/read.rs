@@ -15,17 +15,9 @@ use crate::formats::avro::AvroSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{NanosecondTimestamps, SchemaSampling, try_merge_normalized};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct AvroReadFormat {
     matching: StructFieldMatching,
-}
-
-impl Default for AvroReadFormat {
-    fn default() -> Self {
-        Self {
-            matching: StructFieldMatching::Name,
-        }
-    }
 }
 
 #[async_trait::async_trait]

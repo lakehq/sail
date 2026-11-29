@@ -55,7 +55,41 @@ def _write_avro(path, schema: IcebergSchema, rows: list[Record]) -> None:
         writer.write_block(rows)
 
 
-def test_iceberg_situation1_optional_parquet_with_promotions(spark, tmp_path):
+def _assert_non_nullable_error(fn) -> None:
+    with pytest.raises(Exception, match=r"(?i)non-nullable") as exc:
+        fn()
+    assert "panic" not in str(exc.value).lower()
+
+
+def _assert_required_promotion_table(spark, prefix: str, target, source_format: str, source_dir) -> None:
+    loc = escape_sql_string_literal(str(target))
+    src = escape_sql_string_literal(str(source_dir))
+    with _temp_iceberg_table(
+        spark,
+        prefix,
+        (
+            "CREATE TABLE {name} ("
+            "id BIGINT NOT NULL, "
+            "c STRUCT<y: TIMESTAMP NOT NULL, z: BIGINT NOT NULL> NOT NULL"
+            f") USING iceberg LOCATION '{loc}'"
+        ),
+    ) as table:
+        spark.sql(f"CALL system.add_files(table => '{table}', source_table => '{source_format}.`{src}`')").collect()
+
+        df = spark.table(table)
+        assert df.schema["id"].nullable is False
+        assert df.schema["c"].nullable is False
+        assert df.schema["c"].dataType["y"].nullable is False
+        assert df.schema["c"].dataType["z"].nullable is False
+
+        rows = spark.sql(f"SELECT id, unix_micros(c.y) AS us, c.z AS z FROM {table} ORDER BY id").collect()
+        assert rows == [
+            Row(id=1, us=_TS_1_MICROS, z=10),
+            Row(id=2, us=_TS_2_MICROS, z=20),
+        ]
+
+
+def test_iceberg_optional_parquet_required_promotions(spark, tmp_path):
     """OPTIONAL Parquet file backing Iceberg REQUIRED columns with INT->LONG and struct TIMESTAMP."""
     source_dir = tmp_path / "parquet_source"
     source_dir.mkdir()
@@ -82,36 +116,10 @@ def test_iceberg_situation1_optional_parquet_with_promotions(spark, tmp_path):
         schema=optional_schema,
     )
     pq.write_table(optional_table, source_dir / "data.parquet")
-
-    target = tmp_path / "iceberg_pq_s1"
-    loc = escape_sql_string_literal(str(target))
-    src = escape_sql_string_literal(str(source_dir))
-    with _temp_iceberg_table(
-        spark,
-        "iceberg_pq_s1",
-        (
-            "CREATE TABLE {name} ("
-            "id BIGINT NOT NULL, "
-            "c STRUCT<y: TIMESTAMP NOT NULL, z: BIGINT NOT NULL> NOT NULL"
-            f") USING iceberg LOCATION '{loc}'"
-        ),
-    ) as table:
-        spark.sql(f"CALL system.add_files(table => '{table}', source_table => 'parquet.`{src}`')").collect()
-
-        df = spark.table(table)
-        assert df.schema["id"].nullable is False
-        assert df.schema["c"].nullable is False
-        assert df.schema["c"].dataType["y"].nullable is False
-        assert df.schema["c"].dataType["z"].nullable is False
-
-        rows = spark.sql(f"SELECT id, unix_micros(c.y) AS us, c.z AS z FROM {table} ORDER BY id").collect()
-        assert rows == [
-            Row(id=1, us=_TS_1_MICROS, z=10),
-            Row(id=2, us=_TS_2_MICROS, z=20),
-        ]
+    _assert_required_promotion_table(spark, "iceberg_pq_conv", tmp_path / "iceberg_pq_conv", "parquet", source_dir)
 
 
-def test_iceberg_situation1_optional_avro_with_promotions(spark, tmp_path):
+def test_iceberg_optional_avro_required_promotions(spark, tmp_path):
     """OPTIONAL Avro file backing Iceberg REQUIRED columns with INT->LONG and struct TIMESTAMP."""
     source_dir = tmp_path / "avro_source"
     avro_schema = IcebergSchema(
@@ -134,36 +142,10 @@ def test_iceberg_situation1_optional_avro_with_promotions(spark, tmp_path):
             Record(2, Record(_TS_2_MICROS, 20)),
         ],
     )
-
-    target = tmp_path / "iceberg_avro_s1"
-    loc = escape_sql_string_literal(str(target))
-    src = escape_sql_string_literal(str(source_dir))
-    with _temp_iceberg_table(
-        spark,
-        "iceberg_avro_s1",
-        (
-            "CREATE TABLE {name} ("
-            "id BIGINT NOT NULL, "
-            "c STRUCT<y: TIMESTAMP NOT NULL, z: BIGINT NOT NULL> NOT NULL"
-            f") USING iceberg LOCATION '{loc}'"
-        ),
-    ) as table:
-        spark.sql(f"CALL system.add_files(table => '{table}', source_table => 'avro.`{src}`')").collect()
-
-        df = spark.table(table)
-        assert df.schema["id"].nullable is False
-        assert df.schema["c"].nullable is False
-        assert df.schema["c"].dataType["y"].nullable is False
-        assert df.schema["c"].dataType["z"].nullable is False
-
-        rows = spark.sql(f"SELECT id, unix_micros(c.y) AS us, c.z AS z FROM {table} ORDER BY id").collect()
-        assert rows == [
-            Row(id=1, us=_TS_1_MICROS, z=10),
-            Row(id=2, us=_TS_2_MICROS, z=20),
-        ]
+    _assert_required_promotion_table(spark, "iceberg_avro_conv", tmp_path / "iceberg_avro_conv", "avro", source_dir)
 
 
-def test_iceberg_situation2_dirty_parquet_nulls_fail_cleanly(spark, tmp_path):
+def test_iceberg_nulls_in_required_parquet_column_fail_cleanly(spark, tmp_path):
     """Dirty Parquet file with NULLs in Iceberg REQUIRED columns preserves schema and fails cleanly."""
     source_dir = tmp_path / "parquet_dirty_source"
     source_dir.mkdir()
@@ -176,12 +158,12 @@ def test_iceberg_situation2_dirty_parquet_nulls_fail_cleanly(spark, tmp_path):
     dirty = pa.Table.from_pylist([{"id": 1, "c": 10}, {"id": 2, "c": None}], schema=dirty_schema)
     pq.write_table(dirty, source_dir / "data.parquet")
 
-    target = tmp_path / "iceberg_pq_s2"
+    target = tmp_path / "iceberg_pq_nulls"
     loc = escape_sql_string_literal(str(target))
     src = escape_sql_string_literal(str(source_dir))
     with _temp_iceberg_table(
         spark,
-        "iceberg_pq_s2",
+        "iceberg_pq_nulls",
         f"CREATE TABLE {{name}} (id BIGINT NOT NULL, c BIGINT NOT NULL) USING iceberg LOCATION '{loc}'",
     ) as table:
         spark.sql(f"CALL system.add_files(table => '{table}', source_table => 'parquet.`{src}`')").collect()
@@ -190,18 +172,12 @@ def test_iceberg_situation2_dirty_parquet_nulls_fail_cleanly(spark, tmp_path):
         assert df.schema["id"].nullable is False
         assert df.schema["c"].nullable is False
 
-        with pytest.raises(Exception, match=r"(?i)non-nullable") as exc_c:
-            df.select("c").collect()
-        assert "panic" not in str(exc_c.value).lower()
-
-        with pytest.raises(Exception, match=r"(?i)non-nullable") as exc_struct:
-            df.selectExpr("struct(c)").collect()
-        assert "panic" not in str(exc_struct.value).lower()
-
+        _assert_non_nullable_error(lambda: df.select("c").collect())
+        _assert_non_nullable_error(lambda: df.selectExpr("struct(c)").collect())
         assert spark.sql("SELECT 1 AS ok").collect() == [Row(ok=1)]
 
 
-def test_iceberg_situation2_dirty_avro_nulls_fail_cleanly(spark, tmp_path):
+def test_iceberg_nulls_in_required_avro_column_fail_cleanly(spark, tmp_path):
     """Dirty Avro file with NULLs in Iceberg REQUIRED column preserves schema and fails cleanly."""
     source_dir = tmp_path / "avro_dirty_source"
     avro_schema = IcebergSchema(
@@ -210,12 +186,12 @@ def test_iceberg_situation2_dirty_avro_nulls_fail_cleanly(spark, tmp_path):
     )
     _write_avro(source_dir / "data.avro", avro_schema, [Record(10, 1), Record(None, 2)])
 
-    target = tmp_path / "iceberg_avro_s2"
+    target = tmp_path / "iceberg_avro_nulls"
     loc = escape_sql_string_literal(str(target))
     src = escape_sql_string_literal(str(source_dir))
     with _temp_iceberg_table(
         spark,
-        "iceberg_avro_s2",
+        "iceberg_avro_nulls",
         f"CREATE TABLE {{name}} (c BIGINT NOT NULL, id BIGINT NOT NULL) USING iceberg LOCATION '{loc}'",
     ) as table:
         spark.sql(f"CALL system.add_files(table => '{table}', source_table => 'avro.`{src}`')").collect()
@@ -224,18 +200,12 @@ def test_iceberg_situation2_dirty_avro_nulls_fail_cleanly(spark, tmp_path):
         assert df.schema["c"].nullable is False
         assert df.schema["id"].nullable is False
 
-        with pytest.raises(Exception, match=r"(?i)non-nullable") as exc_c:
-            df.select("c").collect()
-        assert "panic" not in str(exc_c.value).lower()
-
-        with pytest.raises(Exception, match=r"(?i)non-nullable") as exc_struct:
-            df.selectExpr("struct(c)").collect()
-        assert "panic" not in str(exc_struct.value).lower()
-
+        _assert_non_nullable_error(lambda: df.select("c").collect())
+        _assert_non_nullable_error(lambda: df.selectExpr("struct(c)").collect())
         assert spark.sql("SELECT 1 AS ok").collect() == [Row(ok=1)]
 
 
-def test_iceberg_situation2_missing_required_column_without_default_errors_cleanly(spark, tmp_path):
+def test_iceberg_missing_required_column_without_default_errors_cleanly(spark, tmp_path):
     """Missing REQUIRED column without default in a Parquet file errors cleanly without panicking."""
     source_dir = tmp_path / "parquet_missing_req"
     source_dir.mkdir()
@@ -255,8 +225,5 @@ def test_iceberg_situation2_missing_required_column_without_default_errors_clean
         assert df.schema["id"].nullable is False
         assert df.schema["req_missing"].nullable is False
 
-        with pytest.raises(Exception, match=r"(?i)non-nullable") as exc_missing:
-            df.select("id", "req_missing").collect()
-        assert "panic" not in str(exc_missing.value).lower()
-
+        _assert_non_nullable_error(lambda: df.select("id", "req_missing").collect())
         assert spark.sql("SELECT 1 AS ok").collect() == [Row(ok=1)]

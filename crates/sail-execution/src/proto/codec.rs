@@ -8508,6 +8508,64 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_plan_round_trip_preserves_arrow_and_avro_struct_field_matching() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let codec = RemoteExecutionCodec;
+
+        for matching in [
+            StructFieldMatching::Name,
+            StructFieldMatching::CaseInsensitiveName,
+        ] {
+            let arrow_source = Arc::new(
+                ArrowSource::new_file_source(Arc::clone(&schema)).with_field_matching(matching),
+            );
+            let arrow_scan = FileScanConfigBuilder::new(
+                datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+                arrow_source,
+            )
+            .build();
+            let arrow_plan = DataSourceExec::from_data_source(arrow_scan) as Arc<dyn ExecutionPlan>;
+            let arrow_bytes = crate::proto::encode_remote_physical_plan(&codec, arrow_plan)?;
+            let decoded_arrow = crate::proto::decode_remote_physical_plan(
+                &TaskContext::default(),
+                &codec,
+                &arrow_bytes,
+            )?;
+            let decoded_arrow = decoded_arrow
+                .downcast_ref::<DataSourceExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data source"))?;
+            let (_, decoded_arrow_source) = decoded_arrow
+                .downcast_to_file_source::<ArrowSource>()
+                .ok_or_else(|| plan_datafusion_err!("decoded file source is not Sail Arrow"))?;
+            assert_eq!(decoded_arrow_source.field_matching(), matching);
+
+            let avro_source =
+                Arc::new(AvroSource::new(Arc::clone(&schema)).with_field_matching(matching));
+            let avro_scan = FileScanConfigBuilder::new(
+                datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+                avro_source,
+            )
+            .build();
+            let avro_plan = DataSourceExec::from_data_source(avro_scan) as Arc<dyn ExecutionPlan>;
+            let avro_bytes = crate::proto::encode_remote_physical_plan(&codec, avro_plan)?;
+            let decoded_avro = crate::proto::decode_remote_physical_plan(
+                &TaskContext::default(),
+                &codec,
+                &avro_bytes,
+            )?;
+            let decoded_avro = decoded_avro
+                .downcast_ref::<DataSourceExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data source"))?;
+            let (_, decoded_avro_source) = decoded_avro
+                .downcast_to_file_source::<AvroSource>()
+                .ok_or_else(|| plan_datafusion_err!("decoded file source is not Sail Avro"))?;
+            assert_eq!(decoded_avro_source.field_matching(), matching);
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn test_remote_plan_round_trip_preserves_task_local_dynamic_filter_state() -> Result<()> {
         use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
         use datafusion::physical_plan::filter::FilterExec;

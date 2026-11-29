@@ -149,13 +149,92 @@ def _assert_six_row_null_queries(spark, df, relation_name: str | None = None) ->
 
 
 # ---------------------------------------------------------------------------
-# Situation 1: No nulls + type conversion
+# Type conversions on non-null data backed by nullable files
 # ---------------------------------------------------------------------------
 
+_CONVERSION_READ_SCHEMA = StructType(
+    [
+        StructField("k", IntegerType(), False),
+        StructField("w", LongType(), False),
+        StructField("d", DecimalType(18, 2), False),
+        StructField(
+            "c",
+            StructType([StructField("y", TimestampType(), False), StructField("z", LongType(), False)]),
+            False,
+        ),
+        StructField("arr", ArrayType(LongType(), containsNull=False), False),
+        StructField("mp", MapType(StringType(), LongType(), valueContainsNull=False), False),
+    ]
+)
 
-def test_parquet_prompt_repro_struct_timestamp_not_null(spark, tmp_path):
-    """Exact prompt repro: nullable Parquet struct with TIMESTAMP read via NOT NULL table DDL."""
-    path = tmp_path / "prompt_repro_struct_ts"
+_CONVERSION_EXPECTED_ROWS = [
+    Row(k=1, w=100, d=Decimal("12.34"), us=_TS_1_MICROS, z=10, arr=[1, 2], mp={"a": 7}),
+    Row(k=2, w=200, d=Decimal("56.78"), us=_TS_2_MICROS, z=20, arr=[3], mp={"b": 8}),
+]
+
+
+def _build_conversion_arrow_table() -> pa.Table:
+    arrow_schema = pa.schema(
+        [
+            pa.field("k", pa.int32(), nullable=True),
+            pa.field("w", pa.int32(), nullable=True),
+            pa.field("d", pa.decimal128(5, 2), nullable=True),
+            pa.field(
+                "c",
+                pa.struct(
+                    [
+                        pa.field("y", pa.timestamp("us", tz="UTC"), nullable=True),
+                        pa.field("z", pa.int32(), nullable=True),
+                    ]
+                ),
+                nullable=True,
+            ),
+            pa.field("arr", pa.list_(pa.field("item", pa.int32(), nullable=True)), nullable=True),
+            pa.field("mp", pa.map_(pa.string(), pa.field("value", pa.int32(), nullable=True)), nullable=True),
+        ]
+    )
+    return pa.Table.from_pylist(
+        [
+            {"k": 1, "w": 100, "d": Decimal("12.34"), "c": {"y": _TS_1, "z": 10}, "arr": [1, 2], "mp": {"a": 7}},
+            {"k": 2, "w": 200, "d": Decimal("56.78"), "c": {"y": _TS_2, "z": 20}, "arr": [3], "mp": {"b": 8}},
+        ],
+        schema=arrow_schema,
+    )
+
+
+def _assert_conversion_reads(spark, fmt: str, path, prefix: str) -> None:
+    path_df = spark.read.format(fmt).schema(_CONVERSION_READ_SCHEMA).load(str(path))
+    _assert_all_nullable(path_df.schema)
+    assert (
+        path_df.selectExpr("k", "w", "d", "unix_micros(c.y) AS us", "c.z AS z", "arr", "mp").orderBy("k").collect()
+        == _CONVERSION_EXPECTED_ROWS
+    )
+
+    loc = escape_sql_string_literal(str(path))
+    with _temp_table(
+        spark,
+        prefix,
+        (
+            "CREATE TABLE {name} ("
+            "k INT NOT NULL, "
+            "w BIGINT NOT NULL, "
+            "d DECIMAL(18, 2) NOT NULL, "
+            "c STRUCT<y: TIMESTAMP NOT NULL, z: BIGINT NOT NULL> NOT NULL, "
+            "arr ARRAY<BIGINT> NOT NULL, "
+            "mp MAP<STRING, BIGINT> NOT NULL"
+            f") USING {fmt} LOCATION '{loc}'"
+        ),
+    ) as name:
+        _assert_all_nullable(spark.table(name).schema)
+        assert (
+            spark.sql(f"SELECT k, w, d, unix_micros(c.y) AS us, c.z AS z, arr, mp FROM {name} ORDER BY k").collect()
+            == _CONVERSION_EXPECTED_ROWS
+        )
+
+
+def test_parquet_struct_timestamp_not_null_conversion(spark, tmp_path):
+    """Nullable Parquet struct with TIMESTAMP read via NOT NULL table DDL."""
+    path = tmp_path / "parquet_struct_ts_not_null"
     write_schema = StructType(
         [
             StructField("k", IntegerType(), True),
@@ -174,7 +253,7 @@ def test_parquet_prompt_repro_struct_timestamp_not_null(spark, tmp_path):
     loc = escape_sql_string_literal(str(path))
     with _temp_table(
         spark,
-        "nn_prompt_repro",
+        "nn_pq_struct_ts",
         f"CREATE TABLE {{name}} (k INT, c STRUCT<y: TIMESTAMP, z: INT> NOT NULL) USING parquet LOCATION '{loc}'",
     ) as table:
         df = spark.table(table)
@@ -193,89 +272,17 @@ def test_parquet_prompt_repro_struct_timestamp_not_null(spark, tmp_path):
         ]
 
 
-def test_parquet_situation1_type_conversions_and_nested_not_null(spark, tmp_path):
+def test_parquet_not_null_type_conversions_and_nested_types(spark, tmp_path):
     """Parquet INT->BIGINT, DECIMAL(5,2)->DECIMAL(18,2), and nested STRUCT/ARRAY/MAP NOT NULL."""
-    path = tmp_path / "parquet_s1_conversions"
+    path = tmp_path / "parquet_not_null_conversions"
     path.mkdir()
-    arrow_schema = pa.schema(
-        [
-            pa.field("k", pa.int32(), nullable=True),
-            pa.field("w", pa.int32(), nullable=True),
-            pa.field("d", pa.decimal128(5, 2), nullable=True),
-            pa.field(
-                "c",
-                pa.struct(
-                    [
-                        pa.field("y", pa.timestamp("us", tz="UTC"), nullable=True),
-                        pa.field("z", pa.int32(), nullable=True),
-                    ]
-                ),
-                nullable=True,
-            ),
-            pa.field("arr", pa.list_(pa.field("item", pa.int32(), nullable=True)), nullable=True),
-            pa.field("mp", pa.map_(pa.string(), pa.field("value", pa.int32(), nullable=True)), nullable=True),
-        ]
-    )
-    table_data = pa.Table.from_pylist(
-        [
-            {"k": 1, "w": 100, "d": Decimal("12.34"), "c": {"y": _TS_1, "z": 10}, "arr": [1, 2], "mp": {"a": 7}},
-            {"k": 2, "w": 200, "d": Decimal("56.78"), "c": {"y": _TS_2, "z": 20}, "arr": [3], "mp": {"b": 8}},
-        ],
-        schema=arrow_schema,
-    )
-    pq.write_table(table_data, path / "part-0.parquet")
-
-    read_schema = StructType(
-        [
-            StructField("k", IntegerType(), False),
-            StructField("w", LongType(), False),
-            StructField("d", DecimalType(18, 2), False),
-            StructField(
-                "c",
-                StructType([StructField("y", TimestampType(), False), StructField("z", LongType(), False)]),
-                False,
-            ),
-            StructField("arr", ArrayType(LongType(), containsNull=False), False),
-            StructField("mp", MapType(StringType(), LongType(), valueContainsNull=False), False),
-        ]
-    )
-
-    # Path read with non-nullable user schema.
-    path_df = spark.read.schema(read_schema).parquet(str(path))
-    _assert_all_nullable(path_df.schema)
-    path_rows = (
-        path_df.selectExpr("k", "w", "d", "unix_micros(c.y) AS us", "c.z AS z", "arr", "mp").orderBy("k").collect()
-    )
-    assert path_rows == [
-        Row(k=1, w=100, d=Decimal("12.34"), us=_TS_1_MICROS, z=10, arr=[1, 2], mp={"a": 7}),
-        Row(k=2, w=200, d=Decimal("56.78"), us=_TS_2_MICROS, z=20, arr=[3], mp={"b": 8}),
-    ]
-
-    # Catalog table DDL with NOT NULL declarations.
-    loc = escape_sql_string_literal(str(path))
-    with _temp_table(
-        spark,
-        "nn_pq_s1",
-        (
-            "CREATE TABLE {name} ("
-            "k INT NOT NULL, "
-            "w BIGINT NOT NULL, "
-            "d DECIMAL(18, 2) NOT NULL, "
-            "c STRUCT<y: TIMESTAMP NOT NULL, z: BIGINT NOT NULL> NOT NULL, "
-            "arr ARRAY<BIGINT> NOT NULL, "
-            "mp MAP<STRING, BIGINT> NOT NULL"
-            f") USING parquet LOCATION '{loc}'"
-        ),
-    ) as name:
-        df = spark.table(name)
-        _assert_all_nullable(df.schema)
-        rows = spark.sql(f"SELECT k, w, d, unix_micros(c.y) AS us, c.z AS z, arr, mp FROM {name} ORDER BY k").collect()
-        assert rows == path_rows
+    pq.write_table(_build_conversion_arrow_table(), path / "part-0.parquet")
+    _assert_conversion_reads(spark, "parquet", path, "nn_pq_conv")
 
 
-def test_csv_and_json_situation1_conversions(spark, tmp_path):
+def test_csv_and_json_not_null_type_conversions(spark, tmp_path):
     """CSV and JSON tables + path reads with NOT NULL schema conversions."""
-    csv_dir = tmp_path / "csv_s1"
+    csv_dir = tmp_path / "csv_not_null_conv"
     csv_dir.mkdir()
     (csv_dir / "data.csv").write_text("1,100,12.34\n2,200,56.78\n", encoding="utf-8")
 
@@ -294,150 +301,34 @@ def test_csv_and_json_situation1_conversions(spark, tmp_path):
     csv_loc = escape_sql_string_literal(str(csv_dir))
     with _temp_table(
         spark,
-        "nn_csv_s1",
+        "nn_csv_conv",
         f"CREATE TABLE {{name}} (k INT NOT NULL, w BIGINT NOT NULL, d DECIMAL(18, 2) NOT NULL) USING csv LOCATION '{csv_loc}'",
     ) as name:
         _assert_all_nullable(spark.table(name).schema)
         assert spark.sql(f"SELECT k, w, d FROM {name} ORDER BY k").collect() == expected_csv
 
-    json_dir = tmp_path / "json_s1"
+    json_dir = tmp_path / "json_not_null_conv"
     json_dir.mkdir()
     records = [
         {"k": 1, "w": 100, "d": "12.34", "c": {"y": "2025-01-02T03:04:05Z", "z": 10}, "arr": [1, 2], "mp": {"a": 7}},
         {"k": 2, "w": 200, "d": "56.78", "c": {"y": "2025-06-07T08:09:10Z", "z": 20}, "arr": [3], "mp": {"b": 8}},
     ]
     (json_dir / "data.json").write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
-
-    json_schema = StructType(
-        [
-            StructField("k", IntegerType(), False),
-            StructField("w", LongType(), False),
-            StructField("d", DecimalType(18, 2), False),
-            StructField(
-                "c",
-                StructType([StructField("y", TimestampType(), False), StructField("z", LongType(), False)]),
-                False,
-            ),
-            StructField("arr", ArrayType(LongType(), containsNull=False), False),
-            StructField("mp", MapType(StringType(), LongType(), valueContainsNull=False), False),
-        ]
-    )
-    json_path_df = spark.read.schema(json_schema).json(str(json_dir))
-    _assert_all_nullable(json_path_df.schema)
-    expected_json = [
-        Row(k=1, w=100, d=Decimal("12.34"), us=_TS_1_MICROS, z=10, arr=[1, 2], mp={"a": 7}),
-        Row(k=2, w=200, d=Decimal("56.78"), us=_TS_2_MICROS, z=20, arr=[3], mp={"b": 8}),
-    ]
-    assert (
-        json_path_df.selectExpr("k", "w", "d", "unix_micros(c.y) AS us", "c.z AS z", "arr", "mp").orderBy("k").collect()
-        == expected_json
-    )
-
-    json_loc = escape_sql_string_literal(str(json_dir))
-    with _temp_table(
-        spark,
-        "nn_json_s1",
-        (
-            "CREATE TABLE {name} ("
-            "k INT NOT NULL, "
-            "w BIGINT NOT NULL, "
-            "d DECIMAL(18, 2) NOT NULL, "
-            "c STRUCT<y: TIMESTAMP NOT NULL, z: BIGINT NOT NULL> NOT NULL, "
-            "arr ARRAY<BIGINT> NOT NULL, "
-            "mp MAP<STRING, BIGINT> NOT NULL"
-            f") USING json LOCATION '{json_loc}'"
-        ),
-    ) as name:
-        _assert_all_nullable(spark.table(name).schema)
-        assert (
-            spark.sql(f"SELECT k, w, d, unix_micros(c.y) AS us, c.z AS z, arr, mp FROM {name} ORDER BY k").collect()
-            == expected_json
-        )
+    _assert_conversion_reads(spark, "json", json_dir, "nn_json_conv")
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Arrow IPC format is a Sail extension")
-def test_arrow_ipc_situation1_conversions(spark, tmp_path):
+def test_arrow_ipc_not_null_type_conversions(spark, tmp_path):
     """Arrow IPC files with nullable types read via NOT NULL schema conversions."""
-    arrow_dir = tmp_path / "arrow_s1"
-    arrow_schema = pa.schema(
-        [
-            pa.field("k", pa.int32(), nullable=True),
-            pa.field("w", pa.int32(), nullable=True),
-            pa.field("d", pa.decimal128(5, 2), nullable=True),
-            pa.field(
-                "c",
-                pa.struct(
-                    [
-                        pa.field("y", pa.timestamp("us", tz="UTC"), nullable=True),
-                        pa.field("z", pa.int32(), nullable=True),
-                    ]
-                ),
-                nullable=True,
-            ),
-            pa.field("arr", pa.list_(pa.field("item", pa.int32(), nullable=True)), nullable=True),
-            pa.field("mp", pa.map_(pa.string(), pa.field("value", pa.int32(), nullable=True)), nullable=True),
-        ]
-    )
-    table_data = pa.Table.from_pylist(
-        [
-            {"k": 1, "w": 100, "d": Decimal("12.34"), "c": {"y": _TS_1, "z": 10}, "arr": [1, 2], "mp": {"a": 7}},
-            {"k": 2, "w": 200, "d": Decimal("56.78"), "c": {"y": _TS_2, "z": 20}, "arr": [3], "mp": {"b": 8}},
-        ],
-        schema=arrow_schema,
-    )
-    _write_arrow_ipc(arrow_dir / "part-0.arrow", table_data)
-
-    read_schema = StructType(
-        [
-            StructField("k", IntegerType(), False),
-            StructField("w", LongType(), False),
-            StructField("d", DecimalType(18, 2), False),
-            StructField(
-                "c",
-                StructType([StructField("y", TimestampType(), False), StructField("z", LongType(), False)]),
-                False,
-            ),
-            StructField("arr", ArrayType(LongType(), containsNull=False), False),
-            StructField("mp", MapType(StringType(), LongType(), valueContainsNull=False), False),
-        ]
-    )
-    expected = [
-        Row(k=1, w=100, d=Decimal("12.34"), us=_TS_1_MICROS, z=10, arr=[1, 2], mp={"a": 7}),
-        Row(k=2, w=200, d=Decimal("56.78"), us=_TS_2_MICROS, z=20, arr=[3], mp={"b": 8}),
-    ]
-    path_df = spark.read.format("arrow").schema(read_schema).load(str(arrow_dir))
-    _assert_all_nullable(path_df.schema)
-    assert (
-        path_df.selectExpr("k", "w", "d", "unix_micros(c.y) AS us", "c.z AS z", "arr", "mp").orderBy("k").collect()
-        == expected
-    )
-
-    loc = escape_sql_string_literal(str(arrow_dir))
-    with _temp_table(
-        spark,
-        "nn_arrow_s1",
-        (
-            "CREATE TABLE {name} ("
-            "k INT NOT NULL, "
-            "w BIGINT NOT NULL, "
-            "d DECIMAL(18, 2) NOT NULL, "
-            "c STRUCT<y: TIMESTAMP NOT NULL, z: BIGINT NOT NULL> NOT NULL, "
-            "arr ARRAY<BIGINT> NOT NULL, "
-            "mp MAP<STRING, BIGINT> NOT NULL"
-            f") USING arrow LOCATION '{loc}'"
-        ),
-    ) as name:
-        _assert_all_nullable(spark.table(name).schema)
-        assert (
-            spark.sql(f"SELECT k, w, d, unix_micros(c.y) AS us, c.z AS z, arr, mp FROM {name} ORDER BY k").collect()
-            == expected
-        )
+    arrow_dir = tmp_path / "arrow_not_null_conv"
+    _write_arrow_ipc(arrow_dir / "part-0.arrow", _build_conversion_arrow_table())
+    _assert_conversion_reads(spark, "arrow", arrow_dir, "nn_arrow_conv")
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="spark-avro module is not configured on default JVM Spark")
-def test_avro_situation1_conversions(spark, tmp_path):
+def test_avro_not_null_type_conversions(spark, tmp_path):
     """Avro files with nullable types read via NOT NULL schema conversions."""
-    avro_dir = tmp_path / "avro_s1"
+    avro_dir = tmp_path / "avro_not_null_conv"
     write_schema = StructType(
         [
             StructField("k", IntegerType(), True),
@@ -459,62 +350,17 @@ def test_avro_situation1_conversions(spark, tmp_path):
         ],
         schema=write_schema,
     ).write.format("avro").save(str(avro_dir))
-
-    read_schema = StructType(
-        [
-            StructField("k", IntegerType(), False),
-            StructField("w", LongType(), False),
-            StructField("d", DecimalType(18, 2), False),
-            StructField(
-                "c",
-                StructType([StructField("y", TimestampType(), False), StructField("z", LongType(), False)]),
-                False,
-            ),
-            StructField("arr", ArrayType(LongType(), containsNull=False), False),
-            StructField("mp", MapType(StringType(), LongType(), valueContainsNull=False), False),
-        ]
-    )
-    expected = [
-        Row(k=1, w=100, d=Decimal("12.34"), us=_TS_1_MICROS, z=10, arr=[1, 2], mp={"a": 7}),
-        Row(k=2, w=200, d=Decimal("56.78"), us=_TS_2_MICROS, z=20, arr=[3], mp={"b": 8}),
-    ]
-    path_df = spark.read.format("avro").schema(read_schema).load(str(avro_dir))
-    _assert_all_nullable(path_df.schema)
-    assert (
-        path_df.selectExpr("k", "w", "d", "unix_micros(c.y) AS us", "c.z AS z", "arr", "mp").orderBy("k").collect()
-        == expected
-    )
-
-    loc = escape_sql_string_literal(str(avro_dir))
-    with _temp_table(
-        spark,
-        "nn_avro_s1",
-        (
-            "CREATE TABLE {name} ("
-            "k INT NOT NULL, "
-            "w BIGINT NOT NULL, "
-            "d DECIMAL(18, 2) NOT NULL, "
-            "c STRUCT<y: TIMESTAMP NOT NULL, z: BIGINT NOT NULL> NOT NULL, "
-            "arr ARRAY<BIGINT> NOT NULL, "
-            "mp MAP<STRING, BIGINT> NOT NULL"
-            f") USING avro LOCATION '{loc}'"
-        ),
-    ) as name:
-        _assert_all_nullable(spark.table(name).schema)
-        assert (
-            spark.sql(f"SELECT k, w, d, unix_micros(c.y) AS us, c.z AS z, arr, mp FROM {name} ORDER BY k").collect()
-            == expected
-        )
+    _assert_conversion_reads(spark, "avro", avro_dir, "nn_avro_conv")
 
 
 # ---------------------------------------------------------------------------
-# Situation 2: Files contain nulls in NOT NULL column
+# Null values in columns declared NOT NULL
 # ---------------------------------------------------------------------------
 
 
-def test_parquet_prompt_repro_nulls_and_view(spark, tmp_path):
-    """Exact prompt 6-row (2 nulls) table over Parquet, plus a view and catalog listColumns check."""
-    path = tmp_path / "parquet_s2_six_rows"
+def test_parquet_nulls_in_not_null_column_and_view(spark, tmp_path):
+    """6-row (2 nulls) table over Parquet, plus a view and catalog listColumns check."""
+    path = tmp_path / "parquet_nulls_six_rows"
     path.mkdir()
     table_data = pa.table(
         {
@@ -530,7 +376,7 @@ def test_parquet_prompt_repro_nulls_and_view(spark, tmp_path):
     loc = escape_sql_string_literal(str(path))
     with _temp_table(
         spark,
-        "nn_pq_s2",
+        "nn_pq_nulls",
         f"CREATE TABLE {{name}} (k INT NOT NULL, c INT NOT NULL) USING parquet LOCATION '{loc}'",
     ) as table:
         cols = {col.name: col for col in spark.catalog.listColumns(table)}
@@ -539,15 +385,15 @@ def test_parquet_prompt_repro_nulls_and_view(spark, tmp_path):
 
         _assert_six_row_null_queries(spark, spark.table(table), table)
 
-        with _temp_view(spark, "nn_pq_s2_view", f"SELECT k, c FROM {table}") as view:
+        with _temp_view(spark, "nn_pq_nulls_view", f"SELECT k, c FROM {table}") as view:
             _assert_six_row_null_queries(spark, spark.table(view), view)
 
 
-def test_csv_and_json_situation2_nulls(spark, tmp_path):
+def test_csv_and_json_nulls_in_not_null_column(spark, tmp_path):
     """6-row (2 nulls) dataset across CSV and JSON tables and path reads."""
     non_null_schema = StructType([StructField("k", IntegerType(), False), StructField("c", IntegerType(), False)])
 
-    csv_dir = tmp_path / "csv_s2"
+    csv_dir = tmp_path / "csv_nulls"
     csv_dir.mkdir()
     (csv_dir / "data.csv").write_text("1,10\n2,\n3,30\n4,\n5,50\n6,60\n", encoding="utf-8")
     _assert_six_row_null_queries(spark, spark.read.schema(non_null_schema).csv(str(csv_dir)))
@@ -555,14 +401,14 @@ def test_csv_and_json_situation2_nulls(spark, tmp_path):
     csv_loc = escape_sql_string_literal(str(csv_dir))
     with _temp_table(
         spark,
-        "nn_csv_s2",
+        "nn_csv_nulls",
         f"CREATE TABLE {{name}} (k INT NOT NULL, c INT NOT NULL) USING csv LOCATION '{csv_loc}'",
     ) as name:
         cols = {col.name: col for col in spark.catalog.listColumns(name)}
         assert cols["c"].nullable is False
         _assert_six_row_null_queries(spark, spark.table(name), name)
 
-    json_dir = tmp_path / "json_s2"
+    json_dir = tmp_path / "json_nulls"
     json_dir.mkdir()
     rows = [{"k": 1, "c": 10}, {"k": 2, "c": None}, {"k": 3, "c": 30}, {"k": 4}, {"k": 5, "c": 50}, {"k": 6, "c": 60}]
     (json_dir / "data.json").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
@@ -571,7 +417,7 @@ def test_csv_and_json_situation2_nulls(spark, tmp_path):
     json_loc = escape_sql_string_literal(str(json_dir))
     with _temp_table(
         spark,
-        "nn_json_s2",
+        "nn_json_nulls",
         f"CREATE TABLE {{name}} (k INT NOT NULL, c INT NOT NULL) USING json LOCATION '{json_loc}'",
     ) as name:
         cols = {col.name: col for col in spark.catalog.listColumns(name)}
@@ -580,9 +426,9 @@ def test_csv_and_json_situation2_nulls(spark, tmp_path):
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Arrow IPC format is a Sail extension")
-def test_arrow_ipc_situation2_nulls(spark, tmp_path):
+def test_arrow_ipc_nulls_in_not_null_column(spark, tmp_path):
     """6-row (2 nulls) dataset over Arrow IPC table and path read."""
-    arrow_dir = tmp_path / "arrow_s2"
+    arrow_dir = tmp_path / "arrow_nulls"
     table_data = pa.table(
         {
             "k": pa.array([1, 2, 3, 4, 5, 6], type=pa.int32()),
@@ -597,16 +443,16 @@ def test_arrow_ipc_situation2_nulls(spark, tmp_path):
     loc = escape_sql_string_literal(str(arrow_dir))
     with _temp_table(
         spark,
-        "nn_arrow_s2",
+        "nn_arrow_nulls",
         f"CREATE TABLE {{name}} (k INT NOT NULL, c INT NOT NULL) USING arrow LOCATION '{loc}'",
     ) as name:
         _assert_six_row_null_queries(spark, spark.table(name), name)
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="spark-avro module is not configured on default JVM Spark")
-def test_avro_situation2_nulls(spark, tmp_path):
+def test_avro_nulls_in_not_null_column(spark, tmp_path):
     """6-row (2 nulls) dataset over Avro table and path read."""
-    avro_dir = tmp_path / "avro_s2"
+    avro_dir = tmp_path / "avro_nulls"
     avro_schema = IcebergSchema(
         NestedField(1, "k", IcebergIntegerType(), required=False),
         NestedField(2, "c", IcebergIntegerType(), required=False),
@@ -623,7 +469,7 @@ def test_avro_situation2_nulls(spark, tmp_path):
     loc = escape_sql_string_literal(str(avro_dir))
     with _temp_table(
         spark,
-        "nn_avro_s2",
+        "nn_avro_nulls",
         f"CREATE TABLE {{name}} (k INT NOT NULL, c INT NOT NULL) USING avro LOCATION '{loc}'",
     ) as name:
         _assert_six_row_null_queries(spark, spark.table(name), name)
@@ -682,7 +528,7 @@ def test_text_and_binary_file_not_null_schema_widened(spark, tmp_path):
         assert bytes(rows[0].content) == b"hello"
 
 
-def test_situation2_nested_nulls_and_missing_not_null_columns(spark, tmp_path):
+def test_parquet_nested_nulls_and_missing_not_null_columns(spark, tmp_path):
     """Nested nulls inside STRUCT/ARRAY/MAP and missing NOT NULL columns return NULL cleanly."""
     path = tmp_path / "parquet_nested_and_missing"
     path.mkdir()
@@ -768,7 +614,7 @@ def test_situation2_nested_nulls_and_missing_not_null_columns(spark, tmp_path):
         ]
 
 
-def test_situation2_hive_default_partition_not_null(spark, tmp_path):
+def test_parquet_hive_default_partition_not_null(spark, tmp_path):
     """Partitioned table with __HIVE_DEFAULT_PARTITION__ on a NOT NULL partition column."""
     root = tmp_path / "hive_default_part"
     (root / "p=10").mkdir(parents=True)
