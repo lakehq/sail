@@ -714,11 +714,11 @@ impl PlanResolver<'_> {
                         info.format.eq_ignore_ascii_case("delta")
                             && write_format.eq_ignore_ascii_case("delta")
                             && matches!(mode, WriteMode::Replace { .. })
-                            && !Self::is_true_option(
+                            && !Self::last_option_is_true(
                                 &sink_info.options,
                                 &["overwriteSchema", "overwrite_schema"],
                             )
-                            && !Self::is_true_option(
+                            && !Self::last_option_is_true(
                                 &sink_info.options,
                                 &["mergeSchema", "merge_schema"],
                             )
@@ -2024,9 +2024,9 @@ impl PlanResolver<'_> {
         Ok(LogicalPlanBuilder::from(input).project(exprs)?.build()?)
     }
 
-    /// Returns whether the boolean write option with one of the `keys` is true, taking its last
-    /// value in the option lists, as a data source resolves its options.
-    fn is_true_option(options: &[OptionLayer], keys: &[&str]) -> bool {
+    /// Returns whether the last value of the boolean write option with one of the `keys` in the
+    /// option lists is true, as a data source resolves its options.
+    fn last_option_is_true(options: &[OptionLayer], keys: &[&str]) -> bool {
         options
             .iter()
             .rev()
