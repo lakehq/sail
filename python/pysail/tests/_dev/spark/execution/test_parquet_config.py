@@ -130,32 +130,14 @@ def http_ranges(tmp_path):
 
 @pytest.mark.parametrize("table_format", ["delta", "iceberg"])
 @pytest.mark.parametrize("metadata_as_data", [False, True])
-# The session resolution must also reach Delta and Iceberg scans that workers build. Like Spark's RESET, a
-# RESET restores the resolution the session started with, which is Sail's rather than DataFusion's default.
+# The session resolution must also reach Delta and Iceberg scans that workers build.
 @pytest.mark.parametrize(
     ("statements", "fraction"),
     [
-        pytest.param([], "678901", id="startup"),
-        pytest.param(
-            ["RESET datafusion.execution.parquet.coerce_int96"],
-            "678901",
-            id="reset",
-            marks=pytest.mark.skip(reason="needs fix-reset-native-option-initial-value"),
-        ),
-        pytest.param(["SET datafusion.execution.parquet.coerce_int96 = 'ms'"], "678", id="set"),
-        pytest.param(
-            ["SET datafusion.execution.parquet.coerce_int96 = 'ms'", "RESET datafusion.execution.parquet.coerce_int96"],
-            "678901",
-            id="set-and-reset",
-            marks=pytest.mark.skip(reason="needs fix-reset-native-option-initial-value"),
-        ),
-        pytest.param(
-            ["SET datafusion.execution.parquet.coerce_int96 = 'ms'", "RESET"],
-            "678901",
-            id="set-and-reset-all",
-            marks=pytest.mark.skip(reason="needs fix-reset-native-option-initial-value"),
-        ),
+        ([], "678901"),
+        (["SET datafusion.execution.parquet.coerce_int96 = 'ms'"], "678"),
     ],
+    ids=["startup", "set"],
 )
 def test_lake_int96_timestamp_resolution(remote, tmp_path, table_format, metadata_as_data, statements, fraction):
     path = tmp_path / "timestamps.parquet"

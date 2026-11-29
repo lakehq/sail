@@ -14,9 +14,7 @@ use datafusion::common::{Result, internal_datafusion_err, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
 use prost::Message;
-use sail_common_datafusion::session::time_zone::{
-    set_spark_session_time_zone, spark_session_time_zone,
-};
+use sail_common_datafusion::session::time_zone::{session_time_zone, set_spark_session_time_zone};
 
 use crate::job_runner::apply_cluster_constraints;
 use crate::worker::r#gen::JobSession;
@@ -65,7 +63,7 @@ impl JobSession {
         Ok(Self {
             options: values,
             parquet,
-            spark_time_zone: spark_session_time_zone(options).map(ToString::to_string),
+            spark_time_zone: session_time_zone(options).map(ToString::to_string),
         })
     }
 
@@ -153,7 +151,6 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
     use sail_common_datafusion::extension::SessionExtensionAccessor;
     use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
-    use sail_common_datafusion::session::time_zone::session_time_zone;
 
     use super::*;
 
@@ -288,7 +285,7 @@ mod tests {
 
     /// The worker gets both the Spark session time zone and the DataFusion time zone of the
     /// driver session, including a session that has only the latter (such as a Flight SQL
-    /// session), so it reads partition values in the same time zone as the driver.
+    /// session), so its tasks use the same time zone as the driver.
     #[test]
     fn job_session_ships_the_session_time_zone() -> Result<()> {
         let mut flight = ConfigOptions::default();
@@ -308,10 +305,7 @@ mod tests {
         }
         for driver in drivers {
             let options = JobSession::capture(&driver)?.config_options()?;
-            assert_eq!(
-                spark_session_time_zone(&options),
-                spark_session_time_zone(&driver)
-            );
+            assert_eq!(session_time_zone(&options), session_time_zone(&driver));
             assert_eq!(options.execution.time_zone, driver.execution.time_zone);
         }
         Ok(())

@@ -134,10 +134,7 @@ pub(super) async fn execute(
         ("sizeOfDataToDelete".to_string(), json!(bytes)),
     ]);
     if logging {
-        let properties = CommitProperties::default()
-            .with_operation_metrics(start_metrics)
-            .with_partition_time_zone(Arc::clone(snapshot.partition_time_zone()));
-        CommitBuilder::from(properties)
+        CommitBuilder::from(CommitProperties::default().with_operation_metrics(start_metrics))
             .build(
                 Some(snapshot.clone()),
                 log_store.clone(),
@@ -186,10 +183,7 @@ pub(super) async fn execute(
             ("numDeletedFiles".to_string(), json!(deleted)),
             ("numVacuumedDirectories".to_string(), json!(directory_count)),
         ]);
-        let properties = CommitProperties::default()
-            .with_operation_metrics(end_metrics)
-            .with_partition_time_zone(Arc::clone(latest.partition_time_zone()));
-        CommitBuilder::from(properties)
+        CommitBuilder::from(CommitProperties::default().with_operation_metrics(end_metrics))
             .build(Some(latest), log_store, DeltaOperation::VacuumEnd {})
             .await?;
     }

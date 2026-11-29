@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_service()
         .build()?;
     ProtoBuilder::new("worker", &["service.proto"])
-        .skip_debug(&["sail.worker.RunTaskBatchRequest", "sail.worker.JobSession"])
+        .skip_debug(&["sail.worker.RunTaskBatchRequest"])
         .with_service()
         .build()?;
     Ok(())
