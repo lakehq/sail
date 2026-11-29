@@ -9,7 +9,6 @@ use datafusion::arrow::ipc::convert::try_fb_to_schema;
 use datafusion::arrow::ipc::reader::{FileReader, StreamReader};
 use datafusion::arrow::ipc::root_as_message;
 use datafusion::catalog::Session;
-use datafusion::datasource::physical_plan::ArrowSource;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{Result, internal_datafusion_err};
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
@@ -18,6 +17,7 @@ use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, GetResultPayload, ObjectStore, ObjectStoreExt};
 
+use crate::formats::arrow::ArrowSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{NanosecondTimestamps, try_merge_normalized};
 

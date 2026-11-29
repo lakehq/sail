@@ -12,10 +12,11 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{CastExpr, Column};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+use sail_common_datafusion::schema_evolution::SchemaEvolutionCastColumnExpr;
 use sail_data_source::options::ResolveOptions;
 
 use crate::datasource::pruning::{partition_filter_mask, select_files_for_limit};
@@ -577,8 +578,9 @@ pub(crate) fn align_delta_scan_output(
                         target_field.data_type()
                     )));
                 }
-                Arc::new(CastExpr::new_with_target_field(
+                Arc::new(SchemaEvolutionCastColumnExpr::new(
                     column,
+                    Arc::clone(input_field),
                     Arc::clone(target_field),
                     None,
                 ))
@@ -645,6 +647,64 @@ mod tests {
             error
                 .to_string()
                 .contains("did not restore timestamp field")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn align_delta_scan_output_handles_nullable_to_non_nullable_struct() -> Result<()> {
+        use datafusion::arrow::array::{Int32Array, RecordBatch, StructArray};
+        use datafusion::execution::context::TaskContext;
+        use datafusion::physical_plan::collect;
+
+        let input_struct_fields: datafusion::arrow::datatypes::Fields =
+            vec![Field::new("a", DataType::Int32, true)].into();
+        let target_struct_fields: datafusion::arrow::datatypes::Fields =
+            vec![Field::new("a", DataType::Int32, false)].into();
+        let input_schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(input_struct_fields.clone()),
+            true,
+        )]));
+        let target_schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(target_struct_fields),
+            false,
+        )]));
+
+        let clean_batch = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![Arc::new(StructArray::try_new(
+                input_struct_fields.clone(),
+                vec![Arc::new(Int32Array::from(vec![Some(42)]))],
+                None,
+            )?)],
+        )?;
+        let clean_input: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
+            &[vec![clean_batch]],
+            Arc::clone(&input_schema),
+            None,
+        )?;
+        let aligned = align_delta_scan_output(clean_input, Arc::clone(&target_schema))?;
+        let batches = collect(aligned, Arc::new(TaskContext::default())).await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), target_schema);
+
+        let dirty_batch = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![Arc::new(StructArray::try_new(
+                input_struct_fields,
+                vec![Arc::new(Int32Array::from(vec![None]))],
+                None,
+            )?)],
+        )?;
+        let dirty_input: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![dirty_batch]], input_schema, None)?;
+        let aligned = align_delta_scan_output(dirty_input, target_schema)?;
+        assert!(
+            collect(aligned, Arc::new(TaskContext::default()))
+                .await
+                .is_err()
         );
         Ok(())
     }
