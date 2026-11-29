@@ -174,8 +174,9 @@ async fn reset_native_config(
 }
 
 /// Rebuilds the scalar functions that depend on the session options from the options the session
-/// has now, as DataFusion's SET and RESET do after they change an option. Every change to the
-/// DataFusion options that does not go through DataFusion calls it while holding the write lock.
+/// has now, as DataFusion's SET and RESET do after they change an option. The functions in this
+/// module that change the session options outside DataFusion call it while they still hold the
+/// write lock.
 fn update_config_dependent_functions(state: &mut SessionState) -> SparkResult<()> {
     let options = state.config().options();
     let functions: Vec<_> = state
@@ -693,13 +694,15 @@ mod tests {
         Ok(())
     }
 
-    /// A scalar function that depends on the session options, as DataFusion's `now` depends on
-    /// the session time zone.
-    #[derive(Debug, PartialEq, Eq, Hash)]
+    /// A scalar function that captures some session options when it is built, as DataFusion's
+    /// `now` captures the time zone, so that a test can tell whether a change of the options
+    /// rebuilt it.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     struct ConfigFunc {
         signature: Signature,
         batch_size: usize,
         time_zone: Option<String>,
+        binary_as_string: bool,
     }
 
     impl ConfigFunc {
@@ -711,7 +714,8 @@ mod tests {
                     .execution
                     .time_zone
                     .as_ref()
-                    .map(|zone| zone.as_str().to_string()),
+                    .map(ToString::to_string),
+                binary_as_string: options.execution.parquet.binary_as_string,
             }
         }
     }
@@ -749,8 +753,8 @@ mod tests {
         ctx.register_udf(function.into());
     }
 
-    /// Returns the batch size and the time zone the registered [`ConfigFunc`] was built with.
-    fn config_func_options(ctx: &SessionContext) -> Option<(usize, Option<String>)> {
+    /// Returns the registered [`ConfigFunc`].
+    fn config_func(ctx: &SessionContext) -> Option<ConfigFunc> {
         let state = ctx.state_ref();
         let state = state.read();
         let function: &dyn Any = state
@@ -758,9 +762,7 @@ mod tests {
             .get("config_func")?
             .inner()
             .as_ref();
-        function
-            .downcast_ref::<ConfigFunc>()
-            .map(|function| (function.batch_size, function.time_zone.clone()))
+        function.downcast_ref::<ConfigFunc>().cloned()
     }
 
     /// A RESET of a native option rebuilds the scalar functions that depend on the session
@@ -771,9 +773,15 @@ mod tests {
         let ctx = test_context_with_options(false, &[(BATCH_SIZE, "100")])?;
         register_config_func(&ctx);
         handle_sql_config(&ctx, &set_native_plan(BATCH_SIZE, "200")).await?;
-        assert_eq!(config_func_options(&ctx).map(|(size, _)| size), Some(200));
+        assert_eq!(
+            config_func(&ctx).map(|function| function.batch_size),
+            Some(200)
+        );
         handle_sql_config(&ctx, &reset_plan(BATCH_SIZE)).await?;
-        assert_eq!(config_func_options(&ctx).map(|(size, _)| size), Some(100));
+        assert_eq!(
+            config_func(&ctx).map(|function| function.batch_size),
+            Some(100)
+        );
         Ok(())
     }
 
@@ -783,6 +791,11 @@ mod tests {
     fn test_set_of_the_session_time_zone_updates_config_dependent_functions() -> SparkResult<()> {
         let ctx = test_context(false)?;
         register_config_func(&ctx);
+        let before = native_value(&ctx, DATAFUSION_TIME_ZONE_KEY);
+        assert_eq!(
+            config_func(&ctx).map(|function| function.time_zone),
+            Some(before.clone())
+        );
         handle_config_set(
             &ctx,
             vec![KeyValue {
@@ -790,18 +803,29 @@ mod tests {
                 value: Some("+05:00".to_string()),
             }],
         )?;
-        let time_zone = ctx
-            .state_ref()
-            .read()
-            .config_options()
-            .execution
-            .time_zone
-            .as_ref()
-            .map(|zone| zone.as_str().to_string());
-        assert!(time_zone.is_some());
+        let after = native_value(&ctx, DATAFUSION_TIME_ZONE_KEY);
+        assert_ne!(after, before);
         assert_eq!(
-            config_func_options(&ctx).map(|(_, zone)| zone),
-            Some(time_zone)
+            config_func(&ctx).map(|function| function.time_zone),
+            Some(after)
+        );
+        Ok(())
+    }
+
+    /// Setting `spark.sql.parquet.binaryAsString` rebuilds the scalar functions that depend on the
+    /// session options, so that they see the mirrored DataFusion option.
+    #[test]
+    fn test_set_of_binary_as_string_updates_config_dependent_functions() -> SparkResult<()> {
+        let ctx = test_context(false)?;
+        register_config_func(&ctx);
+        assert_eq!(
+            config_func(&ctx).map(|function| function.binary_as_string),
+            Some(false)
+        );
+        set(&ctx, "true")?;
+        assert_eq!(
+            config_func(&ctx).map(|function| function.binary_as_string),
+            Some(true)
         );
         Ok(())
     }
