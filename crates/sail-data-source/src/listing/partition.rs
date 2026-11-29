@@ -34,7 +34,7 @@ use sail_sql_analyzer::parser::parse_date;
 
 use crate::url::resolve_base_directory_url;
 
-pub(super) const HIVE_NULL: &str = "__HIVE_DEFAULT_PARTITION__";
+const HIVE_NULL: &str = "__HIVE_DEFAULT_PARTITION__";
 
 #[derive(Debug)]
 pub(super) struct BasePathOptions {
@@ -203,7 +203,7 @@ fn partition_path<'a>(
             .into_iter()
             .filter_map(|part| part.split_once('='))
             .filter(|(name, _)| !name.is_empty())
-            .map(|(name, value)| (decoded(name), value))
+            .map(|(name, value)| (Cow::Borrowed(name), value))
             .collect();
         return Ok(Some(PartitionPath { base: "", columns }));
     };
@@ -239,7 +239,7 @@ fn partition_path<'a>(
     }))
 }
 
-pub(super) fn decoded(value: &str) -> Cow<'_, str> {
+fn decoded(value: &str) -> Cow<'_, str> {
     let Some(first) = value.find('%') else {
         return Cow::Borrowed(value);
     };

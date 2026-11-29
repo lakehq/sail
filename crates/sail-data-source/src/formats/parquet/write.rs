@@ -20,7 +20,6 @@ use sail_common_datafusion::data_type::{contains_dictionary, without_dictionarie
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 
 use crate::formats::parquet::writer::exec::ParquetWriteExec;
-use crate::formats::parquet::writer::partition::formats_partition_values;
 use crate::listing::commit::FileWriteCommitExec;
 use crate::listing::source::{ListingSinkInput, WriteFormat};
 use crate::options::r#gen::ParquetWriteOptions;
@@ -106,8 +105,8 @@ impl WriteFormat for ParquetWriteFormat {
         true
     }
 
-    fn formats_partition_values(&self) -> Option<fn(&DataType) -> bool> {
-        Some(formats_partition_values)
+    fn names_partition_directories(&self) -> bool {
+        true
     }
 }
 

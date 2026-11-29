@@ -1,21 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::fmt::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use chrono::NaiveDate;
-use datafusion::arrow::array::{
-    ArrayAccessor, ArrayRef, RecordBatch, Scalar, StringArray, UInt32Array,
-    downcast_dictionary_array,
-};
-use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::array::{RecordBatch, Scalar, UInt32Array, new_empty_array};
 use datafusion::arrow::compute::kernels::cmp::not_distinct;
-use datafusion::arrow::compute::kernels::zip::zip;
-use datafusion::arrow::compute::{cast, is_not_null, take_record_batch};
+use datafusion::arrow::compute::take_record_batch;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::runtime::SpawnedTask;
@@ -29,27 +21,22 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{EmptyRecordBatchStream, ExecutionPlan};
-use datafusion_common::cast::{
-    as_boolean_array, as_date32_array, as_date64_array, as_float16_array, as_float32_array,
-    as_float64_array, as_int8_array, as_int16_array, as_int32_array, as_int64_array,
-    as_large_string_array, as_string_array, as_string_view_array, as_uint8_array, as_uint16_array,
-    as_uint32_array, as_uint64_array,
-};
+use datafusion_common::cast::as_uint32_array;
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_datafusion_err,
-    internal_err, not_impl_err, plan_err,
+    DataFusionError, Result, exec_datafusion_err, exec_err, internal_datafusion_err, internal_err,
+    not_impl_err, plan_err,
 };
 use futures::StreamExt;
-use object_store::path::{Path, PathPart};
+use object_store::path::Path;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::formats::parquet::writer::task::{
     ClosingFile, DirectoryWriter, FileFactory, reserve_or_flush,
 };
-use crate::listing::default_partition::DEFAULT_PARTITION_NAME;
+use crate::listing::partition_write::partition_directory_values;
 use crate::listing::staging::StagedFile;
 
-/// The values of the partition columns, formatted for the directory names.
+/// The values of the partition columns as they are written in the directory names.
 type PartitionKey = Vec<String>;
 
 /// The rows of a batch that have the same values of the partition columns.
@@ -70,8 +57,7 @@ impl KeyRows {
 
 /// Splits batches by the values of the partition columns.
 pub(super) struct PartitionRouter {
-    /// The partition columns. The data types are not used,
-    /// since the types are taken from the batches.
+    /// The partition columns with their data types in the schema of the input.
     columns: Vec<(String, DataType)>,
     /// The indices of the partition columns in the input schema.
     column_indices: Vec<usize>,
@@ -91,6 +77,14 @@ impl PartitionRouter {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let columns = column_indices
+            .iter()
+            .map(|index| {
+                let field = input_schema.field(*index);
+                check_partition_column(field)?;
+                Ok((field.name().clone(), field.data_type().clone()))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let file_indices = input_schema
             .fields()
             .iter()
@@ -100,10 +94,7 @@ impl PartitionRouter {
             .collect::<Vec<_>>();
         let file_schema = Arc::new(input_schema.project(&file_indices)?);
         Ok(Self {
-            columns: partition_columns
-                .iter()
-                .map(|name| (name.clone(), DataType::Null))
-                .collect(),
+            columns,
             column_indices,
             file_indices,
             file_schema,
@@ -118,23 +109,17 @@ impl PartitionRouter {
 
     /// Returns the rows of a non-empty batch for each distinct value of the partition columns.
     ///
-    /// The rows without a value of a partition column are returned separately from
-    /// the rows with the empty string, and both have the key of the default partition.
+    /// Values that differ and that have the same name in the directories
+    /// are returned separately with the same key.
     pub fn split(&mut self, batch: &RecordBatch) -> Result<Vec<KeyRows>> {
         let keys = batch.project(&self.column_indices)?;
-        if self.converter.is_none() {
-            // The formatting function reports a partition column type that it
-            // does not support, and it does so for a batch without rows. It is
-            // asked before anything else is done with the columns of the first
-            // batch, so that the error does not depend on the values of the rows.
-            compute_partition_keys_by_row(&keys.slice(0, 0), &self.columns)?;
-        }
-        let values = KeyValues::try_new(&keys)?;
+        let one_key = |router: &Self| {
+            let key = router.keys(&keys.slice(0, 1))?.pop();
+            let key = key.ok_or_else(|| internal_datafusion_err!("missing partition key"))?;
+            Ok(vec![KeyRows { key, rows: None }])
+        };
         if has_one_key(&keys) {
-            return Ok(vec![KeyRows {
-                key: self.key(&values, 0)?,
-                rows: None,
-            }]);
+            return one_key(self);
         }
         let converter = match &mut self.converter {
             Some(converter) => converter,
@@ -150,10 +135,7 @@ impl PartitionRouter {
         let rows = converter.convert_columns(keys.columns())?;
         let first = rows.row(0);
         if rows.iter().all(|row| row == first) {
-            return Ok(vec![KeyRows {
-                key: self.key(&values, 0)?,
-                rows: None,
-            }]);
+            return one_key(self);
         }
         let mut indices: Vec<Vec<u32>> = vec![];
         let mut groups = HashMap::new();
@@ -166,16 +148,20 @@ impl PartitionRouter {
                 indices.push(i as u32);
             }
         }
-        indices
+        // The values are formatted once for each group, from its first row.
+        let first_rows: UInt32Array = indices
+            .iter()
+            .map(|indices| indices.first().copied())
+            .collect();
+        let keys = self.keys(&take_record_batch(&keys, &first_rows)?)?;
+        Ok(keys
             .into_iter()
-            .map(|indices| {
-                let row = indices.first().copied().unwrap_or_default();
-                Ok(KeyRows {
-                    key: self.key(&values, row as usize)?,
-                    rows: Some(UInt32Array::from(indices)),
-                })
+            .zip(indices)
+            .map(|(key, indices)| KeyRows {
+                key,
+                rows: Some(UInt32Array::from(indices)),
             })
-            .collect()
+            .collect())
     }
 
     /// Returns the columns of the batch that are written to the files.
@@ -183,26 +169,17 @@ impl PartitionRouter {
         Ok(batch.project(&self.file_indices)?)
     }
 
-    /// Returns the values of the partition columns at the row, formatted for
-    /// the directory names. A row without a value and a row with the empty string
-    /// are in the default partition, as they are for Spark.
-    fn key(&self, values: &KeyValues, row: usize) -> Result<PartitionKey> {
-        let present = values.present.slice(row, 1);
-        let formatted = compute_partition_keys_by_row(&present, &self.columns)?;
-        formatted
+    /// Returns the partition key of each row of the partition columns.
+    fn keys(&self, keys: &RecordBatch) -> Result<Vec<PartitionKey>> {
+        let names = self
+            .columns
             .iter()
-            .zip(&values.valid)
-            .map(|(value, valid)| {
-                let value = match value.first() {
-                    Some(value) if valid.as_ref().is_none_or(|x| x.is_valid(row)) => value,
-                    _ => return Ok(DEFAULT_PARTITION_NAME.to_string()),
-                };
-                match value.is_empty() {
-                    true => Ok(DEFAULT_PARTITION_NAME.to_string()),
-                    false => Ok(value.to_string()),
-                }
-            })
-            .collect()
+            .zip(keys.columns())
+            .map(|((_, data_type), values)| partition_directory_values(data_type, values))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((0..keys.num_rows())
+            .map(|row| names.iter().map(|x| x.value(row).to_string()).collect())
+            .collect())
     }
 
     /// Returns whether the rows with the same values of the partition columns
@@ -218,59 +195,26 @@ impl PartitionRouter {
     }
 
     /// Returns the directory of the files for the partition key.
-    ///
-    /// The name of each directory is the name that Spark gives it, so that Spark
-    /// and the partition discovery of Sail read the name and the value back.
     fn directory(&self, table_path: &Path, key: &PartitionKey) -> Path {
-        let mut path = table_path.clone();
-        for ((column, _), value) in self.columns.iter().zip(key) {
-            let mut name = String::with_capacity(column.len() + value.len() + 1);
-            escape_path_name(column, &mut name);
-            name.push('=');
-            escape_path_name(value, &mut name);
-            // The escaped name is a valid part of a path as it is. A part made from
-            // a string would be percent-encoded once more, and every byte of a character
-            // outside ASCII with it, which Spark reads as other characters.
-            path = match PathPart::parse(&name) {
-                Ok(part) => path.join(part),
-                Err(_) => path.join(name.as_str()),
-            };
-        }
-        path
+        self.columns
+            .iter()
+            .zip(key)
+            .fold(table_path.clone(), |path, ((column, _), value)| {
+                path.join(format!("{column}={value}"))
+            })
     }
 }
 
-/// Appends the name of a partition column or the value of a partition column
-/// to the name of a directory, escaped the way Spark escapes it
-/// (`ExternalCatalogUtils.escapePathName`): the escaped characters are written as
-/// `%XX`, and all other characters, the ones outside ASCII among them, as they are.
-///
-/// The character U+0000 is escaped as well, unlike in Spark, since it cannot be
-/// in a path of an object store. Spark reads its escaped form back as the character.
-fn escape_path_name(value: &str, name: &mut String) {
-    for c in value.chars() {
-        match c {
-            '\u{0}'..='\u{1F}'
-            | '"'
-            | '#'
-            | '%'
-            | '\''
-            | '*'
-            | '/'
-            | ':'
-            | '='
-            | '?'
-            | '\\'
-            | '\u{7F}'
-            | '{'
-            | '['
-            | ']'
-            | '^' => {
-                // Writing to a string does not fail.
-                write!(name, "%{:02X}", u32::from(c)).ok();
-            }
-            _ => name.push(c),
-        }
+/// Checks that the values of the partition column can be written
+/// in the names of the partition directories.
+pub(super) fn check_partition_column(column: &Field) -> Result<()> {
+    let data_type = column.data_type();
+    match partition_directory_values(data_type, &new_empty_array(data_type)) {
+        Ok(_) => Ok(()),
+        Err(_) => not_impl_err!(
+            "Parquet write does not support the data type {data_type} of partition column {}",
+            column.name()
+        ),
     }
 }
 
@@ -288,262 +232,6 @@ fn has_one_key(keys: &RecordBatch) -> bool {
         not_distinct(column, &first).is_ok_and(|same| same.true_count() == column.len())
     })
 }
-
-/// The partition columns of a batch, prepared for the formatting of their values.
-struct KeyValues {
-    /// The partition columns, with a value in every row.
-    present: RecordBatch,
-    /// The rows of each partition column that have a value,
-    /// or nothing when all rows of the column have a value.
-    valid: Vec<Option<NullBuffer>>,
-}
-
-impl KeyValues {
-    fn try_new(keys: &RecordBatch) -> Result<Self> {
-        let present = keys
-            .columns()
-            .iter()
-            .map(fill_missing_values)
-            .collect::<Result<Vec<ArrayRef>>>()?;
-        Ok(Self {
-            present: RecordBatch::try_new(keys.schema(), present)?,
-            valid: keys.columns().iter().map(|x| x.logical_nulls()).collect(),
-        })
-    }
-}
-
-/// Returns the partition column with the default value of its type
-/// in place of each missing value.
-///
-/// The formatting function reads the content of the array at every row,
-/// and the content of the array at a row without a value is arbitrary.
-fn fill_missing_values(column: &ArrayRef) -> Result<ArrayRef> {
-    if column.logical_null_count() == 0 {
-        return Ok(Arc::clone(column));
-    }
-    let values = match column.data_type() {
-        DataType::Dictionary(_, value_type) => cast(column, value_type)?,
-        _ => Arc::clone(column),
-    };
-    let default = ScalarValue::new_default(values.data_type())?.to_scalar()?;
-    let values = zip(&is_not_null(&values)?, &values, &default)?;
-    Ok(cast(&values, column.data_type())?)
-}
-
-/// Returns whether [`compute_partition_keys_by_row`] formats the values
-/// of a partition column of the data type. The values of a dictionary
-/// are formatted, since the write replaces the dictionary by its values.
-pub(in crate::formats::parquet) fn formats_partition_values(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Utf8
-        | DataType::LargeUtf8
-        | DataType::Utf8View
-        | DataType::Boolean
-        | DataType::Date32
-        | DataType::Date64
-        | DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64
-        | DataType::Float16
-        | DataType::Float32
-        | DataType::Float64 => true,
-        DataType::Dictionary(_, value_type) => formats_partition_values(value_type),
-        _ => false,
-    }
-}
-
-// SPDX-SnippetBegin
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/500744d5c25499055e3b2ca46b022bc425989203/datafusion/datasource/src/write/demux.rs#L373-L541
-fn compute_partition_keys_by_row<'a>(
-    rb: &'a RecordBatch,
-    partition_by: &'a [(String, DataType)],
-) -> Result<Vec<Vec<Cow<'a, str>>>> {
-    let mut all_partition_values = vec![];
-
-    const EPOCH_DAYS_FROM_CE: i32 = 719_163;
-
-    // For the purposes of writing partitioned data, we can rely on schema inference
-    // to determine the type of the partition cols in order to provide a more ergonomic
-    // UI which does not require specifying DataTypes manually. So, we ignore the
-    // DataType within the partition_by array and infer the correct type from the
-    // batch schema instead.
-    let schema = rb.schema();
-    for (col, _) in partition_by.iter() {
-        let mut partition_values = vec![];
-
-        let dtype = schema.field_with_name(col)?.data_type();
-        let col_array = rb.column_by_name(col).ok_or(exec_datafusion_err!(
-            "PartitionBy Column {} does not exist in source data! Got schema {schema}.",
-            col
-        ))?;
-
-        match dtype {
-            DataType::Utf8 => {
-                let array = as_string_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i)));
-                }
-            }
-            DataType::LargeUtf8 => {
-                let array = as_large_string_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i)));
-                }
-            }
-            DataType::Utf8View => {
-                let array = as_string_view_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i)));
-                }
-            }
-            DataType::Boolean => {
-                let array = as_boolean_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::Date32 => {
-                let array = as_date32_array(col_array)?;
-                // ISO-8601/RFC3339 format - yyyy-mm-dd
-                let format = "%Y-%m-%d";
-                for i in 0..rb.num_rows() {
-                    let date =
-                        NaiveDate::from_num_days_from_ce_opt(EPOCH_DAYS_FROM_CE + array.value(i))
-                            .ok_or_else(|| {
-                                exec_datafusion_err!(
-                                    "the date of a hive partition is out of range: {}",
-                                    array.value(i)
-                                )
-                            })?
-                            .format(format)
-                            .to_string();
-                    partition_values.push(Cow::from(date));
-                }
-            }
-            DataType::Date64 => {
-                let array = as_date64_array(col_array)?;
-                // ISO-8601/RFC3339 format - yyyy-mm-dd
-                let format = "%Y-%m-%d";
-                for i in 0..rb.num_rows() {
-                    let date = NaiveDate::from_num_days_from_ce_opt(
-                        EPOCH_DAYS_FROM_CE + (array.value(i) / 86_400_000) as i32,
-                    )
-                    .ok_or_else(|| {
-                        exec_datafusion_err!(
-                            "the date of a hive partition is out of range: {}",
-                            array.value(i)
-                        )
-                    })?
-                    .format(format)
-                    .to_string();
-                    partition_values.push(Cow::from(date));
-                }
-            }
-            DataType::Int8 => {
-                let array = as_int8_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::Int16 => {
-                let array = as_int16_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::Int32 => {
-                let array = as_int32_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::Int64 => {
-                let array = as_int64_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::UInt8 => {
-                let array = as_uint8_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::UInt16 => {
-                let array = as_uint16_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::UInt32 => {
-                let array = as_uint32_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::UInt64 => {
-                let array = as_uint64_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::Float16 => {
-                let array = as_float16_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::Float32 => {
-                let array = as_float32_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::Float64 => {
-                let array = as_float64_array(col_array)?;
-                for i in 0..rb.num_rows() {
-                    partition_values.push(Cow::from(array.value(i).to_string()));
-                }
-            }
-            DataType::Dictionary(_, _) => {
-                downcast_dictionary_array!(
-                    col_array =>  {
-                        let array = col_array.downcast_dict::<StringArray>()
-                            .ok_or(exec_datafusion_err!("it is not yet supported to write to hive partitions with datatype {}",
-                            dtype))?;
-
-                        for i in 0..rb.num_rows() {
-                            partition_values.push(Cow::from(array.value(i)));
-                        }
-                    },
-                    _ => {
-                        return internal_err!(
-                            "the hive partition column with datatype {} is not a dictionary array",
-                            dtype
-                        );
-                    }
-                )
-            }
-            _ => {
-                return not_impl_err!(
-                    "it is not yet supported to write to hive partitions with datatype {}",
-                    dtype
-                );
-            }
-        }
-
-        all_partition_values.push(partition_values);
-    }
-
-    Ok(all_partition_values)
-}
-// SPDX-SnippetEnd
 
 /// The capacity of the channels through which the rows of the overflow
 /// are sent to the sort and received from it. The sort and the writer
@@ -753,7 +441,7 @@ pub(super) struct PartitionedWriter {
     /// of each partition key are next to each other. The files of such an input are
     /// numbered across the directories, so that the files of a directory have
     /// different names also when the directory has rows in several places of the
-    /// input, as the default partition has for the missing value and the empty string.
+    /// input, as the directory `NaN` has for the values of both signs that are not a number.
     clustered_files: u32,
     /// The files that are being completed, in the order in which they received
     /// their last rows. The number of these files and of the directories that

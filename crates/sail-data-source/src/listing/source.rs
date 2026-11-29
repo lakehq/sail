@@ -172,14 +172,12 @@ pub trait WriteFormat: Debug + Send + Sync + 'static {
         false
     }
 
-    /// The data types of the partition columns whose values the plan of the sink
-    /// formats for the names of the partition directories itself, if the plan
-    /// names the directories without the file sink of DataFusion.
-    /// A partition column of any other data type, and every partition column
-    /// of a plan that uses the file sink of DataFusion, is given to the plan
-    /// as the strings of the directory names.
-    fn formats_partition_values(&self) -> Option<fn(&DataType) -> bool> {
-        None
+    /// Whether the plan of the sink names the partition directories from the
+    /// values of the partition columns. The partition columns are given to
+    /// the plan as the strings of the directory names otherwise, which is
+    /// what the file sink of DataFusion takes.
+    fn names_partition_directories(&self) -> bool {
+        false
     }
 }
 

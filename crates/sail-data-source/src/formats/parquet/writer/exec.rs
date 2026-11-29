@@ -23,6 +23,7 @@ use datafusion_common::{Result, internal_err, not_impl_err, plan_err};
 use object_store::path::Path;
 use uuid::Uuid;
 
+use crate::formats::parquet::writer::partition::check_partition_column;
 use crate::formats::parquet::writer::resources::EncodeBudget;
 use crate::formats::parquet::writer::schema::check_file_columns;
 use crate::formats::parquet::writer::task::{
@@ -61,6 +62,18 @@ pub(super) fn file_size_limit(max_file_size: u64, limits_parts: bool) -> u64 {
         0 => upload_limit,
         size => size.min(upload_limit),
     }
+}
+
+/// Checks that the columns of the schema can be written to Parquet files,
+/// and the partition columns among them in the names of directories.
+fn check_columns(schema: &SchemaRef, partition_columns: &[String]) -> Result<()> {
+    let (partition, file): (Vec<_>, Vec<_>) = schema
+        .fields()
+        .iter()
+        .map(|field| field.as_ref())
+        .partition(|field| partition_columns.contains(field.name()));
+    partition.into_iter().try_for_each(check_partition_column)?;
+    check_file_columns(file)
 }
 
 /// Writes each input partition to Parquet files in a table directory.
@@ -121,13 +134,7 @@ impl ParquetWriteExec {
                 return plan_err!("partition column {column} does not exist in schema {schema}");
             }
         }
-        check_file_columns(
-            schema
-                .fields()
-                .iter()
-                .filter(|field| !partition_columns.contains(field.name()))
-                .map(|field| field.as_ref()),
-        )?;
+        check_columns(&schema, &partition_columns)?;
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(manifest_schema()),
             // The plan has at least one partition, so that a table is written
@@ -160,13 +167,7 @@ impl ParquetWriteExec {
     /// Sets the schema of the data to write, whose columns are the columns
     /// of the input in the same order.
     pub fn try_with_schema(mut self, schema: SchemaRef) -> Result<Self> {
-        check_file_columns(
-            schema
-                .fields()
-                .iter()
-                .filter(|field| !self.partition_columns.contains(field.name()))
-                .map(|field| field.as_ref()),
-        )?;
+        check_columns(&schema, &self.partition_columns)?;
         self.schema = schema;
         Ok(self)
     }

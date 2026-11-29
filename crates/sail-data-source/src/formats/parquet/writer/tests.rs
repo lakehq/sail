@@ -24,6 +24,7 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::listing::helpers::pruned_partition_list;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -83,7 +84,6 @@ use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
 use crate::listing::commit::{FileWriteCommitExec, manifest_files, manifest_schema};
-use crate::listing::default_partition::pruned_partition_list;
 use crate::listing::staging::{Publisher, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
 
@@ -1259,30 +1259,10 @@ fn partition_task(
     task
 }
 
-/// Returns whether each row of a partition column is in the default partition,
-/// which has the rows without a value and the rows with the empty string.
-fn default_partition_rows(column: &ArrayRef) -> Result<Vec<bool>> {
-    let strings = match column.data_type() {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Dictionary(_, _) => {
-            Some(cast(column, &DataType::Utf8)?)
-        }
-        _ => None,
-    };
-    let nulls = column.logical_nulls();
-    Ok((0..column.len())
-        .map(|i| {
-            nulls.as_ref().is_some_and(|x| x.is_null(i))
-                || strings
-                    .as_ref()
-                    .is_some_and(|x| x.as_string::<i32>().value(i).is_empty())
-        })
-        .collect())
-}
-
 /// Checks that the directories have the rows of the batches, with the rows that
 /// have the same values of the partition columns in one directory, and the rows
-/// that have other values in other directories. The rows without a value and
-/// the rows with the empty string have the same value here.
+/// that have other values in other directories. The rows without a value
+/// have a directory of their own.
 ///
 /// The names of the directories are not checked. The values of the partition
 /// columns are compared as the text that Arrow displays for them, and not as
@@ -1307,10 +1287,7 @@ fn check_rows_by_key(
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let defaults = keys
-            .iter()
-            .map(default_partition_rows)
-            .collect::<Result<Vec<_>>>()?;
+        let nulls: Vec<_> = keys.iter().map(|column| column.logical_nulls()).collect();
         let data: Vec<_> = schema
             .fields()
             .iter()
@@ -1321,11 +1298,13 @@ fn check_rows_by_key(
         for row in 0..batch.num_rows() {
             let key = keys
                 .iter()
-                .zip(&defaults)
-                .map(|(column, defaults)| match defaults[row] {
-                    true => Ok(None),
-                    false => Ok(Some(array_value_to_string(column, row)?)),
-                })
+                .zip(&nulls)
+                .map(
+                    |(column, nulls)| match nulls.as_ref().is_some_and(|x| x.is_null(row)) {
+                        true => Ok(None),
+                        false => Ok(Some(array_value_to_string(column, row)?)),
+                    },
+                )
                 .collect::<Result<Vec<_>>>()?;
             let cells = data
                 .iter()
@@ -1372,7 +1351,7 @@ async fn partition_directories(values: ArrayRef) -> Result<Vec<String>> {
 }
 
 #[tokio::test]
-async fn test_partition_directory_name_escapes_the_column_name() -> Result<()> {
+async fn test_partition_directory_name_has_the_column_name() -> Result<()> {
     let name = "k \u{e9}#=";
     let schema = Arc::new(Schema::new(vec![
         Field::new(name, DataType::Utf8, true),
@@ -1386,10 +1365,14 @@ async fn test_partition_directory_name_escapes_the_column_name() -> Result<()> {
     run_task(task, &schema, vec![batch]).await?;
     let actual = read_directories(store.as_ref()).await?;
     let directories: Vec<_> = actual.into_keys().collect();
-    assert_eq!(directories, vec!["table/k \u{e9}%23%3D=a%3Ab"]);
+    assert_eq!(directories, vec!["table/k %C3%A9%23==a:b"]);
     Ok(())
 }
 
+/// The directories have the names that the file sink of DataFusion gives them
+/// for the files of the other formats: the name of the column and the value
+/// are a part of a path of the object store, which escapes the characters
+/// that are not valid in a path and the characters outside ASCII.
 #[tokio::test]
 async fn test_partition_directory_names() -> Result<()> {
     let strings = StringArray::from(vec![
@@ -1407,27 +1390,29 @@ async fn test_partition_directory_names() -> Result<()> {
         Some("\u{0}\u{1}\t\n\u{1f}\u{7f}"),
         Some("a"),
     ]);
-    // The row without a value and the row with the empty string
-    // are in the default partition. The names are the names that Spark writes
-    // (`ExternalCatalogUtils.escapePathName`): characters outside ASCII are written
-    // as they are, so that Spark does not read each of their bytes as a character.
+    // The row without a value is in the default partition,
+    // and the row with the empty string is in a directory with an empty value.
     let expected = vec![
+        "table/p=",
         "table/p=%00%01%09%0A%1F%7F",
+        "table/p=%3Cy%3E%7C%60%7E%7D",
+        "table/p=%E6%97%A5%E6%9C%AC",
         "table/p=50%25",
-        "table/p=<y>|`~}",
         "table/p=__HIVE_DEFAULT_PARTITION__",
         "table/p=a",
         "table/p=a%2Fb",
-        "table/p=h\u{e9}llo",
-        "table/p=it%27s%3A %22%7Ba}%5Bb%5D%5Ec%5Cd%22%23%3F%2A",
+        "table/p=h%C3%A9llo",
+        "table/p=it's: %22%7Ba%7D%5Bb%5D%5Ec%5Cd%22%23%3F%2A",
         "table/p=sp ace",
-        "table/p=x%3Dy",
-        "table/p=\u{65e5}\u{672c}",
+        "table/p=x=y",
     ];
     for data_type in [
         DataType::Utf8,
         DataType::LargeUtf8,
         DataType::Utf8View,
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::BinaryView,
         DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
     ] {
         let directories = partition_directories(cast(&strings, &data_type)?).await?;
@@ -1445,24 +1430,61 @@ async fn test_partition_directory_names() -> Result<()> {
     );
 
     let integers = Int64Array::from(vec![Some(1), None, Some(0), Some(-3), Some(100), Some(1)]);
-    for data_type in [
-        DataType::Int8,
-        DataType::Int16,
-        DataType::Int32,
-        DataType::Int64,
+    let names = |names: [&str; 4]| -> Vec<String> {
+        let mut names: Vec<_> = names.iter().map(|x| format!("table/p={x}")).collect();
+        names.push("table/p=__HIVE_DEFAULT_PARTITION__".to_string());
+        names
+    };
+    let plain = names(["-3", "0", "1", "100"]);
+    for (data_type, expected) in [
+        (DataType::Int8, plain.clone()),
+        (DataType::Int16, plain.clone()),
+        (DataType::Int32, plain.clone()),
+        (DataType::Int64, plain.clone()),
+        (
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64)),
+            plain.clone(),
+        ),
+        (
+            DataType::Decimal32(9, 2),
+            names(["-3.00", "0.00", "1.00", "100.00"]),
+        ),
+        (
+            DataType::Decimal64(18, 1),
+            names(["-3.0", "0.0", "1.0", "100.0"]),
+        ),
+        (
+            DataType::Decimal128(10, 2),
+            names(["-3.00", "0.00", "1.00", "100.00"]),
+        ),
+        (DataType::Decimal256(40, 0), plain.clone()),
+        (
+            DataType::Timestamp(TimeUnit::Second, None),
+            names([
+                "1969-12-31T23:59:57",
+                "1970-01-01T00:00:00",
+                "1970-01-01T00:00:01",
+                "1970-01-01T00:01:40",
+            ]),
+        ),
+        (
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            names([
+                "1969-12-31T23:59:59.999997Z",
+                "1970-01-01T00:00:00.000001Z",
+                "1970-01-01T00:00:00.000100Z",
+                "1970-01-01T00:00:00Z",
+            ]),
+        ),
+        // The values of a dictionary are written as their cast to a string,
+        // also the floating-point values.
+        (
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64)),
+            names(["-3.0", "0.0", "1.0", "100.0"]),
+        ),
     ] {
         let directories = partition_directories(cast(&integers, &data_type)?).await?;
-        assert_eq!(
-            directories,
-            vec![
-                "table/p=-3",
-                "table/p=0",
-                "table/p=1",
-                "table/p=100",
-                "table/p=__HIVE_DEFAULT_PARTITION__"
-            ],
-            "{data_type}"
-        );
+        assert_eq!(directories, expected, "{data_type}");
     }
     let integers = Int64Array::from(vec![Some(1), None, Some(0), Some(100), Some(1)]);
     for data_type in [
@@ -1533,6 +1555,55 @@ async fn test_partition_directory_names() -> Result<()> {
             "table/p=__HIVE_DEFAULT_PARTITION__"
         ]
     );
+    assert_eq!(
+        partition_directories(new_null_array(&DataType::Null, 3)).await?,
+        vec!["table/p=__HIVE_DEFAULT_PARTITION__"]
+    );
+    Ok(())
+}
+
+/// Values that differ and that have the same name are written to one directory.
+#[tokio::test]
+async fn test_partition_values_with_the_same_directory_name() -> Result<()> {
+    let name = |directory: &str| format!("table/p={directory}");
+    for (values, expected) in [
+        (
+            Arc::new(StringArray::from(vec![
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                Some("a"),
+                None,
+            ])) as ArrayRef,
+            vec![(name("__HIVE_DEFAULT_PARTITION__"), 2), (name("a"), 1)],
+        ),
+        (
+            Arc::new(Float64Array::from(vec![f64::NAN, 1.0, -f64::NAN])) as ArrayRef,
+            vec![(name("1"), 1), (name("NaN"), 2)],
+        ),
+        (
+            cast(
+                &Int64Array::from(vec![0, 86_400_000, 1, 86_399_999]),
+                &DataType::Date64,
+            )?,
+            vec![(name("1970-01-01"), 3), (name("1970-01-02"), 1)],
+        ),
+    ] {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", values.data_type().clone(), true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let v: ArrayRef = Arc::new(Int64Array::from_iter_values(0..values.len() as i64));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values, v])?;
+        // The rows are written from one batch and from a batch for each row.
+        let rows: Vec<_> = (0..batch.num_rows()).map(|i| batch.slice(i, 1)).collect();
+        for batches in [vec![batch.clone()], rows] {
+            let actual: Vec<_> = write_partitioned(&schema, &batches)
+                .await?
+                .into_iter()
+                .map(|(directory, rows)| (directory, rows.len()))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
     Ok(())
 }
 
@@ -1544,18 +1615,22 @@ fn with_null_rows(array: &ArrayRef, null_rows: impl Fn(usize) -> bool) -> Result
     Ok(make_array(data))
 }
 
-/// Returns an array with the default value of the type, which names the directory
-/// of the rows without a value.
+/// Returns an array with the default value of the type, which is a value
+/// that an array can have in a row without a value.
 fn default_partition_value(data_type: &DataType) -> Result<ArrayRef> {
     let value: ArrayRef = match data_type {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Dictionary(_, _) => {
-            Arc::new(StringArray::from(vec![""]))
-        }
+        DataType::Dictionary(_, values) => default_partition_value(values)?,
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => Arc::new(StringArray::from(vec![""])),
         DataType::Boolean => Arc::new(BooleanArray::from(vec![false])),
         DataType::Float16 | DataType::Float32 | DataType::Float64 => {
             Arc::new(Float64Array::from(vec![0.0]))
         }
-        DataType::Date32 => Arc::new(Int32Array::from(vec![0])),
+        DataType::Date32 | DataType::Time32(_) => Arc::new(Int32Array::from(vec![0])),
         _ => Arc::new(Int64Array::from(vec![0])),
     };
     Ok(cast(&value, data_type)?)
@@ -1598,6 +1673,9 @@ fn partition_value_cases() -> Result<Vec<(String, ArrayRef)>> {
         DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
         DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
         DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Utf8)),
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::BinaryView,
     ] {
         add(&data_type.to_string(), cast(&strings, &data_type)?);
     }
@@ -1615,6 +1693,17 @@ fn partition_value_cases() -> Result<Vec<(String, ArrayRef)>> {
         DataType::Int16,
         DataType::Int32,
         DataType::Int64,
+        DataType::Decimal32(9, 2),
+        DataType::Decimal64(18, 1),
+        DataType::Decimal128(10, 2),
+        DataType::Decimal256(40, 0),
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Millisecond, Some("+08:00".into())),
+        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        DataType::Duration(TimeUnit::Millisecond),
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64)),
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64)),
     ] {
         add(&data_type.to_string(), cast(&integers, &data_type)?);
     }
@@ -1626,9 +1715,15 @@ fn partition_value_cases() -> Result<Vec<(String, ArrayRef)>> {
         DataType::UInt16,
         DataType::UInt32,
         DataType::UInt64,
+        DataType::Time64(TimeUnit::Microsecond),
     ] {
         add(&data_type.to_string(), cast(&integers, &data_type)?);
     }
+    let seconds: ArrayRef = Arc::new(Int32Array::from(vec![1, 0, 3, 100, 1, 255, 0, 3, 1, 100]));
+    add(
+        "Time32(s)",
+        cast(&seconds, &DataType::Time32(TimeUnit::Second))?,
+    );
     let floats: ArrayRef = Arc::new(Float64Array::from(vec![
         0.5,
         1.0,
@@ -1786,7 +1881,7 @@ async fn test_partition_rows_are_in_the_directory_of_their_value() -> Result<()>
                 "{message}"
             );
             // A row with the default value of the type is written to the directory
-            // of that value, which is the default partition only for the empty string.
+            // of that value, which is not the default partition.
             check_rows_by_key(&write_partitioned(&schema, &filled).await?, &filled, &["p"])?;
             let default_rows = expected
                 .get("table/p=__HIVE_DEFAULT_PARTITION__")
@@ -1859,22 +1954,33 @@ async fn test_partition_rows_are_in_the_directory_of_their_values_of_several_col
 #[tokio::test]
 async fn test_partition_column_type_not_supported() -> Result<()> {
     let integers = Int64Array::from(vec![Some(1), None]);
+    let entries = Field::new(
+        "entries",
+        DataType::Struct(
+            vec![
+                Field::new("key", DataType::Int64, false),
+                Field::new("value", DataType::Int64, true),
+            ]
+            .into(),
+        ),
+        false,
+    );
     for data_type in [
-        DataType::Decimal128(10, 2),
-        DataType::Timestamp(TimeUnit::Microsecond, None),
-        DataType::Binary,
+        DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into()),
+        DataType::Map(Arc::new(entries), false),
+        DataType::FixedSizeBinary(2),
+        DataType::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(DataType::FixedSizeBinary(2)),
+        ),
     ] {
-        let values = match &data_type {
-            DataType::Binary => Arc::new(BinaryArray::from(vec![Some(&b"a"[..]), None])),
-            _ => cast(&integers, &data_type)?,
-        };
         let schema = Arc::new(Schema::new(vec![
             Field::new("p", data_type.clone(), true),
             Field::new("v", DataType::Int64, true),
         ]));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
-            vec![values, Arc::new(integers.clone())],
+            vec![new_null_array(&data_type, 2), Arc::new(integers.clone())],
         )?;
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let task = partition_task(Arc::clone(&store), 0, &["p"]);
@@ -1885,7 +1991,7 @@ async fn test_partition_column_type_not_supported() -> Result<()> {
         };
         assert!(
             actual.to_string().contains(&format!(
-                "it is not yet supported to write to hive partitions with datatype {data_type}"
+                "Parquet write does not support the data type {data_type} of partition column p"
             )),
             "{actual}"
         );
@@ -2035,7 +2141,7 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
             }
             _ => (data_type.clone(), Arc::clone(&values)),
         };
-        let is_default = default_partition_rows(&values)?;
+        let nulls = values.logical_nulls();
         let schema = Arc::new(Schema::new(vec![
             Field::new("p", data_type.clone(), true),
             Field::new("v", DataType::Int64, true),
@@ -2072,7 +2178,7 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
         }
         let expected: BTreeMap<_, _> = (0..batch.num_rows())
             .map(|i| {
-                let value = match is_default[i] {
+                let value = match nulls.as_ref().is_some_and(|x| x.is_null(i)) {
                     true => ScalarValue::try_new_null(&read_type)?,
                     false => ScalarValue::try_from_array(&values_read, i)?,
                 };
@@ -2085,7 +2191,7 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_partition_null_and_empty_string_are_in_default_partition() -> Result<()> {
+async fn test_partition_null_is_in_default_partition() -> Result<()> {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let schema = Arc::new(Schema::new(vec![
         Field::new("p", DataType::Int32, true),
@@ -2124,20 +2230,18 @@ async fn test_partition_null_and_empty_string_are_in_default_partition() -> Resu
         values.sort();
         rows.push((file, values));
     }
-    // The rows without a value are not in the directory of the value 0, and the rows
-    // without a value and with the empty string are in the same file.
+    // The rows without a value are not in the directory of the value 0
+    // or in the directory of the empty string.
     let default = "__HIVE_DEFAULT_PARTITION__";
     let name = format!("part-00000-{WRITE_ID}.c000.parquet");
     assert_eq!(
         rows,
         vec![
-            (format!("table/p=0/q={default}/{name}"), vec![5, 5]),
+            (format!("table/p=0/q=/{name}"), vec![5, 5]),
             (format!("table/p=0/q=a/{name}"), vec![0, 0]),
             (format!("table/p=1/q={default}/{name}"), vec![2, 2]),
-            (
-                format!("table/p={default}/q={default}/{name}"),
-                vec![1, 1, 3, 3]
-            ),
+            (format!("table/p={default}/q=/{name}"), vec![1, 1]),
+            (format!("table/p={default}/q={default}/{name}"), vec![3, 3]),
             (format!("table/p={default}/q=a/{name}"), vec![4, 4]),
         ]
     );
@@ -2371,8 +2475,8 @@ async fn test_partition_clustered_input_is_not_sorted() -> Result<()> {
 
 #[tokio::test]
 async fn test_partition_clustered_input_with_repeated_key() -> Result<()> {
-    // The empty string and the missing value have the same directory, and other
-    // values are between them in the order of the input.
+    // The name of the default partition as a value and the missing value have
+    // the same directory, and other values are between them in the order of the input.
     let schema = Arc::new(Schema::new(vec![
         Field::new("p", DataType::Utf8, true),
         Field::new("v", DataType::Int64, true),
@@ -2381,7 +2485,7 @@ async fn test_partition_clustered_input_with_repeated_key() -> Result<()> {
         Arc::clone(&schema),
         vec![
             Arc::new(StringArray::from(vec![
-                Some(""),
+                Some("__HIVE_DEFAULT_PARTITION__"),
                 Some("a"),
                 Some("a"),
                 Some("b"),

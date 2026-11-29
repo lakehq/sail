@@ -212,6 +212,41 @@ def test_parquet_partitioned_write_with_more_keys_than_open_files(spark, tmp_pat
         assert ids == sorted(ids)
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "CAST(id % 5 AS INT)",
+        "concat('k', CAST(id % 5 AS STRING))",
+        "date_add(DATE'2020-01-01', CAST(id % 5 AS INT))",
+        "CAST(id % 5 AS DECIMAL(8, 2))",
+        "timestamp_seconds(1600000000 + (id % 5) * 86400)",
+        "CAST(concat('k', CAST(id % 5 AS STRING)) AS BINARY)",
+        "CAST(id % 5 AS DOUBLE) / 2",
+        "id % 2 = 0",
+    ],
+    ids=["int", "string", "date", "decimal", "timestamp", "binary", "double", "boolean"],
+)
+def test_parquet_partitioned_write_keeps_sort(spark, tmp_path, key):
+    # The rows of each file are in the order of the sort of the query,
+    # whichever data type the partition column has.
+    df = spark.range(0, 20_000, 1, 4).selectExpr("id", f"{key} AS p", "(id * 7919) % 10007 AS v")
+    for name, data in [
+        ("within_partitions", df.sortWithinPartitions("p", "v")),
+        ("total", df.orderBy("p", "v")),
+        ("one_partition", df.coalesce(1).sortWithinPartitions("p", "v")),
+    ]:
+        path = tmp_path / name
+        data.write.partitionBy("p").parquet(str(path))
+        files = data_files(path)
+        assert files, name
+        rows = 0
+        for file in files:
+            values = pq.ParquetFile(path / file).read(columns=["v"]).column("v").to_pylist()
+            assert values == sorted(values), (name, file)
+            rows += len(values)
+        assert rows == 20_000, name  # noqa: PLR2004
+
+
 def test_parquet_empty_write(spark, tmp_path):
     path = tmp_path / "empty"
     spark.createDataFrame([], schema="id LONG, value STRING").write.parquet(str(path))

@@ -568,6 +568,7 @@ pub fn can_be_evaluated_for_partition_pruning(
 mod tests {
     use std::collections::HashMap;
 
+    use datafusion::datasource::listing::helpers::pruned_partition_list;
     use datafusion::prelude::SessionContext;
     use datafusion_common::internal_datafusion_err;
     use object_store::PutPayload;
@@ -575,7 +576,6 @@ mod tests {
     use sail_cache::scope::scoped_listing_url;
 
     use super::*;
-    use crate::listing::default_partition::pruned_partition_list;
 
     #[test]
     fn test_partition_pruning_function_volatility() {

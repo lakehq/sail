@@ -8,9 +8,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Field, Metadata};
+use datafusion::arrow::datatypes::{DataType, Metadata};
 use datafusion::catalog::Session;
-use datafusion::datasource::listing::helpers::filter_partitioned_file;
+use datafusion::datasource::listing::helpers::{filter_partitioned_file, pruned_partition_list};
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
 use datafusion::execution::cache::cache_manager::CachedFileMetadata;
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
@@ -19,7 +19,7 @@ use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{Expr, LogicalPlan, ScalarUDF, TableScan, UserDefinedLogicalNode};
-use datafusion::physical_expr::expressions::{Column, Literal, cast};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     Partitioning, PhysicalExpr, ScalarFunctionExpr, create_lex_ordering,
 };
@@ -28,9 +28,8 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
-use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
 use datafusion_common::stats::Precision;
-use datafusion_common::{DFSchema, ScalarValue, Statistics, internal_err, plan_err};
+use datafusion_common::{DFSchema, Statistics, internal_err, plan_err};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
     FileScanConfig, output_range_partitioning_from_split_points,
@@ -47,10 +46,9 @@ use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_physical_plan::barrier::BarrierExec;
 use uuid::Uuid;
 
-use crate::listing::default_partition::{pruned_partition_list, with_statistics};
 use crate::listing::delete::FileDeleteExec;
 use crate::listing::partition::qualified_partition_path;
-use crate::listing::partition_write::{HivePartitionFloat, HivePartitionWriteExec};
+use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::table::ListingTableSource;
@@ -261,54 +259,29 @@ async fn plan_file_write(
         .iter()
         .map(|field| (field.column.clone(), DataType::Null))
         .collect::<Vec<_>>();
-    // The values that the format formats itself are left as they are,
-    // so that the ordering of the input by these columns is kept.
-    let formats_partition_values = format.formats_partition_values();
-    let is_formatted_here = |field: &Field| {
-        table_partition_cols
-            .iter()
-            .any(|(name, _)| name == field.name())
-            && !formats_partition_values.is_some_and(|formats| formats(field.data_type()))
-    };
-    let schema = physical_input.schema();
-    let physical_input = if !schema.fields().iter().any(|field| is_formatted_here(field)) {
+    // The file sink of DataFusion takes the values of the partition columns
+    // as the strings that it writes in the names of the partition directories.
+    let names_partition_directories = format.names_partition_directories();
+    let physical_input = if table_partition_cols.is_empty() || names_partition_directories {
         physical_input
     } else {
+        let schema = physical_input.schema();
         let exprs = schema
             .fields()
             .iter()
             .enumerate()
             .map(|(index, field)| {
                 let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-                let column = if is_formatted_here(field) {
-                    let value: Arc<dyn PhysicalExpr> = match field.data_type() {
-                        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-                            Arc::new(ScalarFunctionExpr::try_new(
-                                Arc::new(ScalarUDF::from(HivePartitionFloat::default())),
-                                vec![column],
-                                &schema,
-                                Arc::clone(session.config().options()),
-                            )?)
-                        }
-                        DataType::Date64 => cast(
-                            cast(column, &schema, DataType::Date32)?,
-                            &schema,
-                            DataType::Utf8,
-                        )?,
-                        _ => cast(column, &schema, DataType::Utf8)?,
-                    };
-                    if field.is_nullable() {
-                        let null_marker =
-                            Arc::new(Literal::new(ScalarValue::from(HIVE_DEFAULT_PARTITION_NAME)));
-                        Arc::new(ScalarFunctionExpr::try_new(
-                            datafusion::functions::core::coalesce(),
-                            vec![value, null_marker],
-                            &schema,
-                            Arc::clone(session.config().options()),
-                        )?) as Arc<dyn PhysicalExpr>
-                    } else {
-                        value
-                    }
+                let column = if table_partition_cols
+                    .iter()
+                    .any(|(name, _)| name == field.name())
+                {
+                    Arc::new(ScalarFunctionExpr::try_new(
+                        Arc::new(ScalarUDF::from(HivePartitionValue::default())),
+                        vec![column],
+                        &schema,
+                        Arc::clone(session.config().options()),
+                    )?)
                 } else {
                     column
                 };
@@ -343,12 +316,11 @@ async fn plan_file_write(
             },
         )
         .await?;
-    let plan: Arc<dyn ExecutionPlan> =
-        if partition_by.is_empty() || formats_partition_values.is_some() {
-            plan
-        } else {
-            Arc::new(HivePartitionWriteExec::new(plan))
-        };
+    let plan: Arc<dyn ExecutionPlan> = if partition_by.is_empty() || names_partition_directories {
+        plan
+    } else {
+        Arc::new(HivePartitionWriteExec::new(plan))
+    };
     if *overwrite && !format.replaces_existing_files() {
         let delete = Arc::new(FileDeleteExec::new(
             object_store_url,
@@ -583,7 +555,9 @@ async fn list_files_for_scan<'a>(
                     None,
                 )
             };
-            Ok(with_statistics(part_file, statistics).with_ordering(ordering))
+            Ok(part_file
+                .with_statistics(statistics)
+                .with_ordering(ordering))
         })
         .boxed()
         .buffer_unordered(meta_fetch_concurrency);
