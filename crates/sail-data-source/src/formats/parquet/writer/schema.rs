@@ -6,19 +6,20 @@ use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, Schema, Schema
 use datafusion_common::{Result, not_impl_err};
 use sail_common_datafusion::data_type::map_dictionaries;
 
-/// Returns the schema that the files record for data of the schema, which has
-/// dictionary keys of 32 bits in place of the dictionary keys of 8 and 16 bits.
+/// Returns the schema that the files record for data of the schema.
 ///
-/// A reader that takes the data types from the Arrow schema in a file creates
-/// one dictionary for the rows that it reads together, which can be all rows
+/// A file records a dictionary only for strings and binary values, with keys
+/// of at least 32 bits, and the type of the values in place of every other
+/// dictionary. Readers that take the data types from the Arrow schema in a
+/// file create dictionaries only from the byte arrays of Parquet, and create
+/// one dictionary for the rows that they read together, which can be all rows
 /// of a row group. These rows can come from batches with dictionaries of
-/// their own, and can have more values together than narrow keys can refer to,
-/// so that the file could not be read with the data types of its rows.
-/// The columns of the Parquet schema do not depend on the type of the keys,
+/// their own, and can have more values together than narrow keys can refer to.
+/// The columns of the Parquet schema do not depend on the dictionaries,
 /// and the rows are written with the keys that they have.
 pub(super) fn file_schema(schema: &SchemaRef) -> SchemaRef {
     let fields = schema.fields().iter().map(|field| {
-        let data_type = map_dictionaries(field.data_type(), &with_wide_keys);
+        let data_type = map_dictionaries(field.data_type(), &recorded_dictionary);
         field.as_ref().clone().with_data_type(data_type)
     });
     Arc::new(Schema::new_with_metadata(
@@ -27,9 +28,20 @@ pub(super) fn file_schema(schema: &SchemaRef) -> SchemaRef {
     ))
 }
 
-/// Returns the data type of a dictionary that has the values, and keys of
-/// 32 bits if the keys are narrower.
-fn with_wide_keys(keys: &DataType, values: DataType) -> DataType {
+/// Returns the data type that a file records for a dictionary of the values.
+fn recorded_dictionary(keys: &DataType, values: DataType) -> DataType {
+    let byte_array = matches!(
+        values,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    );
+    if !byte_array {
+        return values;
+    }
     let keys = match keys {
         DataType::Int8 | DataType::Int16 => DataType::Int32,
         DataType::UInt8 | DataType::UInt16 => DataType::UInt32,

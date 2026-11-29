@@ -7147,68 +7147,36 @@ fn dictionary_batches(
         .collect()
 }
 
-/// The data type with keys of 32 bits in place of the narrower keys of dictionaries.
-fn with_wide_keys(data_type: &DataType) -> DataType {
+/// The data type that a file records for the data type: a dictionary with keys of
+/// at least 32 bits for strings and binary values, and the type of the values in
+/// place of every other dictionary.
+fn recorded_type(data_type: &DataType) -> DataType {
     map_dictionaries(data_type, &|keys, values| {
         let keys = match keys {
             DataType::Int8 | DataType::Int16 => DataType::Int32,
             DataType::UInt8 | DataType::UInt16 => DataType::UInt32,
             keys => keys.clone(),
         };
-        DataType::Dictionary(Box::new(keys), Box::new(values))
+        match values {
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView => DataType::Dictionary(Box::new(keys), Box::new(values)),
+            values => values,
+        }
     })
 }
 
-/// Returns whether the Arrow reader of the `parquet` crate in version 60.2.0
-/// reads a column that a file records as a dictionary of values of the data type.
-/// It fails for the other data types, and panics for boolean values, also for
-/// the files of the Arrow writer.
-fn arrow_reader_creates_dictionaries(values: &DataType) -> bool {
-    !matches!(
-        values,
-        DataType::Boolean
-            | DataType::Float16
-            | DataType::Interval(_)
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _)
-    )
-}
-
-#[test]
-fn test_arrow_reader_creates_dictionaries_of_most_types() -> Result<()> {
-    for values in dictionary_value_types() {
-        let column = dictionary_of(
-            &DataType::Int32,
-            &dictionary_values(&values, 0..100)?,
-            220,
-            true,
-        )?;
-        let batch = batch_of_columns(vec![("c", column)])?;
-        let mut writer = ArrowWriter::try_new(vec![], batch.schema(), None)?;
-        writer.write(&batch)?;
-        let data = Bytes::from(writer.into_inner()?);
-        let rows = std::panic::catch_unwind(|| read_parquet(data));
-        match rows {
-            Ok(Ok((_, rows))) => {
-                assert!(arrow_reader_creates_dictionaries(&values), "{values}");
-                assert_eq!(rows.columns(), batch.columns(), "{values}");
-            }
-            _ => assert!(!arrow_reader_creates_dictionaries(&values), "{values}"),
-        }
-    }
-    Ok(())
-}
-
-/// Reads the columns of a file that has rows of the schema, in which the values
-/// of dictionaries have the data type, and returns them with the values of
-/// dictionaries in place of the dictionaries.
+/// Reads the columns of a file that has rows of the schema, and returns them
+/// with the values of dictionaries in place of the dictionaries.
 ///
-/// The file must record the data types of the schema with dictionary keys that
-/// can refer to the values of all rows, and its Parquet schema must be the one
-/// that the Arrow writer creates for the schema. The file is read with the data
-/// types that it records, if the Arrow reader creates dictionaries of the values,
-/// and with the values in place of dictionaries.
-fn read_file_values(data: Bytes, schema: &Schema, values: &DataType) -> Result<Vec<ArrayRef>> {
+/// The file must record the data types that files record for the schema, and
+/// its Parquet schema must be the one that the Arrow writer creates for the
+/// schema. The file is read with the data types that it records, and with the
+/// values in place of dictionaries.
+fn read_file_values(data: Bytes, schema: &Schema) -> Result<Vec<ArrayRef>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone())?;
     let reference = ArrowWriter::try_new(vec![], Arc::new(schema.clone()), None)?;
     let reference = Bytes::from(reference.into_inner()?);
@@ -7219,11 +7187,8 @@ fn read_file_values(data: Bytes, schema: &Schema, values: &DataType) -> Result<V
         "{schema}"
     );
     for (actual, expected) in builder.schema().fields().iter().zip(schema.fields()) {
-        // The Arrow reader does not create dictionaries of dictionaries and of lists.
-        if !expected.name().starts_with("dictionary_of") {
-            let expected = with_wide_keys(expected.data_type());
-            assert_eq!(actual.data_type(), &expected, "{schema}");
-        }
+        let expected = recorded_type(expected.data_type());
+        assert_eq!(actual.data_type(), &expected, "{schema}");
     }
     let plain: Vec<_> = schema
         .fields()
@@ -7234,12 +7199,10 @@ fn read_file_values(data: Bytes, schema: &Schema, values: &DataType) -> Result<V
         })
         .collect();
     let options = ArrowReaderOptions::new().with_schema(Arc::new(Schema::new(plain)));
-    let mut readers = vec![ParquetRecordBatchReaderBuilder::try_new_with_options(
-        data, options,
-    )?];
-    if arrow_reader_creates_dictionaries(values) {
-        readers.push(builder);
-    }
+    let readers = [
+        ParquetRecordBatchReaderBuilder::try_new_with_options(data, options)?,
+        builder,
+    ];
     let mut columns: Vec<Vec<ArrayRef>> = vec![];
     for reader in readers {
         let batches = reader.build()?.collect::<Result<Vec<_>, _>>()?;
@@ -7261,9 +7224,9 @@ fn read_file_values(data: Bytes, schema: &Schema, values: &DataType) -> Result<V
 
 /// Checks that the file has the rows of the batches with their values.
 /// See [`read_file_values`].
-fn check_file_has_values(data: Bytes, batches: &[RecordBatch], values: &DataType) -> Result<()> {
+fn check_file_has_values(data: Bytes, batches: &[RecordBatch]) -> Result<()> {
     let schema = batches[0].schema();
-    let actual = read_file_values(data, &schema, values)?;
+    let actual = read_file_values(data, &schema)?;
     for (i, (field, actual)) in schema.fields().iter().zip(&actual).enumerate() {
         let expected = batches
             .iter()
@@ -7304,7 +7267,7 @@ async fn test_dictionaries_of_all_types_are_written_with_their_values() -> Resul
                     run_task(task, &schema, batches.clone()).await?;
                     let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
                     assert!(data == expected, "{schema}, chunking {chunking}");
-                    check_file_has_values(data, &batches, &values)?;
+                    check_file_has_values(data, &batches)?;
                 }
             }
         }
@@ -7326,7 +7289,7 @@ async fn test_dictionaries_with_more_values_than_keys_of_16_bits_are_written() -
             let task = test_task(Arc::clone(&store), 0);
             run_task(task, &schema, batches.clone()).await?;
             let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
-            check_file_has_values(data, &batches, &values)?;
+            check_file_has_values(data, &batches)?;
         }
     }
     Ok(())
@@ -7371,7 +7334,7 @@ async fn test_values_of_dictionaries_are_written_to_dictionary_columns() -> Resu
             task.options.global.content_defined_chunking.enabled = chunking;
             run_task(task, &schema, rows.clone()).await?;
             let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
-            check_file_has_values(data, &batches, &values)?;
+            check_file_has_values(data, &batches)?;
         }
     }
     Ok(())
@@ -7502,8 +7465,7 @@ async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> R
                         .rsplit_once('/')
                         .ok_or_else(|| internal_datafusion_err!("invalid file path: {file}"))?;
                     let data = read_bytes(store.as_ref(), &file).await?;
-                    let columns =
-                        read_file_values(data, &schema.project(&files_columns)?, &values)?;
+                    let columns = read_file_values(data, &schema.project(&files_columns)?)?;
                     let rows = actual.entry(directory.to_string()).or_default();
                     rows.extend(row_lines(&columns)?);
                 }

@@ -47,7 +47,8 @@ _PLAIN_TYPES = {pa.string_view(): pa.string(), pa.binary_view(): pa.binary()}
 # cannot refer to the values of all dictionaries of the rows that share a file.
 _FILE_KEYS = {"int8": pa.int32(), "uint8": pa.uint32(), "int16": pa.int32(), "int32": pa.int32()}
 
-# The columns that PyArrow reads as dictionaries, which it does for strings and binary values only.
+# The columns that the files record as dictionaries, which are the strings and binary values.
+# The files record the type of the values for the other columns.
 _FILE_VALUES = {
     "string": pa.string(),
     "large_string": pa.string(),
@@ -113,14 +114,15 @@ _WRITES = {
 }
 
 # An exchange of rows between the workers of a cluster does not combine batches
-# that have dictionaries of their own, and does not create dictionaries of boolean values.
+# that have dictionaries of their own.
 _EXCHANGES_ROWS = os.environ.get("SAIL_MODE") in ("local-cluster", "kubernetes-cluster")
 
 
 def _read_files(path, key_type):
     """Reads each data file of the directory with PyArrow, and returns the rows of all files by their id.
 
-    Each file must record the type of the keys for its dictionaries.
+    Each file must record a dictionary with the type of the keys for strings and binary values,
+    and the type of the values for the other columns.
     """
     rows = {}
     for file in sorted(path.rglob("*.parquet")):
@@ -130,6 +132,11 @@ def _read_files(path, key_type):
             assert table.schema.field(name).type == dictionary
             assert table.schema.field(f"list_of_{name}").type == pa.list_(dictionary)
             assert table.schema.field(f"struct_of_{name}").type == pa.struct([("x", dictionary)])
+        for name in _VALUES.keys() - _FILE_VALUES.keys():
+            value_type = _VALUES[name](range(1)).type
+            assert table.schema.field(name).type == value_type
+            assert table.schema.field(f"list_of_{name}").type == pa.list_(value_type)
+            assert table.schema.field(f"struct_of_{name}").type == pa.struct([("x", value_type)])
         file_rows = table.to_pylist()
         if file.parent != path:
             value = int(file.parent.name.removeprefix("p="))
@@ -140,12 +147,8 @@ def _read_files(path, key_type):
 
 
 def _checksums(df):
-    """The number of rows and a checksum of the values of each column that Sail reads from Parquet files.
-
-    The Arrow reader of Sail does not read dictionaries of boolean values.
-    """
-    names = [name for name in _VALUES if name != "boolean"]
-    columns = [f"{prefix}{name}" for name in names for prefix in ("", "list_of_", "struct_of_")]
+    """The number of rows and a checksum of the values of each column that Sail reads from Parquet files."""
+    columns = [f"{prefix}{name}" for name in _VALUES for prefix in ("", "list_of_", "struct_of_")]
     return df.selectExpr("count(*)", *[f"sum(xxhash64(id, `{x}`))" for x in columns]).collect()[0]
 
 
@@ -157,4 +160,10 @@ def test_parquet_dictionary_columns_are_read_back(spark, dictionary_input, tmp_p
     path = tmp_path / "table"
     _WRITES[write](spark.read.format("arrow").load(str(source))).parquet(str(path))
     assert _read_files(path, key_type) == expected
-    assert _checksums(spark.read.parquet(str(path))) == _checksums(spark.read.parquet(str(plain)))
+    actual, reference = spark.read.parquet(str(path)), spark.read.parquet(str(plain))
+    # The type of the partition column is not compared, since it comes from the names of the directories.
+    actual_types, reference_types = (
+        {x.name: x.dataType for x in df.schema if x.name != "p"} for df in (actual, reference)
+    )
+    assert actual_types == reference_types
+    assert _checksums(actual) == _checksums(reference)
