@@ -138,10 +138,10 @@ mod tests {
 
     use datafusion::arrow::array::{RecordBatch, TimestampNanosecondArray, TimestampSecondArray};
     use datafusion::arrow::datatypes::Field;
-    use datafusion_common::{DFSchema, ScalarValue};
+    use datafusion_common::DFSchema;
+    use datafusion_expr::col;
     use datafusion_expr::execution_props::ExecutionProps;
     use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-    use datafusion_expr::{ColumnarValue, col};
     use datafusion_physical_expr::create_physical_expr;
 
     use super::*;
@@ -317,16 +317,8 @@ mod tests {
         to: &str,
         output_timezone: Option<Arc<str>>,
     ) -> std::result::Result<ArrayRef, String> {
-        let len = array.len();
-        let args = [
-            ColumnarValue::Scalar(ScalarValue::from(from)),
-            ColumnarValue::Scalar(ScalarValue::from(to)),
-            ColumnarValue::Array(array),
-        ];
-        ConvertTz::cast(false)
-            .with_output_timezone(output_timezone)
-            .invoke_cast(&args)
-            .and_then(|value| value.into_array(len))
+        let convert = ScalarUDF::from(ConvertTz::cast(false).with_output_timezone(output_timezone));
+        evaluate(convert.call(vec![lit(from), lit(to), col("ts")]), array)
             .map_err(|e| e.to_string())
     }
 

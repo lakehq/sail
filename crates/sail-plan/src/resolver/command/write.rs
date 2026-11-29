@@ -35,6 +35,7 @@ use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::parse_absolute_directory_url;
 use sail_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz, session_wall_clock,
@@ -2037,7 +2038,7 @@ impl PlanResolver<'_> {
                 items.iter().rev()
             })
             .find(|(key, _)| keys.iter().any(|k| key.eq_ignore_ascii_case(k)))
-            .is_some_and(|(_, value)| matches!(value.to_ascii_lowercase().as_str(), "true" | "1"))
+            .is_some_and(|(key, value)| parse_bool(key, value).is_ok_and(|value| value))
     }
 
     fn has_truthy_option(options: &[OptionLayer], keys: &[&str]) -> bool {

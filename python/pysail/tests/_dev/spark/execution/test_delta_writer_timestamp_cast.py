@@ -21,9 +21,26 @@ def remote():
         yield server.remote
 
 
-def check_timestamp_ntz_append(spark, path, wall_clock, micros):
+@pytest.mark.parametrize(
+    ("session_timezone", "wall_clock", "micros"),
+    [
+        # Like Spark's cast, a wall clock that occurs twice is the first instant (PDT), and a wall
+        # clock that does not occur moves forward by the length of the gap.
+        ("America/Los_Angeles", "2024-11-03 01:30:00", 1730622600000000),
+        ("America/Los_Angeles", "2024-03-10 02:30:00", 1710066600000000),
+        ("+05:30:15", "2024-01-01 09:00:00", 1704079785000000),
+        # The ends of the range of dates that Chrono represents.
+        ("+05:00", "-262143-01-01 00:00:00", -8334601246800000000),
+        ("America/Los_Angeles", "+262142-12-31 23:59:59", 8210266905599000000),
+    ],
+    indirect=["session_timezone"],
+    ids=["repeated-hour", "skipped-hour", "offset-with-seconds", "first-chrono-date", "last-chrono-date"],
+)
+def test_delta_append_casts_timestamp_ntz_as_spark_casts(spark, tmp_path, session_timezone, wall_clock, micros):
     """Appends the TIMESTAMP_NTZ value `wall_clock` to a TIMESTAMP column and checks that it is written as
     the instant `micros`, which is Spark's cast of the value in the session time zone."""
+    _ = session_timezone
+    path = tmp_path / "table"
     spark.sql(
         f"CREATE TABLE ntz_cast (id INT, ts TIMESTAMP) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
     )
@@ -38,39 +55,6 @@ def check_timestamp_ntz_append(spark, path, wall_clock, micros):
         assert spark.sql(f"SELECT id FROM ntz_cast WHERE ts = {cast}").count() == 2  # noqa: S608
     finally:
         spark.sql("DROP TABLE IF EXISTS ntz_cast").collect()
-
-
-@pytest.mark.parametrize(
-    ("session_timezone", "wall_clock", "micros"),
-    [
-        # Like Spark's cast, a wall clock that occurs twice is the first instant (PDT), and a wall
-        # clock that does not occur moves forward by the length of the gap.
-        ("America/Los_Angeles", "2024-11-03 01:30:00", 1730622600000000),
-        ("America/Los_Angeles", "2024-03-10 02:30:00", 1710066600000000),
-        ("+05:30:15", "2024-01-01 09:00:00", 1704079785000000),
-    ],
-    indirect=["session_timezone"],
-    ids=["repeated-hour", "skipped-hour", "offset-with-seconds"],
-)
-def test_delta_append_casts_timestamp_ntz_as_spark_casts(spark, tmp_path, session_timezone, wall_clock, micros):
-    _ = session_timezone
-    check_timestamp_ntz_append(spark, tmp_path / "table", wall_clock, micros)
-
-
-@pytest.mark.parametrize(
-    ("session_timezone", "wall_clock", "micros"),
-    [
-        ("+05:00", "-262143-01-01 00:00:00", -8334601246800000000),
-        ("America/Los_Angeles", "+262142-12-31 23:59:59", 8210266905599000000),
-    ],
-    indirect=["session_timezone"],
-    ids=["first-chrono-date", "last-chrono-date"],
-)
-def test_delta_append_casts_timestamp_ntz_at_the_ends_of_chrono_range(
-    spark, tmp_path, session_timezone, wall_clock, micros
-):
-    _ = session_timezone
-    check_timestamp_ntz_append(spark, tmp_path / "table", wall_clock, micros)
 
 
 @pytest.mark.parametrize(
