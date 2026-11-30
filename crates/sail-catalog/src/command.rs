@@ -60,6 +60,9 @@ pub enum CatalogCommand {
     SetCurrentDatabase {
         database: Vec<String>,
     },
+    SetCurrentNamespace {
+        name: Vec<String>,
+    },
     CreateDatabase {
         database: Vec<String>,
         options: CreateDatabaseOptions,
@@ -211,6 +214,7 @@ impl CatalogCommand {
             CatalogCommand::ListCatalogs { .. } => "ListCatalogs",
             CatalogCommand::CurrentDatabase => "CurrentDatabase",
             CatalogCommand::SetCurrentDatabase { .. } => "SetCurrentDatabase",
+            CatalogCommand::SetCurrentNamespace { .. } => "SetCurrentNamespace",
             CatalogCommand::CreateDatabase { .. } => "CreateDatabase",
             CatalogCommand::DatabaseExists { .. } => "DatabaseExists",
             CatalogCommand::GetDatabase { .. } => "GetDatabase",
@@ -275,6 +279,7 @@ impl CatalogCommand {
             }
             CatalogCommand::SetCurrentCatalog { .. }
             | CatalogCommand::SetCurrentDatabase { .. }
+            | CatalogCommand::SetCurrentNamespace { .. }
             | CatalogCommand::RegisterFunction { .. }
             | CatalogCommand::RegisterTableFunction { .. } => display.empty().schema()?,
             CatalogCommand::CurrentCatalog | CatalogCommand::CurrentDatabase => {
@@ -338,6 +343,10 @@ impl CatalogCommand {
             }
             CatalogCommand::SetCurrentDatabase { database } => {
                 manager.set_default_database(database).await?;
+                display.empty().to_record_batch(vec![])?
+            }
+            CatalogCommand::SetCurrentNamespace { name } => {
+                manager.set_current_namespace(name).await?;
                 display.empty().to_record_batch(vec![])?
             }
             CatalogCommand::CreateDatabase { database, options } => {
@@ -522,6 +531,19 @@ impl CatalogCommand {
                 if_exists,
                 options,
             } => {
+                if matches!(
+                    options,
+                    AlterTableOptions::SetTableProperties { .. }
+                        | AlterTableOptions::UnsetTableProperties { .. }
+                ) && let Some(path) = manager.delta_table_path(&table).await?
+                {
+                    ctx.extension::<DataSourceRegistry>()?
+                        .get_lake_source("delta")?
+                        .alter_table(ctx, path, (&options).into(), None)
+                        .await?;
+                    return Ok(display.bools().to_record_batch(vec![true])?);
+                }
+
                 // Fetch the table status before altering so we can propagate
                 // property changes to the underlying storage (e.g. Delta log).
                 let table_status = match manager.get_table_or_view(&table).await {

@@ -828,8 +828,18 @@ pub(crate) async fn load_delta_read_state(
 
     // Load the table state according to the provided time travel options.
     if let Err(err) = load_table_by_options(&mut deltalake_table, &options).await {
-        if !reads_catalog_table && matches!(err, DeltaTableError::TableNotFound(_)) {
-            sail_data_source::ensure_read_path_exists(ctx, &url).await?;
+        if !reads_catalog_table {
+            let time_travel = options.version_as_of.is_some() || options.timestamp_as_of.is_some();
+            if matches!(err, DeltaTableError::TableNotFound(_))
+                || (time_travel
+                    && matches!(
+                        log_store.get_latest_version(-1).await,
+                        Err(DeltaError::MissingVersion)
+                    ))
+            {
+                sail_data_source::ensure_read_path_exists(ctx, &url).await?;
+                return Err(DeltaTableError::TableNotFound(log_store.root_uri()).into());
+            }
         }
         return Err(err.into());
     }

@@ -4,21 +4,44 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
-use datafusion::datasource::physical_plan::AvroSource;
 use datafusion_common::Result;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource_avro::read_avro_schema_from_reader;
 use object_store::{GetResultPayload, ObjectStoreExt};
+use sail_common_datafusion::schema_evolution::StructFieldMatching;
 
+use crate::formats::avro::AvroSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
-use crate::listing::utils::{NanosecondTimestamps, try_merge_normalized};
+use crate::listing::utils::{
+    NanosecondTimestamps, SchemaSampling, try_merge_normalized_with_matching,
+};
 
 #[derive(Debug, Default, Clone)]
-pub struct AvroReadFormat;
+pub struct AvroReadFormat {
+    matching: StructFieldMatching,
+}
 
 #[async_trait::async_trait]
 impl ReadFormat for AvroReadFormat {
+    fn configure_schema_inference(
+        &mut self,
+        _ctx: &dyn Session,
+        _hadoop_paths: bool,
+        case_sensitive: bool,
+    ) -> Result<SchemaSampling> {
+        self.matching = if !case_sensitive {
+            StructFieldMatching::CaseInsensitiveName
+        } else {
+            StructFieldMatching::Name
+        };
+        Ok(SchemaSampling::Sample)
+    }
+
+    fn statistics_field_matching(&self) -> StructFieldMatching {
+        self.matching
+    }
+
     async fn infer_compression(
         &self,
         _ctx: &dyn Session,
@@ -53,15 +76,16 @@ impl ReadFormat for AvroReadFormat {
                 schemas.push(schema);
             }
         }
-        Ok(Arc::new(try_merge_normalized(
+        Ok(Arc::new(try_merge_normalized_with_matching(
             schemas,
             NanosecondTimestamps::Report,
+            self.matching,
         )?))
     }
     // SPDX-SnippetEnd
 
     async fn scan(&self, _ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig> {
-        let source = AvroSource::new(input.schema);
+        let source = AvroSource::new(input.schema).with_field_matching(self.matching);
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
             .with_file_groups(input.file_groups)

@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{DFSchema, ScalarValue};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan};
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{
@@ -216,20 +218,40 @@ impl PlanResolver<'_> {
                 .map(|(name, value)| (name.as_ref().to_string(), value))
                 .collect(),
         )?;
+        let session = self.ctx.state();
+        let schema = Arc::new(DFSchema::empty());
+        let context = SimplifyContext::builder()
+            .with_schema(Arc::clone(&schema))
+            .with_config_options(Arc::clone(session.config_options()))
+            .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+            .build();
+        let simplifier = ExprSimplifier::new(context);
         let mut values = Vec::with_capacity(bound.len());
         for (parameter, argument) in procedure.parameters.iter().zip(bound) {
             values.push(match argument {
                 Some(argument) => {
-                    self.evaluate_procedure_argument(argument, parameter.data_type, state)
-                        .await?
+                    self.evaluate_procedure_argument(
+                        argument,
+                        parameter.data_type,
+                        &schema,
+                        &simplifier,
+                        state,
+                    )
+                    .await?
                 }
                 None => LakeProcedureValue::Null,
             });
         }
-        let invocation = LakeProcedureInvocation {
+        let mut invocation = LakeProcedureInvocation {
             arguments: values,
             procedure,
         };
+        if lake_source_name == "iceberg"
+            && matches!(invocation.procedure.name.as_str(), "migrate" | "snapshot")
+        {
+            self.bind_migration_tables(&manager, &mut invocation)
+                .await?;
+        }
         let (target, mut planning_target) = match &invocation.procedure.target {
             LakeProcedureTarget::Catalog => (
                 None,
@@ -358,7 +380,7 @@ impl PlanResolver<'_> {
                 };
                 let metadata = registry
                     .get_lake_source(&call.lake_source)?
-                    .infer_metadata(&self.ctx.state(), *info.clone())
+                    .infer_metadata(&session, *info.clone())
                     .await?;
                 let names = state.register_fields(metadata.schema.fields());
                 let schema = Arc::new(DFSchema::try_from(
@@ -383,7 +405,6 @@ impl PlanResolver<'_> {
                 ))
                 .filter(expr)?
                 .build()?;
-                let session = self.ctx.state();
                 let analyzed = session.analyzer().execute_and_check(
                     plan,
                     session.config_options().as_ref(),
@@ -422,7 +443,6 @@ impl PlanResolver<'_> {
                 );
             }
         }
-        let session = self.ctx.state();
         let plan = provider
             .plan_procedure(&session, planning_target, &call)
             .await?;
@@ -435,25 +455,112 @@ impl PlanResolver<'_> {
         }))
     }
 
+    async fn bind_migration_tables(
+        &self,
+        manager: &CatalogManager,
+        invocation: &mut LakeProcedureInvocation,
+    ) -> PlanResult<()> {
+        // Spark resolves both names in the caller's current namespace. Bind them before execution.
+        let mut destination = None;
+        for (parameter, value) in invocation
+            .procedure
+            .parameters
+            .iter()
+            .zip(&mut invocation.arguments)
+        {
+            if matches!(parameter.name.as_str(), "source_table" | "table")
+                && let LakeProcedureValue::Utf8(name) = value
+            {
+                if name.is_empty() {
+                    return Err(PlanError::invalid(format!(
+                        "Cannot handle an empty identifier for argument {}",
+                        parameter.name
+                    )));
+                }
+                let parsed = sail_sql_analyzer::expression::from_ast_object_name(
+                    sail_sql_analyzer::parser::parse_object_name(name)?,
+                )?;
+                let parts =
+                    manager.resolve_fully_qualified_object_name(&Vec::<String>::from(parsed))?;
+                *name = parts
+                    .iter()
+                    .map(|part| format!("`{}`", part.replace('`', "``")))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if parameter.name == "table" {
+                    destination = Some(parts);
+                }
+            }
+        }
+        if !matches!(
+            invocation.argument("location"),
+            Some(LakeProcedureValue::Null)
+        ) {
+            return Ok(());
+        }
+        let Some(parts) = destination else {
+            return Ok(());
+        };
+        let Some(catalog) = parts.first() else {
+            return Err(PlanError::invalid("Missing destination catalog"));
+        };
+        let location = match invocation.argument("properties") {
+            Some(LakeProcedureValue::StringMap(properties)) => properties.get("location").cloned(),
+            _ => None,
+        };
+        let location = if let Some(location) = location {
+            location
+        } else if manager
+            .catalog_capabilities(catalog)?
+            .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergRestCommit)
+        {
+            return Ok(());
+        } else {
+            self.resolve_default_table_location(&spec::ObjectName::from(parts))
+                .await?
+        };
+        if let Some((_, value)) = invocation
+            .procedure
+            .parameters
+            .iter()
+            .zip(&mut invocation.arguments)
+            .find(|(param, _)| param.name == "location")
+        {
+            *value = LakeProcedureValue::Utf8(location);
+        }
+        Ok(())
+    }
+
     async fn evaluate_procedure_argument(
         &self,
         argument: spec::Expr,
         data_type: LakeProcedureDataType,
+        schema: &DFSchemaRef,
+        simplifier: &ExprSimplifier,
         state: &mut PlanResolverState,
     ) -> PlanResult<LakeProcedureValue> {
-        let schema = Arc::new(DFSchema::empty());
-        if data_type == LakeProcedureDataType::Boolean {
+        if matches!(
+            data_type,
+            LakeProcedureDataType::Boolean | LakeProcedureDataType::Utf8
+        ) {
             let expression = self
-                .resolve_expression(argument.clone(), &schema, state)
+                .resolve_expression(argument.clone(), schema, state)
                 .await?;
-            validate_procedure_boolean_argument_type(&expression.get_type(&schema)?)?;
+            let source = expression.get_type(schema)?;
+            if data_type == LakeProcedureDataType::Boolean {
+                validate_procedure_boolean_argument_type(&source)?;
+            } else if source.is_nested() {
+                return Err(PlanError::invalid(format!(
+                    "Procedure argument cannot be implicitly cast from {source} to String"
+                )));
+            }
         }
         if data_type == LakeProcedureDataType::Int64Array {
             let expression = self
-                .resolve_expression(argument.clone(), &schema, state)
+                .resolve_expression(argument.clone(), schema, state)
                 .await?;
             if !matches!(
-                expression.get_type(&schema)?,
+                expression.get_type(schema)?,
                 DataType::Null
                     | DataType::List(_)
                     | DataType::LargeList(_)
@@ -494,12 +601,13 @@ impl PlanResolver<'_> {
                     naming: spec::CastNaming::Cast,
                     is_try: false,
                 },
-                &schema,
+                schema,
                 state,
             )
             .await?;
-        let value = LiteralEvaluator::new()
-            .evaluate(&expression)
+        let value = simplifier
+            .simplify(expression)
+            .and_then(|expr| LiteralEvaluator::new().evaluate(&expr))
             .map_err(|error| {
                 PlanError::invalid(format!(
                     "Procedure arguments must be foldable constants: {error}"

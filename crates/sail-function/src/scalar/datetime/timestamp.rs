@@ -6,17 +6,20 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use datafusion::arrow::array::Array;
-use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit, TimestampMicrosecondType};
 use datafusion_common::arrow::array::PrimitiveArray;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::datetime::utils::common::string_array_iter;
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::datetime::utils::parser::{ParsedTimestamp, parse_timestamp_string};
+
+mod numeric;
 
 /// Truncates a DateTime's nanoseconds to microseconds.
 /// This preserves fractional seconds when converting from nanosecond precision to microsecond precision.
@@ -37,7 +40,7 @@ fn truncate_datetime_to_microseconds(datetime: &chrono::DateTime<chrono::Utc>) -
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) enum TimestampParser {
+pub enum TimestampParser {
     Ltz { default_timezone: String },
     Ntz,
 }
@@ -122,12 +125,16 @@ impl TimestampParser {
                         .ok_or_else(|| exec_datafusion_err!("cannot apply parsed offset"))?
                 } else {
                     let timezone_name = parsed.timezone.as_deref().unwrap_or(default_timezone);
-                    let timezone: Tz = match timezone_name.parse() {
+                    let timezone = match SparkZone::parse(timezone_name) {
                         Ok(v) => v,
                         Err(_e) if is_try => return Ok(None),
-                        Err(e) => return Err(e.into()),
+                        Err(e) => return Err(e),
                     };
-                    match localize_with_fallback(&timezone, &parsed.datetime) {
+                    let localized = match timezone {
+                        SparkZone::Fixed(zone) => localize_with_fallback(&zone, &parsed.datetime),
+                        SparkZone::Named(zone) => localize_with_fallback(&zone, &parsed.datetime),
+                    };
+                    match localized {
                         Ok(v) => v,
                         Err(_e) if is_try => return Ok(None),
                         Err(e) => return Err(e),
@@ -149,7 +156,7 @@ impl TimestampParser {
         }
     }
 
-    pub(crate) fn parse_unformatted(&self, value: &str) -> Result<i64> {
+    pub fn parse_unformatted(&self, value: &str) -> Result<i64> {
         let ParsedTimestamp {
             segments,
             timezone,
@@ -233,7 +240,11 @@ impl Timestamp {
             TimestampParser::Ntz
         };
         Ok(Self {
-            timezone,
+            timezone: timezone.map(|zone| {
+                Arc::from(
+                    sail_common_datafusion::utils::datetime::arrow_timezone_label(&zone).as_ref(),
+                )
+            }),
             parser,
             // Time-only inputs depend on the current date, but remain stable within a query.
             signature: Signature::variadic_any(Volatility::Stable),
@@ -243,7 +254,10 @@ impl Timestamp {
     }
 
     pub fn timezone(&self) -> Option<&str> {
-        self.timezone.as_deref()
+        match &self.parser {
+            TimestampParser::Ntz => None,
+            TimestampParser::Ltz { default_timezone } => Some(default_timezone),
+        }
     }
 
     pub fn ansi_mode(&self) -> bool {
@@ -252,6 +266,10 @@ impl Timestamp {
 
     pub fn is_try(&self) -> bool {
         self.is_try
+    }
+
+    fn timestamp_type(&self) -> DataType {
+        DataType::Timestamp(TimeUnit::Microsecond, self.timezone.clone())
     }
 
     /// Whether a parse/cast failure yields NULL: `try_*` always, or the strict
@@ -276,10 +294,21 @@ impl ScalarUDFImpl for Timestamp {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Timestamp(
-            TimeUnit::Microsecond,
-            self.timezone.clone(),
-        ))
+        Ok(self.timestamp_type())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let nullable = match args.arg_fields {
+            [field] if field.data_type().is_numeric() => {
+                field.is_nullable() || field.data_type().is_floating()
+            }
+            _ => true,
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            self.timestamp_type(),
+            nullable,
+        )))
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -291,9 +320,7 @@ impl ScalarUDFImpl for Timestamp {
             ));
         }
         match &arg_types[0] {
-            // String-only, matching the kernel (which parses strings) and the
-            // sibling parsers `Date`/`Time`. The planner casts/handles
-            // DATE/TIMESTAMP inputs directly, so they never reach this UDF.
+            dt if dt.is_numeric() && arg_types.len() == 1 && self.timezone.is_some() => {}
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {}
             other => {
                 return Err(unsupported_data_type_exec_err(
@@ -319,6 +346,21 @@ impl ScalarUDFImpl for Timestamp {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs { args, .. } = args;
+        if let [arg] = args.as_slice()
+            && arg.data_type().is_numeric()
+            && let Some(zone) = &self.timezone
+        {
+            let safe = self.safe();
+            return match arg {
+                ColumnarValue::Array(array) => {
+                    numeric::timestamp_from_seconds(array, zone, safe).map(ColumnarValue::Array)
+                }
+                ColumnarValue::Scalar(scalar) => {
+                    let result = numeric::timestamp_from_seconds(&scalar.to_array()?, zone, safe)?;
+                    ScalarValue::try_from_array(&result, 0).map(ColumnarValue::Scalar)
+                }
+            };
+        }
         let (arg, format) = match args.len() {
             1 => (args.one()?, None),
             2 => {

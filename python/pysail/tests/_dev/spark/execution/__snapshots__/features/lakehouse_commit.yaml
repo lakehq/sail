@@ -76,6 +76,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -122,6 +125,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -184,6 +190,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -230,6 +239,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -296,6 +308,9 @@ data:
 
 
     physical_plan after aggregate_statistics:
+    SAME TEXT AS ABOVE
+
+    physical_plan after EliminateConstantJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after JoinReorder:
@@ -395,9 +410,6 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
-    SAME TEXT AS ABOVE
-
-    physical_plan after SanityCheckPlan:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -517,6 +529,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -563,6 +578,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -625,6 +643,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -671,6 +692,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -737,6 +761,9 @@ data:
 
 
     physical_plan after aggregate_statistics:
+    SAME TEXT AS ABOVE
+
+    physical_plan after EliminateConstantJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after JoinReorder:
@@ -842,9 +869,6 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
-    SAME TEXT AS ABOVE
-
-    physical_plan after SanityCheckPlan:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -973,6 +997,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -1019,6 +1046,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -1083,6 +1113,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -1131,6 +1164,9 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
@@ -1172,7 +1208,7 @@ data:
               ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, CASE WHEN id@0 < 10 THEN 1 ELSE 0 END as __sail_operation_type]
                 ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                   IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                    DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                    DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     initial_physical_plan_with_stats:
@@ -1184,7 +1220,7 @@ data:
               ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, CASE WHEN id@0 < 10 THEN 1 ELSE 0 END as __sail_operation_type], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:)]]
                 ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:)]]
                   IcebergMergeMetadataExec: data_file_column=__sail_file_path, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]
-                    DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:)]]
+                    DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:)]]
 
 
     initial_physical_plan_with_schema:
@@ -1196,7 +1232,7 @@ data:
               ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, CASE WHEN id@0 < 10 THEN 1 ELSE 0 END as __sail_operation_type], schema=[id:Int64;N, __sail_file_path:Utf8, __sail_operation_type:Int32]
                 ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path], schema=[id:Int64;N, __sail_file_path:Utf8]
                   IcebergMergeMetadataExec: data_file_column=__sail_file_path, schema=[id:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8]
-                    DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet, schema=[id:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8, __sail_iceberg_row_position:Int64]
+                    DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet, schema=[id:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8, __sail_iceberg_row_position:Int64]
 
 
     physical_plan after OutputRequirements:
@@ -1209,10 +1245,13 @@ data:
                 ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, CASE WHEN id@0 < 10 THEN 1 ELSE 0 END as __sail_operation_type]
                   ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                     IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after aggregate_statistics:
+    SAME TEXT AS ABOVE
+
+    physical_plan after EliminateConstantJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after JoinReorder:
@@ -1256,7 +1295,7 @@ data:
                         RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                           ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                             IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                              DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                              DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after OptimizeScanPartitions:
@@ -1281,7 +1320,7 @@ data:
                       RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                         ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                           IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                            DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                            DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after OutputRequirements:
@@ -1296,7 +1335,7 @@ data:
                     RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                       ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                         IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                          DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                          DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after LimitAggregation:
@@ -1344,9 +1383,6 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
-    physical_plan after SanityCheckPlan:
-    SAME TEXT AS ABOVE
-
     physical_plan:
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       CoalescePartitionsExec
@@ -1359,7 +1395,7 @@ data:
                     RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                       ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                         IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                          DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                          DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     == Physical Plan ==
@@ -1374,7 +1410,7 @@ data:
                     RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                       ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                         IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                          DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                          DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     == Distributed Plan ==
@@ -1386,7 +1422,7 @@ data:
     placement=Worker
     ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
       IcebergMergeMetadataExec: data_file_column=__sail_file_path
-        DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+        DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
     === stage 1 ===
     inputs=[StageInput(stage=0, mode=Shuffle)]
@@ -1547,6 +1583,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -1631,6 +1670,9 @@ data:
                           Projection: range.id AS #1
                             Filter: range.id < Int64(10)
                               TableScan: range
+
+    logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
@@ -1727,6 +1769,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -1773,6 +1818,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -1836,7 +1884,7 @@ data:
                             ProjectionExec: expr=[id@0 as #0, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index]
                               ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index]
                                 IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                                  DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                                  DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
                       ProjectionExec: expr=[#2@0 as __sail_src_id, true as __sail_merge_source_row_present]
                         ProjectionExec: expr=[id@0 as #2]
                           FilterExec: id@0 < 10
@@ -1846,21 +1894,21 @@ data:
     initial_physical_plan_with_stats:
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/), statistics=[Rows=Absent, Bytes=Absent, []]
       IcebergWriterExec(table_path=file://<tmp>/distributed_iceberg_commit/, row_level_mode=CopyOnWrite), statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:)]]
-        ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@2 as __sail_file_row_index, __sail_iceberg_partition_spec_id@3 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@4 as __sail_iceberg_file_metadata, __sail_operation_type@5 as __sail_operation_type, __sail_merge_source_metric@6 as __sail_merge_source_metric], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]: Min=Inexact(Int64(NULL)) Max=Inexact(Int64(NULL)) Sum=Inexact(Int64(NULL)) Distinct=Inexact(1) ScanBytes=Inexact(<bytes>))]]
-          FilterExec: max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@7 != 0, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]: Min=Inexact(Int64(NULL)) Max=Inexact(Int64(NULL)) Sum=Inexact(Int64(NULL)) Distinct=Inexact(1) ScanBytes=Inexact(<bytes>)),(Col[7]: Null=Exact(0))]]
-            BoundedWindowAggExec: wdw=[max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Int32 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]: Min=Exact(Int64(NULL)) Max=Exact(Int64(NULL)) Sum=Exact(Int64(NULL)) Distinct=Exact(1) ScanBytes=Exact(<bytes>)),(Col[7]:)]]
-              ProjectionExec: expr=[CASE WHEN __common_expr_1@0 THEN id@1 + 1000 ELSE id@1 END as id, __sail_file_path@2 as __sail_file_path, __sail_file_row_index@3 as __sail_file_row_index, __sail_iceberg_partition_spec_id@4 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@5 as __sail_iceberg_file_metadata, CASE WHEN __common_expr_1@0 THEN 6 ELSE 0 END as __sail_operation_type, NULL as __sail_merge_source_metric], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]: Min=Exact(Int64(NULL)) Max=Exact(Int64(NULL)) Sum=Exact(Int64(NULL)) Distinct=Exact(1) ScanBytes=Exact(<bytes>))]]
+        ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@2 as __sail_file_row_index, __sail_iceberg_partition_spec_id@3 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@4 as __sail_iceberg_file_metadata, __sail_operation_type@5 as __sail_operation_type, __sail_merge_source_metric@6 as __sail_merge_source_metric], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]: Min=Inexact(Int64(NULL)) Max=Inexact(Int64(NULL)) Sum=Inexact(Int64(NULL)) Distinct=Inexact(0) ScanBytes=Inexact(<bytes>))]]
+          FilterExec: max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@7 != 0, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]: Min=Inexact(Int64(NULL)) Max=Inexact(Int64(NULL)) Sum=Inexact(Int64(NULL)) Distinct=Inexact(0) ScanBytes=Inexact(<bytes>)),(Col[7]: Null=Exact(0))]]
+            BoundedWindowAggExec: wdw=[max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Int32 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]: Min=Exact(Int64(NULL)) Max=Exact(Int64(NULL)) Sum=Exact(Int64(NULL)) Distinct=Exact(0) ScanBytes=Exact(<bytes>)),(Col[7]:)]]
+              ProjectionExec: expr=[CASE WHEN __common_expr_1@0 THEN id@1 + 1000 ELSE id@1 END as id, __sail_file_path@2 as __sail_file_path, __sail_file_row_index@3 as __sail_file_row_index, __sail_iceberg_partition_spec_id@4 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@5 as __sail_iceberg_file_metadata, CASE WHEN __common_expr_1@0 THEN 6 ELSE 0 END as __sail_operation_type, NULL as __sail_merge_source_metric], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]: Min=Exact(Int64(NULL)) Max=Exact(Int64(NULL)) Sum=Exact(Int64(NULL)) Distinct=Exact(0) ScanBytes=Exact(<bytes>))]]
                 ProjectionExec: expr=[__sail_merge_source_row_present@8 IS NOT NULL IS NOT DISTINCT FROM true as __common_expr_1, id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@2 as __sail_file_row_index, __sail_iceberg_partition_spec_id@3 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@4 as __sail_iceberg_file_metadata], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:)]]
                   MergeCardinalityCheckExec: row_id=__sail_merge_target_row_id, target_present=__sail_merge_target_row_present, source_present=__sail_merge_source_row_present, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]:),(Col[7]:),(Col[8]:)]]
                     HashJoinExec: mode=Auto, join_type=Left, on=[(id@0, __sail_src_id@0)], filter=id@0 < 10, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]:),(Col[7]:),(Col[8]:)]]
-                      ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@2 as __sail_file_row_index, __sail_iceberg_partition_spec_id@3 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@4 as __sail_iceberg_file_metadata, __sail_merge_target_row_id@5 as __sail_merge_target_row_id, true as __sail_merge_target_row_present], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]: Min=Exact(Boolean(true)) Max=Exact(Boolean(true)) Null=Exact(0) Distinct=Exact(1))]]
+                      ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@2 as __sail_file_row_index, __sail_iceberg_partition_spec_id@3 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@4 as __sail_iceberg_file_metadata, __sail_merge_target_row_id@5 as __sail_merge_target_row_id, true as __sail_merge_target_row_present], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]: Min=Exact(Boolean(true)) Max=Exact(Boolean(true)) Null=Exact(0) Distinct=Inexact(1))]]
                         MonotonicIdExec: col=__sail_merge_target_row_id, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:)]]
                           ProjectionExec: expr=[#0@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@4 as __sail_file_row_index, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:)]]
                             ProjectionExec: expr=[id@0 as #0, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:)]]
                               ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:)]]
                                 IcebergMergeMetadataExec: data_file_column=__sail_file_path, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:)]]
-                                  DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:)]]
-                      ProjectionExec: expr=[#2@0 as __sail_src_id, true as __sail_merge_source_row_present], statistics=[Rows=Inexact(10), Bytes=Inexact(<bytes>), [(Col[0]: Max=Inexact(Int64(9)) Null=Exact(0)),(Col[1]: Min=Exact(Boolean(true)) Max=Exact(Boolean(true)) Null=Exact(0) Distinct=Exact(1))]]
+                                  DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:)]]
+                      ProjectionExec: expr=[#2@0 as __sail_src_id, true as __sail_merge_source_row_present], statistics=[Rows=Inexact(10), Bytes=Inexact(<bytes>), [(Col[0]: Max=Inexact(Int64(9)) Null=Exact(0)),(Col[1]: Min=Exact(Boolean(true)) Max=Exact(Boolean(true)) Null=Exact(0) Distinct=Inexact(1))]]
                         ProjectionExec: expr=[id@0 as #2], statistics=[Rows=Inexact(10), Bytes=Inexact(<bytes>), [(Col[0]: Max=Inexact(Int64(9)) Null=Exact(0))]]
                           FilterExec: id@0 < 10, statistics=[Rows=Inexact(10), Bytes=Absent, [(Col[0]: Max=Inexact(Int64(9)) Null=Exact(0))]]
                             RangeExec: start=0, end=10, step=1, num_partitions=1, projection=[0], statistics=[Rows=Exact(10), Bytes=Absent, [(Col[0]: Null=Exact(0))]]
@@ -1882,7 +1930,7 @@ data:
                             ProjectionExec: expr=[id@0 as #0, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index], schema=[#0:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8, __sail_file_row_index:Int64;N]
                               ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index], schema=[id:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8, __sail_file_row_index:Int64;N]
                                 IcebergMergeMetadataExec: data_file_column=__sail_file_path, schema=[id:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8, __sail_file_row_index:Int64;N]
-                                  DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet, schema=[id:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8, __sail_iceberg_row_position:Int64]
+                                  DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet, schema=[id:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8, __sail_iceberg_row_position:Int64]
                       ProjectionExec: expr=[#2@0 as __sail_src_id, true as __sail_merge_source_row_present], schema=[__sail_src_id:Int64, __sail_merge_source_row_present:Boolean]
                         ProjectionExec: expr=[id@0 as #2], schema=[#2:Int64]
                           FilterExec: id@0 < 10, schema=[id:Int64]
@@ -1906,7 +1954,7 @@ data:
                               ProjectionExec: expr=[id@0 as #0, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index]
                                 ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index]
                                   IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                                    DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                                    DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
                         ProjectionExec: expr=[#2@0 as __sail_src_id, true as __sail_merge_source_row_present]
                           ProjectionExec: expr=[id@0 as #2]
                             FilterExec: id@0 < 10
@@ -1914,6 +1962,9 @@ data:
 
 
     physical_plan after aggregate_statistics:
+    SAME TEXT AS ABOVE
+
+    physical_plan after EliminateConstantJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after JoinReorder:
@@ -1941,7 +1992,7 @@ data:
                                 ProjectionExec: expr=[id@0 as #0, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index]
                                   ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index]
                                     IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after SelectSemiJoinBuildSide:
@@ -1992,7 +2043,7 @@ data:
                                           ProjectionExec: expr=[id@0 as #0, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index]
                                             ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata, __sail_file_row_index@4 as __sail_file_row_index]
                                               IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                                                DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                                                DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after OptimizeScanPartitions:
@@ -2026,7 +2077,7 @@ data:
                                   MonotonicIdExec: col=__sail_merge_target_row_id
                                     ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@4 as __sail_file_row_index, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata]
                                       IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                                        DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                                        DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after OutputRequirements:
@@ -2050,7 +2101,7 @@ data:
                                 MonotonicIdExec: col=__sail_merge_target_row_id
                                   ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@4 as __sail_file_row_index, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata]
                                     IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after LimitAggregation:
@@ -2098,9 +2149,6 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
-    physical_plan after SanityCheckPlan:
-    SAME TEXT AS ABOVE
-
     physical_plan:
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       CoalescePartitionsExec
@@ -2122,7 +2170,7 @@ data:
                                 MonotonicIdExec: col=__sail_merge_target_row_id
                                   ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@4 as __sail_file_row_index, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata]
                                     IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     == Physical Plan ==
@@ -2146,7 +2194,7 @@ data:
                                 MonotonicIdExec: col=__sail_merge_target_row_id
                                   ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@4 as __sail_file_row_index, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata]
                                     IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     == Distributed Plan ==
@@ -2160,7 +2208,7 @@ data:
       MonotonicIdExec: col=__sail_merge_target_row_id
         ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@4 as __sail_file_row_index, __sail_iceberg_partition_spec_id@2 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@3 as __sail_iceberg_file_metadata]
           IcebergMergeMetadataExec: data_file_column=__sail_file_path
-            DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+            DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
     === stage 1 ===
     inputs=[StageInput(stage=0, mode=Shuffle)]
@@ -2299,6 +2347,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -2345,6 +2396,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -2418,6 +2472,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -2466,6 +2523,9 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
@@ -2509,7 +2569,7 @@ data:
                 ProjectionExec: expr=[id@0 < 10 as __common_expr_1, id@0 as id, __sail_file_path@1 as __sail_file_path]
                   ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                     IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     initial_physical_plan_with_stats:
@@ -2522,7 +2582,7 @@ data:
                 ProjectionExec: expr=[id@0 < 10 as __common_expr_1, id@0 as id, __sail_file_path@1 as __sail_file_path], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:)]]
                   ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:)]]
                     IcebergMergeMetadataExec: data_file_column=__sail_file_path, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]
-                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:)]]
+                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:)]]
 
 
     initial_physical_plan_with_schema:
@@ -2535,7 +2595,7 @@ data:
                 ProjectionExec: expr=[id@0 < 10 as __common_expr_1, id@0 as id, __sail_file_path@1 as __sail_file_path], schema=[__common_expr_1:Boolean;N, id:Int64;N, __sail_file_path:Utf8]
                   ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path], schema=[id:Int64;N, __sail_file_path:Utf8]
                     IcebergMergeMetadataExec: data_file_column=__sail_file_path, schema=[id:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8]
-                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet, schema=[id:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8, __sail_iceberg_row_position:Int64]
+                      DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet, schema=[id:Int64;N, __sail_file_path:Utf8, __sail_iceberg_partition_spec_id:Int32, __sail_iceberg_file_metadata:Utf8, __sail_iceberg_row_position:Int64]
 
 
     physical_plan after OutputRequirements:
@@ -2549,10 +2609,13 @@ data:
                   ProjectionExec: expr=[id@0 < 10 as __common_expr_1, id@0 as id, __sail_file_path@1 as __sail_file_path]
                     ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                       IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                        DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                        DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after aggregate_statistics:
+    SAME TEXT AS ABOVE
+
+    physical_plan after EliminateConstantJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after JoinReorder:
@@ -2597,7 +2660,7 @@ data:
                           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                             ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                               IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                                DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                                DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after OptimizeScanPartitions:
@@ -2623,7 +2686,7 @@ data:
                         RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                           ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                             IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                              DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                              DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after OutputRequirements:
@@ -2639,7 +2702,7 @@ data:
                       RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                         ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                           IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                            DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                            DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     physical_plan after LimitAggregation:
@@ -2687,9 +2750,6 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
-    physical_plan after SanityCheckPlan:
-    SAME TEXT AS ABOVE
-
     physical_plan:
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       CoalescePartitionsExec
@@ -2703,7 +2763,7 @@ data:
                       RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                         ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                           IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                            DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                            DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     == Physical Plan ==
@@ -2719,7 +2779,7 @@ data:
                       RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                         ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
                           IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                            DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+                            DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
 
     == Distributed Plan ==
@@ -2731,7 +2791,7 @@ data:
     placement=Worker
     ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path]
       IcebergMergeMetadataExec: data_file_column=__sail_file_path
-        DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=Hash([__sail_file_path@1, __sail_iceberg_partition_spec_id@2, __sail_iceberg_file_metadata@3], 1), file_type=parquet
+        DataSourceExec: file_groups={1 group: [[<tmp>/distributed_iceberg_commit/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 
     === stage 1 ===
     inputs=[StageInput(stage=0, mode=Shuffle)]
@@ -2857,6 +2917,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -2903,6 +2966,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -2967,6 +3033,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -3013,6 +3082,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -3069,6 +3141,9 @@ data:
 
 
     physical_plan after aggregate_statistics:
+    SAME TEXT AS ABOVE
+
+    physical_plan after EliminateConstantJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after JoinReorder:
@@ -3161,9 +3236,6 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
-    SAME TEXT AS ABOVE
-
-    physical_plan after SanityCheckPlan:
     SAME TEXT AS ABOVE
 
     physical_plan:

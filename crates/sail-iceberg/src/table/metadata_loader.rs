@@ -226,6 +226,15 @@ pub async fn find_latest_metadata_file(
     object_store: &Arc<dyn object_store::ObjectStore>,
     table_url: &Url,
 ) -> Result<String> {
+    latest_metadata_file(object_store, table_url)
+        .await?
+        .ok_or_else(|| ReadPathError::IcebergTableNotFound(table_url.to_string()).into())
+}
+
+pub(crate) async fn latest_metadata_file(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    table_url: &Url,
+) -> Result<Option<String>> {
     use futures::TryStreamExt;
 
     log::trace!("Finding latest metadata file");
@@ -270,9 +279,9 @@ pub async fn find_latest_metadata_file(
                     version,
                     latest_file
                 );
-                Ok(latest_file.clone())
+                Ok(Some(latest_file.clone()))
             } else {
-                Err(ReadPathError::IcebergTableNotFound(table_url.to_string()).into())
+                Ok(None)
             }
         }
         Err(e) => {

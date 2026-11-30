@@ -854,6 +854,7 @@ pub(crate) async fn plan_delta_write(
         table_url.clone(),
         object_store,
         lakehouse_planning_context,
+        delta_options.txn_app_id.is_some(),
     )
     .await
     {
@@ -871,6 +872,18 @@ pub(crate) async fn plan_delta_write(
                 .cloned()
         })
         .transpose()?;
+    if let (Some(snapshot), Some(app_id), Some(version)) = (
+        &table_snapshot,
+        &delta_options.txn_app_id,
+        delta_options.txn_version,
+    ) && snapshot
+        .transaction_version(app_id)?
+        .is_some_and(|recorded| recorded >= version)
+    {
+        return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+            output.schema(),
+        )));
+    }
     let table_properties = table_properties.into_iter().collect::<HashMap<_, _>>();
     // New table declarations retain Sail's option aliases; an existing table's custom
     // properties must not be reinterpreted when planning subsequent writes.
@@ -1010,11 +1023,12 @@ async fn open_delta_write_planning_table(
     table_url: Url,
     object_store: Arc<dyn object_store::ObjectStore>,
     lakehouse_table: Option<&LakehouseExecutionContext>,
+    require_transactions: bool,
 ) -> std::result::Result<DeltaTable, DeltaTableError> {
-    // Only partition columns and table existence are needed at planning time;
-    // skip replaying Add/Remove file actions unless a later physical plan needs them.
+    // Checksums may omit setTransactions. Replay the log for idempotent writes.
     let mut table_config = DeltaSnapshotConfig {
         require_files: false,
+        require_transactions,
         ..Default::default()
     };
 
@@ -1155,6 +1169,32 @@ impl DeltaLakeSource {
                 new_metadata = new_metadata.with_description(None);
             }
             new_metadata = new_metadata.remove_config_key(key);
+        }
+
+        let mode_key = "delta.columnMapping.mode";
+        if validated_sets.contains_key(mode_key) || canonical_unsets.iter().any(|k| k == mode_key) {
+            let old_mode = snapshot.effective_column_mapping_mode();
+            let new_mode = new_metadata
+                .configuration()
+                .get(mode_key)
+                .map(|value| ColumnMappingMode::try_from(value.as_str()))
+                .transpose()?
+                .unwrap_or_default();
+            if old_mode != new_mode {
+                if (old_mode, new_mode) != (ColumnMappingMode::None, ColumnMappingMode::Name) {
+                    return plan_err!(
+                        "Changing column mapping mode from {} to {} is not supported",
+                        old_mode.as_ref(),
+                        new_mode.as_ref()
+                    );
+                }
+                let schema =
+                    crate::schema::mapping::annotate_existing_schema(&new_metadata.parse_schema()?);
+                new_metadata = new_metadata.with_schema(&schema)?.add_config_key(
+                    "delta.columnMapping.maxColumnId".into(),
+                    compute_max_column_id(&schema).to_string(),
+                );
+            }
         }
 
         // Derive the desired protocol from the new configuration and merge it with the
@@ -1986,7 +2026,7 @@ fn extract_generation_expressions(logical_schema: Option<&DFSchema>) -> HashMap<
         .fields()
         .iter()
         .filter_map(|field| {
-            ColumnFeatures::from_map(field.metadata())
+            ColumnFeatures::from_field(field)
                 .generation_expression()
                 .map(|expr| (field.name().clone(), expr))
         })
@@ -2001,7 +2041,7 @@ fn extract_default_expressions(logical_schema: Option<&DFSchema>) -> HashMap<Str
         .fields()
         .iter()
         .filter_map(|field| {
-            ColumnFeatures::from_map(field.metadata())
+            ColumnFeatures::from_field(field)
                 .current_default()
                 .map(|expr| (field.name().clone(), expr))
         })
@@ -2032,7 +2072,7 @@ fn extract_metadata_schema(logical_schema: Option<&DFSchema>) -> Option<SchemaRe
         .fields()
         .iter()
         .map(|field| {
-            let features = ColumnFeatures::from_map(field.metadata());
+            let features = ColumnFeatures::from_field(field);
             let mut metadata = field.metadata().clone();
             if features.is_not_null_constraint() {
                 changed = true;
@@ -2060,7 +2100,7 @@ fn extract_identity_columns(
         .fields()
         .iter()
         .filter_map(|field| {
-            ColumnFeatures::from_map(field.metadata())
+            ColumnFeatures::from_field(field)
                 .identity()
                 .map(|identity| (field.name().clone(), identity))
         })

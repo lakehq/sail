@@ -1,33 +1,70 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::array::{
     Array, ArrayData, ArrayRef, RecordBatch, RecordBatchOptions, make_array,
 };
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Metadata, Schema};
 use datafusion_common::Result;
+use sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY;
 
 use crate::array::record_batch::{
     cast_array_positionally_recursively, cast_record_batch_positionally,
 };
 use crate::uuid::UUID_EXTENSION_NAME;
 
-/// Spark's nullable query schema for Iceberg CTAS and RTAS. Map keys and
-/// the storage layout of logical extension types retain their nullability.
+/// Recursively widens every field in a schema to nullable while preserving
+/// schema metadata, Arrow container invariants, and opaque logical storage.
+pub fn nullable_query_schema(schema: &Schema) -> Schema {
+    Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .map(|field| nullable_query_field(field))
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    )
+}
+
+/// Returns `true` when `field` represents a logical type whose underlying Arrow
+/// `DataType` is an opaque storage layout whose internal nullability invariants
+/// must not be widened (Arrow extension types such as Variant/GeoArrow/UUID,
+/// marked Variant storage structs, and Spark UDTs matching
+/// `UserDefinedType.asNullable == this`).
+fn is_opaque_storage_field(field: &Field) -> bool {
+    field.extension_type_name().is_some()
+        || field.metadata().contains_key(SAIL_SPARK_UDT_METADATA_KEY)
+        || crate::variant::is_variant_storage_field(field)
+}
+
+/// Spark's nullable query schema for file reads and Iceberg CTAS/RTAS.
+/// Map entries/keys, RunEndEncoded run ends, and opaque storage layouts
+/// (Arrow extension types, Variant, and Spark UDTs) retain their internal
+/// nullability invariants.
 pub fn nullable_query_field(field: &Field) -> Field {
+    let data_type = if is_opaque_storage_field(field) {
+        field.data_type().clone()
+    } else {
+        nullable_query_data_type(field.data_type())
+    };
+    field.clone().with_data_type(data_type).with_nullable(true)
+}
+
+fn nullable_query_data_type(data_type: &DataType) -> DataType {
+    if crate::variant::is_marked_variant_storage_type(data_type) {
+        return data_type.clone();
+    }
     let child = |field: &FieldRef| Arc::new(nullable_query_field(field));
-    let data_type = match field.data_type() {
-        _ if field.extension_type_name().is_some()
-            || crate::variant::is_variant_storage_field(field) =>
-        {
-            field.data_type().clone()
-        }
+    match data_type {
         DataType::Struct(fields) => DataType::Struct(fields.iter().map(child).collect()),
         DataType::List(value) => DataType::List(child(value)),
         DataType::LargeList(value) => DataType::LargeList(child(value)),
         DataType::FixedSizeList(value, size) => DataType::FixedSizeList(child(value), *size),
+        DataType::ListView(value) => DataType::ListView(child(value)),
+        DataType::LargeListView(value) => DataType::LargeListView(child(value)),
         DataType::Map(entries, sorted) => {
             let entries_type = match entries.data_type() {
                 DataType::Struct(fields) => DataType::Struct(
@@ -35,20 +72,45 @@ pub fn nullable_query_field(field: &Field) -> Field {
                         .iter()
                         .enumerate()
                         .map(|(index, field)| {
+                            // Arrow MapArray requires non-nullable keys (index 0),
+                            // while nested types inside the key still become nullable.
                             Arc::new(nullable_query_field(field).with_nullable(index != 0))
                         })
                         .collect(),
                 ),
                 other => other.clone(),
             };
+            // Arrow MapArray requires the entries struct field itself to stay non-nullable.
             DataType::Map(
-                Arc::new(entries.as_ref().clone().with_data_type(entries_type)),
+                Arc::new(
+                    entries
+                        .as_ref()
+                        .clone()
+                        .with_data_type(entries_type)
+                        .with_nullable(false),
+                ),
                 *sorted,
             )
         }
+        DataType::Dictionary(key, value) => {
+            DataType::Dictionary(key.clone(), Box::new(nullable_query_data_type(value)))
+        }
+        DataType::RunEndEncoded(run_ends, values) => {
+            // Arrow RunArray requires run_ends to remain non-nullable.
+            DataType::RunEndEncoded(
+                Arc::new(run_ends.as_ref().clone().with_nullable(false)),
+                child(values),
+            )
+        }
+        DataType::Union(fields, mode) => DataType::Union(
+            fields
+                .iter()
+                .map(|(id, field)| (id, child(field)))
+                .collect(),
+            *mode,
+        ),
         other => other.clone(),
-    };
-    field.clone().with_data_type(data_type).with_nullable(true)
+    }
 }
 
 /// Spark exposes UUID storage as BinaryType, whose Python values must be bytes,
@@ -319,6 +381,131 @@ pub fn normalize_data_type(
     }
 }
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/bdd86f1da39949d09e915ca46c95f32a253689db/datafusion/datasource-parquet/src/file_format.rs#L247-L368
+/// Clears all metadata (Schema level and field level) on an iterator
+/// of Schemas, except for the extension type of the fields, which is part
+/// of the type of a field.
+pub fn clear_metadata(schemas: impl IntoIterator<Item = Schema>) -> impl Iterator<Item = Schema> {
+    schemas.into_iter().map(|schema| {
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let metadata = field
+                    .metadata()
+                    .iter()
+                    .filter(|(key, _)| {
+                        key.as_str() == EXTENSION_TYPE_NAME_KEY
+                            || key.as_str() == EXTENSION_TYPE_METADATA_KEY
+                    })
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Metadata>();
+                field.as_ref().clone().with_metadata(metadata)
+            })
+            .collect::<Fields>();
+        Schema::new(fields)
+    })
+}
+
+/// Widen fields missing from some of their containing schemas. An absent parent
+/// produces a null parent, not a null value for each required child, so children
+/// are compared only across files in which their parent exists.
+pub fn mark_partially_present_fields_nullable(schema: Schema, sources: &[Schema]) -> Schema {
+    if sources.len() <= 1
+        || sources[1..]
+            .iter()
+            .all(|source| source.fields() == sources[0].fields())
+    {
+        return schema;
+    }
+    let fields = widen_fields(
+        schema.fields(),
+        &sources.iter().map(Schema::fields).collect::<Vec<_>>(),
+    );
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+fn widen_fields(fields: &Fields, sources: &[&Fields]) -> Fields {
+    if !sources.is_empty()
+        && fields == sources[0]
+        && sources[1..].iter().all(|source| *source == sources[0])
+    {
+        return fields.clone();
+    }
+
+    let mut present: HashMap<&str, Vec<&FieldRef>> = HashMap::new();
+    for source in sources {
+        for field in *source {
+            present.entry(field.name()).or_default().push(field);
+        }
+    }
+    fields
+        .iter()
+        .map(|field| {
+            let occurrences = present
+                .get(field.name().as_str())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let missing = occurrences.is_empty() || occurrences.len() < sources.len();
+            widen_field(field, occurrences, missing)
+        })
+        .collect()
+}
+
+fn widen_field(field: &FieldRef, sources: &[&FieldRef], missing: bool) -> FieldRef {
+    let source_types = sources.iter().map(|f| f.data_type()).collect::<Vec<_>>();
+    let data_type = widen_nested_type(field.data_type(), &source_types);
+    let nullable = field.is_nullable() || missing;
+    if &data_type == field.data_type() && nullable == field.is_nullable() {
+        Arc::clone(field)
+    } else {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(data_type)
+                .with_nullable(nullable),
+        )
+    }
+}
+
+fn widen_nested_type(data_type: &DataType, sources: &[&DataType]) -> DataType {
+    match data_type {
+        DataType::Struct(fields) => {
+            let sources = sources
+                .iter()
+                .filter_map(|t| match t {
+                    DataType::Struct(fields) => Some(fields),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            DataType::Struct(widen_fields(fields, &sources))
+        }
+        DataType::List(field) | DataType::LargeList(field) => {
+            let sources = sources
+                .iter()
+                .filter_map(|t| match t {
+                    DataType::List(f) | DataType::LargeList(f) => Some(f),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let field = widen_field(field, &sources, false);
+            if matches!(data_type, DataType::List(_)) {
+                DataType::List(field)
+            } else {
+                DataType::LargeList(field)
+            }
+        }
+        // Parquet cannot represent unions. Arrow requires exact type equality
+        // for ListView, LargeListView, FixedSizeList, Map, Dictionary, and
+        // RunEndEncoded, so nested evolution in those types is rejected earlier.
+        _ => data_type.clone(),
+    }
+}
+// SPDX-SnippetEnd
+
 #[cfg(test)]
 mod tests {
     use arrow_schema::extension::Uuid;
@@ -333,21 +520,19 @@ mod tests {
 
     #[test]
     fn spark_arrow_metadata_is_uuid_only_and_recursive() {
-        let metadata = [("custom".to_string(), "retained".to_string())].into();
+        let metadata = arrow_schema::Metadata::new().with("custom", "retained");
         let storage = Field::new("u", DataType::FixedSizeBinary(16), true).with_metadata(metadata);
         let mut uuid = storage.clone().with_extension_type(Uuid);
         uuid.metadata_mut()
-            .insert(EXTENSION_TYPE_METADATA_KEY.into(), String::new());
+            .insert(EXTENSION_TYPE_METADATA_KEY, String::new());
         assert_eq!(spark_arrow_field(&uuid), storage);
         assert!(is_uuid_field(&uuid));
         for name in ["other.extension", "uuid"] {
             let mut other = storage.clone();
+            other.metadata_mut().insert(EXTENSION_TYPE_NAME_KEY, name);
             other
                 .metadata_mut()
-                .insert(EXTENSION_TYPE_NAME_KEY.into(), name.into());
-            other
-                .metadata_mut()
-                .insert(EXTENSION_TYPE_METADATA_KEY.into(), "parameters".into());
+                .insert(EXTENSION_TYPE_METADATA_KEY, "parameters");
             assert_eq!(spark_arrow_field(&other), other);
         }
         assert_eq!(spark_arrow_field(&storage), storage);
@@ -533,6 +718,340 @@ mod tests {
         assert_eq!(output.num_rows(), 3);
         assert_eq!(output.num_columns(), 0);
         assert!(Arc::ptr_eq(&output.schema(), &schema));
+        Ok(())
+    }
+
+    #[test]
+    fn nullable_query_schema_covers_all_arrow_types_and_preserves_invariants() {
+        let custom_meta = Metadata::new().with("k", "v");
+        let schema_meta = Metadata::new().with("schema_key", "schema_val");
+        let variant_storage = DataType::Struct(
+            vec![
+                crate::variant::variant_metadata_field(DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+        let variant_ext_storage = DataType::Struct(
+            vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+
+        let build_schema = |nullable: bool| {
+            let leaf = Arc::new(
+                Field::new("leaf", DataType::Int32, nullable).with_metadata(custom_meta.clone()),
+            );
+            // Invariants stay `false` regardless of `nullable`:
+            // - Map entries struct & key field
+            // - RunEndEncoded run_ends field
+            // - Extension / Variant internal storage fields
+            let map_field = Field::new(
+                "m",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Arc::new(Field::new(
+                                    "key",
+                                    DataType::Struct(vec![Arc::clone(&leaf)].into()),
+                                    false,
+                                )),
+                                Arc::new(Field::new(
+                                    "value",
+                                    DataType::List(Arc::clone(&leaf)),
+                                    nullable,
+                                )),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    true,
+                ),
+                nullable,
+            );
+            let ree_field = Field::new(
+                "ree",
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new("ends", DataType::Int32, false)),
+                    Arc::new(Field::new(
+                        "vals",
+                        DataType::Struct(vec![Arc::clone(&leaf)].into()),
+                        nullable,
+                    )),
+                ),
+                nullable,
+            );
+            let dict_field = Field::new(
+                "dict",
+                DataType::Dictionary(
+                    Box::new(DataType::Int32),
+                    Box::new(DataType::Struct(vec![Arc::clone(&leaf)].into())),
+                ),
+                nullable,
+            );
+            let dict_variant_field = Field::new(
+                "dict_variant",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(variant_storage.clone())),
+                nullable,
+            );
+            let union_dense = Field::new(
+                "ud",
+                DataType::Union(
+                    [
+                        (0, Arc::clone(&leaf)),
+                        (
+                            2,
+                            Arc::new(Field::new(
+                                "nested",
+                                DataType::List(Arc::clone(&leaf)),
+                                nullable,
+                            )),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    UnionMode::Dense,
+                ),
+                nullable,
+            );
+            let union_sparse = Field::new(
+                "us",
+                DataType::Union(
+                    [(1, Arc::clone(&leaf))].into_iter().collect(),
+                    UnionMode::Sparse,
+                ),
+                nullable,
+            );
+            let variant_marked_field = Field::new("v_marked", variant_storage.clone(), nullable);
+            let variant_ext_field = Field::new("v_ext", variant_ext_storage.clone(), nullable)
+                .with_extension_type(parquet_variant_compute::VariantType);
+            let uuid_field =
+                Field::new("u", DataType::FixedSizeBinary(16), nullable).with_extension_type(Uuid);
+
+            Schema::new_with_metadata(
+                vec![
+                    Field::new(
+                        "s",
+                        DataType::Struct(vec![Arc::clone(&leaf)].into()),
+                        nullable,
+                    ),
+                    Field::new("l", DataType::List(Arc::clone(&leaf)), nullable),
+                    Field::new("ll", DataType::LargeList(Arc::clone(&leaf)), nullable),
+                    Field::new(
+                        "fsl",
+                        DataType::FixedSizeList(Arc::clone(&leaf), 3),
+                        nullable,
+                    ),
+                    Field::new("lv", DataType::ListView(Arc::clone(&leaf)), nullable),
+                    Field::new("llv", DataType::LargeListView(Arc::clone(&leaf)), nullable),
+                    map_field,
+                    dict_field,
+                    dict_variant_field,
+                    ree_field,
+                    union_dense,
+                    union_sparse,
+                    variant_marked_field,
+                    variant_ext_field,
+                    uuid_field,
+                ],
+                schema_meta.clone(),
+            )
+        };
+
+        let input = build_schema(false);
+        let expected = build_schema(true);
+        let actual = nullable_query_schema(&input);
+        assert_eq!(actual, expected);
+        // Verify idempotency.
+        assert_eq!(nullable_query_schema(&actual), expected);
+    }
+
+    #[test]
+    fn nullable_query_schema_preserves_spark_udt_storage_and_recurses_normal_metadata() -> Result<()>
+    {
+        use sail_common::spec::SPARK_METADATA_JSON_KEY;
+
+        let udt_meta = Metadata::new().with(
+            SAIL_SPARK_UDT_METADATA_KEY,
+            r#"{"pyClass":"pyspark.ml.linalg.VectorUDT"}"#,
+        );
+        let vector_storage = DataType::Struct(
+            vec![
+                Field::new("type", DataType::Int8, false),
+                Field::new("size", DataType::Int32, true),
+                Field::new(
+                    "indices",
+                    DataType::List(Arc::new(Field::new("item", DataType::Int32, false))),
+                    true,
+                ),
+                Field::new(
+                    "values",
+                    DataType::List(Arc::new(Field::new("item", DataType::Float64, false))),
+                    true,
+                ),
+            ]
+            .into(),
+        );
+        let point_udt_meta = Metadata::new().with(
+            SAIL_SPARK_UDT_METADATA_KEY,
+            r#"{"pyClass":"pysail.tests.PythonPointUDT"}"#,
+        );
+        let point_storage = DataType::List(Arc::new(Field::new("item", DataType::Float64, false)));
+        let dict_udt_storage =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(vector_storage.clone()));
+
+        let build_schema = |nullable: bool| {
+            let vector_field = |name: &str, field_nullable: bool| {
+                Arc::new(
+                    Field::new(name, vector_storage.clone(), field_nullable)
+                        .with_metadata(udt_meta.clone()),
+                )
+            };
+            let point_field = Field::new("pt", point_storage.clone(), nullable)
+                .with_metadata(point_udt_meta.clone());
+            let dict_udt_field = Field::new("dict_udt", dict_udt_storage.clone(), nullable)
+                .with_metadata(udt_meta.clone());
+
+            let vec_ref = vector_field("v", nullable);
+            let normal_leaf = Arc::new(Field::new("x", DataType::Int32, nullable));
+
+            // Map with UDT keys (staying non-nullable) and UDT values (widening to nullable).
+            let map_udt_kv = Field::new(
+                "map_udt_kv",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![vector_field("key", false), vector_field("value", nullable)]
+                                .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                nullable,
+            );
+            // Map whose key is a normal Struct containing a UDT field: key stays non-nullable,
+            // inner UDT field becomes nullable with its internal storage intact.
+            let map_struct_udt_key = Field::new(
+                "map_struct_udt_key",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Arc::new(Field::new(
+                                    "key",
+                                    DataType::Struct(vec![Arc::clone(&vec_ref)].into()),
+                                    false,
+                                )),
+                                Arc::new(Field::new("value", DataType::Int32, nullable)),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                nullable,
+            );
+
+            // Control case: normal Struct carrying SPARK::metadata::json comment must still recurse.
+            let commented_struct = Field::new(
+                "commented",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, nullable)].into()),
+                nullable,
+            )
+            .with_metadata(
+                Metadata::new().with(SPARK_METADATA_JSON_KEY, r#"{"comment":"normal struct"}"#),
+            );
+
+            Schema::new(vec![
+                (*vec_ref).clone(),
+                point_field,
+                dict_udt_field,
+                Field::new(
+                    "s_udt",
+                    DataType::Struct(vec![Arc::clone(&vec_ref), Arc::clone(&normal_leaf)].into()),
+                    nullable,
+                ),
+                Field::new("l_udt", DataType::List(Arc::clone(&vec_ref)), nullable),
+                Field::new(
+                    "ll_udt",
+                    DataType::LargeList(Arc::clone(&vec_ref)),
+                    nullable,
+                ),
+                Field::new(
+                    "fsl_udt",
+                    DataType::FixedSizeList(Arc::clone(&vec_ref), 2),
+                    nullable,
+                ),
+                Field::new("lv_udt", DataType::ListView(Arc::clone(&vec_ref)), nullable),
+                Field::new(
+                    "llv_udt",
+                    DataType::LargeListView(Arc::clone(&vec_ref)),
+                    nullable,
+                ),
+                map_udt_kv,
+                map_struct_udt_key,
+                Field::new(
+                    "union_dense_udt",
+                    DataType::Union(
+                        [(0, Arc::clone(&vec_ref)), (1, Arc::clone(&normal_leaf))]
+                            .into_iter()
+                            .collect(),
+                        UnionMode::Dense,
+                    ),
+                    nullable,
+                ),
+                Field::new(
+                    "union_sparse_udt",
+                    DataType::Union(
+                        [(0, Arc::clone(&vec_ref))].into_iter().collect(),
+                        UnionMode::Sparse,
+                    ),
+                    nullable,
+                ),
+                Field::new(
+                    "ree_udt",
+                    DataType::RunEndEncoded(
+                        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                        Arc::clone(&vec_ref),
+                    ),
+                    nullable,
+                ),
+                Field::new(
+                    "dict_struct_udt",
+                    DataType::Dictionary(
+                        Box::new(DataType::Int32),
+                        Box::new(DataType::Struct(
+                            vec![Arc::clone(&vec_ref), Arc::clone(&normal_leaf)].into(),
+                        )),
+                    ),
+                    nullable,
+                ),
+                commented_struct,
+            ])
+        };
+
+        let input = build_schema(false);
+        let expected = build_schema(true);
+        let actual = nullable_query_schema(&input);
+        assert_eq!(actual, expected);
+        assert_eq!(nullable_query_schema(&actual), expected);
+
+        // Explicitly confirm the normal commented struct widened its inner field.
+        let commented = actual.field_with_name("commented")?;
+        assert!(commented.is_nullable());
+        assert_eq!(
+            commented.data_type(),
+            &DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into())
+        );
         Ok(())
     }
 }

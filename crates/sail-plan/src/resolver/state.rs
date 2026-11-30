@@ -5,7 +5,9 @@ use std::sync::Arc;
 use datafusion_common::arrow::datatypes::{Field, FieldRef};
 use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference};
 use datafusion_expr::{LogicalPlan, TableSource};
+use sail_catalog::lakehouse::LakehouseResolvedTable;
 use sail_common::spec;
+use sail_common_datafusion::catalog::TableStatus;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -26,11 +28,19 @@ pub(super) struct TableSourceKey {
     pub temporal_options: Vec<(String, String)>,
 }
 
-struct SharedTableSource(Arc<dyn TableSource>);
+/// Identifies a catalog table lookup by the table reference as written and the
+/// format required by the read, if any.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct CatalogTableLookupKey {
+    pub reference: Vec<String>,
+    pub required_format: Option<String>,
+}
 
-impl std::fmt::Debug for SharedTableSource {
+struct SharedTableSources(Vec<Arc<dyn TableSource>>);
+
+impl std::fmt::Debug for SharedTableSources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("SharedTableSource").finish_non_exhaustive()
+        f.debug_tuple("SharedTableSources").finish_non_exhaustive()
     }
 }
 
@@ -151,8 +161,14 @@ pub(super) struct PlanResolverState {
     windows: std::collections::HashMap<String, spec::Window>,
     /// The sources of the catalog tables read so far, shared by repeated references to
     /// the same table within the query.
-    table_sources: HashMap<TableSourceKey, SharedTableSource>,
+    table_sources: HashMap<TableSourceKey, SharedTableSources>,
+    /// The successful catalog table lookups so far, shared by repeated references to
+    /// the same table within the query.
+    catalog_table_lookups: HashMap<CatalogTableLookupKey, CatalogTableLookup>,
 }
+
+/// A catalog table or view, with the lakehouse resolution of a catalog table.
+pub(super) type CatalogTableLookup = (TableStatus, Option<LakehouseResolvedTable>);
 
 impl Default for PlanResolverState {
     fn default() -> Self {
@@ -185,6 +201,7 @@ impl PlanResolverState {
             lambda_param_scopes: Vec::new(),
             windows: std::collections::HashMap::new(),
             table_sources: HashMap::new(),
+            catalog_table_lookups: HashMap::new(),
         }
     }
 
@@ -487,14 +504,31 @@ impl PlanResolverState {
         self.ctes.values()
     }
 
-    pub fn get_table_source(&self, key: &TableSourceKey) -> Option<Arc<dyn TableSource>> {
-        self.table_sources
-            .get(key)
-            .map(|source| Arc::clone(&source.0))
+    pub fn get_table_sources(&self, key: &TableSourceKey) -> Option<Vec<Arc<dyn TableSource>>> {
+        self.table_sources.get(key).map(|sources| sources.0.clone())
     }
 
-    pub fn insert_table_source(&mut self, key: TableSourceKey, source: Arc<dyn TableSource>) {
-        self.table_sources.insert(key, SharedTableSource(source));
+    pub fn insert_table_sources(
+        &mut self,
+        key: TableSourceKey,
+        sources: Vec<Arc<dyn TableSource>>,
+    ) {
+        self.table_sources.insert(key, SharedTableSources(sources));
+    }
+
+    pub fn get_catalog_table_lookup(
+        &self,
+        key: &CatalogTableLookupKey,
+    ) -> Option<CatalogTableLookup> {
+        self.catalog_table_lookups.get(key).cloned()
+    }
+
+    pub fn insert_catalog_table_lookup(
+        &mut self,
+        key: CatalogTableLookupKey,
+        lookup: CatalogTableLookup,
+    ) {
+        self.catalog_table_lookups.insert(key, lookup);
     }
 
     /// Returns the output attributes of the CTE definitions referenced so far.

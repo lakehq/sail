@@ -87,15 +87,21 @@ pub enum Statement {
         catalog: Catalog,
         name: Either<Ident, StringLiteral>,
     },
+    // `USE CATALOG` and `USE DATABASE` come before `USE`, which reads a name that is one of
+    // these keywords as the name of a database.
+    UseCatalog {
+        r#use: Use,
+        catalog: Catalog,
+        name: Ident,
+    },
     UseDatabase {
         r#use: Use,
         database: DatabaseKeyword,
         name: ObjectName,
     },
-    UseCatalog {
+    Use {
         r#use: Use,
-        catalog: Catalog,
-        name: Ident,
+        name: ObjectName,
     },
     CreateDatabase {
         create: Create,
@@ -896,6 +902,7 @@ pub enum AlterTableOperation {
         action: SnapshotReferenceCreateAction,
         kind: SnapshotReferenceKind,
         if_not_exists: Option<(If, Not, Exists)>,
+        #[parser(function = |_, o| NumberLiteral::parser((), o).not().ignore_then(Ident::parser((), o)))]
         name: Ident,
         version: Option<(
             As,
@@ -915,6 +922,7 @@ pub enum AlterTableOperation {
         drop: Drop,
         kind: SnapshotReferenceKind,
         if_exists: Option<(If, Exists)>,
+        #[parser(function = |_, o| NumberLiteral::parser((), o).not().ignore_then(Ident::parser((), o)))]
         name: Ident,
     },
     SetIdentifierFields {
