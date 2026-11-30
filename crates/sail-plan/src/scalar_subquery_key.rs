@@ -8,8 +8,8 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, Tre
 use datafusion_common::{Column, TableReference, plan_err};
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
-    AggregateUDF, AggregateUDFImpl, Expr, Extension, LogicalPlan, Projection, ScalarUDF, Subquery,
-    TableSource, Union, UserDefinedLogicalNode, Volatility, WindowFunctionDefinition,
+    AggregateUDF, AggregateUDFImpl, Distinct, Expr, Extension, LogicalPlan, Projection, ScalarUDF,
+    Subquery, TableSource, Union, UserDefinedLogicalNode, Volatility, WindowFunctionDefinition,
 };
 use sail_common_datafusion::input_file::is_input_file_metadata_function;
 use sail_common_datafusion::udf::StreamUDF;
@@ -253,6 +253,9 @@ fn has_outer_only_filters(plan: &LogicalPlan) -> bool {
             !p.expr.iter().any(Expr::contains_outer) && has_outer_only_filters(&p.input)
         }
         LogicalPlan::SubqueryAlias(a) => has_outer_only_filters(&a.input),
+        // An outer-only filter keeps every row or removes them all, so it can
+        // move above DISTINCT without introducing an inner binding.
+        LogicalPlan::Distinct(Distinct::All(input)) => has_outer_only_filters(input),
         LogicalPlan::Sort(s) if s.fetch.is_none() => {
             !s.expr.iter().any(|sort| sort.expr.contains_outer())
                 && has_outer_only_filters(&s.input)
