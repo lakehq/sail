@@ -138,7 +138,21 @@ def test_in_subquery_conditional(spark, conditional, expected):
     assert [row.k for row in result.collect()] == expected
 
 
-@pytest.mark.parametrize("select", [pytest.param("SELECT", id="plain"), pytest.param("SELECT DISTINCT", id="distinct")])
+@pytest.mark.parametrize(
+    "subquery",
+    [
+        pytest.param("SELECT v FROM rhs WHERE {predicate}", id="plain"),
+        pytest.param("SELECT DISTINCT v FROM rhs WHERE {predicate}", id="distinct"),
+        pytest.param(
+            "SELECT r.v FROM (SELECT v FROM rhs WHERE {predicate}) r CROSS JOIN (VALUES (1), (2)) t(n)",
+            id="derived-join",
+        ),
+        pytest.param(
+            "SELECT r.v FROM (VALUES (1), (2)) t(n) JOIN (SELECT * FROM rhs WHERE {predicate}) r ON r.g = t.n",
+            id="derived-right-join-input",
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     ("then_filter", "else_filter", "expected"),
     [
@@ -148,12 +162,13 @@ def test_in_subquery_conditional(spark, conditional, expected):
         pytest.param("rhs.g = o.g", "rhs.g = o.g", [0, 2, 3, 4], id="distinct-inner-bindings"),
     ],
 )
-def test_correlated_in_subquery_conditional(spark, select, then_filter, else_filter, expected):
+def test_correlated_in_subquery_conditional(spark, subquery, then_filter, else_filter, expected):
+    then_query = subquery.format(predicate=then_filter)
+    else_query = subquery.format(predicate=else_filter)
     result = spark.sql(f"""
         WITH rhs(g, v) AS (VALUES (1, 1), (1, CAST(NULL AS INT)), (1, CAST(NULL AS INT)), (2, 2))
         SELECT k FROM VALUES (0, 1, 2), (1, 1, 2), (2, 1, 2), (3, 2, 1), (4, 3, 2) o(k, g, other)
-        WHERE NOT IF(o.k = 0, o.k IN ({select} v FROM rhs WHERE {then_filter}),
-                              o.k IN ({select} v FROM rhs WHERE {else_filter}))
+        WHERE NOT IF(o.k = 0, o.k IN ({then_query}), o.k IN ({else_query}))
         ORDER BY k
     """)
     assert [row.k for row in result.collect()] == expected

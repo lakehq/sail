@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, TableReference, plan_err};
+use datafusion_common::{Column, JoinType, TableReference, plan_err};
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
     AggregateUDF, AggregateUDFImpl, Distinct, Expr, Extension, LogicalPlan, Projection, ScalarUDF,
-    Subquery, TableSource, Union, UserDefinedLogicalNode, Volatility, WindowFunctionDefinition,
+    Subquery, SubqueryAlias, TableSource, Union, UserDefinedLogicalNode, Volatility,
+    WindowFunctionDefinition,
 };
 use sail_common_datafusion::input_file::is_input_file_metadata_function;
 use sail_common_datafusion::udf::StreamUDF;
@@ -256,6 +257,11 @@ fn has_outer_only_filters(plan: &LogicalPlan) -> bool {
         // An outer-only filter keeps every row or removes them all, so it can
         // move above DISTINCT without introducing an inner binding.
         LogicalPlan::Distinct(Distinct::All(input)) => has_outer_only_filters(input),
+        LogicalPlan::Join(j)
+            if j.join_type == JoinType::Inner && !plan.contains_outer_reference() =>
+        {
+            has_outer_only_filters(&j.left) && has_outer_only_filters(&j.right)
+        }
         LogicalPlan::Sort(s) if s.fetch.is_none() => {
             !s.expr.iter().any(|sort| sort.expr.contains_outer())
                 && has_outer_only_filters(&s.input)
@@ -319,7 +325,19 @@ impl NameNormalizer {
         let inputs = plan.inputs();
         let new_inputs = inputs
             .iter()
-            .map(|input| self.plan(input))
+            .map(|input| {
+                let input = self.plan(input)?;
+                // Removing relation aliases can give both join inputs a field called
+                // column1 (for example, two VALUES relations). Bind each side separately.
+                if matches!(plan, LogicalPlan::Join(_)) {
+                    Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                        Arc::new(input),
+                        self.fresh(),
+                    )?))
+                } else {
+                    Ok(input)
+                }
+            })
             .collect::<datafusion_common::Result<Vec<_>>>()?;
         for (input, new_input) in inputs.iter().zip(&new_inputs) {
             if input.schema().fields().len() != new_input.schema().fields().len() {
