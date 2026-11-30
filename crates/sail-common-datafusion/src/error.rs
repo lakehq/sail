@@ -13,9 +13,9 @@ use thiserror::Error;
 pub enum ReadPathError {
     #[error("Path does not exist: {0}.")]
     PathNotFound(String),
-    #[error("Delta table `{0}` doesn't exist.")]
+    #[error("Delta table `{0}` doesn't exist. No commits found in _delta_log.")]
     DeltaTableNotFound(String),
-    #[error("Iceberg table not found at `{0}`.")]
+    #[error("Iceberg table not found at `{0}`. No table metadata found.")]
     IcebergTableNotFound(String),
     #[error("Unable to infer schema for {format} at {locations}. It must be specified manually.")]
     UnableToInferSchema { format: String, locations: String },

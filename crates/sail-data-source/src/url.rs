@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::mem;
 use std::path::PathBuf;
 
@@ -13,10 +14,13 @@ use futures::TryStreamExt;
 use glob::Pattern;
 use log::debug;
 use object_store::ObjectStoreExt;
+use object_store::path::Path as ObjectPath;
 use percent_encoding::{percent_decode, percent_encode_byte};
 use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::utils::items::ItemTaker;
 use url::Url;
+
+use crate::listing::utils::has_hidden_path_component;
 
 /// A parsed pattern segment in a glob pattern.
 #[derive(Clone, Debug, PartialEq)]
@@ -781,7 +785,7 @@ pub async fn ensure_read_path_exists(ctx: &dyn Session, url: &ListingTableUrl) -
         tokio::fs::try_exists(path.components().collect::<PathBuf>()).await?
     } else {
         let store = ctx.runtime_env().object_store(url)?;
-        if store.list(Some(url.prefix())).try_next().await?.is_some() {
+        if store.list(Some(url.prefix())).try_next().await?.is_some() || url.prefix().is_root() {
             true
         } else {
             match store.head(url.prefix()).await {
@@ -825,10 +829,15 @@ pub(crate) async fn resolve_read_urls(
         let mut matches = vec![];
         let input = GlobUrl::parse_with_syntax(&path, syntax)?;
         let expand_input_globs = hadoop_paths || (validate_inputs && input.is_glob);
+        let single_root = input.urls.len() == 1;
         for url in input.urls {
             let url = rewrite_directory_url(url, ctx).await?;
             if expand_input_globs && let Some(pattern) = url.glob {
-                matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
+                if hadoop_paths {
+                    matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
+                } else {
+                    matches.extend(expand_url_glob(ctx, url.base, pattern, single_root).await?);
+                }
             } else {
                 let url: ListingTableUrl = if expand_input_globs {
                     url
@@ -915,13 +924,79 @@ async fn directory_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<bo
     Ok(entries.common_prefixes.contains(prefix))
 }
 
+/// Match URL globs against the same relative paths used by the file scan.
+async fn expand_url_glob(
+    ctx: &dyn Session,
+    base: Url,
+    pattern: Pattern,
+    single_root: bool,
+) -> Result<Vec<ListingTableUrl>> {
+    let root = ListingTableUrl::try_new(base, Some(pattern.clone()))?;
+    let store = ctx.runtime_env().object_store(&root)?;
+    let ignore_subdirectory = ctx
+        .config_options()
+        .execution
+        .listing_table_ignore_subdirectory;
+    let mut matches = Vec::new();
+    let mut directories = HashSet::new();
+    let mut keep_glob = single_root;
+    let mut matched_file = false;
+    let mut objects = store.list(Some(root.prefix()));
+    while let Some(object) = objects.try_next().await? {
+        let selected = root.contains(&object.location, ignore_subdirectory);
+        matched_file |= selected;
+        // A directory selected as a read root already includes its descendants.
+        let directory = std::iter::successors(object.location.parent(), |dir| dir.parent())
+            .take_while(|dir| dir != root.prefix())
+            .filter(|dir| matches_directory(&pattern, root.prefix(), dir))
+            .last();
+        if let Some(directory) = directory {
+            directories.insert(directory);
+            keep_glob &= selected;
+        } else if selected && !has_hidden_path_component(&root, &object.location) {
+            matches.push((object.location, false));
+        }
+    }
+    if matched_file || !directories.is_empty() {
+        // Retain the prefix for partition discovery. Overlapping brace alternatives
+        // and directories containing extra files need concrete roots.
+        if keep_glob || (directories.is_empty() && matches.is_empty()) {
+            return Ok(vec![root]);
+        }
+        matches.extend(directories.into_iter().map(|dir| (dir, true)));
+        return listing_roots_from_paths(&root, matches);
+    }
+
+    // Flat object listings omit empty directories.
+    let mut parents = vec![root.prefix().clone()];
+    while let Some(parent) = parents.pop() {
+        for dir in store
+            .list_with_delimiter(Some(&parent))
+            .await?
+            .common_prefixes
+        {
+            if matches_directory(&pattern, root.prefix(), &dir) {
+                return Ok(vec![root]);
+            }
+            parents.push(dir);
+        }
+    }
+    Ok(vec![])
+}
+
+fn matches_directory(pattern: &Pattern, prefix: &ObjectPath, dir: &ObjectPath) -> bool {
+    dir.as_ref()
+        .strip_prefix(prefix.as_ref())
+        .is_some_and(|relative| pattern.matches(relative.trim_start_matches('/')))
+}
+
 /// Expand one path component at a time so directories (including empty ones) can be roots.
 async fn expand_listing_roots(
     ctx: &dyn Session,
     base: Url,
     pattern: &Pattern,
 ) -> Result<Vec<ListingTableUrl>> {
-    let root = ListingTableUrl::try_new(base.clone(), None)?;
+    let root = ListingTableUrl::try_new(base, None)?;
     let store = ctx.runtime_env().object_store(&root)?;
     let mut parents = vec![root.prefix().clone()];
     let mut matches = vec![];
@@ -955,6 +1030,14 @@ async fn expand_listing_roots(
         parents = children;
     }
     matches.extend(parents.into_iter().map(|path| (path, true)));
+    listing_roots_from_paths(&root, matches)
+}
+
+fn listing_roots_from_paths(
+    root: &ListingTableUrl,
+    matches: Vec<(ObjectPath, bool)>,
+) -> Result<Vec<ListingTableUrl>> {
+    let base = root.get_url();
     matches
         .into_iter()
         .map(|(path, directory)| {

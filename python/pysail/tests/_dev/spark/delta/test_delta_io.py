@@ -60,6 +60,18 @@ def test_delta_read_without_commits(spark, tmp_path, case, condition, options):
     assert path.as_posix() in str(error.value)
 
 
+def test_delta_empty_object_store_root(spark):
+    with pytest.raises(AnalysisException, match=r"\[DELTA_TABLE_NOT_FOUND\]") as error:
+        spark.read.format("delta").load("memory:///").collect()
+    assert "memory:///" in str(error.value)
+    assert "No commits found in _delta_log" in str(error.value)
+
+    missing = "memory:///missing-table"
+    with pytest.raises(AnalysisException, match=r"\[PATH_NOT_FOUND\]") as error:
+        spark.read.format("delta").load(missing).collect()
+    assert missing in str(error.value)
+
+
 def test_delta_time_travel_unavailable_history(spark, tmp_path):
     path = str(tmp_path / "table")
     spark.range(1).write.format("delta").save(path)

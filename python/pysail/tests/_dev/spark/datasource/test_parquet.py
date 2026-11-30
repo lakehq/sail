@@ -54,6 +54,50 @@ def test_parquet_glob_validated_before_filtering(spark, tmp_path):
     assert spark.read.schema("id BIGINT").parquet(str(tmp_path / "empty-*")).collect() == []
 
 
+@pytest.mark.parametrize("explicit_schema", [False, True])
+def test_parquet_recursive_url_glob(spark, tmp_path, explicit_schema):
+    for depth, directory in enumerate([tmp_path, tmp_path / "a", tmp_path / "a/b", tmp_path / "a/b/c"]):
+        directory.mkdir(exist_ok=True)
+        pq.write_table(pa.table({"id": [depth]}), directory / "data.parquet")
+
+    reader = spark.read.schema("id BIGINT") if explicit_schema else spark.read
+    pattern = str(tmp_path / "**" / "*.parquet")
+    expected = [Row(id=1)] if is_jvm_spark() else [Row(id=i) for i in range(4)]
+    # Hadoop globbing consumes one component per wildcard. Sail's default URL
+    # glob matches the relative path, including zero or more directories.
+    assert reader.parquet(pattern).orderBy("id").collect() == expected
+    assert reader.option("recursiveFileLookup", "true").parquet(pattern).collect() == [Row(id=1)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail URL globs match relative paths")
+def test_parquet_recursive_glob_alternatives(spark, tmp_path):
+    nested = tmp_path / "a" / "b"
+    nested.mkdir(parents=True)
+    pq.write_table(pa.table({"id": [1]}), nested / "first.parquet")
+    pq.write_table(pa.table({"id": [2]}), nested / "second.parquet")
+    hidden = nested / "_temporary"
+    hidden.mkdir()
+    pq.write_table(pa.table({"id": [3]}), hidden / "first.parquet")
+    df = spark.read.parquet(str(tmp_path / "{**/first*,**/*.parquet}"))
+    assert df.orderBy("id").collect() == [Row(id=1), Row(id=2)]
+    assert len(df.inputFiles()) == 2
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail URL globs match relative paths")
+def test_parquet_url_glob_file_and_directory_roots(spark, tmp_path):
+    nested = tmp_path / "a" / "b"
+    directory = nested / "table.parquet"
+    directory.mkdir(parents=True)
+    for i, path in enumerate([tmp_path / "top.parquet", nested / "deep.parquet", directory / "part-0"]):
+        pq.write_table(pa.table({"id": [i]}), path)
+    df = spark.read.parquet(str(tmp_path / "*.parquet"))
+    assert df.orderBy("id").collect() == [Row(id=0), Row(id=1), Row(id=2)]
+
+    (nested / "empty-input").mkdir()
+    empty_glob = str(tmp_path / "**/empty-*")
+    assert spark.read.schema("id BIGINT").parquet(empty_glob).collect() == []
+
+
 def test_parquet_empty_directory_schema(spark, tmp_path):
     (tmp_path / "_SUCCESS").touch()
     with pytest.raises(AnalysisException, match=r"\[UNABLE_TO_INFER_SCHEMA\]") as error:

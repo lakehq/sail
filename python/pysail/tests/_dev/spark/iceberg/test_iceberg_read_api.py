@@ -87,6 +87,18 @@ def test_iceberg_read_without_table_metadata(spark, tmp_path, case, condition, s
     assert path.as_posix() in str(error.value)
 
 
+def test_iceberg_empty_object_store_root(spark):
+    with pytest.raises(AnalysisException, match=r"\[TABLE_OR_VIEW_NOT_FOUND\]") as error:
+        spark.read.format("iceberg").load("memory:///").collect()
+    assert "memory:///" in str(error.value)
+    assert "No table metadata found" in str(error.value)
+
+    missing = "memory:///missing-table"
+    with pytest.raises(AnalysisException, match=r"\[PATH_NOT_FOUND\]") as error:
+        spark.read.format("iceberg").load(missing).collect()
+    assert missing in str(error.value)
+
+
 @pytest.mark.parametrize("directory", ["ordinary", "literal#files"])
 def test_iceberg_load_preserves_paths_and_uris(spark, tmp_path, directory):
     path = tmp_path / directory
