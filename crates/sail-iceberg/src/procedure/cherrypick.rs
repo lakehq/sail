@@ -201,7 +201,7 @@ pub(super) async fn prepare(
             .with_first_row_id(start)
             .with_added_rows(next - start);
     }
-    prepared.manifests = replay.finish(list_path)?;
+    prepared.staged_files = replay.finish(list_path)?;
     prepared.updates.insert(
         0,
         TableUpdate::AddSnapshot {
