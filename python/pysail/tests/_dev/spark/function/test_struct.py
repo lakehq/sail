@@ -2,6 +2,7 @@
 
 import pyspark.sql.functions as F  # noqa: N812
 import pytest
+from pyspark.errors import AnalysisException
 from pyspark.sql import Row
 
 
@@ -54,3 +55,16 @@ def test_struct_membership_in_subquery(spark):
         ) ORDER BY id
     """)
     assert [row.id for row in result.collect()] == [0, 1]
+
+
+@pytest.mark.parametrize("comparison", ["= r", "IN (r)", "IN (SELECT r FROM structs)"])
+def test_struct_comparison_rejects_nested_map(spark, comparison):
+    query = f"""
+        WITH structs AS (
+            SELECT named_struct('a', map(1, id), 'b', id) AS l,
+                   named_struct('b', map(1, id), 'a', id) AS r FROM range(2)
+        )
+        SELECT l {comparison} FROM structs
+    """  # noqa: S608
+    with pytest.raises(AnalysisException, match=r"(?i)map|order"):
+        spark.sql(query).collect()

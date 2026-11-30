@@ -5,6 +5,7 @@ use std::sync::Arc;
 use arrow_schema as adt;
 use sail_common::spec;
 use sail_common_datafusion::data_type::DataTypeResolver;
+use sail_common_datafusion::variant::is_variant_storage_field;
 
 use crate::config::DefaultTimestampType;
 use crate::error::PlanResult;
@@ -84,5 +85,26 @@ impl PlanResolver<'_> {
         Ok(self
             .data_type_resolver(false)
             .resolve_timezone(timestamp_type)?)
+    }
+}
+
+/// Whether Spark can order values of the type, as in `RowOrdering.isOrderable`.
+pub(super) fn is_orderable_field(field: &adt::Field) -> bool {
+    !is_variant_storage_field(field) && is_orderable(field.data_type())
+}
+
+pub(super) fn is_orderable(data_type: &adt::DataType) -> bool {
+    match data_type {
+        adt::DataType::Map(_, _) | adt::DataType::Interval(adt::IntervalUnit::MonthDayNano) => {
+            false
+        }
+        adt::DataType::List(field)
+        | adt::DataType::LargeList(field)
+        | adt::DataType::FixedSizeList(field, _)
+        | adt::DataType::ListView(field)
+        | adt::DataType::LargeListView(field) => is_orderable_field(field),
+        adt::DataType::Struct(fields) => fields.iter().all(|field| is_orderable_field(field)),
+        adt::DataType::Dictionary(_, value) => is_orderable(value),
+        _ => true,
     }
 }

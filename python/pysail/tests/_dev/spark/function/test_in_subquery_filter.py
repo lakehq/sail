@@ -74,6 +74,8 @@ def membership_views(spark):
         pytest.param("(o.k > 0) IS NULL", [4, 6], id="nullable-boolean-control"),
         pytest.param("({included} = false) <=> false", list(range(7)), id="nested-equality"),
         pytest.param("({excluded} != true) <=> false", [2, 3, 4, 6], id="nested-inequality"),
+        pytest.param("(NOT ({included} = (1 = 1))) <=> false", list(range(7)), id="negated-folded-true"),
+        pytest.param("(NOT ({included} = false)) <=> false", [2, 3, 4, 6], id="negated-folded-false"),
         pytest.param("(NOT {included}) <=> false", list(range(7)), id="value-negation"),
         pytest.param("(NOT NOT {included}) <=> false", [2, 3, 4, 6], id="double-negation"),
         pytest.param("(NOT ({included} OR id = 2)) <=> false", list(range(7)), id="negated-or"),

@@ -25,6 +25,7 @@ use super::cast::build_rename_target_type;
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
+use crate::resolver::data_type::is_orderable;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
 
@@ -382,8 +383,10 @@ pub(super) fn coerce_comparison_predicate(
                 list = list
                     .into_iter()
                     .zip(&list_types)
-                    .map(|(value, ty)| align_comparison_names(value, ty, &expr_type).0)
-                    .collect();
+                    .map(|(value, ty)| {
+                        align_comparison_names(value, ty, &expr_type).map(|(expr, _)| expr)
+                    })
+                    .collect::<DataFusionResult<_>>()?;
                 return Ok(expr::Expr::InList(InList::new(expr, list, negated)));
             }
             let mut data_types = Vec::with_capacity(list_types.len() + 1);
@@ -847,16 +850,21 @@ fn align_comparison_names(
     expr: expr::Expr,
     source: &DataType,
     reference: &DataType,
-) -> (expr::Expr, bool) {
+) -> DataFusionResult<(expr::Expr, bool)> {
+    if !is_orderable(source) || !is_orderable(reference) {
+        return datafusion_common::plan_err!(
+            "comparison requires orderable fields, got {source} and {reference}"
+        );
+    }
     let target = build_rename_target_type(source, reference);
-    if target == *source {
+    Ok(if target == *source {
         (expr, false)
     } else {
         (
             ScalarUDF::from(StructRename::new(target)).call(vec![expr]),
             true,
         )
-    }
+    })
 }
 
 fn cast_comparison_operand(expression: expr::Expr, from: &DataType, to: &DataType) -> expr::Expr {
@@ -884,7 +892,7 @@ fn coerce_comparison_pair(
     {
         return Ok((
             left,
-            align_comparison_names(right, &right_type, &left_type).0,
+            align_comparison_names(right, &right_type, &left_type)?.0,
         ));
     }
 
@@ -1041,7 +1049,7 @@ pub(super) fn coerce_in_subquery_pair(
         && left_type != right_type
         && equals_structurally_ignore_nullability(left_type, right_type)
     {
-        let (right, changed) = align_comparison_names(right, right_type, left_type);
+        let (right, changed) = align_comparison_names(right, right_type, left_type)?;
         return Ok((left, right, false, changed));
     }
     let targets = (config.ansi_mode
