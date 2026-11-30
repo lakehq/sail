@@ -309,7 +309,8 @@ pub(super) async fn compute(
     for s in pending.into_iter().rev() {
         let (source, path) = store.resolve(s.manifest_list())?;
         let data = read_input(source.get(&path).await?, &mut input_remaining).await?;
-        let list = ManifestList::read_entries(&data).map_err(DataFusionError::Execution)?;
+        let list =
+            ManifestList::read_entries(&data, usize::MAX).map_err(DataFusionError::Execution)?;
         for manifest in list {
             let manifest = manifest.map_err(DataFusionError::Execution)?;
             if incremental && manifest.added_snapshot_id != s.snapshot_id() {

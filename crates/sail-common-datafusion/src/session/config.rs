@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, internal_datafusion_err};
 
 use crate::extension::SessionExtension;
@@ -62,6 +63,29 @@ impl SessionConfigService {
 impl SessionExtension for SessionConfigService {
     fn name() -> &'static str {
         "SessionConfigService"
+    }
+}
+
+/// A session extension storing the immutable DataFusion configuration options
+/// captured when the session was created.
+#[derive(Debug)]
+pub struct InitialConfigOptions {
+    options: Arc<ConfigOptions>,
+}
+
+impl InitialConfigOptions {
+    pub fn new(options: Arc<ConfigOptions>) -> Self {
+        Self { options }
+    }
+
+    pub fn options(&self) -> &ConfigOptions {
+        self.options.as_ref()
+    }
+}
+
+impl SessionExtension for InitialConfigOptions {
+    fn name() -> &'static str {
+        "InitialConfigOptions"
     }
 }
 

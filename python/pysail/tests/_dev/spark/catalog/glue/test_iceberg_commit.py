@@ -481,21 +481,19 @@ def test_add_files_uses_registered_glue_partitions(spark, moto_endpoint, tmp_pat
         for value, row_id in [("a", 1), ("b", 2), ("orc", 3)]:
             location = tmp_path / f"part%20{value}"
             location.mkdir()
+            descriptor = {"Location": location.as_uri().replace("%2520", "%20")}
             if value != "orc":
                 pq.write_table(pa.table({"id": [row_id]}), location / "part.parquet")
+            if value == "b":
+                descriptor["InputFormat"] = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
+            elif value == "orc":
+                descriptor["InputFormat"] = "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"
             client.create_partition(
                 DatabaseName=database,
                 TableName=source,
                 PartitionInput={
                     "Values": ["zone", value],
-                    "StorageDescriptor": {
-                        "Location": location.as_uri().replace("%2520", "%20"),
-                        "InputFormat": (
-                            "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"
-                            if value == "orc"
-                            else "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
-                        ),
-                    },
+                    "StorageDescriptor": descriptor,
                 },
             )
         with pytest.raises(Exception, match="Unsupported add_files partition format: orc"):
@@ -550,3 +548,21 @@ def test_stats_for_glue_partition_transforms(spark, tmp_path, moto_endpoint, tra
         assert _blobs(metadata["statistics"][0])[1][0] == 2
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_snapshot_publication(spark, moto_endpoint, tmp_path):
+    from pysail.testing._dev.spark.iceberg import exercise_snapshot_publication
+
+    database = "glue_publication"
+    table = f"{database}.items"
+    spark.sql(f"CREATE DATABASE {database}")
+    try:
+        spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+
+        def load_table():
+            pointer = _metadata_location(moto_endpoint, database, "items")
+            return pointer, _load_metadata_json(pointer)
+
+        exercise_snapshot_publication(spark, table, load_table)
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")

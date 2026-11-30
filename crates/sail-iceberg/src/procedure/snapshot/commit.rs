@@ -8,7 +8,7 @@ use object_store::path::Path;
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
 use crate::catalog_support::commit::{
     CatalogCommitOutcome, CatalogTableInfo, IcebergCatalogCommitCoordinator,
-    IcebergCatalogCommitMode, catalog_requirements,
+    IcebergCatalogCommitMode, catalog_requirements, is_catalog_conflict,
 };
 use crate::io::StoreContext;
 use crate::lake_source::{
@@ -20,6 +20,7 @@ use crate::operations::metadata_commit::{
     PreviousMetadataFile, apply_snapshot_updates,
 };
 use crate::operations::snapshot::CreatedPathCleanup;
+use crate::procedure::cherrypick::CherryPick;
 use crate::procedure::expire_snapshots::{Expiration, ExpireSnapshots};
 use crate::procedure::rewrite_manifests::RewriteManifests;
 use crate::spec::TableMetadata;
@@ -34,6 +35,7 @@ const MAX_PROCEDURE_COMMIT_RETRIES: usize = 5;
 pub(crate) enum ProcedureCommitOperation {
     Stats(crate::procedure::stats::ComputeStats),
     Snapshot(SnapshotOperation),
+    CherryPick(CherryPick),
     AddFiles(crate::procedure::add_files::AddFiles),
     RewriteManifests(RewriteManifests),
     ExpireSnapshots(ExpireSnapshots),
@@ -48,6 +50,12 @@ impl From<crate::procedure::add_files::AddFiles> for ProcedureCommitOperation {
 impl From<crate::procedure::stats::ComputeStats> for ProcedureCommitOperation {
     fn from(operation: crate::procedure::stats::ComputeStats) -> Self {
         Self::Stats(operation)
+    }
+}
+
+impl From<CherryPick> for ProcedureCommitOperation {
+    fn from(source: CherryPick) -> Self {
+        Self::CherryPick(source)
     }
 }
 
@@ -237,6 +245,20 @@ pub(crate) async fn commit_snapshot_operation(
                     )
                     .await?
             }
+            ProcedureCommitOperation::CherryPick(source) => {
+                let snapshot = source.resolve(&metadata)?;
+                // Retry the same source snapshot even if another writer reuses the WAP ID.
+                *source = CherryPick::Snapshot(snapshot.snapshot_id);
+                crate::procedure::cherrypick::prepare(
+                    &store_context,
+                    table_url,
+                    &metadata,
+                    snapshot,
+                    output_schema.clone(),
+                    commit_mode.uses_catalog_commit(),
+                )
+                .await?
+            }
             ProcedureCommitOperation::AddFiles(operation) => {
                 operation
                     .prepare(
@@ -315,10 +337,10 @@ pub(crate) async fn commit_snapshot_operation(
         let mut use_metadata_location_fallback = commit_mode.uses_metadata_location_update();
         if let Some((table, context)) = catalog_commit {
             cleanup.publication_started();
-            let outcome = IcebergCatalogCommitCoordinator::new(ctx, table)
+            let result = IcebergCatalogCommitCoordinator::new(ctx, table)
                 .commit(context, requirements, updates)
                 .await;
-            if let Err(DataFusionError::External(error)) = &outcome
+            if let Err(DataFusionError::External(error)) = &result
                 && matches!(
                     error.downcast_ref::<sail_catalog::error::CatalogError>(),
                     Some(sail_catalog::error::CatalogError::CommitRejected(_))
@@ -326,7 +348,7 @@ pub(crate) async fn commit_snapshot_operation(
             {
                 cleanup.cleanup().await;
             }
-            match outcome? {
+            match result? {
                 CatalogCommitOutcome::Committed(committed) => {
                     if is_expiration {
                         validate_expiration_response(
@@ -670,12 +692,6 @@ fn validate_expiration_response(
             ),
         ))
     })
-}
-
-fn is_catalog_conflict(error: &DataFusionError) -> bool {
-    matches!(error, DataFusionError::External(error)
-        if matches!(error.downcast_ref::<sail_catalog::error::CatalogError>(),
-            Some(sail_catalog::error::CatalogError::Conflict(_))))
 }
 
 fn procedure_commit_conflict() -> DataFusionError {
