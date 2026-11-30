@@ -93,7 +93,7 @@ pub(super) fn is_orderable_field(field: &adt::Field) -> bool {
     !is_variant_storage_field(field) && is_orderable(field.data_type())
 }
 
-pub(super) fn is_orderable(data_type: &adt::DataType) -> bool {
+fn is_orderable(data_type: &adt::DataType) -> bool {
     match data_type {
         adt::DataType::Map(_, _) | adt::DataType::Interval(adt::IntervalUnit::MonthDayNano) => {
             false

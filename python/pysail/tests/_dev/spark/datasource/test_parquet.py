@@ -2088,3 +2088,15 @@ def test_listing_hive_null_partitions_append_overwrite_and_pruning(spark, tmp_pa
         for file in path.rglob("*")
         if file.is_file() and not file.name.startswith((".", "_"))
     } == {f"p={sentinel}/q={sentinel}"}
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Reads dictionary-encoded partition keys from the Sail Arrow file source")
+def test_hive_dictionary_string_partition(spark, tmp_path):
+    source = tmp_path / "source.arrow"
+    table = pa.table({"id": [0, 1, 2], "p": pa.array(["", None, "x"]).dictionary_encode()})
+    with pa.ipc.new_file(str(source), table.schema) as writer:
+        writer.write_table(table)
+    output = tmp_path / "partitioned"
+    spark.read.format("arrow").load(str(source)).write.partitionBy("p").parquet(str(output))
+    assert {part.name for part in output.glob("p=*")} == {"p=__HIVE_DEFAULT_PARTITION__", "p=x"}
+    assert spark.read.parquet(str(output)).orderBy("id").collect() == [(0, None), (1, None), (2, "x")]

@@ -11,7 +11,7 @@ use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit}
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
-use sail_common_datafusion::data_type::equals_structurally_ignore_nullability;
+use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -21,11 +21,10 @@ use sail_logical_optimizer::type_coercion::{
     case_result_type, cast_case_result_value, cast_nested_value,
 };
 
-use super::cast::build_rename_target_type;
+use super::struct_comparison::align_comparison_inputs;
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
-use crate::resolver::data_type::is_orderable;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
 
@@ -370,25 +369,21 @@ pub(super) fn coerce_comparison_predicate(
             mut list,
             negated,
         }) => {
+            if expr.get_type(schema.as_ref())?.is_nested() {
+                let inputs = std::iter::once(*expr)
+                    .chain(list)
+                    .map(|value| (value, schema.as_ref()))
+                    .collect();
+                let (first, rest) =
+                    align_comparison_inputs(inputs, config.case_sensitive)?.at_least_one()?;
+                expr = Box::new(first.0);
+                list = rest.into_iter().map(|(value, _)| value).collect();
+            }
             let mut expr_type = expr.get_type(schema.as_ref())?;
             let mut list_types = list
                 .iter()
                 .map(|value| value.get_type(schema.as_ref()))
                 .collect::<DataFusionResult<Vec<_>>>()?;
-            if expr_type.is_nested()
-                && list_types.iter().all(|ty| {
-                    ty.is_null() || equals_structurally_ignore_nullability(&expr_type, ty)
-                })
-            {
-                list = list
-                    .into_iter()
-                    .zip(&list_types)
-                    .map(|(value, ty)| {
-                        align_comparison_names(value, ty, &expr_type).map(|(expr, _)| expr)
-                    })
-                    .collect::<DataFusionResult<_>>()?;
-                return Ok(expr::Expr::InList(InList::new(expr, list, negated)));
-            }
             let mut data_types = Vec::with_capacity(list_types.len() + 1);
             data_types.push(expr_type.clone());
             data_types.extend(list_types.iter().cloned());
@@ -846,27 +841,6 @@ pub(in crate::resolver) fn ansi_float_comparison_types(
     }
 }
 
-fn align_comparison_names(
-    expr: expr::Expr,
-    source: &DataType,
-    reference: &DataType,
-) -> DataFusionResult<(expr::Expr, bool)> {
-    if !is_orderable(source) || !is_orderable(reference) {
-        return datafusion_common::plan_err!(
-            "comparison requires orderable fields, got {source} and {reference}"
-        );
-    }
-    let target = build_rename_target_type(source, reference);
-    Ok(if target == *source {
-        (expr, false)
-    } else {
-        (
-            ScalarUDF::from(StructRename::new(target)).call(vec![expr]),
-            true,
-        )
-    })
-}
-
 fn cast_comparison_operand(expression: expr::Expr, from: &DataType, to: &DataType) -> expr::Expr {
     if from == to {
         expression
@@ -883,18 +857,18 @@ fn coerce_comparison_pair(
     schema: &DFSchemaRef,
     config: &PlanConfig,
 ) -> DataFusionResult<(expr::Expr, expr::Expr)> {
+    let (left, right) = if left.get_type(schema.as_ref())?.is_nested() {
+        let (left, right) = align_comparison_inputs(
+            vec![(left, schema.as_ref()), (right, schema.as_ref())],
+            config.case_sensitive,
+        )?
+        .two()?;
+        (left.0, right.0)
+    } else {
+        (left, right)
+    };
     let left_type = left.get_type(schema.as_ref())?;
     let right_type = right.get_type(schema.as_ref())?;
-
-    if left_type.is_nested()
-        && left_type != right_type
-        && equals_structurally_ignore_nullability(&left_type, &right_type)
-    {
-        return Ok((
-            left,
-            align_comparison_names(right, &right_type, &left_type)?.0,
-        ));
-    }
 
     if config.ansi_mode
         && widens_float_comparison(&[(&left, &left_type), (&right, &right_type)])
@@ -1041,17 +1015,20 @@ pub(super) fn coerce_in_subquery_pair(
     left_type: &DataType,
     left_schema: &DFSchemaRef,
     right: expr::Expr,
-    right_type: &DataType,
     right_schema: &DFSchemaRef,
     config: &PlanConfig,
 ) -> DataFusionResult<(expr::Expr, expr::Expr, bool, bool)> {
-    if left_type.is_nested()
-        && left_type != right_type
-        && equals_structurally_ignore_nullability(left_type, right_type)
-    {
-        let (right, changed) = align_comparison_names(right, right_type, left_type)?;
-        return Ok((left, right, false, changed));
-    }
+    let ((left, left_renamed), (right, right_renamed)) = if left_type.is_nested() {
+        align_comparison_inputs(
+            vec![(left, left_schema.as_ref()), (right, right_schema.as_ref())],
+            config.case_sensitive,
+        )?
+        .two()?
+    } else {
+        ((left, false), (right, false))
+    };
+    let left_type = &left.get_type(left_schema.as_ref())?;
+    let right_type = &right.get_type(right_schema.as_ref())?;
     let targets = (config.ansi_mode
         && widens_float_comparison(&[(&left, left_type), (&right, right_type)]))
     .then(|| {
@@ -1087,13 +1064,20 @@ pub(super) fn coerce_in_subquery_pair(
         config.ansi_mode,
         config.case_sensitive,
     ) else {
-        return Ok((left, right, left_numeric, right_numeric));
+        return Ok((
+            left,
+            right,
+            left_numeric || left_renamed,
+            right_numeric || right_renamed,
+        ));
     };
 
-    let left_changed =
-        left_numeric || timestamp_string_coercion_requires_rewrite(&left_type, &coercion);
-    let right_changed =
-        right_numeric || timestamp_string_coercion_requires_rewrite(&right_type, &coercion);
+    let left_changed = left_renamed
+        || left_numeric
+        || timestamp_string_coercion_requires_rewrite(&left_type, &coercion);
+    let right_changed = right_renamed
+        || right_numeric
+        || timestamp_string_coercion_requires_rewrite(&right_type, &coercion);
     let left = apply_timestamp_string_in_coercion(
         left,
         &left_type,

@@ -54,7 +54,6 @@ impl PlanResolver<'_> {
         }
         {
             let left_type = expr.get_type(schema.as_ref())?;
-            let right_type = subquery.schema().field(0).data_type().clone();
             let right_column = subquery
                 .schema()
                 .columns()
@@ -68,7 +67,6 @@ impl PlanResolver<'_> {
                 &left_type,
                 schema,
                 Expr::Column(right_column.clone()),
-                &right_type,
                 subquery.schema(),
                 &self.config,
             )?;
@@ -357,16 +355,11 @@ impl PlanResolver<'_> {
             .zip(subquery_cols)
             .map(|(outer, inner_col)| -> PlanResult<Expr> {
                 let outer_type = outer.get_type(schema.as_ref())?;
-                let (_, inner_field) = subquery_plan
-                    .schema()
-                    .qualified_field_from_column(&inner_col)?;
-                let inner_type = inner_field.data_type().clone();
                 let (outer, inner, _, _) = coerce_in_subquery_pair(
                     outer,
                     &outer_type,
                     schema,
                     Expr::Column(inner_col),
-                    &inner_type,
                     subquery_plan.schema(),
                     &self.config,
                 )?;

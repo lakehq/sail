@@ -290,7 +290,7 @@ async fn plan_file_write(
                         _ => cast(column, &schema, DataType::Utf8)?,
                     };
                     // Spark stores empty string partition keys in the Hive null partition.
-                    let string_key = field.data_type().is_string();
+                    let string_key = is_string_partition_key(field.data_type());
                     let value = if string_key {
                         Arc::new(ScalarFunctionExpr::try_new(
                             datafusion::functions::core::nullif(),
@@ -757,4 +757,11 @@ async fn get_files_with_limit(
 
     let inexact_stats = all_files.next().await.is_some();
     Ok((file_group, inexact_stats))
+}
+
+fn is_string_partition_key(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value) => is_string_partition_key(value),
+        _ => data_type.is_string(),
+    }
 }

@@ -9,6 +9,7 @@ use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, Vo
 use sail_common::spec;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_python_udf::udf::expr_contains_python_udf;
 
 use crate::error::PlanResult;
@@ -32,7 +33,7 @@ impl PlanResolver<'_> {
             .resolve_expressions_with_missing_inputs(vec![condition], input, state)
             .await?;
         let (input, predicate) = self.rewrite_partition_expressions(input, predicate, state)?;
-        let predicate = simplify_in_comparisons(predicate.one()?, input.schema())?;
+        let predicate = simplify_in_predicate(predicate.one()?, input.schema())?;
         let mut rewriter = ExistsRewriter::new_from_plan(input, state);
         let predicate = rewrite_filter_in(predicate, true, &mut rewriter)?;
         let filter =
@@ -41,12 +42,9 @@ impl PlanResolver<'_> {
     }
 }
 
-fn fold_boolean(expr: &Expr) -> Result<Option<bool>> {
+fn fold_constant(expr: &Expr) -> Result<Option<ScalarValue>> {
     if let Expr::Literal(value, _) = expr {
-        return Ok(match value {
-            ScalarValue::Boolean(value) => *value,
-            _ => None,
-        });
+        return Ok(Some(value.clone()));
     }
     // Only evaluate constants that are independent of the input and session.
     if expr.exists(|node| {
@@ -67,35 +65,78 @@ fn fold_boolean(expr: &Expr) -> Result<Option<bool>> {
     {
         return Ok(None);
     }
-    Ok(match LiteralEvaluator::new().evaluate(expr) {
-        Ok(ScalarValue::Boolean(value)) => value,
-        _ => None,
-    })
+    Ok(LiteralEvaluator::new().evaluate(expr).ok())
 }
 
-/// Simplify Boolean comparisons before choosing how to implement IN. Enclosing
-/// negations must see the simplified predicate, including any new NOT IN.
-fn simplify_in_comparisons(expr: Expr, schema: &DFSchema) -> Result<Expr> {
+/// Spark simplifies Boolean identities before lowering predicate subqueries.
+fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
+    let is_boolean = |expr: &Expr| {
+        expr.get_type(schema)
+            .is_ok_and(|ty| ty == DataType::Boolean)
+    };
     if !contains_in_subquery(&expr)? {
         return Ok(expr);
     }
     Ok(expr
         .transform_up(|expr| {
-            if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &expr
-                && matches!(op, Operator::Eq | Operator::NotEq)
-            {
-                for (constant, child) in [(right, left), (left, right)] {
-                    if contains_in_subquery(child)?
-                        && child
-                            .get_type(schema)
-                            .is_ok_and(|ty| ty == DataType::Boolean)
-                        && let Some(value) = fold_boolean(constant)?
-                    {
-                        let child = *child.clone();
-                        let negated = value == (*op == Operator::NotEq);
-                        return Ok(Transformed::yes(if negated { !child } else { child }));
+            if !contains_in_subquery(&expr)? || !is_boolean(&expr) {
+                return Ok(Transformed::no(expr));
+            }
+            match &expr {
+                Expr::BinaryExpr(BinaryExpr { left, op, right })
+                    if matches!(op, Operator::Eq | Operator::NotEq) =>
+                {
+                    for (constant, child) in [(right, left), (left, right)] {
+                        if is_boolean(child)
+                            && let Some(ScalarValue::Boolean(Some(value))) =
+                                fold_constant(constant)?
+                        {
+                            let child = *child.clone();
+                            let negated = value == (*op == Operator::NotEq);
+                            return Ok(Transformed::yes(if negated { !child } else { child }));
+                        }
                     }
                 }
+                Expr::Cast(cast) if is_boolean(&cast.expr) => {
+                    return Ok(Transformed::yes(*cast.expr.clone()));
+                }
+                Expr::TryCast(cast) if is_boolean(&cast.expr) => {
+                    return Ok(Transformed::yes(*cast.expr.clone()));
+                }
+                Expr::Case(case) if case.expr.is_none() => {
+                    for (condition, value) in &case.when_then_expr {
+                        match fold_constant(condition)? {
+                            Some(ScalarValue::Boolean(Some(true))) if is_boolean(value) => {
+                                return Ok(Transformed::yes(*value.clone()));
+                            }
+                            Some(ScalarValue::Boolean(Some(false))) => continue,
+                            Some(value) if value.is_null() => continue,
+                            _ => return Ok(Transformed::no(expr)),
+                        }
+                    }
+                    if let Some(value) = &case.else_expr
+                        && is_boolean(value)
+                    {
+                        return Ok(Transformed::yes(*value.clone()));
+                    }
+                }
+                Expr::ScalarFunction(f) if f.func.inner().is::<CoalesceFunc>() => {
+                    let mut remaining = None;
+                    for arg in &f.args {
+                        if fold_constant(arg)?.is_some_and(|value| value.is_null()) {
+                            continue;
+                        }
+                        if remaining.replace(arg).is_some() {
+                            return Ok(Transformed::no(expr));
+                        }
+                    }
+                    if let Some(value) = remaining
+                        && is_boolean(value)
+                    {
+                        return Ok(Transformed::yes(value.clone()));
+                    }
+                }
+                _ => {}
             }
             Ok(Transformed::no(expr))
         })?

@@ -2,8 +2,9 @@
 
 import pyspark.sql.functions as F  # noqa: N812
 import pytest
-from pyspark.errors import AnalysisException
+from pyspark.errors import AnalysisException, PySparkException
 from pyspark.sql import Row
+from pyspark.sql.types import LongType, StructField, StructType
 
 
 def test_struct_preserves_lambda_field_name(spark):
@@ -68,3 +69,81 @@ def test_struct_comparison_rejects_nested_map(spark, comparison):
     """  # noqa: S608
     with pytest.raises(AnalysisException, match=r"(?i)map|order"):
         spark.sql(query).collect()
+
+
+@pytest.mark.spark(version=">=4.0", reason="Uses VARIANT")
+@pytest.mark.parametrize("comparison", ["v = s", "s = v", "v IN (s)", "s IN (SELECT v FROM operands)"])
+def test_struct_comparison_rejects_variant_storage(spark, comparison):
+    query = f"""
+        WITH operands AS (
+            SELECT parse_json('1') AS v, named_struct('a', X'00', 'b', X'00') AS s
+        )
+        SELECT {comparison} FROM operands
+    """  # noqa: S608
+    with pytest.raises(AnalysisException, match=r"(?i)variant|order"):
+        spark.sql(query).collect()
+
+
+@pytest.mark.parametrize("names", [("x", "x"), ("", ""), ("a", "b")])
+@pytest.mark.parametrize("wrapper", ["{}", "named_struct('s', {})", "array({})"])
+def test_struct_comparison_coerces_each_position(spark, names, wrapper):
+    left = wrapper.format(f"named_struct('{names[0]}', cast(id AS int), '{names[1]}', id + 1)")
+    equal = wrapper.format(f"named_struct('{names[0]}', id, '{names[1]}', cast(id + 1 AS int))")
+    different = wrapper.format(f"named_struct('{names[0]}', id, '{names[1]}', cast(id + 2 AS int))")
+    result = spark.range(3).selectExpr(
+        f"{left} = {equal} AS eq", f"{left} IN ({different}) AS mismatch", f"{left} IN ({equal}) AS matched"
+    )
+    assert result.collect() == [Row(eq=True, mismatch=False, matched=True)] * 3
+
+
+@pytest.mark.parametrize("case_sensitive", [False, True])
+@pytest.mark.parametrize("operator", ["=", "IN"])
+def test_struct_comparison_uses_configured_resolver(spark, case_sensitive, operator):
+    previous = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", str(case_sensitive).lower())
+        left = "named_struct('x', cast(id AS int), 'x', id + 1)"
+        # An Arrow name-based cast could incorrectly read the second 'x' twice.
+        right = "named_struct('X', id, 'x', cast(id + 1 AS int))"
+        expression = f"{left} {operator} ({right}) AS matched"
+        if case_sensitive:
+            with pytest.raises(PySparkException, match=r"(?i)(struct|data type)"):
+                _ = spark.range(3).selectExpr(expression).schema
+        else:
+            assert spark.range(3).selectExpr(expression).collect() == [Row(matched=True)] * 3
+        with pytest.raises(PySparkException, match=r"(?i)(struct|data type)"):
+            _ = (
+                spark.range(3)
+                .selectExpr(
+                    f"named_struct('a', cast(id AS int), 'b', id + 1) {operator} (named_struct('b', id, 'a', id + 1))"
+                )
+                .schema
+            )
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", previous)
+
+
+def test_struct_in_finishes_numeric_widening_before_comparison(spark):
+    source = spark.range(3).selectExpr(
+        "named_struct('x', cast(id + 16777216 AS float), 'x', cast(id + 1 AS int)) AS l",
+        "named_struct('x', id + 16777216, 'x', id + 1) AS r",
+    )
+    assert source.selectExpr("l IN (r) AS matched").collect() == [Row(matched=value) for value in (True, False, True)]
+
+
+def test_struct_comparison_with_declared_child_nullability(spark):
+    left = StructType([StructField("x", LongType(), False), StructField("x", LongType(), False)])
+    right = StructType([StructField("a", LongType(), False), StructField("b", LongType(), True)])
+    frame = spark.createDataFrame(
+        [((1, 2), (1, 2)), ((1, 4), (1, None))], StructType([StructField("l", left), StructField("r", right)])
+    )
+    assert frame.selectExpr("l = r", "l IN (r)").collect() == [(True, True), (False, False)]
+
+
+def test_struct_subquery_widens_duplicate_fields_by_position(spark):
+    result = spark.sql("""
+        SELECT id FROM range(3) WHERE named_struct('x', CAST(id AS INT), 'x', id + 1) IN (
+            SELECT named_struct('x', x, 'x', CAST(x + 1 AS INT)) FROM range(2) AS r(x)
+        ) ORDER BY id
+    """)
+    assert [row.id for row in result.collect()] == [0, 1]
