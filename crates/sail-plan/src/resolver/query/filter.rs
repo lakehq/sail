@@ -114,50 +114,56 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
                     return Ok(Transformed::yes(*cast.expr.clone()));
                 }
                 Expr::Case(case) if case.expr.is_none() => {
-                    // SQL CASE represents ELSE as its final WHEN true branch.
-                    let fallback =
-                        match &case.else_expr {
-                            Some(value) => Some((value, case.when_then_expr.as_slice())),
-                            None => case.when_then_expr.split_last().and_then(
-                                |((test, value), earlier)| {
-                                    matches!(
-                                        test.as_ref(),
-                                        Expr::Literal(ScalarValue::Boolean(Some(true)), _)
-                                    )
-                                    .then_some((value, earlier))
-                                },
-                            ),
-                        };
-                    if let Some((fallback, branches)) = fallback
-                        && let Some(key) = MembershipBranch::try_new(fallback)?
-                    {
-                        let mut all_equal = true;
-                        for (condition, value) in branches {
-                            if condition.is_volatile()
-                                || MembershipBranch::try_new(value)?.as_ref() != Some(&key)
-                            {
-                                all_equal = false;
-                                break;
-                            }
-                        }
-                        if all_equal {
-                            return Ok(Transformed::yes(*fallback.clone()));
-                        }
-                    }
+                    let mut branches = Vec::new();
+                    let mut fallback = case.else_expr.as_deref();
                     for (condition, value) in &case.when_then_expr {
                         match fold_constant(condition, schema)? {
-                            Some(ScalarValue::Boolean(Some(true))) if is_boolean(value) => {
-                                return Ok(Transformed::yes(*value.clone()));
+                            Some(ScalarValue::Boolean(Some(true))) => {
+                                if branches.is_empty() {
+                                    fallback = Some(value);
+                                } else {
+                                    // Spark keeps a trailing WHEN true after dynamic arms
+                                    // and drops the unreachable ELSE.
+                                    branches.push((condition, value));
+                                    fallback = None;
+                                }
+                                break;
                             }
                             Some(ScalarValue::Boolean(Some(false))) => continue,
                             Some(value) if value.is_null() => continue,
-                            _ => return Ok(Transformed::no(expr)),
+                            _ => branches.push((condition, value)),
                         }
                     }
-                    if let Some(value) = &case.else_expr
-                        && is_boolean(value)
+                    if let Some(value) = fallback.filter(|value| is_boolean(value)) {
+                        if branches.is_empty() {
+                            return Ok(Transformed::yes(value.clone()));
+                        }
+                        if let Some(key) = MembershipBranch::try_new(value)? {
+                            let mut all_equal = true;
+                            for (condition, branch) in &branches {
+                                if condition.is_volatile()
+                                    || MembershipBranch::try_new(branch)?.as_ref() != Some(&key)
+                                {
+                                    all_equal = false;
+                                    break;
+                                }
+                            }
+                            if all_equal {
+                                return Ok(Transformed::yes(value.clone()));
+                            }
+                        }
+                    }
+                    if !branches.is_empty()
+                        && (branches.len() != case.when_then_expr.len()
+                            || fallback != case.else_expr.as_deref())
                     {
-                        return Ok(Transformed::yes(*value.clone()));
+                        let mut case = case.clone();
+                        case.when_then_expr = branches
+                            .into_iter()
+                            .map(|(c, v)| (c.clone(), v.clone()))
+                            .collect();
+                        case.else_expr = fallback.cloned().map(Box::new);
+                        return Ok(Transformed::yes(Expr::Case(case)));
                     }
                 }
                 Expr::ScalarFunction(f) if f.func.inner().is::<CoalesceFunc>() => {
