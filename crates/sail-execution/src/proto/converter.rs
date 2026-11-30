@@ -13,13 +13,18 @@ use datafusion::logical_expr::{HigherOrderUDF, LambdaParametersProgress, ValueOr
 use datafusion::physical_expr::expressions::{LambdaExpr, LambdaVariable, Literal};
 use datafusion::physical_expr::{HigherOrderFunctionExpr, PhysicalExpr};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
+use datafusion::physical_plan::sorts::partial_sort::PartialSortExec;
+use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
 use datafusion_proto::physical_plan::to_proto::serialize_physical_expr_with_converter;
 use datafusion_proto::physical_plan::{
     PhysicalExtensionCodec, PhysicalPlanDecodeContext, PhysicalPlanNodeExt,
     PhysicalProtoConverterExtension,
 };
+use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
 use datafusion_proto::protobuf::{
-    PhysicalExprNode, PhysicalExtensionExprNode, PhysicalPlanNode, physical_expr_node,
+    PhysicalExprNode, PhysicalExtensionExprNode, PhysicalExtensionNode, PhysicalPlanNode,
+    physical_expr_node,
 };
 use prost::Message;
 
@@ -28,8 +33,9 @@ use crate::plan::r#gen::{
     ExtendedPhysicalExprNode, Float16LiteralExprNode, HigherOrderUdfExprNode, LambdaExprNode,
     LambdaVariableExprNode,
 };
-use crate::proto::decode::{try_decode_field_ref, try_decode_higher_order_udf};
-use crate::proto::encode::{try_encode_field_ref, try_encode_higher_order_udf};
+use crate::proto::codec::{decode_higher_order_udf, encode_higher_order_udf};
+use crate::proto::decode::try_decode_field_ref;
+use crate::proto::encode::try_encode_field_ref;
 
 #[derive(Default)]
 pub(super) struct RemotePhysicalProtoConverter {
@@ -64,7 +70,30 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         plan: &Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<PhysicalPlanNode> {
-        PhysicalPlanNode::try_from_physical_plan_with_converter(Arc::clone(plan), codec, self)
+        // DataFusion 56's anonymous codec fallback serializes outer inputs without
+        // invoking the converter. Route these legacy parents' children through it
+        // so nested Sail plans can still use their named encoders.
+        if plan.is::<PartitionedTopKExec>()
+            || plan.is::<RecursiveQueryExec>()
+            || plan.is::<PartialSortExec>()
+        {
+            let mut node = Vec::new();
+            codec.try_encode(Arc::clone(plan), &mut node, self)?;
+            let inputs = plan
+                .children()
+                .into_iter()
+                .map(|child| self.execution_plan_to_proto(child, codec))
+                .collect::<Result<_>>()?;
+            return Ok(PhysicalPlanNode {
+                physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
+                    node,
+                    inputs,
+                    plan_name: None,
+                })),
+            });
+        }
+        let plan = super::codec::adapt_plan(plan).unwrap_or_else(|| Arc::clone(plan));
+        PhysicalPlanNode::try_from_physical_plan_with_converter(plan, codec, self)
     }
 
     fn proto_to_physical_expr(
@@ -172,6 +201,9 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
                 vec![],
             );
         }
+        if let Some(named) = super::codec::adapt_expr(expr) {
+            return serialize_physical_expr_with_converter(&named, codec, self);
+        }
         serialize_physical_expr_with_converter(expr, codec, self)
     }
 }
@@ -251,7 +283,9 @@ impl RemotePhysicalProtoConverter {
         extension_expr_to_proto(
             expr,
             ExprKind::HigherOrderUdf(HigherOrderUdfExprNode {
-                udf: Some(try_encode_higher_order_udf(hof)?),
+                udf: Some(encode_higher_order_udf(hof.fun()).ok_or_else(|| {
+                    plan_datafusion_err!("unsupported higher-order function: {}", hof.name())
+                })?),
             }),
             inputs,
         )
@@ -287,7 +321,7 @@ impl RemotePhysicalProtoConverter {
         let udf = node
             .udf
             .ok_or_else(|| plan_datafusion_err!("missing higher-order function UDF"))?;
-        let fun = try_decode_higher_order_udf(&udf)?;
+        let fun = decode_higher_order_udf(udf)?;
         let mut decoded_values = Vec::with_capacity(inputs.len());
         let mut value_or_lambda = Vec::with_capacity(inputs.len());
 
@@ -419,6 +453,9 @@ fn decode_remote_expr_kind(
     let Some(physical_expr_node::ExprType::Extension(extension)) = proto.expr_type.as_ref() else {
         return Ok(None);
     };
+    if extension.expr_name.is_some() {
+        return Ok(None);
+    }
     let node = ExtendedPhysicalExprNode::decode(extension.expr.as_slice())
         .map_err(|e| plan_datafusion_err!("failed to decode physical expr: {e}"))?;
     let expr_kind = node

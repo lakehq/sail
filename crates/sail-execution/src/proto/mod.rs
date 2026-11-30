@@ -5,7 +5,7 @@ mod converter;
 mod decode;
 mod encode;
 
-pub use codec::RemoteExecutionCodec;
+pub use codec::{RemoteExecutionCodec, register_proto};
 #[cfg(test)]
 pub use decode::decode_remote_physical_plan;
 pub(crate) use decode::proto_to_physical_plan;
