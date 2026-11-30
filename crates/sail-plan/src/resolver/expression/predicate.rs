@@ -21,7 +21,7 @@ use sail_logical_optimizer::type_coercion::{
     case_result_type, cast_case_result_value, cast_nested_value,
 };
 
-use super::struct_comparison::align_comparison_inputs;
+use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
@@ -1107,14 +1107,6 @@ fn timestamp_parse_timezone_for_type(
         DataType::Timestamp(_, Some(_)) => Some(Some(Arc::clone(session_timezone))),
         DataType::Timestamp(_, None) => Some(None),
         _ => None,
-    }
-}
-
-fn struct_field_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
-    if case_sensitive {
-        left == right
-    } else {
-        left.eq_ignore_ascii_case(right)
     }
 }
 

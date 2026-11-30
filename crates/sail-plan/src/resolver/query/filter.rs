@@ -17,6 +17,7 @@ use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::PlanRewriter;
 use crate::resolver::tree::exists::ExistsRewriter;
+use crate::scalar_subquery_key::ScalarSubqueryKey;
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_query_filter(
@@ -42,9 +43,18 @@ impl PlanResolver<'_> {
     }
 }
 
-fn fold_constant(expr: &Expr) -> Result<Option<ScalarValue>> {
+fn fold_constant(expr: &Expr, schema: &DFSchema) -> Result<Option<ScalarValue>> {
     if let Expr::Literal(value, _) = expr {
         return Ok(Some(value.clone()));
+    }
+    // Spark also folds null checks when the input schema proves the result.
+    if let Expr::IsNotNull(child) | Expr::IsNull(child) = expr
+        && !child.nullable(schema)?
+    {
+        return Ok(Some(ScalarValue::Boolean(Some(matches!(
+            expr,
+            Expr::IsNotNull(_)
+        )))));
     }
     // Only evaluate constants that are independent of the input and session.
     if expr.exists(|node| {
@@ -89,7 +99,7 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
                     for (constant, child) in [(right, left), (left, right)] {
                         if is_boolean(child)
                             && let Some(ScalarValue::Boolean(Some(value))) =
-                                fold_constant(constant)?
+                                fold_constant(constant, schema)?
                         {
                             let child = *child.clone();
                             let negated = value == (*op == Operator::NotEq);
@@ -104,8 +114,15 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
                     return Ok(Transformed::yes(*cast.expr.clone()));
                 }
                 Expr::Case(case) if case.expr.is_none() => {
+                    if let [(condition, then)] = case.when_then_expr.as_slice()
+                        && let Some(otherwise) = &case.else_expr
+                        && !condition.is_volatile()
+                        && equivalent_membership(then, otherwise)?
+                    {
+                        return Ok(Transformed::yes(*then.clone()));
+                    }
                     for (condition, value) in &case.when_then_expr {
-                        match fold_constant(condition)? {
+                        match fold_constant(condition, schema)? {
                             Some(ScalarValue::Boolean(Some(true))) if is_boolean(value) => {
                                 return Ok(Transformed::yes(*value.clone()));
                             }
@@ -123,7 +140,7 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
                 Expr::ScalarFunction(f) if f.func.inner().is::<CoalesceFunc>() => {
                     let mut remaining = None;
                     for arg in &f.args {
-                        if fold_constant(arg)?.is_some_and(|value| value.is_null()) {
+                        if fold_constant(arg, schema)?.is_some_and(|value| value.is_null()) {
                             continue;
                         }
                         if remaining.replace(arg).is_some() {
@@ -141,6 +158,21 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
             Ok(Transformed::no(expr))
         })?
         .data)
+}
+
+/// A repeated subquery receives fresh column names during resolution. Compare its
+/// canonical plan, including the identity of scanned sources, before dropping a branch.
+fn equivalent_membership(left: &Expr, right: &Expr) -> Result<bool> {
+    let (Expr::InSubquery(left), Expr::InSubquery(right)) = (left, right) else {
+        return Ok(false);
+    };
+    if left.negated != right.negated || left.expr != right.expr || left.expr.is_volatile() {
+        return Ok(false);
+    }
+    let Some(key) = ScalarSubqueryKey::try_new(&left.subquery)? else {
+        return Ok(false);
+    };
+    Ok(ScalarSubqueryKey::try_new(&right.subquery)?.as_ref() == Some(&key))
 }
 
 fn contains_in_subquery(expr: &Expr) -> Result<bool> {

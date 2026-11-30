@@ -98,3 +98,18 @@ def test_scalar_in_filter_contexts(spark, predicate, ids):
     )
     result = spark.sql(f"SELECT id FROM in_outer o WHERE {predicate} ORDER BY id")
     assert [row.id for row in result.collect()] == ids
+
+
+@pytest.mark.parametrize(
+    ("conditional", "expected"),
+    [
+        ("IF(k IS NOT NULL, {member}, true)", []),
+        ("IF(k IS NULL, false, {member})", []),
+        ("IF(k > 0, {member}, {member})", []),
+        ("IF(k > 0, {member}, k IN (SELECT 2))", [0, 2]),
+    ],
+)
+def test_in_subquery_conditional(spark, conditional, expected):
+    predicate = conditional.format(member="k IN (SELECT v FROM VALUES (1), (CAST(NULL AS INT)) r(v))")
+    result = spark.sql(f"SELECT k FROM VALUES (0), (1), (2) t(k) WHERE NOT {predicate} ORDER BY k")
+    assert [row.k for row in result.collect()] == expected

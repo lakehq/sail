@@ -98,13 +98,14 @@ def test_struct_comparison_coerces_each_position(spark, names, wrapper):
 
 @pytest.mark.parametrize("case_sensitive", [False, True])
 @pytest.mark.parametrize("operator", ["=", "IN"])
-def test_struct_comparison_uses_configured_resolver(spark, case_sensitive, operator):
+@pytest.mark.parametrize(("lower", "upper"), [("x", "X"), ("é", "É")])
+def test_struct_comparison_uses_configured_resolver(spark, case_sensitive, operator, lower, upper):
     previous = spark.conf.get("spark.sql.caseSensitive")
     try:
         spark.conf.set("spark.sql.caseSensitive", str(case_sensitive).lower())
-        left = "named_struct('x', cast(id AS int), 'x', id + 1)"
-        # An Arrow name-based cast could incorrectly read the second 'x' twice.
-        right = "named_struct('X', id, 'x', cast(id + 1 AS int))"
+        left = f"named_struct('{lower}', cast(id AS int), '{lower}', id + 1)"
+        # An Arrow name-based cast could incorrectly read the second field twice.
+        right = f"named_struct('{upper}', id, '{lower}', cast(id + 1 AS int))"
         expression = f"{left} {operator} ({right}) AS matched"
         if case_sensitive:
             with pytest.raises(PySparkException, match=r"(?i)(struct|data type)"):

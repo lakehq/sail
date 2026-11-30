@@ -6,6 +6,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{DFSchema, Result, plan_err};
 use datafusion_expr::{Expr, ExprSchemable, ScalarUDF};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::data_type::equals_structurally_ignore_nullability;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 
@@ -81,9 +82,11 @@ fn aligned_type(
                     .enumerate()
                     .map(|(i, (field, reference))| {
                         if require_names
-                            && field.name() != reference.name()
-                            && (case_sensitive
-                                || !field.name().eq_ignore_ascii_case(reference.name()))
+                            && !struct_field_names_equal(
+                                field.name(),
+                                reference.name(),
+                                case_sensitive,
+                            )
                         {
                             return plan_err!(
                                 "cannot coerce struct fields {} and {} at the same position",
@@ -111,4 +114,8 @@ fn aligned_type(
         }
         _ => source.clone(),
     })
+}
+
+pub(super) fn struct_field_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
+    left == right || (!case_sensitive && spark_case_insensitive_name_eq(left, right))
 }
