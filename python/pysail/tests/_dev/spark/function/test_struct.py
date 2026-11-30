@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pyspark.sql.functions as F  # noqa: N812
+import pytest
 from pyspark.sql import Row
 
 
@@ -15,3 +16,31 @@ def test_struct_preserves_lambda_field_name(spark):
     )
 
     assert result.collect() == [Row(freezing=True), Row(freezing=False)]
+
+
+@pytest.mark.parametrize("case_sensitive", [False, True])
+@pytest.mark.parametrize(
+    ("left_wrapper", "right_wrapper"),
+    [("{}", "{}"), ("named_struct('left', {})", "named_struct('right', {})"), ("array({})", "array({})")],
+)
+def test_struct_comparison_ignores_names_and_nullability(spark, case_sensitive, left_wrapper, right_wrapper):
+    previous = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", str(case_sensitive).lower())
+        left = left_wrapper.format("named_struct('a', id, 'b', id + 1)")
+        right = right_wrapper.format("named_struct('b', id, 'a', CASE WHEN id != 1 THEN id + 1 END)")
+        reordered = right_wrapper.format("named_struct('b', id + 1, 'a', id)")
+        result = spark.range(3).selectExpr(
+            f"{left} = {right} AS eq", f"{left} IN ({right}) AS matched", f"{left} = {reordered} AS reordered"
+        )
+        assert result.collect() == [Row(eq=value, matched=value, reordered=False) for value in (True, False, True)]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", previous)
+
+
+def test_struct_comparison_preserves_repeated_field_positions(spark):
+    rows = spark.range(2).selectExpr(
+        "named_struct('x', id, 'x', id + 1) AS a",
+        "named_struct('y', id, 'z', CASE WHEN id = 0 THEN id + 1 END) AS b",
+    )
+    assert rows.selectExpr("a = b", "a IN (b)").collect() == [(True, True), (False, False)]

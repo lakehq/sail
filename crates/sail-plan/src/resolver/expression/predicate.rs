@@ -11,6 +11,7 @@ use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit}
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
+use sail_common_datafusion::data_type::equals_structurally_ignore_nullability;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -20,6 +21,7 @@ use sail_logical_optimizer::type_coercion::{
     case_result_type, cast_case_result_value, cast_nested_value,
 };
 
+use super::cast::build_rename_target_type;
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
@@ -372,6 +374,18 @@ pub(super) fn coerce_comparison_predicate(
                 .iter()
                 .map(|value| value.get_type(schema.as_ref()))
                 .collect::<DataFusionResult<Vec<_>>>()?;
+            if expr_type.is_nested()
+                && list_types.iter().all(|ty| {
+                    ty.is_null() || equals_structurally_ignore_nullability(&expr_type, ty)
+                })
+            {
+                list = list
+                    .into_iter()
+                    .zip(&list_types)
+                    .map(|(value, ty)| align_comparison_names(value, ty, &expr_type))
+                    .collect();
+                return Ok(expr::Expr::InList(InList::new(expr, list, negated)));
+            }
             let mut data_types = Vec::with_capacity(list_types.len() + 1);
             data_types.push(expr_type.clone());
             data_types.extend(list_types.iter().cloned());
@@ -829,6 +843,15 @@ pub(in crate::resolver) fn ansi_float_comparison_types(
     }
 }
 
+fn align_comparison_names(expr: expr::Expr, source: &DataType, reference: &DataType) -> expr::Expr {
+    let target = build_rename_target_type(source, reference);
+    if target == *source {
+        expr
+    } else {
+        ScalarUDF::from(StructRename::new(target)).call(vec![expr])
+    }
+}
+
 fn cast_comparison_operand(expression: expr::Expr, from: &DataType, to: &DataType) -> expr::Expr {
     if from == to {
         expression
@@ -847,6 +870,13 @@ fn coerce_comparison_pair(
 ) -> DataFusionResult<(expr::Expr, expr::Expr)> {
     let left_type = left.get_type(schema.as_ref())?;
     let right_type = right.get_type(schema.as_ref())?;
+
+    if left_type.is_nested()
+        && left_type != right_type
+        && equals_structurally_ignore_nullability(&left_type, &right_type)
+    {
+        return Ok((left, align_comparison_names(right, &right_type, &left_type)));
+    }
 
     if config.ansi_mode
         && widens_float_comparison(&[(&left, &left_type), (&right, &right_type)])
