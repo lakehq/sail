@@ -1529,7 +1529,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             name: table.to_string(),
             location,
             schema: Box::new(crate::r#gen::Schema::try_from(schema)?),
-            partition_spec,
+            partition_spec: Some(Box::new(partition_spec)),
             write_order,
             stage_create: Some(false),
             properties: if props.is_empty() { None } else { Some(props) },
@@ -1625,11 +1625,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         (minimum.max(version) as i32).to_string(),
                     );
                 }
+                let partition_spec = build_partition_spec(&options.partition_by, None, &names)?;
                 let request = crate::r#gen::CreateTableRequest {
                     name: table.to_string(),
                     location: options.location.clone(),
                     schema: Box::new(crate::r#gen::Schema::try_from(schema)?),
-                    partition_spec: build_partition_spec(&options.partition_by, None, &names)?,
+                    partition_spec: Some(Box::new(partition_spec)),
                     write_order: build_sort_order(&options.sort_by, &names)?,
                     stage_create: Some(true),
                     properties: Some(properties),
@@ -2681,10 +2682,7 @@ fn build_partition_spec(
     partition_by: &[CatalogPartitionField],
     bucket_by: Option<&CatalogTableBucketBy>,
     name_to_id: &HashMap<String, i32>,
-) -> CatalogResult<Option<Box<crate::r#gen::PartitionSpec>>> {
-    if partition_by.is_empty() && bucket_by.is_none() {
-        return Ok(None);
-    }
+) -> CatalogResult<crate::r#gen::PartitionSpec> {
     let mut partition_spec_builder = sail_iceberg::PartitionSpec::builder();
     for field in partition_by {
         if let Some(&source_id) = name_to_id.get(&field.column) {
@@ -2740,7 +2738,7 @@ fn build_partition_spec(
         }
     }
     let spec = partition_spec_builder.build();
-    Ok(Some(Box::new(crate::r#gen::PartitionSpec {
+    Ok(crate::r#gen::PartitionSpec {
         spec_id: Some(spec.spec_id()),
         fields: spec
             .fields()
@@ -2752,7 +2750,7 @@ fn build_partition_spec(
                 transform: Box::new(crate::r#gen::Transform(f.transform.to_string())),
             })
             .collect(),
-    })))
+    })
 }
 
 fn build_sort_order(
