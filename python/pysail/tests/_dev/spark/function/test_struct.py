@@ -44,3 +44,13 @@ def test_struct_comparison_preserves_repeated_field_positions(spark):
         "named_struct('y', id, 'z', CASE WHEN id = 0 THEN id + 1 END) AS b",
     )
     assert rows.selectExpr("a = b", "a IN (b)").collect() == [(True, True), (False, False)]
+
+
+def test_struct_membership_in_subquery(spark):
+    result = spark.sql("""
+        SELECT id FROM range(3)
+        WHERE named_struct('a', id, 'b', id + 1) IN (
+            SELECT named_struct('b', x, 'a', x + 1) FROM range(2) AS r(x)
+        ) ORDER BY id
+    """)
+    assert [row.id for row in result.collect()] == [0, 1]

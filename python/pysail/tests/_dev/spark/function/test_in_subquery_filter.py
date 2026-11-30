@@ -33,6 +33,8 @@ def membership_views(spark):
         pytest.param("{included} <=> CAST(NULL AS BOOLEAN)", [], id="null-safe-null"),
         pytest.param("{included} IS FALSE", [2, 3, 4, 6], id="is-false"),
         pytest.param("{included} = false", [], id="ordinary-equality"),
+        pytest.param("{included} = (1 = 2)", [], id="folded-equality"),
+        pytest.param("((1 = 2) = {included}) <=> false", list(range(7)), id="nested-folded-equality"),
         pytest.param("{included} != true", [], id="ordinary-inequality"),
         pytest.param("{excluded} = false", [0, 1, 5], id="ordinary-negated-equality"),
         pytest.param("{excluded} IS NULL", [], id="not-in-is-null"),

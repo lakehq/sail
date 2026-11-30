@@ -382,7 +382,7 @@ pub(super) fn coerce_comparison_predicate(
                 list = list
                     .into_iter()
                     .zip(&list_types)
-                    .map(|(value, ty)| align_comparison_names(value, ty, &expr_type))
+                    .map(|(value, ty)| align_comparison_names(value, ty, &expr_type).0)
                     .collect();
                 return Ok(expr::Expr::InList(InList::new(expr, list, negated)));
             }
@@ -843,12 +843,19 @@ pub(in crate::resolver) fn ansi_float_comparison_types(
     }
 }
 
-fn align_comparison_names(expr: expr::Expr, source: &DataType, reference: &DataType) -> expr::Expr {
+fn align_comparison_names(
+    expr: expr::Expr,
+    source: &DataType,
+    reference: &DataType,
+) -> (expr::Expr, bool) {
     let target = build_rename_target_type(source, reference);
     if target == *source {
-        expr
+        (expr, false)
     } else {
-        ScalarUDF::from(StructRename::new(target)).call(vec![expr])
+        (
+            ScalarUDF::from(StructRename::new(target)).call(vec![expr]),
+            true,
+        )
     }
 }
 
@@ -875,7 +882,10 @@ fn coerce_comparison_pair(
         && left_type != right_type
         && equals_structurally_ignore_nullability(&left_type, &right_type)
     {
-        return Ok((left, align_comparison_names(right, &right_type, &left_type)));
+        return Ok((
+            left,
+            align_comparison_names(right, &right_type, &left_type).0,
+        ));
     }
 
     if config.ansi_mode
@@ -1027,6 +1037,13 @@ pub(super) fn coerce_in_subquery_pair(
     right_schema: &DFSchemaRef,
     config: &PlanConfig,
 ) -> DataFusionResult<(expr::Expr, expr::Expr, bool, bool)> {
+    if left_type.is_nested()
+        && left_type != right_type
+        && equals_structurally_ignore_nullability(left_type, right_type)
+    {
+        let (right, changed) = align_comparison_names(right, right_type, left_type);
+        return Ok((left, right, false, changed));
+    }
     let targets = (config.ansi_mode
         && widens_float_comparison(&[(&left, left_type), (&right, right_type)]))
     .then(|| {
