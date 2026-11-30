@@ -3,40 +3,78 @@
 use std::sync::Arc;
 
 use datafusion::common::{Result, plan_datafusion_err, plan_err};
-use datafusion::execution::TaskContext;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_proto::physical_plan::PhysicalProtoConverterExtension;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_iceberg::physical_plan::merge_metadata_exec::UnsupportedIcebergRowScanExec;
 use sail_iceberg::physical_plan::{
     IcebergCommitExec, IcebergDeleteApplyExec, IcebergDiscoveryExec,
     IcebergEqualityDeleteWriterExec, IcebergFileTasksExec, IcebergManifestScanExec,
     IcebergMergeMetadataExec, IcebergMetadataRelationExec, IcebergMetadataScanExec,
-    IcebergProcedureExec, IcebergRewriteExec, IcebergScanByDataFilesExec, IcebergWriterExec,
+    IcebergPartitionTransformExpr, IcebergProcedureExec, IcebergRewriteExec,
+    IcebergScanByDataFilesExec, IcebergWriterExec,
 };
+use sail_iceberg::spec::Transform as IcebergTransform;
 use sail_iceberg::{IcebergWriteContext, IcebergWriterExecOptions, SnapshotUpdateKind};
 use url::Url;
 
-use super::RemoteExecutionCodec;
-use crate::plan::r#gen;
-use crate::plan::r#gen::extended_physical_plan_node::NodeKind;
-use crate::proto::decode::{
-    try_decode_physical_expr_with_converter, try_decode_physical_plan_with_converter,
-    try_decode_schema,
+use super::extension::{
+    ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx, ExprPayload, PlanPayload, decode_expr,
+    decode_plan, encode_expr, encode_plan, try_decode_schema, try_encode_schema,
 };
-use crate::proto::encode::{
-    try_encode_physical_expr_with_converter, try_encode_physical_plan_with_converter,
-    try_encode_schema,
+use super::lakehouse::{
+    encode_command_output, try_decode_catalog_partition_field, try_decode_command_output,
+    try_decode_json, try_decode_lakehouse_table, try_decode_physical_sink_mode,
+    try_encode_catalog_partition_field, try_encode_json, try_encode_lakehouse_table,
+    try_encode_physical_sink_mode,
 };
+use super::plan_properties::{
+    try_decode_physical_projection_exprs, try_encode_physical_projection_exprs,
+};
+use crate::plan::r#gen as wire;
 
-impl RemoteExecutionCodec {
-    pub(super) fn decode_iceberg_writer(
-        &self,
-        node: r#gen::IcebergWriterExecNode,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
+impl PlanPayload for IcebergWriterExec {
+    super::extension::plan_variant!(IcebergWriterExec, IcebergWriter);
+    type Payload = wire::IcebergWriterExecNode;
+
+    fn encode_payload(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        let input = encode_plan(ctx, self.input().clone())?;
+        let sink_mode = try_encode_physical_sink_mode(self.sink_mode())?;
+        let options = serde_json::to_string(self.options())
+            .map_err(|e| plan_datafusion_err!("failed to encode Iceberg options: {e}"))?;
+        let write_context_json = serde_json::to_string(self.write_context()).map_err(|error| {
+            plan_datafusion_err!("failed to encode Iceberg write context: {error}")
+        })?;
+        Ok(wire::IcebergWriterExecNode {
+            input,
+            table_url: self.table_url().to_string(),
+            partition_columns: self
+                .partition_columns()
+                .iter()
+                .map(try_encode_catalog_partition_field)
+                .collect::<Result<Vec<_>>>()?,
+            sink_mode: Some(sink_mode),
+            table_exists: self.table_exists(),
+            options,
+            lakehouse_table_json: try_encode_lakehouse_table(self.lakehouse_table())?,
+            row_level_mode: self.row_level_mode().map(|mode| match mode {
+                sail_common_datafusion::datasource::RowLevelWriteMode::CopyOnWrite => {
+                    wire::IcebergRowLevelWriteMode::CopyOnWrite as i32
+                }
+                sail_common_datafusion::datasource::RowLevelWriteMode::MergeOnRead => {
+                    wire::IcebergRowLevelWriteMode::MergeOnRead as i32
+                }
+            }),
+            write_context_json,
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergWriterExecNode {
+        let wire::IcebergWriterExecNode {
             input,
             table_url,
             partition_columns,
@@ -46,18 +84,18 @@ impl RemoteExecutionCodec {
             lakehouse_table_json,
             row_level_mode,
             write_context_json,
-        } = node;
-        let input = try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+        } = payload;
+        let input = decode_plan(ctx, &input)?;
         let sink_mode = match sink_mode {
             Some(mode) => mode,
             None => return plan_err!("Missing sink_mode for IcebergWriterExec"),
         };
-        let sink_mode = self.try_decode_physical_sink_mode(&sink_mode)?;
+        let sink_mode = try_decode_physical_sink_mode(&sink_mode)?;
         let table_url = Url::parse(&table_url)
             .map_err(|e| plan_datafusion_err!("failed to parse table URL: {e}"))?;
         let partition_columns = partition_columns
             .into_iter()
-            .map(|field| self.try_decode_catalog_partition_field(&field))
+            .map(|field| try_decode_catalog_partition_field(&field))
             .collect::<Result<Vec<_>>>()?;
         let mut options = if options.is_empty() {
             IcebergWriterExecOptions::default()
@@ -65,7 +103,7 @@ impl RemoteExecutionCodec {
             serde_json::from_str(&options)
                 .map_err(|e| plan_datafusion_err!("failed to decode Iceberg options: {e}"))?
         };
-        if let Some(lakehouse_table) = self.try_decode_lakehouse_table(&lakehouse_table_json)? {
+        if let Some(lakehouse_table) = try_decode_lakehouse_table(&lakehouse_table_json)? {
             options.lakehouse_table = Some(lakehouse_table);
         }
         if write_context_json.is_empty() {
@@ -77,12 +115,12 @@ impl RemoteExecutionCodec {
             })?;
 
         let mode = row_level_mode
-            .map(r#gen::IcebergRowLevelWriteMode::try_from)
+            .map(wire::IcebergRowLevelWriteMode::try_from)
             .transpose()
             .map_err(|error| {
                 plan_datafusion_err!("Invalid Iceberg row-level write mode: {error}")
             })?;
-        let writer = if mode == Some(r#gen::IcebergRowLevelWriteMode::CopyOnWrite) {
+        let writer = if mode == Some(wire::IcebergRowLevelWriteMode::CopyOnWrite) {
             if !table_exists || !matches!(sink_mode, PhysicalSinkMode::Append) {
                 return plan_err!(
                     "Iceberg COW writer requires an existing table and append sink mode"
@@ -95,7 +133,7 @@ impl RemoteExecutionCodec {
                 options,
                 write_context,
             )?
-        } else if mode == Some(r#gen::IcebergRowLevelWriteMode::MergeOnRead) {
+        } else if mode == Some(wire::IcebergRowLevelWriteMode::MergeOnRead) {
             IcebergWriterExec::new_merge(
                 input,
                 table_url,
@@ -118,14 +156,60 @@ impl RemoteExecutionCodec {
         };
         Ok(Arc::new(writer))
     }
+}
 
-    pub(super) fn decode_iceberg_commit(
-        &self,
-        node: r#gen::IcebergCommitExecNode,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
+impl PlanPayload for IcebergCommitExec {
+    super::extension::plan_variant!(IcebergCommitExec, IcebergCommit);
+    type Payload = wire::IcebergCommitExecNode;
+
+    fn encode_payload(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        let input = encode_plan(ctx, self.input().clone())?;
+        let expected_snapshot_id = self.expected_snapshot_id();
+        Ok(wire::IcebergCommitExecNode {
+            input,
+            table_url: self.table_url().to_string(),
+            lakehouse_table_json: try_encode_lakehouse_table(self.lakehouse_table())?,
+            validate_read_snapshot: expected_snapshot_id.is_some(),
+            expected_snapshot_id: expected_snapshot_id.flatten(),
+            snapshot_update_kind: try_encode_iceberg_snapshot_update_kind(
+                self.snapshot_update_kind(),
+            ),
+            dynamic_partition_overwrite: self.dynamic_partition_overwrite(),
+            removed_data_file_paths: self.removed_data_file_paths().to_vec(),
+            table_replacement_json: self
+                .table_replacement()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|error| {
+                    plan_datafusion_err!("failed to encode Iceberg replacement: {error}")
+                })?,
+            output: Some(match self.output() {
+                sail_iceberg::physical_plan::commit::commit_exec::CommitOutput::Command(output) => {
+                    wire::iceberg_commit_exec_node::Output::CommandOutput(encode_command_output(
+                        *output,
+                    ))
+                }
+                sail_iceberg::physical_plan::commit::commit_exec::CommitOutput::RewriteDataFiles {
+                    rewritten_data_files_count,
+                    rewritten_bytes_count,
+                    starting_sequence_number,
+                } => wire::iceberg_commit_exec_node::Output::RewriteDataFilesOutput(
+                    wire::IcebergRewriteDataFilesOutput {
+                        schema: try_encode_schema(&self.schema())?,
+                        rewritten_data_files_count: *rewritten_data_files_count,
+                        rewritten_bytes_count: *rewritten_bytes_count,
+                        starting_sequence_number: *starting_sequence_number,
+                    },
+                ),
+            }),
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergCommitExecNode {
+        let wire::IcebergCommitExecNode {
             input,
             table_url,
             lakehouse_table_json,
@@ -136,13 +220,12 @@ impl RemoteExecutionCodec {
             dynamic_partition_overwrite,
             removed_data_file_paths,
             output,
-        } = node;
-        let input = try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+        } = payload;
+        let input = decode_plan(ctx, &input)?;
         let table_url = Url::parse(&table_url)
             .map_err(|e| plan_datafusion_err!("failed to parse table URL: {e}"))?;
-        let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
-        let snapshot_update_kind =
-            Self::try_decode_iceberg_snapshot_update_kind(snapshot_update_kind)?;
+        let lakehouse_table = try_decode_lakehouse_table(&lakehouse_table_json)?;
+        let snapshot_update_kind = try_decode_iceberg_snapshot_update_kind(snapshot_update_kind)?;
 
         let commit =
             IcebergCommitExec::new(input, table_url, lakehouse_table, snapshot_update_kind)
@@ -158,10 +241,10 @@ impl RemoteExecutionCodec {
                         })
                         .transpose()?,
                 );
-        use r#gen::iceberg_commit_exec_node::Output;
+        use wire::iceberg_commit_exec_node::Output;
         let commit = match output {
             Some(Output::CommandOutput(output)) => {
-                let output = Self::try_decode_command_output(output)?;
+                let output = try_decode_command_output(output)?;
                 if !matches!(output, CommandOutput::Empty | CommandOutput::Count) {
                     return plan_err!("unsupported Iceberg command output");
                 }
@@ -177,16 +260,33 @@ impl RemoteExecutionCodec {
         };
         Ok(Arc::new(commit))
     }
+}
 
-    pub(super) fn decode_iceberg_manifest_scan(
-        &self,
-        node: r#gen::IcebergManifestScanExecNode,
+impl PlanPayload for IcebergManifestScanExec {
+    super::extension::plan_variant!(IcebergManifestScanExec, IcebergManifestScan);
+    type Payload = wire::IcebergManifestScanExecNode;
+
+    fn encode_payload(&self, _ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        let snapshot_json = serde_json::to_string(self.snapshot())
+            .map_err(|e| plan_datafusion_err!("failed to encode Iceberg snapshot: {e}"))?;
+        Ok(wire::IcebergManifestScanExecNode {
+            table_url: self.table_url().to_string(),
+            snapshot_json,
+            pruning_json: serde_json::to_string(self.pruning()).map_err(|error| {
+                plan_datafusion_err!("failed to encode Iceberg pruning: {error}")
+            })?,
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        _ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergManifestScanExecNode {
+        let wire::IcebergManifestScanExecNode {
             table_url,
             snapshot_json,
             pruning_json,
-        } = node;
+        } = payload;
         let snapshot: sail_iceberg::spec::Snapshot = serde_json::from_str(&snapshot_json)
             .map_err(|e| plan_datafusion_err!("failed to decode Iceberg snapshot: {e}"))?;
         let pruning = serde_json::from_str(&pruning_json)
@@ -195,20 +295,33 @@ impl RemoteExecutionCodec {
             table_url, snapshot, pruning,
         )))
     }
+}
 
-    pub(super) fn decode_iceberg_discovery(
-        &self,
-        node: r#gen::IcebergDiscoveryExecNode,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
+impl PlanPayload for IcebergDiscoveryExec {
+    super::extension::plan_variant!(IcebergDiscoveryExec, IcebergDiscovery);
+    type Payload = wire::IcebergDiscoveryExecNode;
+
+    fn encode_payload(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        let input = encode_plan(ctx, self.input().clone())?;
+        Ok(wire::IcebergDiscoveryExecNode {
+            input,
+            table_url: self.table_url().to_string(),
+            snapshot_id: self.snapshot_id(),
+            input_partition_scan: self.input_partition_scan(),
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergDiscoveryExecNode {
+        let wire::IcebergDiscoveryExecNode {
             input,
             table_url,
             snapshot_id,
             input_partition_scan,
-        } = node;
-        let input = try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+        } = payload;
+        let input = decode_plan(ctx, &input)?;
         Ok(Arc::new(IcebergDiscoveryExec::new(
             input,
             table_url,
@@ -216,14 +329,42 @@ impl RemoteExecutionCodec {
             input_partition_scan,
         )?))
     }
+}
 
-    pub(super) fn decode_iceberg_scan_by_data_files(
-        &self,
-        node: r#gen::IcebergScanByDataFilesExecNode,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
+impl PlanPayload for IcebergScanByDataFilesExec {
+    super::extension::plan_variant!(IcebergScanByDataFilesExec, IcebergScanByDataFiles);
+    type Payload = wire::IcebergScanByDataFilesExecNode;
+
+    fn encode_payload(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        let input = encode_plan(ctx, self.input().clone())?;
+        let file_schema = try_encode_schema(self.file_schema().as_ref())?;
+        Ok(wire::IcebergScanByDataFilesExecNode {
+            input,
+            table_url: self.table_url().to_string(),
+            file_schema,
+            projection: self
+                .projection()
+                .map(|projection| projection.iter().map(|index| *index as u64).collect())
+                .unwrap_or_default(),
+            has_projection: self.projection().is_some(),
+            predicate: self
+                .predicate()
+                .map(|predicate| encode_expr(ctx, predicate))
+                .transpose()?,
+            limit: self.limit().map(|limit| limit as u64),
+            input_file_projection: try_encode_physical_projection_exprs(
+                self.input_file_projection(),
+                ctx,
+            )?,
+            preserve_file_groups: self.preserves_file_groups(),
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergScanByDataFilesExecNode {
+        let wire::IcebergScanByDataFilesExecNode {
             input,
             table_url,
             file_schema,
@@ -233,8 +374,8 @@ impl RemoteExecutionCodec {
             limit,
             input_file_projection,
             preserve_file_groups,
-        } = node;
-        let input = try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+        } = payload;
+        let input = decode_plan(ctx, &input)?;
         let file_schema = Arc::new(try_decode_schema(&file_schema)?);
         let projection = has_projection
             .then(|| {
@@ -249,15 +390,7 @@ impl RemoteExecutionCodec {
             })
             .transpose()?;
         let predicate = predicate
-            .map(|predicate| {
-                try_decode_physical_expr_with_converter(
-                    ctx,
-                    self,
-                    proto_converter,
-                    &predicate,
-                    &file_schema,
-                )
-            })
+            .map(|predicate| decode_expr(ctx, &predicate, &file_schema))
             .transpose()?;
         let limit = limit
             .map(usize::try_from)
@@ -271,11 +404,10 @@ impl RemoteExecutionCodec {
             predicate,
             limit,
         )?;
-        let input_file_projection = self.try_decode_physical_projection_exprs(
+        let input_file_projection = try_decode_physical_projection_exprs(
             &input_file_projection,
             scan.scan_output_schema(),
             ctx,
-            proto_converter,
         )?;
         let scan = scan.with_input_file_projection(input_file_projection)?;
         Ok(Arc::new(if preserve_file_groups {
@@ -284,25 +416,52 @@ impl RemoteExecutionCodec {
             scan
         }))
     }
+}
 
-    pub(super) fn decode_iceberg_file_tasks(
-        &self,
-        node: r#gen::IcebergFileTasksExecNode,
+impl PlanPayload for IcebergFileTasksExec {
+    super::extension::plan_variant!(IcebergFileTasksExec, IcebergFileTasks);
+    type Payload = wire::IcebergFileTasksExecNode;
+
+    fn encode_payload(&self, _ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        Ok(wire::IcebergFileTasksExecNode {
+            groups: self.serialized_groups()?,
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        _ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergFileTasksExecNode { groups } = node;
+        let wire::IcebergFileTasksExecNode { groups } = payload;
         Ok(Arc::new(IcebergFileTasksExec::try_from_serialized(
             &groups,
         )?))
     }
+}
 
-    pub(super) fn decode_iceberg_rewrite(
-        &self,
-        node: r#gen::IcebergRewriteExecNode,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
+impl PlanPayload for IcebergRewriteExec {
+    super::extension::plan_variant!(IcebergRewriteExec, IcebergRewrite);
+    type Payload = wire::IcebergRewriteExecNode;
+
+    fn encode_payload(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        Ok(wire::IcebergRewriteExecNode {
+            input: encode_plan(ctx, self.input().clone())?,
+            assignments: self
+                .assignments()
+                .iter()
+                .map(|groups| wire::IcebergRewriteGroupAssignment {
+                    groups: groups.iter().map(|group| *group as u64).collect(),
+                })
+                .collect(),
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergRewriteExecNode { input, assignments } = node;
-        let input = try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+        let wire::IcebergRewriteExecNode { input, assignments } = payload;
+        let input = decode_plan(ctx, &input)?;
         let assignments = assignments
             .into_iter()
             .map(|assignment| {
@@ -319,36 +478,84 @@ impl RemoteExecutionCodec {
             .collect::<Result<Vec<_>>>()?;
         Ok(Arc::new(IcebergRewriteExec::try_new(input, assignments)?))
     }
+}
 
-    pub(super) fn decode_iceberg_metadata_relation(
-        &self,
-        node: r#gen::IcebergMetadataRelationExecNode,
+impl PlanPayload for IcebergMetadataRelationExec {
+    super::extension::plan_variant!(IcebergMetadataRelationExec, IcebergMetadataRelation);
+    type Payload = wire::IcebergMetadataRelationExecNode;
+
+    fn encode_payload(&self, _ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        Ok(wire::IcebergMetadataRelationExecNode {
+            schema: try_encode_schema(self.original_schema().as_ref())?,
+            scan: self.serialized_scan()?,
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        _ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergMetadataRelationExecNode { schema, scan } = node;
+        let wire::IcebergMetadataRelationExecNode { schema, scan } = payload;
         let schema = Arc::new(try_decode_schema(&schema)?);
         Ok(Arc::new(IcebergMetadataRelationExec::try_from_serialized(
             schema, &scan,
         )?))
     }
+}
 
-    pub(super) fn decode_iceberg_metadata_scan(
-        &self,
-        node: r#gen::IcebergMetadataScanExecNode,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergMetadataScanExecNode { input } = node;
-        let input = try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
-        Ok(Arc::new(IcebergMetadataScanExec::new(input)))
+impl PlanPayload for IcebergMetadataScanExec {
+    super::extension::plan_variant!(IcebergMetadataScanExec, IcebergMetadataScan);
+    type Payload = wire::IcebergMetadataScanExecNode;
+
+    fn encode_payload(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        let input = encode_plan(ctx, Arc::clone(self.input()))?;
+        Ok(wire::IcebergMetadataScanExecNode { input })
     }
 
-    pub(super) fn decode_iceberg_delete_apply(
-        &self,
-        node: r#gen::IcebergDeleteApplyExecNode,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
+    fn decode_payload(
+        payload: Self::Payload,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergDeleteApplyExecNode {
+        let wire::IcebergMetadataScanExecNode { input } = payload;
+        let input = decode_plan(ctx, &input)?;
+        Ok(Arc::new(IcebergMetadataScanExec::new(input)))
+    }
+}
+
+impl PlanPayload for IcebergDeleteApplyExec {
+    super::extension::plan_variant!(IcebergDeleteApplyExec, IcebergDeleteApply);
+    type Payload = wire::IcebergDeleteApplyExecNode;
+
+    fn encode_payload(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        let input = encode_plan(ctx, self.input().clone())?;
+        let positional_deletes_json =
+            serde_json::to_string(self.positional_deletes()).map_err(|e| {
+                plan_datafusion_err!("failed to encode positional delete descriptors: {e}")
+            })?;
+        let equality_deletes_json =
+            serde_json::to_string(self.equality_deletes()).map_err(|e| {
+                plan_datafusion_err!("failed to encode equality delete descriptors: {e}")
+            })?;
+        let iceberg_schema_json = serde_json::to_string(self.iceberg_schema())
+            .map_err(|e| plan_datafusion_err!("failed to encode Iceberg schema: {e}"))?;
+        let input_file_projection =
+            try_encode_physical_projection_exprs(self.input_file_projection(), ctx)?;
+        Ok(wire::IcebergDeleteApplyExecNode {
+            input,
+            data_file_path: self.data_file_path().to_string(),
+            positional_deletes_json,
+            equality_deletes_json,
+            table_url: self.table_url().to_string(),
+            iceberg_schema_json,
+            input_file_projection,
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let wire::IcebergDeleteApplyExecNode {
             input,
             data_file_path,
             positional_deletes_json,
@@ -356,8 +563,8 @@ impl RemoteExecutionCodec {
             table_url,
             iceberg_schema_json,
             input_file_projection,
-        } = node;
-        let input = try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+        } = payload;
+        let input = decode_plan(ctx, &input)?;
         let positional_deletes: Vec<sail_iceberg::spec::delete_index::PositionDeleteFile> =
             serde_json::from_str(&positional_deletes_json).map_err(|e| {
                 plan_datafusion_err!("failed to decode positional delete descriptors: {e}")
@@ -368,11 +575,10 @@ impl RemoteExecutionCodec {
             })?;
         let iceberg_schema: sail_iceberg::spec::Schema = serde_json::from_str(&iceberg_schema_json)
             .map_err(|e| plan_datafusion_err!("failed to decode Iceberg schema: {e}"))?;
-        let input_file_projection = self.try_decode_physical_projection_exprs(
+        let input_file_projection = try_decode_physical_projection_exprs(
             &input_file_projection,
             input.schema().as_ref(),
             ctx,
-            proto_converter,
         )?;
         Ok(Arc::new(
             IcebergDeleteApplyExec::new(
@@ -386,14 +592,46 @@ impl RemoteExecutionCodec {
             .with_input_file_projection(input_file_projection)?,
         ))
     }
+}
 
-    pub(super) fn decode_iceberg_merge_metadata(
-        &self,
-        node: r#gen::IcebergMergeMetadataExecNode,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
+impl PlanPayload for IcebergMergeMetadataExec {
+    super::extension::plan_variant!(IcebergMergeMetadataExec, IcebergMergeMetadata);
+    type Payload = wire::IcebergMergeMetadataExecNode;
+
+    fn encode_payload(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        let input = encode_plan(ctx, self.input().clone())?;
+        Ok(wire::IcebergMergeMetadataExecNode {
+            input,
+            file_lineage: self
+                .file_lineage()
+                .iter()
+                .map(|(path, lineage)| {
+                    (
+                        path.clone(),
+                        wire::IcebergRowLineage {
+                            first_row_id: lineage.first_row_id,
+                            data_sequence_number: lineage.data_sequence_number,
+                        },
+                    )
+                })
+                .collect(),
+            data_file_path: self.data_file_path().unwrap_or_default().to_string(),
+            file_column_name: self.file_column_name().map(ToString::to_string),
+            row_index_column_name: self.row_index_column_name().map(ToString::to_string),
+            row_lineage: self.row_lineage().map(|lineage| wire::IcebergRowLineage {
+                first_row_id: lineage.first_row_id,
+                data_sequence_number: lineage.data_sequence_number,
+            }),
+            data_file_partition_spec_id: self.data_file_partition_spec_id(),
+            data_file_metadata_json: self.data_file_metadata_json().map(ToString::to_string),
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergMergeMetadataExecNode {
+        let wire::IcebergMergeMetadataExecNode {
             input,
             data_file_path,
             file_column_name,
@@ -402,8 +640,8 @@ impl RemoteExecutionCodec {
             data_file_metadata_json,
             row_lineage,
             file_lineage,
-        } = node;
-        let input = try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+        } = payload;
+        let input = decode_plan(ctx, &input)?;
         let merge_metadata = if data_file_path.is_empty() {
             IcebergMergeMetadataExec::try_new_partitioned_files(
                 input,
@@ -446,14 +684,35 @@ impl RemoteExecutionCodec {
         };
         Ok(Arc::new(merge_metadata))
     }
+}
 
-    pub(super) fn decode_iceberg_equality_delete_writer(
-        &self,
-        node: r#gen::IcebergEqualityDeleteWriterExecNode,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
+impl PlanPayload for IcebergEqualityDeleteWriterExec {
+    super::extension::plan_variant!(IcebergEqualityDeleteWriterExec, IcebergEqualityDeleteWriter);
+    type Payload = wire::IcebergEqualityDeleteWriterExecNode;
+
+    fn encode_payload(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        let input = encode_plan(ctx, self.input().clone())?;
+        let table_properties_json =
+            try_encode_json(self.table_properties(), "Iceberg table properties")?;
+        let write_context_json = serde_json::to_string(self.write_context()).map_err(|error| {
+            plan_datafusion_err!("failed to encode Iceberg write context: {error}")
+        })?;
+        Ok(wire::IcebergEqualityDeleteWriterExecNode {
+            input,
+            table_url: self.table_url().to_string(),
+            table_properties_json,
+            write_data_path: self.write_data_path().map(ToString::to_string),
+            write_folder_storage_path: self.write_folder_storage_path().map(ToString::to_string),
+            lakehouse_table_json: try_encode_lakehouse_table(self.lakehouse_table())?,
+            write_context_json,
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergEqualityDeleteWriterExecNode {
+        let wire::IcebergEqualityDeleteWriterExecNode {
             input,
             table_url,
             table_properties_json,
@@ -461,13 +720,12 @@ impl RemoteExecutionCodec {
             write_folder_storage_path,
             lakehouse_table_json,
             write_context_json,
-        } = node;
-        let input = try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+        } = payload;
+        let input = decode_plan(ctx, &input)?;
         let table_url = Url::parse(&table_url)
             .map_err(|e| plan_datafusion_err!("failed to parse table URL: {e}"))?;
-        let table_properties =
-            self.try_decode_json(&table_properties_json, "Iceberg table properties")?;
-        let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
+        let table_properties = try_decode_json(&table_properties_json, "Iceberg table properties")?;
+        let lakehouse_table = try_decode_lakehouse_table(&lakehouse_table_json)?;
         if write_context_json.is_empty() {
             return plan_err!("Missing write_context for IcebergEqualityDeleteWriterExec");
         }
@@ -485,19 +743,41 @@ impl RemoteExecutionCodec {
             lakehouse_table,
         )?))
     }
+}
 
-    pub(super) fn decode_iceberg_procedure(
-        &self,
-        node: r#gen::IcebergProcedureExecNode,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let r#gen::IcebergProcedureExecNode {
+impl PlanPayload for IcebergProcedureExec {
+    super::extension::plan_variant!(IcebergProcedureExec, IcebergProcedure);
+    type Payload = wire::IcebergProcedureExecNode;
+
+    fn encode_payload(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        self.validate()?;
+        let call = serde_json::to_string(self.call())
+            .map_err(|e| plan_datafusion_err!("failed to encode Iceberg LakeProcedureCall: {e}"))?;
+        let planned_table = self.serialized_table()?;
+        let rewrite_data_files = self.serialized_rewrite_data_files()?;
+        let input = self
+            .input()
+            .map(|input| encode_plan(ctx, Arc::clone(input)))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(wire::IcebergProcedureExecNode {
             call,
             planned_table,
             input,
             rewrite_data_files,
-        } = node;
+        })
+    }
+
+    fn decode_payload(
+        payload: Self::Payload,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let wire::IcebergProcedureExecNode {
+            call,
+            planned_table,
+            input,
+            rewrite_data_files,
+        } = payload;
         let call: sail_common_datafusion::lakeprocedure::LakeProcedureCall =
             serde_json::from_str(&call).map_err(|e| {
                 plan_datafusion_err!("failed to decode Iceberg LakeProcedureCall: {e}")
@@ -505,12 +785,7 @@ impl RemoteExecutionCodec {
         let input = if input.is_empty() {
             None
         } else {
-            Some(try_decode_physical_plan_with_converter(
-                ctx,
-                self,
-                proto_converter,
-                &input,
-            )?)
+            Some(decode_plan(ctx, &input)?)
         };
         let procedure = IcebergProcedureExec::try_new_from_serialized(
             call,
@@ -521,404 +796,96 @@ impl RemoteExecutionCodec {
         procedure.validate()?;
         Ok(Arc::new(procedure))
     }
+}
 
-    pub(super) fn encode_iceberg_writer(
-        &self,
-        iceberg_writer_exec: &IcebergWriterExec,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<NodeKind> {
-        let input = try_encode_physical_plan_with_converter(
-            self,
-            proto_converter,
-            iceberg_writer_exec.input().clone(),
-        )?;
-        let sink_mode = self.try_encode_physical_sink_mode(iceberg_writer_exec.sink_mode())?;
-        let options = serde_json::to_string(iceberg_writer_exec.options())
-            .map_err(|e| plan_datafusion_err!("failed to encode Iceberg options: {e}"))?;
-        let write_context_json = serde_json::to_string(iceberg_writer_exec.write_context())
-            .map_err(|error| {
-                plan_datafusion_err!("failed to encode Iceberg write context: {error}")
-            })?;
-        Ok(NodeKind::IcebergWriter(r#gen::IcebergWriterExecNode {
-            input,
-            table_url: iceberg_writer_exec.table_url().to_string(),
-            partition_columns: iceberg_writer_exec
-                .partition_columns()
-                .iter()
-                .map(|field| self.try_encode_catalog_partition_field(field))
-                .collect::<Result<Vec<_>>>()?,
-            sink_mode: Some(sink_mode),
-            table_exists: iceberg_writer_exec.table_exists(),
-            options,
-            lakehouse_table_json: self
-                .try_encode_lakehouse_table(iceberg_writer_exec.lakehouse_table())?,
-            row_level_mode: iceberg_writer_exec.row_level_mode().map(|mode| match mode {
-                sail_common_datafusion::datasource::RowLevelWriteMode::CopyOnWrite => {
-                    r#gen::IcebergRowLevelWriteMode::CopyOnWrite as i32
-                }
-                sail_common_datafusion::datasource::RowLevelWriteMode::MergeOnRead => {
-                    r#gen::IcebergRowLevelWriteMode::MergeOnRead as i32
-                }
-            }),
-            write_context_json,
-        }))
+impl PlanPayload for UnsupportedIcebergRowScanExec {
+    super::extension::plan_variant!(
+        UnsupportedIcebergRowScanExec,
+        UnsupportedIcebergRowScanSchema
+    );
+    type Payload = Vec<u8>;
+
+    fn encode_payload(&self, _ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Self::Payload> {
+        try_encode_schema(self.schema().as_ref())
     }
 
-    pub(super) fn encode_iceberg_commit(
-        &self,
-        iceberg_commit_exec: &IcebergCommitExec,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<NodeKind> {
-        let input = try_encode_physical_plan_with_converter(
-            self,
-            proto_converter,
-            iceberg_commit_exec.input().clone(),
-        )?;
-        let expected_snapshot_id = iceberg_commit_exec.expected_snapshot_id();
-        Ok(NodeKind::IcebergCommit(r#gen::IcebergCommitExecNode {
-                input,
-                table_url: iceberg_commit_exec.table_url().to_string(),
-                lakehouse_table_json: self
-                    .try_encode_lakehouse_table(iceberg_commit_exec.lakehouse_table())?,
-                validate_read_snapshot: expected_snapshot_id.is_some(),
-                expected_snapshot_id: expected_snapshot_id.flatten(),
-                snapshot_update_kind: Self::try_encode_iceberg_snapshot_update_kind(
-                    iceberg_commit_exec.snapshot_update_kind(),
-                ),
-                dynamic_partition_overwrite: iceberg_commit_exec.dynamic_partition_overwrite(),
-                removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
-                table_replacement_json: iceberg_commit_exec.table_replacement().map(serde_json::to_string)
-                    .transpose().map_err(|error| plan_datafusion_err!("failed to encode Iceberg replacement: {error}"))?,
-                output: Some(match iceberg_commit_exec.output() {
-                    sail_iceberg::physical_plan::commit::commit_exec::CommitOutput::Command(output) =>
-                        r#gen::iceberg_commit_exec_node::Output::CommandOutput(Self::encode_command_output(*output)),
-                    sail_iceberg::physical_plan::commit::commit_exec::CommitOutput::RewriteDataFiles {
-                        rewritten_data_files_count, rewritten_bytes_count, starting_sequence_number,
-                    } => r#gen::iceberg_commit_exec_node::Output::RewriteDataFilesOutput(r#gen::IcebergRewriteDataFilesOutput {
-                        schema: try_encode_schema(&iceberg_commit_exec.schema())?,
-                        rewritten_data_files_count: *rewritten_data_files_count,
-                        rewritten_bytes_count: *rewritten_bytes_count,
-                        starting_sequence_number: *starting_sequence_number,
-                    }),
-                }),
-            }))
+    fn decode_payload(
+        payload: Self::Payload,
+        _ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(UnsupportedIcebergRowScanExec::new(Arc::new(
+            try_decode_schema(&payload)?,
+        ))))
     }
+}
 
-    pub(super) fn encode_iceberg_manifest_scan(
-        &self,
-        manifest_scan: &IcebergManifestScanExec,
-    ) -> Result<NodeKind> {
-        let snapshot_json = serde_json::to_string(manifest_scan.snapshot())
-            .map_err(|e| plan_datafusion_err!("failed to encode Iceberg snapshot: {e}"))?;
-        Ok(NodeKind::IcebergManifestScan(
-            r#gen::IcebergManifestScanExecNode {
-                table_url: manifest_scan.table_url().to_string(),
-                snapshot_json,
-                pruning_json: serde_json::to_string(manifest_scan.pruning()).map_err(|error| {
-                    plan_datafusion_err!("failed to encode Iceberg pruning: {error}")
-                })?,
-            },
-        ))
-    }
-
-    pub(super) fn encode_iceberg_discovery(
-        &self,
-        discovery: &IcebergDiscoveryExec,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<NodeKind> {
-        let input = try_encode_physical_plan_with_converter(
-            self,
-            proto_converter,
-            discovery.input().clone(),
-        )?;
-        Ok(NodeKind::IcebergDiscovery(
-            r#gen::IcebergDiscoveryExecNode {
-                input,
-                table_url: discovery.table_url().to_string(),
-                snapshot_id: discovery.snapshot_id(),
-                input_partition_scan: discovery.input_partition_scan(),
-            },
-        ))
-    }
-
-    pub(super) fn encode_iceberg_scan_by_data_files(
-        &self,
-        scan_by_files: &IcebergScanByDataFilesExec,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<NodeKind> {
-        let input = try_encode_physical_plan_with_converter(
-            self,
-            proto_converter,
-            scan_by_files.input().clone(),
-        )?;
-        let file_schema = try_encode_schema(scan_by_files.file_schema().as_ref())?;
-        Ok(NodeKind::IcebergScanByDataFiles(
-            r#gen::IcebergScanByDataFilesExecNode {
-                input,
-                table_url: scan_by_files.table_url().to_string(),
-                file_schema,
-                projection: scan_by_files
-                    .projection()
-                    .map(|projection| projection.iter().map(|index| *index as u64).collect())
-                    .unwrap_or_default(),
-                has_projection: scan_by_files.projection().is_some(),
-                predicate: scan_by_files
-                    .predicate()
-                    .map(|predicate| {
-                        try_encode_physical_expr_with_converter(self, proto_converter, predicate)
-                    })
-                    .transpose()?,
-                limit: scan_by_files.limit().map(|limit| limit as u64),
-                input_file_projection: self.try_encode_physical_projection_exprs(
-                    scan_by_files.input_file_projection(),
-                    proto_converter,
-                )?,
-                preserve_file_groups: scan_by_files.preserves_file_groups(),
-            },
-        ))
-    }
-
-    pub(super) fn encode_iceberg_file_tasks(
-        &self,
-        tasks: &IcebergFileTasksExec,
-    ) -> Result<NodeKind> {
-        Ok(NodeKind::IcebergFileTasks(
-            r#gen::IcebergFileTasksExecNode {
-                groups: tasks.serialized_groups()?,
-            },
-        ))
-    }
-
-    pub(super) fn encode_iceberg_rewrite(
-        &self,
-        rewrite: &IcebergRewriteExec,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<NodeKind> {
-        Ok(NodeKind::IcebergRewrite(r#gen::IcebergRewriteExecNode {
-            input: try_encode_physical_plan_with_converter(
-                self,
-                proto_converter,
-                rewrite.input().clone(),
-            )?,
-            assignments: rewrite
-                .assignments()
-                .iter()
-                .map(|groups| r#gen::IcebergRewriteGroupAssignment {
-                    groups: groups.iter().map(|group| *group as u64).collect(),
-                })
-                .collect(),
-        }))
-    }
-
-    pub(super) fn encode_iceberg_metadata_relation(
-        &self,
-        relation: &IcebergMetadataRelationExec,
-    ) -> Result<NodeKind> {
-        Ok(NodeKind::IcebergMetadataRelation(
-            r#gen::IcebergMetadataRelationExecNode {
-                schema: try_encode_schema(relation.original_schema().as_ref())?,
-                scan: relation.serialized_scan()?,
-            },
-        ))
-    }
-
-    pub(super) fn encode_iceberg_metadata_scan(
-        &self,
-        metadata_scan: &IcebergMetadataScanExec,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<NodeKind> {
-        let input = try_encode_physical_plan_with_converter(
-            self,
-            proto_converter,
-            Arc::clone(metadata_scan.input()),
-        )?;
-        Ok(NodeKind::IcebergMetadataScan(
-            r#gen::IcebergMetadataScanExecNode { input },
-        ))
-    }
-
-    pub(super) fn encode_iceberg_delete_apply(
-        &self,
-        delete_apply: &IcebergDeleteApplyExec,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<NodeKind> {
-        let input = try_encode_physical_plan_with_converter(
-            self,
-            proto_converter,
-            delete_apply.input().clone(),
-        )?;
-        let positional_deletes_json = serde_json::to_string(delete_apply.positional_deletes())
-            .map_err(|e| {
-                plan_datafusion_err!("failed to encode positional delete descriptors: {e}")
-            })?;
-        let equality_deletes_json = serde_json::to_string(delete_apply.equality_deletes())
-            .map_err(|e| {
-                plan_datafusion_err!("failed to encode equality delete descriptors: {e}")
-            })?;
-        let iceberg_schema_json = serde_json::to_string(delete_apply.iceberg_schema())
-            .map_err(|e| plan_datafusion_err!("failed to encode Iceberg schema: {e}"))?;
-        let input_file_projection = self.try_encode_physical_projection_exprs(
-            delete_apply.input_file_projection(),
-            proto_converter,
-        )?;
-        Ok(NodeKind::IcebergDeleteApply(
-            r#gen::IcebergDeleteApplyExecNode {
-                input,
-                data_file_path: delete_apply.data_file_path().to_string(),
-                positional_deletes_json,
-                equality_deletes_json,
-                table_url: delete_apply.table_url().to_string(),
-                iceberg_schema_json,
-                input_file_projection,
-            },
-        ))
-    }
-
-    pub(super) fn encode_iceberg_merge_metadata(
-        &self,
-        merge_metadata: &IcebergMergeMetadataExec,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<NodeKind> {
-        let input = try_encode_physical_plan_with_converter(
-            self,
-            proto_converter,
-            merge_metadata.input().clone(),
-        )?;
-        Ok(NodeKind::IcebergMergeMetadata(
-            r#gen::IcebergMergeMetadataExecNode {
-                input,
-                file_lineage: merge_metadata
-                    .file_lineage()
-                    .iter()
-                    .map(|(path, lineage)| {
-                        (
-                            path.clone(),
-                            r#gen::IcebergRowLineage {
-                                first_row_id: lineage.first_row_id,
-                                data_sequence_number: lineage.data_sequence_number,
-                            },
-                        )
-                    })
-                    .collect(),
-                data_file_path: merge_metadata
-                    .data_file_path()
-                    .unwrap_or_default()
-                    .to_string(),
-                file_column_name: merge_metadata.file_column_name().map(ToString::to_string),
-                row_index_column_name: merge_metadata
-                    .row_index_column_name()
-                    .map(ToString::to_string),
-                row_lineage: merge_metadata
-                    .row_lineage()
-                    .map(|lineage| r#gen::IcebergRowLineage {
-                        first_row_id: lineage.first_row_id,
-                        data_sequence_number: lineage.data_sequence_number,
-                    }),
-                data_file_partition_spec_id: merge_metadata.data_file_partition_spec_id(),
-                data_file_metadata_json: merge_metadata
-                    .data_file_metadata_json()
-                    .map(ToString::to_string),
-            },
-        ))
-    }
-
-    pub(super) fn encode_iceberg_equality_delete_writer(
-        &self,
-        equality_writer: &IcebergEqualityDeleteWriterExec,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<NodeKind> {
-        let input = try_encode_physical_plan_with_converter(
-            self,
-            proto_converter,
-            equality_writer.input().clone(),
-        )?;
-        let table_properties_json = self.try_encode_json(
-            equality_writer.table_properties(),
-            "Iceberg table properties",
-        )?;
-        let write_context_json =
-            serde_json::to_string(equality_writer.write_context()).map_err(|error| {
-                plan_datafusion_err!("failed to encode Iceberg write context: {error}")
-            })?;
-        Ok(NodeKind::IcebergEqualityDeleteWriter(
-            r#gen::IcebergEqualityDeleteWriterExecNode {
-                input,
-                table_url: equality_writer.table_url().to_string(),
-                table_properties_json,
-                write_data_path: equality_writer.write_data_path().map(ToString::to_string),
-                write_folder_storage_path: equality_writer
-                    .write_folder_storage_path()
-                    .map(ToString::to_string),
-                lakehouse_table_json: self
-                    .try_encode_lakehouse_table(equality_writer.lakehouse_table())?,
-                write_context_json,
-            },
-        ))
-    }
-
-    pub(super) fn encode_iceberg_procedure(
-        &self,
-        procedure_exec: &IcebergProcedureExec,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<NodeKind> {
-        procedure_exec.validate()?;
-        let call = serde_json::to_string(procedure_exec.call())
-            .map_err(|e| plan_datafusion_err!("failed to encode Iceberg LakeProcedureCall: {e}"))?;
-        let planned_table = procedure_exec.serialized_table()?;
-        let rewrite_data_files = procedure_exec.serialized_rewrite_data_files()?;
-        let input = procedure_exec
-            .input()
-            .map(|input| {
-                try_encode_physical_plan_with_converter(self, proto_converter, Arc::clone(input))
-            })
-            .transpose()?
-            .unwrap_or_default();
-        Ok(NodeKind::IcebergProcedure(
-            r#gen::IcebergProcedureExecNode {
-                call,
-                planned_table,
-                input,
-                rewrite_data_files,
-            },
-        ))
-    }
-
-    fn try_decode_iceberg_snapshot_update_kind(kind: i32) -> Result<SnapshotUpdateKind> {
-        match r#gen::IcebergSnapshotUpdateKind::try_from(kind)
-            .map_err(|_| plan_datafusion_err!("invalid Iceberg snapshot update kind"))?
-        {
-            r#gen::IcebergSnapshotUpdateKind::FastAppend => Ok(SnapshotUpdateKind::FastAppend),
-            r#gen::IcebergSnapshotUpdateKind::FullOverwrite => {
-                Ok(SnapshotUpdateKind::FullOverwrite)
-            }
-            r#gen::IcebergSnapshotUpdateKind::RowDelta => Ok(SnapshotUpdateKind::RowDelta),
-            r#gen::IcebergSnapshotUpdateKind::CopyOnWrite => Ok(SnapshotUpdateKind::CopyOnWrite),
-            r#gen::IcebergSnapshotUpdateKind::RewriteDataFiles => {
-                Ok(SnapshotUpdateKind::RewriteDataFiles)
-            }
-            r#gen::IcebergSnapshotUpdateKind::RowLevelRewrite => {
-                Ok(SnapshotUpdateKind::RowLevelRewrite)
-            }
-            r#gen::IcebergSnapshotUpdateKind::Truncate => Ok(SnapshotUpdateKind::Truncate),
-            r#gen::IcebergSnapshotUpdateKind::Unspecified => {
-                plan_err!("Iceberg snapshot update kind is unspecified")
-            }
+fn try_decode_iceberg_snapshot_update_kind(kind: i32) -> Result<SnapshotUpdateKind> {
+    match wire::IcebergSnapshotUpdateKind::try_from(kind)
+        .map_err(|_| plan_datafusion_err!("invalid Iceberg snapshot update kind"))?
+    {
+        wire::IcebergSnapshotUpdateKind::FastAppend => Ok(SnapshotUpdateKind::FastAppend),
+        wire::IcebergSnapshotUpdateKind::FullOverwrite => Ok(SnapshotUpdateKind::FullOverwrite),
+        wire::IcebergSnapshotUpdateKind::RowDelta => Ok(SnapshotUpdateKind::RowDelta),
+        wire::IcebergSnapshotUpdateKind::CopyOnWrite => Ok(SnapshotUpdateKind::CopyOnWrite),
+        wire::IcebergSnapshotUpdateKind::RewriteDataFiles => {
+            Ok(SnapshotUpdateKind::RewriteDataFiles)
+        }
+        wire::IcebergSnapshotUpdateKind::RowLevelRewrite => Ok(SnapshotUpdateKind::RowLevelRewrite),
+        wire::IcebergSnapshotUpdateKind::Truncate => Ok(SnapshotUpdateKind::Truncate),
+        wire::IcebergSnapshotUpdateKind::Unspecified => {
+            plan_err!("Iceberg snapshot update kind is unspecified")
         }
     }
+}
 
-    fn try_encode_iceberg_snapshot_update_kind(kind: SnapshotUpdateKind) -> i32 {
-        (match kind {
-            SnapshotUpdateKind::Truncate => r#gen::IcebergSnapshotUpdateKind::Truncate,
-            SnapshotUpdateKind::FastAppend => r#gen::IcebergSnapshotUpdateKind::FastAppend,
-            SnapshotUpdateKind::FullOverwrite => r#gen::IcebergSnapshotUpdateKind::FullOverwrite,
-            SnapshotUpdateKind::RowDelta => r#gen::IcebergSnapshotUpdateKind::RowDelta,
-            SnapshotUpdateKind::CopyOnWrite => r#gen::IcebergSnapshotUpdateKind::CopyOnWrite,
-            SnapshotUpdateKind::RewriteDataFiles => {
-                r#gen::IcebergSnapshotUpdateKind::RewriteDataFiles
-            }
-            SnapshotUpdateKind::RowLevelRewrite => {
-                r#gen::IcebergSnapshotUpdateKind::RowLevelRewrite
-            }
-        }) as i32
+fn try_encode_iceberg_snapshot_update_kind(kind: SnapshotUpdateKind) -> i32 {
+    (match kind {
+        SnapshotUpdateKind::Truncate => wire::IcebergSnapshotUpdateKind::Truncate,
+        SnapshotUpdateKind::FastAppend => wire::IcebergSnapshotUpdateKind::FastAppend,
+        SnapshotUpdateKind::FullOverwrite => wire::IcebergSnapshotUpdateKind::FullOverwrite,
+        SnapshotUpdateKind::RowDelta => wire::IcebergSnapshotUpdateKind::RowDelta,
+        SnapshotUpdateKind::CopyOnWrite => wire::IcebergSnapshotUpdateKind::CopyOnWrite,
+        SnapshotUpdateKind::RewriteDataFiles => wire::IcebergSnapshotUpdateKind::RewriteDataFiles,
+        SnapshotUpdateKind::RowLevelRewrite => wire::IcebergSnapshotUpdateKind::RowLevelRewrite,
+    }) as i32
+}
+
+impl ExprPayload for IcebergPartitionTransformExpr {
+    super::extension::expr_variant!(IcebergPartitionTransformExpr, IcebergPartitionTransform);
+    type Payload = wire::IcebergPartitionTransformExprNode;
+    fn encode_payload(&self) -> Result<Self::Payload> {
+        if self.transform() == IcebergTransform::Unknown {
+            return plan_err!("cannot encode unknown Iceberg partition transform");
+        }
+        Ok(wire::IcebergPartitionTransformExprNode {
+            transform: self.transform().to_string(),
+        })
+    }
+    fn decode_payload(
+        node: Self::Payload,
+        inputs: &[Arc<dyn PhysicalExpr>],
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        if inputs.len() != 1 {
+            return plan_err!(
+                "IcebergPartitionTransformExpr expects exactly one input, got {}",
+                inputs.len()
+            );
+        }
+        let transform = node
+            .transform
+            .parse::<IcebergTransform>()
+            .map_err(|error| {
+                plan_datafusion_err!("failed to decode Iceberg partition transform: {error}")
+            })?;
+        if transform == IcebergTransform::Unknown {
+            return plan_err!(
+                "unsupported Iceberg partition transform: {}",
+                node.transform
+            );
+        }
+        Ok(Arc::new(IcebergPartitionTransformExpr::new(
+            Arc::clone(&inputs[0]),
+            transform,
+        )))
     }
 }

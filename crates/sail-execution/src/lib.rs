@@ -16,4 +16,5 @@ mod worker;
 pub mod worker_manager;
 
 pub use id::{DriverId, IdGenerator};
+pub use proto::register_proto;
 pub use worker::entrypoint::run_worker;

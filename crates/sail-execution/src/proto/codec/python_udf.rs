@@ -84,9 +84,10 @@ impl RemoteExecutionCodec {
                 let kind = self.try_decode_pyspark_udtf_kind(*kind)?;
                 let input_types = input_types
                     .iter()
-                    .map(|x| self.try_decode_data_type(x))
+                    .map(|x| super::values::try_decode_data_type(x))
                     .collect::<Result<Vec<_>>>()?;
-                let function_return_type = self.try_decode_data_type(function_return_type)?;
+                let function_return_type =
+                    super::values::try_decode_data_type(function_return_type)?;
                 let function_output_names = if function_output_names.is_empty() {
                     None
                 } else {
@@ -139,9 +140,10 @@ impl RemoteExecutionCodec {
             let input_types = func
                 .input_types()
                 .iter()
-                .map(|x| self.try_encode_data_type(x))
+                .map(super::values::try_encode_data_type)
                 .collect::<Result<Vec<_>>>()?;
-            let function_return_type = self.try_encode_data_type(func.function_return_type())?;
+            let function_return_type =
+                super::values::try_encode_data_type(func.function_return_type())?;
             let function_output_names = func
                 .function_output_names()
                 .as_ref()

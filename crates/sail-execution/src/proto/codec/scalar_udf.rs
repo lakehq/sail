@@ -118,7 +118,6 @@ use sail_function::scalar::math::try_mult::TryMult;
 use sail_function::scalar::math::try_subtract::TrySubtract;
 use sail_function::scalar::math::unhex::UnHex;
 use sail_function::scalar::math::uniform::Uniform;
-use sail_function::scalar::math::utils::partition_random::PartitionSeed;
 use sail_function::scalar::misc::aes::{AESDecrypt, AESEncrypt, TryAESDecrypt, TryAESEncrypt};
 use sail_function::scalar::misc::hll_sketch::{HllSketchEstimate, HllUnion};
 use sail_function::scalar::misc::raise_error::RaiseError;
@@ -238,9 +237,9 @@ impl RemoteExecutionCodec {
                 let kind = self.try_decode_pyspark_udf_kind(kind)?;
                 let input_types = input_types
                     .iter()
-                    .map(|x| self.try_decode_data_type(x))
+                    .map(|x| super::values::try_decode_data_type(x))
                     .collect::<Result<Vec<_>>>()?;
-                let output_type = self.try_decode_data_type(&output_type)?;
+                let output_type = super::values::try_decode_data_type(&output_type)?;
                 let config = match config {
                     Some(config) => self.try_decode_pyspark_udf_config(&config)?,
                     None => return plan_err!("missing config for PySparkUDF"),
@@ -270,13 +269,13 @@ impl RemoteExecutionCodec {
             }) => {
                 let left_types = left_types
                     .iter()
-                    .map(|x| self.try_decode_data_type(x))
+                    .map(|x| super::values::try_decode_data_type(x))
                     .collect::<Result<Vec<_>>>()?;
                 let right_types = right_types
                     .iter()
-                    .map(|x| self.try_decode_data_type(x))
+                    .map(|x| super::values::try_decode_data_type(x))
                     .collect::<Result<Vec<_>>>()?;
-                let output_type = self.try_decode_data_type(&output_type)?;
+                let output_type = super::values::try_decode_data_type(&output_type)?;
                 let config = match config {
                     Some(config) => self.try_decode_pyspark_udf_config(&config)?,
                     None => return plan_err!("missing config for PySparkCoGroupMapUDF"),
@@ -536,7 +535,7 @@ impl RemoteExecutionCodec {
                 )));
             }
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type }) => {
-                let target_type = self.try_decode_data_type(&target_type)?;
+                let target_type = super::values::try_decode_data_type(&target_type)?;
                 return Ok(Arc::new(ScalarUDF::from(StructRename::new(target_type))));
             }
         };
@@ -951,9 +950,9 @@ impl RemoteExecutionCodec {
             let input_types = func
                 .input_types()
                 .iter()
-                .map(|x| self.try_encode_data_type(x))
+                .map(super::values::try_encode_data_type)
                 .collect::<Result<Vec<_>>>()?;
-            let output_type = self.try_encode_data_type(func.output_type())?;
+            let output_type = super::values::try_encode_data_type(func.output_type())?;
             let config = self.try_encode_pyspark_udf_config(func.config())?;
             UdfKind::PySpark(r#gen::PySparkUdf {
                 kind,
@@ -968,14 +967,14 @@ impl RemoteExecutionCodec {
             let left_types = func
                 .left_types()
                 .iter()
-                .map(|x| self.try_encode_data_type(x))
+                .map(super::values::try_encode_data_type)
                 .collect::<Result<Vec<_>>>()?;
             let right_types = func
                 .right_types()
                 .iter()
-                .map(|x| self.try_encode_data_type(x))
+                .map(super::values::try_encode_data_type)
                 .collect::<Result<Vec<_>>>()?;
-            let output_type = self.try_encode_data_type(func.output_type())?;
+            let output_type = super::values::try_encode_data_type(func.output_type())?;
             let config = self.try_encode_pyspark_udf_config(func.config())?;
             UdfKind::PySparkCoGroupMap(r#gen::PySparkCoGroupMapUdf {
                 name: func.name().to_string(),
@@ -1183,7 +1182,7 @@ impl RemoteExecutionCodec {
                 safe: func.safe(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
-            let target_type = self.try_encode_data_type(func.target_type())?;
+            let target_type = super::values::try_encode_data_type(func.target_type())?;
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type })
         } else {
             return Ok(());
@@ -1193,23 +1192,5 @@ impl RemoteExecutionCodec {
         };
         node.encode(buf)
             .map_err(|e| plan_datafusion_err!("failed to encode udf: {e}"))
-    }
-
-    pub(super) fn try_decode_partition_seed(&self, seed: i32) -> Result<PartitionSeed> {
-        let seed = r#gen::PartitionSeed::try_from(seed)
-            .map_err(|e| plan_datafusion_err!("failed to decode partition seed: {e}"))?;
-        let seed = match seed {
-            r#gen::PartitionSeed::Offset => PartitionSeed::Offset,
-            r#gen::PartitionSeed::JavaRandom => PartitionSeed::JavaRandom,
-        };
-        Ok(seed)
-    }
-
-    pub(super) fn try_encode_partition_seed(&self, seed: PartitionSeed) -> Result<i32> {
-        let seed = match seed {
-            PartitionSeed::Offset => r#gen::PartitionSeed::Offset,
-            PartitionSeed::JavaRandom => r#gen::PartitionSeed::JavaRandom,
-        };
-        Ok(seed as i32)
     }
 }

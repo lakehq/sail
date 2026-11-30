@@ -15,21 +15,35 @@ use prost::Message;
 mod aggregate_udf;
 mod delta;
 mod expr;
+mod extension;
 mod higher_order_udf;
 mod iceberg;
+mod lakehouse;
+mod legacy;
+mod map_partitions;
+mod operators;
 mod plan_decode;
 mod plan_encode;
 mod plan_properties;
-mod plan_values;
+mod procedure;
 mod python_udf;
+mod registry;
 mod scalar_udf;
 mod scan;
+mod schema_evolution;
+mod sources;
+mod stage;
+mod system_table;
+mod text_sink;
+mod values;
 mod window_udf;
 
 #[cfg(test)]
 mod tests;
 
 pub(super) use higher_order_udf::{decode_higher_order_udf, encode_higher_order_udf};
+pub use registry::register_proto;
+pub(crate) use registry::{adapt_expr, adapt_plan};
 
 use crate::proto::decode::try_decode_message;
 

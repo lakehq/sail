@@ -181,7 +181,7 @@ fn test_identity_generator_round_trip_and_invalid_codec() -> Result<()> {
     )]));
     let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
     let codec = RemoteExecutionCodec;
-    let context = TaskContext::default();
+    let context = registered_task_context()?;
     let columns = vec![
         IdentityGenerateColumn {
             output: "positive".into(),
@@ -274,8 +274,9 @@ fn test_identity_generator_round_trip_and_invalid_codec() -> Result<()> {
         identity_writer_partitions: Some(19),
         ..Default::default()
     };
-    let decoded =
-        codec.try_decode_delta_commit_context(&codec.try_encode_delta_commit_context(&commit)?)?;
+    let decoded = super::delta::try_decode_delta_commit_context(
+        &super::delta::try_encode_delta_commit_context(&commit)?,
+    )?;
     assert_eq!(
         decoded.identity_columns_to_track,
         commit.identity_columns_to_track
@@ -499,7 +500,7 @@ fn round_trip_iceberg_delete_descriptors_preserves_keys_and_puffin_ranges() -> R
     );
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, Arc::new(plan))?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let decoded = decoded
         .downcast_ref::<IcebergDeleteApplyExec>()
         .ok_or_else(|| plan_datafusion_err!("expected delete apply"))?;
@@ -536,7 +537,7 @@ fn round_trip_iceberg_metadata_and_file_tasks_preserves_work_assignment() -> Res
     let expected_scan = metadata.serialized_scan()?;
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, Arc::new(metadata))?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let decoded = decoded
         .downcast_ref::<IcebergMetadataRelationExec>()
         .ok_or_else(|| plan_datafusion_err!("expected metadata relation scan"))?;
@@ -579,7 +580,7 @@ fn round_trip_iceberg_metadata_and_file_tasks_preserves_work_assignment() -> Res
     let assignments = vec![vec![0, 3, 5], vec![1, 2, 4]];
     let runner = IcebergRewriteExec::try_new(Arc::new(scan), assignments.clone())?;
     let bytes = try_encode_physical_plan(&codec, Arc::new(runner))?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let runner = decoded
         .downcast_ref::<IcebergRewriteExec>()
         .ok_or_else(|| plan_datafusion_err!("expected rewrite runner"))?;
@@ -616,7 +617,7 @@ fn test_round_trip_tail() -> Result<()> {
         Arc::new(TailExec::new(Arc::new(EmptyExec::new(schema.clone())), 3));
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, plan)?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let decoded = decoded
         .downcast_ref::<TailExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not a TailExec"))?;
@@ -663,7 +664,7 @@ fn test_round_trip_lake_procedure_preserves_bound_call() -> Result<()> {
 
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, plan)?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let decoded = decoded
         .downcast_ref::<LakeProcedureExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not a LakeProcedureExec"))?;
@@ -762,7 +763,7 @@ fn test_round_trip_delta_optimize_preserves_groups_and_snapshot() -> Result<()> 
         .with_optimize(rewrite, plan)?;
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, Arc::new(maintenance))?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let maintenance = decoded
         .downcast_ref::<DeltaMaintenanceExec>()
         .ok_or_else(|| plan_datafusion_err!("expected maintenance"))?;
@@ -811,7 +812,7 @@ fn test_round_trip_delta_discovery_preserves_state() -> Result<()> {
 
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, plan)?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let discovery = decoded
         .downcast_ref::<DeltaDiscoveryExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not DeltaDiscoveryExec"))?;
@@ -861,7 +862,7 @@ fn test_round_trip_deletion_vector_rows_writer_preserves_operation_mode() -> Res
         )?);
 
         let bytes = try_encode_physical_plan(&codec, plan)?;
-        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
         let writer = decoded
             .downcast_ref::<DeletionVectorRowsWriterExec>()
             .ok_or_else(|| {
@@ -874,8 +875,8 @@ fn test_round_trip_deletion_vector_rows_writer_preserves_operation_mode() -> Res
 
 #[test]
 fn test_decode_deletion_vector_rows_writer_rejects_missing_operation_mode() {
-    assert!(RemoteExecutionCodec::try_decode_deletion_vector_row_operation_mode(0).is_err());
-    assert!(RemoteExecutionCodec::try_decode_deletion_vector_row_operation_mode(i32::MAX).is_err());
+    assert!(super::delta::try_decode_deletion_vector_row_operation_mode(0).is_err());
+    assert!(super::delta::try_decode_deletion_vector_row_operation_mode(i32::MAX).is_err());
 }
 
 #[test]
@@ -906,7 +907,7 @@ fn test_round_trip_recursive_query_preserves_output_schema() -> Result<()> {
 
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, plan)?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let recursive_query = decoded
         .downcast_ref::<RecursiveQueryExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not a RecursiveQueryExec"))?;
@@ -969,7 +970,7 @@ fn test_round_trip_input_file_metadata_source_preserves_projection() -> Result<(
 
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, plan)?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let scan = decoded
         .downcast_ref::<DataSourceExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not a DataSourceExec"))?;
@@ -1012,7 +1013,10 @@ fn test_round_trip_partitioned_top_k_preserves_window_fn_kind() -> Result<()> {
         PhysicalSortExpr::new_default(value),
     ])
     .ok_or_else(|| plan_datafusion_err!("expected non-empty top-k ordering"))?;
-    let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+    let input: Arc<dyn ExecutionPlan> = Arc::new(sail_physical_plan::tail::TailExec::new(
+        Arc::new(EmptyExec::new(schema)),
+        10,
+    ));
     let codec = RemoteExecutionCodec;
 
     for window_fn_kind in [WindowFnKind::RowNumber, WindowFnKind::Rank] {
@@ -1024,7 +1028,20 @@ fn test_round_trip_partitioned_top_k_preserves_window_fn_kind() -> Result<()> {
             window_fn_kind,
         )?);
         let bytes = try_encode_physical_plan(&codec, plan)?;
-        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        use datafusion_proto::protobuf::PhysicalPlanNode;
+        use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
+        let message = try_decode_message::<PhysicalPlanNode>(&bytes)?;
+        let Some(PhysicalPlanType::Extension(parent)) = message.physical_plan_type else {
+            return plan_err!("expected a top-k extension");
+        };
+        let [input] = parent.inputs.as_slice() else {
+            return plan_err!("expected one top-k input");
+        };
+        let Some(PhysicalPlanType::Extension(child)) = &input.physical_plan_type else {
+            return plan_err!("expected a tail extension");
+        };
+        assert_eq!(child.plan_name.as_deref(), Some("sail.TailExec"));
+        let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
         let decoded = decoded
             .downcast_ref::<PartitionedTopKExec>()
             .ok_or_else(|| plan_datafusion_err!("decoded plan is not a PartitionedTopKExec"))?;
@@ -1092,7 +1109,7 @@ fn test_round_trip_iceberg_writer_preserves_write_context() -> Result<()> {
 
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, plan)?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let writer = decoded
         .downcast_ref::<IcebergWriterExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergWriterExec"))?;
@@ -1162,7 +1179,7 @@ fn test_round_trip_iceberg_copy_on_write_mode() -> Result<()> {
     )?);
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, plan)?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let writer = decoded
         .downcast_ref::<IcebergWriterExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergWriterExec"))?;
@@ -1300,7 +1317,7 @@ fn replacement_round_trip_preserves_catalog_base_and_history() -> Result<()> {
         .with_table_replacement(Some(replacement));
         let codec = RemoteExecutionCodec;
         let bytes = try_encode_physical_plan(&codec, Arc::new(plan))?;
-        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
         let commit = decoded
             .downcast_ref::<IcebergCommitExec>()
             .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergCommitExec"))?;
@@ -1346,7 +1363,7 @@ fn test_round_trip_iceberg_commit_preserves_rewrite_intent() -> Result<()> {
 
             let codec = RemoteExecutionCodec;
             let bytes = try_encode_physical_plan(&codec, plan)?;
-            let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
             let commit = decoded
                 .downcast_ref::<IcebergCommitExec>()
                 .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergCommitExec"))?;
@@ -1395,7 +1412,7 @@ fn test_commit_output_round_trip_and_reconstruction() -> Result<()> {
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )?;
         let bytes = try_encode_physical_plan(&codec, rebuilt)?;
-        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
         assert_eq!(decoded.schema(), output.schema());
         assert_eq!(
             decoded
@@ -1420,7 +1437,7 @@ fn test_commit_output_round_trip_and_reconstruction() -> Result<()> {
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )?;
         let bytes = try_encode_physical_plan(&codec, rebuilt)?;
-        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
         assert_eq!(decoded.schema(), output.schema());
         assert_eq!(
             decoded
@@ -1444,7 +1461,7 @@ fn test_commit_output_round_trip_and_reconstruction() -> Result<()> {
         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
     )?;
     let bytes = try_encode_physical_plan(&codec, rebuilt)?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     assert_eq!(
         decoded
             .downcast_ref::<IcebergCommitExec>()
@@ -1456,8 +1473,8 @@ fn test_commit_output_round_trip_and_reconstruction() -> Result<()> {
             starting_sequence_number: Some(7),
         }
     );
-    assert!(RemoteExecutionCodec::try_decode_command_output(0).is_err());
-    assert!(RemoteExecutionCodec::try_decode_command_output(99).is_err());
+    assert!(super::lakehouse::try_decode_command_output(0).is_err());
+    assert!(super::lakehouse::try_decode_command_output(99).is_err());
     Ok(())
 }
 
@@ -1508,7 +1525,7 @@ fn test_round_trip_iceberg_equality_delete_writer_preserves_write_context() -> R
 
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, plan)?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let writer = decoded
         .downcast_ref::<IcebergEqualityDeleteWriterExec>()
         .ok_or_else(|| {
@@ -1540,7 +1557,7 @@ fn test_decode_iceberg_writer_rejects_missing_write_context() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
     let codec = RemoteExecutionCodec;
     let input = try_encode_physical_plan(&codec, Arc::new(EmptyExec::new(schema)))?;
-    let sink_mode = codec.try_encode_physical_sink_mode(&PhysicalSinkMode::Append)?;
+    let sink_mode = super::lakehouse::try_encode_physical_sink_mode(&PhysicalSinkMode::Append)?;
     let node = ExtendedPhysicalPlanNode {
         node_kind: Some(NodeKind::IcebergWriter(r#gen::IcebergWriterExecNode {
             input,
@@ -1559,7 +1576,7 @@ fn test_decode_iceberg_writer_rejects_missing_write_context() -> Result<()> {
     let error = match codec.try_decode(
         &node.encode_to_vec(),
         &[],
-        &TaskContext::default(),
+        &registered_task_context()?,
         &converter,
     ) {
         Ok(_) => return plan_err!("missing Iceberg write context should be rejected"),
@@ -1577,33 +1594,33 @@ fn test_struct_field_matching_proto_round_trip_and_default() -> Result<()> {
         StructFieldMatching::PhysicalName,
         StructFieldMatching::FieldId,
     ] {
-        let encoded = RemoteExecutionCodec::try_encode_struct_field_matching(mode);
+        let encoded = super::schema_evolution::try_encode_struct_field_matching(mode);
         assert_eq!(
-            RemoteExecutionCodec::try_decode_struct_field_matching(encoded)?,
+            super::schema_evolution::try_decode_struct_field_matching(encoded)?,
             mode
         );
     }
 
     assert_eq!(
-        RemoteExecutionCodec::try_decode_struct_field_matching(
+        super::schema_evolution::try_decode_struct_field_matching(
             r#gen::CastColumnExprNode::default().struct_field_matching,
         )?,
         StructFieldMatching::Name
     );
-    assert!(RemoteExecutionCodec::try_decode_struct_field_matching(i32::MAX).is_err());
+    assert!(super::schema_evolution::try_decode_struct_field_matching(i32::MAX).is_err());
 
     for mode in [
         SchemaEvolutionCastMode::Strict,
         SchemaEvolutionCastMode::RelaxedTimezone,
         SchemaEvolutionCastMode::Parquet,
     ] {
-        let encoded = RemoteExecutionCodec::try_encode_schema_evolution_cast_mode(mode);
+        let encoded = super::schema_evolution::try_encode_schema_evolution_cast_mode(mode);
         assert_eq!(
-            RemoteExecutionCodec::try_decode_schema_evolution_cast_mode(encoded)?,
+            super::schema_evolution::try_decode_schema_evolution_cast_mode(encoded)?,
             mode
         );
     }
-    assert!(RemoteExecutionCodec::try_decode_schema_evolution_cast_mode(i32::MAX).is_err());
+    assert!(super::schema_evolution::try_decode_schema_evolution_cast_mode(i32::MAX).is_err());
     Ok(())
 }
 
@@ -1682,7 +1699,7 @@ fn test_round_trip_csv_source_preserves_sail_source_and_options() -> Result<()> 
 
     let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
     let decoded =
-        crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        crate::proto::decode_remote_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let decoded = decoded
         .downcast_ref::<DataSourceExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data source"))?;
@@ -1715,7 +1732,7 @@ fn test_remote_plan_round_trip_preserves_arrow_and_avro_struct_field_matching() 
         let arrow_plan = DataSourceExec::from_data_source(arrow_scan) as Arc<dyn ExecutionPlan>;
         let arrow_bytes = crate::proto::encode_remote_physical_plan(&codec, arrow_plan)?;
         let decoded_arrow = crate::proto::decode_remote_physical_plan(
-            &TaskContext::default(),
+            &registered_task_context()?,
             &codec,
             &arrow_bytes,
         )?;
@@ -1737,7 +1754,7 @@ fn test_remote_plan_round_trip_preserves_arrow_and_avro_struct_field_matching() 
         let avro_plan = DataSourceExec::from_data_source(avro_scan) as Arc<dyn ExecutionPlan>;
         let avro_bytes = crate::proto::encode_remote_physical_plan(&codec, avro_plan)?;
         let decoded_avro = crate::proto::decode_remote_physical_plan(
-            &TaskContext::default(),
+            &registered_task_context()?,
             &codec,
             &avro_bytes,
         )?;
@@ -1782,7 +1799,7 @@ fn test_remote_plan_round_trip_preserves_task_local_dynamic_filter_state() -> Re
     let codec = RemoteExecutionCodec;
     let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
     let decoded =
-        crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        crate::proto::decode_remote_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let filter = decoded
         .downcast_ref::<FilterExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not a filter"))?;
@@ -1886,7 +1903,7 @@ fn test_round_trip_parquet_virtual_row_positions() -> Result<()> {
     let codec = RemoteExecutionCodec;
     let bytes = crate::proto::encode_remote_physical_plan(&codec, Arc::clone(&plan))?;
     let decoded =
-        crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        crate::proto::decode_remote_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     assert_eq!(decoded.schema(), plan.schema());
     let scan = decoded
         .downcast_ref::<DataSourceExec>()
@@ -1922,7 +1939,7 @@ fn test_round_trip_parquet_virtual_row_positions() -> Result<()> {
             .try_decode(
                 &node.encode_to_vec(),
                 &[],
-                &TaskContext::default(),
+                &registered_task_context()?,
                 &converter
             )
             .is_err()
@@ -1956,7 +1973,7 @@ fn test_round_trip_iceberg_merge_lineage() -> Result<()> {
         )?;
         let codec = RemoteExecutionCodec;
         let bytes = try_encode_physical_plan(&codec, Arc::new(plan))?;
-        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
         let decoded = decoded
             .downcast_ref::<IcebergMergeMetadataExec>()
             .ok_or_else(|| plan_datafusion_err!("Expected merge metadata"))?;
@@ -2020,7 +2037,33 @@ fn test_round_trip_iceberg_partition_transform_expr() -> Result<()> {
         IcebergTransform::Day,
     )) as Arc<dyn PhysicalExpr>;
 
-    let decoded = round_trip_expr(&expression, schema.as_ref())?;
+    use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
+    use datafusion_proto::protobuf::PhysicalExprNode;
+    use datafusion_proto::protobuf::physical_expr_node::ExprType;
+
+    let codec = DefaultPhysicalExtensionCodec {};
+    let bytes = try_encode_physical_expr(&codec, &expression)?;
+    let mut message = try_decode_message::<PhysicalExprNode>(&bytes)?;
+    let Some(ExprType::Extension(ext)) = &mut message.expr_type else {
+        return plan_err!("expected an extension expression");
+    };
+    assert_eq!(
+        ext.expr_name.as_deref(),
+        Some("sail.IcebergPartitionTransformExpr")
+    );
+    assert_eq!(ext.inputs.len(), 1);
+    let ctx = registered_task_context()?;
+    let decoded = try_decode_physical_expr(&ctx, &codec, &bytes, &schema)?;
+    ext.expr_name = Some("sail.SchemaEvolutionDefaultExpr".to_string());
+    let Err(error) = try_decode_physical_expr(
+        &ctx,
+        &RemoteExecutionCodec,
+        &message.encode_to_vec(),
+        &schema,
+    ) else {
+        return plan_err!("a named decoder accepted another expression's payload");
+    };
+    assert!(error.to_string().contains("wrong payload"), "{error}");
     let transform = decoded
         .downcast_ref::<IcebergPartitionTransformExpr>()
         .ok_or_else(|| {
@@ -2369,7 +2412,7 @@ fn test_round_trip_custom_named_rank_udwfs() -> Result<()> {
         let codec = RemoteExecutionCodec;
         let converter = DefaultPhysicalProtoConverter {};
         let proto = serialize_physical_window_expr(&expr, &codec, &converter)?;
-        let mut task_context = TaskContext::default();
+        let mut task_context = registered_task_context()?;
         task_context.register_udwf(Arc::clone(&udwf))?;
         let decode_context = PhysicalPlanDecodeContext::new(&task_context, &codec);
         let decoded =
@@ -2421,7 +2464,7 @@ fn test_round_trip_standard_window_udwfs() -> Result<()> {
 fn round_trip_expr(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Arc<dyn PhysicalExpr>> {
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_expr(&codec, expr)?;
-    let ctx = TaskContext::default();
+    let ctx = registered_task_context()?;
     try_decode_physical_expr(&ctx, &codec, &bytes, schema)
 }
 
@@ -2525,7 +2568,7 @@ fn native_higher_order_udf_round_trip() -> Result<()> {
     assert!(
         matches!(&proto.expr_type, Some(ExprType::HigherOrderUdf(node)) if node.fun_definition.is_some())
     );
-    let task = TaskContext::default();
+    let task = registered_task_context()?;
     let ctx = PhysicalPlanDecodeContext::new(&task, &RemoteExecutionCodec);
     let decoded = converter.proto_to_physical_expr(&proto, &schema, &ctx)?;
     assert_same_result(&expr, &decoded, schema, vec![Arc::new(list)])
@@ -3350,7 +3393,7 @@ fn test_round_trip_distributed_filter_in_projection_plan() -> Result<()> {
 
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, Arc::new(projection))?;
-    let ctx = TaskContext::default();
+    let ctx = registered_task_context()?;
     let decoded = try_decode_physical_plan(&ctx, &codec, &bytes)?;
 
     let decoded_proj = decoded
@@ -3397,7 +3440,7 @@ fn test_round_trip_remote_checkpoint_write_plan() -> Result<()> {
     let codec = RemoteExecutionCodec;
 
     let bytes = try_encode_physical_plan(&codec, checkpoint)?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let decoded = decoded
         .downcast_ref::<RemoteCheckpointWriteExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not a checkpoint writer"))?;
@@ -3449,7 +3492,7 @@ fn test_round_trip_remote_checkpoint_commit_plan() -> Result<()> {
     let codec = RemoteExecutionCodec;
 
     let bytes = try_encode_physical_plan(&codec, Arc::new(checkpoint))?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let decoded = decoded
         .downcast_ref::<RemoteCheckpointCommitExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not a checkpoint commit"))?;
@@ -3488,7 +3531,7 @@ fn test_round_trip_checkpoint_data_source_partitioning() -> Result<()> {
     let codec = RemoteExecutionCodec;
 
     let bytes = try_encode_physical_plan(&codec, Arc::new(remote_scan))?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
 
     assert!(decoded.is::<DataSourceExec>());
     assert!(matches!(
@@ -3517,7 +3560,7 @@ fn test_hash_output_partitioning_decodes_higher_order_key() -> Result<()> {
         },
     };
 
-    let ctx = TaskContext::default();
+    let ctx = registered_task_context()?;
     let partitioning = output
         .shuffle_partitioning(&ctx, &schema_ref, &codec)
         .map_err(|e| plan_datafusion_err!("{e}"))?;
@@ -3542,7 +3585,7 @@ fn test_range_partition_sample_round_trip() -> Result<()> {
     let plan = RangePartitionSampleExec::try_new(Arc::new(EmptyExec::new(schema)), 300)?;
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, Arc::new(plan.clone()))?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let decoded = decoded
         .downcast_ref::<RangePartitionSampleExec>()
         .ok_or_else(|| plan_datafusion_err!("expected range partition sample"))?;
@@ -3565,7 +3608,7 @@ fn test_range_partition_resample_round_trip() -> Result<()> {
     let plan = RangePartitionResampleExec::try_new(input, 0.25, vec![1, 3])?;
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, Arc::new(plan.clone()))?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let decoded = decoded
         .downcast_ref::<RangePartitionResampleExec>()
         .ok_or_else(|| plan_datafusion_err!("expected range partition resample"))?;
@@ -3617,7 +3660,7 @@ fn test_range_split_points_and_channel_round_trip() -> Result<()> {
     let plan = RangeChannelExec::try_new(input, split_points, ordering.clone())?;
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, Arc::new(plan.clone()))?;
-    let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let decoded = try_decode_physical_plan(&registered_task_context()?, &codec, &bytes)?;
     let decoded = decoded
         .downcast_ref::<RangeChannelExec>()
         .ok_or_else(|| plan_datafusion_err!("expected range channel"))?;
@@ -3681,7 +3724,7 @@ fn test_range_output_partitioning_round_trip() -> Result<()> {
     };
 
     let actual = output
-        .shuffle_partitioning(&TaskContext::default(), &schema, &codec)
+        .shuffle_partitioning(&registered_task_context()?, &schema, &codec)
         .map_err(|error| plan_datafusion_err!("failed to decode range partitioning: {error}"))?;
     let ShufflePartitioning::Range(actual, channels) = actual else {
         return plan_err!("expected range partitioning, got {actual}");
@@ -4553,5 +4596,108 @@ fn test_round_trip_spark_date_part_standard_udf() -> Result<()> {
     assert!(decoded.inner().downcast_ref::<DatePart>().is_some());
     assert_eq!(decoded.name(), "date_part");
 
+    Ok(())
+}
+
+fn registered_task_context() -> Result<TaskContext> {
+    let mut config = datafusion::prelude::SessionConfig::new();
+    config.update_extension(crate::proto::register_proto)?;
+    Ok(TaskContext::default().with_session_config(config))
+}
+
+#[test]
+fn range_named_decoder_and_legacy_payload() -> Result<()> {
+    use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
+    use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
+    use datafusion_proto::protobuf::{PhysicalExtensionNode, PhysicalPlanNode};
+    use sail_logical_plan::range::Range;
+    use sail_physical_plan::range::RangeExec;
+
+    use crate::proto::{decode_remote_physical_plan, encode_remote_physical_plan};
+
+    // Encoded with the original sail.plan schema for range(2, 29, 3), four partitions, projection [0].
+    const LEGACY_PAYLOAD: &[u8] = &[
+        0x0a, 0x17, 0x08, 0x02, 0x10, 0x1d, 0x18, 0x03, 0x20, 0x04, 0x2a, 0x0a, 0x0a, 0x08, 0x0a,
+        0x02, 0x69, 0x64, 0x12, 0x02, 0x52, 0x00, 0x32, 0x01, 0x00,
+    ];
+
+    let ctx = registered_task_context()?;
+    let range = Range {
+        start: 2,
+        end: 29,
+        step: 3,
+    };
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let plan = RangeExec::try_new(range.clone(), 4, Arc::clone(&schema), vec![0])?;
+    let bytes = encode_remote_physical_plan(&DefaultPhysicalExtensionCodec {}, Arc::new(plan))?;
+    let named = try_decode_message::<PhysicalPlanNode>(&bytes)?;
+    let Some(PhysicalPlanType::Extension(extension)) = named.physical_plan_type else {
+        return plan_err!("expected an extension plan");
+    };
+    assert_eq!(extension.plan_name.as_deref(), Some("sail.RangeExec"));
+    assert_eq!(extension.node, LEGACY_PAYLOAD);
+    let unnamed = PhysicalPlanNode {
+        physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
+            node: LEGACY_PAYLOAD.to_vec(),
+            inputs: vec![],
+            plan_name: None,
+        })),
+    };
+    for decoded in [
+        decode_remote_physical_plan(&ctx, &DefaultPhysicalExtensionCodec {}, &bytes)?,
+        decode_remote_physical_plan(&ctx, &RemoteExecutionCodec, &unnamed.encode_to_vec())?,
+    ] {
+        let decoded = decoded
+            .downcast_ref::<RangeExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected RangeExec"))?;
+        assert_eq!(decoded.range(), &range);
+        assert_eq!(decoded.num_partitions(), 4);
+        assert_eq!(decoded.original_schema(), &schema);
+        assert_eq!(decoded.projection(), &[0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_named_plan_and_legacy_inputs() -> Result<()> {
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+    use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
+    use sail_physical_plan::tail::TailExec;
+
+    let child = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+    let tail = Arc::new(TailExec::new(child, 7));
+    let ctx = registered_task_context()?;
+    let default_codec = DefaultPhysicalExtensionCodec {};
+    let bytes = try_encode_physical_plan(&default_codec, tail)?;
+    let mut message = try_decode_message::<PhysicalPlanNode>(&bytes)?;
+    let Some(PhysicalPlanType::Extension(ext)) = &mut message.physical_plan_type else {
+        return plan_err!("expected an extension");
+    };
+    assert_eq!(ext.plan_name.as_deref(), Some("sail.TailExec"));
+    assert!(ext.inputs.is_empty());
+    let Some(NodeKind::Tail(payload)) =
+        try_decode_message::<ExtendedPhysicalPlanNode>(&ext.node)?.node_kind
+    else {
+        return plan_err!("expected a tail payload");
+    };
+    // Historical messages also included each child in DataFusion's outer inputs.
+    ext.plan_name = None;
+    ext.inputs.push(try_decode_message(&payload.input)?);
+    for decoded in [
+        try_decode_physical_plan(&ctx, &default_codec, &bytes)?,
+        try_decode_physical_plan(
+            &TaskContext::default(),
+            &RemoteExecutionCodec,
+            &message.encode_to_vec(),
+        )?,
+    ] {
+        let tail = decoded
+            .downcast_ref::<TailExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected TailExec"))?;
+        assert_eq!(tail.fetch(), 7);
+        assert!(tail.input().is::<EmptyExec>());
+    }
     Ok(())
 }

@@ -44,6 +44,7 @@ impl SessionFactory<()> for WorkerSessionFactory {
             .with_extension(Arc::new(ShuffleWriteConfig::new(
                 self.config.cluster.shuffle_write_buffer_size,
             )));
+        config.update_extension(sail_execution::register_proto)?;
         let execution = &mut config.options_mut().execution;
         execution.batch_size = ConfigNonZeroUsize::try_new(self.config.execution.batch_size)?;
         execution.spill_compression =

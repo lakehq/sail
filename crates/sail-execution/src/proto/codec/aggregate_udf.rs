@@ -152,9 +152,9 @@ impl RemoteExecutionCodec {
             })) => {
                 let input_types = input_types
                     .iter()
-                    .map(|x| self.try_decode_data_type(x))
+                    .map(|x| super::values::try_decode_data_type(x))
                     .collect::<Result<Vec<_>>>()?;
-                let output_type = self.try_decode_data_type(&output_type)?;
+                let output_type = super::values::try_decode_data_type(&output_type)?;
                 let config = match config {
                     Some(config) => self.try_decode_pyspark_udf_config(&config)?,
                     None => return plan_err!("missing config for PySparkGroupAggUDF"),
@@ -196,9 +196,9 @@ impl RemoteExecutionCodec {
             })) => {
                 let input_types = input_types
                     .iter()
-                    .map(|x| self.try_decode_data_type(x))
+                    .map(|x| super::values::try_decode_data_type(x))
                     .collect::<Result<Vec<_>>>()?;
-                let output_type = self.try_decode_data_type(&output_type)?;
+                let output_type = super::values::try_decode_data_type(&output_type)?;
                 let config = match config {
                     Some(config) => self.try_decode_pyspark_udf_config(&config)?,
                     None => return plan_err!("missing config for PySparkGroupMapUDF"),
@@ -221,7 +221,7 @@ impl RemoteExecutionCodec {
             })) => {
                 let input_types = input_types
                     .iter()
-                    .map(|x| self.try_decode_data_type(x))
+                    .map(|x| super::values::try_decode_data_type(x))
                     .collect::<Result<Vec<_>>>()?;
                 let udaf = PySparkBatchCollectorUDF::new(input_types, input_names);
                 Ok(Arc::new(AggregateUDF::from(udaf)))
@@ -286,9 +286,9 @@ impl RemoteExecutionCodec {
             let input_types = func
                 .input_types()
                 .iter()
-                .map(|x| self.try_encode_data_type(x))
+                .map(super::values::try_encode_data_type)
                 .collect::<Result<Vec<_>>>()?;
-            let output_type = self.try_encode_data_type(func.output_type())?;
+            let output_type = super::values::try_encode_data_type(func.output_type())?;
             let config = self.try_encode_pyspark_udf_config(func.config())?;
             let kind = self.try_encode_pyspark_group_agg_kind(func.kind())?;
             let mode = match func.mode() {
@@ -311,9 +311,9 @@ impl RemoteExecutionCodec {
             let input_types = func
                 .input_types()
                 .iter()
-                .map(|x| self.try_encode_data_type(x))
+                .map(super::values::try_encode_data_type)
                 .collect::<Result<Vec<_>>>()?;
-            let output_type = self.try_encode_data_type(func.output_type())?;
+            let output_type = super::values::try_encode_data_type(func.output_type())?;
             let config = self.try_encode_pyspark_udf_config(func.config())?;
             UdafKind::PySparkGroupMap(r#gen::PySparkGroupMapUdaf {
                 name: func.name().to_string(),
@@ -330,7 +330,7 @@ impl RemoteExecutionCodec {
             let input_types = func
                 .input_types()
                 .iter()
-                .map(|x| self.try_encode_data_type(x))
+                .map(super::values::try_encode_data_type)
                 .collect::<Result<Vec<_>>>()?;
             UdafKind::PySparkBatchCollector(r#gen::PySparkBatchCollectorUdaf {
                 input_types,
