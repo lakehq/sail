@@ -895,9 +895,11 @@ fn try_to_timestamp(input: ScalarFunctionInput, timestamp_ntz: bool) -> PlanResu
 
 /// Shared `to_timestamp` / `try_to_timestamp` (+ `_ntz`) planner.
 ///
-/// The 1-arg form parses strings and converts numeric epoch seconds for LTZ.
-/// Date and timestamp inputs use the session time zone when changing timestamp types.
-/// The 2-arg form parses the value with the given format via `Timestamp`.
+/// With one argument, `Timestamp` parses strings for either target and converts numeric
+/// epoch seconds for LTZ. Other inputs use a cast or try-cast, with the session time
+/// zone applied when converting between LTZ and NTZ or from a date to LTZ.
+/// With a format, strings are parsed using that format. Timestamps retain their
+/// stored microseconds, and dates are interpreted at midnight in the session time zone.
 fn timestamp_with_try(
     input: ScalarFunctionInput,
     timestamp_ntz: bool,

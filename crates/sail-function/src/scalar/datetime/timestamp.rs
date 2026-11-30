@@ -12,7 +12,6 @@ use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use datafusion_functions::utils::make_scalar_function;
 use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -351,10 +350,16 @@ impl ScalarUDFImpl for Timestamp {
             && arg.data_type().is_numeric()
             && let Some(zone) = &self.timezone
         {
-            return make_scalar_function(
-                |arrays| numeric::timestamp_from_seconds(&arrays[0], zone, self.safe()),
-                vec![],
-            )(&args);
+            let safe = self.safe();
+            return match arg {
+                ColumnarValue::Array(array) => {
+                    numeric::timestamp_from_seconds(array, zone, safe).map(ColumnarValue::Array)
+                }
+                ColumnarValue::Scalar(scalar) => {
+                    let result = numeric::timestamp_from_seconds(&scalar.to_array()?, zone, safe)?;
+                    ScalarValue::try_from_array(&result, 0).map(ColumnarValue::Scalar)
+                }
+            };
         }
         let (arg, format) = match args.len() {
             1 => (args.one()?, None),
