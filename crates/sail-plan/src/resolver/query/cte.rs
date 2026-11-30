@@ -14,6 +14,7 @@ use sail_common::spec;
 use sail_common_datafusion::input_file::is_input_file_metadata_function;
 use sail_data_source::reuse::{is_python_source, is_reusable_source};
 use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::map_partitions::MapPartitionsNode;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::range::RangeNode;
@@ -435,7 +436,9 @@ fn shareable_definition(plan: &Arc<LogicalPlan>, nested: bool) -> PlanResult<Opt
     let mut shareable = !(nested && plan.exists(|plan| Ok(plan.contains_outer_reference()))?);
     let mut volatile = false;
     // Whether each reference evaluates the definition itself unless it is volatile.
-    let mut per_reference = false;
+    // A strategy on the output of a deterministic definition must reach each
+    // reference's enclosing join. Hints inside joins stay with the shared body.
+    let mut per_reference = JoinHintNode::output_strategy(plan).is_some();
     plan.apply_with_subqueries(|plan| {
         shareable = shareable
             && match plan {
@@ -462,6 +465,7 @@ fn shareable_definition(plan: &Arc<LogicalPlan>, nested: bool) -> PlanResult<Opt
                     partitioned
                         || udtf
                         || per_reference_node
+                        || node.is::<JoinHintNode>()
                         || node.is::<RangeNode>()
                         || node.is::<RequiredSortNode>()
                         || node.is::<SortWithinPartitionsNode>()

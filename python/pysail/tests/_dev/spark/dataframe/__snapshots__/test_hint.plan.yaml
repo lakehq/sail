@@ -1,5 +1,24 @@
 # serializer version: 1
 ---
+name: "test_correlated_exists_hint_targets_the_mark_join"
+data:
+  |-
+    == Physical Plan ==
+    ProjectionExec: expr=[#6@0 as id, #7@1 as matched]
+      ProjectionExec: expr=[#0@0 as #6, CASE WHEN mark@1 IS NOT NULL THEN mark@1 ELSE false END as #7]
+        SortMergeJoinExec: join_type=RightMark, on=[(#1@0, #0@0)]
+          SortExec: expr=[#1@0 ASC], preserve_partitioning=[true]
+            RepartitionExec: partitioning=Hash([#1@0], 4), input_partitions=1
+              HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#3@0, #1@0)]
+                ProjectionExec: expr=[id@0 as #3]
+                  RangeExec: start=0, end=2, step=1, num_partitions=1, projection=[0]
+                ProjectionExec: expr=[id@0 as #1]
+                  RangeExec: start=0, end=3, step=1, num_partitions=1, projection=[0]
+          SortExec: expr=[#0@0 ASC], preserve_partitioning=[true]
+            RepartitionExec: partitioning=Hash([#0@0], 4), input_partitions=1
+              ProjectionExec: expr=[id@0 as #0]
+                RangeExec: start=0, end=4, step=1, num_partitions=1, projection=[0]
+---
 name: "test_dataframe_join_hint_survives_unary_operators"
 data:
   BROADCAST: |-

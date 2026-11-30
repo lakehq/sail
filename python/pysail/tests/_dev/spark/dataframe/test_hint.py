@@ -258,3 +258,62 @@ def test_disable_hints_skips_resolution(spark, hint_config):  # noqa: ARG001
             assert sorted(spark.range(3).hint(hint, "missing", -1).collect()) == [Row(id=i) for i in range(3)]
     finally:
         spark.conf.set("spark.sql.optimizer.disableHints", old)
+
+
+def test_join_hint_preserves_sorted_aggregate_and_window_input(spark):
+    source = spark.range(0, 5, 1, 1).orderBy(F.desc("id")).hint("BROADCAST")
+    assert source.agg(F.first("id"), F.last("id")).first() == (4, 0)
+    window = source.selectExpr("id", "first(id) OVER (PARTITION BY 1) AS first_id")
+    assert sorted(window.collect()) == [(i, 4) for i in range(5)]
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "SELECT /*+ BROADCAST */ id, uuid() AS u FROM range(5)",
+        "SELECT /*+ MERGE(r) */ l.id, uuid() AS u FROM range(5) l JOIN range(5) r ON l.id = r.id",
+    ],
+)
+def test_join_hint_preserves_volatile_cte_values(spark, definition):
+    rows = spark.sql(f"WITH t AS ({definition}) SELECT a.id FROM t a JOIN t b ON a.u = b.u").collect()  # noqa: S608
+    assert sorted(rows) == [(i,) for i in range(5)]
+
+
+@pytest.mark.parametrize(
+    ("expression", "values"),
+    [
+        ("EXISTS (SELECT /*+ BROADCAST */ 1 FROM range(3) r WHERE r.id = l.id)", [True, True, True, False]),
+        ("EXISTS (SELECT /*+ BROADCAST */ count(*) FROM range(3) r WHERE r.id = l.id)", [True] * 4),
+        ("l.id IN (SELECT /*+ BROADCAST */ r.id FROM range(3) r WHERE r.id = l.id)", [True, True, True, False]),
+        (
+            "l.id IN (SELECT /*+ BROADCAST */ count(*) FROM range(3) r WHERE r.id = l.id AND l.id > 0)",
+            [True, True, False, False],
+        ),
+        ("(SELECT /*+ BROADCAST */ max(r.id) FROM range(3) r WHERE r.id = l.id)", [0, 1, 2, None]),
+    ],
+)
+def test_join_hint_preserves_correlated_subquery_results(spark, expression, values):
+    rows = spark.sql(f"SELECT l.id, {expression} FROM range(4) l ORDER BY l.id").collect()  # noqa: S608
+    assert rows == list(enumerate(values))
+
+
+def test_join_hint_preserves_filter_exists(spark):
+    rows = spark.sql("""
+        SELECT id FROM range(4) l
+        WHERE EXISTS (SELECT /*+ BROADCAST */ 1 FROM range(3) r WHERE r.id = l.id)
+        ORDER BY id
+    """).collect()
+    assert rows == [(0,), (1,), (2,)]
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Sail physical plans")
+@pytest.mark.yamlsnapshot(group="plan")
+def test_correlated_exists_hint_targets_the_mark_join(spark, hint_config, snapshot):  # noqa: ARG001
+    query = spark.sql("""
+        SELECT l.id, EXISTS (
+            SELECT /*+ MERGE */ 1 FROM range(3) r
+            WHERE r.id = l.id AND r.id IN (SELECT id FROM range(2))
+        ) AS matched FROM range(4) l
+    """)
+    assert sorted(query.collect()) == [(0, True), (1, True), (2, False), (3, False)]
+    assert normalize_plan_text(query._explain_string()) == snapshot  # noqa: SLF001

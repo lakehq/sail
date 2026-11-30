@@ -7,6 +7,7 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, Tre
 use datafusion_expr::logical_plan::{Filter, Projection};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, expr_fn};
 use sail_common::spec;
+use sail_logical_plan::join_hint::JoinHintNode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -98,6 +99,7 @@ impl PlanResolver<'_> {
             let mut scope = state.enter_query_scope(Arc::clone(schema));
             self.resolve_query_plan(subquery, scope.state()).await?
         };
+        let subquery = JoinHintNode::prepare_scalar_subquery(subquery)?;
         let mut root = &subquery;
         while let LogicalPlan::Projection(projection) = root {
             root = &projection.input;

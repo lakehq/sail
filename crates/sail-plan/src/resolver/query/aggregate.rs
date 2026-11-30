@@ -22,6 +22,7 @@ use sail_function::scalar::misc::monotonically_increasing_id::MonotonicallyIncre
 use sail_function::scalar::misc::partition_id::PartitionId;
 use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use sail_logical_optimizer::{is_order_irrelevant_aggregate, push_down_left_semi_anti_join};
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::seeded_random::SeededRandomNode;
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
@@ -802,6 +803,8 @@ impl PlanResolver<'_> {
                     Some(sort.sort_expr().to_vec())
                 } else if let Some(sort) = node.downcast_ref::<SortWithinPartitionsNode>() {
                     Some(sort.sort_expr().to_vec())
+                } else if let Some(hint) = node.downcast_ref::<JoinHintNode>() {
+                    Self::find_input_sort_ordering(&hint.input)
                 } else if let Some(node) = node.downcast_ref::<MonotonicIdNode>() {
                     Self::find_input_sort_ordering(node.input().as_ref())
                 } else if let Some(node) = node.downcast_ref::<SparkPartitionIdNode>() {
@@ -972,7 +975,8 @@ impl PlanResolver<'_> {
                         false,
                     ));
                 }
-                if !extension.node.as_any().is::<MonotonicIdNode>()
+                if !extension.node.as_any().is::<JoinHintNode>()
+                    && !extension.node.as_any().is::<MonotonicIdNode>()
                     && !extension.node.as_any().is::<SparkPartitionIdNode>()
                     && !extension.node.as_any().is::<SeededRandomNode>()
                 {
@@ -1050,7 +1054,8 @@ impl PlanResolver<'_> {
                 if !matches!(
                     plan,
                     LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)
-                ) {
+                ) && JoinHintNode::from_plan(&plan).is_none()
+                {
                     return Self::require_input_sort_inner(plan);
                 }
 

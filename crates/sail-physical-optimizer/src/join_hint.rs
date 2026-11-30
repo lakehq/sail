@@ -187,6 +187,7 @@ impl JoinInput {
                                 | JoinType::Right
                                 | JoinType::RightSemi
                                 | JoinType::RightAnti
+                                | JoinType::RightMark
                         );
                     let can_right = !broadcast
                         || matches!(
@@ -195,6 +196,7 @@ impl JoinInput {
                                 | JoinType::Left
                                 | JoinType::LeftSemi
                                 | JoinType::LeftAnti
+                                | JoinType::LeftMark
                         );
                     let build_left = hinted_left && can_left;
                     let build_right = hinted_right && can_right;
