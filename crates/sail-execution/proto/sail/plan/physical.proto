@@ -94,7 +94,13 @@ message ExtendedPhysicalPlanNode {
     RangeResampleDecisionExecNode range_resample_decision = 77;
     HivePartitionWriteExecNode hive_partition_write = 78;
     ArrowSinkExecNode arrow_sink = 79;
+    EmptyGroupingSetsExecNode empty_grouping_sets = 80;
   }
+}
+
+// The child is the native aggregate. Its flattened group masks lose the number of empty sets.
+message EmptyGroupingSetsExecNode {
+  uint64 group_count = 1;
 }
 
 message HivePartitionWriteExecNode {
