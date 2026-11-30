@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
-use datafusion_expr::LogicalPlan;
+use arrow_schema::DataType;
+use datafusion_common::{Column, DFSchema, ScalarValue};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
@@ -11,6 +14,7 @@ use sail_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::literal::LiteralEvaluator;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -86,16 +90,6 @@ impl PlanResolver<'_> {
 
         let input = self.resolve_write_input(input, state).await?;
 
-        if partition.iter().any(|(_, value)| value.is_some()) {
-            return Err(PlanError::unsupported(
-                "static or mixed PARTITION clauses for INSERT",
-            ));
-        }
-        let partition = partition
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect::<Vec<_>>();
-
         let (mode, column_match) = match mode {
             InsertMode::InsertByPosition { overwrite } => (
                 Self::insert_write_mode(overwrite),
@@ -143,21 +137,21 @@ impl PlanResolver<'_> {
         self.resolve_write_with_builder(input, builder, state).await
     }
 
-    /// An all-dynamic clause only validates identity partition names. It neither
-    /// reorders the input nor overrides the session's partition overwrite mode.
-    pub(super) fn validate_insert_partition(
+    pub(super) async fn resolve_insert_partition(
         &self,
-        partition: &[spec::Identifier],
+        partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         info: &TableInfo,
-    ) -> PlanResult<()> {
+        state: &mut PlanResolverState,
+    ) -> PlanResult<BTreeMap<String, ScalarValue>> {
+        let mut values = BTreeMap::new();
         if partition.is_empty() {
-            return Ok(());
+            return Ok(values);
         }
         if !info.format.eq_ignore_ascii_case("delta") {
             return Err(PlanError::todo("PARTITION for write"));
         }
         let mut seen = HashSet::new();
-        for name in partition {
+        for (name, value) in partition {
             let name = name.as_ref();
             let resolved = info.partition_by.iter().position(|field| {
                 matches!(field.transform, None | Some(PartitionTransform::Identity))
@@ -177,8 +171,157 @@ impl PlanResolver<'_> {
                     "duplicate partition column: {name}"
                 )));
             }
+            if let Some(value) = value {
+                let name = &info.partition_by[index].column;
+                let field = info
+                    .columns
+                    .iter()
+                    .find(|column| &column.name == name)
+                    .ok_or_else(|| {
+                        PlanError::internal(format!(
+                            "partition column missing from table schema: {name}"
+                        ))
+                    })?;
+                let value = self
+                    .resolve_static_partition_value(value, &field.field(), state)
+                    .await?;
+                values.insert(name.clone(), value);
+            }
         }
-        Ok(())
+        Ok(values)
+    }
+
+    async fn resolve_static_partition_value(
+        &self,
+        value: spec::Expr,
+        field: &arrow_schema::Field,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<ScalarValue> {
+        let is_literal = match &value {
+            spec::Expr::Literal(_)
+            | spec::Expr::UnresolvedDate { .. }
+            | spec::Expr::UnresolvedTimestamp { .. } => true,
+            spec::Expr::UnresolvedFunction(f) => {
+                matches!(f.function_name.parts(), [op] if matches!(op.as_ref(), "+" | "-"))
+                    && matches!(f.arguments.as_slice(), [spec::Expr::Literal(_)])
+            }
+            _ => false,
+        };
+        if !is_literal {
+            return Err(PlanError::analysis(format!(
+                "static partition {} requires a literal",
+                field.name()
+            )));
+        }
+        let schema = Arc::new(DFSchema::empty());
+        // Spark casts the SQL partition literal to a string before casting
+        // to the target type. A fractional value cannot silently select an
+        // integer partition by truncation.
+        let value = spec::Expr::Cast {
+            expr: Box::new(value),
+            cast_to_type: spec::DataType::Utf8,
+            naming: spec::CastNaming::Cast,
+            is_try: false,
+        };
+        let expr = self.resolve_expression(value, &schema, state).await?;
+        let evaluator = LiteralEvaluator::new();
+        let value = evaluator.evaluate(&expr)?;
+        let expr = match (field.data_type(), value) {
+            (DataType::Timestamp(_, timezone), ScalarValue::Utf8(Some(value))) => {
+                let timestamp_type = if timezone.is_some() {
+                    spec::TimestampType::WithLocalTimeZone
+                } else {
+                    spec::TimestampType::WithoutTimeZone
+                };
+                self.resolve_expression(
+                    spec::Expr::UnresolvedTimestamp {
+                        value,
+                        timestamp_type,
+                    },
+                    &schema,
+                    state,
+                )
+                .await?
+            }
+            (_, value) => lit(value),
+        };
+        let expr = self.cast_to_column(expr, field, &schema)?;
+        Ok(evaluator.evaluate(&expr)?)
+    }
+
+    /// Bind query columns against the target with static columns omitted, then
+    /// supply the partition literals through the usual INSERT column mapping.
+    pub(super) fn add_static_partition_columns(
+        input: LogicalPlan,
+        column_match: WriteColumnMatch,
+        info: &TableInfo,
+        values: &BTreeMap<String, ScalarValue>,
+    ) -> PlanResult<(LogicalPlan, WriteColumnMatch)> {
+        let input_columns = input.schema().columns();
+        let mut columns: Vec<spec::Identifier> = match &column_match {
+            WriteColumnMatch::ByPosition => {
+                let remaining = info
+                    .columns
+                    .iter()
+                    .filter(|c| !values.contains_key(&c.name));
+                let full_width = input_columns.len() == remaining.clone().count();
+                remaining
+                    .filter(|c| full_width || !info.column_is_omittable(c, &column_match))
+                    .map(|c| c.name.clone().into())
+                    .collect()
+            }
+            WriteColumnMatch::ByName => input_columns
+                .iter()
+                .map(|c| c.name.clone().into())
+                .collect(),
+            WriteColumnMatch::ByColumns { columns } => columns.clone(),
+        };
+        if columns.len() != input_columns.len() {
+            return Err(PlanError::analysis(format!(
+                "INSERT has {} input columns for {} specified target columns",
+                input_columns.len(),
+                columns.len()
+            )));
+        }
+        if let Some(name) = columns.iter().find(|c| {
+            values
+                .keys()
+                .any(|name| spark_case_insensitive_name_eq(name, c.as_ref()))
+        }) {
+            return Err(PlanError::analysis(format!(
+                "static partition column {} also specified in INSERT input",
+                name.as_ref()
+            )));
+        }
+        let mut projection = input_columns
+            .into_iter()
+            .zip(&columns)
+            .map(|(column, name)| col(column).alias(name.as_ref()))
+            .collect::<Vec<_>>();
+        for (name, value) in values {
+            projection.push(lit(value.clone()).alias(name));
+            columns.push(name.clone().into());
+        }
+        let input = LogicalPlanBuilder::new(input)
+            .project(projection)?
+            .build()?;
+        Ok((input, WriteColumnMatch::ByColumns { columns }))
+    }
+
+    pub(super) fn static_partition_predicate(
+        values: BTreeMap<String, ScalarValue>,
+    ) -> Option<Expr> {
+        values
+            .into_iter()
+            .map(|(name, value)| {
+                let column = col(Column::from_name(name));
+                if value.is_null() {
+                    column.is_null()
+                } else {
+                    column.eq(lit(value))
+                }
+            })
+            .reduce(Expr::and)
     }
 
     /// Maps the `OVERWRITE` flag of an `INSERT` statement to the write mode for

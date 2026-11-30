@@ -6,7 +6,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 
 def _table_files(path):
@@ -75,6 +75,112 @@ def test_insert_dynamic_partition_clause_composite_and_subset(spark, partition_t
     assert spark.table(table).orderBy("msg").collect() == [(1, "keep-a", "b"), (2, "keep-b", "a"), (1, "new", "a")]
 
 
+@pytest.mark.parametrize("mode", ["static", "dynamic"])
+@pytest.mark.parametrize("clause", ["id = '1', part", "part, ID = 1", "id = 1"])
+def test_insert_overwrite_mixed_partition(spark, tmp_path, partition_table, mode, clause):
+    # DeltaInsertIntoTableSuite covers explicit, reordered, and implicit dynamic columns.
+    table = partition_table("(id INT, msg STRING, part STRING) USING delta PARTITIONED BY (id, part)")
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", mode)
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'old', 'a'), (1, 'sibling', 'b'), (2, 'keep', 'a')")
+    logs = tmp_path / "_delta_log"
+
+    def actions(key):
+        log = max(logs.glob("*.json"))
+        return [entry[key] for line in log.read_text().splitlines() if key in (entry := json.loads(line))]
+
+    # Check the actual files retired by the commit, including the dynamic sibling.
+    expected_removed = {
+        add["path"]
+        for add in actions("add")
+        if add["partitionValues"]["id"] == "1" and (mode == "static" or add["partitionValues"]["part"] == "a")
+    }
+    spark.sql(f"INSERT OVERWRITE {table} PARTITION ({clause}) SELECT 'new', 'a'")
+    expected = [(1, "new", "a"), (2, "keep", "a")]
+    if mode == "dynamic":
+        expected.insert(1, (1, "sibling", "b"))
+    assert spark.table(table).orderBy("id", "part").collect() == expected
+    assert {remove["path"] for remove in actions("remove")} == expected_removed
+
+
+@pytest.mark.parametrize("mode", ["static", "dynamic"])
+def test_insert_static_partition_empty_input(spark, partition_table, mode):
+    table = partition_table()
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", mode)
+    spark.sql(f"INSERT INTO {table} PARTITION (id = -1) VALUES ('old')")
+    spark.sql(f"INSERT INTO {table} PARTITION (id = 2) BY NAME SELECT 'keep' AS msg")
+    spark.sql(f"INSERT OVERWRITE {table} PARTITION (id = -1) (msg) SELECT 'new' WHERE false")
+    expected = [(2, "keep")] if mode == "static" else [(-1, "old"), (2, "keep")]
+    assert spark.table(table).orderBy("id").collect() == expected
+
+
+def test_insert_static_composite_partition_with_null(spark, partition_table):
+    table = partition_table(
+        "(id INT, msg STRING, `p.x` STRING) USING delta PARTITIONED BY (id, `p.x`) "
+        "TBLPROPERTIES ('delta.columnMapping.mode'='name')"
+    )
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'old', NULL), (1, 'keep-a', 'x'), (2, 'keep-b', NULL)")
+    spark.sql(f"INSERT OVERWRITE {table} PARTITION (`p.x` = NULL, id = 1) VALUES ('new')")
+    assert spark.table(table).orderBy("msg").collect() == [(1, "keep-a", "x"), (2, "keep-b", None), (1, "new", None)]
+
+
+def test_static_string_partition_numeric_literal(spark, partition_table):
+    table = partition_table("(msg STRING, p STRING) USING delta PARTITIONED BY (p)")
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+    spark.sql(f"INSERT INTO {table} VALUES ('old', '1.50'), ('keep', '1.5')")
+    spark.sql(f"INSERT OVERWRITE {table} PARTITION (p = 1.50) VALUES ('new')")
+    assert spark.table(table).orderBy("msg").collect() == [("keep", "1.5"), ("new", "1.50")]
+
+
+def test_static_timestamp_partition_uses_session_timezone(spark, partition_table):
+    table = partition_table("(msg STRING, p TIMESTAMP) USING delta PARTITIONED BY (p)")
+    key = "spark.sql.session.timeZone"
+    previous = spark.conf.get(key)
+    try:
+        spark.conf.set(key, "America/Los_Angeles")
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+        spark.sql(
+            f"INSERT INTO {table} VALUES ('old', TIMESTAMP '2025-01-10 12:34:56'), "
+            "('keep', TIMESTAMP '2025-01-11 12:34:56')"
+        )
+        spark.sql(f"INSERT OVERWRITE {table} PARTITION (p = '2025-01-10 12:34:56') VALUES ('new')")
+        assert spark.table(table).select("msg").orderBy("msg").collect() == [("keep",), ("new",)]
+    finally:
+        spark.conf.set(key, previous)
+
+
+@pytest.mark.integration
+def test_insert_static_partition_delta_spark_interop(spark, delta_jvm_spark, tmp_path, partition_table):
+    path = escape_sql_identifier(str(tmp_path))
+    delta_jvm_spark.sql("SELECT * FROM VALUES ('old', 1), ('keep', 2) AS t(msg, id)").write.format("delta").partitionBy(
+        "id"
+    ).save(str(tmp_path))
+    table = partition_table("USING delta")
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+    spark.sql(f"INSERT OVERWRITE {table} PARTITION (id = 1) SELECT msg FROM {table} WHERE id = 2")
+    assert delta_jvm_spark.sql(f"SELECT * FROM delta.`{path}` ORDER BY id").collect() == [("keep", 1), ("keep", 2)]
+    delta_jvm_spark.sql(f"INSERT OVERWRITE delta.`{path}` PARTITION (id = 2) VALUES ('spark')")
+    assert spark.table(table).orderBy("id").collect() == [("keep", 1), ("spark", 2)]
+
+
+@pytest.mark.parametrize(
+    ("clause", "query", "error"),
+    [
+        ("id = 1", "(ID) SELECT 2", "static partition column"),
+        ("id = 1", "BY NAME SELECT 'bad' AS msg, 2 AS id", "static partition column"),
+        ("id = 1", "SELECT 2, 'bad'", "input columns"),
+        ("id = 'bad'", "SELECT 'bad'", "[Cc]ast|[Pp]ars"),
+        ("id = 1.5", "SELECT 'bad'", "[Cc]ast|[Pp]ars"),
+        ("id = msg", "SELECT 'bad'", "literal"),
+    ],
+)
+def test_invalid_static_partition_preserves_state(spark, tmp_path, partition_table, clause, query, error):
+    table = partition_table()
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'keep')")
+    with _reject_unchanged(spark, table, tmp_path, error):
+        spark.sql(f"INSERT OVERWRITE {table} PARTITION ({clause}) {query}")
+
+
 def test_insert_dynamic_partition_column_omission_is_not_unresolved_input(spark, tmp_path, partition_table):
     table = partition_table()
     spark.sql(f"INSERT INTO {table} VALUES (1, 'old'), (2, 'keep')")
@@ -94,8 +200,8 @@ def test_insert_dynamic_partition_column_omission_is_not_unresolved_input(spark,
         ("unknown", "id, part", "non-partition column: unknown"),
         ("msg", "id, part", "non-partition column: msg"),
         ("id, ID", "id, part", "duplicate partition column"),
-        ("id = 1", "id, part", "static or mixed PARTITION"),
-        ("id, part = 'a'", "id, part", "static or mixed PARTITION"),
+        ("id = 1, ID", "id, part", "duplicate partition column"),
+        ("msg = 'a'", "id, part", "non-partition column: msg"),
         ("id", "", "non-partition column: id"),
     ],
 )
