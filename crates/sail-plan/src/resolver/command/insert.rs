@@ -15,6 +15,8 @@ use sail_common_datafusion::catalog::{
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::timestamp::TimestampParser;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -197,22 +199,41 @@ impl PlanResolver<'_> {
         field: &arrow_schema::Field,
         state: &mut PlanResolverState,
     ) -> PlanResult<ScalarValue> {
-        let is_literal = match &value {
-            spec::Expr::Literal(_)
-            | spec::Expr::UnresolvedDate { .. }
-            | spec::Expr::UnresolvedTimestamp { .. } => true,
-            spec::Expr::UnresolvedFunction(f) => {
-                matches!(f.function_name.parts(), [op] if matches!(op.as_ref(), "+" | "-"))
-                    && matches!(f.arguments.as_slice(), [spec::Expr::Literal(_)])
-            }
-            _ => false,
+        let parse_timestamp = |value: &str, timezone: Option<&str>| {
+            let parser = match timezone {
+                Some(zone) => TimestampParser::Ltz {
+                    default_timezone: zone.to_owned(),
+                },
+                None => TimestampParser::Ntz,
+            };
+            parser.parse_unformatted(value)
         };
-        if !is_literal {
-            return Err(PlanError::analysis(format!(
-                "static partition {} requires a literal",
-                field.name()
-            )));
-        }
+        let value = match value {
+            spec::Expr::UnresolvedTimestamp {
+                value,
+                timestamp_type,
+            } => {
+                let zone = self.resolve_timezone(&timestamp_type)?;
+                let micros = parse_timestamp(&value, zone.as_deref())?;
+                spec::Expr::Literal(spec::Literal::TimestampMicrosecond {
+                    microseconds: Some(micros),
+                    timestamp_type,
+                })
+            }
+            spec::Expr::Literal(_) | spec::Expr::UnresolvedDate { .. } => value,
+            spec::Expr::UnresolvedFunction(ref f)
+                if matches!(f.function_name.parts(), [op] if matches!(op.as_ref(), "+" | "-"))
+                    && matches!(f.arguments.as_slice(), [spec::Expr::Literal(_)]) =>
+            {
+                value
+            }
+            _ => {
+                return Err(PlanError::analysis(format!(
+                    "static partition {} requires a literal",
+                    field.name()
+                )));
+            }
+        };
         let schema = Arc::new(DFSchema::empty());
         // Spark casts the SQL partition literal to a string before casting
         // to the target type. A fractional value cannot silently select an
@@ -226,26 +247,20 @@ impl PlanResolver<'_> {
         let expr = self.resolve_expression(value, &schema, state).await?;
         let evaluator = LiteralEvaluator::new();
         let value = evaluator.evaluate(&expr)?;
-        let expr = match (field.data_type(), value) {
-            (DataType::Timestamp(_, timezone), ScalarValue::Utf8(Some(value))) => {
-                let timestamp_type = if timezone.is_some() {
-                    spec::TimestampType::WithLocalTimeZone
-                } else {
-                    spec::TimestampType::WithoutTimeZone
-                };
-                self.resolve_expression(
-                    spec::Expr::UnresolvedTimestamp {
-                        value,
-                        timestamp_type,
-                    },
-                    &schema,
-                    state,
+        let value = match (field.data_type(), value) {
+            (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
+                let timezone = zone.as_ref().map(|_| self.config.session_timezone.as_ref());
+                ScalarValue::TimestampMicrosecond(
+                    Some(parse_timestamp(&text, timezone)?),
+                    zone.clone(),
                 )
-                .await?
             }
-            (_, value) => lit(value),
+            (DataType::Date32, ScalarValue::Utf8(Some(text))) => {
+                ScalarValue::Date32(Date::string_to_date32(&text, false)?)
+            }
+            (_, value) => value,
         };
-        let expr = self.cast_to_column(expr, field, &schema)?;
+        let expr = self.cast_to_column(lit(value), field, &schema)?;
         Ok(evaluator.evaluate(&expr)?)
     }
 
@@ -299,7 +314,14 @@ impl PlanResolver<'_> {
             .map(|(column, name)| col(column).alias(name.as_ref()))
             .collect::<Vec<_>>();
         for (name, value) in values {
-            projection.push(lit(value.clone()).alias(name));
+            // Delta writes empty string partition keys as NULL. Static overwrite
+            // still checks the written rows against the original partition literal.
+            let value = if value.try_as_str() == Some(Some("")) {
+                ScalarValue::try_from(value.data_type())?
+            } else {
+                value.clone()
+            };
+            projection.push(lit(value).alias(name));
             columns.push(name.clone().into());
         }
         let input = LogicalPlanBuilder::new(input)
