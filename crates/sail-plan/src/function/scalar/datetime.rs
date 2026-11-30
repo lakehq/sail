@@ -895,9 +895,11 @@ fn try_to_timestamp(input: ScalarFunctionInput, timestamp_ntz: bool) -> PlanResu
 
 /// Shared `to_timestamp` / `try_to_timestamp` (+ `_ntz`) planner.
 ///
-/// The 1-arg form goes through `cast` / `try_cast`, which route strings to
-/// `Timestamp` (honoring ANSI for the strict variant) and cast other types.
-/// The 2-arg form parses the value with the given format via `Timestamp`.
+/// With one argument, `Timestamp` parses strings for either target and converts numeric
+/// epoch seconds for LTZ. Other inputs use a cast or try-cast, with the session time
+/// zone applied when converting between LTZ and NTZ or from a date to LTZ.
+/// With a format, strings are parsed using that format. Timestamps retain their
+/// stored microseconds, and dates are interpreted at midnight in the session time zone.
 fn timestamp_with_try(
     input: ScalarFunctionInput,
     timestamp_ntz: bool,
@@ -913,12 +915,7 @@ fn timestamp_with_try(
     if input.arguments.len() == 1 {
         let expr = input.arguments.one()?;
         let expr_type = expr.get_type(input.function_context.schema)?;
-        if matches!(
-            expr_type,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        ) {
-            // Strings parse through Timestamp, which honors ANSI (errors
-            // under ANSI, NULL otherwise) for the strict variant.
+        if expr_type.is_string() || (!timestamp_ntz && expr_type.is_numeric()) {
             let udf = ScalarUDF::from(Timestamp::try_new(timezone, ansi_mode, is_try)?);
             Ok(udf.call(vec![expr]))
         } else {
