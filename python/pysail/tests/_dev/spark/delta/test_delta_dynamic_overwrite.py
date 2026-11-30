@@ -154,6 +154,45 @@ def test_static_timestamp_partition_uses_session_timezone(spark, partition_table
         spark.conf.set(key, previous)
 
 
+@pytest.mark.parametrize(
+    ("literal", "expected_key"),
+    [
+        ("TIMESTAMP '2025-01-01 00:00:00+00:00'", "2025-01-01 08:00:00"),
+        ("TIMESTAMP '2025-01-01 00:00:00'", "2025-01-01 00:00:00"),
+        ("TIMESTAMP_NTZ '2025-01-01 00:00:00+00:00'", "2025-01-01 00:00:00"),
+        ("TIMESTAMP_LTZ '2025-01-01 00:00:00+00:00'", "2025-01-01 08:00:00"),
+    ],
+)
+def test_timestamp_literal_overwrites_matching_string_partition(
+    spark, partition_table, tmp_path, literal, expected_key
+):
+    table = partition_table("(msg STRING, p STRING) USING delta PARTITIONED BY (p)")
+    settings = {"spark.sql.timestampType": "TIMESTAMP_NTZ", "spark.sql.session.timeZone": "Asia/Shanghai"}
+    previous = {key: spark.conf.get(key) for key in settings}
+    try:
+        for key, value in settings.items():
+            spark.conf.set(key, value)
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+        keys = ["2025-01-01 00:00:00", "2025-01-01 08:00:00"]
+        spark.sql(f"INSERT INTO {table} VALUES ('old', '{keys[0]}'), ('old', '{keys[1]}')")
+        spark.sql(f"INSERT OVERWRITE {table} PARTITION (p = {literal}) VALUES ('new')")
+        assert spark.table(table).orderBy("p").collect() == [("new" if p == expected_key else "old", p) for p in keys]
+        commit = max((tmp_path / "_delta_log").glob("*.json"))
+        actions = map(json.loads, commit.read_text().splitlines())
+        assert [a["remove"]["partitionValues"] for a in actions if "remove" in a] == [{"p": expected_key}]
+    finally:
+        for key, value in previous.items():
+            spark.conf.set(key, value)
+
+
+def test_time_literal_overwrites_matching_string_partition(spark, partition_table):
+    table = partition_table("(msg STRING, p STRING) USING delta PARTITIONED BY (p)")
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+    spark.sql(f"INSERT INTO {table} VALUES ('old', '12:34:56'), ('keep', '12:34:57')")
+    spark.sql(f"INSERT OVERWRITE {table} PARTITION (p = TIME '12:34:56') VALUES ('new')")
+    assert spark.table(table).orderBy("p").collect() == [("new", "12:34:56"), ("keep", "12:34:57")]
+
+
 @pytest.mark.parametrize(("literal", "date"), [("+2025", "2025-01-01"), ("2025-02", "2025-02-01")])
 def test_static_date_partition(spark, partition_table, tmp_path, literal, date):
     table = partition_table("(msg STRING, p DATE) USING delta PARTITIONED BY (p)")

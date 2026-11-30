@@ -103,6 +103,10 @@ enum ScalarFormat {
 }
 
 impl TimestampParser {
+    pub fn has_explicit_timezone(value: &str) -> bool {
+        parse_timestamp_string(value).is_some_and(|parsed| parsed.timezone.is_some())
+    }
+
     fn formatted_string_to_microseconds(
         &self,
         value: &str,

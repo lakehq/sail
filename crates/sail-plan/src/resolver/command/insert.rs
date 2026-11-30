@@ -213,6 +213,14 @@ impl PlanResolver<'_> {
                 value,
                 timestamp_type,
             } => {
+                let timestamp_type = match timestamp_type {
+                    spec::TimestampType::Configured
+                        if TimestampParser::has_explicit_timezone(&value) =>
+                    {
+                        spec::TimestampType::WithLocalTimeZone
+                    }
+                    other => other,
+                };
                 let zone = self.resolve_timezone(&timestamp_type)?;
                 let micros = parse_timestamp(&value, zone.as_deref())?;
                 spec::Expr::Literal(spec::Literal::TimestampMicrosecond {
@@ -220,7 +228,9 @@ impl PlanResolver<'_> {
                     timestamp_type,
                 })
             }
-            spec::Expr::Literal(_) | spec::Expr::UnresolvedDate { .. } => value,
+            spec::Expr::Literal(_)
+            | spec::Expr::UnresolvedDate { .. }
+            | spec::Expr::UnresolvedTime { .. } => value,
             spec::Expr::UnresolvedFunction(ref f)
                 if matches!(f.function_name.parts(), [op] if matches!(op.as_ref(), "+" | "-"))
                     && matches!(f.arguments.as_slice(), [spec::Expr::Literal(_)]) =>
