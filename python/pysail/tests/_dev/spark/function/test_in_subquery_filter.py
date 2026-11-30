@@ -3,6 +3,7 @@
 # SQL fragments come from fixed test parameters.
 # ruff: noqa: S608
 
+import pyspark.sql.functions as F  # noqa: N812
 import pytest
 
 
@@ -98,6 +99,19 @@ def test_scalar_in_filter_contexts(spark, predicate, ids):
     )
     result = spark.sql(f"SELECT id FROM in_outer o WHERE {predicate} ORDER BY id")
     assert [row.id for row in result.collect()] == ids
+
+
+def test_aliased_in_subquery_under_not(spark):
+    frame = spark.range(2)
+    member = F.expr("id IN (SELECT CAST(NULL AS BIGINT))")
+    assert frame.filter(~member.alias("member")).collect() == []
+
+
+def test_in_subquery_conditional_ignores_branch_aliases(spark):
+    frame = spark.range(2)
+    member = F.expr("id IN (SELECT CAST(NULL AS BIGINT))")
+    conditional = F.when(F.col("id") == 0, member.alias("first")).otherwise(member.alias("second", metadata={"n": 1}))
+    assert frame.filter(~conditional).collect() == []
 
 
 @pytest.mark.parametrize(

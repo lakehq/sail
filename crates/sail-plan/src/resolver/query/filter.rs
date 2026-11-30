@@ -89,6 +89,15 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
     }
     Ok(expr
         .transform_up(|expr| {
+            // Predicate aliases only name the result. Remove them before comparing
+            // conditional branches or deciding how to lower IN under NOT. Keep
+            // metadata on non-Boolean operands since it can describe their type.
+            if let Expr::Alias(alias) = &expr
+                && (alias.metadata.is_none() || is_boolean(&alias.expr))
+            {
+                return Ok(Transformed::yes(expr.unalias()));
+            }
+
             if !contains_in_subquery(&expr)? || !is_boolean(&expr) {
                 return Ok(Transformed::no(expr));
             }
