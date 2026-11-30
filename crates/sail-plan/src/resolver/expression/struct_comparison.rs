@@ -7,7 +7,6 @@ use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{DFSchema, Result, plan_err};
 use datafusion_expr::{Expr, ExprSchemable, ScalarUDF};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::data_type::equals_structurally_ignore_nullability;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 
 use crate::resolver::data_type::is_orderable_field;
@@ -27,7 +26,7 @@ pub(super) fn align_comparison_inputs(
     };
     let require_names = !fields.iter().all(|field| {
         field.data_type().is_null()
-            || equals_structurally_ignore_nullability(field.data_type(), reference.data_type())
+            || same_comparison_type(field.data_type(), reference.data_type())
     });
     inputs
         .into_iter()
@@ -49,6 +48,38 @@ pub(super) fn align_comparison_inputs(
             }
         })
         .collect()
+}
+
+fn array_element(ty: &DataType) -> Option<&FieldRef> {
+    match ty {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f) => Some(f),
+        _ => None,
+    }
+}
+
+/// Offset widths and fixed-size storage are invisible in Spark SQL. A change of
+/// storage alone must not trigger the field name checks used for type widening.
+fn same_comparison_type(left: &DataType, right: &DataType) -> bool {
+    if let (Some(l), Some(r)) = (array_element(left), array_element(right)) {
+        return same_comparison_type(l.data_type(), r.data_type());
+    }
+    match (left, right) {
+        (DataType::Struct(l), DataType::Struct(r)) => {
+            l.len() == r.len()
+                && l.iter()
+                    .zip(r)
+                    .all(|(l, r)| same_comparison_type(l.data_type(), r.data_type()))
+        }
+        _ => {
+            left == right
+                || (left.is_string() && right.is_string())
+                || (left.is_binary() && right.is_binary())
+        }
+    }
 }
 
 fn aligned_type(
@@ -104,12 +135,16 @@ fn aligned_type(
                     .into(),
             )
         }
-        (DataType::List(field), DataType::List(other)) => DataType::List(child(field, other)?),
-        (DataType::LargeList(field), DataType::LargeList(other)) => {
+        (DataType::List(field), reference) if let Some(other) = array_element(reference) => {
+            DataType::List(child(field, other)?)
+        }
+        (DataType::LargeList(field), reference) if let Some(other) = array_element(reference) => {
             DataType::LargeList(child(field, other)?)
         }
-        (DataType::FixedSizeList(field, n), DataType::FixedSizeList(other, _)) => {
-            DataType::FixedSizeList(child(field, other)?, *n)
+        (DataType::FixedSizeList(field, size), reference)
+            if let Some(other) = array_element(reference) =>
+        {
+            DataType::FixedSizeList(child(field, other)?, *size)
         }
         _ => source.clone(),
     })

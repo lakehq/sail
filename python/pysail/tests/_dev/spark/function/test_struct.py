@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import pyarrow as pa
 import pyspark.sql.functions as F  # noqa: N812
 import pytest
 from pyspark.errors import AnalysisException, PySparkException
@@ -158,3 +159,29 @@ def test_struct_subquery_widens_duplicate_fields_by_position(spark):
         ) ORDER BY id
     """)
     assert [row.id for row in result.collect()] == [0, 1]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Reads physical Arrow layouts from the Sail IPC source")
+@pytest.mark.parametrize(
+    ("data_type", "values", "rhs"),
+    [
+        (pa.large_string(), ["1", "0"], "'1'"),
+        (pa.large_binary(), [b"1", b"0"], "X'31'"),
+        (pa.binary(1), [b"1", b"0"], "X'31'"),
+        (pa.large_list(pa.string()), [["1"], ["0"]], "array('1')"),
+        (
+            pa.large_list(pa.struct([("x", pa.large_string())])),
+            [[{"x": "1"}], [{"x": "0"}]],
+            "array(named_struct('y', '1'))",
+        ),
+    ],
+)
+def test_struct_comparison_with_arrow_storage_layouts(spark, tmp_path, data_type, values, rhs):
+    source = tmp_path / "input.arrow"
+    table = pa.table({"id": [0, 1], "v": pa.array(values, type=data_type)})
+    with pa.ipc.new_file(str(source), table.schema) as writer:
+        writer.write_table(table)
+    expressions = ("named_struct('a', v)", f"named_struct('b', {rhs})")
+    frame = spark.read.format("arrow").load(str(source)).orderBy("id")
+    for left, right in (expressions, expressions[::-1]):
+        assert frame.selectExpr(f"{left} = {right}", f"{left} IN ({right})").collect() == [(True, True), (False, False)]
