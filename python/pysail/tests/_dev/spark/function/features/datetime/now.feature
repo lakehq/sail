@@ -16,3 +16,14 @@ Feature: now output schema
         root
          |-- result: timestamp (nullable = false)
         """
+
+  Rule: Explicit microsecond precision
+
+    Scenario: Timestamp functions accept a foldable precision and use the query start time
+      When query
+        """
+        SELECT typeof(current_timestamp(3 + 3)), typeof(localtimestamp(6)), now(6) = current_timestamp AS same_instant
+        """
+      Then query result
+        | typeof(current_timestamp()) | typeof(localtimestamp()) | same_instant |
+        | timestamp                   | timestamp_ntz            | true         |

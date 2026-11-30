@@ -744,6 +744,7 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
     use crate::function::common::WinFunctionBuilder as F;
     vec![
         // Window
+        ("counter_diff", F::unknown("counter_diff")),
         ("cume_dist", F::window(cume_dist_udwf)),
         ("dense_rank", F::window(dense_rank_udwf)),
         ("first", F::window(first_value_udwf)),
@@ -913,10 +914,15 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
 }
 
 pub(crate) fn get_built_in_window_function(name: &str) -> PlanResult<WinFunction> {
-    Ok(BUILT_IN_WINDOW_FUNCTIONS
-        .get(name)
-        .ok_or_else(|| PlanError::unsupported(format!("unknown window function: {name}")))?
-        .clone())
+    if let Some(function) = BUILT_IN_WINDOW_FUNCTIONS.get(name) {
+        return Ok(function.clone());
+    }
+    if super::aggregate::is_built_in_aggregate_function(name) {
+        return Err(PlanError::todo(format!("window function: {name}")));
+    }
+    Err(PlanError::unsupported(format!(
+        "unknown window function: {name}"
+    )))
 }
 
 pub(crate) fn list_built_in_window_function_names() -> impl Iterator<Item = &'static str> {

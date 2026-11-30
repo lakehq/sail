@@ -5,7 +5,7 @@ use chumsky::extra::ParserExtra;
 use chumsky::input::{Input, MapExtra, ValueInput};
 use chumsky::label::LabelError;
 use chumsky::pratt::{Operator, infix, left, postfix, prefix};
-use chumsky::prelude::{any, choice};
+use chumsky::prelude::{any, choice, group};
 use either::Either;
 use sail_sql_macro::{TreeParser, TreeSyntax, TreeText};
 
@@ -97,6 +97,12 @@ pub enum Expr {
         Option<PatternEscape>,
     ),
 }
+
+type ParenthesizedExprList = (
+    LeftParenthesis,
+    Option<Sequence<Expr, Comma>>,
+    RightParenthesis,
+);
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "(Expr, Query, DataType)")]
@@ -216,7 +222,8 @@ pub enum AtomExpr {
     CurrentUser(CurrentUser, Option<(LeftParenthesis, RightParenthesis)>),
     CurrentTimestamp(
         CurrentTimestamp,
-        Option<(LeftParenthesis, RightParenthesis)>,
+        #[parser(function = |(e, _, _), o| group((unit(o), sequence(e, unit(o)).or_not(), unit(o))).or_not())]
+         Option<ParenthesizedExprList>,
     ),
     CurrentDate(CurrentDate, Option<(LeftParenthesis, RightParenthesis)>),
     IdentifierClause(
