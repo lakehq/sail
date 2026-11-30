@@ -289,7 +289,19 @@ async fn plan_file_write(
                         )?,
                         _ => cast(column, &schema, DataType::Utf8)?,
                     };
-                    if field.is_nullable() {
+                    // Spark stores empty string partition keys in the Hive null partition.
+                    let string_key = field.data_type().is_string();
+                    let value = if string_key {
+                        Arc::new(ScalarFunctionExpr::try_new(
+                            datafusion::functions::core::nullif(),
+                            vec![value, Arc::new(Literal::new(ScalarValue::from("")))],
+                            &schema,
+                            Arc::clone(session.config().options()),
+                        )?) as Arc<dyn PhysicalExpr>
+                    } else {
+                        value
+                    };
+                    if field.is_nullable() || string_key {
                         let null_marker =
                             Arc::new(Literal::new(ScalarValue::from(HIVE_DEFAULT_PARTITION_NAME)));
                         Arc::new(ScalarFunctionExpr::try_new(
