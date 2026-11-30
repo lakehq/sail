@@ -28,8 +28,9 @@ use crate::plan::r#gen::{
     ExtendedPhysicalExprNode, Float16LiteralExprNode, HigherOrderUdfExprNode, LambdaExprNode,
     LambdaVariableExprNode,
 };
-use crate::proto::decode::{try_decode_field_ref, try_decode_higher_order_udf};
-use crate::proto::encode::{try_encode_field_ref, try_encode_higher_order_udf};
+use crate::proto::codec::{decode_higher_order_udf, encode_higher_order_udf};
+use crate::proto::decode::try_decode_field_ref;
+use crate::proto::encode::try_encode_field_ref;
 
 #[derive(Default)]
 pub(super) struct RemotePhysicalProtoConverter {
@@ -251,7 +252,9 @@ impl RemotePhysicalProtoConverter {
         extension_expr_to_proto(
             expr,
             ExprKind::HigherOrderUdf(HigherOrderUdfExprNode {
-                udf: Some(try_encode_higher_order_udf(hof)?),
+                udf: Some(encode_higher_order_udf(hof.fun()).ok_or_else(|| {
+                    plan_datafusion_err!("unsupported higher-order function: {}", hof.name())
+                })?),
             }),
             inputs,
         )
@@ -287,7 +290,7 @@ impl RemotePhysicalProtoConverter {
         let udf = node
             .udf
             .ok_or_else(|| plan_datafusion_err!("missing higher-order function UDF"))?;
-        let fun = try_decode_higher_order_udf(&udf)?;
+        let fun = decode_higher_order_udf(udf)?;
         let mut decoded_values = Vec::with_capacity(inputs.len());
         let mut value_or_lambda = Vec::with_capacity(inputs.len());
 

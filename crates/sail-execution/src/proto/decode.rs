@@ -5,7 +5,6 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{Field, FieldRef, Schema};
 use datafusion::common::{Result, plan_datafusion_err};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::HigherOrderUDF;
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
@@ -18,24 +17,7 @@ use datafusion_proto::protobuf::{
     Partitioning as ProtoPartitioning, PhysicalExprNode, PhysicalPlanNode,
 };
 use prost::Message;
-use sail_function::scalar::array::array_aggregate::ArrayAggregate;
-use sail_function::scalar::array::array_exists::ArrayExists;
-use sail_function::scalar::array::array_filter::ArrayFilter;
-use sail_function::scalar::array::array_forall::ArrayForall;
-use sail_function::scalar::array::array_sort::ArraySort;
-use sail_function::scalar::array::array_transform::ArrayTransform;
-use sail_function::scalar::array::array_zip_with::ArrayZipWith;
-use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
-use sail_function::scalar::conditional::coalesce_lazy::CoalesceLazy;
-use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzLazy};
-use sail_function::scalar::map::map_filter::MapFilter;
-use sail_function::scalar::map::map_zip_with::MapZipWith;
-use sail_function::scalar::map::transform_keys::TransformKeys;
-use sail_function::scalar::map::transform_values::TransformValues;
-use sail_function::scalar::string::regexp_instr::RegexpInstr;
 
-use crate::plan::r#gen;
-use crate::plan::r#gen::higher_order_udf::HigherOrderUdfKind;
 use crate::proto::converter::RemotePhysicalProtoConverter;
 
 #[cfg(test)]
@@ -177,113 +159,4 @@ pub(super) fn proto_to_physical_expr_with_converter(
         schema,
         &PhysicalPlanDecodeContext::new(ctx, codec),
     )
-}
-
-pub(super) fn try_decode_higher_order_udf(
-    udf: &r#gen::HigherOrderUdf,
-) -> Result<Arc<HigherOrderUDF>> {
-    let udf_kind = udf
-        .higher_order_udf_kind
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| plan_datafusion_err!("missing higher-order function UDF"))?;
-    Ok(match udf_kind {
-        HigherOrderUdfKind::MapFilter(r#gen::SparkMapFilterUdf {}) => {
-            Arc::new(HigherOrderUDF::new_from_impl(MapFilter::new()))
-        }
-        HigherOrderUdfKind::TransformValues(r#gen::SparkTransformValuesUdf {}) => {
-            Arc::new(HigherOrderUDF::new_from_impl(TransformValues::new()))
-        }
-        HigherOrderUdfKind::TransformKeys(r#gen::SparkTransformKeysUdf {
-            last_value_wins,
-            preserve_duplicates,
-        }) => {
-            let transform_keys = match (last_value_wins, preserve_duplicates) {
-                (true, true) => {
-                    return Err(datafusion::common::DataFusionError::Plan(
-                        "transform_keys cannot both keep last values and preserve duplicate keys"
-                            .to_owned(),
-                    ));
-                }
-                (false, true) => TransformKeys::new_preserving_duplicates(),
-                (last_value_wins, false) => TransformKeys::new(last_value_wins),
-            };
-            Arc::new(HigherOrderUDF::new_from_impl(transform_keys))
-        }
-        HigherOrderUdfKind::Filter(r#gen::SparkArrayFilterUdf { index_first }) => {
-            if index_first {
-                Arc::new(HigherOrderUDF::new_from_impl(ArrayFilter::new_index_first()))
-            } else {
-                Arc::new(HigherOrderUDF::new_from_impl(ArrayFilter::new()))
-            }
-        }
-        HigherOrderUdfKind::Transform(r#gen::SparkArrayTransformUdf { index_first }) => {
-            if index_first {
-                Arc::new(HigherOrderUDF::new_from_impl(
-                    ArrayTransform::new_index_first(),
-                ))
-            } else {
-                Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new()))
-            }
-        }
-        HigherOrderUdfKind::Aggregate(r#gen::SparkArrayAggregateUdf { element_first }) => {
-            if element_first {
-                Arc::new(HigherOrderUDF::new_from_impl(
-                    ArrayAggregate::new_element_first(),
-                ))
-            } else {
-                Arc::new(HigherOrderUDF::new_from_impl(ArrayAggregate::new()))
-            }
-        }
-        HigherOrderUdfKind::Exists(r#gen::SparkArrayExistsUdf {}) => {
-            Arc::new(HigherOrderUDF::new_from_impl(ArrayExists::new()))
-        }
-        HigherOrderUdfKind::Forall(r#gen::SparkArrayForallUdf {}) => {
-            Arc::new(HigherOrderUDF::new_from_impl(ArrayForall::new()))
-        }
-        HigherOrderUdfKind::RegexpInstr(r#gen::SparkRegexpInstrUdf { ansi_mode }) => {
-            Arc::new(HigherOrderUDF::new_from_impl(RegexpInstr::new(ansi_mode)))
-        }
-        HigherOrderUdfKind::Sort(r#gen::SparkArraySortUdf { swapped }) => {
-            if swapped {
-                Arc::new(HigherOrderUDF::new_from_impl(ArraySort::new_swapped()))
-            } else {
-                Arc::new(HigherOrderUDF::new_from_impl(ArraySort::new()))
-            }
-        }
-        HigherOrderUdfKind::SparkSequenceLazy(r#gen::SparkSequenceUdf {
-            session_timezone,
-            ansi_mode,
-        }) => Arc::new(HigherOrderUDF::new_from_impl(SequenceLazy::new(
-            Sequence::new(Arc::from(session_timezone), ansi_mode),
-        ))),
-        HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf {}) => {
-            Arc::new(HigherOrderUDF::new_from_impl(CoalesceLazy::new()))
-        }
-        HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
-            classic,
-            null_short_circuit,
-            ..
-        }) => {
-            let convert_tz = ConvertTz::new(classic);
-            let convert_tz = if null_short_circuit {
-                convert_tz.with_null_short_circuit()
-            } else {
-                convert_tz
-            };
-            Arc::new(HigherOrderUDF::new_from_impl(ConvertTzLazy::new(
-                convert_tz,
-            )))
-        }
-        HigherOrderUdfKind::ZipWith(r#gen::SparkArrayZipWithUdf {}) => {
-            Arc::new(HigherOrderUDF::new_from_impl(ArrayZipWith::new()))
-        }
-        HigherOrderUdfKind::MapZipWith(r#gen::SparkMapZipWithUdf {
-            ansi_mode,
-            session_timezone,
-        }) => Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(
-            ansi_mode,
-            Arc::from(session_timezone),
-        ))),
-    })
 }
