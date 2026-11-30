@@ -270,6 +270,7 @@ def test_explicit_ids_remove_multiple_snapshots_despite_retention_count(spark, h
         "'{name}', table => '{name}'",
         "",
         "'{name}', 2.2",
+        "'{name}', retain_last => id",
         "''",
         "'{name}', max_concurrent_deletes => -1",
     ],

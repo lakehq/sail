@@ -7,7 +7,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
-use datafusion_common::{DFSchema, ScalarValue};
+use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan};
 use sail_catalog::error::CatalogError;
@@ -219,16 +219,25 @@ impl PlanResolver<'_> {
                 .collect(),
         )?;
         let session = self.ctx.state();
+        let schema = Arc::new(DFSchema::empty());
         let context = SimplifyContext::builder()
+            .with_schema(Arc::clone(&schema))
             .with_config_options(Arc::clone(session.config_options()))
             .with_query_execution_start_time(session.execution_props().query_execution_start_time)
             .build();
+        let simplifier = ExprSimplifier::new(context);
         let mut values = Vec::with_capacity(bound.len());
         for (parameter, argument) in procedure.parameters.iter().zip(bound) {
             values.push(match argument {
                 Some(argument) => {
-                    self.evaluate_procedure_argument(argument, parameter.data_type, &context, state)
-                        .await?
+                    self.evaluate_procedure_argument(
+                        argument,
+                        parameter.data_type,
+                        &schema,
+                        &simplifier,
+                        state,
+                    )
+                    .await?
                 }
                 None => LakeProcedureValue::Null,
             });
@@ -526,10 +535,10 @@ impl PlanResolver<'_> {
         &self,
         argument: spec::Expr,
         data_type: LakeProcedureDataType,
-        context: &SimplifyContext,
+        schema: &DFSchemaRef,
+        simplifier: &ExprSimplifier,
         state: &mut PlanResolverState,
     ) -> PlanResult<LakeProcedureValue> {
-        let schema = context.schema();
         if matches!(
             data_type,
             LakeProcedureDataType::Boolean | LakeProcedureDataType::Utf8
@@ -596,7 +605,7 @@ impl PlanResolver<'_> {
                 state,
             )
             .await?;
-        let value = ExprSimplifier::new(context.clone())
+        let value = simplifier
             .simplify(expression)
             .and_then(|expr| LiteralEvaluator::new().evaluate(&expr))
             .map_err(|error| {
