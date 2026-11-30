@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::mem;
 use std::path::PathBuf;
 
@@ -19,8 +18,6 @@ use percent_encoding::{percent_decode, percent_encode_byte};
 use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::utils::items::ItemTaker;
 use url::Url;
-
-use crate::listing::utils::has_hidden_path_component;
 
 /// A parsed pattern segment in a glob pattern.
 #[derive(Clone, Debug, PartialEq)]
@@ -801,6 +798,38 @@ pub async fn ensure_read_path_exists(ctx: &dyn Session, url: &ListingTableUrl) -
     Ok(())
 }
 
+/// One listing prefix and the URL glob alternatives selecting files below it.
+#[derive(Clone, Debug)]
+pub struct ListingReadPath {
+    pub url: ListingTableUrl,
+    alternatives: Vec<ListingTableUrl>,
+}
+
+impl From<ListingTableUrl> for ListingReadPath {
+    fn from(url: ListingTableUrl) -> Self {
+        Self {
+            url,
+            alternatives: vec![],
+        }
+    }
+}
+
+impl ListingReadPath {
+    pub(crate) fn has_alternatives(&self) -> bool {
+        !self.alternatives.is_empty()
+    }
+
+    pub(crate) fn selects(&self, path: &ObjectPath, ignore_subdirectory: bool) -> bool {
+        if self.alternatives.is_empty() {
+            self.url.contains(path, ignore_subdirectory)
+        } else {
+            self.alternatives
+                .iter()
+                .any(|url| matches_url_input(url, path, ignore_subdirectory))
+        }
+    }
+}
+
 pub async fn resolve_listing_urls(
     ctx: &dyn Session,
     paths: Vec<String>,
@@ -809,6 +838,7 @@ pub async fn resolve_listing_urls(
         .await?
         .into_iter()
         .flatten()
+        .map(|path| path.url)
         .collect())
 }
 
@@ -817,7 +847,7 @@ pub(crate) async fn resolve_read_urls(
     paths: Vec<String>,
     hadoop_paths: bool,
     validate_inputs: bool,
-) -> Result<Vec<Vec<ListingTableUrl>>> {
+) -> Result<Vec<Vec<ListingReadPath>>> {
     let mut urls = vec![];
     let mut literal_inputs = vec![];
     for path in paths {
@@ -828,18 +858,16 @@ pub(crate) async fn resolve_read_urls(
         };
         let mut matches = vec![];
         let input = GlobUrl::parse_with_syntax(&path, syntax)?;
-        let expand_input_globs = hadoop_paths || (validate_inputs && input.is_glob);
-        let single_root = input.urls.len() == 1;
+        if validate_inputs && !hadoop_paths && input.is_glob {
+            urls.push(resolve_url_glob(ctx, input.urls, &path).await?);
+            continue;
+        }
         for url in input.urls {
             let url = rewrite_directory_url(url, ctx).await?;
-            if expand_input_globs && let Some(pattern) = url.glob {
-                if hadoop_paths {
-                    matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
-                } else {
-                    matches.extend(expand_url_glob(ctx, url.base, pattern, single_root).await?);
-                }
+            if hadoop_paths && let Some(pattern) = url.glob {
+                matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
             } else {
-                let url: ListingTableUrl = if expand_input_globs {
+                let url: ListingTableUrl = if hadoop_paths {
                     url
                 } else {
                     attach_default_glob(url)?
@@ -858,7 +886,7 @@ pub(crate) async fn resolve_read_urls(
         if matches.is_empty() && (hadoop_paths || validate_inputs) {
             return Err(ReadPathError::PathNotFound(path).into());
         }
-        if expand_input_globs {
+        if hadoop_paths {
             matches.retain(|url| {
                 !url.prefix()
                     .parts()
@@ -873,6 +901,7 @@ pub(crate) async fn resolve_read_urls(
             });
             matches.dedup_by(|a, b| a.as_str() == b.as_str());
             // Spark visits glob inputs first, keeping caller order within each group.
+            let matches = matches.into_iter().map(ListingReadPath::from).collect();
             if input.is_glob {
                 urls.push(matches);
             } else {
@@ -880,7 +909,7 @@ pub(crate) async fn resolve_read_urls(
             }
         } else {
             // Preserve the existing sample per listing URL for ordinary reads.
-            urls.extend(matches.into_iter().map(|url| vec![url]));
+            urls.extend(matches.into_iter().map(|url| vec![url.into()]));
         }
     }
     urls.extend(literal_inputs);
@@ -924,49 +953,91 @@ async fn directory_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<bo
     Ok(entries.common_prefixes.contains(prefix))
 }
 
-/// Match URL globs against the same relative paths used by the file scan.
-async fn expand_url_glob(
+/// Keep the original prefix for hidden-file filtering and Hive partition discovery.
+async fn resolve_url_glob(
     ctx: &dyn Session,
-    base: Url,
-    pattern: Pattern,
-    single_root: bool,
-) -> Result<Vec<ListingTableUrl>> {
-    let root = ListingTableUrl::try_new(base, Some(pattern.clone()))?;
-    let store = ctx.runtime_env().object_store(&root)?;
+    alternatives: Vec<GlobUrl>,
+    input: &str,
+) -> Result<Vec<ListingReadPath>> {
+    let mut matches = Vec::new();
+    for url in alternatives {
+        let url: ListingTableUrl = rewrite_directory_url(url, ctx).await?.try_into()?;
+        let exists = if let Some(pattern) = url.get_glob() {
+            url_glob_exists(ctx, &url, pattern).await?
+        } else {
+            !url.is_collection() || directory_exists(ctx, &url).await?
+        };
+        if exists {
+            matches.push(url);
+        }
+    }
+    if matches.is_empty() {
+        return Err(ReadPathError::PathNotFound(input.to_owned()).into());
+    }
+
+    // Scan overlapping alternatives once per caller-supplied input. Disjoint
+    // prefixes stay separate so a brace expression need not list their common parent.
+    matches.sort_by(|a, b| a.prefix().cmp(b.prefix()));
+    let mut roots: Vec<ListingReadPath> = Vec::new();
+    for url in matches {
+        if url
+            .prefix()
+            .parts()
+            .any(|part| part.as_ref() == "_spark_metadata")
+        {
+            continue;
+        }
+        if let Some(root) = roots.iter_mut().find(|r| {
+            if r.url.prefix() == url.prefix() {
+                r.url.is_collection() == url.is_collection()
+            } else {
+                r.url.is_collection() && url.prefix().prefix_matches(r.url.prefix())
+            }
+        }) {
+            root.alternatives.push(url);
+        } else {
+            roots.push(ListingReadPath {
+                url: ListingTableUrl::try_new(url.get_url().clone(), None)?,
+                alternatives: vec![url],
+            });
+        }
+    }
+    Ok(roots)
+}
+
+fn matches_url_input(url: &ListingTableUrl, path: &ObjectPath, ignore_subdirectory: bool) -> bool {
+    if !url.is_collection() {
+        return url.prefix() == path;
+    }
+    if !path.prefix_matches(url.prefix()) {
+        return false;
+    }
+    if url.contains(path, ignore_subdirectory) {
+        return true;
+    }
+    url.get_glob().as_ref().is_some_and(|pattern| {
+        std::iter::successors(path.parent(), |dir| dir.parent())
+            .take_while(|dir| dir != url.prefix())
+            .any(|dir| matches_directory(pattern, url.prefix(), &dir))
+    })
+}
+
+async fn url_glob_exists(
+    ctx: &dyn Session,
+    root: &ListingTableUrl,
+    pattern: &Pattern,
+) -> Result<bool> {
+    let store = ctx.runtime_env().object_store(root)?;
     let ignore_subdirectory = ctx
         .config_options()
         .execution
         .listing_table_ignore_subdirectory;
-    let mut matches = Vec::new();
-    let mut directories = HashSet::new();
-    let mut keep_glob = single_root;
-    let mut matched_file = false;
     let mut objects = store.list(Some(root.prefix()));
     while let Some(object) = objects.try_next().await? {
-        let selected = root.contains(&object.location, ignore_subdirectory);
-        matched_file |= selected;
-        // A directory selected as a read root already includes its descendants.
-        let directory = std::iter::successors(object.location.parent(), |dir| dir.parent())
-            .take_while(|dir| dir != root.prefix())
-            .filter(|dir| matches_directory(&pattern, root.prefix(), dir))
-            .last();
-        if let Some(directory) = directory {
-            directories.insert(directory);
-            keep_glob &= selected;
-        } else if selected && !has_hidden_path_component(&root, &object.location) {
-            matches.push((object.location, false));
+        if matches_url_input(root, &object.location, ignore_subdirectory) {
+            return Ok(true);
         }
     }
-    if matched_file || !directories.is_empty() {
-        // Retain the prefix for partition discovery. Overlapping brace alternatives
-        // and directories containing extra files need concrete roots.
-        if keep_glob || (directories.is_empty() && matches.is_empty()) {
-            return Ok(vec![root]);
-        }
-        matches.extend(directories.into_iter().map(|dir| (dir, true)));
-        return listing_roots_from_paths(&root, matches);
-    }
-
     // Flat object listings omit empty directories.
     let mut parents = vec![root.prefix().clone()];
     while let Some(parent) = parents.pop() {
@@ -975,13 +1046,13 @@ async fn expand_url_glob(
             .await?
             .common_prefixes
         {
-            if matches_directory(&pattern, root.prefix(), &dir) {
-                return Ok(vec![root]);
+            if matches_directory(pattern, root.prefix(), &dir) {
+                return Ok(true);
             }
             parents.push(dir);
         }
     }
-    Ok(vec![])
+    Ok(false)
 }
 
 fn matches_directory(pattern: &Pattern, prefix: &ObjectPath, dir: &ObjectPath) -> bool {

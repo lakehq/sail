@@ -10,7 +10,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Metadata};
 use datafusion::catalog::Session;
-use datafusion::datasource::listing::helpers::{filter_partitioned_file, pruned_partition_list};
+use datafusion::datasource::listing::helpers::{
+    evaluate_partition_prefix, filter_partitioned_file, parse_partitions_for_path,
+    pruned_partition_list,
+};
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
 use datafusion::execution::cache::cache_manager::CachedFileMetadata;
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
@@ -54,7 +57,7 @@ use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::table::ListingTableSource;
 use crate::listing::utils::{
     has_hidden_path_component, in_partition_directories, is_direct_input, is_metadata_file,
-    list_partition_files, matches_path_glob_filter,
+    list_all_files, list_partition_files, matches_path_glob_filter,
 };
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 
@@ -187,7 +190,7 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
             .config()
             .table_paths
             .first()
-            .map(|(url, _)| url.object_store())
+            .map(|(root, _)| root.url.object_store())
         else {
             return Ok(Some(Arc::new(EmptyExec::new(Arc::new(
                 datafusion::arrow::datatypes::Schema::empty(),
@@ -423,13 +426,41 @@ fn derive_common_ordering_from_files(file_groups: &[FileGroup]) -> Option<LexOrd
     }
 }
 
+// [CREDIT]: https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/helpers.rs#L346-L376
+fn glob_partitioned_file(
+    object: object_store::ObjectMeta,
+    root: &ListingTableUrl,
+    columns: &[(String, DataType)],
+    null_partition: &str,
+) -> datafusion_common::Result<Option<PartitionedFile>> {
+    let names = columns.iter().map(|(name, _)| name.as_str());
+    let Some(values) = parse_partitions_for_path(root, &object.location, names) else {
+        return Ok(None);
+    };
+    let partitions = values
+        .into_iter()
+        .zip(columns)
+        .map(|(value, (_, ty))| {
+            if !null_partition.is_empty() && value == null_partition {
+                ScalarValue::try_new_null(ty)
+            } else {
+                ScalarValue::try_from_string(value.into_owned(), ty)
+            }
+        })
+        .collect::<datafusion_common::Result<_>>()?;
+    let mut file = PartitionedFile::from(object).with_table_reference(root.get_table_ref().clone());
+    file.partition_values = partitions;
+    Ok(Some(file))
+}
+
 async fn list_files_for_scan<'a>(
     source: &'a ListingTableSource,
     ctx: &'a dyn Session,
     filters: &'a [Expr],
     limit: Option<usize>,
 ) -> datafusion_common::Result<ListFilesResult> {
-    let (store, object_store_url) = if let Some((url, _)) = source.config().table_paths.first() {
+    let (store, object_store_url) = if let Some((root, _)) = source.config().table_paths.first() {
+        let url = &root.url;
         (ctx.runtime_env().object_store(url)?, url.object_store())
     } else {
         return Ok(ListFilesResult {
@@ -454,7 +485,13 @@ async fn list_files_for_scan<'a>(
         .config()
         .table_paths
         .iter()
-        .map(|(url, values)| (scoped_listing_url(url, ctx.session_id()), values.as_ref()))
+        .map(|(root, values)| {
+            (
+                scoped_listing_url(&root.url, ctx.session_id()),
+                root,
+                values.as_ref(),
+            )
+        })
         .collect::<Vec<_>>();
     let partition_fields = source.config().schema.table_partition_cols();
     let base_path = source
@@ -465,15 +502,14 @@ async fn list_files_for_scan<'a>(
     let direct_only = source.config().direct_files_only();
     let partition_directories_only = source.config().partition_directories_only;
     let reads_empty_files = source.config().read_format.reads_empty_files();
-    let registered = table_paths.iter().any(|(_, values)| values.is_some());
-    let partition_schema = base_path
-        .map(|_| DFSchema::from_unqualified_fields(partition_fields.clone(), Metadata::new()))
-        .transpose()?;
+    let registered = table_paths.iter().any(|(_, _, values)| values.is_some());
+    let partition_schema =
+        DFSchema::from_unqualified_fields(partition_fields.clone(), Metadata::new())?;
     // The listing helper inspects the boolean value bit. IS TRUE also tests validity.
     let predicate = datafusion_expr::utils::conjunction(filters.iter().cloned()).map(Expr::is_true);
-    let partition_schema = partition_schema.as_ref();
+    let partition_schema = &partition_schema;
     let predicate = predicate.as_slice();
-    let (listing_filters, listing_cols) = if partition_schema.is_some() {
+    let (listing_filters, listing_cols) = if base_path.is_some() {
         // List only the selected input paths. Their partition values are relative to basePath.
         (&[][..], &[][..])
     } else {
@@ -482,7 +518,7 @@ async fn list_files_for_scan<'a>(
     let meta_fetch_concurrency: usize =
         ctx.config_options().execution.meta_fetch_concurrency.into();
     let file_list = stream::iter(table_paths.iter())
-        .map(|(table_path, registered_values)| async move {
+        .map(|(table_path, root, registered_values)| async move {
             if let Some(values) = registered_values {
                 let files = list_partition_files(table_path, store_ref, path_glob_filter)
                     .await?
@@ -498,6 +534,39 @@ async fn list_files_for_scan<'a>(
                         Ok(Some(file))
                     })
                     .boxed();
+                return Ok(files);
+            }
+            if root.has_alternatives() {
+                let files = list_all_files(
+                    root,
+                    evaluate_partition_prefix(partition_cols_ref, filters),
+                    ctx,
+                    store_ref,
+                    path_glob_filter,
+                    partition_directories_only,
+                )
+                .await?
+                .try_filter_map(move |object| async move {
+                    if object.size == 0 || object.location.filename().is_some_and(is_metadata_file)
+                    {
+                        return Ok(None);
+                    }
+                    let null_partition = &ctx
+                        .config_options()
+                        .execution
+                        .listing_table_hive_default_partition_name;
+                    let Some(file) = glob_partitioned_file(
+                        object,
+                        table_path,
+                        partition_cols_ref,
+                        null_partition,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    filter_partitioned_file(file, predicate, partition_schema)
+                })
+                .boxed();
                 return Ok(files);
             }
             let files = pruned_partition_list(
@@ -521,16 +590,16 @@ async fn list_files_for_scan<'a>(
                         && matches_path_glob_filter(path_glob_filter, location),
                 )
             });
-            let files = if let Some(schema) = partition_schema {
+            let files = if let Some(base_path) = base_path {
                 files
                     .try_filter_map(move |mut file| async move {
                         let Some(values) = file.object_meta.location.parent().and_then(|dir| {
-                            base_path?.get(&qualified_partition_path(table_path, dir.as_ref()))
+                            base_path.get(&qualified_partition_path(table_path, dir.as_ref()))
                         }) else {
                             return Ok(None);
                         };
                         file.partition_values.clone_from(values);
-                        filter_partitioned_file(file, predicate, schema)
+                        filter_partitioned_file(file, predicate, partition_schema)
                     })
                     .boxed()
             } else {

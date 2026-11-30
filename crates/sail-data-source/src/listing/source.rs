@@ -285,7 +285,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                         let locations = urls
                             .iter()
                             .flatten()
-                            .map(ListingTableUrl::as_str)
+                            .map(|root| root.url.as_str())
                             .collect::<Vec<_>>()
                             .join(", ");
                         return Err(ReadPathError::UnableToInferSchema {
@@ -349,7 +349,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             )
         };
         if !inferred_names.is_empty() && !partition_fields.is_empty() {
-            if base_path.is_none() && urls.iter().flatten().any(|url| !url.is_collection()) {
+            if base_path.is_none() && urls.iter().flatten().any(|root| !root.url.is_collection()) {
                 return plan_err!(
                     "Can't create a partitioned table backed by a single file, perhaps the URL is missing a trailing slash?"
                 );
@@ -449,7 +449,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                         "invalid catalog partition location: {location}"
                     )
                 })?;
-                Ok((ListingTableUrl::try_new(url, None)?, Some(p.values)))
+                Ok((ListingTableUrl::try_new(url, None)?.into(), Some(p.values)))
             })
             .collect::<Result<_>>()?;
         let source = ListingTableSource::try_new(ListingTableSourceConfig {

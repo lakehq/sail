@@ -98,6 +98,44 @@ def test_parquet_url_glob_file_and_directory_roots(spark, tmp_path):
     assert spark.read.schema("id BIGINT").parquet(empty_glob).collect() == []
 
 
+def test_parquet_glob_overlapping_file_and_directory(spark, tmp_path):
+    directory = tmp_path / "a-dir"
+    directory.mkdir()
+    path = directory / "part.parquet"
+    pq.write_table(pa.table({"id": [1]}), path)
+    glob = str(tmp_path / "{*-dir,*.parquet}")
+    df = spark.read.parquet(glob)
+    assert df.collect() == [Row(id=1)]
+    assert len(df.inputFiles()) == 1
+    assert spark.read.parquet(glob, glob).collect() == [Row(id=1), Row(id=1)]
+    assert spark.read.parquet(str(directory), str(path)).collect() == [Row(id=1), Row(id=1)]
+
+
+def test_parquet_glob_excludes_hidden_directory_ancestors(spark, tmp_path):
+    for i, name in enumerate(["visible.parquet", "_temporary/archive.parquet", ".scratch/archive.parquet"]):
+        directory = tmp_path / name
+        directory.mkdir(parents=True)
+        pq.write_table(pa.table({"id": [i]}), directory / "part-0")
+    df = spark.read.parquet(str(tmp_path / "*.parquet"))
+    assert df.collect() == [Row(id=0)]
+    assert len(df.inputFiles()) == 1
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail URL globs match relative paths inside partition directories")
+def test_parquet_brace_glob_partition_columns(spark, tmp_path):
+    for i, name in enumerate(["part.parquet", "part.pq", "excluded.bin"], start=1):
+        directory = tmp_path / (f"p={i}" if i < 3 else "p=not-an-integer")
+        directory.mkdir()
+        pq.write_table(pa.table({"id": [i]}), directory / name)
+    df = spark.read.parquet(str(tmp_path / "{*.parquet,*.pq}"))
+    assert df.schema.simpleString() == "struct<id:bigint,p:string>"
+    assert df.orderBy("id").collect() == [Row(id=1, p="1"), Row(id=2, p="2")]
+    assert df.where("p = '2'").collect() == [Row(id=2, p="2")]
+    assert len(df.inputFiles()) == 2
+    typed = spark.read.schema("id BIGINT, p INT").parquet(str(tmp_path / "{*.parquet,*.pq}"))
+    assert typed.orderBy("p").collect() == [Row(id=1, p=1), Row(id=2, p=2)]
+
+
 def test_parquet_empty_directory_schema(spark, tmp_path):
     (tmp_path / "_SUCCESS").touch()
     with pytest.raises(AnalysisException, match=r"\[UNABLE_TO_INFER_SCHEMA\]") as error:

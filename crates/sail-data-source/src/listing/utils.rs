@@ -24,7 +24,7 @@ use sail_common_datafusion::session::config::SessionConfigService;
 
 use crate::listing::partition::{BasePathOptions, PartitionDiscovery};
 use crate::listing::source::ListingFileSample;
-use crate::url::PathGlobFilter;
+use crate::url::{ListingReadPath, PathGlobFilter};
 
 /// What normalization does with an inferred nanosecond timestamp.
 ///
@@ -356,7 +356,7 @@ pub enum SchemaSampling {
 /// original input, and partition discovery examines every leaf directory below basePath.
 pub(super) async fn sample_listing_files<'a>(
     ctx: &dyn Session,
-    inputs: &'a [Vec<ListingTableUrl>],
+    inputs: &'a [Vec<ListingReadPath>],
     path_glob_filter: Option<&PathGlobFilter>,
     partition_directories_only: bool,
     base_path: Option<&BasePathOptions>,
@@ -378,17 +378,27 @@ pub(super) async fn sample_listing_files<'a>(
     for roots in inputs {
         let Some(first) = roots.first() else { continue };
         // Glob alternatives from one input use the same object store.
+        let first = &first.url;
         let store = ctx.runtime_env().object_store(first)?;
         let mut objects = Vec::new();
         let mut direct = Vec::new();
         let mut has_listed_file = false;
         let mut has_direct_file = false;
-        'roots: for url in roots {
+        'roots: for root in roots {
+            let url = &root.url;
             let start = objects.len();
             let mut files = if registered {
                 list_partition_files(url, store.as_ref(), None).await?
             } else {
-                list_all_files(url, ctx, store.as_ref(), None, partition_directories_only).await?
+                list_all_files(
+                    root,
+                    None,
+                    ctx,
+                    store.as_ref(),
+                    None,
+                    partition_directories_only,
+                )
+                .await?
             };
             while let Some(file) = files.try_next().await? {
                 let selected = matches_path_glob_filter(path_glob_filter, &file.location);
@@ -483,7 +493,7 @@ pub(super) async fn sample_listing_files<'a>(
 }
 
 /// Spark can use a flat recursive listing for a single root on configured filesystems.
-fn uses_directory_listing(ctx: &dyn Session, inputs: &[Vec<ListingTableUrl>]) -> Result<bool> {
+fn uses_directory_listing(ctx: &dyn Session, inputs: &[Vec<ListingReadPath>]) -> Result<bool> {
     let [roots] = inputs else { return Ok(true) };
     let [url] = roots.as_slice() else {
         return Ok(true);
@@ -498,7 +508,7 @@ fn uses_directory_listing(ctx: &dyn Session, inputs: &[Vec<ListingTableUrl>]) ->
         .as_deref()
         .unwrap_or("s3a")
         .split(',')
-        .any(|scheme| scheme.trim().eq_ignore_ascii_case(url.scheme())))
+        .any(|scheme| scheme.trim().eq_ignore_ascii_case(url.url.scheme())))
 }
 
 /// Hadoop emits the immediate files in each directory before walking its child directories.
@@ -608,18 +618,22 @@ pub(super) async fn list_partition_files<'a>(
 }
 
 pub async fn list_all_files<'a>(
-    url: &'a ListingTableUrl,
+    root: &'a ListingReadPath,
+    partition_prefix: Option<Path>,
     ctx: &'a dyn Session,
     store: &'a dyn ObjectStore,
     path_glob_filter: Option<&'a PathGlobFilter>,
     partition_directories_only: bool,
 ) -> Result<BoxStream<'a, Result<ObjectMeta>>> {
+    let url = &root.url;
     let exec_options = &ctx.config_options().execution;
     let ignore_subdirectory = exec_options.listing_table_ignore_subdirectory;
+    let prefix = partition_prefix.map(|p| Path::from_iter(url.prefix().parts().chain(p.parts())));
+    let listing_prefix = prefix.as_ref().unwrap_or_else(|| url.prefix());
     // If the prefix is a file, use a head request, otherwise use a list request.
     let list = match url.is_collection() {
         true => match ctx.runtime_env().cache_manager.get_list_files_cache() {
-            None => store.list(Some(url.prefix())),
+            None => store.list(Some(listing_prefix)),
             Some(cache) => {
                 // This key must match the one DataFusion uses when listing for a scan.
                 let key = TableScopedPath {
@@ -628,7 +642,14 @@ pub async fn list_all_files<'a>(
                 };
                 if let Some(res) = cache.get(&key) {
                     debug!("Hit list all files cache");
-                    futures::stream::iter(res.files.as_ref().clone().into_iter().map(Ok)).boxed()
+                    futures::stream::iter(
+                        Arc::unwrap_or_clone(res.files_matching_prefix(&prefix))
+                            .into_iter()
+                            .map(Ok),
+                    )
+                    .boxed()
+                } else if prefix.is_some() {
+                    store.list(Some(listing_prefix))
                 } else {
                     let list_res = store.list(Some(url.prefix()));
                     let vec = list_res.try_collect::<Vec<ObjectMeta>>().await?;
@@ -642,7 +663,7 @@ pub async fn list_all_files<'a>(
     Ok(list
         .try_filter(move |meta| {
             let path = &meta.location;
-            let included = url.contains(path, ignore_subdirectory)
+            let included = root.selects(path, ignore_subdirectory)
                 && (!partition_directories_only || in_partition_directories(url, path))
                 && !has_hidden_path_component(url, path)
                 && matches_path_glob_filter(path_glob_filter, path);
@@ -1450,7 +1471,7 @@ mod tests {
                 )
                 .await?;
             let url = ListingTableUrl::parse(format!("s3://{bucket}/data/"))?;
-            let files = list_all_files(&url, &state, &store, None, false)
+            let files = list_all_files(&url.clone().into(), None, &state, &store, None, false)
                 .await?
                 .map_ok(|meta| meta.location.to_string())
                 .try_collect::<Vec<_>>()
