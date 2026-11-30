@@ -2,7 +2,7 @@
 
 # ruff: noqa: S608
 
-"""Reading an Iceberg REST table loads the table once per statement."""
+"""Requests sent when creating and reading Iceberg REST tables."""
 
 from __future__ import annotations
 
@@ -48,6 +48,32 @@ def _server(recording_catalog, seaweedfs_host_endpoint, options=""):
 def remote(recording_catalog, seaweedfs_host_endpoint) -> Generator[str, None, None]:
     with _server(recording_catalog, seaweedfs_host_endpoint) as server:
         yield server.remote
+
+
+@pytest.mark.parametrize(
+    ("table", "statement"),
+    [
+        ("plain", "CREATE TABLE {name} (id INT) USING iceberg"),
+        ("ctas", "CREATE TABLE {name} USING iceberg AS SELECT 1 AS id"),
+        ("staged", "CREATE OR REPLACE TABLE {name} USING iceberg AS SELECT 1 AS id"),
+    ],
+    ids=["create", "ctas", "create-or-replace"],
+)
+def test_unpartitioned_create_sends_empty_partition_spec(spark, recording_catalog, table, statement):
+    _, records = recording_catalog
+    spark.sql(f"CREATE DATABASE IF NOT EXISTS {NAMESPACE}")
+    name = f"{NAMESPACE}.{table}"
+    start = len(records)
+    try:
+        spark.sql(statement.format(name=name)).collect()
+        specs = [
+            body.get("partition-spec")
+            for method, path, body, _, _ in records[start:]
+            if method == "POST" and path.endswith("/tables")
+        ]
+        assert specs == [{"spec-id": 0, "fields": []}]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
 def test_read_loads_each_table_once_per_statement(spark, recording_catalog):
