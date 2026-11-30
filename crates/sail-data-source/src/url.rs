@@ -12,8 +12,8 @@ use datafusion_common::{DataFusionError, Result, not_impl_err, plan_datafusion_e
 use futures::TryStreamExt;
 use glob::Pattern;
 use log::debug;
-use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt};
 use percent_encoding::{percent_decode, percent_encode_byte};
 use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -936,6 +936,20 @@ fn hadoop_path_sort_key(path: &str) -> Vec<u16> {
     key
 }
 
+/// Flat listings omit empty directories. Some stores expose only the flat listing.
+async fn additional_directories(
+    store: &dyn ObjectStore,
+    parent: Option<&ObjectPath>,
+) -> Result<Vec<ObjectPath>> {
+    match store.list_with_delimiter(parent).await {
+        Ok(entries) => Ok(entries.common_prefixes),
+        Err(
+            object_store::Error::NotImplemented { .. } | object_store::Error::NotSupported { .. },
+        ) => Ok(vec![]),
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn directory_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<bool> {
     if url.scheme() == "file" {
         return Ok(url.get_url().to_file_path().is_ok_and(|path| path.is_dir()));
@@ -949,8 +963,11 @@ async fn directory_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<bo
         return Ok(true);
     }
     // Stores with directory entries can expose an empty directory in its parent listing.
-    let entries = store.list_with_delimiter(prefix.parent().as_ref()).await?;
-    Ok(entries.common_prefixes.contains(prefix))
+    Ok(
+        additional_directories(store.as_ref(), prefix.parent().as_ref())
+            .await?
+            .contains(prefix),
+    )
 }
 
 /// Keep the original prefix for hidden-file filtering and Hive partition discovery.
@@ -1041,11 +1058,7 @@ async fn url_glob_exists(
     // Flat object listings omit empty directories.
     let mut parents = vec![root.prefix().clone()];
     while let Some(parent) = parents.pop() {
-        for dir in store
-            .list_with_delimiter(Some(&parent))
-            .await?
-            .common_prefixes
-        {
+        for dir in additional_directories(store.as_ref(), Some(&parent)).await? {
             if matches_directory(pattern, root.prefix(), &dir) {
                 return Ok(true);
             }

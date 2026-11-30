@@ -69,7 +69,6 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
             } else {
                 list_all_files(
                     root,
-                    None,
                     &state,
                     store.as_ref(),
                     path_glob_filter,

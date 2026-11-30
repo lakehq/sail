@@ -190,21 +190,31 @@ struct PartitionPath<'a> {
     columns: Vec<(Cow<'a, str>, &'a str)>,
 }
 
+/// Hive columns in a URL glob may be separated by ordinary directory components.
+pub(super) fn url_partition_columns<'a>(
+    root: &ListingTableUrl,
+    file: &'a Path,
+) -> Result<Vec<(&'a str, &'a str)>> {
+    let parts = root.strip_prefix(file).ok_or_else(|| {
+        internal_datafusion_err!("file {file} is outside the partition discovery root {root}")
+    })?;
+    let mut directories = parts.collect::<Vec<_>>();
+    directories.pop();
+    Ok(directories
+        .into_iter()
+        .filter_map(|part| part.split_once('='))
+        .filter(|(name, _)| !name.is_empty())
+        .collect())
+}
+
 fn partition_path<'a>(
     root: &ListingTableUrl,
     file: &'a Path,
     options: Option<&BasePathOptions>,
 ) -> Result<Option<PartitionPath<'a>>> {
     let Some(options) = options else {
-        let parts = root.strip_prefix(file).ok_or_else(|| {
-            internal_datafusion_err!("file {file} is outside the partition discovery root {root}")
-        })?;
-        let mut directories = parts.collect::<Vec<_>>();
-        directories.pop();
-        let columns = directories
+        let columns = url_partition_columns(root, file)?
             .into_iter()
-            .filter_map(|part| part.split_once('='))
-            .filter(|(name, _)| !name.is_empty())
             .map(|(name, value)| (Cow::Borrowed(name), value))
             .collect();
         return Ok(Some(PartitionPath { base: "", columns }));

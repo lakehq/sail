@@ -4,6 +4,9 @@ import base64
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -17,6 +20,7 @@ from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql.types import TimestampNTZType, TimestampType
 
 from pysail.testing._dev.spark.utils.files import get_data_directory_size
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.common import is_jvm_spark, pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
@@ -134,6 +138,44 @@ def test_parquet_brace_glob_partition_columns(spark, tmp_path):
     assert len(df.inputFiles()) == 2
     typed = spark.read.schema("id BIGINT, p INT").parquet(str(tmp_path / "{*.parquet,*.pq}"))
     assert typed.orderBy("p").collect() == [Row(id=1, p=1), Row(id=2, p=2)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail URL globs discover partitions across ordinary directories")
+def test_parquet_glob_nested_partition_directories(spark, tmp_path):
+    for i, name in enumerate(["left.parquet/p=1/files/q=a%2Fb", "right.parquet/p=2/files/q=c"], start=1):
+        directory = tmp_path / name
+        directory.mkdir(parents=True)
+        pq.write_table(pa.table({"id": [i]}), directory / "part-0")
+
+    glob = str(tmp_path / "*.parquet")
+    df = spark.read.parquet(glob)
+    assert df.orderBy("id").collect() == [Row(id=1, p="1", q="a/b"), Row(id=2, p="2", q="c")]
+    typed = spark.read.schema("id BIGINT, p INT, q STRING").parquet(glob)
+    assert typed.where("p = 1 AND q = 'a/b'").collect() == [Row(id=1, p=1, q="a/b")]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Uses Sail's Hugging Face object store")
+def test_parquet_missing_hugging_face_paths(tmp_path):
+    revision = tmp_path / "api/datasets/test/repo/revision/main"
+    revision.parent.mkdir(parents=True)
+    revision.write_text('{"sha":"main","siblings":[]}', encoding="utf-8")
+
+    handler = partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as hub:
+        thread = Thread(target=hub.serve_forever, daemon=True)
+        thread.start()
+        try:
+            env = {"HF_ENDPOINT": f"http://127.0.0.1:{hub.server_port}", "HF_HOME": str(tmp_path / "cache")}
+            with spark_connect_server(env) as server, spark_session_factory(server.remote) as sessions:
+                reader = sessions.create().read.schema("id BIGINT")
+                for suffix in ["missing", "data/missing*.parquet"]:
+                    path = f"hf://datasets/test/repo/{suffix}"
+                    with pytest.raises(AnalysisException, match=r"\[PATH_NOT_FOUND\]") as error:
+                        reader.parquet(path).collect()
+                    assert path in str(error.value)
+        finally:
+            hub.shutdown()
+            thread.join()
 
 
 def test_parquet_empty_directory_schema(spark, tmp_path):

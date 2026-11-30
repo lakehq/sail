@@ -10,10 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Metadata};
 use datafusion::catalog::Session;
-use datafusion::datasource::listing::helpers::{
-    evaluate_partition_prefix, filter_partitioned_file, parse_partitions_for_path,
-    pruned_partition_list,
-};
+use datafusion::datasource::listing::helpers::{filter_partitioned_file, pruned_partition_list};
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
 use datafusion::execution::cache::cache_manager::CachedFileMetadata;
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
@@ -50,7 +47,7 @@ use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_physical_plan::barrier::BarrierExec;
 
 use crate::listing::delete::FileDeleteExec;
-use crate::listing::partition::qualified_partition_path;
+use crate::listing::partition::{qualified_partition_path, url_partition_columns};
 use crate::listing::partition_write::{HivePartitionFloat, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
@@ -433,14 +430,26 @@ fn glob_partitioned_file(
     columns: &[(String, DataType)],
     null_partition: &str,
 ) -> datafusion_common::Result<Option<PartitionedFile>> {
-    let names = columns.iter().map(|(name, _)| name.as_str());
-    let Some(values) = parse_partitions_for_path(root, &object.location, names) else {
+    let mut file = PartitionedFile::from(object).with_table_reference(root.get_table_ref().clone());
+    if columns.is_empty() {
+        return Ok(Some(file));
+    }
+    let values = url_partition_columns(root, &file.object_meta.location)?;
+    if values.len() < columns.len()
+        || values
+            .iter()
+            .zip(columns)
+            .any(|((name, _), (expected, _))| name != expected)
+    {
         return Ok(None);
-    };
-    let partitions = values
+    }
+    file.partition_values = values
         .into_iter()
         .zip(columns)
-        .map(|(value, (_, ty))| {
+        .map(|((_, raw), (_, ty))| {
+            let value = percent_encoding::percent_decode_str(raw)
+                .decode_utf8()
+                .unwrap_or(raw.into());
             if !null_partition.is_empty() && value == null_partition {
                 ScalarValue::try_new_null(ty)
             } else {
@@ -448,8 +457,6 @@ fn glob_partitioned_file(
             }
         })
         .collect::<datafusion_common::Result<_>>()?;
-    let mut file = PartitionedFile::from(object).with_table_reference(root.get_table_ref().clone());
-    file.partition_values = partitions;
     Ok(Some(file))
 }
 
@@ -537,9 +544,10 @@ async fn list_files_for_scan<'a>(
                 return Ok(files);
             }
             if root.has_alternatives() {
+                // Ordinary directories may precede any Hive column in a URL glob.
+                // Apply partition predicates after resolving the actual leaf path.
                 let files = list_all_files(
                     root,
-                    evaluate_partition_prefix(partition_cols_ref, filters),
                     ctx,
                     store_ref,
                     path_glob_filter,

@@ -390,15 +390,7 @@ pub(super) async fn sample_listing_files<'a>(
             let mut files = if registered {
                 list_partition_files(url, store.as_ref(), None).await?
             } else {
-                list_all_files(
-                    root,
-                    None,
-                    ctx,
-                    store.as_ref(),
-                    None,
-                    partition_directories_only,
-                )
-                .await?
+                list_all_files(root, ctx, store.as_ref(), None, partition_directories_only).await?
             };
             while let Some(file) = files.try_next().await? {
                 let selected = matches_path_glob_filter(path_glob_filter, &file.location);
@@ -619,7 +611,6 @@ pub(super) async fn list_partition_files<'a>(
 
 pub async fn list_all_files<'a>(
     root: &'a ListingReadPath,
-    partition_prefix: Option<Path>,
     ctx: &'a dyn Session,
     store: &'a dyn ObjectStore,
     path_glob_filter: Option<&'a PathGlobFilter>,
@@ -628,12 +619,10 @@ pub async fn list_all_files<'a>(
     let url = &root.url;
     let exec_options = &ctx.config_options().execution;
     let ignore_subdirectory = exec_options.listing_table_ignore_subdirectory;
-    let prefix = partition_prefix.map(|p| Path::from_iter(url.prefix().parts().chain(p.parts())));
-    let listing_prefix = prefix.as_ref().unwrap_or_else(|| url.prefix());
     // If the prefix is a file, use a head request, otherwise use a list request.
     let list = match url.is_collection() {
         true => match ctx.runtime_env().cache_manager.get_list_files_cache() {
-            None => store.list(Some(listing_prefix)),
+            None => store.list(Some(url.prefix())),
             Some(cache) => {
                 // This key must match the one DataFusion uses when listing for a scan.
                 let key = TableScopedPath {
@@ -642,14 +631,7 @@ pub async fn list_all_files<'a>(
                 };
                 if let Some(res) = cache.get(&key) {
                     debug!("Hit list all files cache");
-                    futures::stream::iter(
-                        Arc::unwrap_or_clone(res.files_matching_prefix(&prefix))
-                            .into_iter()
-                            .map(Ok),
-                    )
-                    .boxed()
-                } else if prefix.is_some() {
-                    store.list(Some(listing_prefix))
+                    futures::stream::iter(res.files.as_ref().clone().into_iter().map(Ok)).boxed()
                 } else {
                     let list_res = store.list(Some(url.prefix()));
                     let vec = list_res.try_collect::<Vec<ObjectMeta>>().await?;
@@ -1471,7 +1453,7 @@ mod tests {
                 )
                 .await?;
             let url = ListingTableUrl::parse(format!("s3://{bucket}/data/"))?;
-            let files = list_all_files(&url.clone().into(), None, &state, &store, None, false)
+            let files = list_all_files(&url.clone().into(), &state, &store, None, false)
                 .await?
                 .map_ok(|meta| meta.location.to_string())
                 .try_collect::<Vec<_>>()
