@@ -383,7 +383,7 @@ impl PlanResolver<'_> {
                         sources
                     }
                 };
-                self.resolve_catalog_table_scans(sources, table_reference, state)?
+                self.resolve_catalog_table_scans(sources, table_reference.clone(), state)?
             }
             TableKind::View {
                 definition,
@@ -419,6 +419,7 @@ impl PlanResolver<'_> {
             }
         };
 
+        state.register_hint_relation(&plan, table_reference);
         if let Some(table_sample) = sample {
             self.apply_table_sample(plan, table_sample, state).await
         } else {
