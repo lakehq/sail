@@ -22,8 +22,7 @@ pub(super) fn align_comparison_inputs(
         .iter()
         .map(|(expr, schema)| expr.to_field(*schema).map(|(_, field)| field))
         .collect::<Result<Vec<_>>>()?;
-    let reference = fields.iter().find(|field| !field.data_type().is_null());
-    let Some(reference) = reference.filter(|field| field.data_type().is_nested()) else {
+    let Some(reference) = fields.iter().find(|field| field.data_type().is_nested()) else {
         return Ok(inputs.into_iter().map(|(expr, _)| (expr, false)).collect());
     };
     let require_names = !fields.iter().all(|field| {

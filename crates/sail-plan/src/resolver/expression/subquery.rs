@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion_common::DFSchemaRef;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_expr::logical_plan::{Filter, Projection};
-use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, expr_fn};
+use datafusion_expr::{Expr, LogicalPlan, expr_fn};
 use sail_common::spec;
 
 use crate::error::{PlanError, PlanResult};
@@ -53,7 +53,6 @@ impl PlanResolver<'_> {
             ));
         }
         {
-            let left_type = expr.get_type(schema.as_ref())?;
             let right_column = subquery
                 .schema()
                 .columns()
@@ -64,7 +63,6 @@ impl PlanResolver<'_> {
                 })?;
             let (coerced_left, coerced_right, _, right_changed) = coerce_in_subquery_pair(
                 expr,
-                &left_type,
                 schema,
                 Expr::Column(right_column.clone()),
                 subquery.schema(),
@@ -354,10 +352,8 @@ impl PlanResolver<'_> {
             .into_iter()
             .zip(subquery_cols)
             .map(|(outer, inner_col)| -> PlanResult<Expr> {
-                let outer_type = outer.get_type(schema.as_ref())?;
                 let (outer, inner, _, _) = coerce_in_subquery_pair(
                     outer,
-                    &outer_type,
                     schema,
                     Expr::Column(inner_col),
                     subquery_plan.schema(),

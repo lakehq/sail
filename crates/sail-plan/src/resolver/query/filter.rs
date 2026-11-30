@@ -114,12 +114,31 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
                     return Ok(Transformed::yes(*cast.expr.clone()));
                 }
                 Expr::Case(case) if case.expr.is_none() => {
-                    if let [(condition, then)] = case.when_then_expr.as_slice()
-                        && let Some(otherwise) = &case.else_expr
-                        && !condition.is_volatile()
-                        && equivalent_membership(then, otherwise)?
-                    {
-                        return Ok(Transformed::yes(*then.clone()));
+                    // SQL CASE represents ELSE as its final WHEN true branch.
+                    let fallback =
+                        match &case.else_expr {
+                            Some(value) => Some((value, case.when_then_expr.as_slice())),
+                            None => case.when_then_expr.split_last().and_then(
+                                |((test, value), earlier)| {
+                                    matches!(
+                                        test.as_ref(),
+                                        Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+                                    )
+                                    .then_some((value, earlier))
+                                },
+                            ),
+                        };
+                    if let Some((fallback, branches)) = fallback {
+                        let mut all_equal = true;
+                        for (condition, value) in branches {
+                            if condition.is_volatile() || !equivalent_membership(value, fallback)? {
+                                all_equal = false;
+                                break;
+                            }
+                        }
+                        if all_equal {
+                            return Ok(Transformed::yes(*fallback.clone()));
+                        }
                     }
                     for (condition, value) in &case.when_then_expr {
                         match fold_constant(condition, schema)? {

@@ -11,7 +11,8 @@ use datafusion_common::{Column, DFSchema, Result, ScalarValue};
 use datafusion_expr::expr::GroupingSet;
 use datafusion_expr::logical_plan::{Aggregate, Union, Unnest};
 use datafusion_expr::utils::{conjunction, grouping_set_to_exprlist, powerset};
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Operator, lit};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Operator, lit, when};
+use sail_data_source::reuse::is_reusable_source;
 
 /// Only rewrite deterministic unary plans with a scalar aggregate above the grouping sets.
 fn grouped_pipeline(plan: &LogicalPlan) -> Result<bool> {
@@ -59,7 +60,9 @@ fn grouped_pipeline(plan: &LogicalPlan) -> Result<bool> {
                     && unnest.list_type_columns.len() == 1
                     && unnest.struct_type_columns.is_empty();
             }
-            LogicalPlan::TableScan(scan) => eligible &= terminal && scan.fetch.is_none(),
+            LogicalPlan::TableScan(scan) => {
+                eligible &= terminal && scan.fetch.is_none() && is_reusable_source(&scan.source)
+            }
             LogicalPlan::Values(_) | LogicalPlan::EmptyRelation(_) => eligible &= terminal,
             _ => eligible = false,
         }
@@ -200,6 +203,7 @@ pub(crate) fn grouped_domain(
                 .expressions()
                 .iter()
                 .any(|expr| expr.is_volatile() || expr.contains_outer())
+                || matches!(node, LogicalPlan::TableScan(scan) if !is_reusable_source(&scan.source))
                 || matches!(
                     node,
                     LogicalPlan::Extension(_)
@@ -474,7 +478,20 @@ fn aggregate_with_empty_bindings(
             columns.push(expr.alias(&name));
             datafusion_expr::ident(name)
         };
-        function.params.args = function.params.args.into_iter().map(&mut project).collect();
+        // An aggregate FILTER runs before its arguments. Guard the projected
+        // expressions too, since evaluating them on rejected rows can raise errors.
+        function.params.args = function
+            .params
+            .args
+            .into_iter()
+            .map(|arg| {
+                let arg = match &function.params.filter {
+                    Some(filter) => when(*filter.clone(), arg).end()?,
+                    None => arg,
+                };
+                Ok(project(arg))
+            })
+            .collect::<Result<_>>()?;
         let marker = datafusion_expr::ident(present);
         let filter = match function.params.filter {
             Some(filter) => marker.and(project(*filter)),

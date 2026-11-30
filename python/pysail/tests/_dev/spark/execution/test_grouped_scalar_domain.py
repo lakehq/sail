@@ -291,3 +291,14 @@ def test_nested_grouping_bits_and_filter_stage(spark, grouped_tables):
     for index, (identifier, string) in enumerate(grouped_tables):
         bound = inner.replace("o.id", literal(identifier, "BIGINT")).replace("o.s", literal(string, "STRING"))
         assert spark.sql(bound).collect()[0][0] == expected[index]
+
+
+def test_aggregate_filter_evaluates_arguments_on_accepted_rows(spark):
+    aggregate = """SELECT max(z) FROM (
+        SELECT explode(array(c, c + 1)) z FROM (
+            SELECT sum(10 DIV v) FILTER (WHERE v <> 0) c FROM VALUES ('0', 0), ('0', 2), ('1', 3) i(k, v)
+            WHERE CAST(i.k AS BIGINT) = o.id AND i.k = o.s GROUP BY GROUPING SETS ((k), ())
+        ) g
+    ) q"""
+    result = spark.sql(f"SELECT o.id, ({aggregate}) n FROM VALUES (0L, '0'), (1L, '1'), (2L, '2') o(id, s) ORDER BY id")
+    assert [row.n for row in result.collect()] == [6, 4, None]

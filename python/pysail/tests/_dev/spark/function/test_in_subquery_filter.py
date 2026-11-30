@@ -106,6 +106,8 @@ def test_scalar_in_filter_contexts(spark, predicate, ids):
         ("IF(k IS NOT NULL, {member}, true)", []),
         ("IF(k IS NULL, false, {member})", []),
         ("IF(k > 0, {member}, {member})", []),
+        ("CASE WHEN k = 0 THEN {member} ELSE {member} END", []),
+        ("CASE WHEN k = 0 THEN {member} WHEN k = 1 THEN {member} ELSE {member} END", []),
         ("IF(k > 0, {member}, k IN (SELECT 2))", [0, 2]),
     ],
 )

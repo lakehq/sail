@@ -365,20 +365,18 @@ pub(super) fn coerce_comparison_predicate(
             expr::Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
         }
         expr::Expr::InList(InList {
-            mut expr,
-            mut list,
+            expr,
+            list,
             negated,
         }) => {
-            if expr.get_type(schema.as_ref())?.is_nested() {
-                let inputs = std::iter::once(*expr)
-                    .chain(list)
-                    .map(|value| (value, schema.as_ref()))
-                    .collect();
-                let (first, rest) =
-                    align_comparison_inputs(inputs, config.case_sensitive)?.at_least_one()?;
-                expr = Box::new(first.0);
-                list = rest.into_iter().map(|(value, _)| value).collect();
-            }
+            let inputs = std::iter::once(*expr)
+                .chain(list)
+                .map(|value| (value, schema.as_ref()))
+                .collect();
+            let (first, rest) =
+                align_comparison_inputs(inputs, config.case_sensitive)?.at_least_one()?;
+            let mut expr = Box::new(first.0);
+            let mut list = rest.into_iter().map(|(value, _)| value).collect::<Vec<_>>();
             let mut expr_type = expr.get_type(schema.as_ref())?;
             let mut list_types = list
                 .iter()
@@ -857,16 +855,11 @@ fn coerce_comparison_pair(
     schema: &DFSchemaRef,
     config: &PlanConfig,
 ) -> DataFusionResult<(expr::Expr, expr::Expr)> {
-    let (left, right) = if left.get_type(schema.as_ref())?.is_nested() {
-        let (left, right) = align_comparison_inputs(
-            vec![(left, schema.as_ref()), (right, schema.as_ref())],
-            config.case_sensitive,
-        )?
-        .two()?;
-        (left.0, right.0)
-    } else {
-        (left, right)
-    };
+    let ((left, _), (right, _)) = align_comparison_inputs(
+        vec![(left, schema.as_ref()), (right, schema.as_ref())],
+        config.case_sensitive,
+    )?
+    .two()?;
     let left_type = left.get_type(schema.as_ref())?;
     let right_type = right.get_type(schema.as_ref())?;
 
@@ -1012,21 +1005,16 @@ fn is_string_type(data_type: &DataType) -> bool {
 /// Coerces an IN-subquery pair whose right-hand expression belongs to a separate logical plan.
 pub(super) fn coerce_in_subquery_pair(
     left: expr::Expr,
-    left_type: &DataType,
     left_schema: &DFSchemaRef,
     right: expr::Expr,
     right_schema: &DFSchemaRef,
     config: &PlanConfig,
 ) -> DataFusionResult<(expr::Expr, expr::Expr, bool, bool)> {
-    let ((left, left_renamed), (right, right_renamed)) = if left_type.is_nested() {
-        align_comparison_inputs(
-            vec![(left, left_schema.as_ref()), (right, right_schema.as_ref())],
-            config.case_sensitive,
-        )?
-        .two()?
-    } else {
-        ((left, false), (right, false))
-    };
+    let ((left, left_renamed), (right, right_renamed)) = align_comparison_inputs(
+        vec![(left, left_schema.as_ref()), (right, right_schema.as_ref())],
+        config.case_sensitive,
+    )?
+    .two()?;
     let left_type = &left.get_type(left_schema.as_ref())?;
     let right_type = &right.get_type(right_schema.as_ref())?;
     let targets = (config.ansi_mode
