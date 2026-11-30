@@ -6,6 +6,7 @@ import pytest
 from pyiceberg.table import StaticTable
 from pyspark.errors import AnalysisException, PySparkException
 
+from pysail.testing.spark.utils.common import pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.utils import pyiceberg_file_io_properties
 
@@ -78,10 +79,11 @@ def test_iceberg_read_without_table_metadata(spark, tmp_path, case, condition, s
     elif case == "empty_metadata":
         (path / "metadata").mkdir(parents=True)
 
-    with pytest.raises(AnalysisException) as error:
+    with pytest.raises(AnalysisException, match=rf"\[{condition}\]") as error:
         spark.read.format("iceberg").load(str(path)).collect()
-    assert error.value.getCondition() == condition
-    assert error.value.getSqlState() == sql_state
+    if pyspark_version() >= (4,):
+        assert error.value.getCondition() == condition
+        assert error.value.getSqlState() == sql_state
     assert path.as_posix() in str(error.value)
 
 

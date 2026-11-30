@@ -17,7 +17,7 @@ from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql.types import TimestampNTZType, TimestampType
 
 from pysail.testing._dev.spark.utils.files import get_data_directory_size
-from pysail.testing.spark.utils.common import is_jvm_spark
+from pysail.testing.spark.utils.common import is_jvm_spark, pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 
@@ -33,9 +33,11 @@ def test_parquet_missing_input(spark, tmp_path, explicit_schema, missing_name, m
     reader = spark.read.schema("id BIGINT") if explicit_schema else spark.read
     with pytest.raises(AnalysisException, match=r"\[PATH_NOT_FOUND\]") as error:
         reader.parquet(*paths).collect()
-    assert error.value.getCondition() == "PATH_NOT_FOUND"
-    assert error.value.getSqlState() == "42K03"
-    assert str(missing) in error.value.getMessageParameters()["path"]
+    assert missing.as_posix() in str(error.value)
+    if pyspark_version() >= (4,):
+        assert error.value.getCondition() == "PATH_NOT_FOUND"
+        assert error.value.getSqlState() == "42K03"
+        assert missing.as_posix() in error.value.getMessageParameters()["path"]
 
 
 def test_parquet_glob_validated_before_filtering(spark, tmp_path):
@@ -56,8 +58,9 @@ def test_parquet_empty_directory_schema(spark, tmp_path):
     (tmp_path / "_SUCCESS").touch()
     with pytest.raises(AnalysisException, match=r"\[UNABLE_TO_INFER_SCHEMA\]") as error:
         spark.read.parquet(str(tmp_path)).collect()
-    assert error.value.getCondition() == "UNABLE_TO_INFER_SCHEMA"
-    assert error.value.getSqlState() == "42KD9"
+    if pyspark_version() >= (4,):
+        assert error.value.getCondition() == "UNABLE_TO_INFER_SCHEMA"
+        assert error.value.getSqlState() == "42KD9"
     if not is_jvm_spark():
         assert tmp_path.name in str(error.value)
 

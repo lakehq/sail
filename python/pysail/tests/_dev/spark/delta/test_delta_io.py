@@ -14,7 +14,7 @@ from pyspark.sql.types import Row
 
 from pysail.testing._dev.spark.utils.files import assert_file_lifecycle, get_data_files
 from pysail.testing._dev.spark.utils.jvm import classic_spark_mode
-from pysail.testing.spark.utils.common import is_jvm_spark
+from pysail.testing.spark.utils.common import is_jvm_spark, pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 
@@ -54,8 +54,9 @@ def test_delta_read_without_commits(spark, tmp_path, case, condition, options):
 
     with pytest.raises(AnalysisException, match=rf"\[{condition}\]") as error:
         spark.read.format("delta").options(**options).load(str(path)).collect()
-    assert error.value.getCondition() == condition
-    assert error.value.getSqlState() == ("42K03" if case == "missing" else "42P01")
+    if pyspark_version() >= (4,):
+        assert error.value.getCondition() == condition
+        assert error.value.getSqlState() == ("42K03" if case == "missing" else "42P01")
     assert path.as_posix() in str(error.value)
 
 
