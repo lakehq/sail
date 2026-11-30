@@ -49,6 +49,16 @@ def test_struct_comparison_preserves_repeated_field_positions(spark):
     assert rows.selectExpr("a = b", "a IN (b)").collect() == [(True, True), (False, False)]
 
 
+def test_struct_comparison_preserves_operand_nullability(spark):
+    result = spark.range(3).selectExpr(
+        "named_struct('a', id) = named_struct('b', id) AS eq",
+        "named_struct('a', id) = CASE WHEN id > 0 THEN named_struct('b', id) END AS nullable_eq",
+    )
+    assert not result.schema["eq"].nullable
+    assert result.schema["nullable_eq"].nullable
+    assert result.collect() == [(True, None), (True, True), (True, True)]
+
+
 def test_struct_membership_in_subquery(spark):
     result = spark.sql("""
         SELECT id FROM range(3)

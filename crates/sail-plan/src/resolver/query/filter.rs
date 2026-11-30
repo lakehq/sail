@@ -216,7 +216,8 @@ impl MembershipBranch {
                 }
                 match expr {
                     Expr::InSubquery(mut query) => {
-                        let Some(key) = ScalarSubqueryKey::try_new(&query.subquery)? else {
+                        let Some(key) = ScalarSubqueryKey::for_membership_branch(&query.subquery)?
+                        else {
                             comparable = false;
                             return Ok(Transformed::new(
                                 Expr::InSubquery(query),

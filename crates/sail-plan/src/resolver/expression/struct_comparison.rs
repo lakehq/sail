@@ -21,7 +21,10 @@ pub(super) fn align_comparison_inputs(
         .iter()
         .map(|(expr, schema)| expr.to_field(*schema).map(|(_, field)| field))
         .collect::<Result<Vec<_>>>()?;
-    let Some(reference) = fields.iter().find(|field| field.data_type().is_nested()) else {
+    let Some(reference) = fields
+        .iter()
+        .find(|field| has_struct_fields(field.data_type()))
+    else {
         return Ok(inputs.into_iter().map(|(expr, _)| (expr, false)).collect());
     };
     let require_names = !fields.iter().all(|field| {
@@ -59,6 +62,11 @@ fn array_element(ty: &DataType) -> Option<&FieldRef> {
         | DataType::LargeListView(f) => Some(f),
         _ => None,
     }
+}
+
+fn has_struct_fields(ty: &DataType) -> bool {
+    matches!(ty, DataType::Struct(_))
+        || array_element(ty).is_some_and(|element| has_struct_fields(element.data_type()))
 }
 
 /// Offset widths and fixed-size storage are invisible in Spark SQL. A change of

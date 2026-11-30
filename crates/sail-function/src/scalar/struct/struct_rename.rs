@@ -7,10 +7,11 @@ use datafusion::arrow::array::{
     StructArray, UInt64Array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
-use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
-use datafusion_common::{Result, ScalarValue, exec_err};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 
 /// Spark-compatible "rename struct fields by position".
@@ -59,6 +60,17 @@ impl ScalarUDFImpl for StructRename {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(self.target_type.clone())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let Some(input) = args.arg_fields.first() else {
+            return internal_err!("{} expects an input", self.name());
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            self.target_type.clone(),
+            input.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

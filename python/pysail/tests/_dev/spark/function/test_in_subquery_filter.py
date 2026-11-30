@@ -122,3 +122,23 @@ def test_in_subquery_conditional(spark, conditional, expected):
     predicate = conditional.format(member="k IN (SELECT v FROM VALUES (1), (CAST(NULL AS INT)) r(v))")
     result = spark.sql(f"SELECT k FROM VALUES (0), (1), (2) t(k) WHERE NOT {predicate} ORDER BY k")
     assert [row.k for row in result.collect()] == expected
+
+
+@pytest.mark.parametrize(
+    ("then_filter", "else_filter", "expected"),
+    [
+        pytest.param("o.g = 1", "o.g = 1", [3, 4], id="same-outer-binding"),
+        pytest.param("rhs.g = 1 AND o.g = 1", "rhs.g = 1 AND o.g = 1", [3, 4], id="separate-inner-filter"),
+        pytest.param("o.g = 1", "o.other = 1", [0, 1, 2, 3, 4], id="different-outer-bindings"),
+        pytest.param("rhs.g = o.g", "rhs.g = o.g", [0, 2, 3, 4], id="distinct-inner-bindings"),
+    ],
+)
+def test_correlated_in_subquery_conditional(spark, then_filter, else_filter, expected):
+    result = spark.sql(f"""
+        WITH rhs(g, v) AS (VALUES (1, 1), (1, CAST(NULL AS INT)), (2, 2))
+        SELECT k FROM VALUES (0, 1, 2), (1, 1, 2), (2, 1, 2), (3, 2, 1), (4, 3, 2) o(k, g, other)
+        WHERE NOT IF(o.k = 0, o.k IN (SELECT v FROM rhs WHERE {then_filter}),
+                              o.k IN (SELECT v FROM rhs WHERE {else_filter}))
+        ORDER BY k
+    """)
+    assert [row.k for row in result.collect()] == expected
