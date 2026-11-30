@@ -185,3 +185,21 @@ def test_struct_comparison_with_arrow_storage_layouts(spark, tmp_path, data_type
     frame = spark.read.format("arrow").load(str(source)).orderBy("id")
     for left, right in (expressions, expressions[::-1]):
         assert frame.selectExpr(f"{left} = {right}", f"{left} IN ({right})").collect() == [(True, True), (False, False)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Reads list views from the Sail IPC source")
+@pytest.mark.parametrize("large", [False, True])
+def test_struct_comparison_inside_arrow_list_view(spark, tmp_path, large):
+    layout = pa.large_list_view if large else pa.list_view
+    left = pa.array([[{"a": 1}], [{"a": 0}], None], type=layout(pa.struct([("a", pa.int32())])))
+    right = pa.array([[{"b": 1}], [{"b": 1}], None], type=layout(pa.struct([("b", pa.int32())])))
+    table = pa.table({"id": [0, 1, 2], "l": left, "r": right})
+    source = tmp_path / "list_views.arrow"
+    with pa.ipc.new_file(str(source), table.schema) as writer:
+        writer.write_table(table)
+    frame = spark.read.format("arrow").load(str(source)).orderBy("id")
+    assert frame.selectExpr("l = r", "r = l", "named_struct('a', l) <=> named_struct('b', r)").collect() == [
+        (True, True, True),
+        (False, False, False),
+        (None, None, True),
+    ]

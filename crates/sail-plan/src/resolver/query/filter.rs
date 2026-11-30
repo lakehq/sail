@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use datafusion_common::{DFSchema, Result, ScalarValue};
 use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, Volatility};
 use sail_common::spec;
@@ -128,10 +128,14 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
                                 },
                             ),
                         };
-                    if let Some((fallback, branches)) = fallback {
+                    if let Some((fallback, branches)) = fallback
+                        && let Some(key) = MembershipBranch::try_new(fallback)?
+                    {
                         let mut all_equal = true;
                         for (condition, value) in branches {
-                            if condition.is_volatile() || !equivalent_membership(value, fallback)? {
+                            if condition.is_volatile()
+                                || MembershipBranch::try_new(value)?.as_ref() != Some(&key)
+                            {
                                 all_equal = false;
                                 break;
                             }
@@ -179,19 +183,61 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
         .data)
 }
 
-/// A repeated subquery receives fresh column names during resolution. Compare its
-/// canonical plan, including the identity of scanned sources, before dropping a branch.
-fn equivalent_membership(left: &Expr, right: &Expr) -> Result<bool> {
-    let (Expr::InSubquery(left), Expr::InSubquery(right)) = (left, right) else {
-        return Ok(false);
-    };
-    if left.negated != right.negated || left.expr != right.expr || left.expr.is_volatile() {
-        return Ok(false);
+/// Generated column names can differ between occurrences of the same subquery.
+#[derive(PartialEq, Eq)]
+struct MembershipBranch {
+    predicate: Expr,
+    subqueries: Vec<ScalarSubqueryKey>,
+    literal_types: Vec<DataType>,
+}
+
+impl MembershipBranch {
+    fn try_new(expr: &Expr) -> Result<Option<Self>> {
+        let mut subqueries = Vec::new();
+        let mut literal_types = Vec::new();
+        let mut comparable = true;
+        let predicate = expr
+            .clone()
+            .transform_down(|expr| {
+                if expr.is_volatile_node()
+                    || matches!(
+                        &expr,
+                        Expr::Exists(_) | Expr::ScalarSubquery(_) | Expr::SetComparison(_)
+                    )
+                {
+                    comparable = false;
+                    return Ok(Transformed::new(expr, false, TreeNodeRecursion::Stop));
+                }
+                match expr {
+                    Expr::InSubquery(mut query) => {
+                        let Some(key) = ScalarSubqueryKey::try_new(&query.subquery)? else {
+                            comparable = false;
+                            return Ok(Transformed::new(
+                                Expr::InSubquery(query),
+                                false,
+                                TreeNodeRecursion::Stop,
+                            ));
+                        };
+                        subqueries.push(key);
+                        // Keep the probe and negation in the expression. Compare each
+                        // RHS separately by its canonical plan and scanned sources.
+                        query.subquery = query.subquery.with_plan(Arc::default());
+                        Ok(Transformed::yes(Expr::InSubquery(query)))
+                    }
+                    Expr::Literal(ref value, _) => {
+                        literal_types.push(value.data_type());
+                        Ok(Transformed::no(expr))
+                    }
+                    _ => Ok(Transformed::no(expr)),
+                }
+            })?
+            .data;
+        Ok((comparable && !subqueries.is_empty()).then_some(Self {
+            predicate,
+            subqueries,
+            literal_types,
+        }))
     }
-    let Some(key) = ScalarSubqueryKey::try_new(&left.subquery)? else {
-        return Ok(false);
-    };
-    Ok(ScalarSubqueryKey::try_new(&right.subquery)?.as_ref() == Some(&key))
 }
 
 fn contains_in_subquery(expr: &Expr) -> Result<bool> {

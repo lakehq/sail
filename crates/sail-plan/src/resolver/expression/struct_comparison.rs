@@ -141,6 +141,14 @@ fn aligned_type(
         (DataType::LargeList(field), reference) if let Some(other) = array_element(reference) => {
             DataType::LargeList(child(field, other)?)
         }
+        (DataType::ListView(field), reference) if let Some(other) = array_element(reference) => {
+            DataType::ListView(child(field, other)?)
+        }
+        (DataType::LargeListView(field), reference)
+            if let Some(other) = array_element(reference) =>
+        {
+            DataType::LargeListView(child(field, other)?)
+        }
         (DataType::FixedSizeList(field, size), reference)
             if let Some(other) = array_element(reference) =>
         {

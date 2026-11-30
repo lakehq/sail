@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, FixedSizeListArray, OffsetSizeTrait, StructArray, UInt64Array,
+    Array, ArrayRef, AsArray, FixedSizeListArray, GenericListViewArray, OffsetSizeTrait,
+    StructArray, UInt64Array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
-use datafusion::arrow::datatypes::{DataType, Fields};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
 use datafusion_common::{Result, ScalarValue, exec_err};
 use datafusion_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
@@ -170,6 +171,12 @@ fn rename_positionally(
             )?;
             Ok(Arc::new(renamed))
         }
+        (DataType::ListView(_), DataType::ListView(field)) => {
+            rename_list_view(arr.as_list_view::<i32>(), field, prepare_for_cast)
+        }
+        (DataType::LargeListView(_), DataType::LargeListView(field)) => {
+            rename_list_view(arr.as_list_view::<i64>(), field, prepare_for_cast)
+        }
         (DataType::FixedSizeList(_, src_size), DataType::FixedSizeList(tgt_field, tgt_size)) => {
             if src_size != tgt_size {
                 return exec_err!(
@@ -246,6 +253,21 @@ fn rename_positionally(
             exec_err!("spark_struct_rename: leaf type mismatch: {source_type} vs {target_type}")
         }
     }
+}
+
+fn rename_list_view<O: OffsetSizeTrait>(
+    array: &GenericListViewArray<O>,
+    field: &FieldRef,
+    prepare_for_cast: bool,
+) -> Result<ArrayRef> {
+    let values = rename_positionally(array.values(), field.data_type(), prepare_for_cast)?;
+    Ok(Arc::new(GenericListViewArray::try_new(
+        Arc::clone(field),
+        array.offsets().clone(),
+        array.sizes().clone(),
+        values,
+        array.nulls().cloned(),
+    )?))
 }
 
 fn has_hidden_children(arr: &ArrayRef) -> bool {
