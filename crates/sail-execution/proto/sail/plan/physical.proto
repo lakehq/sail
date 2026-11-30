@@ -93,6 +93,7 @@ message ExtendedPhysicalPlanNode {
     RangeResampleExecNode range_resample = 76;
     RangeResampleDecisionExecNode range_resample_decision = 77;
     HivePartitionWriteExecNode hive_partition_write = 78;
+    ArrowSinkExecNode arrow_sink = 79;
   }
 }
 
@@ -1073,6 +1074,15 @@ message TextSinkExecNode {
   bytes line_sep = 4;
   CompressionTypeVariant compression_type_variant = 5;
   optional PhysicalSortExprNodeCollection sort_order = 6;
+}
+
+// The input is carried by the enclosing extension node.
+message ArrowSinkExecNode {
+  bytes base_config = 1;
+  string compression = 2;
+  optional int32 compression_level = 3;
+  uint64 alignment = 4;
+  optional PhysicalSortExprNodeCollection sort_order = 5;
 }
 
 message FileDeleteExecNode {

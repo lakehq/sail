@@ -8,6 +8,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, FieldRef, Float16Type, Schema};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{Result, ScalarValue, plan_datafusion_err, plan_err};
+use datafusion::datasource::sink::DataSinkExec;
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion::logical_expr::{HigherOrderUDF, LambdaParametersProgress, ValueOrLambda};
 use datafusion::physical_expr::expressions::{LambdaExpr, LambdaVariable, Literal};
@@ -19,9 +20,11 @@ use datafusion_proto::physical_plan::{
     PhysicalProtoConverterExtension,
 };
 use datafusion_proto::protobuf::{
-    PhysicalExprNode, PhysicalExtensionExprNode, PhysicalPlanNode, physical_expr_node,
+    PhysicalExprNode, PhysicalExtensionExprNode, PhysicalExtensionNode, PhysicalPlanNode,
+    physical_expr_node, physical_plan_node,
 };
 use prost::Message;
+use sail_data_source::formats::arrow::ArrowSink;
 
 use crate::plan::r#gen::extended_physical_expr_node::ExprKind;
 use crate::plan::r#gen::{
@@ -64,6 +67,29 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         plan: &Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<PhysicalPlanNode> {
+        let arrow_sink = plan
+            .downcast_ref::<DataSinkExec>()
+            .is_some_and(|exec| exec.sink().is::<ArrowSink>());
+        if arrow_sink {
+            // DataFusion's fallback extension encoder bypasses the converter for
+            // extension inputs. These nodes consume inputs instead of embedded plans.
+            let mut node = vec![];
+            codec.try_encode(Arc::clone(plan), &mut node, self)?;
+            let inputs = plan
+                .children()
+                .into_iter()
+                .map(|child| self.execution_plan_to_proto(child, codec))
+                .collect::<Result<_>>()?;
+            return Ok(PhysicalPlanNode {
+                physical_plan_type: Some(physical_plan_node::PhysicalPlanType::Extension(
+                    PhysicalExtensionNode {
+                        node,
+                        inputs,
+                        plan_name: None,
+                    },
+                )),
+            });
+        }
         PhysicalPlanNode::try_from_physical_plan_with_converter(Arc::clone(plan), codec, self)
     }
 
