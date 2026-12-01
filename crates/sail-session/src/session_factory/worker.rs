@@ -47,6 +47,8 @@ impl SessionFactory<()> for WorkerSessionFactory {
         // worker-local are set here (see `create_job_context` in `sail-execution`).
         config.options_mut().execution.spill_compression =
             super::temporary_file_compression(self.config.runtime.temporary_files.compression);
+        // Overwritten per job in `create_job_context`, kept disabled here defensively.
+        config.options_mut().execution.enable_nlj_coordinated_fallback = false;
         let state = SessionStateBuilder::new()
             .with_config(config)
             .with_runtime_env(runtime)
