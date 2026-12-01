@@ -97,7 +97,7 @@
   {
     "module": "pyspark.sql.functions",
     "function": "from_base32",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
@@ -118,7 +118,7 @@
   {
     "module": "pyspark.sql.functions",
     "function": "jaro_winkler_similarity",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
@@ -321,7 +321,7 @@
   {
     "module": "pyspark.sql.functions",
     "function": "to_base32",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
