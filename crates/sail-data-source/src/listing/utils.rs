@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
 use datafusion::execution::cache::TableScopedPath;
 use datafusion::execution::cache::cache_manager::CachedFileList;
 use datafusion::logical_expr::{Expr, Volatility};
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::tree_node::TreeNode;
-use datafusion_common::{DataFusionError, GetExt, Result, plan_err};
+use datafusion_common::{DataFusionError, GetExt, Result, exec_err, plan_err};
 use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_session::Session;
@@ -19,6 +19,7 @@ use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use sail_cache::scope::listing_table_ref;
+use sail_common_datafusion::schema_evolution::{StructFieldIndex, StructFieldMatching};
 use sail_common_datafusion::session::config::SessionConfigService;
 
 use crate::listing::partition::{BasePathOptions, PartitionDiscovery};
@@ -70,9 +71,189 @@ pub fn try_merge_normalized(
     schemas: impl IntoIterator<Item = Schema>,
     nanoseconds: NanosecondTimestamps,
 ) -> Result<Schema> {
-    Ok(Schema::try_merge(schemas.into_iter().map(|schema| {
-        normalize_unsupported_fields(&schema, nanoseconds)
-    }))?)
+    try_merge_normalized_with_matching(schemas, nanoseconds, StructFieldMatching::Name)
+}
+
+/// Merges per-file inferred schemas with field-name matching controlled by `matching`,
+/// normalizing each schema before merging.
+///
+/// When `matching` is [`StructFieldMatching::CaseInsensitiveName`], corresponding top-level
+/// and nested struct fields across files that differ only in casing are aligned to the
+/// first-seen casing before [`Schema::try_merge`], preventing duplicate columns or struct
+/// fields in inferred multi-file schemas.
+pub fn try_merge_normalized_with_matching(
+    schemas: impl IntoIterator<Item = Schema>,
+    nanoseconds: NanosecondTimestamps,
+    matching: StructFieldMatching,
+) -> Result<Schema> {
+    let mut normalized = schemas
+        .into_iter()
+        .map(|schema| normalize_unsupported_fields(&schema, nanoseconds));
+    if matching == StructFieldMatching::Name {
+        return Ok(Schema::try_merge(normalized)?);
+    }
+    let Some(first) = normalized.next() else {
+        return Ok(Schema::empty());
+    };
+    let mut merged = Schema::try_merge([first])?;
+    for schema in normalized {
+        let schema = Schema::try_merge([schema])?;
+        let aligned = align_schema_for_merge(&merged, &schema, matching)?;
+        merged = Schema::try_merge([merged, aligned])?;
+    }
+    Ok(merged)
+}
+
+fn align_schema_for_merge(
+    base: &Schema,
+    incoming: &Schema,
+    matching: StructFieldMatching,
+) -> Result<Schema> {
+    let fields = align_struct_fields_for_merge(base.fields(), incoming.fields(), matching)?;
+    Ok(Schema::new_with_metadata(
+        fields,
+        incoming.metadata().clone(),
+    ))
+}
+
+fn align_struct_fields_for_merge(
+    base_fields: &Fields,
+    incoming_fields: &Fields,
+    matching: StructFieldMatching,
+) -> Result<Fields> {
+    if incoming_fields.is_empty() {
+        return Ok(Fields::empty());
+    }
+    let index = StructFieldIndex::new(base_fields, matching);
+    let mut matched_base = vec![false; base_fields.len()];
+    let mut aligned = Vec::with_capacity(incoming_fields.len());
+    for field in incoming_fields {
+        if let Some((base_idx, base_field)) = index.find_matching_field(field)? {
+            if matched_base[base_idx] {
+                return exec_err!("Multiple physical fields match '{}'", base_field.name());
+            }
+            matched_base[base_idx] = true;
+            let aligned_type =
+                align_data_type_for_merge(base_field.data_type(), field.data_type(), matching)?;
+            aligned.push(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_name(base_field.name().clone())
+                    .with_data_type(aligned_type),
+            ));
+        } else {
+            aligned.push(Arc::clone(field));
+        }
+    }
+    Ok(aligned.into())
+}
+
+fn align_child_field_for_merge(
+    base_field: &Arc<Field>,
+    incoming_field: &Arc<Field>,
+    matching: StructFieldMatching,
+) -> Result<Arc<Field>> {
+    let aligned_type =
+        align_data_type_for_merge(base_field.data_type(), incoming_field.data_type(), matching)?;
+    if &aligned_type == incoming_field.data_type() {
+        Ok(Arc::clone(incoming_field))
+    } else {
+        Ok(Arc::new(
+            incoming_field.as_ref().clone().with_data_type(aligned_type),
+        ))
+    }
+}
+
+fn align_data_type_for_merge(
+    base: &DataType,
+    incoming: &DataType,
+    matching: StructFieldMatching,
+) -> Result<DataType> {
+    Ok(match (base, incoming) {
+        (DataType::Struct(base_fields), DataType::Struct(incoming_fields)) => DataType::Struct(
+            align_struct_fields_for_merge(base_fields, incoming_fields, matching)?,
+        ),
+        (DataType::List(base_elem), DataType::List(incoming_elem)) => DataType::List(
+            align_child_field_for_merge(base_elem, incoming_elem, matching)?,
+        ),
+        (DataType::LargeList(base_elem), DataType::LargeList(incoming_elem)) => {
+            DataType::LargeList(align_child_field_for_merge(
+                base_elem,
+                incoming_elem,
+                matching,
+            )?)
+        }
+        (
+            DataType::FixedSizeList(base_elem, base_len),
+            DataType::FixedSizeList(incoming_elem, incoming_len),
+        ) if base_len == incoming_len => DataType::FixedSizeList(
+            align_child_field_for_merge(base_elem, incoming_elem, matching)?,
+            *incoming_len,
+        ),
+        (DataType::ListView(base_elem), DataType::ListView(incoming_elem)) => DataType::ListView(
+            align_child_field_for_merge(base_elem, incoming_elem, matching)?,
+        ),
+        (DataType::LargeListView(base_elem), DataType::LargeListView(incoming_elem)) => {
+            DataType::LargeListView(align_child_field_for_merge(
+                base_elem,
+                incoming_elem,
+                matching,
+            )?)
+        }
+        (DataType::Map(base_entries, _), DataType::Map(incoming_entries, sorted)) => {
+            let aligned_entries = match (base_entries.data_type(), incoming_entries.data_type()) {
+                (DataType::Struct(base_kv), DataType::Struct(incoming_kv))
+                    if base_kv.len() == incoming_kv.len() =>
+                {
+                    let kv = base_kv
+                        .iter()
+                        .zip(incoming_kv.iter())
+                        .map(|(b, i)| align_child_field_for_merge(b, i, matching))
+                        .collect::<Result<Fields>>()?;
+                    Arc::new(
+                        incoming_entries
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(kv)),
+                    )
+                }
+                _ => Arc::clone(incoming_entries),
+            };
+            DataType::Map(aligned_entries, *sorted)
+        }
+        (DataType::Dictionary(_, base_val), DataType::Dictionary(incoming_key, incoming_val)) => {
+            DataType::Dictionary(
+                incoming_key.clone(),
+                Box::new(align_data_type_for_merge(base_val, incoming_val, matching)?),
+            )
+        }
+        (
+            DataType::RunEndEncoded(_, base_val),
+            DataType::RunEndEncoded(incoming_ends, incoming_val),
+        ) => DataType::RunEndEncoded(
+            Arc::clone(incoming_ends),
+            align_child_field_for_merge(base_val, incoming_val, matching)?,
+        ),
+        (
+            DataType::Union(base_fields, base_mode),
+            DataType::Union(incoming_fields, incoming_mode),
+        ) if base_mode == incoming_mode => {
+            let mut aligned = Vec::with_capacity(incoming_fields.len());
+            for (tid, incoming_field) in incoming_fields.iter() {
+                if let Some((_, base_field)) = base_fields.iter().find(|(id, _)| *id == tid) {
+                    aligned.push((
+                        tid,
+                        align_child_field_for_merge(base_field, incoming_field, matching)?,
+                    ));
+                } else {
+                    aligned.push((tid, Arc::clone(incoming_field)));
+                }
+            }
+            DataType::Union(aligned.into_iter().collect(), *incoming_mode)
+        }
+        _ => incoming.clone(),
+    })
 }
 
 fn normalize_unsupported_fields(schema: &Schema, nanoseconds: NanosecondTimestamps) -> Schema {
@@ -574,6 +755,7 @@ mod tests {
     use object_store::PutPayload;
     use object_store::memory::InMemory;
     use sail_cache::scope::scoped_listing_url;
+    use sail_common_datafusion::schema_evolution::find_matching_struct_field;
 
     use super::*;
 
@@ -792,6 +974,461 @@ mod tests {
         )
         .unwrap();
         assert_eq!(merged.field(0).data_type(), &us);
+    }
+
+    #[test]
+    fn test_try_merge_normalized_with_matching_case_insensitive() {
+        let s1 = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
+                true,
+            ),
+            Field::new(
+                "arr",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(vec![Field::new("p", DataType::Int32, true)].into()),
+                    true,
+                ))),
+                true,
+            ),
+        ]);
+        let s2 = Schema::new(vec![
+            Field::new("A", DataType::Int32, true),
+            Field::new(
+                "S",
+                DataType::Struct(
+                    vec![
+                        Field::new("X", DataType::Int32, true),
+                        Field::new("y", DataType::Utf8, true),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+            Field::new(
+                "ARR",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(vec![Field::new("P", DataType::Int32, true)].into()),
+                    true,
+                ))),
+                true,
+            ),
+        ]);
+
+        // Case-insensitive merge aligns top-level and nested struct field names.
+        let merged = try_merge_normalized_with_matching(
+            [s1.clone(), s2.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(merged.fields().len(), 3);
+        assert_eq!(merged.field(0).name(), "a");
+        assert_eq!(merged.field(1).name(), "s");
+        assert!(matches!(
+            merged.field(1).data_type(),
+            DataType::Struct(fields)
+                if fields.len() == 2 && fields[0].name() == "x" && fields[1].name() == "y"
+        ));
+        assert!(matches!(
+            merged.field(2).data_type(),
+            DataType::List(elem)
+                if matches!(
+                    elem.data_type(),
+                    DataType::Struct(fields) if fields.len() == 1 && fields[0].name() == "p"
+                )
+        ));
+
+        // Case-sensitive merge keeps distinct casings as separate fields.
+        let merged_cs = try_merge_normalized_with_matching(
+            [s1.clone(), s2],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::Name,
+        )
+        .unwrap();
+        assert_eq!(merged_cs.fields().len(), 6);
+
+        // Single-file duplicate casing collides cleanly under CaseInsensitiveName.
+        let dup = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+        ]);
+        assert!(
+            try_merge_normalized_with_matching(
+                [s1, dup],
+                NanosecondTimestamps::Report,
+                StructFieldMatching::CaseInsensitiveName,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_try_merge_normalized_with_matching_edge_cases() {
+        // 0 schemas -> empty schema.
+        let empty = try_merge_normalized_with_matching(
+            [],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert!(empty.fields().is_empty());
+
+        // 1 schema with exact duplicate identical-type columns deduplicates identically to Name.
+        let dup_same = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let merged_ci = try_merge_normalized_with_matching(
+            [dup_same.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let merged_cs = try_merge_normalized_with_matching(
+            [dup_same.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::Name,
+        )
+        .unwrap();
+        assert_eq!(merged_ci, merged_cs);
+        assert_eq!(merged_ci.fields().len(), 2);
+        assert_eq!(merged_ci.field(0).name(), "a");
+        assert!(merged_ci.field(0).is_nullable());
+        assert_eq!(merged_ci.field(1).name(), "b");
+
+        // 1 schema with exact duplicate conflicting-type columns fails cleanly with schema merge error.
+        let dup_conflict = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let err = try_merge_normalized_with_matching(
+            [dup_conflict],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Fail to merge schema field 'a'"),
+            "unexpected error: {err}"
+        );
+
+        // 1 schema with mixed-case collision preserves both fields (no exact duplicate) so
+        // unrelated column projections succeed while projecting 'a' fails cleanly at scan time.
+        let mixed_case = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let merged_mixed = try_merge_normalized_with_matching(
+            [mixed_case.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(merged_mixed.fields().len(), 3);
+
+        // 2 schemas: [a, a, b] + [A, B] and reversed [A, B] + [a, a, b] both merge cleanly.
+        let clean_upper = Schema::new(vec![
+            Field::new("A", DataType::Int32, true),
+            Field::new("B", DataType::Int32, true),
+        ]);
+        let merged_ab = try_merge_normalized_with_matching(
+            [dup_same.clone(), clean_upper.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(merged_ab.fields().len(), 2);
+        assert_eq!(merged_ab.field(0).name(), "a");
+        assert_eq!(merged_ab.field(1).name(), "b");
+
+        let merged_ba = try_merge_normalized_with_matching(
+            [clean_upper.clone(), dup_same],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(merged_ba.fields().len(), 2);
+        assert_eq!(merged_ba.field(0).name(), "A");
+        assert_eq!(merged_ba.field(1).name(), "B");
+
+        // 2 schemas with mixed-case collision in first file fails cleanly with multiple-match error.
+        let err_mixed_2 = try_merge_normalized_with_matching(
+            [mixed_case, clean_upper],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_mixed_2
+                .to_string()
+                .contains("Multiple physical fields match"),
+            "unexpected error: {err_mixed_2}"
+        );
+
+        // Nested structs: duplicate/mixed-case fields inside a struct collide cleanly across files.
+        let nested_mixed = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("x", DataType::Int32, true),
+                    Field::new("X", DataType::Int32, true),
+                ]
+                .into(),
+            ),
+            true,
+        )]);
+        let nested_clean = Schema::new(vec![Field::new(
+            "S",
+            DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
+            true,
+        )]);
+        let err_nested_1 = try_merge_normalized_with_matching(
+            [nested_mixed.clone(), nested_clean.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_nested_1
+                .to_string()
+                .contains("Multiple physical fields match"),
+            "unexpected error: {err_nested_1}"
+        );
+        let err_nested_2 = try_merge_normalized_with_matching(
+            [nested_clean.clone(), nested_mixed],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_nested_2
+                .to_string()
+                .contains("Multiple physical fields match"),
+            "unexpected error: {err_nested_2}"
+        );
+
+        let nested_dup_exact = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("x", DataType::Int32, true),
+                    Field::new("x", DataType::Int32, true),
+                ]
+                .into(),
+            ),
+            true,
+        )]);
+        let err_nested_dup = try_merge_normalized_with_matching(
+            [nested_dup_exact, nested_clean],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_nested_dup
+                .to_string()
+                .contains("Multiple physical fields match"),
+            "unexpected error: {err_nested_dup}"
+        );
+    }
+
+    #[test]
+    fn test_align_struct_fields_for_merge_ambiguity_and_unmatched() {
+        // Duplicate normalized key in base_fields: when matched by incoming, error matches
+        // `find_matching_struct_field` verbatim (reporting the incoming field's name).
+        let base_dup: Fields = vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]
+        .into();
+        let incoming_match: Fields = vec![Field::new("A", DataType::Int32, true)].into();
+        let expected_err = find_matching_struct_field(
+            &base_dup,
+            &incoming_match[0],
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        let actual_err = align_struct_fields_for_merge(
+            &base_dup,
+            &incoming_match,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert_eq!(actual_err.to_string(), expected_err.to_string());
+        assert!(
+            actual_err
+                .to_string()
+                .contains("Multiple physical fields match 'A'"),
+            "unexpected error: {actual_err}"
+        );
+
+        // Duplicate normalized key in base_fields that NO incoming field matches produces no
+        // spurious error, matching `find_matching_struct_field`.
+        let incoming_unmatched: Fields = vec![
+            Field::new("B", DataType::Int32, true),
+            Field::new("c", DataType::Utf8, true),
+        ]
+        .into();
+        let aligned = align_struct_fields_for_merge(
+            &base_dup,
+            &incoming_unmatched,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(aligned.len(), 2);
+        assert_eq!(aligned[0].name(), "b");
+        assert_eq!(aligned[1].name(), "c");
+
+        let merged_unmatched = try_merge_normalized_with_matching(
+            [
+                Schema::new(base_dup.clone()),
+                Schema::new(incoming_unmatched),
+            ],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let merged_names: Vec<&str> = merged_unmatched
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(merged_names, vec!["a", "A", "b", "c"]);
+
+        // Duplicate normalized key in incoming_fields matching the same base field reports
+        // the base field's name.
+        let base_single: Fields = vec![Field::new("Col", DataType::Int32, true)].into();
+        let incoming_dup: Fields = vec![
+            Field::new("col", DataType::Int32, true),
+            Field::new("COL", DataType::Int32, true),
+        ]
+        .into();
+        let err_incoming = align_struct_fields_for_merge(
+            &base_single,
+            &incoming_dup,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_incoming
+                .to_string()
+                .contains("Multiple physical fields match 'Col'"),
+            "unexpected error: {err_incoming}"
+        );
+
+        // Empty incoming_fields returns empty without failing on base duplicates.
+        let empty = align_struct_fields_for_merge(
+            &base_dup,
+            &Fields::empty(),
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+
+        // Non-CaseInsensitiveName fallback matches exact names only.
+        let aligned_name =
+            align_struct_fields_for_merge(&base_single, &incoming_dup, StructFieldMatching::Name)
+                .unwrap();
+        assert_eq!(aligned_name.len(), 2);
+        assert_eq!(aligned_name[0].name(), "col");
+        assert_eq!(aligned_name[1].name(), "COL");
+    }
+
+    #[test]
+    fn test_try_merge_normalized_with_matching_unicode_case_insensitive() {
+        // Unicode casing uses `str::to_lowercase()`, matching `find_matching_struct_field`.
+        let s1 = Schema::new(vec![
+            Field::new("Ä", DataType::Int32, true),
+            Field::new("Ω", DataType::Int32, true),
+            Field::new("Σ", DataType::Int32, true),
+            Field::new("ß", DataType::Int32, true),
+            Field::new("İ", DataType::Int32, true),
+        ]);
+        let s2 = Schema::new(vec![
+            Field::new("ä", DataType::Int32, true),
+            Field::new("ω", DataType::Int32, true),
+            Field::new("σ", DataType::Int32, true),
+            Field::new("SS", DataType::Int32, true),
+            Field::new("i", DataType::Int32, true),
+        ]);
+        let merged = try_merge_normalized_with_matching(
+            [s1, s2],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let names: Vec<&str> = merged.fields().iter().map(|f| f.name().as_str()).collect();
+        // Ä/ä, Ω/ω, Σ/σ fold together; ß != ss and İ ("i\u{307}") != i stay distinct.
+        assert_eq!(names, vec!["Ä", "Ω", "Σ", "ß", "İ", "SS", "i"]);
+
+        // Duplicate Unicode keys in base behave identically when matched vs unmatched.
+        let base_unicode_dup = Schema::new(vec![
+            Field::new("Ä", DataType::Int32, true),
+            Field::new("ä", DataType::Int32, true),
+            Field::new("Ω", DataType::Int32, true),
+        ]);
+        let unmatched = Schema::new(vec![Field::new("ω", DataType::Int32, true)]);
+        let merged_ok = try_merge_normalized_with_matching(
+            [base_unicode_dup.clone(), unmatched],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let ok_names: Vec<&str> = merged_ok
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(ok_names, vec!["Ä", "ä", "Ω"]);
+
+        let matched = Schema::new(vec![Field::new("ä", DataType::Int32, true)]);
+        let err = try_merge_normalized_with_matching(
+            [base_unicode_dup, matched],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Multiple physical fields match 'ä'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_try_merge_normalized_with_matching_wide_schema() {
+        const NUM_COLS: usize = 2_000;
+        let base_fields: Vec<Field> = (0..NUM_COLS)
+            .map(|i| Field::new(format!("col_{i}"), DataType::Int32, true))
+            .collect();
+        // Second file lists all columns in reverse order with uppercase names plus one new column.
+        let mut incoming_fields: Vec<Field> = (0..NUM_COLS)
+            .rev()
+            .map(|i| Field::new(format!("COL_{i}"), DataType::Int32, true))
+            .collect();
+        incoming_fields.push(Field::new("extra_col", DataType::Utf8, true));
+
+        let merged = try_merge_normalized_with_matching(
+            [Schema::new(base_fields), Schema::new(incoming_fields)],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+
+        assert_eq!(merged.fields().len(), NUM_COLS + 1);
+        for i in 0..NUM_COLS {
+            assert_eq!(merged.field(i).name(), &format!("col_{i}"));
+        }
+        assert_eq!(merged.field(NUM_COLS).name(), "extra_col");
     }
 
     #[tokio::test]

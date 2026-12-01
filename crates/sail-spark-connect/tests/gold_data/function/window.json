@@ -374,7 +374,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown window function: counter_diff"
+        "failure": "not implemented: window function: counter_diff"
       }
     },
     {
@@ -424,7 +424,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown window function: counter_diff"
+        "failure": "not implemented: window function: counter_diff"
       }
     }
   ]

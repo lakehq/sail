@@ -21,8 +21,8 @@ use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, ParquetFileReaderFactory,
 };
 use datafusion::datasource::physical_plan::{
-    ArrowSource, AvroSource, FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig,
-    FileSource, JsonSource, ParquetSource,
+    FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig, FileSource, JsonSource,
+    ParquetSource,
 };
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::{DataSource, DataSourceExec};
@@ -115,11 +115,14 @@ use sail_common_datafusion::input_file::{
 };
 use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
+use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionCastMode, SchemaEvolutionDefaultExpr,
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
 };
 use sail_common_datafusion::udf::StreamUDF;
+use sail_data_source::formats::arrow::ArrowSource;
+use sail_data_source::formats::avro::AvroSource;
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
 use sail_data_source::formats::csv::CsvSource;
@@ -149,9 +152,11 @@ use sail_delta_lake::spec::{
 };
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
 use sail_function::aggregate::array_agg::ArrayAgg;
+use sail_function::aggregate::bit_and_or_xor::{BitwiseOperation, BitwiseOperationType};
 use sail_function::aggregate::bitmap_and_agg::BitmapAndAgg;
 use sail_function::aggregate::bitmap_construct_agg::BitmapConstructAgg;
 use sail_function::aggregate::bitmap_or_agg::BitmapOrAgg;
+use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::first_last::{FirstValue, LastValue};
 use sail_function::aggregate::grouping_id::GroupingId;
@@ -779,9 +784,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     } else {
                         Arc::new(cached_reader)
                     };
-                let mut source = ParquetSource::new(table_schema)
-                    .with_parquet_file_reader_factory(reader_factory)
-                    .with_table_parquet_options(options);
+                let mut source = with_parquet_options(ParquetSource::new(table_schema), options)
+                    .with_parquet_file_reader_factory(reader_factory);
                 if let Some(predicate) = predicate {
                     source = source.with_predicate(predicate);
                 }
@@ -815,14 +819,21 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 Ok(Arc::new(scan))
             }
-            NodeKind::Arrow(r#gen::ArrowExecNode { base_config }) => {
+            NodeKind::Arrow(r#gen::ArrowExecNode {
+                base_config,
+                struct_field_matching,
+            }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let field_matching = Self::try_decode_struct_field_matching(struct_field_matching)?;
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(ArrowSource::new_file_source(table_schema)),
+                    Arc::new(
+                        ArrowSource::new_file_source(table_schema)
+                            .with_field_matching(field_matching),
+                    ),
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
@@ -886,14 +897,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
-            NodeKind::Avro(r#gen::AvroExecNode { base_config }) => {
+            NodeKind::Avro(r#gen::AvroExecNode {
+                base_config,
+                struct_field_matching,
+            }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let field_matching = Self::try_decode_struct_field_matching(struct_field_matching)?;
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(AvroSource::new(table_schema)),
+                    Arc::new(AvroSource::new(table_schema).with_field_matching(field_matching)),
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
@@ -2927,13 +2942,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         base_config,
                         file_compression_type,
                     })
-                } else if file_source.is::<ArrowSource>() {
+                } else if let Some(arrow_source) = file_source.downcast_ref::<ArrowSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
                         proto_converter,
                     )?)?;
-                    NodeKind::Arrow(r#gen::ArrowExecNode { base_config })
+                    let struct_field_matching =
+                        Self::try_encode_struct_field_matching(arrow_source.field_matching());
+                    NodeKind::Arrow(r#gen::ArrowExecNode {
+                        base_config,
+                        struct_field_matching,
+                    })
                 } else if file_source.is::<IcebergImportedFileSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
@@ -2944,13 +2964,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         base_config,
                         format: "avro".into(),
                     })
-                } else if file_source.is::<AvroSource>() {
+                } else if let Some(avro_source) = file_source.downcast_ref::<AvroSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
                         proto_converter,
                     )?)?;
-                    NodeKind::Avro(r#gen::AvroExecNode { base_config })
+                    let struct_field_matching =
+                        Self::try_encode_struct_field_matching(avro_source.field_matching());
+                    NodeKind::Avro(r#gen::AvroExecNode {
+                        base_config,
+                        struct_field_matching,
+                    })
                 } else {
                     return plan_err!("unsupported data source node: {data_source:?}");
                 }
@@ -5040,11 +5065,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         let ExtendedAggregateUdf { udaf_kind } = udaf;
         match udaf_kind {
             Some(UdafKind::Standard(r#gen::StandardUdaf {})) => match name {
+                "bit_and" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
+                    BitwiseOperationType::And,
+                )))),
+                "bit_or" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
+                    BitwiseOperationType::Or,
+                )))),
+                "bit_xor" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
+                    BitwiseOperationType::Xor,
+                )))),
                 "bitmap_and_agg" => Ok(Arc::new(AggregateUDF::from(BitmapAndAgg::new()))),
                 "bitmap_construct_agg" => {
                     Ok(Arc::new(AggregateUDF::from(BitmapConstructAgg::new())))
                 }
                 "bitmap_or_agg" => Ok(Arc::new(AggregateUDF::from(BitmapOrAgg::new()))),
+                "bool_and" => Ok(Arc::new(AggregateUDF::from(BoolAnd::new()))),
+                "bool_or" => Ok(Arc::new(AggregateUDF::from(BoolOr::new()))),
                 "count_min_sketch" => Ok(Arc::new(AggregateUDF::from(CountMinSketch::new()))),
                 "grouping_id" => Ok(Arc::new(AggregateUDF::from(GroupingId::new()))),
                 "histogram_numeric" => Ok(Arc::new(AggregateUDF::from(HistogramNumeric::new()))),
@@ -5225,9 +5261,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
         let udaf_kind = if node.inner().is::<Max>()
             || node.inner().is::<Min>()
+            || node.inner().is::<BitwiseOperation>()
             || node.inner().is::<BitmapAndAgg>()
             || node.inner().is::<BitmapConstructAgg>()
             || node.inner().is::<BitmapOrAgg>()
+            || node.inner().is::<BoolAnd>()
+            || node.inner().is::<BoolOr>()
             || node.inner().is::<CountMinSketch>()
             || node.inner().is::<GroupingId>()
             || node.inner().is::<HistogramNumeric>()
@@ -7225,6 +7264,21 @@ mod tests {
         let decoded = round_trip_udaf(AggregateUDF::from(Min::new()))?;
         assert!(decoded.inner().is::<Min>());
         assert_eq!(decoded.name(), "min");
+        for (operation, name) in [
+            (BitwiseOperationType::And, "bit_and"),
+            (BitwiseOperationType::Or, "bit_or"),
+            (BitwiseOperationType::Xor, "bit_xor"),
+        ] {
+            let decoded = round_trip_udaf(AggregateUDF::from(BitwiseOperation::new(operation)))?;
+            assert!(decoded.inner().is::<BitwiseOperation>());
+            assert_eq!(decoded.name(), name);
+        }
+        let decoded = round_trip_udaf(AggregateUDF::from(BoolAnd::new()))?;
+        assert!(decoded.inner().is::<BoolAnd>());
+        assert_eq!(decoded.name(), "bool_and");
+        let decoded = round_trip_udaf(AggregateUDF::from(BoolOr::new()))?;
+        assert!(decoded.inner().is::<BoolOr>());
+        assert_eq!(decoded.name(), "bool_or");
         for is_input_pre_ordered in [false, true] {
             let decoded = round_trip_udaf(AggregateUDF::from(ArrayAgg::new(is_input_pre_ordered)))?;
             let array_agg = decoded
@@ -8603,6 +8657,64 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_plan_round_trip_preserves_arrow_and_avro_struct_field_matching() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let codec = RemoteExecutionCodec;
+
+        for matching in [
+            StructFieldMatching::Name,
+            StructFieldMatching::CaseInsensitiveName,
+        ] {
+            let arrow_source = Arc::new(
+                ArrowSource::new_file_source(Arc::clone(&schema)).with_field_matching(matching),
+            );
+            let arrow_scan = FileScanConfigBuilder::new(
+                datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+                arrow_source,
+            )
+            .build();
+            let arrow_plan = DataSourceExec::from_data_source(arrow_scan) as Arc<dyn ExecutionPlan>;
+            let arrow_bytes = crate::proto::encode_remote_physical_plan(&codec, arrow_plan)?;
+            let decoded_arrow = crate::proto::decode_remote_physical_plan(
+                &TaskContext::default(),
+                &codec,
+                &arrow_bytes,
+            )?;
+            let decoded_arrow = decoded_arrow
+                .downcast_ref::<DataSourceExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data source"))?;
+            let (_, decoded_arrow_source) = decoded_arrow
+                .downcast_to_file_source::<ArrowSource>()
+                .ok_or_else(|| plan_datafusion_err!("decoded file source is not Sail Arrow"))?;
+            assert_eq!(decoded_arrow_source.field_matching(), matching);
+
+            let avro_source =
+                Arc::new(AvroSource::new(Arc::clone(&schema)).with_field_matching(matching));
+            let avro_scan = FileScanConfigBuilder::new(
+                datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+                avro_source,
+            )
+            .build();
+            let avro_plan = DataSourceExec::from_data_source(avro_scan) as Arc<dyn ExecutionPlan>;
+            let avro_bytes = crate::proto::encode_remote_physical_plan(&codec, avro_plan)?;
+            let decoded_avro = crate::proto::decode_remote_physical_plan(
+                &TaskContext::default(),
+                &codec,
+                &avro_bytes,
+            )?;
+            let decoded_avro = decoded_avro
+                .downcast_ref::<DataSourceExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data source"))?;
+            let (_, decoded_avro_source) = decoded_avro
+                .downcast_to_file_source::<AvroSource>()
+                .ok_or_else(|| plan_datafusion_err!("decoded file source is not Sail Avro"))?;
+            assert_eq!(decoded_avro_source.field_matching(), matching);
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn test_remote_plan_round_trip_preserves_task_local_dynamic_filter_state() -> Result<()> {
         use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
         use datafusion::physical_plan::filter::FilterExec;
@@ -8700,6 +8812,52 @@ mod tests {
         assert_eq!(
             decoded.evaluate(&batch)?.into_array(2)?.to_data(),
             expression.evaluate(&batch)?.into_array(2)?.to_data()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_parquet_source_preserves_metadata_size_hint() -> Result<()> {
+        let table_schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )]));
+        let mut options = TableParquetOptions::default();
+        options.global.metadata_size_hint = Some(12345);
+        let source = with_parquet_options(ParquetSource::new(table_schema), options);
+        let file_scan = FileScanConfigBuilder::new(
+            datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+            Arc::new(source),
+        )
+        .build();
+        let plan = DataSourceExec::from_data_source(file_scan) as Arc<dyn ExecutionPlan>;
+        let codec = RemoteExecutionCodec;
+
+        let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
+        let decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<DataSourceExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data source"))?;
+        let (_, parquet_source) = decoded
+            .downcast_to_file_source::<ParquetSource>()
+            .ok_or_else(|| plan_datafusion_err!("decoded file source is not Parquet"))?;
+
+        assert_eq!(
+            parquet_source
+                .table_parquet_options()
+                .global
+                .metadata_size_hint,
+            Some(12345)
+        );
+        // The source field is private, so compare against the same source with the hint applied.
+        assert_eq!(
+            format!("{parquet_source:?}"),
+            format!(
+                "{:?}",
+                parquet_source.clone().with_metadata_size_hint(12345)
+            )
         );
         Ok(())
     }

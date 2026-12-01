@@ -28,6 +28,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use object_store::ObjectMeta;
 use sail_cache::scope::scoped_file_metadata_cache;
+use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
     StructFieldMatching,
@@ -675,7 +676,9 @@ impl IcebergScan {
             .map(|field| {
                 let index = schema.index_of(field.name())?;
                 let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-                let column = if schema.field(index).data_type() == field.data_type() {
+                let column = if schema.field(index).data_type() == field.data_type()
+                    && schema.field(index).is_nullable() == field.is_nullable()
+                {
                     column
                 } else {
                     Arc::new(SchemaEvolutionCastColumnExpr::new_with_matching(
@@ -715,7 +718,7 @@ impl IcebergScan {
         let parquet_options = crate::datasource::parquet::parquet_options(
             &self.arrow_schema,
             nan_free,
-            session.config().options().execution.parquet.clone(),
+            session.config_options().execution.parquet.clone(),
         );
         let schema = TableSchema::builder(self.arrow_schema.clone());
         let schema = if self.file_column_name.is_some() {
@@ -724,8 +727,7 @@ impl IcebergScan {
             schema
         };
         Arc::new(
-            ParquetSource::new(schema.build())
-                .with_table_parquet_options(parquet_options)
+            with_parquet_options(ParquetSource::new(schema.build()), parquet_options)
                 .with_parquet_file_reader_factory(reader_factory),
         )
     }
@@ -739,7 +741,7 @@ impl IcebergScan {
         let parquet_options = crate::datasource::parquet::parquet_options(
             &self.arrow_schema,
             false,
-            session.config().options().execution.parquet.clone(),
+            session.config_options().execution.parquet.clone(),
         );
         let table_schema = TableSchema::builder(self.arrow_schema.clone())
             .with_table_partition_cols(vec![
@@ -758,8 +760,7 @@ impl IcebergScan {
             .with_virtual_columns(vec![parquet_row_position_field(&self.output_schema)])
             .build();
         Arc::new(
-            ParquetSource::new(table_schema)
-                .with_table_parquet_options(parquet_options)
+            with_parquet_options(ParquetSource::new(table_schema), parquet_options)
                 .with_parquet_file_reader_factory(reader_factory),
         )
     }

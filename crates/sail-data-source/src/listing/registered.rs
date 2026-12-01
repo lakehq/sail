@@ -13,7 +13,9 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
-use crate::listing::source::reconcile_schema_names_case_insensitive;
+use crate::listing::source::{
+    nullable_listing_table_schema, reconcile_schema_names_case_insensitive,
+};
 use crate::listing::table::{
     ListingTableSource, RegisteredReadOptions, listing_filter_pushdown, partition_column_names,
 };
@@ -40,9 +42,7 @@ impl RegisteredTableSource {
             .ok_or_else(|| internal_datafusion_err!("missing catalog schema"))?;
         let (fields, file_schema) =
             get_partition_columns_and_file_schema(catalog_schema, info.partition_by.clone())?;
-        let schema = TableSchema::builder(Arc::new(file_schema))
-            .with_table_partition_cols(fields)
-            .build();
+        let schema = nullable_listing_table_schema(&file_schema, fields);
         Ok(Self {
             schema,
             format,
@@ -138,8 +138,8 @@ pub(super) async fn prepare_registered_scan(
     options: RegisteredReadOptions,
 ) -> Result<ListingTableSource> {
     let mut config = source.config().clone();
-    // Parquet uses the catalog schema and resolves physical field names for each file.
-    if config.table_paths.is_empty() || options.format == "parquet" {
+    // Parquet, Arrow, and Avro use the catalog schema and resolve physical field names per file.
+    if config.table_paths.is_empty() || matches!(options.format, "parquet" | "arrow" | "avro") {
         return ListingTableSource::try_new(config);
     }
 
@@ -180,4 +180,61 @@ pub(super) async fn prepare_registered_scan(
             .build();
     }
     ListingTableSource::try_new(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::{DataType, Field};
+    use datafusion::prelude::SessionContext;
+    use datafusion_expr::col;
+
+    use super::*;
+
+    #[test]
+    fn registered_table_source_widens_schema_and_prunes_null_partitions() -> Result<()> {
+        let catalog_schema = Schema::new(vec![
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, false)].into()),
+                false,
+            ),
+            Field::new("p", DataType::Int32, false),
+        ]);
+        let info = SourceInfo {
+            paths: vec![],
+            lakehouse_table: None,
+            schema: Some(catalog_schema),
+            constraints: Constraints::default(),
+            partition_by: vec!["p".to_string()],
+            bucket_by: None,
+            sort_order: vec![],
+            options: vec![],
+            read_case_sensitive: false,
+        };
+        let partitions = vec![
+            RegisteredPartition {
+                values: vec![ScalarValue::Int32(Some(1))],
+                location: Some("file:///tmp/p=1".to_string()),
+            },
+            RegisteredPartition {
+                values: vec![ScalarValue::Int32(None)],
+                location: Some("file:///tmp/p=__HIVE_DEFAULT_PARTITION__".to_string()),
+            },
+        ];
+
+        let source = RegisteredTableSource::try_new("parquet".to_string(), info, partitions)?;
+        let schema = source.schema();
+        assert!(schema.field_with_name("s")?.is_nullable());
+        let DataType::Struct(children) = schema.field_with_name("s")?.data_type() else {
+            unreachable!()
+        };
+        assert!(children[0].is_nullable());
+        assert!(schema.field_with_name("p")?.is_nullable());
+
+        let ctx = SessionContext::new();
+        let kept = source.prune_partitions(&ctx.state(), &[col("p").is_null()])?;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].values, vec![ScalarValue::Int32(None)]);
+        Ok(())
+    }
 }

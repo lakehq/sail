@@ -4,11 +4,13 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 
-use datafusion::common::{Result, exec_err, not_impl_err};
+use datafusion::common::{Result, exec_err};
 use futures::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 
-use crate::io::{StoreContext, load_manifest, load_manifest_list_with_version};
+use crate::io::{
+    ManifestReadBudget, StoreContext, load_manifest, load_snapshot_manifest_list_with_budget,
+};
 use crate::spec::{
     DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestEntry, ManifestFile,
     ManifestStatus, TableMetadata,
@@ -56,6 +58,21 @@ pub(crate) async fn scan_manifests(
     metadata: &TableMetadata,
     scope: &ManifestScope,
 ) -> Result<Vec<ManifestFile>> {
+    scan_manifests_with_budget(
+        store,
+        metadata,
+        scope,
+        &mut ManifestReadBudget::new(u64::MAX, usize::MAX),
+    )
+    .await
+}
+
+pub(crate) async fn scan_manifests_with_budget(
+    store: &StoreContext,
+    metadata: &TableMetadata,
+    scope: &ManifestScope,
+    input: &mut ManifestReadBudget,
+) -> Result<Vec<ManifestFile>> {
     let snapshots = match scope.snapshots {
         SnapshotScope::Current => metadata.current_snapshot().into_iter().collect::<Vec<_>>(),
         SnapshotScope::All => metadata.snapshots.iter().collect(),
@@ -63,23 +80,15 @@ pub(crate) async fn scan_manifests(
     let mut paths = HashSet::new();
     let mut manifests = vec![];
     for snapshot in snapshots {
-        if snapshot.manifest_list().is_empty() {
-            return not_impl_err!("Iceberg metadata scans require a snapshot manifest list");
-        }
-        let list = load_manifest_list_with_version(
-            store,
-            snapshot.manifest_list(),
-            metadata.format_version,
-        )
-        .await?;
-        for manifest in list.entries() {
+        let list = load_snapshot_manifest_list_with_budget(store, snapshot, input).await?;
+        for manifest in list.into_entries() {
             if scope
                 .content
                 .as_ref()
                 .is_none_or(|content| &manifest.content == content)
                 && paths.insert(manifest.manifest_path.clone())
             {
-                manifests.push(manifest.clone());
+                manifests.push(manifest);
             }
         }
     }
@@ -109,40 +118,50 @@ pub(crate) fn inherit_manifest_entries(
 ) -> Result<()> {
     let mut next_row_id = descriptor.first_row_id;
     for entry in entries {
+        inherit_manifest_entry(descriptor, version, &mut next_row_id, entry)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn inherit_manifest_entry(
+    descriptor: &ManifestFile,
+    version: FormatVersion,
+    next_row_id: &mut Option<i64>,
+    entry: &mut ManifestEntry,
+) -> Result<()> {
+    entry
+        .snapshot_id
+        .get_or_insert(descriptor.added_snapshot_id);
+    if version == FormatVersion::V1 {
+        entry.sequence_number.get_or_insert(0);
+        entry.file_sequence_number.get_or_insert(0);
+    } else if entry.status == ManifestStatus::Added {
         entry
-            .snapshot_id
-            .get_or_insert(descriptor.added_snapshot_id);
-        if version == FormatVersion::V1 {
-            entry.sequence_number.get_or_insert(0);
-            entry.file_sequence_number.get_or_insert(0);
-        } else if entry.status == ManifestStatus::Added {
-            entry
-                .sequence_number
-                .get_or_insert(descriptor.sequence_number);
-            entry
-                .file_sequence_number
-                .get_or_insert(descriptor.sequence_number);
-        } else if entry.sequence_number.is_none() || entry.file_sequence_number.is_none() {
-            return exec_err!("Iceberg existing/deleted manifest entries require sequence numbers");
-        }
-        let file = &mut entry.data_file;
-        file.partition_spec_id = descriptor.partition_spec_id;
-        if file.content == DataContentType::Data
-            && entry.status != ManifestStatus::Deleted
-            && file.first_row_id.is_none()
-            && let Some(first_row_id) = next_row_id
-        {
-            file.first_row_id = Some(first_row_id);
-            next_row_id = Some(
-                i64::try_from(file.record_count)
-                    .ok()
-                    .and_then(|count| first_row_id.checked_add(count))
-                    .filter(|id| *id >= 0)
-                    .ok_or_else(|| {
-                        datafusion::common::exec_datafusion_err!("Iceberg row ID overflow")
-                    })?,
-            );
-        }
+            .sequence_number
+            .get_or_insert(descriptor.sequence_number);
+        entry
+            .file_sequence_number
+            .get_or_insert(descriptor.sequence_number);
+    } else if entry.sequence_number.is_none() || entry.file_sequence_number.is_none() {
+        return exec_err!("Iceberg existing/deleted manifest entries require sequence numbers");
+    }
+    let file = &mut entry.data_file;
+    file.partition_spec_id = descriptor.partition_spec_id;
+    if file.content == DataContentType::Data
+        && entry.status != ManifestStatus::Deleted
+        && file.first_row_id.is_none()
+        && let Some(first_row_id) = *next_row_id
+    {
+        file.first_row_id = Some(first_row_id);
+        *next_row_id = Some(
+            i64::try_from(file.record_count)
+                .ok()
+                .and_then(|count| first_row_id.checked_add(count))
+                .filter(|id| *id >= 0)
+                .ok_or_else(|| {
+                    datafusion::common::exec_datafusion_err!("Iceberg row ID overflow")
+                })?,
+        );
     }
     Ok(())
 }

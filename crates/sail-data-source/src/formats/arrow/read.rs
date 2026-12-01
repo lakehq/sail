@@ -9,7 +9,6 @@ use datafusion::arrow::ipc::convert::try_fb_to_schema;
 use datafusion::arrow::ipc::reader::{FileReader, StreamReader};
 use datafusion::arrow::ipc::root_as_message;
 use datafusion::catalog::Session;
-use datafusion::datasource::physical_plan::ArrowSource;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{Result, internal_datafusion_err};
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
@@ -17,12 +16,18 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, GetResultPayload, ObjectStore, ObjectStoreExt};
+use sail_common_datafusion::schema_evolution::StructFieldMatching;
 
+use crate::formats::arrow::ArrowSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
-use crate::listing::utils::{NanosecondTimestamps, try_merge_normalized};
+use crate::listing::utils::{
+    NanosecondTimestamps, SchemaSampling, try_merge_normalized_with_matching,
+};
 
 #[derive(Debug, Default, Clone)]
-pub struct ArrowReadFormat;
+pub struct ArrowReadFormat {
+    matching: StructFieldMatching,
+}
 
 const ARROW_MAGIC: [u8; 6] = *b"ARROW1";
 const CONTINUATION_MARKER: [u8; 4] = [0xff; 4];
@@ -49,6 +54,24 @@ async fn is_object_in_arrow_ipc_file_format(
 
 #[async_trait::async_trait]
 impl ReadFormat for ArrowReadFormat {
+    fn configure_schema_inference(
+        &mut self,
+        _ctx: &dyn Session,
+        _hadoop_paths: bool,
+        case_sensitive: bool,
+    ) -> Result<SchemaSampling> {
+        self.matching = if !case_sensitive {
+            StructFieldMatching::CaseInsensitiveName
+        } else {
+            StructFieldMatching::Name
+        };
+        Ok(SchemaSampling::Sample)
+    }
+
+    fn statistics_field_matching(&self) -> StructFieldMatching {
+        self.matching
+    }
+
     async fn infer_compression(
         &self,
         _ctx: &dyn Session,
@@ -66,7 +89,6 @@ impl ReadFormat for ArrowReadFormat {
         files: &[ListingFileSample<'_>],
         _compression: CompressionTypeVariant,
     ) -> Result<SchemaRef> {
-        let _ = self;
         let mut schemas = vec![];
         for group in files {
             for object in &group.objects {
@@ -96,9 +118,10 @@ impl ReadFormat for ArrowReadFormat {
                 schemas.push(schema.as_ref().clone());
             }
         }
-        Ok(Arc::new(try_merge_normalized(
+        Ok(Arc::new(try_merge_normalized_with_matching(
             schemas,
             NanosecondTimestamps::Report,
+            self.matching,
         )?))
     }
     // SPDX-SnippetEnd
@@ -122,9 +145,9 @@ impl ReadFormat for ArrowReadFormat {
             if is_object_in_arrow_ipc_file_format(Arc::clone(&object_store), object_location)
                 .await?
             {
-                ArrowSource::new_file_source(input.schema)
+                ArrowSource::new_file_source(input.schema).with_field_matching(self.matching)
             } else {
-                ArrowSource::new_stream_file_source(input.schema)
+                ArrowSource::new_stream_file_source(input.schema).with_field_matching(self.matching)
             };
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))

@@ -858,6 +858,7 @@ message ParquetExecNode {
 
 message ArrowExecNode {
   bytes base_config = 1;
+  StructFieldMatching struct_field_matching = 2;
 }
 
 message TextExecNode {
@@ -873,6 +874,7 @@ message BinarySourceExecNode {
 
 message AvroExecNode {
   bytes base_config = 1;
+  StructFieldMatching struct_field_matching = 2;
 }
 
 message WorkTableExecNode {

@@ -22,6 +22,24 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "approx_top_k",
+    "status": "not supported",
+    "note": "This is Spark SQL only (not available in PySpark)."
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "approx_top_k_accumulate",
+    "status": "not supported",
+    "note": "This is Spark SQL only (not available in PySpark)."
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "approx_top_k_combine",
+    "status": "not supported",
+    "note": "This is Spark SQL only (not available in PySpark)."
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "array_agg",
     "status": "supported"
   },
@@ -80,6 +98,11 @@
     "function": "collect_set",
     "status": "partially supported",
     "ref": "https://github.com/lakehq/sail/pull/585"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "collect_union",
+    "status": "not supported"
   },
   {
     "module": "pyspark.sql.functions",
@@ -155,6 +178,21 @@
     "module": "pyspark.sql.functions",
     "function": "hll_union_agg",
     "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "kll_sketch_agg_bigint",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "kll_sketch_agg_double",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "kll_sketch_agg_float",
+    "status": "not supported"
   },
   {
     "module": "pyspark.sql.functions",
