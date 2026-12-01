@@ -27,8 +27,8 @@ use crate::spec::{
 #[cfg(test)]
 mod tests;
 
-const MAX_PATHS: usize = 1_000_000;
-const MAX_DELETE_CONCURRENCY: usize = 256;
+pub(super) const MAX_PATHS: usize = 1_000_000;
+pub(super) const MAX_DELETE_CONCURRENCY: usize = 256;
 const DEFAULT_MAX_AGE_MS: i64 = 5 * 24 * 60 * 60 * 1000;
 
 pub(crate) struct ExpireSnapshots {
@@ -82,7 +82,7 @@ pub(crate) struct PreparedExpiration {
     pub(crate) expiration: Expiration,
 }
 
-fn gc_enabled(metadata: &TableMetadata) -> bool {
+pub(super) fn gc_enabled(metadata: &TableMetadata) -> bool {
     metadata
         .properties
         .get("gc.enabled")
@@ -381,7 +381,9 @@ pub(crate) fn checked_path(store: &StoreContext, table: &Url, raw: &str) -> Resu
     if raw.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         && raw.as_bytes().get(1) == Some(&b':')
     {
-        return plan_err!("expire_snapshots does not support Windows drive paths; use file URIs");
+        return plan_err!(
+            "Iceberg garbage collection does not support Windows drive paths; use file URIs"
+        );
     }
     if let Some(url) = crate::utils::parse_absolute_url(raw) {
         if url.scheme() != table.scheme()
@@ -397,7 +399,7 @@ pub(crate) fn checked_path(store: &StoreContext, table: &Url, raw: &str) -> Resu
             || url.fragment().is_some()
         {
             return plan_err!(
-                "expire_snapshots cannot access a path outside the table's object store: {raw}"
+                "Iceberg garbage collection cannot access a path outside the table's object store: {raw}"
             );
         }
         return store.resolve_to_absolute_path(raw);
@@ -425,7 +427,7 @@ pub(crate) fn checked_path(store: &StoreContext, table: &Url, raw: &str) -> Resu
     };
     if path != data_path || path != manifest_path {
         return plan_err!(
-            "expire_snapshots does not support an ambiguous non-URI path: {raw}; use a URI with the reader's physical object identity"
+            "Iceberg garbage collection does not support an ambiguous non-URI path: {raw}; use a URI with the reader's physical object identity"
         );
     }
     Ok(path)
@@ -489,7 +491,7 @@ impl Inventory {
     ) -> Result<()> {
         if self.paths.len() >= max_paths && !self.paths.contains_key(&path) {
             return plan_err!(
-                "expire_snapshots exceeds the coordinator inventory limit of {max_paths} physical paths"
+                "Iceberg garbage collection exceeds the coordinator inventory limit of {max_paths} physical paths"
             );
         }
         self.paths
@@ -498,6 +500,33 @@ impl Inventory {
             .or_insert(entry);
         Ok(())
     }
+}
+
+/// For orphan cleanup a content file's URI prefix is compared to the listing prefix.
+pub(super) async fn referenced_table_paths(
+    store: &StoreContext,
+    url: &Url,
+    metadata: &TableMetadata,
+    prefix_matches: impl Fn(&str, &Url) -> bool + Send + Sync,
+) -> Result<(HashSet<Path>, HashSet<Path>)> {
+    let inventory = scan_inventory(
+        store,
+        url,
+        metadata,
+        InventoryScope::Orphans(&prefix_matches),
+        MAX_PATHS,
+    )
+    .await?;
+    let mut reachable = HashSet::new();
+    let mut conflicts = HashSet::new();
+    for file in inventory.paths.into_keys() {
+        if file.external_store.is_some() {
+            conflicts.insert(file.path);
+        } else {
+            reachable.insert(file.path);
+        }
+    }
+    Ok((reachable, conflicts))
 }
 
 async fn inventory(
@@ -516,8 +545,61 @@ async fn inventory_with_limit(
     ids: Option<&HashSet<i64>>,
     max_paths: usize,
 ) -> Result<Inventory> {
+    scan_inventory(
+        store,
+        url,
+        metadata,
+        InventoryScope::Expiration(ids),
+        max_paths,
+    )
+    .await
+}
+
+enum InventoryScope<'a> {
+    Expiration(Option<&'a HashSet<i64>>),
+    Orphans(&'a (dyn Fn(&str, &Url) -> bool + Send + Sync)),
+}
+
+impl InventoryScope<'_> {
+    fn location(
+        &self,
+        store: &StoreContext,
+        table: &Url,
+        raw: &str,
+        statistics: bool,
+    ) -> Result<FileLocation> {
+        let Some(url) = crate::utils::parse_absolute_url(raw) else {
+            return Ok(checked_path(store, table, raw)?.into());
+        };
+        let external_store = match self {
+            Self::Orphans(matches) => (!matches(raw, &url)).then(|| Box::new(url.clone())),
+            Self::Expiration(_) if statistics => {
+                external_metadata_store(table, &url)?.map(Box::new)
+            }
+            Self::Expiration(_) => return Ok(checked_path(store, table, raw)?.into()),
+        };
+        let literal = checked_path(store, &url, raw)?;
+        let path = if statistics {
+            store.statistics_uri_path(&url, raw)?
+        } else {
+            literal
+        };
+        Ok(FileLocation {
+            external_store,
+            path,
+        })
+    }
+}
+
+async fn scan_inventory(
+    store: &StoreContext,
+    url: &Url,
+    metadata: &TableMetadata,
+    scope: InventoryScope<'_>,
+    max_paths: usize,
+) -> Result<Inventory> {
     if !metadata.encryption_keys.is_empty() {
-        return plan_err!("expire_snapshots does not support encrypted tables");
+        return plan_err!("Iceberg garbage collection does not support encrypted tables");
     }
     let mut result = Inventory::default();
     let mut manifests = HashSet::new();
@@ -525,41 +607,55 @@ async fn inventory_with_limit(
     // Selected snapshots come first: cached manifests' live files are already selected
     // if any selected snapshot references them. Never cache decoded manifests.
     for selected in [true, false] {
-        let is_selected = |id: i64| ids.is_none_or(|ids| ids.contains(&id));
+        let is_selected = |id: i64| match &scope {
+            InventoryScope::Expiration(Some(ids)) => ids.contains(&id),
+            _ => true,
+        };
         for snapshot in metadata
             .snapshots
             .iter()
             .filter(|s| is_selected(s.snapshot_id) == selected)
         {
-            if snapshot.key_id.is_some()
-                || snapshot.manifest_list.is_empty()
-                || snapshot.manifests.is_some()
-            {
-                return plan_err!(
-                    "expire_snapshots requires unencrypted manifest lists; legacy inline manifests are unsupported"
-                );
-            }
-            let path = result.insert(
-                store,
-                url,
-                &snapshot.manifest_list,
-                InventoryEntry { kind: 4, selected },
-                max_paths,
-            )?;
-            if let Some(specs) = lists.get(&path) {
-                if !selected {
-                    result.specs.extend(specs);
-                }
-                continue;
-            }
-            let list_path = path.clone();
             let mut specs = HashSet::new();
-            let bytes = store.base.get(&path).await?.bytes().await?;
-            let list = ManifestList::parse_with_version(&bytes, metadata.format_version)
-                .map_err(DataFusionError::Execution)?;
+            if snapshot.key_id.is_some() {
+                return plan_err!("Iceberg garbage collection requires unencrypted manifest lists");
+            }
+            let (list_path, list) = match (&snapshot.manifests, snapshot.manifest_list.is_empty()) {
+                (Some(paths), true) if matches!(&scope, InventoryScope::Orphans(_)) => {
+                    for path in paths {
+                        checked_path(store, url, path)?;
+                    }
+                    (
+                        None,
+                        crate::io::load_snapshot_manifest_list(store, snapshot).await?,
+                    )
+                }
+                (None, false) => {
+                    let path = result.insert(
+                        store,
+                        url,
+                        &snapshot.manifest_list,
+                        InventoryEntry { kind: 4, selected },
+                        max_paths,
+                    )?;
+                    if let Some(specs) = lists.get(&path) {
+                        if !selected {
+                            result.specs.extend(specs);
+                        }
+                        continue;
+                    }
+                    let bytes = store.base.get(&path).await?.bytes().await?;
+                    let list = ManifestList::parse_with_version(&bytes, metadata.format_version)
+                        .map_err(DataFusionError::Execution)?;
+                    (Some(path), list)
+                }
+                _ => return plan_err!("Invalid or unsupported inline Iceberg manifests"),
+            };
             for descriptor in list.entries() {
                 if descriptor.key_metadata.is_some() {
-                    return plan_err!("expire_snapshots does not support encrypted manifests");
+                    return plan_err!(
+                        "Iceberg garbage collection does not support encrypted manifests"
+                    );
                 }
                 specs.insert(descriptor.partition_spec_id);
                 let path = result.insert(
@@ -576,7 +672,9 @@ async fn inventory_with_limit(
                 let manifest = Manifest::parse_avro(&bytes).map_err(DataFusionError::Execution)?;
                 for entry in manifest.entries() {
                     if entry.data_file.key_metadata.is_some() {
-                        return plan_err!("expire_snapshots does not support encrypted files");
+                        return plan_err!(
+                            "Iceberg garbage collection does not support encrypted files"
+                        );
                     }
                     if matches!(
                         entry.status,
@@ -588,10 +686,8 @@ async fn inventory_with_limit(
                             DataContentType::EqualityDeletes => 2,
                         };
                         // Deletion vectors share physical Puffin containers: offsets are not identities.
-                        result.insert(
-                            store,
-                            url,
-                            &entry.data_file.file_path,
+                        result.record(
+                            scope.location(store, url, &entry.data_file.file_path, false)?,
                             InventoryEntry { kind, selected },
                             max_paths,
                         )?;
@@ -601,7 +697,9 @@ async fn inventory_with_limit(
             if !selected {
                 result.specs.extend(&specs);
             }
-            lists.insert(list_path, specs);
+            if let Some(path) = list_path {
+                lists.insert(path, specs);
+            }
         }
         for (id, raw, encrypted) in metadata
             .statistics
@@ -617,19 +715,10 @@ async fn inventory_with_limit(
         {
             if encrypted {
                 return plan_err!(
-                    "expire_snapshots does not support encrypted statistics for snapshot {id}"
+                    "Iceberg garbage collection does not support encrypted statistics for snapshot {id}"
                 );
             }
-            let file = if let Some(location) = crate::utils::parse_absolute_url(raw) {
-                let external_store = external_metadata_store(url, &location)?;
-                checked_path(store, &location, raw)?;
-                FileLocation {
-                    external_store: external_store.map(Box::new),
-                    path: store.statistics_uri_path(&location, raw)?,
-                }
-            } else {
-                checked_path(store, url, raw)?.into()
-            };
+            let file = scope.location(store, url, raw, true)?;
             result.record(file, InventoryEntry { kind: 5, selected }, max_paths)?;
         }
     }

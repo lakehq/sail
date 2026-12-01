@@ -285,6 +285,7 @@ impl PlanResolver<'_> {
                         LakeProcedurePlanningTarget::Table {
                             info: Box::new(info),
                             predicates: vec![],
+                            input: None,
                         },
                     )
                 } else {
@@ -353,6 +354,7 @@ impl PlanResolver<'_> {
                                 read_case_sensitive: true,
                             }),
                             predicates: vec![],
+                            input: None,
                         },
                     )
                 }
@@ -366,11 +368,40 @@ impl PlanResolver<'_> {
             target,
             invocation,
         };
-        if let LakeProcedurePlanningTarget::Table { info, predicates } = &mut planning_target {
+        if let LakeProcedurePlanningTarget::Table {
+            info,
+            predicates,
+            input,
+        } = &mut planning_target
+        {
             info.options.push(OptionLayer::OptionList {
                 items: self.config.lakehouse_options.clone(),
             });
             for parameter in &call.invocation.procedure.parameters {
+                if parameter.data_type == LakeProcedureDataType::RelationName {
+                    if let Some(LakeProcedureValue::Utf8(name)) =
+                        call.invocation.argument(&parameter.name)
+                    {
+                        if input.is_some() {
+                            return Err(PlanError::invalid(
+                                "A procedure can have only one relational input",
+                            ));
+                        }
+                        let name = sail_sql_analyzer::parser::parse_object_name(name)?;
+                        let table = spec::ReadNamedTable {
+                            name: sail_sql_analyzer::expression::from_ast_object_name(name)?,
+                            temporal: None,
+                            sample: None,
+                            options: vec![],
+                        };
+                        let relation = spec::QueryPlan::new(spec::QueryNode::Read {
+                            read_type: spec::ReadType::NamedTable(Box::new(table)),
+                            is_streaming: false,
+                        });
+                        *input = Some(Box::new(self.resolve_write_input(relation, state).await?));
+                    }
+                    continue;
+                }
                 if parameter.data_type != LakeProcedureDataType::SqlPredicate {
                     continue;
                 }
@@ -578,9 +609,9 @@ impl PlanResolver<'_> {
             LakeProcedureDataType::Boolean => spec::DataType::Boolean,
             LakeProcedureDataType::Int32 => spec::DataType::Int32,
             LakeProcedureDataType::Int64 => spec::DataType::Int64,
-            LakeProcedureDataType::Utf8 | LakeProcedureDataType::SqlPredicate => {
-                spec::DataType::Utf8
-            }
+            LakeProcedureDataType::Utf8
+            | LakeProcedureDataType::SqlPredicate
+            | LakeProcedureDataType::RelationName => spec::DataType::Utf8,
             LakeProcedureDataType::TimestampMicros => spec::DataType::Timestamp {
                 time_unit: spec::TimeUnit::Microsecond,
                 timestamp_type: spec::TimestampType::WithLocalTimeZone,

@@ -2032,3 +2032,39 @@ def test_publish_rejects_concurrently_expired_source(
         },
     )
     assert sorted(catalog.load_table(table).scan().to_arrow()["id"].to_pylist()) == [0, 2]
+
+
+def test_remove_orphan_files_uses_rest_pointer(spark, iceberg_rest_endpoint, seaweedfs_host_endpoint):
+    table_name = "orphan_files"
+    table = f"{NAMESPACE}.{table_name}"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1)")  # noqa: S608
+        state = _load_table(iceberg_rest_endpoint, table_name)
+        location = state["metadata"]["location"]
+        existing = _s3_object_keys(seaweedfs_host_endpoint, location)
+        # An unpublished metadata file with a higher version must not win over the REST pointer.
+        orphan = f"{location}/metadata/99999-abandoned.metadata.json"
+        io = PyArrowFileIO(
+            {
+                "s3.endpoint": seaweedfs_host_endpoint,
+                "s3.access-key-id": "admin",
+                "s3.secret-access-key": "password",
+                "s3.region": "us-east-1",
+            }
+        )
+        with io.new_output(orphan).create() as out:
+            out.write(b"unpublished")
+        bucket = urllib.parse.urlparse(location).netloc
+        uris = [f"s3://{bucket}/{key}" for key in _s3_object_keys(seaweedfs_host_endpoint, location)]
+        spark.createDataFrame([(uri,) for uri in uris], ["file_path"]).selectExpr(
+            "file_path", "TIMESTAMP '2000-01-01' AS last_modified"
+        ).createOrReplaceTempView("rest_inventory")
+        result = spark.sql(f"CALL system.remove_orphan_files('{table}', file_list_view => 'rest_inventory')")
+        assert [row.orphan_file_location for row in result.collect()] == [orphan]
+        assert _s3_object_keys(seaweedfs_host_endpoint, location) == existing
+        assert _load_table(iceberg_rest_endpoint, table_name)["metadata-location"] == state["metadata-location"]
+        assert spark.table(table).first().id == 1
+    finally:
+        spark.catalog.dropTempView("rest_inventory")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

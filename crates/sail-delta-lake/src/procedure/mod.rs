@@ -61,7 +61,10 @@ impl LakeProcedureProvider for DeltaLakeSource {
             call.invocation.procedure.name.as_str(),
             "optimize" | "vacuum"
         ) {
-            let LakeProcedurePlanningTarget::Table { info, predicates } = target else {
+            let LakeProcedurePlanningTarget::Table {
+                info, predicates, ..
+            } = target
+            else {
                 return plan_err!("Delta maintenance requires a table");
             };
             if optional_bool(&call.invocation, "full")?.unwrap_or(false)
