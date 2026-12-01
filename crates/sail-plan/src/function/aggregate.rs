@@ -1028,6 +1028,12 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
             "approx_percentile",
             F::default(|| Arc::new(AggregateUDF::from(ApproxPercentileCont::new()))),
         ),
+        ("approx_top_k", F::unknown("approx_top_k")),
+        (
+            "approx_top_k_accumulate",
+            F::unknown("approx_top_k_accumulate"),
+        ),
+        ("approx_top_k_combine", F::unknown("approx_top_k_combine")),
         ("array_agg", F::custom(array_agg_compacted)),
         ("avg", F::custom(avg)),
         ("bit_and", F::default(bit_and_or_xor::bit_and_udaf)),
@@ -1049,6 +1055,7 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("bool_or", F::default(bool_and_or::bool_or_udaf)),
         ("collect_list", F::custom(array_agg_compacted)),
         ("collect_set", F::custom(collect_set)),
+        ("collect_union", F::unknown("collect_union")),
         ("corr", F::default(correlation::corr_udaf)),
         ("count", F::custom(count)),
         ("count_if", F::custom(count_if)),
@@ -1066,6 +1073,9 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("kll_merge_agg_bigint", F::unknown("kll_merge_agg_bigint")),
         ("kll_merge_agg_double", F::unknown("kll_merge_agg_double")),
         ("kll_merge_agg_float", F::unknown("kll_merge_agg_float")),
+        ("kll_sketch_agg_bigint", F::unknown("kll_sketch_agg_bigint")),
+        ("kll_sketch_agg_double", F::unknown("kll_sketch_agg_double")),
+        ("kll_sketch_agg_float", F::unknown("kll_sketch_agg_float")),
         (
             "theta_intersection_agg",
             F::default(|| Arc::new(AggregateUDF::from(ThetaIntersectionAgg::new()))),
@@ -1187,6 +1197,10 @@ pub(crate) fn get_built_in_aggregate_function(name: &str) -> PlanResult<AggFunct
         .get(name)
         .ok_or_else(|| PlanError::unsupported(format!("unknown aggregate function: {name}")))?
         .clone())
+}
+
+pub(super) fn is_built_in_aggregate_function(name: &str) -> bool {
+    BUILT_IN_AGGREGATE_FUNCTIONS.contains_key(name)
 }
 
 pub(crate) fn list_built_in_aggregate_function_names() -> impl Iterator<Item = &'static str> {
