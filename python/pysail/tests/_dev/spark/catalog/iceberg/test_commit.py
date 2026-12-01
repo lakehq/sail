@@ -483,17 +483,38 @@ def test_metadata_tables_follow_rest_catalog_pointer(
     assert current_entry.latest_snapshot_id == metadata["current-snapshot-id"]
 
 
-@pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
-def test_register_table_uses_rest_catalog(spark: SparkSession, iceberg_rest_endpoint: str, *, populated: bool) -> None:
+@pytest.mark.parametrize("summary", ["empty", "complete", "operation-only"])
+def test_register_table_uses_rest_catalog(
+    spark: SparkSession, iceberg_rest_endpoint: str, seaweedfs_host_endpoint: str, summary: str
+) -> None:
     source = f"sail.{NAMESPACE}.register_source"
     dest = f"sail.{NAMESPACE}.register_dest"
     spark.sql(f"CREATE TABLE {source} (id BIGINT) USING iceberg")
     try:
-        if populated:
+        if summary != "empty":
             spark.sql(f"INSERT INTO {source} VALUES (1), (2)")  # noqa: S608
         saved = _load_table(iceberg_rest_endpoint, "register_source")
         pointer = saved["metadata-location"]
         spark.sql(f"INSERT INTO {source} VALUES (3)")  # noqa: S608
+        expected = (None, None, None)
+        if summary != "empty":
+            expected = (saved["metadata"]["current-snapshot-id"], 2, 1)
+        if summary == "operation-only":
+            file_io = PyArrowFileIO(
+                {
+                    "s3.endpoint": seaweedfs_host_endpoint,
+                    "s3.access-key-id": "admin",
+                    "s3.secret-access-key": "password",
+                    "s3.region": "us-east-1",
+                }
+            )
+            with file_io.new_input(pointer).open() as stream:
+                metadata = json.load(stream)
+            _current_snapshot(metadata)["summary"] = {"operation": "append"}
+            pointer = pointer.removesuffix(".metadata.json") + "-sparse.metadata.json"
+            with file_io.new_output(pointer).create() as out:
+                out.write(json.dumps(metadata).encode())
+            expected = (metadata["current-snapshot-id"], None, None)
         catalogs = (
             f'[{{name="rest",type="iceberg-rest",uri="{iceberg_rest_endpoint}"}},'
             '{name="files",type="memory",initial_database=["default"]}]'
@@ -513,12 +534,11 @@ def test_register_table_uses_rest_catalog(spark: SparkSession, iceberg_rest_endp
             with pytest.raises(PySparkException, match=r"against table.*in catalog 'files'"):
                 client.sql(f"CALL rest.system.register_table('files.default.wrong_catalog', '{pointer}')").collect()
             call = f"CALL rest.system.register_table('{NAMESPACE}.register_dest', '{pointer}')"
-            expected = (saved["metadata"]["current-snapshot-id"], 2, 1) if populated else (None, None, None)
             assert tuple(client.sql(call).first()) == expected
             with pytest.raises(PySparkException, match="already exists"):
                 client.sql(call).collect()
         assert _load_table(iceberg_rest_endpoint, "register_dest")["metadata-location"] == pointer
-        assert [r.id for r in spark.table(dest).orderBy("id").collect()] == ([1, 2] if populated else [])
+        assert [r.id for r in spark.table(dest).orderBy("id").collect()] == ([] if summary == "empty" else [1, 2])
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {dest}")
         spark.sql(f"DROP TABLE {source}")

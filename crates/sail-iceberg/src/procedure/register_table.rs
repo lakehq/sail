@@ -84,10 +84,8 @@ fn registration_output(
 ) -> Result<RecordBatch> {
     let total = |key: &str| -> Result<Option<i64>> {
         snapshot
-            .map(|(_, summary)| {
-                let value = summary.get(key).ok_or_else(|| {
-                    DataFusionError::Execution(format!("Missing snapshot summary '{key}'"))
-                })?;
+            .and_then(|(_, summary)| summary.get(key))
+            .map(|value| {
                 value.parse().map_err(|e| {
                     DataFusionError::Execution(format!("Invalid snapshot summary '{key}': {e}"))
                 })

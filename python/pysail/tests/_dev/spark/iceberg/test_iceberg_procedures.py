@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pyarrow as pa
 import pytest
 from pyiceberg.schema import Schema
-from pyiceberg.types import LongType, NestedField
+from pyiceberg.types import LongType, NestedField, StringType
 from pyspark.errors import PySparkException
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
@@ -647,14 +647,22 @@ def test_snapshot_procedures_on_diverged_history(spark, tmp_path):
 
 @pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
 def test_register_table_at_metadata_file(spark, sql_catalog, tmp_path, populated):
-    # Apache Iceberg TestRegisterTableProcedure.testRegisterTable, with a newer unregistered snapshot.
-    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    # [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestRegisterTableProcedure.java#L54-L84
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False), NestedField(2, "data", StringType(), required=False)
+    )
     source = sql_catalog.create_table("default.source", schema, location=(tmp_path / "source").as_uri())
     if populated:
-        source.append(pa.table({"id": [1, 2]}))
+        for batch in (range(500), range(500, 1000)):
+            source.append(pa.table({"id": batch, "data": [str(i) for i in batch]}))
     metadata_file = source.metadata_location
-    expected = (source.current_snapshot().snapshot_id, 2, 1) if populated else (None, None, None)
-    source.append(pa.table({"id": [3]}))
+    rows = [(i, str(i)) for i in range(1000)] if populated else []
+    expected = (
+        (source.current_snapshot().snapshot_id, len(rows), source.inspect.files().num_rows)
+        if populated
+        else (None, None, None)
+    )
+    source.append(pa.table({"id": [1000], "data": ["1000"]}))
     files = set((tmp_path / "source").rglob("*"))
     try:
         result = spark.sql(
@@ -671,13 +679,40 @@ def test_register_table_at_metadata_file(spark, sql_catalog, tmp_path, populated
             spark.sql(
                 f"CALL system.register_table('default.`registered.table`', '{source.metadata_location}')"
             ).collect()
-        assert [r.id for r in spark.table("default.`registered.table`").orderBy("id").collect()] == (
-            [1, 2] if populated else []
-        )
+        assert spark.table("default.`registered.table`").orderBy("id").collect() == rows
         assert set((tmp_path / "source").rglob("*")) == files
     finally:
         spark.sql("DROP TABLE IF EXISTS default.`registered.table`")
-    assert source.scan().to_arrow().num_rows == (3 if populated else 1)
+    assert source.scan().to_arrow().num_rows == len(rows) + 1
+
+
+@pytest.mark.parametrize(
+    ("summary", "totals"),
+    [
+        ({"operation": "append"}, (None, None)),
+        ({"operation": "append", "total-records": "2"}, (2, None)),
+        ({"operation": "append", "total-data-files": "1"}, (None, 1)),
+    ],
+)
+def test_register_table_with_optional_snapshot_totals(spark, sql_catalog, tmp_path, summary, totals):
+    location = tmp_path / "source"
+    source = sql_catalog.create_table(
+        "default.source", Schema(NestedField(1, "id", LongType(), required=False)), location=location.as_uri()
+    )
+    source.append(pa.table({"id": [1, 2]}))
+    metadata = json.loads(_latest_metadata_file(location).read_text(encoding="utf-8"))
+    snapshot_id = source.current_snapshot().snapshot_id
+    metadata["snapshots"][0]["summary"] = summary
+    pointer = tmp_path / "sparse.metadata.json"
+    pointer.write_text(json.dumps(metadata), encoding="utf-8")
+    try:
+        result = spark.sql(
+            f"CALL system.register_table('registered_sparse', '{escape_sql_string_literal(str(pointer))}')"
+        )
+        assert tuple(result.first()) == (snapshot_id, *totals)
+        assert spark.table("registered_sparse").orderBy("id").collect() == [(1,), (2,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS registered_sparse")
 
 
 def test_register_table_preserves_existing_view(spark, sql_catalog):
