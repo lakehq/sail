@@ -6,8 +6,8 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field};
 use datafusion::functions::expr_fn::isnan;
 use datafusion::functions_aggregate::{
-    approx_distinct, average, bit_and_or_xor, bool_and_or, correlation, count, covariance,
-    grouping, percentile_cont, stddev, sum, variance,
+    approx_distinct, average, correlation, count, covariance, grouping, percentile_cont, stddev,
+    sum, variance,
 };
 use datafusion::functions_nested::string::array_to_string;
 use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
@@ -47,6 +47,7 @@ use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAg
 use sail_function::aggregate::try_avg::TryAvg;
 use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
+use sail_function::aggregate::{bit_and_or_xor, bool_and_or};
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
