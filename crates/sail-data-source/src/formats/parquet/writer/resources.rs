@@ -3,96 +3,70 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use datafusion::parquet::errors::{ParquetError, Result};
 use datafusion::physical_plan::metrics::Time;
+use sail_common::process_memory::available_memory;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 /// The largest size of the input that the jobs of a row group receive at a time.
 ///
 /// A job encodes the values of one column for a whole slab before its thread
 /// encodes another column, which is faster than encoding the columns batch
-/// by batch, and more so the more values of a column a slab has. Measured with
-/// 48 files that were written at the same time on 48 threads with Zstandard:
-/// a table with 16 columns took the same time with slabs of 16 to 128 MiB,
-/// and a table with 121 columns took 8.26 s with 16 MiB, 7.6 s with 32 MiB,
-/// 7.05 s with 64 MiB and 6.85 s with 128 MiB. This is the smallest of these
-/// sizes that is within 3% of the best time for both tables.
+/// by batch, and more so the more values of a column a slab has.
 const SLAB_BYTES: usize = 64 * 1024 * 1024;
 
 /// The size of the input that the job of a column receives at a time, which
 /// gives the size of a slab for a file with fewer than 64 columns.
-///
-/// A file keeps the rows of a slab before it starts their jobs, so a large
-/// slab is memory for every file that receives rows, and the 121 columns
-/// above have half a megabyte each in a slab. Measured with 600 million rows
-/// of 4 columns that were written to 4 and to 100 partition directories:
-/// 4.91 s with 10.7 GiB and 5.91 s with 11.6 GiB with slabs of 64 MiB, and
-/// 4.77 s with 3.5 GiB and 5.82 s with 12.3 GiB with this size for each column,
-/// which became 5.97 s with 7.1 GiB with the limit on the jobs that wait.
-/// 60 million rows of 16 columns took 1.31 s and 1.30 s in one file,
-/// and 1.98 s and 2.01 s in 48 files.
+/// Arrow 60.2, 24 threads, 48 files of 16 columns: the process used 8.0 GiB
+/// with this size and 9.1 GiB with slabs of 64 MiB.
 const COLUMN_SLAB_BYTES: usize = 1024 * 1024;
 
-/// The number of slabs in the encode budget for each thread of the runtime:
-/// one slab that the thread is encoding and one slab that is waiting for it.
-/// Measured in the same way: with one and two slabs for each thread,
-/// the table with 16 columns took 6.28 s and 6.29 s, and the table
-/// with 121 columns took 7.22 s and 6.67 s.
-const SLABS_PER_THREAD: usize = 2;
-
 /// The number of jobs that encode at the same time for each thread of the runtime.
-///
-/// A file has a job for each of its columns, so the files of a process can
-/// have many more jobs than the runtime has threads, and a task of the runtime
-/// then runs once in the time that all these jobs take for a time slice.
-/// Measured with 48 files of 121 columns that were written at the same time
-/// on 48 threads, as the time of the write and the delay of a timer of 1 ms
-/// on the same runtime at the 99th percentile: 7.05 s and 592 ms without
-/// a limit, and 6.69 s and 32 ms with one job for each thread. A job passes
-/// its turn to the next job of its column. Without that, the write took
-/// 7.74 s with one job and 7.79 s with two jobs for each thread.
+/// Arrow 60.2, 24 threads, 48 files of 16 columns: with 64 jobs for each thread,
+/// a query of a second session took 1.0 to 1.3 s at the 99th percentile
+/// instead of 72 to 81 ms, and the process used 10.7 GiB instead of 8.0 GiB.
 const JOBS_PER_THREAD: usize = 1;
 
 /// The number of jobs that may wait for their turn to encode for each job
 /// that may encode at the same time. The files start no more jobs while
-/// this number of jobs is waiting, so that a job that ends is followed by
-/// a job that waits, and the rows and the column writers of more jobs than
-/// that are not kept in memory.
-///
-/// Measured as the time of a write and the peak memory of the process with
-/// 1, 4 and 16 waiting jobs and without a limit: 60 million rows of 16
-/// columns in one file 1.27 s with 7.4 GiB, 1.28 s with 8.9 GiB, 1.30 s with
-/// 11.7 GiB, and 1.32 s with 11.9 GiB, the same rows in 48 files 2.14 s,
-/// 2.13 s, 2.00 s and 2.01 s with 8.6 to 8.7 GiB, and 600 million rows of
-/// 4 columns in 100 partition directories 5.97 s with 7.1 GiB, 5.96 s with
-/// 7.2 GiB, 5.82 s with 12.1 GiB, and 5.85 s with 12.1 GiB.
-///
-/// These numbers are from a version that counted a job as waiting when
-/// its task first ran. A job is now counted when it is created, which was
-/// measured with one waiting job only: 20 million rows of 16 columns in 100
-/// partition directories for each of 48 tasks took 5.49 s with 7.1 GiB instead
-/// of 5.71 s with 18.0 GiB, 60 million rows of 16 columns in 48 files 1.35 s
-/// with 9.8 GiB instead of 1.41 s with 13.5 GiB, and 10 million rows of 121
-/// columns in one file 1.92 s instead of 1.86 s.
+/// this number of jobs is waiting, so the rows and the column writers
+/// of more jobs than that are not kept in memory.
+/// Arrow 60.2, 24 threads, 48 files of 16 columns: the process used 8.0 GiB
+/// with this limit and 9.6 GiB without it.
 const QUEUE_PER_JOB: usize = 1;
 
-/// The memory that the Parquet files of this process may use for their input
-/// and for their row groups that are encoded and not in a file.
-///
-/// The budget counts the rows that a file has received and not encoded,
-/// and the encoded data of a row group from the time when the row group
-/// has all its rows until the row group is in the file. A file that cannot
-/// take from the budget encodes its rows without keeping them, so no file
-/// waits for another file.
+/// The smallest row-group byte limit imposed under memory pressure, and the
+/// smallest flushable row-group memory that triggers an early row-group flush
+/// at the process memory ceiling.
+pub(super) const MIN_DYNAMIC_ROW_GROUP_BYTES: usize = 4 * 1024 * 1024;
+
+/// The share of [`available_memory`] shared across active row groups when
+/// process writer memory exceeds half of that budget (`available_memory / 24`).
+const ROW_GROUP_BUDGET_DIVISOR: u64 = 12;
+
+/// The share of [`available_memory`] above which writer tasks drain queued
+/// slabs and, if still above the ceiling, flush open row groups.
+const RECLAIM_CEILING_DIVISOR: u64 = 8;
+
+/// The limits that the Parquet files of this process share for encoding:
+/// the number of their jobs that encode at the same time, the number of
+/// their jobs that wait for that, the size of the input of a job, and the
+/// process memory bounds.
 #[derive(Debug)]
-pub struct EncodeBudget {
-    capacity: usize,
+pub struct EncodeLimits {
     /// The largest size of the input that the jobs of a row group receive at a time.
     slab_bytes: usize,
     /// The size of the input that the job of a column receives at a time.
     column_slab_bytes: usize,
-    used: AtomicUsize,
+    /// The dynamic row-group byte budget derived from [`available_memory`].
+    row_group_budget: usize,
+    /// The process writer memory ceiling derived from [`available_memory`].
+    reclaim_ceiling: usize,
+    /// The memory currently recorded across all active writer tasks of the process.
+    used_bytes: AtomicUsize,
+    /// The number of files that currently hold an unflushed row group.
+    active_files: AtomicUsize,
     /// The jobs of all files that may encode at the same time.
     jobs: Arc<Semaphore>,
     /// The number of the jobs of all files that wait for their turn to encode.
@@ -104,12 +78,12 @@ pub struct EncodeBudget {
 }
 
 /// Counts a job as waiting for its turn to encode until this is dropped.
-pub(super) struct Waiting(Arc<EncodeBudget>);
+pub(super) struct Waiting(Arc<EncodeLimits>);
 
 impl Waiting {
-    fn new(budget: &Arc<EncodeBudget>) -> Self {
-        budget.waiting.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(budget))
+    fn new(limits: &Arc<EncodeLimits>) -> Self {
+        limits.waiting.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(limits))
     }
 }
 
@@ -120,7 +94,23 @@ impl Drop for Waiting {
     }
 }
 
-static PROCESS_BUDGET: OnceLock<Arc<EncodeBudget>> = OnceLock::new();
+/// Counts a file as holding an active row group until this is dropped.
+pub(super) struct ActiveFile(Arc<EncodeLimits>);
+
+impl ActiveFile {
+    fn new(limits: &Arc<EncodeLimits>) -> Self {
+        limits.active_files.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(limits))
+    }
+}
+
+impl Drop for ActiveFile {
+    fn drop(&mut self) {
+        self.0.active_files.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+static PROCESS_LIMITS: OnceLock<Arc<EncodeLimits>> = OnceLock::new();
 
 /// The number of worker threads of the runtime of the caller.
 fn runtime_threads() -> usize {
@@ -131,29 +121,45 @@ fn runtime_threads() -> usize {
         .max(1)
 }
 
-impl EncodeBudget {
-    /// Creates a budget of the given size for files whose jobs run
-    /// on the runtime of the caller.
-    pub fn new(capacity: usize) -> Arc<Self> {
-        Self::with_slabs(capacity, SLAB_BYTES, COLUMN_SLAB_BYTES)
+impl EncodeLimits {
+    /// Creates the limits of files whose jobs run on the runtime of the caller.
+    pub fn new() -> Arc<Self> {
+        Self::with_slabs_and_memory(SLAB_BYTES, COLUMN_SLAB_BYTES, available_memory())
     }
 
-    /// Creates a budget for files whose jobs receive input of the given size
-    /// at a time, whatever the number of the columns of a file.
+    /// Creates the limits of files whose jobs receive input of the given
+    /// size at a time, whatever the number of the columns of a file.
     #[cfg(test)]
-    pub(super) fn with_slab_bytes(capacity: usize, slab_bytes: usize) -> Arc<Self> {
-        Self::with_slabs(capacity, slab_bytes, slab_bytes)
+    pub(super) fn with_slab_bytes(slab_bytes: usize) -> Arc<Self> {
+        Self::with_slabs_and_memory(slab_bytes, slab_bytes, available_memory())
     }
 
-    fn with_slabs(capacity: usize, slab_bytes: usize, column_slab_bytes: usize) -> Arc<Self> {
+    /// Creates the limits of files for a simulated process memory limit.
+    #[cfg(test)]
+    pub(super) fn with_available_memory(available: Option<u64>) -> Arc<Self> {
+        Self::with_slabs_and_memory(SLAB_BYTES, COLUMN_SLAB_BYTES, available)
+    }
+
+    fn with_slabs_and_memory(
+        slab_bytes: usize,
+        column_slab_bytes: usize,
+        available: Option<u64>,
+    ) -> Arc<Self> {
         let jobs = runtime_threads()
             .saturating_mul(JOBS_PER_THREAD)
             .min(Semaphore::MAX_PERMITS);
+        let limit = |divisor: u64| {
+            available
+                .and_then(|bytes| usize::try_from(bytes / divisor).ok())
+                .unwrap_or(usize::MAX)
+        };
         Arc::new(Self {
-            capacity,
             slab_bytes,
             column_slab_bytes,
-            used: AtomicUsize::new(0),
+            row_group_budget: limit(ROW_GROUP_BUDGET_DIVISOR),
+            reclaim_ceiling: limit(RECLAIM_CEILING_DIVISOR),
+            used_bytes: AtomicUsize::new(0),
+            active_files: AtomicUsize::new(0),
             jobs: Arc::new(Semaphore::new(jobs)),
             waiting: AtomicUsize::new(0),
             queue: jobs.saturating_mul(QUEUE_PER_JOB),
@@ -161,21 +167,11 @@ impl EncodeBudget {
         })
     }
 
-    /// The budget that all files of this process share. Its size follows from
-    /// the number of worker threads of the runtime that calls this first.
+    /// The limits that all files of this process share. The number of jobs
+    /// that encode at the same time follows from the number of worker threads
+    /// of the runtime that calls this first.
     pub fn of_process() -> Arc<Self> {
-        Arc::clone(PROCESS_BUDGET.get_or_init(|| {
-            Self::new(
-                runtime_threads()
-                    .saturating_mul(SLABS_PER_THREAD)
-                    .saturating_mul(SLAB_BYTES),
-            )
-        }))
-    }
-
-    /// The size of the budget.
-    pub fn capacity(&self) -> usize {
-        self.capacity
+        Arc::clone(PROCESS_LIMITS.get_or_init(Self::new))
     }
 
     /// The size of the input that the jobs of a row group of a file
@@ -191,96 +187,98 @@ impl EncodeBudget {
         self.waiting.load(Ordering::Acquire)
     }
 
-    /// The part of the budget that is in use. This can be more than the size
-    /// of the budget, since encoded row groups are always counted.
-    pub fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+    /// The memory currently recorded across the writer tasks of these limits.
+    #[cfg(test)]
+    pub(super) fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Acquire)
     }
 
-    /// Takes the bytes from the budget if the budget has them.
-    fn try_take(&self, bytes: usize) -> bool {
-        self.used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|x| *x <= self.capacity)
-            })
-            .is_ok()
-    }
-
-    fn take(&self, bytes: usize) {
-        self.used.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    fn give(&self, bytes: usize) {
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    /// The number of files currently holding an unflushed row group.
+    #[cfg(test)]
+    pub(super) fn active_files(&self) -> usize {
+        self.active_files.load(Ordering::Acquire)
     }
 }
 
 /// What the files of a writer task share for encoding.
 pub struct EncodeResources {
-    budget: Arc<EncodeBudget>,
-    /// The memory that the files of the task have taken from the budget.
-    reservation: Arc<MemoryReservation>,
+    limits: Arc<EncodeLimits>,
+    pool: Arc<dyn MemoryPool>,
+    reserved: AtomicUsize,
     elapsed_compute: Time,
 }
 
+impl Drop for EncodeResources {
+    fn drop(&mut self) {
+        self.record_memory(0);
+    }
+}
+
 impl EncodeResources {
-    /// Creates the resources of a writer task. The reservation shows
-    /// the memory pool what the files of the task have taken from the budget.
+    /// Creates the resources of a writer task.
     pub fn new(
-        budget: Arc<EncodeBudget>,
-        reservation: MemoryReservation,
+        limits: Arc<EncodeLimits>,
+        pool: Arc<dyn MemoryPool>,
         elapsed_compute: Time,
     ) -> Self {
         Self {
-            budget,
-            reservation: Arc::new(reservation),
+            limits,
+            pool,
+            reserved: AtomicUsize::new(0),
             elapsed_compute,
-        }
-    }
-
-    /// Takes the bytes from the budget and from the memory pool,
-    /// or returns nothing if either does not have them.
-    pub(super) fn try_charge(&self, bytes: usize) -> Option<Charge> {
-        if !self.budget.try_take(bytes) {
-            return None;
-        }
-        if self.reservation.try_grow(bytes).is_err() {
-            self.budget.give(bytes);
-            return None;
-        }
-        Some(self.charged(bytes))
-    }
-
-    /// Takes the bytes from the budget and from the memory pool
-    /// whether they have them or not.
-    pub(super) fn charge(&self, bytes: usize) -> Charge {
-        self.budget.take(bytes);
-        self.reservation.grow(bytes);
-        self.charged(bytes)
-    }
-
-    fn charged(&self, bytes: usize) -> Charge {
-        Charge {
-            bytes,
-            budget: Some(Arc::clone(&self.budget)),
-            reservation: Arc::clone(&self.reservation),
-        }
-    }
-
-    /// Returns a charge for memory that is taken from the memory pool only,
-    /// whether the memory pool has it or not.
-    pub(super) fn charge_outside_budget(&self) -> Charge {
-        Charge {
-            bytes: 0,
-            budget: None,
-            reservation: Arc::clone(&self.reservation),
         }
     }
 
     /// The size of the input that the jobs of a row group of a file
     /// with the given number of columns receive at a time.
     pub(super) fn slab_bytes(&self, columns: usize) -> usize {
-        self.budget.slab_bytes(columns)
+        self.limits.slab_bytes(columns)
+    }
+
+    /// Marks a file as holding an active row group until the returned guard is dropped.
+    pub(super) fn enter_file(&self) -> ActiveFile {
+        ActiveFile::new(&self.limits)
+    }
+
+    /// Updates the memory recorded for this task in [`EncodeLimits`].
+    pub(super) fn record_memory(&self, bytes: usize) {
+        let prev = self.reserved.swap(bytes, Ordering::AcqRel);
+        if bytes >= prev {
+            self.limits
+                .used_bytes
+                .fetch_add(bytes - prev, Ordering::AcqRel);
+        } else {
+            self.limits
+                .used_bytes
+                .fetch_sub(prev - bytes, Ordering::AcqRel);
+        }
+    }
+
+    /// Whether the memory recorded across the process exceeds the reclaim ceiling.
+    pub(super) fn is_over_ceiling(&self) -> bool {
+        self.limits.used_bytes.load(Ordering::Acquire) > self.limits.reclaim_ceiling
+    }
+
+    /// Returns the dynamic upper bound on the uncompressed input bytes of an
+    /// open row group when process memory or the DataFusion memory pool is
+    /// under pressure, or `usize::MAX` when unconstrained.
+    pub(super) fn file_row_group_bytes(&self) -> usize {
+        let active = self.limits.active_files.load(Ordering::Acquire).max(1);
+        let os_budget = self.limits.row_group_budget;
+        let os_limit = if os_budget < usize::MAX
+            && self.limits.used_bytes.load(Ordering::Acquire) >= os_budget / 2
+        {
+            (os_budget / active).max(MIN_DYNAMIC_ROW_GROUP_BYTES)
+        } else {
+            usize::MAX
+        };
+        let pool_limit = match self.pool.memory_limit() {
+            MemoryLimit::Finite(limit) if active > 1 && self.pool.reserved() >= limit / 2 => {
+                (limit / active).max(MIN_DYNAMIC_ROW_GROUP_BYTES)
+            }
+            _ => usize::MAX,
+        };
+        os_limit.min(pool_limit)
     }
 
     /// Waits while the jobs of the process that wait for their turn to encode
@@ -291,8 +289,8 @@ impl EncodeResources {
     /// have their turn whatever the file that waits does.
     pub(super) async fn admit(&self) {
         loop {
-            let turn = self.budget.turn.notified();
-            if self.budget.waiting.load(Ordering::Acquire) < self.budget.queue {
+            let turn = self.limits.turn.notified();
+            if self.limits.waiting.load(Ordering::Acquire) < self.limits.queue {
                 return;
             }
             turn.await;
@@ -305,7 +303,7 @@ impl EncodeResources {
     /// before the job is counted, which the task of the job would do only
     /// when a thread runs it.
     pub(super) fn waiting(&self) -> Waiting {
-        Waiting::new(&self.budget)
+        Waiting::new(&self.limits)
     }
 
     /// Waits until a job may encode. The job may encode until the returned
@@ -314,68 +312,14 @@ impl EncodeResources {
     /// from here on unless it has been counted since it was created.
     pub(super) async fn job(&self, waiting: Option<Waiting>) -> Result<OwnedSemaphorePermit> {
         let _waiting = waiting.unwrap_or_else(|| self.waiting());
-        Arc::clone(&self.budget.jobs)
+        Arc::clone(&self.limits.jobs)
             .acquire_owned()
             .await
             .map_err(|e| ParquetError::External(Box::new(e)))
     }
 
-    /// The memory that the files of the task have taken from the budget.
-    #[cfg(test)]
-    pub(super) fn charged_size(&self) -> usize {
-        self.reservation.size()
-    }
-
     /// The time that the task has spent on encoding.
     pub(super) fn elapsed_compute(&self) -> &Time {
         &self.elapsed_compute
-    }
-}
-
-/// Memory that is taken from the memory pool, and from the budget
-/// unless the memory is counted outside the budget, until this is dropped.
-pub(super) struct Charge {
-    bytes: usize,
-    budget: Option<Arc<EncodeBudget>>,
-    reservation: Arc<MemoryReservation>,
-}
-
-impl Charge {
-    /// Moves the memory of the other charge of the same kind to this charge.
-    pub fn merge(&mut self, mut other: Charge) {
-        self.bytes += std::mem::take(&mut other.bytes);
-    }
-
-    /// Moves at most the given number of bytes to a new charge.
-    pub fn split(&mut self, bytes: usize) -> Charge {
-        let bytes = bytes.min(self.bytes);
-        self.bytes -= bytes;
-        Charge {
-            bytes,
-            budget: self.budget.clone(),
-            reservation: Arc::clone(&self.reservation),
-        }
-    }
-
-    /// Changes the size of the memory, whether the memory is available or not.
-    pub fn resize(&mut self, bytes: usize) {
-        if bytes > self.bytes {
-            if let Some(budget) = &self.budget {
-                budget.take(bytes - self.bytes);
-            }
-            self.reservation.grow(bytes - self.bytes);
-        } else if bytes < self.bytes {
-            if let Some(budget) = &self.budget {
-                budget.give(self.bytes - bytes);
-            }
-            self.reservation.shrink(self.bytes - bytes);
-        }
-        self.bytes = bytes;
-    }
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        self.resize(0);
     }
 }

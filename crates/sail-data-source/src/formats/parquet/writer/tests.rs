@@ -79,7 +79,7 @@ use crate::formats::parquet::write::plan_writer_input;
 use crate::formats::parquet::writer::encoder::{logical_size, row_group_byte_limit};
 use crate::formats::parquet::writer::exec::ParquetWriteExec;
 use crate::formats::parquet::writer::file::{MAX_UPLOAD_CONCURRENCY, ParquetFileWriter};
-use crate::formats::parquet::writer::resources::{EncodeBudget, EncodeResources};
+use crate::formats::parquet::writer::resources::{EncodeLimits, EncodeResources};
 use crate::formats::parquet::writer::schema::file_schema;
 use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
@@ -112,19 +112,15 @@ fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask 
         max_file_size: 0,
         max_open_files: 100,
         context: Arc::new(TaskContext::default()),
-        budget: EncodeBudget::new(TEST_BUDGET),
+        limits: EncodeLimits::new(),
     }
 }
 
-/// The size of the encode budget of a test task, which has room for the rows of a test.
-const TEST_BUDGET: usize = 64 * 1024 * 1024;
-
 /// The resources of a writer task for a file writer that is used without a task.
-/// The memory pool counts only the memory that the file takes from the budget.
-fn test_resources(budget: Arc<EncodeBudget>, pool: &Arc<dyn MemoryPool>) -> Arc<EncodeResources> {
+fn test_resources(limits: Arc<EncodeLimits>) -> Arc<EncodeResources> {
     Arc::new(EncodeResources::new(
-        budget,
-        MemoryConsumer::new("test").register(pool),
+        limits,
+        Arc::new(UnboundedMemoryPool::default()),
         Time::new(),
     ))
 }
@@ -141,22 +137,16 @@ fn largest_batch(batches: &[RecordBatch]) -> usize {
     batches.iter().map(size).max().unwrap_or(0).max(1)
 }
 
-/// The budgets with which a writer task must write the same files for the batches.
-/// No slab is smaller than a batch, so that no batch is divided.
-fn budget_cases(batches: &[RecordBatch]) -> Vec<Arc<EncodeBudget>> {
+/// The sizes of a slab with which a writer task must write the same files
+/// for the batches. No slab is smaller than a batch, so that no batch is divided.
+fn slab_cases(batches: &[RecordBatch]) -> Vec<Arc<EncodeLimits>> {
     let batch = largest_batch(batches);
     vec![
         // The rows of a row group are one slab.
-        EncodeBudget::new(TEST_BUDGET),
+        EncodeLimits::new(),
         // A slab has one or two batches.
-        EncodeBudget::with_slab_bytes(TEST_BUDGET, batch),
-        EncodeBudget::with_slab_bytes(TEST_BUDGET, 4 * batch),
-        // The writer task encodes all rows itself.
-        EncodeBudget::with_slab_bytes(0, batch),
-        // The writer task encodes the largest batches itself.
-        EncodeBudget::with_slab_bytes(batch / 2, batch),
-        // The writer task waits for the jobs of its file.
-        EncodeBudget::with_slab_bytes(3 * batch, batch),
+        EncodeLimits::with_slab_bytes(batch),
+        EncodeLimits::with_slab_bytes(4 * batch),
     ]
 }
 
@@ -658,6 +648,7 @@ async fn test_memory_limit() -> Result<()> {
         Err(DataFusionError::ResourcesExhausted(_))
     ));
     assert_eq!(list_files(store.as_ref()).await?, vec![]);
+    assert_eq!(pool.reserved(), 0);
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     run_task_with_pool(
@@ -715,7 +706,6 @@ async fn test_memory_limit_ends_row_groups_of_all_directories_early() -> Result<
     // does not have the memory of their row groups.
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
     let mut task = partition_task(Arc::clone(&store), 0, &["p"]);
-    task.budget = EncodeBudget::new(0);
     task.options.global.compression = Some(DFParquetCompression::Uncompressed);
     task.options.global.dictionary_enabled = Some(false);
     run_task_with_pool(task, &schema, batches.clone(), &pool).await?;
@@ -727,6 +717,102 @@ async fn test_memory_limit_ends_row_groups_of_all_directories_early() -> Result<
         row_groups += metadata.num_row_groups();
     }
     assert!(row_groups > 3, "{row_groups}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_memory_limit_waits_for_the_jobs_before_it_ends_row_groups() -> Result<()> {
+    // The runtime of the test has one thread, so the jobs run only when the task
+    // waits for them. The rows have 5.3 MB of values, which the 4 MiB memory pool
+    // does not have, while the three open Zstandard column writers fit once encoded.
+    // So the task waits for the jobs of its file, and the file is the file of a
+    // task without a limit on its memory: no row group ends early.
+    let schema = three_int_schema();
+    let batches = vec![three_int_batch(0..1100)?; 200];
+    let expected = reference_file_of_batches(&TableParquetOptions::default(), &batches)?;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    run_task_with_pool(test_task(Arc::clone(&store), 0), &schema, batches, &pool).await?;
+    assert_eq!(pool.reserved(), 0);
+    let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
+    assert!(data == expected);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_tasks_that_share_a_small_memory_pool_write_their_files() -> Result<()> {
+    let schema = int_schema();
+    let batches = large_batches(&schema, 30)?;
+    let expected = concat_batches(&schema, &batches)?;
+    let store = FaultStore::new();
+    // The rows of a task are 4.8 MiB when they are encoded, so the memory pool
+    // does not have the memory of the row groups of the tasks. No task waits
+    // for the memory of another task: the row groups end early.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * 1024 * 1024));
+    let writes: Vec<_> = (0..8)
+        .map(|partition| {
+            let mut task = large_file_task(&store, Mode::Multipart);
+            task.partition = partition;
+            task.options.global.max_row_group_size = 1024 * 1024;
+            let (schema, batches, pool) = (Arc::clone(&schema), batches.clone(), Arc::clone(&pool));
+            tokio::spawn(tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                async move { run_task_with_pool(task, &schema, batches, &pool).await },
+            ))
+        })
+        .collect();
+    for write in writes {
+        write
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .map_err(|e| DataFusionError::External(Box::new(e)))??;
+    }
+    assert_eq!(pool.reserved(), 0);
+    let mut row_groups = 0;
+    for partition in 0..8 {
+        let name = file_name(partition, 0, ".parquet");
+        let data = read_bytes(store.inner().as_ref(), &name).await?;
+        let (metadata, written) = read_parquet(data)?;
+        assert_eq!(written, expected);
+        row_groups += metadata.num_row_groups();
+    }
+    assert!(row_groups > 8, "{row_groups}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_canceled_task_returns_its_memory_to_the_memory_pool() -> Result<()> {
+    let tasks = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    let schema = int_schema();
+    let store = FaultStore::new();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()?;
+    let mut task = large_file_task(&store, Mode::Multipart);
+    task.context = Arc::new(TaskContext::default().with_runtime(runtime));
+    task.options.global.max_row_group_size = 1024 * 1024;
+    task.options.global.compression = Some(DFParquetCompression::Uncompressed);
+    task.options.global.dictionary_enabled = Some(false);
+    // The input does not end, so the task waits for more data with the rows
+    // of a row group that is not in the file.
+    let input = task_input(&schema, large_batches(&schema, 5)?, false);
+    let metrics = ExecutionPlanMetricsSet::new();
+    let mut stream = Box::pin(task_stream(
+        task,
+        input,
+        MemoryConsumer::new("test").register(&pool),
+        ParquetWriteMetrics::new(&metrics, 0),
+    ));
+    let waiting = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next());
+    assert!(waiting.await.is_err());
+    assert!(pool.reserved() >= 5 * 20_000 * 8, "{}", pool.reserved());
+    drop(stream);
+    wait_for_tasks(tasks).await?;
+    assert_eq!(pool.reserved(), 0);
+    store.wait_for(&[]).await?;
     Ok(())
 }
 
@@ -4711,9 +4797,6 @@ fn large_file_task(store: &Arc<FaultStore>, mode: Mode) -> ParquetWriteTask {
     task.publisher = store.publisher(mode);
     task.buffer_size = 256 * 1024;
     task.options.global.max_row_group_size = 20_000;
-    // The task encodes the rows itself, so that the parts of a file are uploaded
-    // while the task reads its input, whether the jobs of the file have run or not.
-    task.budget = EncodeBudget::new(0);
     task
 }
 
@@ -5238,11 +5321,11 @@ async fn test_row_group_byte_limit_applies_to_first_batch() -> Result<()> {
     let rows: usize = batches.iter().map(|x| x.num_rows()).sum();
     let name = file_name(0, 0, ".parquet");
     let mut files = vec![];
-    for budget in budget_cases(&batches) {
+    for limits in slab_cases(&batches) {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut task = test_task(Arc::clone(&store), 0);
         task.options = options.clone();
-        task.budget = budget;
+        task.limits = limits;
         run_task(task, &schema, batches.clone()).await?;
         files.push(read_bytes(store.as_ref(), &name).await?);
     }
@@ -5259,7 +5342,7 @@ async fn test_row_group_byte_limit_applies_to_first_batch() -> Result<()> {
     assert!(row_groups.len() > 2, "{row_groups:?}");
     assert!(row_groups[0] > 1, "{row_groups:?}");
     assert!(row_groups[0] < batches[0].num_rows() / 2, "{row_groups:?}");
-    // The rows at which the row groups end do not depend on the budget.
+    // The rows at which the row groups end do not depend on the size of a slab.
     for file in &files[1..] {
         assert!(file == &files[0]);
     }
@@ -5333,12 +5416,12 @@ async fn test_jobs_write_the_file_of_the_arrow_writer() -> Result<()> {
 
     for (i, options) in [by_rows, small, plain].into_iter().enumerate() {
         let expected = reference_file_of_batches(&options, &batches)?;
-        for budget in budget_cases(&batches) {
-            let case = format!("options {i} {budget:?}");
+        for limits in slab_cases(&batches) {
+            let case = format!("options {i} {limits:?}");
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let mut task = test_task(Arc::clone(&store), 0);
             task.options = options.clone();
-            task.budget = budget;
+            task.limits = limits;
             // The upload buffer is small, so that the file is uploaded in parts.
             task.buffer_size = 64 * 1024;
             let staged = run_task(task, &schema, batches.clone()).await?;
@@ -5404,13 +5487,12 @@ fn read_back(batches: &[RecordBatch]) -> Result<RecordBatch> {
 async fn write_file_without_task(
     store: &Arc<dyn ObjectStore>,
     options: &TableParquetOptions,
-    budget: Arc<EncodeBudget>,
+    limits: Arc<EncodeLimits>,
     batches: &[RecordBatch],
 ) -> Result<()> {
     let schema = batches[0].schema();
     let mut options = options.clone();
     options.arrow_schema(&schema);
-    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let mut writer = file_writer(
         Arc::clone(store),
         Path::from("file.parquet"),
@@ -5418,7 +5500,7 @@ async fn write_file_without_task(
         WriterPropertiesBuilder::try_from(&options)?.build(),
         false,
         10 * 1024 * 1024,
-        test_resources(budget, &pool),
+        test_resources(limits),
     )?;
     for batch in batches {
         writer.write(batch).await?;
@@ -5458,16 +5540,16 @@ async fn test_encoding_reports_error_of_job() -> Result<()> {
             options.global.max_row_group_bytes = Some("65536".parse()?);
         }
         // The error is found when the row group is added to the file,
-        // when the writer encodes the rows itself, or when the file is completed.
+        // or when the file is completed.
         for batches in [1, 20] {
             let batches = vec![batch.clone(); batches];
             let Err(expected) = reference_file_of_batches(&options, &batches) else {
                 return Err(internal_datafusion_err!("expected an error"));
             };
-            for budget in budget_cases(&batches) {
-                let case = format!("{budget:?}");
+            for limits in slab_cases(&batches) {
+                let case = format!("{limits:?}");
                 let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-                let Err(actual) = write_file_without_task(&store, &options, budget, &batches).await
+                let Err(actual) = write_file_without_task(&store, &options, limits, &batches).await
                 else {
                     return Err(internal_datafusion_err!("expected an error"));
                 };
@@ -5817,11 +5899,11 @@ async fn test_row_groups_end_where_the_options_say() -> Result<()> {
     for (i, (options, expected_row_groups)) in cases.into_iter().enumerate() {
         let name = file_name(0, 0, ".parquet");
         let mut files = vec![];
-        for budget in budget_cases(&batches) {
+        for limits in slab_cases(&batches) {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let mut task = test_task(Arc::clone(&store), 0);
             task.options = options.clone();
-            task.budget = budget;
+            task.limits = limits;
             let staged = run_task(task, &schema, batches.clone()).await?;
             let data = read_bytes(store.as_ref(), &name).await?;
             assert_eq!(
@@ -5831,7 +5913,7 @@ async fn test_row_groups_end_where_the_options_say() -> Result<()> {
             );
             files.push(data);
         }
-        // The file does not depend on the budget.
+        // The file does not depend on the size of a slab.
         for file in &files[1..] {
             assert!(file == &files[0], "case {i}");
         }
@@ -5911,7 +5993,6 @@ async fn wait_for_row_groups(writer: &mut ParquetFileWriter, schema: &SchemaRef)
 async fn test_file_writer_memory_size() -> Result<()> {
     const PART_SIZE: usize = 256 * 1024;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let schema = int_schema();
     // A row group has 1.6 MB of values, which exceeds the size of the encoded data
     // that the writer keeps before the data is handed to the upload.
@@ -5920,8 +6001,6 @@ async fn test_file_writer_memory_size() -> Result<()> {
         .set_compression(Compression::UNCOMPRESSED)
         .set_max_row_group_row_count(Some(200_000))
         .build();
-    let budget = EncodeBudget::new(TEST_BUDGET);
-    let resources = test_resources(Arc::clone(&budget), &pool);
     let mut writer = file_writer(
         store,
         Path::from("file.parquet"),
@@ -5929,59 +6008,46 @@ async fn test_file_writer_memory_size() -> Result<()> {
         props,
         false,
         PART_SIZE,
-        Arc::clone(&resources),
+        test_resources(EncodeLimits::new()),
     )?;
     assert_eq!(writer.memory_size(), 0);
-    // The rows of a row group that are not encoded are taken from the budget,
-    // and the memory pool is told about them.
+    // The rows of a row group are the memory of the file, whether they are
+    // encoded or not: the values are not compressed.
     assert!(!writer.write(&int_batch(&schema, 0..199_999)?).await?);
-    assert_eq!(writer.memory_size(), 0);
-    assert_eq!(budget.used(), 199_999 * 8);
-    assert_eq!(resources.charged_size(), 199_999 * 8);
-    assert_eq!(pool.reserved(), 199_999 * 8);
+    assert!(writer.memory_size() >= 199_999 * 8);
     assert!(writer.write(&int_batch(&schema, 0..1)?).await?);
-    // The row group is in the budget until it is in the file. After that
-    // the memory pool has the encoded data that is not stored. The file keeps
-    // less encoded data than it hands to the upload at a time, and the data
-    // that is handed to the upload is counted until its part is stored.
+    // After the row group is in the file, the file has the encoded data that
+    // is not stored and the retained capacity of the file buffer (capped at
+    // twice the 1 MiB upload threshold).
     wait_for_row_groups(&mut writer, &schema).await?;
-    assert_eq!(budget.used(), 0);
-    assert_eq!(writer.memory_size(), 0);
-    assert!(pool.reserved() > 0);
-    assert!(pool.reserved() <= 1024 * 1024 + PART_SIZE);
+    assert!(writer.memory_size() > 0);
+    assert!(writer.memory_size() <= 2 * 1024 * 1024 + PART_SIZE);
     let file = writer.close().await?;
     assert_eq!(file.num_rows, 200_000);
     assert!(file.size > 1_600_000);
-    Ok(())
-}
 
-#[tokio::test]
-async fn test_file_writer_counts_the_column_writers_that_have_rows() -> Result<()> {
+    // Even after appending a 6.4 MB uncompressed column chunk, the replacement
+    // file buffer capacity is capped at 2 MiB instead of pinning the peak chunk size.
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-    let schema = int_schema();
     let props = WriterProperties::builder()
         .set_dictionary_enabled(false)
         .set_compression(Compression::UNCOMPRESSED)
+        .set_max_row_group_row_count(Some(800_000))
         .build();
-    // The file has no budget, so the writer encodes the rows itself,
-    // and the encoded rows are the memory of the file.
-    let budget = EncodeBudget::new(0);
     let mut writer = file_writer(
         store,
-        Path::from("file.parquet"),
+        Path::from("large-chunk.parquet"),
         Arc::clone(&schema),
         props,
         false,
-        10 * 1024 * 1024,
-        test_resources(Arc::clone(&budget), &pool),
+        PART_SIZE,
+        test_resources(EncodeLimits::new()),
     )?;
-    writer.write(&int_batch(&schema, 0..100_000)?).await?;
-    assert!(writer.memory_size() >= 800_000);
-    assert_eq!(budget.used(), 0);
-    assert_eq!(pool.reserved(), 0);
+    assert!(writer.write(&int_batch(&schema, 0..800_000)?).await?);
+    wait_for_row_groups(&mut writer, &schema).await?;
+    assert!(writer.memory_size() <= 2 * 1024 * 1024 + PART_SIZE);
     let file = writer.close().await?;
-    assert_eq!(file.num_rows, 100_000);
+    assert_eq!(file.num_rows, 800_000);
     Ok(())
 }
 
@@ -6006,13 +6072,14 @@ impl TestRng {
     }
 }
 
-/// Writes a file with batches, options and a budget that are derived from the seed.
-/// The file must be the file of the Arrow writer, or the file of a writer
-/// without a budget when the size of a row group is limited in bytes.
+/// Writes a file with batches, options and a size of a slab that are derived
+/// from the seed. The file must be the file of the Arrow writer, or the file
+/// of a writer with the default size of a slab when the size of a row group
+/// is limited in bytes.
 async fn check_encoding_with_random_settings(
     source: RecordBatch,
     seed: u64,
-    shared: Arc<EncodeBudget>,
+    shared: Arc<EncodeLimits>,
 ) -> Result<()> {
     let mut rng = TestRng(seed);
     // The batches are slices of one batch, as the batches of a query often are.
@@ -6040,14 +6107,13 @@ async fn check_encoding_with_random_settings(
     }
     // A slab has at least the size of the largest batch, so that no batch is divided.
     let slab = largest_batch(&batches) * rng.choose(&[1, 3, 50]);
-    let capacity = rng.choose(&[0, 1, 1000, 30_000, 1_000_000, TEST_BUDGET]);
-    let budget = if rng.below(3) == 0 {
-        // The budget is shared with the other files of the test.
+    let limits = if rng.below(3) == 0 {
+        // The limits are shared with the other files of the test.
         shared
     } else {
-        EncodeBudget::with_slab_bytes(capacity, slab)
+        EncodeLimits::with_slab_bytes(slab)
     };
-    let case = format!("seed {seed} {budget:?}");
+    let case = format!("seed {seed} {limits:?}");
     let name = file_name(0, 0, ".parquet");
     let expected = if options.global.max_row_group_bytes.is_none() {
         reference_file_of_batches(&options, &batches)?
@@ -6055,14 +6121,13 @@ async fn check_encoding_with_random_settings(
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut task = test_task(Arc::clone(&store), 0);
         task.options = options.clone();
-        task.budget = EncodeBudget::new(0);
         run_task(task, &source.schema(), batches.clone()).await?;
         read_bytes(store.as_ref(), &name).await?.to_vec()
     };
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut task = test_task(Arc::clone(&store), 0);
     task.options = options;
-    task.budget = budget;
+    task.limits = limits;
     task.buffer_size = rng.choose(&[64 * 1024, 10 * 1024 * 1024]);
     run_task(task, &source.schema(), batches).await?;
     let data = read_bytes(store.as_ref(), &name).await?;
@@ -6076,8 +6141,8 @@ async fn check_encoding_with_random_settings(
 async fn test_encoding_with_random_settings_writes_the_same_file() -> Result<()> {
     let source = all_types_batch(100)?;
     // The files are written at the same time, so that their jobs share the threads
-    // of the runtime, and some of the files share a budget that is too small for them.
-    let shared = EncodeBudget::with_slab_bytes(200_000, 100_000);
+    // of the runtime, and some of the files share their limits.
+    let shared = EncodeLimits::with_slab_bytes(100_000);
     let tasks: Vec<_> = (0..200)
         .map(|seed| {
             tokio::spawn(check_encoding_with_random_settings(
@@ -6091,19 +6156,18 @@ async fn test_encoding_with_random_settings_writes_the_same_file() -> Result<()>
         task.await
             .map_err(|e| DataFusionError::External(Box::new(e)))??;
     }
-    assert_eq!(shared.used(), 0);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_budget_does_not_change_the_files_of_a_file_row_limit() -> Result<()> {
+async fn test_slab_size_does_not_change_the_files_of_a_file_row_limit() -> Result<()> {
     let batches = vec![all_types_batch(700)?, all_types_batch(550)?];
     let schema = batches[0].schema();
     let mut outputs = vec![];
-    for budget in budget_cases(&batches) {
+    for limits in slab_cases(&batches) {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut task = test_task(Arc::clone(&store), 0);
-        task.budget = budget;
+        task.limits = limits;
         task.max_records_per_file = 1000;
         task.options.global.max_row_group_size = 300;
         let staged = run_task(task, &schema, batches.clone()).await?;
@@ -6140,65 +6204,6 @@ fn three_int_batch(values: std::ops::Range<i64>) -> Result<RecordBatch> {
     )?)
 }
 
-#[tokio::test]
-async fn test_budget_limits_the_rows_that_are_not_encoded() -> Result<()> {
-    // The runtime of the test has one thread, so the jobs run only when
-    // the writer waits for them. A batch has 26,400 bytes of values.
-    // The batches have the same values, so the encoded rows are small.
-    let schema = three_int_schema();
-    let batches = vec![three_int_batch(0..1100)?; 100];
-    let input: usize = batches.len() * 26_400;
-    let mut options = TableParquetOptions::default();
-    options.global.max_row_group_size = 11_000;
-    let expected = reference_file_of_batches(&options, &batches)?;
-    options.arrow_schema(&schema);
-    // The first budget is smaller than a batch.
-    for (capacity, slab) in [
-        (1000, 100_000),
-        (60_000, 26_400),
-        (150_000, 60_000),
-        (600_000, 300_000),
-    ] {
-        let case = format!("budget {capacity} slab {slab}");
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let budget = EncodeBudget::with_slab_bytes(capacity, slab);
-        let resources = test_resources(Arc::clone(&budget), &pool);
-        let mut writer = file_writer(
-            Arc::clone(&store),
-            Path::from("file.parquet"),
-            Arc::clone(&schema),
-            WriterPropertiesBuilder::try_from(&options)?.build(),
-            false,
-            10 * 1024 * 1024,
-            Arc::clone(&resources),
-        )?;
-        let mut most = 0;
-        for batch in &batches {
-            writer.write(batch).await?;
-            most = most.max(budget.used());
-            // The memory pool has what the file has taken from the budget,
-            // and the encoded data that is not stored.
-            assert!(resources.charged_size() >= budget.used(), "{case}");
-            assert_eq!(pool.reserved(), resources.charged_size(), "{case}");
-        }
-        // The budget has the rows that are not encoded, which do not exceed it,
-        // and the row groups that are encoded and not in the file, which are
-        // smaller than the file. Without the budget it would have all rows.
-        assert!(most <= capacity + expected.len(), "{case} {most}");
-        assert!(capacity + expected.len() < input / 2, "{case}");
-        if capacity >= 26_400 {
-            assert!(most >= 26_400, "{case} {most}");
-        }
-        writer.close().await?;
-        assert_eq!(budget.used(), 0, "{case}");
-        assert_eq!(pool.reserved(), 0, "{case}");
-        let data = read_bytes(store.as_ref(), "file.parquet").await?;
-        assert!(data == expected, "{case}");
-    }
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_rows_are_counted_by_the_size_of_their_values() -> Result<()> {
     // The batches are slices of large arrays, and the strings are views of one buffer.
@@ -6220,11 +6225,9 @@ async fn test_rows_are_counted_by_the_size_of_their_values() -> Result<()> {
     options.global.max_row_group_size = 30_000;
     let expected = reference_file_of_batches(&options, &batches)?;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     // The values of a batch have 16 KB of integers and 128 KB of strings,
     // and the buffers of a batch have more than 4 MB.
-    let budget = EncodeBudget::with_slab_bytes(1024 * 1024, 256 * 1024);
-    let resources = test_resources(Arc::clone(&budget), &pool);
+    let resources = test_resources(EncodeLimits::with_slab_bytes(256 * 1024));
     let mut options = options.clone();
     options.arrow_schema(&schema);
     let mut writer = file_writer(
@@ -6237,14 +6240,11 @@ async fn test_rows_are_counted_by_the_size_of_their_values() -> Result<()> {
         Arc::clone(&resources),
     )?;
     writer.write(&batches[0]).await?;
-    assert_eq!(budget.used(), 2000 * 8 + 2000 * 16 + 2000 * 48);
+    assert_eq!(writer.memory_size(), 2000 * 8 + 2000 * 16 + 2000 * 48);
     for batch in &batches[1..] {
         writer.write(batch).await?;
-        assert!(budget.used() <= 1024 * 1024 + expected.len());
     }
     writer.close().await?;
-    assert_eq!(budget.used(), 0);
-    assert_eq!(pool.reserved(), 0);
     let data = read_bytes(store.as_ref(), "file.parquet").await?;
     assert!(data == expected);
     Ok(())
@@ -6391,11 +6391,11 @@ async fn test_encoding_reports_batch_with_other_columns() -> Result<()> {
     )?;
     // The second batch does not have the columns of the schema of the input.
     let other = RecordBatch::try_new(int_schema(), vec![integers])?;
-    for budget in budget_cases(std::slice::from_ref(&batch)) {
-        let case = format!("{budget:?}");
+    for limits in slab_cases(std::slice::from_ref(&batch)) {
+        let case = format!("{limits:?}");
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut task = test_task(Arc::clone(&store), 0);
-        task.budget = budget;
+        task.limits = limits;
         let result = run_task(task, &schema, vec![batch.clone(), other.clone()]).await;
         assert!(
             matches!(&result, Err(e) if e.to_string().contains(
@@ -6403,101 +6403,6 @@ async fn test_encoding_reports_batch_with_other_columns() -> Result<()> {
             )),
             "{case} {result:?}"
         );
-        assert_eq!(list_files(store.as_ref()).await?, vec![]);
-    }
-    Ok(())
-}
-
-/// A memory pool that panics the first time that memory is returned to it.
-#[derive(Debug, Default)]
-struct PanickingPool {
-    panicked: std::sync::atomic::AtomicBool,
-}
-
-impl std::fmt::Display for PanickingPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PanickingPool")
-    }
-}
-
-impl MemoryPool for PanickingPool {
-    fn name(&self) -> &str {
-        "PanickingPool"
-    }
-
-    fn grow(&self, _reservation: &MemoryReservation, _additional: usize) {}
-
-    fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
-        if !self.panicked.swap(true, Ordering::SeqCst) {
-            // The index is out of bounds, which panics.
-            let values: [u8; 0] = [];
-            std::hint::black_box(values[std::hint::black_box(shrink)]);
-        }
-    }
-
-    fn try_grow(&self, _reservation: &MemoryReservation, _additional: usize) -> Result<()> {
-        Ok(())
-    }
-
-    fn reserved(&self) -> usize {
-        0
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_encoding_reports_panic_of_job() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
-    let schema = three_int_schema();
-    // The job of a column panics when it has encoded its rows,
-    // which is when it returns the rows to the budget.
-    for (row_groups, byte_limit) in [(1, false), (5, false), (1, true)] {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let pool: Arc<dyn MemoryPool> = Arc::new(PanickingPool::default());
-        let mut props = WriterProperties::builder().set_max_row_group_row_count(Some(1000));
-        if byte_limit {
-            props = props.set_max_row_group_bytes(Some(1024 * 1024));
-        }
-        let mut writer = file_writer(
-            Arc::clone(&store),
-            Path::from("file.parquet"),
-            Arc::clone(&schema),
-            props.build(),
-            false,
-            10 * 1024 * 1024,
-            test_resources(EncodeBudget::new(TEST_BUDGET), &pool),
-        )?;
-        // The panic is reported when a row group is added to the file while
-        // the file receives rows, when the size of the encoded rows is needed,
-        // or when the file is completed.
-        let mut result = Ok(());
-        for i in 0..row_groups {
-            let written = writer
-                .write(&three_int_batch(i * 1000..(i + 1) * 1000)?)
-                .await;
-            if let Err(e) = written {
-                result = Err(e);
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let result = match result {
-            Ok(()) => writer.close().await.map(|_| ()),
-            Err(e) => {
-                drop(writer);
-                Err(e)
-            }
-        };
-        let Err(e) = result else {
-            return Err(internal_datafusion_err!("expected an error"));
-        };
-        assert!(
-            e.to_string()
-                .contains("the column encoder has panicked: index out of bounds"),
-            "{e}"
-        );
-        wait_for_tasks(tasks).await?;
         assert_eq!(list_files(store.as_ref()).await?, vec![]);
     }
     Ok(())
@@ -6532,11 +6437,13 @@ async fn check_dropped_file_writer_ends_its_jobs() -> Result<()> {
             Arc::clone(&column),
         ],
     )?;
-    for (byte_limit, slab) in [(false, 64 * 1024), (false, TEST_BUDGET), (true, 64 * 1024)] {
+    for (byte_limit, slab) in [
+        (false, 64 * 1024),
+        (false, 64 * 1024 * 1024),
+        (true, 64 * 1024),
+    ] {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let budget = EncodeBudget::with_slab_bytes(TEST_BUDGET, slab);
-        let resources = test_resources(Arc::clone(&budget), &pool);
+        let resources = test_resources(EncodeLimits::with_slab_bytes(slab));
         let mut props = WriterProperties::builder().set_max_row_group_row_count(Some(10_000));
         if byte_limit {
             props = props.set_max_row_group_bytes(Some(1024 * 1024 * 1024));
@@ -6566,9 +6473,6 @@ async fn check_dropped_file_writer_ends_its_jobs() -> Result<()> {
         // The batch has the remaining references.
         assert_eq!(Arc::strong_count(&column), 4);
         wait_for_tasks(tasks).await?;
-        assert_eq!(budget.used(), 0);
-        assert_eq!(resources.charged_size(), 0);
-        assert_eq!(pool.reserved(), 0);
         assert_eq!(list_files(store.as_ref()).await?, vec![]);
     }
     Ok(())
@@ -6601,8 +6505,6 @@ async fn test_dropped_file_writer_stops_a_job_that_is_encoding() -> Result<()> {
     ));
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![strings])?;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-    let budget = EncodeBudget::with_slab_bytes(usize::MAX, usize::MAX);
     let mut writer = file_writer(
         Arc::clone(&store),
         Path::from("file.parquet"),
@@ -6614,7 +6516,7 @@ async fn test_dropped_file_writer_stops_a_job_that_is_encoding() -> Result<()> {
             .build(),
         false,
         10 * 1024 * 1024,
-        test_resources(Arc::clone(&budget), &pool),
+        test_resources(EncodeLimits::with_slab_bytes(usize::MAX)),
     )?;
     for _ in 0..400 {
         writer.write(&batch).await?;
@@ -6626,8 +6528,6 @@ async fn test_dropped_file_writer_stops_a_job_that_is_encoding() -> Result<()> {
     closing.abort();
     wait_for_tasks(tasks).await?;
     assert!(start.elapsed() < std::time::Duration::from_secs(2));
-    assert_eq!(budget.used(), 0);
-    assert_eq!(pool.reserved(), 0);
     assert_eq!(list_files(store.as_ref()).await?, vec![]);
     Ok(())
 }
@@ -6643,11 +6543,11 @@ async fn test_canceled_task_with_jobs_removes_staged_files_and_ends_tasks() -> R
     // that are not in the file yet.
     let mut batches = seven_row_batches(&schema, 3)?;
     batches.push(int_batch(&schema, 21..23)?);
-    for budget in budget_cases(&batches) {
+    for limits in slab_cases(&batches) {
         let store = FaultStore::new();
         let input = task_input(&schema, batches.clone(), false);
         let mut task = fault_task(&store, Mode::Rename);
-        task.budget = Arc::clone(&budget);
+        task.limits = limits;
         let mut stream = Box::pin(write_stream(task, input));
         let waiting = tokio::time::timeout(std::time::Duration::from_millis(100), stream.next());
         assert!(waiting.await.is_err());
@@ -6655,7 +6555,6 @@ async fn test_canceled_task_with_jobs_removes_staged_files_and_ends_tasks() -> R
         drop(stream);
         store.wait_for(&[]).await?;
         wait_for_tasks(tasks).await?;
-        assert_eq!(budget.used(), 0);
     }
     Ok(())
 }
@@ -6704,8 +6603,6 @@ async fn test_canceled_task_stops_the_file_that_is_being_completed() -> Result<(
     // The object store does not answer the requests for the parts of a file.
     let gate = store.hold("PART");
     let mut task = large_file_task(&store, Mode::Multipart);
-    let budget = EncodeBudget::new(TEST_BUDGET);
-    task.budget = Arc::clone(&budget);
     // The first file has 12 row groups of about 160 KiB when it has all its
     // rows, and it is completed while the second file receives rows: its row
     // groups are added to it until it has as many parts without an answer
@@ -6722,7 +6619,6 @@ async fn test_canceled_task_stops_the_file_that_is_being_completed() -> Result<(
     // The file that was being completed does not wait for the object store:
     // its jobs end, what they have encoded is released, and its upload is aborted.
     wait_for_tasks(tasks).await?;
-    assert_eq!(budget.used(), 0);
     store.wait_for(&[]).await?;
     assert_eq!(store.count("ABORT"), 1);
     assert_eq!(store.count("COMPLETE"), 0);
@@ -6733,9 +6629,7 @@ async fn test_canceled_task_stops_the_file_that_is_being_completed() -> Result<(
 async fn test_slow_input_does_not_keep_completed_row_groups() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(directory.path())?);
-    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-    let budget = EncodeBudget::new(TEST_BUDGET);
-    let resources = test_resources(Arc::clone(&budget), &pool);
+    let resources = test_resources(EncodeLimits::new());
     // A row group has 2.4 MB of values, and the parts of the upload have 64 KiB.
     let props = WriterProperties::builder()
         .set_dictionary_enabled(false)
@@ -6771,10 +6665,9 @@ async fn test_slow_input_does_not_keep_completed_row_groups() -> Result<()> {
         batches += 1;
         assert!(batches < 100);
     }
-    // The row groups that are in the file are not in the budget, which has
-    // at most the rows of the third row group. The batches of that row group
-    // have one row each, and they are counted when they are combined.
-    assert!(budget.used() <= (1 + batches) * 24);
+    // The row groups that are in the file are not the memory of the file, which
+    // has the rows of the third row group and the encoded data that is not stored.
+    assert!(writer.memory_size() < 2_400_000);
     // The uploaded parts are complete when the next part is accepted, so wait for them.
     for _ in 0..500 {
         if uploaded()? > 4_000_000 {
@@ -6795,8 +6688,8 @@ async fn test_task_does_not_poll_slow_input_while_waiting() -> Result<()> {
     let mut options = TableParquetOptions::default();
     options.global.max_row_group_size = 300;
     let expected = reference_file_of_batches(&options, &batches)?;
-    for budget in budget_cases(&batches) {
-        let case = format!("{budget:?}");
+    for limits in slab_cases(&batches) {
+        let case = format!("{limits:?}");
         let polls = Arc::new(AtomicUsize::new(0));
         let mut slow = Box::pin(futures::stream::iter(batches.clone()).then(|batch| async {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -6813,7 +6706,7 @@ async fn test_task_does_not_poll_slow_input_while_waiting() -> Result<()> {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut task = test_task(Arc::clone(&store), 0);
         task.options = options.clone();
-        task.budget = budget;
+        task.limits = limits;
         let publisher = task.publisher.clone();
         let staged = read_files(write_stream(task, input)).await?;
         publish_files(&publisher, &staged).await?;
@@ -6826,13 +6719,9 @@ async fn test_task_does_not_poll_slow_input_while_waiting() -> Result<()> {
     Ok(())
 }
 
-/// Writes the same rows to many files that share a budget, a batch to each file
-/// in turn, as a task does for the directories of a partitioned table.
-async fn check_many_files_share_a_budget(
-    files: usize,
-    budget: Arc<EncodeBudget>,
-    pool: Arc<dyn MemoryPool>,
-) -> Result<()> {
+/// Writes the same rows to many files that share their limits, a batch
+/// to each file in turn, as a task does for the directories of a partitioned table.
+async fn check_many_files_share_limits(files: usize, limits: Arc<EncodeLimits>) -> Result<()> {
     let schema = three_int_schema();
     let batches = (0..20)
         .map(|i| three_int_batch(i * 37..(i + 1) * 37))
@@ -6843,7 +6732,7 @@ async fn check_many_files_share_a_budget(
     options.arrow_schema(&schema);
     let props = WriterPropertiesBuilder::try_from(&options)?.build();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let resources = test_resources(Arc::clone(&budget), &pool);
+    let resources = test_resources(Arc::clone(&limits));
     let mut writers = vec![];
     for i in 0..files {
         writers.push(file_writer(
@@ -6856,68 +6745,45 @@ async fn check_many_files_share_a_budget(
             Arc::clone(&resources),
         )?);
     }
-    let rows = budget.capacity() + files * expected.len();
     for batch in &batches {
         for writer in &mut writers {
             writer.write(batch).await?;
         }
-        // The budget has at most its size in rows, and the row groups
-        // that are encoded and not in a file.
-        assert!(budget.used() <= rows, "{budget:?}");
     }
     for writer in writers {
         writer.close().await?;
     }
-    assert_eq!(pool.reserved(), 0);
     for i in [0, files / 2, files - 1] {
         let data = read_bytes(store.as_ref(), &format!("file-{i}.parquet")).await?;
-        assert!(data == expected, "file {i} {budget:?}");
+        assert!(data == expected, "file {i} {limits:?}");
     }
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_many_files_share_a_small_budget() -> Result<()> {
-    // The rows of a file have 17,760 bytes. No file waits for the budget,
-    // so the files are written whatever the files that received rows
-    // before them have taken, and whether they are written by one task
-    // or by several tasks at the same time.
-    for capacity in [0, 100, 20_000, 1_000_000] {
-        let budget = EncodeBudget::with_slab_bytes(capacity, 4096);
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let write = check_many_files_share_a_budget(1000, Arc::clone(&budget), pool);
-        tokio::time::timeout(std::time::Duration::from_secs(120), write)
-            .await
+async fn test_many_files_share_the_limits_of_their_jobs() -> Result<()> {
+    // No file waits for another file to receive rows, so the files are written
+    // whatever the files that received rows before them have started, and
+    // whether they are written by one task or by several tasks at the same time.
+    let limits = EncodeLimits::with_slab_bytes(4096);
+    let write = check_many_files_share_limits(1000, Arc::clone(&limits));
+    tokio::time::timeout(std::time::Duration::from_secs(120), write)
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))??;
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            tokio::spawn(tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                check_many_files_share_limits(125, Arc::clone(&limits)),
+            ))
+        })
+        .collect();
+    for task in tasks {
+        task.await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
             .map_err(|e| DataFusionError::External(Box::new(e)))??;
-        assert_eq!(budget.used(), 0);
-
-        let tasks: Vec<_> = (0..8)
-            .map(|_| {
-                let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-                tokio::spawn(tokio::time::timeout(
-                    std::time::Duration::from_secs(120),
-                    check_many_files_share_a_budget(125, Arc::clone(&budget), pool),
-                ))
-            })
-            .collect();
-        for task in tasks {
-            task.await
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .map_err(|e| DataFusionError::External(Box::new(e)))??;
-        }
-        assert_eq!(budget.used(), 0);
     }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_memory_pool_without_room_slows_the_files_instead_of_failing() -> Result<()> {
-    // The rows of a file have 17,760 bytes and the pool has room for 3,000,
-    // so the files keep few rows for the jobs and the writer encodes the rest.
-    let budget = EncodeBudget::with_slab_bytes(TEST_BUDGET, 4096);
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(3000));
-    check_many_files_share_a_budget(20, Arc::clone(&budget), Arc::clone(&pool)).await?;
-    assert_eq!(pool.reserved(), 0);
+    assert_eq!(limits.waiting_jobs(), 0);
     Ok(())
 }
 
@@ -6926,17 +6792,10 @@ async fn test_batch_that_is_larger_than_a_slab_is_divided() -> Result<()> {
     let schema = three_int_schema();
     // The batch has 2.4 MB of values, which is more than a slab and more than a row group.
     let batch = three_int_batch(0..100_000)?;
-    for (capacity, slab, row_group) in [
-        (TEST_BUDGET, 100_000, 1024 * 1024),
-        (TEST_BUDGET, 100_000, 30_000),
-        (150_000, 100_000, 30_000),
-        (TEST_BUDGET, 1000, 30_000),
-        (0, 100_000, 30_000),
-    ] {
-        let case = format!("budget {capacity} slab {slab} row group {row_group}");
+    for (slab, row_group) in [(100_000, 1024 * 1024), (100_000, 30_000), (1000, 30_000)] {
+        let case = format!("slab {slab} row group {row_group}");
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let budget = EncodeBudget::with_slab_bytes(capacity, slab);
+        let limits = EncodeLimits::with_slab_bytes(slab);
         let mut writer = file_writer(
             Arc::clone(&store),
             Path::from("file.parquet"),
@@ -6946,12 +6805,11 @@ async fn test_batch_that_is_larger_than_a_slab_is_divided() -> Result<()> {
                 .build(),
             false,
             10 * 1024 * 1024,
-            test_resources(Arc::clone(&budget), &pool),
+            test_resources(Arc::clone(&limits)),
         )?;
         writer.write(&batch).await?;
         let file = writer.close().await?;
         assert_eq!(file.num_rows, 100_000, "{case}");
-        assert_eq!(budget.used(), 0, "{case}");
         let (metadata, data) = read_parquet(read_bytes(store.as_ref(), "file.parquet").await?)?;
         assert_eq!(data, batch, "{case}");
         let row_groups: Vec<_> = metadata.row_groups().iter().map(|x| x.num_rows()).collect();
@@ -6979,10 +6837,9 @@ async fn test_batches_of_few_rows_are_combined() -> Result<()> {
     assert_eq!(rows, vec![1024, 1024, 952, 1024, 1024, 952, 1000]);
     let expected = reference_file_of_batches(&options, &batches)?;
     options.arrow_schema(&schema);
-    for budget in budget_cases(&combined) {
-        let case = format!("{budget:?}");
+    for limits in slab_cases(&combined) {
+        let case = format!("{limits:?}");
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         let mut writer = file_writer(
             Arc::clone(&store),
             Path::from("file.parquet"),
@@ -6990,18 +6847,13 @@ async fn test_batches_of_few_rows_are_combined() -> Result<()> {
             WriterPropertiesBuilder::try_from(&options)?.build(),
             false,
             10 * 1024 * 1024,
-            test_resources(Arc::clone(&budget), &pool),
+            test_resources(Arc::clone(&limits)),
         )?;
         for batch in &batches {
             writer.write(batch).await?;
-            // The batches that are not combined yet are not counted, and the file
-            // has at most 32 of them, so the budget has less than the rows.
-            assert!(budget.used() <= budget.capacity() + 7000 * 24, "{case}");
         }
         let file = writer.close().await?;
         assert_eq!(file.num_rows, 7000, "{case}");
-        assert_eq!(budget.used(), 0, "{case}");
-        assert_eq!(pool.reserved(), 0, "{case}");
         let data = read_bytes(store.as_ref(), "file.parquet").await?;
         assert!(data == expected, "{case}");
         let (metadata, data) = read_parquet(data)?;
@@ -7725,9 +7577,9 @@ async fn test_dictionaries_of_all_types_are_written_with_their_values() -> Resul
             let schema = batches[0].schema();
             // The file is the file of the Arrow writer for the batches, however
             // the rows are divided among the jobs that encode them.
-            let budgets = match (&values, keys) {
-                (DataType::Utf8, DataType::Int8) => budget_cases(&batches),
-                _ => vec![EncodeBudget::new(TEST_BUDGET)],
+            let limits_of_case = match (&values, keys) {
+                (DataType::Utf8, DataType::Int8) => slab_cases(&batches),
+                _ => vec![EncodeLimits::new()],
             };
             // Content-defined chunking does not depend on the keys.
             let chunkings: &[bool] = match keys {
@@ -7735,11 +7587,11 @@ async fn test_dictionaries_of_all_types_are_written_with_their_values() -> Resul
                 _ => &[false],
             };
             for &chunking in chunkings {
-                for budget in &budgets {
+                for limits in &limits_of_case {
                     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
                     let mut task = test_task(Arc::clone(&store), 0);
                     task.options.global.content_defined_chunking.enabled = chunking;
-                    task.budget = Arc::clone(budget);
+                    task.limits = Arc::clone(limits);
                     let expected = reference_file_of_batches(&task.options, &batches)?;
                     run_task(task, &schema, batches.clone()).await?;
                     let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
@@ -7994,9 +7846,7 @@ async fn test_jobs_are_counted_as_waiting_when_they_are_created() -> Result<()> 
     // of a job runs before the writer task waits.
     // The batch has more rows than the batches that are combined before they are encoded.
     let batch = three_int_batch(0..2000)?;
-    let budget =
-        EncodeBudget::with_slab_bytes(TEST_BUDGET, largest_batch(std::slice::from_ref(&batch)));
-    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let limits = EncodeLimits::with_slab_bytes(largest_batch(std::slice::from_ref(&batch)));
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut writer = file_writer(
         Arc::clone(&store),
@@ -8005,21 +7855,21 @@ async fn test_jobs_are_counted_as_waiting_when_they_are_created() -> Result<()> 
         WriterProperties::builder().build(),
         true,
         1024 * 1024,
-        test_resources(Arc::clone(&budget), &pool),
+        test_resources(Arc::clone(&limits)),
     )?;
-    assert_eq!(budget.waiting_jobs(), 0);
+    assert_eq!(limits.waiting_jobs(), 0);
     // The batch has the size of a slab, so the file starts a job for each column.
     writer.write(&batch).await?;
-    assert_eq!(budget.waiting_jobs(), 3);
+    assert_eq!(limits.waiting_jobs(), 3);
     // The queue of the one thread has room for one job, so the file starts
     // the jobs of the next slab only when the jobs that waited have had their
     // turn. The jobs of the next slab continue with the column writers of
     // the jobs before them, which have ended, and they are counted when
     // their tasks run and they wait for a turn.
     writer.write(&batch).await?;
-    assert_eq!(budget.waiting_jobs(), 0);
+    assert_eq!(limits.waiting_jobs(), 0);
     writer.close().await?;
-    assert_eq!(budget.waiting_jobs(), 0);
+    assert_eq!(limits.waiting_jobs(), 0);
     let data = read_bytes(store.as_ref(), "table/file.parquet").await?;
     assert_eq!(read_parquet(data)?.1.num_rows(), 4000);
     Ok(())
@@ -8109,5 +7959,97 @@ async fn test_sorted_single_writer_merges_narrow_dictionary_partitions_without_o
         .map(|i| (ids.value(i), tags.value(i).to_string()))
         .collect();
     assert_eq!(actual, expected_rows);
+    Ok(())
+}
+
+#[test]
+fn test_pressure_gated_row_group_budget_and_active_files() {
+    // 3 GiB container -> row_group_budget = 256 MiB, pressure gate = 128 MiB,
+    // reclaim_ceiling = 384 MiB.
+    let limits = EncodeLimits::with_available_memory(Some(3 << 30));
+    let resources = test_resources(Arc::clone(&limits));
+    let mut guards: Vec<_> = (0..5000).map(|_| resources.enter_file()).collect();
+    assert_eq!(limits.active_files(), 5000);
+
+    // Below half of row_group_budget (128 MiB), Tier 1 returns usize::MAX even
+    // when thousands of partition files are open simultaneously.
+    resources.record_memory(128 * 1024 * 1024 - 1);
+    assert_eq!(resources.file_row_group_bytes(), usize::MAX);
+    assert!(!resources.is_over_ceiling());
+
+    // At or above 128 MiB, Tier 1 clamps per-file row-group bytes with a 4 MiB floor.
+    resources.record_memory(128 * 1024 * 1024);
+    assert_eq!(resources.file_row_group_bytes(), 4 * 1024 * 1024);
+
+    guards.truncate(24);
+    assert_eq!(limits.active_files(), 24);
+    assert_eq!(resources.file_row_group_bytes(), (256 * 1024 * 1024) / 24);
+
+    // Reclaim ceiling triggers strictly above 384 MiB.
+    resources.record_memory(384 * 1024 * 1024);
+    assert!(!resources.is_over_ceiling());
+    resources.record_memory(384 * 1024 * 1024 + 1);
+    assert!(resources.is_over_ceiling());
+
+    drop(guards);
+    assert_eq!(limits.active_files(), 0);
+    drop(resources);
+    assert_eq!(limits.used_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_process_memory_ceiling_ends_row_groups_early_with_unbounded_pool() -> Result<()> {
+    let schema = int_schema();
+    let batches = large_batches(&schema, 60)?;
+    let expected = concat_batches(&schema, &batches)?;
+    let store = FaultStore::new();
+    // 48 MiB simulated container -> row_group_budget = 4 MiB, reclaim_ceiling = 6 MiB,
+    // while the DataFusion pool itself is unbounded.
+    let limits = EncodeLimits::with_available_memory(Some(48 * 1024 * 1024));
+    let mut task = large_file_task(&store, Mode::Multipart);
+    task.limits = Arc::clone(&limits);
+    task.options.global.max_row_group_size = 2 * 1024 * 1024;
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    run_task_with_pool(task, &schema, batches, &pool).await?;
+    assert_eq!(limits.used_bytes(), 0);
+    assert_eq!(limits.active_files(), 0);
+    assert_eq!(pool.reserved(), 0);
+
+    let name = file_name(0, 0, ".parquet");
+    let data = read_bytes(store.inner().as_ref(), &name).await?;
+    let (metadata, written) = read_parquet(data)?;
+    assert_eq!(written, expected);
+    assert!(metadata.num_row_groups() > 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_zstd_open_column_writer_memory_accounting() -> Result<()> {
+    let schema = int_schema();
+    let batch = int_batch(&schema, 0..20_000)?;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(Default::default()))
+        .set_data_page_row_count_limit(1024)
+        .set_max_row_group_row_count(Some(100_000))
+        .build();
+    let limits = EncodeLimits::new();
+    let mut writer = file_writer(
+        store,
+        Path::from("zstd.parquet"),
+        Arc::clone(&schema),
+        props,
+        true,
+        10 * 1024 * 1024,
+        test_resources(Arc::clone(&limits)),
+    )?;
+    writer.write(&batch).await?;
+    assert_eq!(limits.active_files(), 1);
+    writer.wait_for_jobs().await?;
+    assert!(writer.flushable_size() >= 768 * 1024);
+    writer.flush().await?;
+    assert_eq!(limits.active_files(), 0);
+    assert_eq!(writer.flushable_size(), 0);
+    writer.close().await?;
     Ok(())
 }

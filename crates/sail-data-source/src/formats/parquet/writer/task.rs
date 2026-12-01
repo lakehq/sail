@@ -26,7 +26,9 @@ use crate::formats::parquet::writer::file::{
     MAX_UPLOAD_CONCURRENCY, ParquetFileWriter, build_writer_properties_builder,
 };
 use crate::formats::parquet::writer::partition::{PartitionRouter, PartitionedWriter};
-use crate::formats::parquet::writer::resources::{EncodeBudget, EncodeResources};
+use crate::formats::parquet::writer::resources::{
+    EncodeLimits, EncodeResources, MIN_DYNAMIC_ROW_GROUP_BYTES,
+};
 use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
 use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
 use crate::listing::commit::{commit_messages, panic_message, writer_output_batch};
@@ -72,7 +74,7 @@ pub struct ParquetWriteTask {
     pub context: Arc<TaskContext>,
     /// The memory that the files of the task share with the other files
     /// of the process for the rows that are not encoded.
-    pub budget: Arc<EncodeBudget>,
+    pub limits: Arc<EncodeLimits>,
 }
 
 /// The metrics of one Parquet writer task.
@@ -355,6 +357,11 @@ impl FileFactory {
         )
     }
 
+    /// The encoding resources of the task.
+    pub(super) fn resources(&self) -> &EncodeResources {
+        &self.resources
+    }
+
     /// The time that the task has spent on encoding.
     pub fn elapsed_compute(&self) -> &Time {
         self.resources.elapsed_compute()
@@ -491,9 +498,23 @@ impl DirectoryWriter {
         self.next_counter > 0
     }
 
+    pub fn flushable_size(&self) -> usize {
+        self.writer.as_ref().map_or(0, |x| x.flushable_size())
+    }
+
     pub fn memory_size(&self) -> usize {
         self.writer.as_ref().map_or(0, |x| x.memory_size())
             + self.closing.as_ref().map_or(0, |x| x.memory_size)
+    }
+
+    /// Waits for the jobs of the open file and for the file that is being
+    /// completed, which ends no row group early.
+    pub async fn wait_for_jobs(&mut self) -> Result<()> {
+        self.wait_for_closing().await?;
+        if let Some(writer) = &mut self.writer {
+            writer.wait_for_jobs().await?;
+        }
+        Ok(())
     }
 
     /// Adds the rows of the open file to the file as row groups, and waits for
@@ -547,10 +568,25 @@ impl TaskOutput {
         }
     }
 
+    fn flushable_size(&self) -> usize {
+        match self {
+            Self::Directory(x) => x.flushable_size(),
+            Self::Partitioned(x) => x.flushable_size(),
+        }
+    }
+
     fn memory_size(&self) -> usize {
         match self {
             Self::Directory(x) => x.memory_size(),
             Self::Partitioned(x) => x.memory_size(),
+        }
+    }
+
+    /// Waits for the jobs of all files, which ends no row group early.
+    async fn wait_for_jobs(&mut self) -> Result<()> {
+        match self {
+            Self::Directory(x) => x.wait_for_jobs().await,
+            Self::Partitioned(x) => x.wait_for_jobs().await,
         }
     }
 
@@ -577,32 +613,25 @@ impl TaskOutput {
     }
 }
 
-/// Reserves the memory of files in the memory pool.
+/// Reserves the memory of files in the memory pool, and returns whether
+/// the memory pool has the memory.
 ///
-/// When the memory pool does not have the memory, the rows of the files are
-/// added to the files as row groups, which have fewer rows than they would
-/// have otherwise, and the files then use no memory that is reserved here.
-/// The write fails only when the memory that the files have needed since
+/// The write fails when the memory that the files have needed since
 /// the last call is more than the memory pool has in total.
-pub(super) async fn reserve_or_flush<F>(
+pub(super) fn try_reserve(
     reservation: &MemoryReservation,
     pool: &Arc<dyn MemoryPool>,
     size: usize,
-    flush: F,
-) -> Result<bool>
-where
-    F: Future<Output = Result<()>>,
-{
+) -> Result<bool> {
     let Err(error) = reservation.try_resize(size) else {
-        return Ok(false);
+        return Ok(true);
     };
     if let MemoryLimit::Finite(limit) = pool.memory_limit()
         && size.saturating_sub(reservation.size()) > limit
     {
         return Err(error);
     }
-    flush.await?;
-    Ok(true)
+    Ok(false)
 }
 
 /// Writes one input partition.
@@ -683,7 +712,7 @@ pub fn write_partition(
 }
 
 /// Writes rows to the files of a task, and keeps the memory of the files
-/// in the memory pool up to date.
+/// in the memory pool and process limits up to date.
 async fn write_rows(
     output: &mut TaskOutput,
     factory: &FileFactory,
@@ -693,9 +722,28 @@ async fn write_rows(
 ) -> Result<()> {
     output.write(factory, batch).await?;
     let size = output.memory_size();
-    if reserve_or_flush(reservation, pool, size, output.flush()).await? {
-        reservation.try_resize(output.memory_size())?;
+    factory.resources.record_memory(size);
+    if try_reserve(reservation, pool, size)? && !factory.resources.is_over_ceiling() {
+        return Ok(());
     }
+    // The files first encode the rows that they keep for their jobs.
+    output.wait_for_jobs().await?;
+    let size = output.memory_size();
+    factory.resources.record_memory(size);
+    if reservation.try_resize(size).is_ok()
+        && (!factory.resources.is_over_ceiling()
+            || output.flushable_size() <= MIN_DYNAMIC_ROW_GROUP_BYTES)
+    {
+        return Ok(());
+    }
+    // Their rows are then added to them as row groups, which have fewer rows
+    // than they would have otherwise. After that the files keep only their
+    // encoded data that the object store has not stored. They cannot return
+    // it, so it is reserved whether the memory pool has it or not.
+    output.flush().await?;
+    let size = output.memory_size();
+    factory.resources.record_memory(size);
+    reservation.resize(size);
     Ok(())
 }
 
@@ -728,13 +776,10 @@ async fn write_files(
     // The plan has checked the columns. They are checked here as well,
     // since a task can be created without the plan.
     check_file_columns(schema.fields().iter().map(|field| field.as_ref()))?;
-    // The memory that the files take from the encode budget, and the encoded data
-    // that the object store has not stored, are counted separately from
-    // the memory of the encoders.
     let pool = Arc::clone(task.context.memory_pool());
     let resources = Arc::new(EncodeResources::new(
-        Arc::clone(&task.budget),
-        reservation.new_empty(),
+        Arc::clone(&task.limits),
+        Arc::clone(&pool),
         metrics.elapsed_compute.clone(),
     ));
     // A Parquet file takes its number of rows from its columns,
@@ -799,6 +844,7 @@ async fn write_files(
         output.open(&factory)?;
     }
     output.close(&factory, &reservation, &pool).await?;
+    factory.resources.record_memory(0);
     reservation.free();
     files.record_metrics(&metrics);
     Ok(())

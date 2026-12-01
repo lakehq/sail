@@ -18,15 +18,16 @@ use datafusion::parquet::arrow::arrow_writer::{
     ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory, ArrowWriterOptions,
     compute_leaves,
 };
+use datafusion::parquet::basic::Compression;
 use datafusion::parquet::errors::{ParquetError, Result};
-use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::parquet::file::properties::{DEFAULT_WRITE_BATCH_SIZE, WriterProperties};
 use datafusion::parquet::file::writer::SerializedFileWriter;
 use datafusion_datasource::write::SharedBuffer;
 use sail_common_datafusion::data_type::contains_dictionary;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
-use crate::formats::parquet::writer::resources::{Charge, EncodeResources, Waiting};
+use crate::formats::parquet::writer::resources::{ActiveFile, EncodeResources, Waiting};
 use crate::listing::commit::panic_message;
 use crate::listing::staging::{Publish, StagedUpload, upload_error};
 
@@ -35,18 +36,11 @@ use crate::listing::staging::{Publish, StagedUpload, upload_error};
 const UPLOAD_THRESHOLD: usize = 1024 * 1024;
 
 /// The time for which a task encodes or copies data before it lets the other
-/// tasks of the runtime run.
-///
-/// The jobs run on the threads of the runtime, where a task that does not
-/// yield delays every other task. Measured with 48 files of 16 columns that
-/// were written at the same time on 48 threads, as the time of the write and
-/// the delay of a timer of 1 ms on the same runtime at the 99th percentile:
-/// 6.32 s and 88 ms without yielding, 6.37 s and 52 ms with 20 ms,
-/// 6.43 s and 27 ms with 10 ms, 6.58 s and 10 ms with 5 ms, and 7.05 s and
-/// 4.5 ms with 1 ms. With the jobs on the threads for blocking tasks instead,
-/// the write took 6.56 s, the timer was 486 ms late, and the process used
-/// 1.8 times the memory.
-const TIME_SLICE: Duration = Duration::from_millis(10);
+/// tasks of the runtime run, since the jobs run on the threads of the runtime.
+/// Arrow 60.2, 24 threads, 48 files of 16 columns: a query of a second session
+/// took 34 to 37 ms at the 99th percentile with 2 ms, 69 to 91 ms with 10 ms,
+/// and 94 to 154 ms with 20 ms.
+const TIME_SLICE: Duration = Duration::from_millis(2);
 
 /// The size of the values of the largest column of a row group at which
 /// the row group ends when the options of the write do not limit the size
@@ -54,28 +48,17 @@ const TIME_SLICE: Duration = Duration::from_millis(10);
 ///
 /// The values of a column of a row group are encoded by one thread at
 /// a time, so a file whose rows are mostly in one column is encoded by as
-/// many threads as it has row groups that are not complete. Measured with
-/// 2 million rows of one string of 1 KiB that were written to one file:
-/// 2.61 s without a limit, where a row group has 1 GiB, 1.84 s with 512 MiB,
-/// 1.58 s with 256 MiB, 1.06 s with 128 MiB, and 0.95 s with 64 MiB.
-/// The limit is on the largest column and not on the row group, since a row
-/// group with fewer rows costs a table with many columns: with a limit of
-/// 128 MiB on the row group, 10 million rows of 121 columns took 2.76 s
-/// for a file of 4,281 MB, and 1.64 s for a file of 3,213 MB without it.
-/// This is also the size at which Spark ends a row group.
+/// many threads as it has row groups that are not complete. The limit is on
+/// the largest column and not on the row group, since a row group with fewer
+/// rows costs a table with many columns. This is also the size at which Spark
+/// ends a row group.
 const COLUMN_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 
 /// The number of rows below which a batch is combined with the batches after it
-/// before its rows are encoded or kept for the jobs.
-///
-/// A batch has a cost for each of its columns that does not depend on its rows:
-/// an array with two rows used about 250 bytes of memory and took longer
-/// to encode than a thousand rows of a larger array. Measured with 20 million
-/// rows of 17 columns that 48 tasks wrote to 100 directories each, in batches
-/// of two rows for each directory: 9.6 s, 437 s of CPU time and 55 GiB without
-/// combining the batches, and 5.8 s, 257 s and 19 GiB with it. A column writer
-/// takes at most this number of rows at a time, so larger batches are not combined.
-const SMALL_BATCH_ROWS: usize = 1024;
+/// before its rows are encoded or kept for the jobs. A column writer takes at
+/// most [`DEFAULT_WRITE_BATCH_SIZE`] rows at a time, so larger batches are not
+/// combined.
+const SMALL_BATCH_ROWS: usize = DEFAULT_WRITE_BATCH_SIZE;
 
 /// The number of small batches that are combined at a time. This is the square
 /// root of [`SMALL_BATCH_ROWS`]: batches of one row are combined to batches of
@@ -83,6 +66,12 @@ const SMALL_BATCH_ROWS: usize = 1024;
 /// is no longer small. So a row is copied twice at most, and a file keeps
 /// less than twice this number of small batches.
 const SMALL_BATCH_COUNT: usize = 32;
+const _: () = assert!(SMALL_BATCH_COUNT * SMALL_BATCH_COUNT == SMALL_BATCH_ROWS);
+
+/// Approximate C-heap size of the `zstd::bulk::Compressor` allocated lazily on
+/// the first compressed page of an open Zstandard leaf column writer and omitted
+/// from `ArrowColumnWriter::memory_size()`.
+const ZSTD_COMPRESSOR_BYTES: usize = 768 * 1024;
 
 /// Encodes a Parquet file.
 ///
@@ -95,13 +84,10 @@ const SMALL_BATCH_COUNT: usize = 32;
 /// on the threads of the runtime. The row groups are added to the file
 /// in order as they are completed.
 ///
-/// The rows that are kept for the jobs are taken from the encode budget that
-/// all files of the process share, and so are the row groups that are encoded
-/// and not in the file. When the budget is exhausted, the writer task waits
-/// for the jobs of its own file. When its file has no jobs, it encodes
-/// the rows itself and adds their row group to the file before it continues.
-/// It never waits for another file, so the files of a process cannot block
-/// each other, whatever the files that do not receive rows have taken.
+/// The file takes no memory from the memory pool itself. The writer task
+/// reserves [`Self::memory_size`] after each batch. When the memory pool does
+/// not have that memory, it calls [`Self::wait_for_jobs`], and [`Self::flush`]
+/// if that does not return enough.
 ///
 /// A row group ends when it has the largest number of rows of a row group,
 /// or when its values have the largest size of a row group. This is the size
@@ -109,9 +95,8 @@ const SMALL_BATCH_COUNT: usize = 32;
 /// the jobs, so the limit does not change how many columns are encoded at
 /// the same time.
 ///
-/// Batches of few rows are combined before they are encoded, whatever the budget
-/// has. Each column writer then receives the same arrays in the same order as
-/// it does in [`ArrowWriter`] for the combined batches, so the file has the same
+/// Batches of few rows are combined before they are encoded. Each column
+/// writer then receives the same arrays in the same order as it does in [`ArrowWriter`] for the combined batches, so the file has the same
 /// content as the file that [`ArrowWriter`] writes for them, unless a row group
 /// ends at the limit on the size of its values or a batch is larger than a slab.
 pub(super) struct ColumnEncoder {
@@ -121,10 +106,6 @@ pub(super) struct ColumnEncoder {
     upload: StagedUpload,
     /// The size of the data that is handed to the upload and not stored.
     uploading: Arc<AtomicUsize>,
-    /// The encoded data that the object store has not stored, in the memory pool.
-    /// The task does not wait for the data of the files that it completes,
-    /// so the data is counted here and not with the memory of the file.
-    unstored: Charge,
     /// The maximum size of the data that is handed to the upload at a time.
     upload_chunk_size: usize,
     schema: SchemaRef,
@@ -137,6 +118,8 @@ pub(super) struct ColumnEncoder {
     open: Option<RowGroup>,
     /// The row groups that have all their rows and are not in the file, in file order.
     sealed: VecDeque<RowGroup>,
+    /// The size of the values that the jobs have received and not encoded.
+    queued: Arc<AtomicUsize>,
     /// The number of row groups that have received column writers.
     started: usize,
     row_group_writer_factory: ArrowRowGroupWriterFactory,
@@ -156,6 +139,10 @@ pub(super) struct ColumnEncoder {
     row_group_bytes: usize,
     /// The number of leaf columns of each top-level column.
     leaf_counts: Vec<usize>,
+    /// For each top-level column, whether each leaf column uses Zstandard compression.
+    zstd_leaves: Vec<Arc<[bool]>>,
+    /// Counts this file among active files while it holds an unflushed row group.
+    active: Option<ActiveFile>,
     /// The size and the number of the rows that the file has received,
     /// without the batches of few rows that are not combined.
     input_bytes: u64,
@@ -196,7 +183,7 @@ struct SmallBatches {
     rows: usize,
     /// The expected size of the values of the batches. The file has less than
     /// [`SMALL_BATCH_ROWS`] rows in these batches, and they are counted with
-    /// the memory of the file and not in the budget.
+    /// the memory of the file.
     bytes: usize,
 }
 
@@ -207,7 +194,6 @@ struct Slab {
     rows: usize,
     /// The size of the values of each top-level column.
     column_bytes: Vec<usize>,
-    charge: Option<Charge>,
 }
 
 impl Slab {
@@ -220,8 +206,9 @@ impl Slab {
 struct RowGroup {
     /// The state of each top-level column.
     columns: Vec<ColumnState>,
-    /// The memory of the column writers of each top-level column,
-    /// as of the last slab that the column has encoded.
+    /// The memory of the column writers of each top-level column, as of
+    /// the last slab that the column has encoded, or the size of the encoded
+    /// column once the column is completed.
     memory: Arc<[AtomicUsize]>,
     /// The number of rows that the columns have received.
     rows: usize,
@@ -240,9 +227,8 @@ enum ColumnOutput {
     /// The column writers, when the row group receives more rows, and the turn
     /// of the job to encode, when the next job of the column has started.
     Open(Vec<ArrowColumnWriter>, Option<OwnedSemaphorePermit>),
-    /// The encoded leaf columns, and their size in the budget
-    /// until the row group is in the file.
-    Closed(Vec<ArrowColumnChunk>, Charge),
+    /// The encoded leaf columns.
+    Closed(Vec<ArrowColumnChunk>),
 }
 
 /// A task that is canceled when this is dropped.
@@ -274,10 +260,6 @@ impl Job {
 }
 
 impl ColumnState {
-    fn is_idle(&self) -> bool {
-        matches!(self, Self::Idle(_))
-    }
-
     fn is_finished(&self) -> bool {
         match self {
             Self::Idle(_) => true,
@@ -308,6 +290,12 @@ struct JobContext {
     memory: Arc<[AtomicUsize]>,
     /// The index of the top-level column of the job.
     index: usize,
+    /// Whether each leaf column of this top-level column uses Zstandard compression.
+    zstd_leaves: Arc<[bool]>,
+    /// The size of the values that the jobs of the file have received and
+    /// not encoded, and the part of it that this job has received.
+    queued: Arc<AtomicUsize>,
+    bytes: usize,
     /// Whether the next job of the column has started.
     followed: Arc<AtomicBool>,
 }
@@ -338,12 +326,23 @@ impl ColumnEncoder {
             ArrowWriter::try_new_with_options(buffer.clone(), Arc::clone(&schema), options)?;
         let (writer, row_group_writer_factory) = writer.into_serialized_writer()?;
         let mut leaf_counts = vec![0; schema.fields().len()];
-        for leaf in 0..writer.schema_descr().num_columns() {
-            let column = writer.schema_descr().get_column_root_idx(leaf);
+        let mut zstd_leaves = vec![vec![]; schema.fields().len()];
+        let schema_descr = writer.schema_descr();
+        let writer_props = writer.properties();
+        for leaf in 0..schema_descr.num_columns() {
+            let column = schema_descr.get_column_root_idx(leaf);
             if let Some(count) = leaf_counts.get_mut(column) {
                 *count += 1;
             }
+            if let Some(leaves) = zstd_leaves.get_mut(column) {
+                let is_zstd = matches!(
+                    writer_props.compression(schema_descr.column(leaf).path()),
+                    Compression::ZSTD(_)
+                );
+                leaves.push(is_zstd);
+            }
         }
+        let zstd_leaves = zstd_leaves.into_iter().map(Arc::from).collect();
         let slab_bytes = resources.slab_bytes(schema.fields().len());
         let input_column_bytes = vec![0; schema.fields().len()];
         Ok(Self {
@@ -351,13 +350,13 @@ impl ColumnEncoder {
             buffer,
             uploading: upload.buffered(),
             upload,
-            unstored: resources.charge_outside_budget(),
             upload_chunk_size: upload_chunk_size.max(1),
             schema,
             small: SmallBatches::default(),
             pending: Slab::default(),
             open: None,
             sealed: VecDeque::new(),
+            queued: Arc::new(AtomicUsize::new(0)),
             started: 0,
             row_group_writer_factory,
             max_row_group_row_count: max_row_group_row_count.max(1),
@@ -367,6 +366,8 @@ impl ColumnEncoder {
             input_column_bytes,
             row_group_bytes: 0,
             leaf_counts,
+            zstd_leaves,
+            active: None,
             input_bytes: 0,
             input_rows: 0,
             resources,
@@ -403,11 +404,9 @@ impl ColumnEncoder {
         self.sealed.len() + usize::from(self.open.is_some() || rows > 0)
     }
 
-    /// The memory used by the column writers and by the batches of few rows
-    /// that are not combined. This does not include the memory that is taken
-    /// from the encode budget, and the encoded data that the object store
-    /// has not stored, which are in the memory pool already.
-    pub fn memory_size(&self) -> usize {
+    /// The memory of the rows and row groups of the file that [`Self::flush`]
+    /// adds to the file, excluding the encoded data in the file buffer and upload.
+    pub fn flushable_size(&self) -> usize {
         let columns: usize = self
             .open
             .iter()
@@ -415,15 +414,15 @@ impl ColumnEncoder {
             .flat_map(|x| x.memory.iter())
             .map(|x| x.load(Ordering::Relaxed))
             .sum();
-        columns + self.small.bytes
+        columns + self.small.bytes + self.pending.bytes() + self.queued.load(Ordering::Relaxed)
     }
 
-    /// Counts the encoded data that the object store has not stored.
-    /// The data that the object store stores later is counted until this is called again.
-    fn count_unstored(&mut self) {
-        let buffered = self.buffer.buffer.try_lock().map_or(0, |x| x.len());
-        self.unstored
-            .resize(buffered + self.uploading.load(Ordering::Relaxed));
+    /// The memory of the file: the rows that are not encoded, the column
+    /// writers, the row groups that are encoded and not in the file, and
+    /// the encoded data that the object store has not stored.
+    pub fn memory_size(&self) -> usize {
+        let buffered = self.buffer.buffer.try_lock().map_or(0, |x| x.capacity());
+        self.flushable_size() + buffered + self.uploading.load(Ordering::Relaxed)
     }
 
     /// Writes a batch to the file.
@@ -439,6 +438,9 @@ impl ColumnEncoder {
                 self.schema.fields().len(),
                 batch.num_columns()
             )));
+        }
+        if batch.num_rows() > 0 && self.active.is_none() {
+            self.active = Some(self.resources.enter_file());
         }
         let mut rest = batch.clone();
         while rest.num_rows() > 0 {
@@ -549,6 +551,7 @@ impl ColumnEncoder {
             self.input_bytes,
             largest,
         )
+        .min(self.resources.file_row_group_bytes())
         .saturating_sub(self.row_group_bytes + self.small.bytes)
     }
 
@@ -566,36 +569,15 @@ impl ColumnEncoder {
             *total += *bytes as u64;
         }
         self.row_group_bytes += bytes;
-        loop {
-            if let Some(charge) = self.resources.try_charge(bytes) {
-                self.pending.rows += piece.num_rows();
-                if self.pending.column_bytes.is_empty() {
-                    self.pending.column_bytes = column_bytes;
-                } else {
-                    for (total, bytes) in self.pending.column_bytes.iter_mut().zip(column_bytes) {
-                        *total += bytes;
-                    }
-                }
-                match &mut self.pending.charge {
-                    Some(total) => total.merge(charge),
-                    total @ None => *total = Some(charge),
-                }
-                self.pending.batches.push(piece);
-                break;
-            }
-            // The budget is exhausted. The rows wait for the jobs of this file,
-            // which return what they have taken from the budget.
-            if !self.release().await? {
-                // The file has nothing in the budget, so the rows are encoded here,
-                // and their row group is added to the file before more rows are.
-                self.encode(&piece)?;
-                if self.is_full() {
-                    self.complete().await?;
-                }
-                self.slice.end().await;
-                return Ok(());
+        self.pending.rows += piece.num_rows();
+        if self.pending.column_bytes.is_empty() {
+            self.pending.column_bytes = column_bytes;
+        } else {
+            for (total, bytes) in self.pending.column_bytes.iter_mut().zip(column_bytes) {
+                *total += bytes;
             }
         }
+        self.pending.batches.push(piece);
         if self.is_full() {
             self.seal().await?;
         } else if self.pending.bytes() >= self.slab_bytes {
@@ -607,28 +589,6 @@ impl ColumnEncoder {
     /// Whether the row group that receives rows has all its rows.
     fn is_full(&self) -> bool {
         self.row_group_rows() >= self.max_row_group_row_count || self.row_group_byte_room() == 0
-    }
-
-    /// Makes the file return a part of what it has taken from the budget,
-    /// and waits for that. Returns whether the file had anything in the budget.
-    async fn release(&mut self) -> Result<bool> {
-        if self.pending.rows > 0 {
-            self.submit(false).await?;
-            return Ok(true);
-        }
-        if !self.sealed.is_empty() {
-            self.append_next().await?;
-            return Ok(true);
-        }
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|x| !x.columns.iter().all(|x| x.is_idle()))
-        {
-            self.join_open().await?;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// Returns the row group that receives rows, with column writers.
@@ -656,60 +616,6 @@ impl ColumnEncoder {
         }
     }
 
-    /// Encodes rows in the writer task. The columns of the row group
-    /// that receives rows must have no jobs.
-    fn encode(&mut self, piece: &RecordBatch) -> Result<()> {
-        let elapsed_compute = self.resources.elapsed_compute().clone();
-        let _timer = elapsed_compute.timer();
-        let schema = Arc::clone(&self.schema);
-        let open = self.open()?;
-        for (((field, array), column), memory) in schema
-            .fields()
-            .iter()
-            .zip(piece.columns())
-            .zip(&mut open.columns)
-            .zip(open.memory.iter())
-        {
-            let ColumnState::Idle(writers) = column else {
-                return Err(ParquetError::General(
-                    "the column of a row group has a job".to_string(),
-                ));
-            };
-            encode_array(field, array, writers)?;
-            memory.store(
-                writers.iter().map(|x| x.memory_size()).sum(),
-                Ordering::Relaxed,
-            );
-        }
-        open.rows += piece.num_rows();
-        Ok(())
-    }
-
-    /// Completes the row group that receives rows in the writer task, and adds
-    /// the row group to the file. The columns of the row group must have no jobs,
-    /// and the row groups before it must be in the file.
-    async fn complete(&mut self) -> Result<()> {
-        self.row_group_bytes = 0;
-        let Some(open) = self.open.take() else {
-            return Ok(());
-        };
-        let mut chunks = vec![];
-        {
-            let _timer = self.resources.elapsed_compute().timer();
-            for column in open.columns {
-                let ColumnState::Idle(writers) = column else {
-                    return Err(ParquetError::General(
-                        "the column of a row group has a job".to_string(),
-                    ));
-                };
-                for writer in writers {
-                    chunks.push(writer.close()?);
-                }
-            }
-        }
-        self.append(chunks).await
-    }
-
     /// Starts the jobs for the rows of the row group that no job has received.
     /// The jobs complete the columns of the row group if these are its last rows.
     ///
@@ -725,9 +631,11 @@ impl ColumnEncoder {
         let resources = Arc::clone(&self.resources);
         let stop = Arc::clone(&self.stop);
         let schema = Arc::clone(&self.schema);
+        self.queued.fetch_add(slab.bytes(), Ordering::Relaxed);
+        let queued = Arc::clone(&self.queued);
+        let zstd_leaves = self.zstd_leaves.clone();
         let open = self.open()?;
         open.rows += slab.rows;
-        let mut charge = slab.charge;
         let mut column_bytes = slab.column_bytes.into_iter();
         let columns = std::mem::take(&mut open.columns);
         for (index, (field, column)) in schema.fields().iter().zip(columns).enumerate() {
@@ -736,9 +644,6 @@ impl ColumnEncoder {
                 .iter()
                 .filter_map(|x| x.columns().get(index).cloned())
                 .collect();
-            let charge = charge
-                .as_mut()
-                .map(|x| x.split(column_bytes.next().unwrap_or(0)));
             // A job of a column without a job waits for its turn only, and it
             // is counted here, before the files start more jobs.
             let waiting = match &column {
@@ -754,17 +659,15 @@ impl ColumnEncoder {
                 stop: Arc::clone(&stop),
                 memory: Arc::clone(&open.memory),
                 index,
+                zstd_leaves: zstd_leaves
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::from([])),
+                queued: Arc::clone(&queued),
+                bytes: column_bytes.next().unwrap_or(0),
                 followed: Arc::clone(&followed),
             };
-            let job = encode_column(
-                column,
-                Arc::clone(field),
-                arrays,
-                charge,
-                last,
-                context,
-                waiting,
-            );
+            let job = encode_column(column, Arc::clone(field), arrays, last, context, waiting);
             open.columns.push(ColumnState::Running(Job {
                 task: tokio::spawn(job),
                 followed,
@@ -787,23 +690,6 @@ impl ColumnEncoder {
         Ok(())
     }
 
-    /// Waits for the jobs of the row group that receives rows.
-    async fn join_open(&mut self) -> Result<()> {
-        let Some(open) = &mut self.open else {
-            return Ok(());
-        };
-        if open.columns.iter().all(|x| x.is_idle()) {
-            return Ok(());
-        }
-        let mut columns = Vec::with_capacity(open.columns.len());
-        for column in std::mem::take(&mut open.columns) {
-            let (writers, _) = column.writers().await?;
-            columns.push(ColumnState::Idle(writers));
-        }
-        open.columns = columns;
-        Ok(())
-    }
-
     /// Waits for the first row group to be in the file if the file has
     /// row groups that have all their rows.
     pub async fn wait_for_row_group(&mut self) -> Result<()> {
@@ -814,6 +700,26 @@ impl ColumnEncoder {
         Ok(())
     }
 
+    /// Encodes the rows that the jobs have not received, waits for the jobs,
+    /// and adds the row groups that have all their rows to the file. The file
+    /// then keeps no rows that are not encoded. The row group that receives
+    /// rows does not end, so the file has the same content as without this.
+    pub async fn wait_for_jobs(&mut self) -> Result<()> {
+        self.slice = TimeSlice::start();
+        self.submit(false).await?;
+        self.append_all().await?;
+        let Some(open) = &mut self.open else {
+            return Ok(());
+        };
+        let mut columns = Vec::with_capacity(open.columns.len());
+        for column in std::mem::take(&mut open.columns) {
+            let (writers, _) = column.writers().await?;
+            columns.push(ColumnState::Idle(writers));
+        }
+        open.columns = columns;
+        Ok(())
+    }
+
     /// Ends the row group that receives rows, and adds all row groups to the file
     /// after waiting for their columns to be completed. The rows that the file
     /// receives after that are in another row group.
@@ -821,7 +727,9 @@ impl ColumnEncoder {
         self.slice = TimeSlice::start();
         self.flush_small().await?;
         self.seal().await?;
-        self.append_all().await
+        self.append_all().await?;
+        self.active = None;
+        Ok(())
     }
 
     /// Writes the remaining data and the footer, and uploads what remains.
@@ -830,9 +738,7 @@ impl ColumnEncoder {
         self.flush().await?;
         self.writer.finish()?;
         upload_buffer(&self.buffer, &mut self.upload, self.upload_chunk_size, 0).await?;
-        self.count_unstored();
         let publish = self.upload.finish().await.map_err(upload_error)?;
-        self.count_unstored();
         Ok((self.writer.bytes_written(), publish))
     }
 
@@ -864,8 +770,6 @@ impl ColumnEncoder {
             return Ok(());
         };
         let mut chunks = vec![];
-        // The encoded columns stay in the budget until they are in the file.
-        let mut charges = vec![];
         for column in row_group.columns {
             let ColumnState::Running(job) = column else {
                 return Err(ParquetError::General(
@@ -873,10 +777,7 @@ impl ColumnEncoder {
                 ));
             };
             match job.join().await? {
-                ColumnOutput::Closed(column_chunks, charge) => {
-                    chunks.extend(column_chunks);
-                    charges.push(charge);
-                }
+                ColumnOutput::Closed(column_chunks) => chunks.extend(column_chunks),
                 ColumnOutput::Open(..) => {
                     return Err(ParquetError::General(
                         "the column of a row group that has all its rows is not completed"
@@ -885,9 +786,7 @@ impl ColumnEncoder {
                 }
             }
         }
-        self.append(chunks).await?;
-        drop(charges);
-        Ok(())
+        self.append(chunks).await
     }
 
     /// Adds the columns of a row group to the file.
@@ -909,7 +808,6 @@ impl ColumnEncoder {
             self.slice.end().await;
         }
         row_group_writer.close()?;
-        self.count_unstored();
         Ok(())
     }
 }
@@ -928,7 +826,6 @@ async fn encode_column(
     column: ColumnState,
     field: FieldRef,
     arrays: Vec<ArrayRef>,
-    charge: Option<Charge>,
     last: bool,
     context: JobContext,
     waiting: Option<Waiting>,
@@ -957,14 +854,28 @@ async fn encode_column(
         drop(array);
         slice.end().await;
     }
+    // The rows are counted as encoded only after the memory of what they
+    // have become is reported, so that the file never counts them as neither.
     let report = |size: usize| {
         if let Some(memory) = context.memory.get(context.index) {
             memory.store(size, Ordering::Relaxed);
         }
+        context.queued.fetch_sub(context.bytes, Ordering::Relaxed);
     };
     if !last {
-        report(writers.iter().map(|x| x.memory_size()).sum());
-        drop(charge);
+        let size = writers
+            .iter()
+            .zip(context.zstd_leaves.iter())
+            .map(|(writer, &is_zstd)| {
+                let zstd = if is_zstd && writer.get_estimated_total_bytes() > 0 {
+                    ZSTD_COMPRESSOR_BYTES
+                } else {
+                    0
+                };
+                writer.memory_size() + zstd
+            })
+            .sum();
+        report(size);
         let turn = context.followed.load(Ordering::Acquire).then_some(turn);
         return Ok(ColumnOutput::Open(writers, turn));
     }
@@ -975,14 +886,13 @@ async fn encode_column(
             .map(|writer| writer.close())
             .collect::<Result<Vec<_>>>()?
     };
-    let size = chunks
-        .iter()
-        .map(|chunk| chunk.close().bytes_written as usize)
-        .sum();
-    let encoded = context.resources.charge(size);
-    report(0);
-    drop(charge);
-    Ok(ColumnOutput::Closed(chunks, encoded))
+    report(
+        chunks
+            .iter()
+            .map(|chunk| chunk.close().bytes_written as usize)
+            .sum(),
+    );
+    Ok(ColumnOutput::Closed(chunks))
 }
 
 /// The largest size of the values of a row group, given the limit on the size
@@ -1075,7 +985,7 @@ async fn upload_buffer(
         if buffer.len() <= threshold {
             return Ok(());
         }
-        let capacity = buffer.capacity();
+        let capacity = buffer.capacity().min(2 * threshold);
         Bytes::from(std::mem::replace(
             &mut *buffer,
             Vec::with_capacity(capacity),
@@ -1209,4 +1119,33 @@ fn view_data_size(data: &ArrayData) -> (usize, usize) {
         .iter()
         .map(view_data_size)
         .fold(own, |sum, x| (sum.0 + x.0, sum.1 + x.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_job_reports_its_panic_and_its_cancellation() {
+        #[expect(clippy::panic)]
+        let job = Job {
+            task: tokio::spawn(async { panic!("index out of bounds") }),
+            followed: Arc::default(),
+        };
+        let error = job.join().await.err().map(|e| e.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some("Parquet error: the column encoder has panicked: index out of bounds")
+        );
+        let job = Job {
+            task: tokio::spawn(std::future::pending()),
+            followed: Arc::default(),
+        };
+        job.task.abort();
+        let error = job.join().await.err().map(|e| e.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some("Parquet error: the column encoder has been canceled")
+        );
+    }
 }

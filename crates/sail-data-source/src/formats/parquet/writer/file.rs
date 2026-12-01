@@ -272,14 +272,18 @@ impl ParquetFileWriter {
         }
     }
 
-    /// The memory of the file that is not in the memory pool.
-    ///
-    /// For a file that is encoded with content-defined chunking, this is
-    /// the memory of the data that the object store has not stored.
-    /// Otherwise it is the memory of the column writers, since the file
-    /// counts the rest in the memory pool itself: the rows that are not
-    /// encoded and the row groups that are encoded and not in the file,
-    /// which are taken from the encode budget, and the encoded data that
+    /// The memory of the rows and row groups of the file that [`Self::flush`]
+    /// adds to the file, excluding encoded data in the file buffer and upload.
+    pub fn flushable_size(&self) -> usize {
+        match &self.inner {
+            FileEncoder::Arrow { writer, .. } => writer.memory_size(),
+            FileEncoder::Columns(writer) => writer.flushable_size(),
+        }
+    }
+
+    /// The memory of the file, which the writer task reserves in the memory
+    /// pool: the rows that are not encoded, the column writers, the row groups
+    /// that are encoded and not in the file, and the encoded data that
     /// the object store has not stored.
     pub fn memory_size(&self) -> usize {
         match &self.inner {
@@ -287,6 +291,16 @@ impl ParquetFileWriter {
                 writer.memory_size() + self.uploading.load(Ordering::Relaxed)
             }
             FileEncoder::Columns(writer) => writer.memory_size(),
+        }
+    }
+
+    /// Encodes the rows that the file keeps for its jobs, and adds the row
+    /// groups that have all their rows to the file. No row group ends early.
+    /// A file that is encoded with content-defined chunking keeps no such rows.
+    pub async fn wait_for_jobs(&mut self) -> Result<()> {
+        match &mut self.inner {
+            FileEncoder::Arrow { .. } => Ok(()),
+            FileEncoder::Columns(writer) => Ok(writer.wait_for_jobs().await?),
         }
     }
 

@@ -30,8 +30,9 @@ use futures::StreamExt;
 use object_store::path::Path;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
+use crate::formats::parquet::writer::resources::MIN_DYNAMIC_ROW_GROUP_BYTES;
 use crate::formats::parquet::writer::task::{
-    ClosingFile, DirectoryWriter, FileFactory, reserve_or_flush,
+    ClosingFile, DirectoryWriter, FileFactory, try_reserve,
 };
 use crate::listing::partition_write::partition_directory_values;
 
@@ -563,6 +564,15 @@ impl PartitionedWriter {
         Ok(())
     }
 
+    /// Waits for the jobs of the files of the open directories and for
+    /// the files that are being completed, which ends no row group early.
+    pub async fn wait_for_jobs(&mut self) -> Result<()> {
+        for writer in self.open.values_mut() {
+            writer.wait_for_jobs().await?;
+        }
+        self.wait_for_closing(0).await
+    }
+
     /// Adds the rows of the files of the open directories to the files as row
     /// groups, and waits for the files that are being completed, so that
     /// no file keeps rows or row groups in memory.
@@ -571,6 +581,14 @@ impl PartitionedWriter {
             writer.flush().await?;
         }
         self.wait_for_closing(0).await
+    }
+
+    /// The flushable row-group memory of the files in the open directories.
+    pub fn flushable_size(&self) -> usize {
+        self.open
+            .values()
+            .map(|writer| writer.flushable_size())
+            .sum()
     }
 
     /// The memory of the files in the open directories and of the files
@@ -629,16 +647,33 @@ impl PartitionedWriter {
             let size = |writer: &Option<(u32, DirectoryWriter)>, files: &Self| {
                 files.memory_size() + writer.as_ref().map_or(0, |(_, x)| x.memory_size())
             };
-            let total = size(&current, self);
-            let flush = async {
-                if let Some((_, writer)) = &mut current {
-                    writer.flush().await?;
-                }
-                self.wait_for_closing(0).await
-            };
-            if reserve_or_flush(reservation, pool, total, flush).await? {
-                reservation.try_resize(size(&current, self))?;
+            let current_size = size(&current, self);
+            factory.resources().record_memory(current_size);
+            if try_reserve(reservation, pool, current_size)?
+                && !factory.resources().is_over_ceiling()
+            {
+                continue;
             }
+            // As for the rows that are not sorted: the jobs first, then the row groups.
+            self.wait_for_closing(0).await?;
+            if let Some((_, writer)) = &mut current {
+                writer.wait_for_jobs().await?;
+            }
+            let current_size = size(&current, self);
+            factory.resources().record_memory(current_size);
+            let flushable = current.as_ref().map_or(0, |(_, x)| x.flushable_size());
+            if reservation.try_resize(current_size).is_ok()
+                && (!factory.resources().is_over_ceiling()
+                    || flushable <= MIN_DYNAMIC_ROW_GROUP_BYTES)
+            {
+                continue;
+            }
+            if let Some((_, writer)) = &mut current {
+                writer.flush().await?;
+            }
+            let current_size = size(&current, self);
+            factory.resources().record_memory(current_size);
+            reservation.resize(current_size);
         }
         if let Some((_, mut writer)) = current {
             self.start_close(&mut writer, factory, 0).await?;

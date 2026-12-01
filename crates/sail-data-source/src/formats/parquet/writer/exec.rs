@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::formats::parquet::writer::file::build_writer_properties_builder;
 use crate::formats::parquet::writer::partition::check_partition_column;
-use crate::formats::parquet::writer::resources::EncodeBudget;
+use crate::formats::parquet::writer::resources::EncodeLimits;
 use crate::formats::parquet::writer::schema::check_file_columns;
 use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
@@ -337,7 +337,7 @@ impl ExecutionPlan for ParquetWriteExec {
             max_file_size,
             max_open_files: self.max_open_files_per_task.get(),
             context: Arc::clone(&context),
-            budget: EncodeBudget::of_process(),
+            limits: EncodeLimits::of_process(),
         };
         let reservation = MemoryConsumer::new(format!("{}[{partition}]", self.name()))
             .register(context.memory_pool());
