@@ -7633,8 +7633,12 @@ async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> R
                 let partitions: Vec<_> = batches.chunks(3).map(|x| x.to_vec()).collect();
                 let input =
                     MemorySourceConfig::try_new_exec(&partitions, Arc::clone(&schema), None)?;
-                let input =
+                let resolved =
                     plan_writer_input(input, &["p".to_string()], 2, false, None)?.resolve()?;
+                let input = resolved
+                    .downcast_ref::<sail_physical_plan::writer_input::WriterInputExec>()
+                    .map(|w| Arc::clone(w.input()))
+                    .unwrap_or(resolved);
                 // The distributed rows have no dictionaries, and the distribution is the input
                 // of the plan that replaces them, so that the optimizer adds no repartition.
                 assert!(input.children()[0].is::<KeyDistributionExec>());
@@ -7806,7 +7810,7 @@ async fn test_sorted_single_writer_merges_narrow_dictionary_partitions_without_o
     let sorted_input: Arc<dyn ExecutionPlan> =
         Arc::new(SortExec::new(ordering.clone(), source).with_preserve_partitioning(true));
     let resolved_input =
-        plan_writer_input(sorted_input, &[], 8, true, Some(ordering.clone().into()))?.resolve()?;
+        plan_writer_input(sorted_input, &[], 8, true, Some(ordering.clone()))?.resolve()?;
     let writer = WriteExecBuilder::new(resolved_input)
         .ordering(Some(ordering), true)
         .build()?
@@ -8260,5 +8264,293 @@ async fn test_partition_finite_pool_releases_open_files_before_overflow_merge() 
     .await?;
     assert_eq!(files.len(), 12);
     assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_small_batches_variable_width_skew_respects_finite_memory_pool() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Binary, false),
+    ]));
+    let make_payload = |seed: u64, len: usize| -> Vec<u8> {
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xff) as u8
+            })
+            .collect()
+    };
+    let make_batch = |start: i64, rows: usize, row_bytes: usize| -> Result<RecordBatch> {
+        let ids: Vec<i64> = (start..start + rows as i64).collect();
+        let payloads: Vec<Vec<u8>> = (0..rows)
+            .map(|i| make_payload(start as u64 + i as u64, row_bytes))
+            .collect();
+        let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        Ok(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(BinaryArray::from_vec(refs)),
+            ],
+        )?)
+    };
+
+    // Establish a tiny ~8 B/row baseline with 2,000 rows, then send `< 1024`-row batches
+    // of 32 KiB/row (~8 MiB per 256-row batch).
+    let mut batches = vec![make_batch(0, 2_000, 8)?];
+    for b in 0..4 {
+        batches.push(make_batch(2_000 + b * 256, 256, 32 * 1024)?);
+    }
+
+    // Under a 4 MiB GreedyMemoryPool with 32 MiB slab_bytes, an 8 MiB small-row batch
+    // cannot hide inside `SmallBatches` as 2 KiB and must be rejected by the pool.
+    let small_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let small_runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&small_pool))
+        .build_arc()?;
+    let small_ctx = TaskContext::default().with_runtime(small_runtime);
+    let store_small: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_small = test_task(Arc::clone(&store_small), 0);
+    task_small.options.global.compression = Some(DFParquetCompression::Uncompressed);
+    task_small.context = Arc::new(small_ctx);
+    let err = run_task_and_metrics(task_small, &schema, batches.clone(), &small_pool).await;
+    assert!(
+        matches!(err, Err(DataFusionError::ResourcesExhausted(_))),
+        "expected ResourcesExhausted, got {err:?}"
+    );
+    assert_eq!(small_pool.reserved(), 0);
+
+    // Under a 24 MiB GreedyMemoryPool with 4 MiB slab_bytes, large `< 1024`-row batches
+    // route through slab splitting and complete cleanly within pool limits.
+    let ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(24 * 1024 * 1024));
+    let ok_runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&ok_pool))
+        .build_arc()?;
+    let ok_ctx = TaskContext::default().with_runtime(ok_runtime);
+    let store_ok: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_ok = test_task(Arc::clone(&store_ok), 0);
+    task_ok.options.global.compression = Some(DFParquetCompression::Uncompressed);
+    task_ok.limits = EncodeLimits::with_slab_bytes(4 * 1024 * 1024);
+    task_ok.context = Arc::new(ok_ctx);
+    let (files, _) = run_task_and_metrics(task_ok, &schema, batches, &ok_pool).await?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].num_rows, 3_024);
+    assert_eq!(ok_pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_partitioned_write_run_end_encoded_int16_with_large_batch_size() -> Result<()> {
+    use datafusion::arrow::array::Int16Array;
+    use datafusion::arrow::datatypes::Int16Type;
+
+    // 1. Top-level and Struct-nested RunEndEncoded(Int16, Int32): three 20,000-row batches
+    //    (60,000 rows total; > 32,767 rows enter Overflow when max_open_files = 1) with both
+    //    default batch_size = 8,192 and batch_size = 50,000.
+    let ree_field = Field::new(
+        "r",
+        DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", DataType::Int32, true)),
+        ),
+        false,
+    );
+    let struct_field = Field::new("s", DataType::Struct(vec![ree_field.clone()].into()), false);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        ree_field,
+        struct_field,
+        Field::new("p", DataType::Int32, false),
+    ]));
+    let mut batches = Vec::with_capacity(3);
+    for b in 0..3_i32 {
+        let ree_arr: ArrayRef = Arc::new(RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![10_000_i16, 20_000_i16]),
+            &Int32Array::from(vec![b * 10 + 1, b * 10 + 2]),
+        )?);
+        let struct_arr: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("r", ree_arr.data_type().clone(), false)].into(),
+            vec![Arc::clone(&ree_arr)],
+            None,
+        )?);
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            i64::from(b) * 20_000..(i64::from(b) + 1) * 20_000,
+        ));
+        let p_vals: Vec<i32> = (0..20_000).map(|i| i % 3).collect();
+        batches.push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![ids, ree_arr, struct_arr, Arc::new(Int32Array::from(p_vals))],
+        )?);
+    }
+    for (batch_size, max_open_files) in [(8_192, 1), (50_000, 100), (50_000, 1)] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = partition_task(Arc::clone(&store), 0, &["p"]);
+        task.max_open_files = max_open_files;
+        task.context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(batch_size)),
+        );
+        let files = run_task(task, &schema, batches.clone()).await?;
+        assert_eq!(files.len(), 3, "bs={batch_size} mof={max_open_files}");
+        assert_eq!(
+            files.iter().map(|f| f.num_rows).sum::<u64>(),
+            60_000,
+            "bs={batch_size} mof={max_open_files}"
+        );
+    }
+
+    // 2. List<RunEndEncoded(Int16, Int32)>: 200 rows x 100 items = 20,000 child elements
+    //    per batch (3 batches = 60,000 child elements; 40,000 > i16::MAX enter Overflow).
+    let list_item = Arc::new(Field::new(
+        "item",
+        DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", DataType::Int32, true)),
+        ),
+        true,
+    ));
+    let list_schema = Arc::new(Schema::new(vec![
+        Field::new("l", DataType::List(Arc::clone(&list_item)), false),
+        Field::new("p", DataType::Int32, false),
+    ]));
+    let mut list_batches = Vec::with_capacity(3);
+    for b in 0..3_i32 {
+        let child_ree: ArrayRef = Arc::new(RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![10_000_i16, 20_000_i16]),
+            &Int32Array::from(vec![b + 1, b + 2]),
+        )?);
+        let offsets = OffsetBuffer::from_lengths(vec![100_usize; 200]);
+        let list_arr: ArrayRef = Arc::new(ListArray::try_new(
+            Arc::clone(&list_item),
+            offsets,
+            child_ree,
+            None,
+        )?);
+        let p_vals: Vec<i32> = (0..200).map(|i| i % 3).collect();
+        list_batches.push(RecordBatch::try_new(
+            Arc::clone(&list_schema),
+            vec![list_arr, Arc::new(Int32Array::from(p_vals))],
+        )?);
+    }
+    for (batch_size, max_open_files) in [(8_192, 1), (50_000, 100), (50_000, 1)] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = partition_task(Arc::clone(&store), 0, &["p"]);
+        task.max_open_files = max_open_files;
+        task.context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(batch_size)),
+        );
+        let files = run_task(task, &list_schema, list_batches.clone()).await?;
+        assert_eq!(files.len(), 3, "bs={batch_size} mof={max_open_files}");
+        assert_eq!(
+            files.iter().map(|f| f.num_rows).sum::<u64>(),
+            600,
+            "bs={batch_size} mof={max_open_files}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_parquet_write_exec_validates_fallback_encoding_at_plan_time() -> Result<()> {
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion_common::config::ParquetColumnOptions;
+    use datafusion_common::parquet_config::DFParquetEncoding;
+
+    let build_with = |schema: SchemaRef,
+                      partition_cols: &[&str],
+                      options: TableParquetOptions|
+     -> Result<ParquetWriteExec> {
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let mut builder = WriteExecBuilder::new(input).options(options);
+        if !partition_cols.is_empty() {
+            builder = builder.partition_columns(partition_cols);
+        }
+        builder.build()
+    };
+
+    let int_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+    let str_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+    let f64_schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Float64, true)]));
+    let f16_schema = Arc::new(Schema::new(vec![Field::new("h", DataType::Float16, true)]));
+
+    for bad_global in [
+        DFParquetEncoding::PlainDictionary,
+        DFParquetEncoding::RleDictionary,
+        DFParquetEncoding::BitPacked,
+    ] {
+        let mut opts = TableParquetOptions::default();
+        opts.global.encoding = Some(bad_global);
+        assert!(
+            matches!(
+                build_with(Arc::clone(&int_schema), &[], opts),
+                Err(DataFusionError::Configuration(_))
+            ),
+            "{bad_global:?}"
+        );
+    }
+
+    for (schema, bad_enc) in [
+        (
+            Arc::clone(&str_schema),
+            DFParquetEncoding::DeltaBinaryPacked,
+        ),
+        (Arc::clone(&int_schema), DFParquetEncoding::Alp),
+        (Arc::clone(&f16_schema), DFParquetEncoding::Alp),
+        (Arc::clone(&int_schema), DFParquetEncoding::Rle),
+    ] {
+        let mut opts = TableParquetOptions::default();
+        opts.global.encoding = Some(bad_enc);
+        assert!(
+            matches!(
+                build_with(schema, &[], opts),
+                Err(DataFusionError::Configuration(_))
+            ),
+            "{bad_enc:?}"
+        );
+    }
+
+    let mut bad_col_opts = TableParquetOptions::default();
+    bad_col_opts.column_specific_options.insert(
+        "x".to_string(),
+        ParquetColumnOptions {
+            encoding: Some("not_a_real_encoding".to_string()),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        build_with(Arc::clone(&int_schema), &[], bad_col_opts),
+        Err(DataFusionError::Configuration(_))
+    ));
+
+    for (schema, ok_enc) in [
+        (
+            Arc::clone(&int_schema),
+            DFParquetEncoding::DeltaBinaryPacked,
+        ),
+        (Arc::clone(&f64_schema), DFParquetEncoding::ByteStreamSplit),
+        (Arc::clone(&f64_schema), DFParquetEncoding::Alp),
+        (Arc::clone(&str_schema), DFParquetEncoding::DeltaByteArray),
+    ] {
+        let mut opts = TableParquetOptions::default();
+        opts.global.encoding = Some(ok_enc);
+        assert!(build_with(schema, &[], opts).is_ok(), "{ok_enc:?}");
+    }
+
+    // Partition columns are stored in directory names rather than Parquet leaf columns,
+    // so `DeltaBinaryPacked` succeeds when `p: Utf8` is a partition column and `x: Int64`
+    // is a file column.
+    let part_schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Int64, true),
+        Field::new("p", DataType::Utf8, true),
+    ]));
+    let mut part_opts = TableParquetOptions::default();
+    part_opts.global.encoding = Some(DFParquetEncoding::DeltaBinaryPacked);
+    assert!(build_with(part_schema, &["p"], part_opts).is_ok());
+
     Ok(())
 }

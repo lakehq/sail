@@ -148,7 +148,7 @@ struct SmallBatches {
     /// The batches before them are combined batches.
     received: usize,
     rows: usize,
-    /// The expected size of the values of the batches. The file has less than
+    /// The size of the values of the batches. The file has less than
     /// [`SMALL_BATCH_ROWS`] rows in these batches, and they are counted with
     /// the memory of the file.
     bytes: usize,
@@ -412,14 +412,11 @@ impl ColumnEncoder {
         let mut rest = batch.clone();
         while rest.num_rows() > 0 {
             let mut rows = rest.num_rows().min(self.row_group_room());
-            if rows < SMALL_BATCH_ROWS && !has_dictionary(&rest) {
-                // The size of the values of each batch is not computed, since that
-                // takes longer than the batch does once the batches are combined.
-                let row_bytes = match self.input_rows {
-                    0 => column_sizes(&rest.slice(0, rows)).iter().sum::<usize>() / rows.max(1),
-                    input_rows => (self.input_bytes / input_rows) as usize,
-                }
-                .max(1);
+            let piece = rest.slice(0, rows);
+            let column_bytes = column_sizes(&piece);
+            let bytes: usize = column_bytes.iter().sum();
+            if rows < SMALL_BATCH_ROWS && bytes < self.slab_bytes && !has_dictionary(&rest) {
+                let row_bytes = (bytes / rows).max(1);
                 let fit = self.row_group_byte_room() / row_bytes;
                 if fit < rows {
                     if fit == 0 && self.row_group_rows() > 0 {
@@ -428,19 +425,20 @@ impl ColumnEncoder {
                         continue;
                     }
                     rows = fit.max(1);
+                    let piece = rest.slice(0, rows);
+                    let bytes: usize = column_sizes(&piece).iter().sum();
+                    rest = rest.slice(rows, rest.num_rows() - rows);
+                    self.add_small(piece, bytes).await?;
+                    continue;
                 }
-                let piece = rest.slice(0, rows);
                 rest = rest.slice(rows, rest.num_rows() - rows);
-                self.add_small(piece, rows * row_bytes).await?;
+                self.add_small(piece, bytes).await?;
                 continue;
             }
             self.flush_small().await?;
-            let piece = rest.slice(0, rows);
-            let column_bytes = column_sizes(&piece);
             // A batch that is larger than a slab is divided, so that a job
             // does not encode more than a slab at a time, and so is a batch
             // with which the row group would exceed the size of a row group.
-            let bytes: usize = column_bytes.iter().sum();
             let room = self.slab_bytes.min(self.row_group_byte_room());
             let (piece, column_bytes) = if bytes > room {
                 rows = (rows as u128 * room as u128 / bytes as u128) as usize;
@@ -463,13 +461,16 @@ impl ColumnEncoder {
 
     /// Adds a batch of few rows to the row group that receives rows. The batch
     /// is combined with the batches of few rows before and after it.
-    /// The batch is expected to have values of the given size.
+    /// The batch has values of the given size.
     async fn add_small(&mut self, piece: RecordBatch, bytes: usize) -> Result<()> {
         self.small.bytes += bytes;
         self.small.rows += piece.num_rows();
         self.small.batches.push(piece);
         self.small.received += 1;
-        if self.small.rows >= SMALL_BATCH_ROWS || self.is_full() {
+        if self.small.rows >= SMALL_BATCH_ROWS
+            || self.small.bytes >= self.slab_bytes
+            || self.is_full()
+        {
             return self.flush_small().await;
         }
         if self.small.received >= SMALL_BATCH_COUNT {

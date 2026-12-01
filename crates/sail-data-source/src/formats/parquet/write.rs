@@ -4,12 +4,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{OrderingRequirements, PhysicalExpr};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
-use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::parquet_config::DFParquetCompression;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err, plan_err};
@@ -38,11 +36,16 @@ impl WriteFormat for ParquetWriteFormat {
         // A limit on the rows of a file that is not positive means that there is no limit.
         let max_records_per_file = u64::try_from(self.options.max_records_per_file).unwrap_or(0);
         let write_success_file = self.options.write_success_file;
-        let options = self
+        let mut options = self
             .options
             .clone()
             .into_table_options()
             .map_err(DataFusionError::from)?;
+        let default_parquet = ctx.default_table_options().parquet;
+        options.global.encoding = default_parquet.global.encoding;
+        if options.column_specific_options.is_empty() {
+            options.column_specific_options = default_parquet.column_specific_options;
+        }
         let file_suffix = file_suffix(&options).to_string();
         let ListingSinkInput {
             input,
@@ -63,24 +66,26 @@ impl WriteFormat for ParquetWriteFormat {
             .map(|(name, _)| name)
             .collect();
         // The ordering of each file is recorded in the file only when
-        // the ordering was requested for the files of the table.
-        let (ordering, write_sorting_columns) = match sort_order {
+        // the ordering was requested for the files of the table; implicit query
+        // sorts are analyzed after join selection in `ResolveWriterInputs`.
+        let (explicit_ordering, write_sorting_columns) = match sort_order {
             Some(sort_order) => (Some(LexOrdering::from(sort_order)), true),
-            None => (sorted_input_ordering(&input), false),
+            None => (None, false),
         };
         // The files have the data types of the input of the write.
         let schema = input.schema();
         let single_writer_task = ctx.extension::<ParquetWriteConfig>()?.single_writer_task();
-        let input = plan_writer_input(
+        let writer_input = plan_writer_input(
             input,
             &partition_columns,
             ctx.config().target_partitions(),
             single_writer_task,
-            ordering.clone().map(Into::into),
+            explicit_ordering,
         )?;
+        let ordering = writer_input.file_ordering().cloned();
         let writer = Arc::new(
             ParquetWriteExec::try_new(
-                input,
+                writer_input,
                 sink.object_store_url.clone(),
                 table_path.clone(),
                 write_id,
@@ -114,7 +119,7 @@ pub(super) fn plan_writer_input(
     partition_columns: &[String],
     partitions: usize,
     single_writer_task: bool,
-    ordering: Option<OrderingRequirements>,
+    ordering: Option<LexOrdering>,
 ) -> Result<Arc<WriterInputExec>> {
     let schema = input.schema();
     let keys = partition_columns
@@ -131,25 +136,6 @@ pub(super) fn plan_writer_input(
         single_writer_task,
         ordering,
     )))
-}
-
-/// Returns the ordering of the input if the input is sorted by the query.
-///
-/// The writer requires this ordering, so that the sort is kept in the plan
-/// and the rows are written in the sorted order. An ordering that the input
-/// has for another reason, such as an ordering known for the files of a scan,
-/// is not required, since requiring it could add a sort to the plan.
-fn sorted_input_ordering(input: &Arc<dyn ExecutionPlan>) -> Option<LexOrdering> {
-    let mut plan = input;
-    loop {
-        if plan.is::<SortExec>() || plan.is::<SortPreservingMergeExec>() {
-            return input.output_ordering().cloned();
-        }
-        match plan.children().as_slice() {
-            [child] if plan.maintains_input_order() == [true] => plan = child,
-            _ => return None,
-        }
-    }
 }
 
 /// Returns the suffix of the file names, which has the compression codec
@@ -171,15 +157,12 @@ fn file_suffix(options: &TableParquetOptions) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::compute::SortOptions;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
-    use datafusion::physical_expr::expressions::col;
-    use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
-    use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+    use datafusion::physical_plan::{ExecutionPlanProperties, Partitioning};
     use sail_physical_plan::key_distribution::KeyDistributionExec;
     use sail_physical_plan::repartition::ExplicitRepartitionExec;
     use sail_physical_plan::writer_input::WriterInputMode;
@@ -218,14 +201,6 @@ mod tests {
         ]))
     }
 
-    fn ordering(schema: &Schema, name: &str) -> Result<LexOrdering> {
-        LexOrdering::new([PhysicalSortExpr::new(
-            col(name, schema)?,
-            SortOptions::default(),
-        )])
-        .ok_or_else(|| internal_datafusion_err!("empty ordering"))
-    }
-
     /// A projection that keeps the order of the rows and swaps the columns.
     fn swap_columns(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(ProjectionExec::try_new(
@@ -251,7 +226,12 @@ mod tests {
 
         // The query does not define the partitions.
         let plan = plan_writer_input(source.clone(), &[], 8, false, None)?.resolve()?;
-        assert!(plan.is::<DataSourceExec>());
+        let Some(passthrough) = plan.downcast_ref::<WriterInputExec>() else {
+            return Err(internal_datafusion_err!("missing passthrough marker"));
+        };
+        assert!(matches!(passthrough.mode(), WriterInputMode::Passthrough));
+        assert!(passthrough.input().is::<DataSourceExec>());
+
         let plan = plan_writer_input(source.clone(), &[], 8, true, None)?.resolve()?;
         let Some(single) = plan.downcast_ref::<WriterInputExec>() else {
             return Err(internal_datafusion_err!("missing single-partition marker"));
@@ -262,7 +242,12 @@ mod tests {
         for single_writer_task in [false, true] {
             let plan = plan_writer_input(source.clone(), &columns, 8, single_writer_task, None)?
                 .resolve()?;
-            let Some(distribution) = plan.downcast_ref::<KeyDistributionExec>() else {
+            let Some(passthrough) = plan.downcast_ref::<WriterInputExec>() else {
+                return Err(internal_datafusion_err!("missing passthrough marker"));
+            };
+            assert!(matches!(passthrough.mode(), WriterInputMode::Passthrough));
+            let Some(distribution) = passthrough.input().downcast_ref::<KeyDistributionExec>()
+            else {
                 return Err(internal_datafusion_err!("missing key distribution"));
             };
             assert_eq!(plan.output_partitioning().partition_count(), 8);
@@ -299,54 +284,6 @@ mod tests {
 
         let columns = ["c".to_string()];
         assert!(plan_writer_input(source, &columns, 8, false, None).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn test_sorted_input_ordering_for_sort_in_query() -> Result<()> {
-        let schema = schema();
-        let source = MemorySourceConfig::try_new_exec(&[vec![], vec![]], schema.clone(), None)?;
-        for preserve_partitioning in [false, true] {
-            let sort: Arc<dyn ExecutionPlan> = Arc::new(
-                SortExec::new(ordering(&schema, "a")?, source.clone())
-                    .with_preserve_partitioning(preserve_partitioning),
-            );
-            assert_eq!(sorted_input_ordering(&sort), Some(ordering(&schema, "a")?));
-            // The ordering refers to the columns of the input of the writer.
-            let projection = swap_columns(sort)?;
-            assert_eq!(
-                sorted_input_ordering(&projection),
-                Some(ordering(&projection.schema(), "x")?)
-            );
-        }
-
-        let sort = Arc::new(
-            SortExec::new(ordering(&schema, "a")?, source.clone()).with_preserve_partitioning(true),
-        );
-        let merge: Arc<dyn ExecutionPlan> = Arc::new(SortPreservingMergeExec::new(
-            ordering(&schema, "a")?,
-            sort.clone(),
-        ));
-        assert_eq!(sorted_input_ordering(&merge), Some(ordering(&schema, "a")?));
-
-        // The order of the rows is lost above the sort.
-        let coalesce: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(sort));
-        assert_eq!(sorted_input_ordering(&coalesce), None);
-        Ok(())
-    }
-
-    #[test]
-    fn test_sorted_input_ordering_for_ordered_source() -> Result<()> {
-        let schema = schema();
-        let source = MemorySourceConfig::try_new(&[vec![], vec![]], schema.clone(), None)?
-            .try_with_sort_information(vec![ordering(&schema, "a")?])?;
-        let source: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(source);
-        assert_eq!(source.output_ordering(), Some(&ordering(&schema, "a")?));
-        assert_eq!(sorted_input_ordering(&source), None);
-
-        let projection = swap_columns(source)?;
-        assert!(projection.output_ordering().is_some());
-        assert_eq!(sorted_input_ordering(&projection), None);
         Ok(())
     }
 }

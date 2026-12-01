@@ -46,6 +46,8 @@ pub struct SharedCte {
     partitioning: Partitioning,
     /// The plan of the CTE when the references were planned, if it is known.
     plan: Option<Arc<dyn ExecutionPlan>>,
+    /// Whether the partitions of the CTE were explicitly defined by the query.
+    has_query_partitions: bool,
     state: Mutex<SharedCteState>,
 }
 
@@ -86,20 +88,34 @@ impl SharedCte {
             name,
             partitioning,
             plan: None,
+            has_query_partitions: false,
             state: Mutex::new(SharedCteState::default()),
         }
     }
 
     /// Returns the shared CTE with the plan that its references stand for.
-    pub fn with_plan(self, plan: Arc<dyn ExecutionPlan>) -> Self {
-        Self {
-            plan: Some(plan),
-            ..self
-        }
+    pub fn with_plan(mut self, plan: Arc<dyn ExecutionPlan>) -> Self {
+        self.has_query_partitions |= crate::writer_input::has_query_partitions(&plan);
+        self.plan = Some(plan);
+        self
+    }
+
+    /// Sets whether the partitions of the CTE were explicitly defined by the query.
+    pub fn with_query_partitions(mut self, has_query_partitions: bool) -> Self {
+        self.has_query_partitions = has_query_partitions;
+        self
     }
 
     pub fn partitioning(&self) -> &Partitioning {
         &self.partitioning
+    }
+
+    pub fn plan(&self) -> Option<&Arc<dyn ExecutionPlan>> {
+        self.plan.as_ref()
+    }
+
+    pub fn has_query_partitions(&self) -> bool {
+        self.has_query_partitions
     }
 
     pub fn id(&self) -> usize {

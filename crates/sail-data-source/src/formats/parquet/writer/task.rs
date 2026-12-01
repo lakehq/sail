@@ -16,7 +16,7 @@ use datafusion_common::config::TableParquetOptions;
 use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
 use futures::{FutureExt, Stream, StreamExt};
 use object_store::path::Path;
-use sail_common_datafusion::data_type::contains_dictionary;
+use sail_common_datafusion::data_type::coalesce_batch_size;
 use sail_common_datafusion::error::panic_message;
 use sail_common_datafusion::extension::{TaskCommitMessageRefusal, TaskCommitMessages};
 use tokio::task::JoinHandle;
@@ -808,18 +808,15 @@ async fn write_files(
             return exec_err!("{message}");
         }
         let schema = batch.schema();
-        if !partitioned
-            || schema
-                .fields()
-                .iter()
-                .any(|field| contains_dictionary(field.data_type()))
-        {
+        let Some(target) = partitioned
+            .then(|| coalesce_batch_size(&schema, batch_size))
+            .flatten()
+        else {
             write_rows(&mut output, &factory, &batch, &reservation, &pool).await?;
             continue;
-        }
+        };
         let combined = combined.get_or_insert_with(|| {
-            BatchCoalescer::new(schema, batch_size.max(1))
-                .with_biggest_coalesce_batch_size(Some(batch_size / 2))
+            BatchCoalescer::new(schema, target).with_biggest_coalesce_batch_size(Some(target / 2))
         });
         combined.push_batch(batch)?;
         while let Some(batch) = combined.next_completed_batch() {

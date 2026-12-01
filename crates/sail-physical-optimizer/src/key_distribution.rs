@@ -68,6 +68,7 @@ mod tests {
     };
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
     use datafusion::physical_expr::{LexOrdering, OrderingRequirements, PhysicalSortExpr};
+    use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::filter::FilterExec;
@@ -187,7 +188,7 @@ mod tests {
         input: Arc<dyn ExecutionPlan>,
         partition_keys: Vec<Arc<dyn PhysicalExpr>>,
         single_writer_task: bool,
-        ordering: Option<OrderingRequirements>,
+        ordering: Option<LexOrdering>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let mut plan: Arc<dyn ExecutionPlan> = Arc::new(WriterInputExec::unresolved(
             input,
@@ -357,12 +358,7 @@ mod tests {
             projected,
             Partitioning::UnknownPartitioning(1),
         ));
-        let optimized = optimize_writer_input(
-            coalesced,
-            vec![],
-            true,
-            Some(OrderingRequirements::from(ord.clone())),
-        )?;
+        let optimized = optimize_writer_input(coalesced, vec![], true, Some(ord.clone()))?;
         let text = displayable(optimized.as_ref()).indent(true).to_string();
         assert_eq!(
             optimized.output_partitioning().partition_count(),
@@ -635,14 +631,339 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_post_join_selection_sort_and_shared_cte_preservation() -> Result<()> {
+        use datafusion::common::Statistics;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::functions_aggregate::count::count_udaf;
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+        use sail_function::scalar::math::utils::partition_random::PartitionSeed;
+        use sail_physical_plan::coalesce::CoalesceExec;
+        use sail_physical_plan::monotonic_id::MonotonicIdExec;
+        use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};
+        use sail_physical_plan::shared_cte::SharedCteScanExec;
+
+        let ord_o = LexOrdering::new([PhysicalSortExpr::new_default(column("o", 1))])
+            .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+        let optimize_sink = |input: Arc<dyn ExecutionPlan>,
+                             partition_keys: Vec<Arc<dyn PhysicalExpr>>,
+                             single_writer_task: bool|
+         -> Result<Arc<dyn ExecutionPlan>> {
+            let writer_node: Arc<dyn ExecutionPlan> = Arc::new(WriterInputExec::unresolved(
+                input,
+                partition_keys,
+                TARGET_PARTITIONS,
+                single_writer_task,
+                None,
+            ));
+            let mut plan: Arc<dyn ExecutionPlan> = Arc::new(TestSinkExec::new(writer_node));
+            let mut config = ConfigOptions::default();
+            config.execution.target_partitions = TARGET_PARTITIONS;
+            for rule in get_physical_optimizers(PhysicalOptimizerOptions::default()) {
+                plan = rule.optimize(plan, &config)?;
+            }
+            check_plan_tree_sanity(&plan, &config.optimizer)?;
+            Ok(plan)
+        };
+        let sink_ordering = |plan: &Arc<dyn ExecutionPlan>| -> Option<LexOrdering> {
+            plan.downcast_ref::<TestSinkExec>()
+                .and_then(|s| s.ordering.clone())
+        };
+        let sink_input_partitions = |plan: &Arc<dyn ExecutionPlan>| -> usize {
+            plan.children()[0].output_partitioning().partition_count()
+        };
+
+        // 1. Ordered source without query sort does not require a sort.
+        let ordered_src_cfg = MemorySourceConfig::try_new(&[vec![], vec![]], schema(), None)?
+            .try_with_sort_information(vec![ord_o.clone()])?;
+        let ordered_src: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(ordered_src_cfg);
+        let ordered_plan = optimize_sink(ordered_src, vec![], true)?;
+        assert_eq!(sink_ordering(&ordered_plan), None);
+        assert!(
+            !displayable(ordered_plan.as_ref())
+                .indent(false)
+                .to_string()
+                .contains("SortPreservingMergeExec")
+        );
+
+        // 2. Broadcast LeftSemi (pre-JoinSelection Auto mode) over SWP + MonotonicIdExec /
+        //    SeededRandomExec and over orderBy + GlobalLimitExec preserves sort in local mode.
+        let large_base = source_with_rows(4, 20_000)?;
+        let small = source_with_rows(1, 5)?;
+        let swp_large: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(ord_o.clone(), large_base.clone()).with_preserve_partitioning(true),
+        );
+        let mut mono_fields = schema().fields().to_vec();
+        mono_fields.push(Arc::new(Field::new("mid", DataType::Int64, false)));
+        let with_mono: Arc<dyn ExecutionPlan> = Arc::new(MonotonicIdExec::try_new(
+            Arc::clone(&swp_large),
+            "mid".to_string(),
+            Arc::new(Schema::new(mono_fields)),
+        )?);
+        let mut rand_fields = schema().fields().to_vec();
+        rand_fields.push(Arc::new(Field::new("r", DataType::Float64, false)));
+        let with_rand: Arc<dyn ExecutionPlan> = Arc::new(SeededRandomExec::try_new(
+            swp_large,
+            vec![SeededRandomExprColumn {
+                name: "r".to_string(),
+                expr: lit(0.5_f64),
+                seed: PartitionSeed::Offset,
+            }],
+            Arc::new(Schema::new(rand_fields)),
+        )?);
+        let orderby_limit: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(
+            Arc::new(SortExec::new(ord_o.clone(), large_base)),
+            0,
+            Some(18_000),
+        ));
+        for streamed in [with_mono, with_rand, orderby_limit] {
+            let semi_join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+                streamed,
+                Arc::clone(&small),
+                vec![(column("p", 0), column("p", 0))],
+                None,
+                &JoinType::LeftSemi,
+                None,
+                PartitionMode::Auto,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?);
+            let plan = optimize_sink(semi_join, vec![], true)?;
+            let text = displayable(plan.as_ref()).indent(true).to_string();
+            assert_eq!(sink_ordering(&plan), Some(ord_o.clone()), "{text}");
+            assert!(!text.contains("CoalescePartitionsExec"), "{text}");
+        }
+
+        // 3. UnionExec of sorted inputs preserves sort in both plain and partitionBy modes.
+        let leg1: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord_o.clone(), source(2)?).with_preserve_partitioning(true));
+        let leg2: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord_o.clone(), source(2)?).with_preserve_partitioning(true));
+        let union = UnionExec::try_new(vec![leg1, leg2])?;
+        let union_plain = optimize_sink(Arc::clone(&union), vec![], true)?;
+        let union_plain_text = displayable(union_plain.as_ref()).indent(true).to_string();
+        assert_eq!(
+            sink_ordering(&union_plain),
+            Some(ord_o.clone()),
+            "{union_plain_text}"
+        );
+        assert!(
+            union_plain_text.contains("SortPreservingMergeExec"),
+            "{union_plain_text}"
+        );
+        let union_part = optimize_sink(union, vec![column("p", 0)], true)?;
+        assert_eq!(sink_ordering(&union_part), Some(ord_o.clone()));
+
+        // 4. SharedCteScanExec: post-RewriteExplicitRepartition layouts and SORT BY + 1-row
+        //    CrossJoin.
+        let hash_cte_body: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            source(4)?,
+            Partitioning::Hash(vec![column("p", 0)], 3),
+        )?);
+        let coal2_cte_body: Arc<dyn ExecutionPlan> = Arc::new(CoalesceExec::new(source(4)?, 2));
+        let coal1_cte_body: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(source(4)?));
+        for (cte_body, expected_parts) in
+            [(hash_cte_body, 3), (coal2_cte_body, 2), (coal1_cte_body, 1)]
+        {
+            let cte = Arc::new(
+                SharedCte::new(0, "c".to_string(), cte_body.output_partitioning().clone())
+                    .with_plan(Arc::clone(&cte_body))
+                    .with_query_partitions(true),
+            );
+            let scan: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
+                cte,
+                schema(),
+                &Statistics::new_unknown(&schema()),
+                None,
+            ));
+            assert!(has_query_partitions(&scan));
+            let plan = optimize_sink(scan, vec![], true)?;
+            assert_eq!(sink_input_partitions(&plan), expected_parts);
+        }
+
+        // No-op COALESCE(4) on 4-partition CTE body records `SharedCteQueryPartitions == true`
+        // before `RewriteExplicitRepartition` erases the `ExplicitRepartitionExec` node.
+        let noop_coal_cte_body: Arc<dyn ExecutionPlan> = Arc::new(ExplicitRepartitionExec::new(
+            source(4)?,
+            Partitioning::UnknownPartitioning(4),
+        ));
+        let cte_probe = crate::SharedCteQueryPartitions::new();
+        let mut cte_cfg = ConfigOptions::default();
+        cte_cfg.execution.target_partitions = TARGET_PARTITIONS;
+        cte_cfg.extensions.insert(cte_probe.clone());
+        let mut opt_cte_body = noop_coal_cte_body;
+        for rule in get_physical_optimizers(PhysicalOptimizerOptions::default()) {
+            opt_cte_body = rule.optimize(opt_cte_body, &cte_cfg)?;
+        }
+        assert_eq!(cte_probe.get(), Some(true));
+        let noop_cte = Arc::new(
+            SharedCte::new(
+                3,
+                "nc".to_string(),
+                opt_cte_body.output_partitioning().clone(),
+            )
+            .with_plan(opt_cte_body)
+            .with_query_partitions(cte_probe.get().unwrap_or(false)),
+        );
+        let noop_scan: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
+            noop_cte,
+            schema(),
+            &Statistics::new_unknown(&schema()),
+            None,
+        ));
+        let noop_plan = optimize_sink(noop_scan, vec![], true)?;
+        assert_eq!(sink_input_partitions(&noop_plan), 4);
+
+        // SharedCteScanExec with SORT BY + CrossJoinExec(1-row Final scalar aggregate)
+        let sorted_cte_body: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord_o.clone(), source(4)?).with_preserve_partitioning(true));
+        let sorted_cte = Arc::new(
+            SharedCte::new(
+                1,
+                "sc".to_string(),
+                sorted_cte_body.output_partitioning().clone(),
+            )
+            .with_plan(sorted_cte_body),
+        );
+        let sorted_scan: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
+            sorted_cte,
+            schema(),
+            &Statistics::new_unknown(&schema()),
+            None,
+        ));
+        let count_fn = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![lit(1_i64)])
+                .schema(schema())
+                .alias("cnt")
+                .build()?,
+        );
+        let scalar_partial: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![]),
+            vec![count_fn.clone()],
+            vec![None],
+            source(4)?,
+            schema(),
+        )?);
+        let scalar_final: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            PhysicalGroupBy::new_single(vec![]),
+            vec![count_fn],
+            vec![None],
+            scalar_partial,
+            schema(),
+        )?);
+        let cross: Arc<dyn ExecutionPlan> =
+            Arc::new(CrossJoinExec::new(scalar_final, Arc::clone(&sorted_scan)));
+        let cross_plain = optimize_sink(cross, vec![], true)?;
+        let cross_text = displayable(cross_plain.as_ref()).indent(true).to_string();
+        assert_eq!(sink_input_partitions(&cross_plain), 4, "{cross_text}");
+        assert!(
+            !cross_text.contains("CoalescePartitionsExec"),
+            "{cross_text}"
+        );
+
+        // SharedCteScanExec with REPARTITION(3) + SORT BY + partitionBy("p") keeps 3 partitions,
+        // records `ordering = Some([o])` on the sink, and passes `check_plan_tree_sanity`.
+        let repart_sorted_body: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                ord_o.clone(),
+                Arc::new(ExplicitRepartitionExec::new(
+                    source(4)?,
+                    Partitioning::RoundRobinBatch(3),
+                )),
+            )
+            .with_preserve_partitioning(true),
+        );
+        let repart_sorted_cte = Arc::new(
+            SharedCte::new(
+                2,
+                "rsc".to_string(),
+                repart_sorted_body.output_partitioning().clone(),
+            )
+            .with_plan(repart_sorted_body),
+        );
+        let repart_sorted_scan: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
+            repart_sorted_cte,
+            schema(),
+            &Statistics::new_unknown(&schema()),
+            None,
+        ));
+        let repart_sorted_part = optimize_sink(repart_sorted_scan, vec![column("p", 0)], true)?;
+        assert_eq!(sink_input_partitions(&repart_sorted_part), 3);
+        assert_eq!(sink_ordering(&repart_sorted_part), Some(ord_o));
+
+        // 5. Partial-prefix hidden sort (`sortWithinPartitions("p", "o")` -> `p, o + 1 AS o`)
+        //    keeps the 4 sorted partitions instead of merging on `p` alone.
+        let ord_po = LexOrdering::new([
+            PhysicalSortExpr::new_default(column("p", 0)),
+            PhysicalSortExpr::new_default(column("o", 1)),
+        ])
+        .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+        let swp_po: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord_po.clone(), source(4)?).with_preserve_partitioning(true));
+        let partial_proj = projection(swp_po)?;
+        assert!(partial_proj.output_ordering().is_some());
+        let partial_plan = optimize_sink(partial_proj, vec![], true)?;
+        let partial_text = displayable(partial_plan.as_ref()).indent(true).to_string();
+        assert_eq!(sink_input_partitions(&partial_plan), 4, "{partial_text}");
+        assert!(
+            !partial_text.contains("SortPreservingMergeExec"),
+            "{partial_text}"
+        );
+
+        // 6. Explicit repartition(3) + sortWithinPartitions + computed projection + partitionBy
+        //    keeps the 3 explicit partitions across `OutputRequirementExec` without reshuffling.
+        let repart3_swp: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                ord_po,
+                Arc::new(ExplicitRepartitionExec::new(
+                    source(4)?,
+                    Partitioning::RoundRobinBatch(3),
+                )),
+            )
+            .with_preserve_partitioning(true),
+        );
+        let repart3_proj_part =
+            optimize_sink(projection(repart3_swp)?, vec![column("p", 0)], true)?;
+        let repart3_text = displayable(repart3_proj_part.as_ref())
+            .indent(true)
+            .to_string();
+        assert_eq!(
+            sink_input_partitions(&repart3_proj_part),
+            3,
+            "{repart3_text}"
+        );
+        assert!(
+            !repart3_text.contains("RepartitionExec: partitioning=Hash"),
+            "{repart3_text}"
+        );
+
+        Ok(())
+    }
+
     #[derive(Debug)]
     struct TestSinkExec {
         input: Arc<dyn ExecutionPlan>,
+        ordering: Option<LexOrdering>,
+        require_ordering: bool,
         properties: Arc<datafusion::physical_plan::PlanProperties>,
     }
 
     impl TestSinkExec {
         fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+            Self::with_ordering(input, None, false)
+        }
+
+        fn with_ordering(
+            input: Arc<dyn ExecutionPlan>,
+            ordering: Option<LexOrdering>,
+            require_ordering: bool,
+        ) -> Self {
             let count_schema = Arc::new(Schema::new(vec![Field::new(
                 "count",
                 DataType::UInt64,
@@ -664,7 +985,12 @@ mod tests {
                     datafusion::physical_plan::execution_plan::SchedulingType::Cooperative,
                 ),
             );
-            Self { input, properties }
+            Self {
+                input,
+                ordering,
+                require_ordering,
+                properties,
+            }
         }
     }
 
@@ -685,6 +1011,13 @@ mod tests {
 
         fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
             &self.properties
+        }
+
+        fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+            if !self.require_ordering || self.input.is::<WriterInputExec>() {
+                return vec![None];
+            }
+            vec![self.ordering.clone().map(Into::into)]
         }
 
         fn benefits_from_input_partitioning(&self) -> Vec<bool> {
@@ -709,7 +1042,18 @@ mod tests {
             let [input] = children.as_slice() else {
                 return Err(internal_datafusion_err!("expected 1 child"));
             };
-            Ok(Arc::new(Self::new(Arc::clone(input))))
+            let (ordering, require_ordering) = match input.downcast_ref::<WriterInputExec>() {
+                Some(writer_input) => (
+                    writer_input.file_ordering().cloned(),
+                    writer_input.ordering().is_some(),
+                ),
+                None => (self.ordering.clone(), self.require_ordering),
+            };
+            Ok(Arc::new(Self::with_ordering(
+                Arc::clone(input),
+                ordering,
+                require_ordering,
+            )))
         }
 
         fn execute(

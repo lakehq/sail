@@ -8,7 +8,8 @@ use datafusion::common::JoinType;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{Column, cast as cast_expr};
-use datafusion::physical_expr::{Distribution, OrderingRequirements, PhysicalExpr};
+use datafusion::physical_expr::{Distribution, LexOrdering, OrderingRequirements, PhysicalExpr};
+use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::async_func::AsyncFuncExec;
 use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coop::CooperativeExec;
@@ -20,6 +21,7 @@ use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::unnest::UnnestExec;
@@ -38,7 +40,7 @@ use crate::monotonic_id::MonotonicIdExec;
 use crate::range_repartition::RangeRepartitionExec;
 use crate::repartition::ExplicitRepartitionExec;
 use crate::seeded_random::SeededRandomExec;
-use crate::shared_cte::SharedCteExec;
+use crate::shared_cte::{SharedCteExec, SharedCteScanExec};
 use crate::spark_partition_id::SparkPartitionIdExec;
 
 /// Returns whether the output of the operator depends on which partition each row is in
@@ -60,6 +62,7 @@ pub fn keeps_rows_in_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<UnnestExec>()
         || plan.is::<MapPartitionsExec>()
         || plan.is::<IdentityGenerateExec>()
+        || plan.is::<OutputRequirementExec>()
         || plan
             .downcast_ref::<SortExec>()
             .is_some_and(SortExec::preserve_partitioning)
@@ -126,6 +129,9 @@ pub fn has_query_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
         {
             return true;
         }
+        if let Some(scan) = plan.downcast_ref::<SharedCteScanExec>() {
+            return scan.cte().has_query_partitions();
+        }
         if let Some(union) = plan.downcast_ref::<UnionExec>() {
             return !union.inputs().is_empty() && union.inputs().iter().all(has_query_partitions);
         }
@@ -175,6 +181,19 @@ fn without_dictionary_columns(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn E
     Ok(Arc::new(ProjectionExec::try_new(columns, input)?))
 }
 
+/// Post-join-selection sort state of a writer input plan.
+#[derive(Debug, Clone)]
+pub struct QuerySort {
+    /// Surviving leading prefix of the query sort in `input`'s schema, if non-empty.
+    pub surviving: Option<LexOrdering>,
+    /// Whether every non-constant sort expression from the query sort survived into `input`.
+    pub full_survived: bool,
+    /// Whether `input.equivalence_properties()` already satisfies `surviving`.
+    pub in_eq_props: bool,
+    /// Whether the upstream sort is already guarded by `OutputRequirementExec` or a finalized CTE.
+    pub guarded: bool,
+}
+
 /// How [`WriterInputExec`] shapes the input of a Parquet write across physical optimization.
 #[derive(Debug, Clone)]
 pub enum WriterInputMode {
@@ -183,37 +202,38 @@ pub enum WriterInputMode {
         partition_keys: Vec<Arc<dyn PhysicalExpr>>,
         target_partitions: usize,
         single_writer_task: bool,
+        explicit_ordering: bool,
     },
     /// Keep the partitions defined by the query and remove optimizer round-robins below.
     QueryPartitions,
     /// Require a single input partition for a single local writer task.
     SinglePartition,
+    /// Keep the resolved child plan until `KeepPartitionSensitiveInputs` removes the marker.
+    Passthrough,
 }
 
-/// Auxiliary physical plan node that resolves and enforces the input layout of a
-/// Parquet write during physical optimization, then removes itself before execution
-/// and serialization.
-///
-/// 1. Before `EnsureRequirements` (after `JoinSelection` and `FilterPushdown`),
-///    `ResolveWriterInputs` inspects the optimized join topology with [`has_query_partitions`]:
-///    - Query defines partitions -> [`WriterInputMode::QueryPartitions`] (with dictionary
-///      columns unpacked when `partition_keys` is non-empty).
-///    - Otherwise, `partition_keys` non-empty -> [`KeyDistributionExec`] + dictionary
-///      columns unpacked.
-///    - Otherwise, `single_writer_task` -> [`WriterInputMode::SinglePartition`] (with
-///      dictionary columns unpacked when `ordering` is present so `SortPreservingMergeExec`
-///      cannot overflow narrow dictionary keys), or [`WriterInputMode::QueryPartitions`]
-///      when an upstream sort's ordering is hidden from `EquivalenceProperties` by a projection.
-///    - Otherwise (plain cluster write) -> unchanged `input`.
-/// 2. `EnsureRequirements` enforces `SinglePartition` (via `CoalescePartitionsExec` or
-///    `SortPreservingMergeExec`) and any `ordering`.
-/// 3. `KeepPartitionSensitiveInputs` strips optimizer-added round-robin repartitions
-///    below `QueryPartitions` and removes [`WriterInputExec`].
+fn initial_input_ordering(plan: &Arc<dyn ExecutionPlan>) -> Option<LexOrdering> {
+    let mut current = plan;
+    loop {
+        if current.is::<SortExec>() || current.is::<SortPreservingMergeExec>() {
+            return plan.output_ordering().cloned();
+        }
+        match current.children().as_slice() {
+            [child] if current.maintains_input_order() == [true] => current = child,
+            _ => return None,
+        }
+    }
+}
+
+/// Auxiliary physical plan node that resolves and enforces the input layout and
+/// intra-file sort ordering of a Parquet write after join selection, then removes
+/// itself before execution and serialization.
 #[derive(Debug, Clone)]
 pub struct WriterInputExec {
     input: Arc<dyn ExecutionPlan>,
     mode: WriterInputMode,
     ordering: Option<OrderingRequirements>,
+    file_ordering: Option<LexOrdering>,
     properties: Arc<PlanProperties>,
 }
 
@@ -222,6 +242,7 @@ impl WriterInputExec {
         input: Arc<dyn ExecutionPlan>,
         mode: WriterInputMode,
         ordering: Option<OrderingRequirements>,
+        file_ordering: Option<LexOrdering>,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             input.equivalence_properties().clone(),
@@ -233,6 +254,7 @@ impl WriterInputExec {
             input,
             mode,
             ordering,
+            file_ordering,
             properties,
         }
     }
@@ -242,31 +264,22 @@ impl WriterInputExec {
         partition_keys: Vec<Arc<dyn PhysicalExpr>>,
         target_partitions: usize,
         single_writer_task: bool,
-        ordering: Option<OrderingRequirements>,
+        file_ordering: Option<LexOrdering>,
     ) -> Self {
+        let explicit_ordering = file_ordering.is_some();
+        let file_ordering = file_ordering.or_else(|| initial_input_ordering(&input));
+        let ordering = file_ordering.clone().map(Into::into);
         Self::new(
             input,
             WriterInputMode::Unresolved {
                 partition_keys,
                 target_partitions,
                 single_writer_task,
+                explicit_ordering,
             },
             ordering,
+            file_ordering,
         )
-    }
-
-    pub fn query_partitions(
-        input: Arc<dyn ExecutionPlan>,
-        ordering: Option<OrderingRequirements>,
-    ) -> Self {
-        Self::new(input, WriterInputMode::QueryPartitions, ordering)
-    }
-
-    fn single_partition(
-        input: Arc<dyn ExecutionPlan>,
-        ordering: Option<OrderingRequirements>,
-    ) -> Self {
-        Self::new(input, WriterInputMode::SinglePartition, ordering)
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -281,47 +294,130 @@ impl WriterInputExec {
         self.ordering.as_ref()
     }
 
-    /// Resolves an [`WriterInputMode::Unresolved`] node into its post-join-selection
-    /// physical plan before `EnsureRequirements` runs.
+    pub fn file_ordering(&self) -> Option<&LexOrdering> {
+        self.file_ordering.as_ref()
+    }
+
+    /// Resolves an [`WriterInputMode::Unresolved`] node without analyzing an implicit
+    /// query sort (used when an explicit sink ordering is set or in layout-only tests).
     pub fn resolve(&self) -> Result<Arc<dyn ExecutionPlan>> {
+        self.resolve_with_sort(Arc::clone(&self.input), None)
+    }
+
+    /// Resolves an [`WriterInputMode::Unresolved`] node using the post-join-selection
+    /// `analyzed_input` and its optional `query_sort`.
+    pub fn resolve_with_sort(
+        &self,
+        analyzed_input: Arc<dyn ExecutionPlan>,
+        query_sort: Option<QuerySort>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let WriterInputMode::Unresolved {
             partition_keys,
             target_partitions,
             single_writer_task,
+            explicit_ordering,
         } = &self.mode
         else {
             return Ok(Arc::new(self.clone()));
         };
-        let input = Arc::clone(&self.input);
-        if has_query_partitions(&input) {
+
+        let explicit_sort = (*explicit_ordering)
+            .then(|| self.file_ordering.clone())
+            .flatten();
+        let query_sort = match explicit_sort {
+            Some(ord) => Some(QuerySort {
+                surviving: Some(ord),
+                full_survived: true,
+                in_eq_props: true,
+                guarded: false,
+            }),
+            None => query_sort,
+        };
+
+        if has_query_partitions(&analyzed_input) {
             let input = if partition_keys.is_empty() {
-                input
+                analyzed_input
             } else {
-                without_dictionary_columns(input)?
+                without_dictionary_columns(analyzed_input)?
             };
-            Ok(Arc::new(Self::query_partitions(
+            let (req, file_ord) = match query_sort {
+                Some(sort) => {
+                    let enforce_in_eq = *explicit_ordering
+                        || if sort.full_survived && !sort.guarded {
+                            sort.in_eq_props
+                        } else {
+                            sort.in_eq_props
+                                && sort.surviving.as_ref().is_some_and(|ord| {
+                                    input
+                                        .equivalence_properties()
+                                        .ordering_satisfy(ord.iter().cloned())
+                                        .unwrap_or(false)
+                                })
+                        };
+                    let req = if enforce_in_eq {
+                        sort.surviving.clone().map(Into::into)
+                    } else {
+                        None
+                    };
+                    (req, sort.surviving)
+                }
+                None => (None, None),
+            };
+            Ok(Arc::new(Self::new(
                 input,
-                self.ordering.clone(),
+                WriterInputMode::QueryPartitions,
+                req,
+                file_ord,
             )))
         } else if !partition_keys.is_empty() {
             let dist = Arc::new(KeyDistributionExec::new(
-                input,
+                analyzed_input,
                 partition_keys.clone(),
                 *target_partitions,
             ));
-            without_dictionary_columns(dist)
-        } else if *single_writer_task {
-            let input = if self.ordering.is_some() {
-                without_dictionary_columns(input)?
-            } else {
-                input
-            };
-            Ok(Arc::new(Self::single_partition(
+            let input = without_dictionary_columns(dist)?;
+            let file_ord = query_sort.and_then(|sort| sort.surviving);
+            let req = file_ord.clone().map(Into::into);
+            Ok(Arc::new(Self::new(
                 input,
-                self.ordering.clone(),
+                WriterInputMode::Passthrough,
+                req,
+                file_ord,
+            )))
+        } else if !explicit_ordering
+            && query_sort
+                .as_ref()
+                .is_some_and(|sort| !sort.full_survived || !sort.in_eq_props)
+        {
+            Ok(Arc::new(Self::new(
+                analyzed_input,
+                WriterInputMode::QueryPartitions,
+                None,
+                None,
             )))
         } else {
-            Ok(input)
+            let file_ord = query_sort.and_then(|sort| sort.surviving);
+            let req = file_ord.clone().map(Into::into);
+            if *single_writer_task {
+                let input = if file_ord.is_some() {
+                    without_dictionary_columns(analyzed_input)?
+                } else {
+                    analyzed_input
+                };
+                Ok(Arc::new(Self::new(
+                    input,
+                    WriterInputMode::SinglePartition,
+                    req,
+                    file_ord,
+                )))
+            } else {
+                Ok(Arc::new(Self::new(
+                    analyzed_input,
+                    WriterInputMode::Passthrough,
+                    req,
+                    file_ord,
+                )))
+            }
         }
     }
 }
@@ -344,7 +440,9 @@ impl ExecutionPlan for WriterInputExec {
     fn required_input_distribution(&self) -> Vec<Distribution> {
         match self.mode {
             WriterInputMode::SinglePartition => vec![Distribution::SinglePartition],
-            WriterInputMode::Unresolved { .. } | WriterInputMode::QueryPartitions => {
+            WriterInputMode::Unresolved { .. }
+            | WriterInputMode::QueryPartitions
+            | WriterInputMode::Passthrough => {
                 vec![Distribution::UnspecifiedDistribution]
             }
         }
@@ -408,6 +506,7 @@ impl ExecutionPlan for WriterInputExec {
             Arc::clone(input),
             self.mode.clone(),
             self.ordering.clone(),
+            self.file_ordering.clone(),
         )))
     }
 

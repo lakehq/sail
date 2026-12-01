@@ -4,7 +4,7 @@ use std::fmt::Formatter;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -23,12 +23,15 @@ use datafusion::physical_plan::{
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::{Result, internal_err, not_impl_err, plan_err};
 use object_store::path::Path;
+use sail_physical_plan::writer_input::WriterInputExec;
 use uuid::Uuid;
 
-use crate::formats::parquet::writer::file::build_writer_properties_builder;
+use crate::formats::parquet::writer::file::{
+    build_writer_properties_builder, check_encoding_compatibility,
+};
 use crate::formats::parquet::writer::partition::check_partition_column;
 use crate::formats::parquet::writer::resources::EncodeLimits;
-use crate::formats::parquet::writer::schema::check_file_columns;
+use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
 use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
@@ -55,14 +58,32 @@ pub(super) fn file_size_limit(limits_parts: bool) -> u64 {
 
 /// Checks that the columns of the schema can be written to Parquet files,
 /// and the partition columns among them in the names of directories.
-fn check_columns(schema: &SchemaRef, partition_columns: &[String]) -> Result<()> {
+fn check_columns(
+    schema: &SchemaRef,
+    partition_columns: &[String],
+    options: &TableParquetOptions,
+) -> Result<()> {
     let (partition, file): (Vec<_>, Vec<_>) = schema
         .fields()
         .iter()
         .map(|field| field.as_ref())
         .partition(|field| partition_columns.contains(field.name()));
     partition.into_iter().try_for_each(check_partition_column)?;
-    check_file_columns(file)
+    check_file_columns(file.iter().copied())?;
+    let props = build_writer_properties_builder(options, None)?.build();
+    if !file.is_empty()
+        && (options.global.encoding.is_some()
+            || options
+                .column_specific_options
+                .values()
+                .any(|col| col.encoding.is_some()))
+    {
+        let file_only = file_schema(&Arc::new(Schema::new(
+            file.into_iter().cloned().collect::<Vec<_>>(),
+        )));
+        check_encoding_compatibility(&props, &file_only)?;
+    }
+    Ok(())
 }
 
 /// Writes each input partition to Parquet files in a table directory.
@@ -84,6 +105,7 @@ pub struct ParquetWriteExec {
     options: TableParquetOptions,
     file_suffix: String,
     ordering: Option<LexOrdering>,
+    require_ordering: bool,
     write_sorting_columns: bool,
     max_open_files_per_task: NonZeroUsize,
     /// The maximum number of rows in each file, or zero when there is no limit.
@@ -121,8 +143,8 @@ impl ParquetWriteExec {
                 return plan_err!("partition column {column} does not exist in schema {schema}");
             }
         }
-        check_columns(&schema, &partition_columns)?;
-        build_writer_properties_builder(&options, None)?;
+        check_columns(&schema, &partition_columns, &options)?;
+        let require_ordering = ordering.is_some();
         let properties = Arc::new(
             PlanProperties::new(
                 EquivalenceProperties::new(writer_output_schema()),
@@ -147,6 +169,7 @@ impl ParquetWriteExec {
             options,
             file_suffix,
             ordering,
+            require_ordering,
             write_sorting_columns,
             max_open_files_per_task,
             max_records_per_file: 0,
@@ -158,7 +181,7 @@ impl ParquetWriteExec {
     /// Returns the plan with the given schema of the data to write, whose
     /// columns must match the columns of the input in the same order.
     pub fn try_with_schema(mut self, schema: SchemaRef) -> Result<Self> {
-        check_columns(&schema, &self.partition_columns)?;
+        check_columns(&schema, &self.partition_columns, &self.options)?;
         self.schema = schema;
         Ok(self)
     }
@@ -240,9 +263,9 @@ impl ExecutionPlan for ParquetWriteExec {
     }
 
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
-        // The ordering is required even when it is not recorded in the files.
-        // Otherwise, a sort of the input would be removed as unnecessary,
-        // since the output of this plan has no relation to the order of the input.
+        if !self.require_ordering || self.input.is::<WriterInputExec>() {
+            return vec![None];
+        }
         vec![self.ordering.clone().map(Into::into)]
     }
 
@@ -277,7 +300,14 @@ impl ExecutionPlan for ParquetWriteExec {
         let [input] = children.as_slice() else {
             return internal_err!("{} must have exactly one child", self.name());
         };
-        let plan = Self::try_new(
+        let (ordering, require_ordering) = match input.downcast_ref::<WriterInputExec>() {
+            Some(writer_input) if !self.write_sorting_columns => (
+                writer_input.file_ordering().cloned(),
+                writer_input.ordering().is_some(),
+            ),
+            _ => (self.ordering.clone(), self.require_ordering),
+        };
+        let mut plan = Self::try_new(
             Arc::clone(input),
             self.object_store_url.clone(),
             self.table_path.clone(),
@@ -285,10 +315,11 @@ impl ExecutionPlan for ParquetWriteExec {
             self.partition_columns.clone(),
             self.options.clone(),
             self.file_suffix.clone(),
-            self.ordering.clone(),
+            ordering,
             self.write_sorting_columns,
             self.max_open_files_per_task,
         )?;
+        plan.require_ordering = require_ordering;
         Ok(Arc::new(
             plan.try_with_schema(Arc::clone(&self.schema))?
                 .with_max_records_per_file(self.max_records_per_file),

@@ -44,6 +44,64 @@ pub fn contains_dictionary(data_type: &adt::DataType) -> bool {
     }
 }
 
+/// Returns the maximum batch size that can safely coalesce or sort batches of
+/// `schema` without overflowing narrow dictionary keys or narrow run-end
+/// index types, or `None` when coalescing must be skipped altogether.
+pub fn coalesce_batch_size(schema: &adt::Schema, batch_size: usize) -> Option<usize> {
+    if schema
+        .fields()
+        .iter()
+        .any(|field| contains_dictionary(field.data_type()))
+    {
+        return None;
+    }
+    run_end_batch_size(schema, batch_size)
+}
+
+/// Returns the maximum batch size that can safely concatenate `RunEndEncoded`
+/// columns of `schema` without overflowing narrow 16-bit or 32-bit run-end
+/// indices, or `None` when a narrow `RunEndEncoded` column is nested inside a
+/// multi-element container (`List`, `LargeList`, `ListView`, `LargeListView`,
+/// `FixedSizeList(_, > 1)`, `Map`, or `Union`).
+pub fn run_end_batch_size(schema: &adt::Schema, batch_size: usize) -> Option<usize> {
+    let limit = schema.fields().iter().try_fold(usize::MAX, |acc, field| {
+        Some(acc.min(field_run_end_limit(field.data_type(), false)?))
+    })?;
+    Some(batch_size.min(limit).max(1))
+}
+
+fn field_run_end_limit(data_type: &adt::DataType, multi_element: bool) -> Option<usize> {
+    use adt::DataType;
+    match data_type {
+        DataType::Dictionary(_, values) => field_run_end_limit(values, multi_element),
+        DataType::RunEndEncoded(run_ends, values) => {
+            let inner = field_run_end_limit(values.data_type(), multi_element)?;
+            match run_ends.data_type() {
+                DataType::Int16 if multi_element => None,
+                DataType::Int16 => Some(inner.min(i16::MAX as usize)),
+                DataType::Int32 if multi_element => None,
+                DataType::Int32 => Some(inner.min(i32::MAX as usize)),
+                _ => Some(inner),
+            }
+        }
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => field_run_end_limit(field.data_type(), true),
+        DataType::FixedSizeList(field, size) => {
+            field_run_end_limit(field.data_type(), multi_element || *size > 1)
+        }
+        DataType::Struct(fields) => fields.iter().try_fold(usize::MAX, |acc, field| {
+            Some(acc.min(field_run_end_limit(field.data_type(), multi_element)?))
+        }),
+        DataType::Union(fields, _) => fields.iter().try_fold(usize::MAX, |acc, (_, field)| {
+            Some(acc.min(field_run_end_limit(field.data_type(), true)?))
+        }),
+        _ => Some(usize::MAX),
+    }
+}
+
 /// Returns the data type with the type of the values in place of each
 /// dictionary, at any depth. The fields of a union are returned as they are.
 pub fn without_dictionaries(data_type: &adt::DataType) -> adt::DataType {
@@ -480,5 +538,94 @@ impl DataTypeResolver {
             spec::TimestampType::WithLocalTimeZone => Ok(Some(Arc::clone(&self.session_timezone))),
             spec::TimestampType::WithoutTimeZone => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ree(run_end: adt::DataType, value: adt::DataType) -> adt::DataType {
+        adt::DataType::RunEndEncoded(
+            Arc::new(adt::Field::new("run_ends", run_end, false)),
+            Arc::new(adt::Field::new("values", value, true)),
+        )
+    }
+
+    fn one_col_schema(dt: adt::DataType) -> adt::Schema {
+        adt::Schema::new(vec![adt::Field::new("c", dt, true)])
+    }
+
+    #[test]
+    fn test_coalesce_batch_size() {
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(adt::DataType::Int64), 50_000),
+            Some(50_000)
+        );
+        let dict_utf8 = one_col_schema(adt::DataType::Dictionary(
+            Box::new(adt::DataType::Int32),
+            Box::new(adt::DataType::Utf8),
+        ));
+        assert_eq!(coalesce_batch_size(&dict_utf8, 8_192), None);
+        assert_eq!(run_end_batch_size(&dict_utf8, 50_000), Some(50_000));
+
+        let ree_i16 = ree(adt::DataType::Int16, adt::DataType::Int32);
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(ree_i16.clone()), 8_192),
+            Some(8_192)
+        );
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(ree_i16.clone()), 50_000),
+            Some(i16::MAX as usize)
+        );
+        let in_struct =
+            adt::DataType::Struct(vec![adt::Field::new("inner", ree_i16.clone(), true)].into());
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(in_struct), 50_000),
+            Some(i16::MAX as usize)
+        );
+        let in_fsl_1 = adt::DataType::FixedSizeList(
+            Arc::new(adt::Field::new("item", ree_i16.clone(), true)),
+            1,
+        );
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(in_fsl_1), 50_000),
+            Some(i16::MAX as usize)
+        );
+
+        for container in [
+            adt::DataType::List(Arc::new(adt::Field::new("item", ree_i16.clone(), true))),
+            adt::DataType::LargeList(Arc::new(adt::Field::new("item", ree_i16.clone(), true))),
+            adt::DataType::ListView(Arc::new(adt::Field::new("item", ree_i16.clone(), true))),
+            adt::DataType::LargeListView(Arc::new(adt::Field::new("item", ree_i16.clone(), true))),
+            adt::DataType::FixedSizeList(Arc::new(adt::Field::new("item", ree_i16, true)), 2),
+        ] {
+            assert_eq!(coalesce_batch_size(&one_col_schema(container), 8_192), None);
+        }
+
+        let ree_i32 = ree(adt::DataType::Int32, adt::DataType::Utf8);
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(ree_i32.clone()), 50_000),
+            Some(50_000)
+        );
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(ree_i32.clone()), usize::MAX),
+            Some(i32::MAX as usize)
+        );
+        let list_ree_i32 = adt::DataType::List(Arc::new(adt::Field::new("item", ree_i32, true)));
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(list_ree_i32), 8_192),
+            None
+        );
+
+        let list_ree_i64 = adt::DataType::List(Arc::new(adt::Field::new(
+            "item",
+            ree(adt::DataType::Int64, adt::DataType::Utf8),
+            true,
+        )));
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(list_ree_i64), 50_000),
+            Some(50_000)
+        );
     }
 }

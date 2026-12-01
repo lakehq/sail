@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::parquet::arrow::AsyncArrowWriter;
 use datafusion::parquet::arrow::arrow_writer::ArrowWriterOptions;
+use datafusion::parquet::arrow::{ArrowSchemaConverter, AsyncArrowWriter};
+use datafusion::parquet::basic::{Encoding, Type as ParquetPhysicalType};
 use datafusion::parquet::file::properties::{
     DEFAULT_WRITE_BATCH_SIZE, WriterProperties, WriterPropertiesBuilder,
 };
@@ -66,25 +67,16 @@ pub(super) fn build_writer_properties_builder(
     if let Some(fpp) = global.bloom_filter_fpp {
         check_fpp(fpp)?;
     }
-    if matches!(
-        global.encoding,
-        Some(DFParquetEncoding::PlainDictionary | DFParquetEncoding::RleDictionary)
-    ) {
-        return Err(DataFusionError::Configuration(
-            "Dictionary encoding can not be used as fallback encoding".to_string(),
-        ));
+    if let Some(encoding) = global.encoding {
+        check_fallback_encoding(encoding)?;
     }
     for col_options in options.column_specific_options.values() {
         if let Some(fpp) = col_options.bloom_filter_fpp {
             check_fpp(fpp)?;
         }
-        if let Some(encoding) = &col_options.encoding
-            && let Ok(DFParquetEncoding::PlainDictionary | DFParquetEncoding::RleDictionary) =
-                encoding.parse::<DFParquetEncoding>()
-        {
-            return Err(DataFusionError::Configuration(
-                "Dictionary encoding can not be used as fallback encoding".to_string(),
-            ));
+        if let Some(encoding) = &col_options.encoding {
+            let parsed = encoding.parse::<DFParquetEncoding>()?;
+            check_fallback_encoding(parsed)?;
         }
     }
     let cdc = &global.content_defined_chunking;
@@ -143,6 +135,75 @@ pub(super) fn build_writer_properties_builder(
     options.global.data_page_row_count_limit = page_rows;
     options.global.write_batch_size = page_rows.min(DEFAULT_WRITE_BATCH_SIZE);
     WriterPropertiesBuilder::try_from(&options)
+}
+
+fn check_fallback_encoding(encoding: DFParquetEncoding) -> Result<()> {
+    match encoding {
+        DFParquetEncoding::PlainDictionary | DFParquetEncoding::RleDictionary => {
+            Err(DataFusionError::Configuration(
+                "Dictionary encoding can not be used as fallback encoding".to_string(),
+            ))
+        }
+        DFParquetEncoding::BitPacked => Err(DataFusionError::Configuration(
+            "Encoding BIT_PACKED is not supported".to_string(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Validates that any explicit fallback encoding in `props` is supported by
+/// `parquet-rs` for the Parquet physical type of every leaf column in `file_schema`.
+pub(super) fn check_encoding_compatibility(
+    props: &WriterProperties,
+    file_schema: &SchemaRef,
+) -> Result<()> {
+    if file_schema.fields().is_empty() {
+        return Ok(());
+    }
+    let parquet_schema = ArrowSchemaConverter::new()
+        .with_coerce_types(props.coerce_types())
+        .convert(file_schema)?;
+    for col in parquet_schema.columns() {
+        let Some(encoding) = props.encoding(col.path()) else {
+            continue;
+        };
+        let supported = match encoding {
+            Encoding::PLAIN => true,
+            Encoding::RLE => matches!(col.physical_type(), ParquetPhysicalType::BOOLEAN),
+            Encoding::DELTA_BINARY_PACKED => matches!(
+                col.physical_type(),
+                ParquetPhysicalType::INT32 | ParquetPhysicalType::INT64
+            ),
+            Encoding::DELTA_LENGTH_BYTE_ARRAY => {
+                matches!(col.physical_type(), ParquetPhysicalType::BYTE_ARRAY)
+            }
+            Encoding::DELTA_BYTE_ARRAY => matches!(
+                col.physical_type(),
+                ParquetPhysicalType::BYTE_ARRAY | ParquetPhysicalType::FIXED_LEN_BYTE_ARRAY
+            ),
+            Encoding::BYTE_STREAM_SPLIT => matches!(
+                col.physical_type(),
+                ParquetPhysicalType::FIXED_LEN_BYTE_ARRAY
+                    | ParquetPhysicalType::INT32
+                    | ParquetPhysicalType::INT64
+                    | ParquetPhysicalType::FLOAT
+                    | ParquetPhysicalType::DOUBLE
+            ),
+            Encoding::ALP => matches!(
+                col.physical_type(),
+                ParquetPhysicalType::FLOAT | ParquetPhysicalType::DOUBLE
+            ),
+            _ => false,
+        };
+        if !supported {
+            return Err(DataFusionError::Configuration(format!(
+                "Encoding {encoding} is not supported for column '{}' with physical type {:?}",
+                col.path().string(),
+                col.physical_type()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A Parquet file that is being written to an object store.

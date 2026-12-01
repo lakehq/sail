@@ -43,8 +43,8 @@ use sail_physical_plan::writer_input::{
 /// may only sort by the sort expressions that remain after a projection, which reorders the rows
 /// that tie on them, so the coalescing or merge is removed if a single partition remains.
 ///
-/// The input of a Parquet write is marked with [`WriterInputExec`] when the query defines
-/// its partitions or when a local write funnels partitions into a single writer task.
+/// The input of a Parquet write is wrapped in [`WriterInputExec`] (`QueryPartitions`,
+/// `SinglePartition`, or `Passthrough`) until this rule unwraps the marker.
 /// Below `QueryPartitions`, round-robin repartitions added by the optimizer are removed
 /// down to the operator that defines the partitions (including through `coalesce(n)`,
 /// `UnionExec` inputs, and pass-through joins/subqueries/CTEs/barriers), and any redundant
@@ -68,7 +68,9 @@ impl PhysicalOptimizerRule for KeepPartitionSensitiveInputs {
         plan.transform_up(|plan| {
             if let Some(writer) = plan.downcast_ref::<WriterInputExec>() {
                 return match writer.mode() {
-                    WriterInputMode::Unresolved { .. } | WriterInputMode::SinglePartition => {
+                    WriterInputMode::Unresolved { .. }
+                    | WriterInputMode::SinglePartition
+                    | WriterInputMode::Passthrough => {
                         Ok(Transformed::yes(Arc::clone(writer.input())))
                     }
                     WriterInputMode::QueryPartitions => {

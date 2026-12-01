@@ -30,7 +30,7 @@ use datafusion::physical_plan::{
 };
 use datafusion_common::{DataFusionError, Result, Statistics, internal_err, plan_err};
 use futures::{FutureExt, Stream, StreamExt};
-use sail_common_datafusion::data_type::contains_dictionary;
+use sail_common_datafusion::data_type::coalesce_batch_size;
 use sail_common_datafusion::error::panic_payload_str;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::repartition::{
@@ -212,18 +212,21 @@ struct HashOutputs {
 
 impl HashOutputs {
     fn new(schema: &SchemaRef, partitions: usize, inputs: usize, batch_size: usize) -> Self {
-        let rows = (0..partitions)
-            .map(|_| {
-                Mutex::new(
-                    BatchCoalescer::new(Arc::clone(schema), batch_size)
-                        .with_biggest_coalesce_batch_size(Some(batch_size / 2)),
-                )
-            })
-            .collect();
-        let collected = !schema
-            .fields()
-            .iter()
-            .any(|field| contains_dictionary(field.data_type()));
+        let target = coalesce_batch_size(schema, batch_size);
+        let collected = target.is_some();
+        let size = target.unwrap_or(1);
+        let rows = if collected {
+            (0..partitions)
+                .map(|_| {
+                    Mutex::new(
+                        BatchCoalescer::new(Arc::clone(schema), size)
+                            .with_biggest_coalesce_batch_size(Some(size / 2)),
+                    )
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         Self {
             collected,
             rows,

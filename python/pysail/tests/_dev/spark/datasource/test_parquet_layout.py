@@ -788,3 +788,256 @@ def test_parquet_partitioned_write_colliding_directory_values_keep_sort(spark, t
     for file in files:
         vals = pq.ParquetFile(clustered_path / file).read(columns=["v"]).column("v").to_pylist()
         assert vals == sorted(vals), (file, vals)
+
+
+def test_parquet_write_preserves_sort_and_partitions_across_joins_unions_and_shared_ctes(spark, tmp_path):
+    def assert_files_sorted(root, cols):
+        files = data_files(root)
+        assert files, root
+        total = 0
+        for file in files:
+            tbl = pq.read_table(root / file, columns=cols)
+            rows = list(zip(*(tbl.column(c).to_pylist() for c in cols), strict=True))
+            assert rows == sorted(rows), (root, file)
+            total += len(rows)
+        return len(files), total
+
+    small = spark.range(0, 5, 1, 1).selectExpr("id AS k")
+    base = spark.range(0, 4000, 1, 4).selectExpr("id % 7 AS k", "(id * 7919) % 20011 AS v", "id")
+
+    # Broadcast left_semi above sortWithinPartitions + monotonic_id / rand(0) and orderBy + limit.
+    p_mono = tmp_path / "semi_mono"
+    (
+        base.sortWithinPartitions("v", "id")
+        .withColumn("mid", F.monotonically_increasing_id())
+        .join(F.broadcast(small), "k", "left_semi")
+        .write.parquet(str(p_mono))
+    )
+    assert_files_sorted(p_mono, ["v", "id"])
+
+    p_rand = tmp_path / "semi_rand"
+    (
+        base.sortWithinPartitions("v", "id")
+        .withColumn("r", F.rand(0))
+        .join(F.broadcast(small), "k", "left_semi")
+        .write.parquet(str(p_rand))
+    )
+    assert_files_sorted(p_rand, ["v", "id"])
+
+    p_lim = tmp_path / "semi_orderby_limit"
+    base.orderBy("v", "id").limit(3000).join(F.broadcast(small), "k", "left_semi").write.parquet(str(p_lim))
+    assert_files_sorted(p_lim, ["v", "id"])
+
+    # Union of sorted inputs (plain and partitionBy).
+    u1 = spark.range(0, 200, 1, 2).selectExpr("id", "CAST((id * 37) % 199 AS BIGINT) AS v", "id % 4 AS p")
+    u2 = spark.range(200, 400, 1, 2).selectExpr("id", "CAST((id * 37) % 199 AS BIGINT) AS v", "id % 4 AS p")
+    u_df = u1.sortWithinPartitions("v", "id").unionAll(u2.sortWithinPartitions("v", "id"))
+    u_plain = tmp_path / "union_plain"
+    u_df.write.parquet(str(u_plain))
+    _, u_rows = assert_files_sorted(u_plain, ["v", "id"])
+    assert u_rows == 400
+    u_part = tmp_path / "union_part"
+    u_df.write.partitionBy("p").parquet(str(u_part))
+    _, up_rows = assert_files_sorted(u_part, ["v", "id"])
+    assert up_rows == 400
+
+    # Partial-prefix hidden sort keeps per-partition sorted files instead of merging on prefix alone.
+    partial_out = tmp_path / "partial_hidden_swp"
+    (
+        spark.range(0, 400, 1, 4)
+        .selectExpr("id % 5 AS a", "(id * 7919) % 1009 AS b", "id")
+        .sortWithinPartitions("a", "b", "id")
+        .selectExpr("a", "b + 1 AS b2", "id")
+        .write.parquet(str(partial_out))
+    )
+    p_fc, p_rows = assert_files_sorted(partial_out, ["a", "b2", "id"])
+    assert p_fc == 4
+    assert p_rows == 400
+
+    # Shared CTEs: REPARTITION(3, id), REPARTITION(3) + partitionBy, COALESCE(2), and SORT BY + 1-row CROSS JOIN.
+    cte_hash = tmp_path / "cte_hash_repart3"
+    spark.sql(
+        "WITH c AS ("
+        "  SELECT /*+ REPARTITION(3, id) */ id, id % 4 AS k, rand(0) AS r FROM range(0, 600, 1, 4)"
+        ") "
+        "SELECT a.id, a.k, a.r, b.mx FROM c a CROSS JOIN (SELECT max(r) AS mx FROM c) b"
+    ).write.parquet(str(cte_hash))
+    assert len(data_files(cte_hash)) == 3
+
+    cte_part = tmp_path / "cte_repart3_partby"
+    spark.sql(
+        "WITH c AS ("
+        "  SELECT /*+ REPARTITION(3) */ id, id % 4 AS k, rand(0) AS r FROM range(0, 600, 1, 4)"
+        ") "
+        "SELECT a.id, a.k, a.r, b.mx FROM c a CROSS JOIN (SELECT max(r) AS mx FROM c) b"
+    ).write.partitionBy("k").parquet(str(cte_part))
+    assert len(data_files(cte_part)) == 12
+
+    cte_coal = tmp_path / "cte_coalesce2"
+    spark.sql(
+        "WITH c AS ("
+        "  SELECT /*+ COALESCE(2) */ id, rand(0) AS r FROM range(0, 600, 1, 4)"
+        ") "
+        "SELECT a.id, a.r, b.mx FROM c a CROSS JOIN (SELECT max(r) AS mx FROM c) b"
+    ).write.parquet(str(cte_coal))
+    assert len(data_files(cte_coal)) == 2
+
+    cte_coal4 = tmp_path / "cte_coalesce4"
+    spark.sql(
+        "WITH c AS ("
+        "  SELECT /*+ COALESCE(4) */ id, rand(0) AS r FROM range(0, 600, 1, 4)"
+        ") "
+        "SELECT a.id, a.r, b.mx FROM c a CROSS JOIN (SELECT max(r) AS mx FROM c) b"
+    ).write.parquet(str(cte_coal4))
+    assert len(data_files(cte_coal4)) == 4
+
+    repart_hidden_part = tmp_path / "repart3_swp_hidden_proj_partby"
+    (
+        spark.range(0, 600, 1, 4)
+        .repartition(3)
+        .selectExpr("id % 4 AS k", "(id * 7919) % 20011 AS v", "id")
+        .sortWithinPartitions("v", "id")
+        .selectExpr("k", "v + 1 AS v2", "id")
+        .write.partitionBy("k")
+        .parquet(str(repart_hidden_part))
+    )
+    assert len(data_files(repart_hidden_part)) == 12
+
+    if not is_jvm_spark():
+        _, rhp_rows = assert_files_sorted(repart_hidden_part, ["v2", "id"])
+        assert rhp_rows == 600
+
+        cte_sort = tmp_path / "cte_sort_cross"
+        spark.sql(
+            "WITH c AS ("
+            "  SELECT id, (id * 7919) % 20011 AS v, rand(0) AS r FROM range(0, 600, 1, 4) SORT BY v ASC, id ASC"
+            ") "
+            "SELECT a.id, a.v, a.r, b.mx FROM c a CROSS JOIN (SELECT max(r) AS mx FROM c) b"
+        ).write.parquet(str(cte_sort))
+        _, cs_rows = assert_files_sorted(cte_sort, ["v", "id"])
+        assert cs_rows == 600
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Arrow IPC RunEndEncoded(Int16) source is specific to Sail")
+def test_parquet_partitioned_write_run_end_encoded_int16_large_batch(spark, tmp_path):
+    src = tmp_path / "ree_src"
+    src.mkdir()
+    for b in range(3):
+        ree = pa.RunEndEncodedArray.from_arrays(
+            pa.array([10_000, 20_000], type=pa.int16()),
+            pa.array([b * 10 + 1, b * 10 + 2], type=pa.int32()),
+        )
+        struct_ree = pa.StructArray.from_arrays([ree], names=["inner_r"])
+        tbl = pa.table(
+            {
+                "id": pa.array(range(b * 20_000, (b + 1) * 20_000), type=pa.int64()),
+                "r": ree,
+                "s": struct_ree,
+                "p": pa.array([i % 3 for i in range(20_000)], type=pa.int32()),
+            }
+        )
+        with pa.OSFile(str(src / f"part_{b}.arrow"), "wb") as sink, ipc.new_file(sink, tbl.schema) as writer:
+            writer.write_table(tbl)
+
+    list_src = tmp_path / "ree_list_src"
+    list_src.mkdir()
+    for b in range(3):
+        child_ree = pa.RunEndEncodedArray.from_arrays(
+            pa.array([10_000, 20_000], type=pa.int16()),
+            pa.array([b + 1, b + 2], type=pa.int32()),
+        )
+        list_arr = pa.ListArray.from_arrays(pa.array(range(0, 20_001, 100), type=pa.int32()), child_ree)
+        tbl = pa.table({"l": list_arr, "p": pa.array([i % 3 for i in range(200)], type=pa.int32())})
+        with pa.OSFile(str(list_src / f"part_{b}.arrow"), "wb") as sink, ipc.new_file(sink, tbl.schema) as writer:
+            writer.write_table(tbl)
+
+    # Default options (`batch_size = 8192`, `max_open_files_per_task = 100`) with 104 partitions
+    # sends > 32,767 `RunEndEncoded(Int16, Int32)` rows into `Overflow`.
+    default_src = tmp_path / "ree_default_overflow_src"
+    default_src.mkdir()
+    for b in range(3):
+        ree = pa.RunEndEncodedArray.from_arrays(
+            pa.array([10_000, 20_000], type=pa.int16()),
+            pa.array([b * 10 + 1, b * 10 + 2], type=pa.int32()),
+        )
+        p_vals = [i if i < 100 else 100 + (i % 4) for i in range(20_000)]
+        tbl = pa.table({"r": ree, "p": pa.array(p_vals, type=pa.int32())})
+        with pa.OSFile(str(default_src / f"part_{b}.arrow"), "wb") as sink, ipc.new_file(sink, tbl.schema) as writer:
+            writer.write_table(tbl)
+    out_default = tmp_path / "ree_default_overflow_out"
+    spark.read.format("arrow").load(str(default_src)).coalesce(1).write.partitionBy("p").parquet(str(out_default))
+    assert spark.read.parquet(str(out_default)).count() == 60_000
+
+    spark.sql("SET datafusion.execution.batch_size = 50000")
+    try:
+        for mof in [100, 1]:
+            out_scalar = tmp_path / f"ree_out_{mof}"
+            (
+                spark.read.format("arrow")
+                .load(str(src))
+                .coalesce(1)
+                .write.option("maxOpenFilesPerTask", mof)
+                .partitionBy("p")
+                .parquet(str(out_scalar))
+            )
+            assert spark.read.parquet(str(out_scalar)).count() == 60_000
+
+            out_list = tmp_path / f"ree_list_out_{mof}"
+            (
+                spark.read.format("arrow")
+                .load(str(list_src))
+                .coalesce(1)
+                .write.option("maxOpenFilesPerTask", mof)
+                .partitionBy("p")
+                .parquet(str(out_list))
+            )
+            assert spark.read.parquet(str(out_list)).count() == 600
+    finally:
+        spark.sql("RESET datafusion.execution.batch_size")
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="DataFusion session Parquet encoding setting")
+def test_parquet_session_encoding_propagates_and_validates_at_plan_time(spark, tmp_path):
+    try:
+        for name, query, wver, enc, expected_enc in [
+            ("v2_plain", "SELECT id FROM range(100)", "2.0", "plain", "PLAIN"),
+            ("v1_delta", "SELECT id FROM range(100)", "1.0", "delta_binary_packed", "DELTA_BINARY_PACKED"),
+            (
+                "v1_bss",
+                "SELECT CAST(id * 1.25 AS DOUBLE) AS d FROM range(100)",
+                "1.0",
+                "byte_stream_split",
+                "BYTE_STREAM_SPLIT",
+            ),
+        ]:
+            out = tmp_path / name
+            spark.sql(f"SET datafusion.execution.parquet.writer_version = '{wver}'")
+            spark.sql("SET datafusion.execution.parquet.dictionary_enabled = false")
+            spark.sql(f"SET datafusion.execution.parquet.encoding = '{enc}'")
+            spark.sql(query).coalesce(1).write.parquet(str(out))
+            (file,) = data_files(out)
+            encodings = {str(e) for e in pq.read_metadata(out / file).row_group(0).column(0).encodings}
+            assert expected_enc in encodings, (name, encodings)
+            spark.sql("RESET datafusion.execution.parquet.encoding")
+            spark.sql("RESET datafusion.execution.parquet.dictionary_enabled")
+            spark.sql("RESET datafusion.execution.parquet.writer_version")
+
+        # Dictionary fallback encoding and physical-type mismatch fail at plan time
+        # before input rows are evaluated and leave no output directory.
+        bad_dict_out = tmp_path / "bad_rle_dict"
+        spark.sql("SET datafusion.execution.parquet.encoding = 'rle_dictionary'")
+        with pytest.raises(Exception, match="Dictionary encoding can not be used as fallback encoding"):
+            spark.sql("SELECT 1 / (id - id) AS x FROM range(1, 5)").write.parquet(str(bad_dict_out))
+        assert not bad_dict_out.exists()
+
+        bad_type_out = tmp_path / "bad_delta_on_utf8"
+        spark.sql("SET datafusion.execution.parquet.encoding = 'delta_binary_packed'")
+        with pytest.raises(Exception, match="Encoding DELTA_BINARY_PACKED is not supported"):
+            spark.sql("SELECT concat('s', CAST(1 / (id - id) AS STRING)) AS s FROM range(1, 5)").write.parquet(
+                str(bad_type_out)
+            )
+        assert not bad_type_out.exists()
+    finally:
+        spark.sql("RESET datafusion.execution.parquet.encoding")
+        spark.sql("RESET datafusion.execution.parquet.dictionary_enabled")
+        spark.sql("RESET datafusion.execution.parquet.writer_version")
