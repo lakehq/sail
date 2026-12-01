@@ -166,18 +166,12 @@ pub trait WriteFormat: Debug + Send + Sync + 'static {
         input: ListingSinkInput,
     ) -> Result<Arc<dyn ExecutionPlan>>;
 
-    /// Whether the plan of the sink replaces the content of the table directory
-    /// itself when the write overwrites. The content is deleted before the plan
-    /// of the sink runs otherwise.
-    fn replaces_existing_files(&self) -> bool {
-        false
-    }
-
-    /// Whether the plan of the sink names the partition directories from the
-    /// values of the partition columns. The partition columns are given to
-    /// the plan as the strings of the directory names otherwise, which is
-    /// what the file sink of DataFusion takes.
-    fn names_partition_directories(&self) -> bool {
+    /// Whether the plan of the sink writes the table directory itself: naming
+    /// partition directories from the values of the partition columns and
+    /// replacing existing files when the write overwrites. Formats that use
+    /// DataFusion's file sink return `false`, so the planner formats partition
+    /// values as strings beforehand and deletes existing files before the sink runs.
+    fn writes_table_directory(&self) -> bool {
         false
     }
 }

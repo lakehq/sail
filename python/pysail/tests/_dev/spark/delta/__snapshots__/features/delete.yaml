@@ -283,6 +283,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       DeltaCommitExec(table_path=file://<tmp>/delete_explain_codegen/)
@@ -386,7 +389,7 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
-    physical_plan after KeepExplicitPartitions:
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:

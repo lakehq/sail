@@ -152,7 +152,10 @@ impl ServerSessionFactory {
                         self.config.parquet.max_records_per_file,
                         self.config.parquet.max_file_size,
                     )
-                    .with_write_success_file(self.config.parquet.write_success_file),
+                    .with_write_success_file(self.config.parquet.write_success_file)
+                    // The tasks of one process share its threads and its memory, and
+                    // a file is encoded in parallel, so one task writes as fast as many.
+                    .with_single_writer_task(!cluster),
             ))
             .with_extension(Arc::new(self.create_system_table_service(info)?))
             .with_extension(Arc::new(DeltaTableCache::default()));

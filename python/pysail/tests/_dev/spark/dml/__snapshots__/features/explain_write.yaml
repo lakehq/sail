@@ -5,8 +5,7 @@ data:
   |-
     == Physical Plan ==
     BarrierExec
-      CooperativeExec
-        CatalogCommandExec: CreateTable
+      CatalogCommandExec: CreateTable
       FileWriteCommitExec: path=<tmp>/explain_ctas
         ParquetWriteExec: path=<tmp>/explain_ctas
           ProjectionExec: expr=[column1@0 as id, column2@1 as name]

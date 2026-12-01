@@ -11,7 +11,9 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, OrderingRequirements, PhysicalExpr};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::execution_plan::{
+    Boundedness, EmissionType, EvaluationType, SchedulingType,
+};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -135,14 +137,20 @@ impl ParquetWriteExec {
             }
         }
         check_columns(&schema, &partition_columns)?;
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(writer_output_schema()),
-            // The plan has at least one partition, so that a table is written
-            // for an input without partitions in the same way as for an empty input.
-            Partitioning::UnknownPartitioning(input.output_partitioning().partition_count().max(1)),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
+        let properties = Arc::new(
+            PlanProperties::new(
+                EquivalenceProperties::new(writer_output_schema()),
+                // The plan has at least one partition, so that a table is written
+                // for an input without partitions in the same way as for an empty input.
+                Partitioning::UnknownPartitioning(
+                    input.output_partitioning().partition_count().max(1),
+                ),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            )
+            .with_evaluation_type(EvaluationType::Eager)
+            .with_scheduling_type(SchedulingType::Cooperative),
+        );
         Ok(Self {
             input,
             schema,
@@ -162,10 +170,8 @@ impl ParquetWriteExec {
         })
     }
 
-    /// Returns the plan with the given schema of the data to write.
-    /// The schema must have the columns of the input.
-    /// Sets the schema of the data to write, whose columns are the columns
-    /// of the input in the same order.
+    /// Returns the plan with the given schema of the data to write, whose
+    /// columns must match the columns of the input in the same order.
     pub fn try_with_schema(mut self, schema: SchemaRef) -> Result<Self> {
         check_columns(&schema, &self.partition_columns)?;
         self.schema = schema;

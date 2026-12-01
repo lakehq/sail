@@ -6,28 +6,21 @@ use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_physical_expr::Distribution;
 use sail_physical_plan::key_distribution::KeyDistributionExec;
-use sail_physical_plan::repartition::ExplicitRepartitionExec;
 
-/// Removes the key distributions that are not needed or not wanted.
+/// Removes the key distributions that are not needed.
 ///
 /// The rows are distributed by the keys unless the input of the distribution
-/// has a single partition, is already partitioned by the keys, or has the
-/// partitions of an explicit repartition or coalesce of the query.
+/// has a single partition or is already partitioned by the keys.
 ///
 /// This is decided on the plan that the other rules have optimized, so that
-/// the partitions are the ones that are executed. The rules add repartitions
-/// below filters, computed projections and aggregates, for example, and
-/// the partitions of the query do not reach the distribution then. The explicit
-/// repartitions are rewritten after this rule, since they cannot be told from
-/// other repartitions afterwards.
+/// the partitions are the ones that are executed.
 #[derive(Debug, Default)]
-pub struct KeepExplicitPartitions;
+pub struct RemoveSatisfiedKeyDistribution;
 
-impl PhysicalOptimizerRule for KeepExplicitPartitions {
+impl PhysicalOptimizerRule for RemoveSatisfiedKeyDistribution {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -44,7 +37,6 @@ impl PhysicalOptimizerRule for KeepExplicitPartitions {
                 || partitioning
                     .satisfaction(&required, input.equivalence_properties(), false)
                     .is_satisfied()
-                || has_explicit_partitions(input)
             {
                 Ok(Transformed::yes(Arc::clone(input)))
             } else {
@@ -55,7 +47,7 @@ impl PhysicalOptimizerRule for KeepExplicitPartitions {
     }
 
     fn name(&self) -> &str {
-        "KeepExplicitPartitions"
+        "RemoveSatisfiedKeyDistribution"
     }
 
     fn schema_check(&self) -> bool {
@@ -63,40 +55,36 @@ impl PhysicalOptimizerRule for KeepExplicitPartitions {
     }
 }
 
-/// Returns whether the partitions of the plan are the partitions
-/// that the query asks for with a repartition or a coalesce.
-fn has_explicit_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    let mut plan = plan;
-    loop {
-        if plan.is::<ExplicitRepartitionExec>() {
-            return true;
-        }
-        // The partitions are kept by the plans that compute each
-        // output partition from the input partition of the same index.
-        let partitions = plan.output_partitioning().partition_count();
-        match plan.children().as_slice() {
-            [child]
-                if !plan.is::<RepartitionExec>()
-                    && child.output_partitioning().partition_count() == partitions =>
-            {
-                plan = child
-            }
-            _ => return false,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::common::{JoinType, NullEquality, internal_datafusion_err};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::logical_expr::Operator;
+    use datafusion::logical_expr::physical_planning_context::{
+        ScalarSubqueryResults, SubqueryIndex,
+    };
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+    use datafusion::physical_expr::{LexOrdering, OrderingRequirements, PhysicalSortExpr};
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+    use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::joins::{
+        CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode, PiecewiseMergeJoinExec,
+    };
+    use datafusion::physical_plan::materialized_cte::{MaterializedCteBuffer, MaterializedCteExec};
+    use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
     use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+    use datafusion::physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::union::UnionExec;
     use datafusion_physical_expr::{Partitioning, PhysicalExpr};
+    use sail_physical_plan::barrier::BarrierExec;
+    use sail_physical_plan::repartition::ExplicitRepartitionExec;
+    use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec};
+    use sail_physical_plan::writer_input::{WriterInputExec, has_query_partitions};
 
     use super::*;
     use crate::{PhysicalOptimizerOptions, get_physical_optimizers};
@@ -117,7 +105,11 @@ mod tests {
     /// A source whose partitions have more rows than a batch, so that
     /// the optimizer repartitions its rows for the plans that benefit from it.
     fn source(partitions: usize) -> Result<Arc<dyn ExecutionPlan>> {
-        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..10_000));
+        source_with_rows(partitions, 10_000)
+    }
+
+    fn source_with_rows(partitions: usize, rows: i64) -> Result<Arc<dyn ExecutionPlan>> {
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows));
         let batch = RecordBatch::try_new(schema(), vec![Arc::clone(&values), values])?;
         let partitions = vec![vec![batch]; partitions];
         Ok(MemorySourceConfig::try_new_exec(
@@ -190,6 +182,33 @@ mod tests {
         )?))
     }
 
+    fn optimize_writer_input(
+        input: Arc<dyn ExecutionPlan>,
+        partition_keys: Vec<Arc<dyn PhysicalExpr>>,
+        single_writer_task: bool,
+        ordering: Option<OrderingRequirements>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(WriterInputExec::unresolved(
+            input,
+            partition_keys,
+            TARGET_PARTITIONS,
+            single_writer_task,
+            ordering,
+        ));
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = TARGET_PARTITIONS;
+        for rule in get_physical_optimizers(PhysicalOptimizerOptions::default()) {
+            plan = rule.optimize(plan, &config)?;
+        }
+        let mut found = false;
+        plan.apply(|node| {
+            found |= node.is::<WriterInputExec>();
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert!(!found, "WriterInputExec must be removed by optimizer");
+        Ok(plan)
+    }
+
     /// Returns the number of partitions that the query keeps for a consumer that
     /// prefers its input to be distributed by the column `p`, or nothing
     /// when the rows are distributed by the column.
@@ -213,29 +232,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_columns_computed_from_distributed_rows_keep_partitions_of_query() -> Result<()> {
-        // The Parquet write computes columns from the rows that it has distributed.
-        // The optimizer repartitions the input of computed columns that has fewer
-        // partitions than the target, which the distribution never has, so the
-        // partitions of the query are kept when the distribution is removed.
-        let input = explicit(Partitioning::RoundRobinBatch(3))?;
-        let keys = vec![column("p", 0)];
-        let distribution = Arc::new(KeyDistributionExec::new(input, keys, TARGET_PARTITIONS));
-        let mut plan = projection(distribution)?;
-        let mut config = ConfigOptions::default();
-        config.execution.target_partitions = TARGET_PARTITIONS;
-        for rule in get_physical_optimizers(PhysicalOptimizerOptions::default()) {
-            plan = rule.optimize(plan, &config)?;
-        }
-        assert!(plan.is::<ProjectionExec>());
-        assert!(!plan.children()[0].is::<KeyDistributionExec>());
-        assert_eq!(plan.output_partitioning().partition_count(), 3);
-        Ok(())
+    /// Returns the number of partitions of the plan that the rules optimize for
+    /// the input of a Parquet write whose partitions the query defines.
+    fn query_partitions(input: Arc<dyn ExecutionPlan>) -> Result<usize> {
+        let plan = optimize_writer_input(input, vec![], true, None)?;
+        Ok(plan.output_partitioning().partition_count())
     }
 
     #[test]
-    fn test_key_distribution_of_input_without_explicit_partitions() -> Result<()> {
+    fn test_key_distribution() -> Result<()> {
         assert_eq!(kept_partitions(source(4)?)?, None);
         assert_eq!(kept_partitions(source(32)?)?, None);
         assert_eq!(kept_partitions(projection(source(4)?)?)?, None);
@@ -252,61 +257,331 @@ mod tests {
     }
 
     #[test]
-    fn test_key_distribution_of_input_with_explicit_partitions() -> Result<()> {
+    fn test_partitions_of_query() -> Result<()> {
         let p = || column("p", 0);
         let o = || column("o", 1);
-        // The partitioning of the query and its number of partitions.
-        let cases = || {
-            [
-                (Partitioning::RoundRobinBatch(3), 3),
-                (Partitioning::Hash(vec![o()], 3), 3),
-                (Partitioning::Hash(vec![p()], 3), 3),
-                (Partitioning::UnknownPartitioning(2), 2),
-                (Partitioning::UnknownPartitioning(1), 1),
-            ]
-        };
-        // The partitions that the query asks for are kept.
-        for (partitioning, partitions) in cases() {
+        let cases = [
+            (Partitioning::RoundRobinBatch(3), 3),
+            (Partitioning::Hash(vec![o()], 3), 3),
+            (Partitioning::Hash(vec![p()], 3), 3),
+            (Partitioning::UnknownPartitioning(2), 2),
+            (Partitioning::UnknownPartitioning(1), 1),
+            (
+                Partitioning::RoundRobinBatch(2 * TARGET_PARTITIONS),
+                2 * TARGET_PARTITIONS,
+            ),
+        ];
+        for (partitioning, partitions) in cases {
             let name = partitioning.to_string();
+            let plan = explicit(partitioning.clone())?;
+            assert!(has_query_partitions(&plan), "{name}");
+            assert_eq!(query_partitions(plan)?, partitions, "{name}");
+            let plan = projection(explicit(partitioning.clone())?)?;
+            assert!(has_query_partitions(&plan), "{name}");
+            assert_eq!(query_partitions(plan)?, partitions, "{name}");
+            let plan = filter(projection(explicit(partitioning.clone())?)?)?;
+            assert!(has_query_partitions(&plan), "{name}");
+            assert_eq!(query_partitions(plan)?, partitions, "{name}");
+            // An aggregate distributes the rows by its groups.
+            let plan = aggregate(explicit(partitioning)?, &["p", "o"])?;
+            assert!(!has_query_partitions(&plan), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_broadcast_and_auto_broadcast_joins_preserve_query_partitions() -> Result<()> {
+        // Large left input with explicit `repartition(4)` joined against a small right
+        // input in `PartitionMode::Auto` (as constructed before `JoinSelection`).
+        for join_type in [JoinType::Inner, JoinType::Left] {
+            let large = filter(Arc::new(ExplicitRepartitionExec::new(
+                source_with_rows(8, 50_000)?,
+                Partitioning::RoundRobinBatch(4),
+            )))?;
+            let small = source_with_rows(1, 5)?;
+            let on = vec![(column("p", 0), column("p", 0))];
+            let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+                large,
+                small,
+                on,
+                None,
+                &join_type,
+                None,
+                PartitionMode::Auto,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?);
+            let optimized =
+                optimize_writer_input(Arc::clone(&join), vec![column("p", 0)], true, None)?;
+            let text = displayable(optimized.as_ref()).indent(true).to_string();
+            assert!(
+                !text.contains("KeyDistributionExec"),
+                "{join_type:?}:\n{text}"
+            );
             assert_eq!(
-                kept_partitions(explicit(partitioning)?)?,
-                Some(partitions),
-                "{name}"
+                optimized.output_partitioning().partition_count(),
+                4,
+                "{join_type:?}:\n{text}"
             );
         }
-        // The optimizer repartitions the rows below a computed projection and
-        // below a filter, since the query asks for fewer partitions than there
-        // are threads. The rows are then distributed by the column.
-        for (partitioning, _) in cases() {
-            let name = partitioning.to_string();
-            let plan = projection(explicit(partitioning.clone())?)?;
-            assert_eq!(kept_partitions(plan)?, None, "{name}");
-            let plan = filter(explicit(partitioning)?)?;
-            assert_eq!(kept_partitions(plan)?, None, "{name}");
-        }
-        // An aggregate distributes the rows by its groups.
-        for (partitioning, _) in cases() {
-            let name = partitioning.to_string();
-            let plan = aggregate(explicit(partitioning)?, &["p", "o"])?;
-            assert_eq!(kept_partitions(plan)?, None, "{name}");
-        }
-        // The partitions of the query are kept below a computed projection and
-        // a filter when the query asks for at least as many partitions as there
-        // are threads, since the optimizer does not repartition the rows then.
-        let partitioning = Partitioning::RoundRobinBatch(2 * TARGET_PARTITIONS);
-        let partitions = Some(2 * TARGET_PARTITIONS);
-        assert_eq!(
-            kept_partitions(explicit(partitioning.clone())?)?,
-            partitions
-        );
-        assert_eq!(
-            kept_partitions(projection(explicit(partitioning.clone())?)?)?,
-            partitions
-        );
-        assert_eq!(
-            kept_partitions(filter(explicit(partitioning)?)?)?,
-            partitions
-        );
         Ok(())
+    }
+
+    #[test]
+    fn test_coalesce_above_projection_strips_round_robin_and_preserves_sort() -> Result<()> {
+        // Bug A(1): 4 partitions -> computed projection -> coalesce(10) must yield 4 partitions
+        // (not 8 from `TARGET_PARTITIONS`).
+        let projected = projection(source(4)?)?;
+        let coalesced: Arc<dyn ExecutionPlan> = Arc::new(ExplicitRepartitionExec::new(
+            projected,
+            Partitioning::UnknownPartitioning(10),
+        ));
+        let optimized = optimize_writer_input(coalesced, vec![], false, None)?;
+        let text = displayable(optimized.as_ref()).indent(true).to_string();
+        assert_eq!(
+            optimized.output_partitioning().partition_count(),
+            4,
+            "{text}"
+        );
+        assert!(!text.contains("RoundRobinBatch"), "{text}");
+
+        // Bug A(2a): 1 partition -> sortWithinPartitions -> projection -> coalesce(1)
+        // with explicit ordering keeps the single sort without adding a second `SortExec`.
+        let ord = LexOrdering::new([PhysicalSortExpr::new_default(column("o", 1))])
+            .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+        let sorted: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord.clone(), source(1)?).with_preserve_partitioning(true));
+        let projected = projection(sorted)?;
+        let coalesced: Arc<dyn ExecutionPlan> = Arc::new(ExplicitRepartitionExec::new(
+            projected,
+            Partitioning::UnknownPartitioning(1),
+        ));
+        let optimized = optimize_writer_input(
+            coalesced,
+            vec![],
+            true,
+            Some(OrderingRequirements::from(ord.clone())),
+        )?;
+        let text = displayable(optimized.as_ref()).indent(true).to_string();
+        assert_eq!(
+            optimized.output_partitioning().partition_count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(text.matches("SortExec").count(), 1, "{text}");
+        assert!(!text.contains("RoundRobinBatch"), "{text}");
+
+        // Bug A(2b): when `projection(sorted)` hides the sort key `o` (`o + 1 AS o`),
+        // `output_ordering()` is `None` (so `WriterInputExec` has `ordering = None`) and
+        // `ParquetWriteExec` above (`TestSinkExec`) does not maintain input order. Both
+        // projections (below and above `SortExec`) must have their temporary
+        // `RoundRobinBatch` stripped while keeping the single `SortExec` on 1 partition.
+        let pre_projected = projection(source(1)?)?;
+        let sorted_hidden: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord, pre_projected).with_preserve_partitioning(true));
+        let post_projected = projection(sorted_hidden)?;
+        assert!(post_projected.output_ordering().is_none());
+        let coalesced_hidden: Arc<dyn ExecutionPlan> = Arc::new(ExplicitRepartitionExec::new(
+            post_projected,
+            Partitioning::UnknownPartitioning(1),
+        ));
+        let writer_node: Arc<dyn ExecutionPlan> = Arc::new(WriterInputExec::unresolved(
+            coalesced_hidden,
+            vec![],
+            TARGET_PARTITIONS,
+            true,
+            None,
+        ));
+        let mut sink_plan: Arc<dyn ExecutionPlan> = Arc::new(TestSinkExec::new(writer_node));
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = TARGET_PARTITIONS;
+        for rule in get_physical_optimizers(PhysicalOptimizerOptions::default()) {
+            sink_plan = rule.optimize(sink_plan, &config)?;
+        }
+        let text = displayable(sink_plan.as_ref()).indent(true).to_string();
+        assert_eq!(
+            sink_plan.output_partitioning().partition_count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(text.matches("SortExec").count(), 1, "{text}");
+        assert!(!text.contains("RoundRobinBatch"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_multi_child_pass_through_operators_preserve_query_partitions() -> Result<()> {
+        let rep = |n: usize| -> Result<Arc<dyn ExecutionPlan>> {
+            filter(Arc::new(ExplicitRepartitionExec::new(
+                source(6)?,
+                Partitioning::RoundRobinBatch(n),
+            )))
+        };
+        let small = || source_with_rows(1, 3);
+
+        // CrossJoinExec (streamed right = child 1)
+        let cross: Arc<dyn ExecutionPlan> = Arc::new(CrossJoinExec::new(small()?, rep(4)?));
+        assert_eq!(query_partitions(cross)?, 4);
+
+        // NestedLoopJoinExec (streamed right = child 1 on Inner / Right / RightSemi / RightAnti)
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Right,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+        ] {
+            let nlj: Arc<dyn ExecutionPlan> = Arc::new(NestedLoopJoinExec::try_new(
+                small()?,
+                rep(4)?,
+                None,
+                &join_type,
+                None,
+            )?);
+            assert_eq!(query_partitions(nlj)?, 4, "{join_type:?}");
+        }
+
+        // PiecewiseMergeJoinExec (streamed = child 1 on RightSemi / RightAnti)
+        for join_type in [JoinType::RightSemi, JoinType::RightAnti] {
+            let pwmj: Arc<dyn ExecutionPlan> = Arc::new(PiecewiseMergeJoinExec::try_new(
+                small()?,
+                rep(4)?,
+                (column("o", 1), column("o", 1)),
+                Operator::Lt,
+                join_type,
+                TARGET_PARTITIONS,
+            )?);
+            assert_eq!(query_partitions(pwmj)?, 4, "{join_type:?}");
+        }
+
+        // UnionExec (3 + 2 = 5 partitions when all legs define query partitions;
+        // false when a leg has no query partitions)
+        let union = UnionExec::try_new(vec![rep(3)?, rep(2)?])?;
+        assert!(has_query_partitions(&union));
+        assert_eq!(query_partitions(union)?, 5);
+        let mixed_union = UnionExec::try_new(vec![rep(3)?, projection(source(2)?)?])?;
+        assert!(!has_query_partitions(&mixed_union));
+
+        // ScalarSubqueryExec (main input = child 0)
+        let sq_plan: Arc<dyn ExecutionPlan> = Arc::new(PlaceholderRowExec::new(schema()));
+        let scalar: Arc<dyn ExecutionPlan> = Arc::new(ScalarSubqueryExec::new(
+            rep(4)?,
+            vec![ScalarSubqueryLink {
+                plan: sq_plan,
+                index: SubqueryIndex::new(0),
+            }],
+            ScalarSubqueryResults::new(1),
+        ));
+        assert_eq!(query_partitions(scalar)?, 4);
+
+        // MaterializedCteExec (continuation = child 1)
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "cte"));
+        let mat_cte: Arc<dyn ExecutionPlan> =
+            Arc::new(MaterializedCteExec::new(small()?, rep(4)?, buffer));
+        assert_eq!(query_partitions(mat_cte)?, 4);
+
+        // SharedCteExec (main input = child 0)
+        let shared_cte = Arc::new(SharedCte::new(
+            0,
+            "scte".to_string(),
+            Partitioning::UnknownPartitioning(1),
+        ));
+        let shared: Arc<dyn ExecutionPlan> =
+            Arc::new(SharedCteExec::new(rep(4)?, vec![(shared_cte, small()?)]));
+        assert_eq!(query_partitions(shared)?, 4);
+
+        // BarrierExec (actual plan = last child)
+        let barrier: Arc<dyn ExecutionPlan> = Arc::new(BarrierExec::new(
+            vec![Arc::new(PlaceholderRowExec::new(schema()))],
+            rep(4)?,
+        ));
+        assert_eq!(query_partitions(barrier)?, 4);
+
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct TestSinkExec {
+        input: Arc<dyn ExecutionPlan>,
+        properties: Arc<datafusion::physical_plan::PlanProperties>,
+    }
+
+    impl TestSinkExec {
+        fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+            let count_schema = Arc::new(Schema::new(vec![Field::new(
+                "count",
+                DataType::UInt64,
+                false,
+            )]));
+            let properties = Arc::new(
+                datafusion::physical_plan::PlanProperties::new(
+                    datafusion::physical_expr::EquivalenceProperties::new(count_schema),
+                    Partitioning::UnknownPartitioning(
+                        input.output_partitioning().partition_count().max(1),
+                    ),
+                    datafusion::physical_plan::execution_plan::EmissionType::Final,
+                    datafusion::physical_plan::execution_plan::Boundedness::Bounded,
+                )
+                .with_evaluation_type(
+                    datafusion::physical_plan::execution_plan::EvaluationType::Eager,
+                )
+                .with_scheduling_type(
+                    datafusion::physical_plan::execution_plan::SchedulingType::Cooperative,
+                ),
+            );
+            Self { input, properties }
+        }
+    }
+
+    impl datafusion::physical_plan::DisplayAs for TestSinkExec {
+        fn fmt_as(
+            &self,
+            _t: datafusion::physical_plan::DisplayFormatType,
+            f: &mut std::fmt::Formatter,
+        ) -> std::fmt::Result {
+            write!(f, "TestSinkExec")
+        }
+    }
+
+    impl ExecutionPlan for TestSinkExec {
+        fn name(&self) -> &'static str {
+            "TestSinkExec"
+        }
+
+        fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+            &self.properties
+        }
+
+        fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+            vec![false]
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.input]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let [input] = children.as_slice() else {
+                return Err(internal_datafusion_err!("expected 1 child"));
+            };
+            Ok(Arc::new(Self::new(Arc::clone(input))))
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<datafusion::execution::TaskContext>,
+        ) -> Result<datafusion::execution::SendableRecordBatchStream> {
+            Err(internal_datafusion_err!("not executed in optimizer test"))
+        }
     }
 }

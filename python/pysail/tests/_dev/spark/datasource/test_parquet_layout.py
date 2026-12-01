@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import re
 
+import pyarrow as pa
+import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
 
 from pysail.testing.spark.utils.common import is_jvm_spark
+
+_CLUSTER = os.environ.get("SAIL_MODE") in ("local-cluster", "kubernetes-cluster")
 
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 # A file in a partition directory has a dot before its counter, as it has for Spark.
@@ -39,7 +44,7 @@ def assert_success_marker(path):
 
 def test_parquet_write_file_names(spark, tmp_path):
     path = tmp_path / "names"
-    spark.range(0, 100, 1, 4).write.parquet(str(path))
+    spark.range(0, 100, 1, 4).repartition(4).write.parquet(str(path))
     files = data_files(path)
     partitions = sorted(_PART_FILE_RE.match(f.name).group("partition") for f in files)
     assert partitions == ["00000", "00001", "00002", "00003"]
@@ -58,11 +63,11 @@ def test_parquet_write_single_partition(spark, tmp_path):
 
 def test_parquet_append_adds_files_of_another_write(spark, tmp_path):
     path = tmp_path / "append"
-    spark.range(0, 10, 1, 2).write.parquet(str(path))
+    spark.range(0, 10, 1, 2).repartition(2).write.parquet(str(path))
     before = {f: (path / f).read_bytes() for f in data_files(path)}
     (first,) = write_ids(path)
 
-    spark.range(10, 20, 1, 2).write.mode("append").parquet(str(path))
+    spark.range(10, 20, 1, 2).repartition(2).write.mode("append").parquet(str(path))
     after = data_files(path)
     assert len(after) == 4
     assert len(write_ids(path)) == 2
@@ -75,7 +80,7 @@ def test_parquet_append_adds_files_of_another_write(spark, tmp_path):
 
 def test_parquet_overwrite_leaves_only_the_new_write(spark, tmp_path):
     path = tmp_path / "overwrite"
-    spark.range(0, 10, 1, 2).write.parquet(str(path))
+    spark.range(0, 10, 1, 2).repartition(2).write.parquet(str(path))
     (first,) = write_ids(path)
     spark.range(0, 3).write.mode("append").json(str(path))
     (path / "stray.txt").write_text("stray")
@@ -83,7 +88,7 @@ def test_parquet_overwrite_leaves_only_the_new_write(spark, tmp_path):
     (path / "nested").mkdir()
     (path / "nested" / "old.parquet").write_bytes(b"old")
 
-    spark.range(10, 20, 1, 2).write.mode("overwrite").parquet(str(path))
+    spark.range(10, 20, 1, 2).repartition(2).write.mode("overwrite").parquet(str(path))
     files = [p.relative_to(path) for p in path.rglob("*") if p.is_file()]
     assert sorted(f for f in files if f.name != "_SUCCESS") == data_files(path)
     assert len(data_files(path)) == 2
@@ -161,36 +166,253 @@ def test_parquet_partitioned_write_file_count(spark, tmp_path):
     assert len(check_partitioned_rows(spark, path, rows, keys)) == 3 * keys
 
 
-@pytest.mark.parametrize(
-    ("partitions", "limit"),
+_QUERY_PARTITIONS = pytest.mark.parametrize(
+    ("partitions", "tasks"),
     [
-        (lambda df: df, 1),
         (lambda df: df.repartition(3), 3),
         (lambda df: df.repartition(3, "id"), 3),
-        (lambda df: df.repartition("p"), 1),
+        (lambda df: df.repartitionByRange(5, "id"), 5),
         (lambda df: df.coalesce(2), 2),
+        (lambda df: df.coalesce(1), 1),
     ],
-    ids=["plain", "repartition(3)", "repartition(3, id)", "repartition(p)", "coalesce(2)"],
+    ids=["repartition(3)", "repartition(3, id)", "repartitionByRange(5, id)", "coalesce(2)", "coalesce(1)"],
 )
-@pytest.mark.parametrize(
+_ROW_OPERATIONS = pytest.mark.parametrize(
     "operation",
     [
+        lambda df: df,
+        lambda df: df.selectExpr("id + 0 AS id", "p"),
+        lambda df: df.filter("id >= 0"),
+        lambda df: df.filter("id >= 0").selectExpr("id + 0 AS id", "p").sortWithinPartitions("id"),
+    ],
+    ids=["none", "projection", "filter", "filter, projection, sort"],
+)
+
+
+@_QUERY_PARTITIONS
+@_ROW_OPERATIONS
+def test_parquet_write_has_one_file_for_each_partition_of_query(spark, tmp_path, partitions, tasks, operation):
+    # The partitions that the query asks for are written by one task each, also when filters
+    # and projections follow the repartition, and whatever the number of threads is.
+    rows = 200_000
+    df = spark.range(0, rows, 1, 8).selectExpr("id", "id % 50 AS p")
+    path = tmp_path / "table"
+    operation(partitions(df)).write.parquet(str(path))
+    assert len(data_files(path)) == tasks
+    assert spark.read.parquet(str(path)).count() == rows
+
+
+@_QUERY_PARTITIONS
+@_ROW_OPERATIONS
+def test_parquet_partitioned_write_has_one_file_for_each_key_in_each_partition_of_query(
+    spark, tmp_path, partitions, tasks, operation
+):
+    rows, keys = 200_000, 50
+    df = spark.range(0, rows, 1, 8).selectExpr("id", f"id % {keys} AS p")
+    path = tmp_path / "table"
+    operation(partitions(df)).write.partitionBy("p").parquet(str(path))
+    # Each partition of the query has rows of every key.
+    assert len(check_partitioned_rows(spark, path, rows, keys)) == tasks * keys
+
+
+@pytest.mark.parametrize(
+    "partitions",
+    [lambda df: df.repartition("p"), lambda df: df.repartition(3, "p"), lambda df: df.repartitionByRange(5, "p")],
+    ids=["repartition(p)", "repartition(3, p)", "repartitionByRange(5, p)"],
+)
+@_ROW_OPERATIONS
+def test_parquet_partitioned_write_keeps_keys_together_as_query_does(spark, tmp_path, partitions, operation):
+    rows, keys = 200_000, 50
+    df = spark.range(0, rows, 1, 8).selectExpr("id", f"id % {keys} AS p")
+    path = tmp_path / "table"
+    operation(partitions(df)).write.partitionBy("p").parquet(str(path))
+    assert len(check_partitioned_rows(spark, path, rows, keys)) == keys
+
+
+_QUERIES_WITHOUT_PARTITIONS = pytest.mark.parametrize(
+    "query",
+    [
+        lambda df: df,
         lambda df: df.selectExpr("id + 0 AS id", "p"),
         lambda df: df.filter("id >= 0"),
         lambda df: df.groupBy("id", "p").count().drop("count"),
+        lambda df: df.join(df.selectExpr("id AS other"), F.col("id") == F.col("other")).drop("other"),
+        lambda df: df.repartition(3).groupBy("id", "p").count().drop("count"),
     ],
-    ids=["projection", "filter", "aggregate"],
+    ids=["none", "projection", "filter", "aggregate", "join", "aggregate of repartition(3)"],
 )
-@pytest.mark.skipif(is_jvm_spark(), reason="Sail writes one file for each key unless the query defines the partitions")
-def test_parquet_partitioned_write_file_count_after_operation(spark, tmp_path, partitions, limit, operation):
-    rows, keys = 20_000, 50
-    df = spark.range(0, rows, 1, 4).selectExpr("id", f"id % {keys} AS p")
+
+
+@_QUERIES_WITHOUT_PARTITIONS
+@pytest.mark.skipif(is_jvm_spark(), reason="Spark writes one file for each partition that it executes")
+def test_parquet_partitioned_write_has_one_file_for_each_key(spark, tmp_path, query):
+    # The rows of each key are written by one task when the query does not define the partitions.
+    rows, keys = 200_000, 50
+    df = spark.range(0, rows, 1, 8).selectExpr("id", f"id % {keys} AS p")
     path = tmp_path / "table"
-    operation(partitions(df)).write.partitionBy("p").parquet(str(path))
-    files = check_partitioned_rows(spark, path, rows, keys)
-    # The rows of a key are written by one task when the rows are repartitioned for the operation,
-    # and never by more tasks than the partitions that the query asks for.
-    assert keys <= len(files) <= limit * keys
+    query(df).write.partitionBy("p").parquet(str(path))
+    assert len(check_partitioned_rows(spark, path, rows, keys)) == keys
+
+
+@_QUERIES_WITHOUT_PARTITIONS
+@pytest.mark.skipif(is_jvm_spark(), reason="Spark writes one file for each partition that it executes")
+@pytest.mark.skipif(_CLUSTER, reason="the tasks of a cluster each write a file")
+def test_parquet_write_has_one_file_when_query_does_not_define_partitions(spark, tmp_path, query):
+    # One task writes the data in local mode, whatever the number of threads is.
+    rows = 200_000
+    df = spark.range(0, rows, 1, 8).selectExpr("id", "id % 50 AS p")
+    path = tmp_path / "table"
+    query(df).write.parquet(str(path))
+    assert len(data_files(path)) == 1
+    assert spark.read.parquet(str(path)).count() == rows
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Spark writes one sorted file for each partition that it executes")
+@pytest.mark.skipif(_CLUSTER, reason="the tasks of a cluster each write a file")
+def test_parquet_write_of_sorted_partitions_has_one_sorted_file(spark, tmp_path):
+    rows = 200_000
+    df = spark.range(0, rows, 1, 8).selectExpr("id", "(id * 7919) % 100003 AS v")
+    path = tmp_path / "table"
+    df.sortWithinPartitions("v").write.parquet(str(path))
+    (file,) = data_files(path)
+    values = pq.read_table(path / file).column("v").to_pylist()
+    assert len(values) == rows
+    assert values == sorted(values)
+
+
+@pytest.mark.parametrize("use_broadcast_hint", [True, False], ids=["explicit_broadcast", "auto_broadcast"])
+@pytest.mark.parametrize("how", ["inner", "left"])
+def test_parquet_write_preserves_repartition_across_broadcast_join(spark, tmp_path, use_broadcast_hint, how):
+    rows, keys = 200_000, 20
+    large = spark.range(0, rows, 1, 8).selectExpr("id", "id % 10 AS k", f"id % {keys} AS p")
+    small = spark.range(0, 10, 1, 1).selectExpr("id AS k", "id * 10 AS w")
+    rhs = F.broadcast(small) if use_broadcast_hint else small
+    joined = large.repartition(4).join(rhs, "k", how).select("id", "p")
+
+    plain_path = tmp_path / "plain"
+    joined.write.parquet(str(plain_path))
+    assert len(data_files(plain_path)) == 4
+    assert spark.read.parquet(str(plain_path)).count() == rows
+
+    part_path = tmp_path / "part"
+    joined.write.partitionBy("p").parquet(str(part_path))
+    assert len(check_partitioned_rows(spark, part_path, rows, keys)) == 4 * keys
+
+
+def test_parquet_write_coalesce_above_projection_keeps_upstream_partitions_and_sort(spark, tmp_path):
+    # Bug A(1): coalesce(10) over 4 upstream partitions with a projection must write 4 files.
+    rows = 200_000
+    coalesced_path = tmp_path / "coalesce10"
+    spark.range(0, rows, 1, 4).selectExpr("id + 1 AS id").coalesce(10).write.parquet(str(coalesced_path))
+    assert len(data_files(coalesced_path)) == 4
+    assert spark.read.parquet(str(coalesced_path)).count() == rows
+
+    # Bug A(2): 1-partition sortWithinPartitions -> projection -> coalesce(1) keeps sort
+    # without inserting a duplicate SortExec.
+    sorted_rows = 100_000
+    sorted_df = (
+        spark.range(0, sorted_rows, 1, 1)
+        .selectExpr("(id * 7919) % 100003 AS id")
+        .sortWithinPartitions("id")
+        .selectExpr("id + 1 AS id")
+        .coalesce(1)
+    )
+    sorted_path = tmp_path / "sorted_coalesce1"
+    sorted_df.write.parquet(str(sorted_path))
+    (file,) = data_files(sorted_path)
+    values = pq.read_table(sorted_path / file).column("id").to_pylist()
+    assert len(values) == sorted_rows
+    assert values == sorted(values)
+
+    if not is_jvm_spark():
+        explain_dir = tmp_path / "explain_tbl"
+        try:
+            sorted_df.createOrReplaceTempView("v_sorted_coalesce1")
+            spark.sql(f"CREATE TABLE t_sorted_coalesce1 (id BIGINT) USING PARQUET LOCATION '{explain_dir}'")
+            explain_rows = spark.sql("EXPLAIN INSERT INTO t_sorted_coalesce1 SELECT id FROM v_sorted_coalesce1").collect()
+            plan_text = "\n".join(str(r[0]) for r in explain_rows)
+            assert plan_text.count("SortExec") == 1, plan_text
+            assert "RepartitionExec" not in plan_text, plan_text
+        finally:
+            spark.sql("DROP VIEW IF EXISTS v_sorted_coalesce1")
+            spark.sql("DROP TABLE IF EXISTS t_sorted_coalesce1")
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Arrow IPC Int8 dictionary test is specific to Sail")
+@pytest.mark.skipif(_CLUSTER, reason="local single-writer merge path")
+def test_parquet_sorted_local_write_of_int8_dictionary_across_partitions(spark, tmp_path):
+    src_dir = tmp_path / "arrow_src"
+    src_dir.mkdir()
+    arrow_schema = pa.schema([("id", pa.int64()), ("tag", pa.dictionary(pa.int8(), pa.string()))])
+    expected = []
+    # 8 files x 30 unique strings = 240 total distinct strings (> 127 Int8 max key).
+    for p in range(8):
+        ids = [i * 8 + p for i in range(30)]
+        tags = [f"part-{p}-val-{i:02d}" for i in range(30)]
+        expected.extend(zip(ids, tags))
+        batch = pa.RecordBatch.from_arrays(
+            [
+                pa.array(ids, type=pa.int64()),
+                pa.DictionaryArray.from_arrays(pa.array(list(range(30)), type=pa.int8()), pa.array(tags)),
+            ],
+            schema=arrow_schema,
+        )
+        with ipc.new_file(src_dir / f"part-{p}.arrow", arrow_schema) as writer:
+            writer.write_batch(batch)
+    expected.sort(key=lambda pair: pair[0])
+
+    out_dir = tmp_path / "parquet_out"
+    spark.read.format("arrow").load(str(src_dir)).sortWithinPartitions("id").write.parquet(str(out_dir))
+    (file,) = data_files(out_dir)
+    table = pq.read_table(out_dir / file)
+    actual = list(zip(table.column("id").to_pylist(), table.column("tag").to_pylist()))
+    assert actual == expected
+
+
+def test_parquet_write_preserves_repartition_across_union_subquery_and_cte(spark, tmp_path):
+    rows = 100_000
+    # UnionExec: 3 + 2 = 5 output files.
+    df1 = spark.range(0, rows, 1, 8).repartition(3).selectExpr("id + 1 AS id")
+    df2 = spark.range(rows, 2 * rows, 1, 8).repartition(2).filter("id >= 0")
+    union_path = tmp_path / "union"
+    df1.union(df2).write.parquet(str(union_path))
+    assert len(data_files(union_path)) == 5
+    assert spark.read.parquet(str(union_path)).count() == 2 * rows
+
+    try:
+        spark.range(0, rows, 1, 8).repartition(4).createOrReplaceTempView("v_repart4")
+        spark.range(0, rows, 1, 8).createOrReplaceTempView("v_base")
+        spark.range(0, 5, 1, 1).createOrReplaceTempView("v_small")
+
+        # ScalarSubqueryExec: preserves repartition(4) -> 4 files.
+        sq_path = tmp_path / "scalar_subquery"
+        spark.sql("SELECT id + 1 AS id FROM v_repart4 WHERE id >= (SELECT min(id) FROM v_small)").write.parquet(
+            str(sq_path)
+        )
+        assert len(data_files(sq_path)) == 4
+        assert spark.read.parquet(str(sq_path)).count() == rows
+
+        # CTE (both multi-reference shared CTE and repartitioned CTE): preserves 4 files.
+        cte_path = tmp_path / "cte_shared"
+        spark.sql(
+            "WITH s AS (SELECT id FROM v_small) "
+            "SELECT id + 1 AS id FROM v_repart4 "
+            "WHERE id >= (SELECT min(id) FROM s) AND id <= (SELECT max(id) + 1000000 FROM s)"
+        ).write.parquet(str(cte_path))
+        assert len(data_files(cte_path)) == 4
+        assert spark.read.parquet(str(cte_path)).count() == rows
+
+        cte_repart_path = tmp_path / "cte_repart"
+        spark.sql(
+            "WITH r AS (SELECT /*+ REPARTITION(4) */ id + 1 AS id FROM v_base) "
+            "SELECT id + 1 AS id FROM r WHERE id >= 0"
+        ).write.parquet(str(cte_repart_path))
+        assert len(data_files(cte_repart_path)) == 4
+        assert spark.read.parquet(str(cte_repart_path)).count() == rows
+    finally:
+        spark.sql("DROP VIEW IF EXISTS v_repart4")
+        spark.sql("DROP VIEW IF EXISTS v_base")
+        spark.sql("DROP VIEW IF EXISTS v_small")
 
 
 @pytest.mark.skipif(is_jvm_spark(), reason="Sail option")

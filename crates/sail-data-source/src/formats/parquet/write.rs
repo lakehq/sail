@@ -3,21 +3,19 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::compute::can_cast_types;
-use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::Session;
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{Column, cast as cast_expr};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{OrderingRequirements, PhysicalExpr};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::parquet_config::DFParquetCompression;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err, plan_err};
-use sail_common_datafusion::data_type::{contains_dictionary, without_dictionaries};
-use sail_physical_plan::key_distribution::KeyDistributionExec;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::session::parquet::ParquetWriteConfig;
+use sail_physical_plan::writer_input::WriterInputExec;
 
 use crate::formats::parquet::writer::exec::ParquetWriteExec;
 use crate::listing::commit::FileWriteCommitExec;
@@ -46,7 +44,7 @@ impl WriteFormat for ParquetWriteFormat {
             .clone()
             .into_table_options()
             .map_err(DataFusionError::from)?;
-        let file_suffix = file_suffix(&options)?;
+        let file_suffix = file_suffix(&options);
         let ListingSinkInput {
             input,
             sink,
@@ -73,10 +71,13 @@ impl WriteFormat for ParquetWriteFormat {
         };
         // The files have the data types of the input of the write.
         let schema = input.schema();
-        let input = distribute_by_partition_columns(
+        let single_writer_task = ctx.extension::<ParquetWriteConfig>()?.single_writer_task();
+        let input = plan_writer_input(
             input,
             &partition_columns,
             ctx.config().target_partitions(),
+            single_writer_task,
+            ordering.clone().map(Into::into),
         )?;
         let writer = Arc::new(
             ParquetWriteExec::try_new(
@@ -101,42 +102,21 @@ impl WriteFormat for ParquetWriteFormat {
         ))
     }
 
-    fn replaces_existing_files(&self) -> bool {
-        true
-    }
-
-    fn names_partition_directories(&self) -> bool {
+    fn writes_table_directory(&self) -> bool {
         true
     }
 }
 
-/// Returns the input with its rows distributed by the partition columns, so that
-/// the rows of each partition directory are written by one task and to one file.
-///
-/// The distributed rows have the values of dictionaries in place of
-/// the dictionaries, since the sort of the rows that the write can require,
-/// and the sort in the writer, combine batches, and batches with dictionaries
-/// of their own cannot always be combined. The writer writes the values to
-/// the files as they are, since a column of a Parquet file has the values
-/// of a dictionary and not its keys. The dictionaries are replaced above the
-/// distribution and not below it, where the optimizer would repartition
-/// the input of the computed columns and the partitions of the query would be lost.
-///
-/// The number of files and the number of files that are open at the same time
-/// then follow from the number of directories and not from the number of tasks.
-/// The rows are distributed unless the input has a single partition, is already
-/// partitioned by the partition columns, or has the partitions of an explicit
-/// repartition or coalesce of the query, which the physical optimizer decides
-/// on the optimized plan. A query can therefore divide the rows of a directory
-/// among several tasks and files with a repartition.
-pub(super) fn distribute_by_partition_columns(
+/// Wraps the input of the writer in [`WriterInputExec`] so `ResolveWriterInputs`
+/// decides how the rows are divided among tasks after join selection and filter
+/// pushdown, and right before `EnsureRequirements`.
+pub(super) fn plan_writer_input(
     input: Arc<dyn ExecutionPlan>,
     partition_columns: &[String],
     partitions: usize,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    if partition_columns.is_empty() {
-        return Ok(input);
-    }
+    single_writer_task: bool,
+    ordering: Option<OrderingRequirements>,
+) -> Result<Arc<WriterInputExec>> {
     let schema = input.schema();
     let keys = partition_columns
         .iter()
@@ -145,42 +125,13 @@ pub(super) fn distribute_by_partition_columns(
             Err(_) => plan_err!("partition column {column} does not exist in schema {schema}"),
         })
         .collect::<Result<Vec<_>>>()?;
-    without_dictionary_columns(Arc::new(KeyDistributionExec::new(input, keys, partitions)))
-}
-
-/// Returns the data type with the type of the values in place of each
-/// dictionary at any depth, if the data type has a dictionary and Arrow
-/// converts its arrays to that data type.
-fn plain_type(data_type: &DataType) -> Option<DataType> {
-    if !contains_dictionary(data_type) {
-        return None;
-    }
-    let plain = without_dictionaries(data_type);
-    can_cast_types(data_type, &plain).then_some(plain)
-}
-
-/// Returns the plan whose columns have the values of dictionaries in place of
-/// the dictionaries, or the plan itself if none of its columns is converted.
-/// The columns keep their names and their order.
-fn without_dictionary_columns(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    let schema = input.schema();
-    let fields = schema.fields();
-    if !fields.iter().any(|x| plain_type(x.data_type()).is_some()) {
-        return Ok(input);
-    }
-    let columns = fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| {
-            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-            let column = match plain_type(field.data_type()) {
-                Some(data_type) => cast_expr(column, &schema, data_type)?,
-                None => column,
-            };
-            Ok((column, field.name().clone()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Arc::new(ProjectionExec::try_new(columns, input)?))
+    Ok(Arc::new(WriterInputExec::unresolved(
+        input,
+        keys,
+        partitions,
+        single_writer_task,
+        ordering,
+    )))
 }
 
 /// Returns the ordering of the input if the input is sorted by the query.
@@ -207,9 +158,9 @@ fn sorted_input_ordering(input: &Arc<dyn ExecutionPlan>) -> Option<LexOrdering> 
 ///
 /// The codecs have the file extensions that Spark writes, which are the extensions of
 /// `org.apache.parquet.hadoop.metadata.CompressionCodecName` in parquet-java.
-fn file_suffix(options: &TableParquetOptions) -> Result<String> {
+fn file_suffix(options: &TableParquetOptions) -> String {
     let codec = match options.global.compression {
-        None | Some(DFParquetCompression::Uncompressed) => return Ok(".parquet".to_string()),
+        None | Some(DFParquetCompression::Uncompressed) => return ".parquet".to_string(),
         Some(DFParquetCompression::Snappy) => "snappy",
         Some(DFParquetCompression::Gzip(_)) => "gz",
         Some(DFParquetCompression::Brotli(_)) => "br",
@@ -217,7 +168,7 @@ fn file_suffix(options: &TableParquetOptions) -> Result<String> {
         Some(DFParquetCompression::Zstd(_)) => "zstd",
         Some(DFParquetCompression::Lz4Raw) => "lz4raw",
     };
-    Ok(format!(".{codec}.parquet"))
+    format!(".{codec}.parquet")
 }
 
 #[cfg(test)]
@@ -228,8 +179,12 @@ mod tests {
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::physical_expr::expressions::col;
     use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+    use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+    use sail_physical_plan::key_distribution::KeyDistributionExec;
+    use sail_physical_plan::repartition::ExplicitRepartitionExec;
+    use sail_physical_plan::writer_input::WriterInputMode;
 
     use super::*;
     use crate::formats::parquet::options::parse_parquet_compression;
@@ -253,7 +208,7 @@ mod tests {
             (Some("gzip"), ".gz.parquet"),
         ] {
             options.global.compression = compression.map(parse_parquet_compression).transpose()?;
-            assert_eq!(file_suffix(&options)?, suffix, "{compression:?}");
+            assert_eq!(file_suffix(&options), suffix, "{compression:?}");
         }
         Ok(())
     }
@@ -291,21 +246,67 @@ mod tests {
     }
 
     #[test]
-    fn test_distribute_by_partition_columns() -> Result<()> {
+    fn test_writer_input() -> Result<()> {
         let schema = schema();
         let source = MemorySourceConfig::try_new_exec(&[vec![], vec![]], schema.clone(), None)?;
-        let plan = distribute_by_partition_columns(source.clone(), &[], 8)?;
-        assert!(plan.is::<DataSourceExec>());
         let columns = ["b".to_string(), "a".to_string()];
-        let plan = distribute_by_partition_columns(source.clone(), &columns, 8)?;
-        let Some(distribution) = plan.downcast_ref::<KeyDistributionExec>() else {
-            return Err(internal_datafusion_err!("missing key distribution"));
+
+        // The query does not define the partitions.
+        let plan = plan_writer_input(source.clone(), &[], 8, false, None)?.resolve()?;
+        assert!(plan.is::<DataSourceExec>());
+        let plan = plan_writer_input(source.clone(), &[], 8, true, None)?.resolve()?;
+        let Some(single) = plan.downcast_ref::<WriterInputExec>() else {
+            return Err(internal_datafusion_err!("missing single-partition marker"));
         };
-        assert_eq!(plan.output_partitioning().partition_count(), 8);
-        let keys: Vec<_> = distribution.keys().iter().map(|x| x.to_string()).collect();
-        assert_eq!(keys, ["b@1", "a@0"]);
+        assert!(matches!(
+            single.mode(),
+            WriterInputMode::SinglePartition { .. }
+        ));
+        assert!(single.input().is::<DataSourceExec>());
+
+        for single_writer_task in [false, true] {
+            let plan = plan_writer_input(source.clone(), &columns, 8, single_writer_task, None)?
+                .resolve()?;
+            let Some(distribution) = plan.downcast_ref::<KeyDistributionExec>() else {
+                return Err(internal_datafusion_err!("missing key distribution"));
+            };
+            assert_eq!(plan.output_partitioning().partition_count(), 8);
+            let keys: Vec<_> = distribution.keys().iter().map(|x| x.to_string()).collect();
+            assert_eq!(keys, ["b@1", "a@0"]);
+        }
+
+        // The query defines the partitions, also below the plans
+        // that keep each row in its partition.
+        let repartition: Arc<dyn ExecutionPlan> = Arc::new(ExplicitRepartitionExec::new(
+            source.clone(),
+            Partitioning::RoundRobinBatch(3),
+        ));
+        for input in [repartition.clone(), swap_columns(repartition.clone())?] {
+            let schema = input.schema();
+            let names: Vec<_> = schema.fields().iter().map(|x| x.name().clone()).collect();
+            for columns in [&[][..], &names[..]] {
+                let plan = plan_writer_input(input.clone(), columns, 8, true, None)?.resolve()?;
+                let Some(mark) = plan.downcast_ref::<WriterInputExec>() else {
+                    return Err(internal_datafusion_err!("missing query-partitions marker"));
+                };
+                assert!(matches!(mark.mode(), WriterInputMode::QueryPartitions));
+                assert!(Arc::ptr_eq(mark.input(), &input));
+            }
+        }
+        // The partitions of the query are lost above a plan that merges them.
+        let coalesce: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(repartition));
+        let plan = plan_writer_input(coalesce, &[], 8, true, None)?.resolve()?;
+        let Some(single) = plan.downcast_ref::<WriterInputExec>() else {
+            return Err(internal_datafusion_err!("missing single-partition marker"));
+        };
+        assert!(matches!(
+            single.mode(),
+            WriterInputMode::SinglePartition { .. }
+        ));
+        assert!(single.input().is::<CoalescePartitionsExec>());
+
         let columns = ["c".to_string()];
-        assert!(distribute_by_partition_columns(source, &columns, 8).is_err());
+        assert!(plan_writer_input(source, &columns, 8, false, None).is_err());
         Ok(())
     }
 

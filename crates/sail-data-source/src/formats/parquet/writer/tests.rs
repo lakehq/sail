@@ -75,7 +75,7 @@ use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use uuid::Uuid;
 
-use crate::formats::parquet::write::distribute_by_partition_columns;
+use crate::formats::parquet::write::plan_writer_input;
 use crate::formats::parquet::writer::encoder::{logical_size, row_group_byte_limit};
 use crate::formats::parquet::writer::exec::ParquetWriteExec;
 use crate::formats::parquet::writer::file::{MAX_UPLOAD_CONCURRENCY, ParquetFileWriter};
@@ -7555,7 +7555,8 @@ async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> R
                 let partitions: Vec<_> = batches.chunks(3).map(|x| x.to_vec()).collect();
                 let input =
                     MemorySourceConfig::try_new_exec(&partitions, Arc::clone(&schema), None)?;
-                let input = distribute_by_partition_columns(input, &["p".to_string()], 2)?;
+                let input =
+                    plan_writer_input(input, &["p".to_string()], 2, false, None)?.resolve()?;
                 // The distributed rows have no dictionaries, and the distribution is the input
                 // of the plan that replaces them, so that the optimizer adds no repartition.
                 assert!(input.children()[0].is::<KeyDistributionExec>());
@@ -7687,5 +7688,92 @@ async fn test_jobs_are_counted_as_waiting_when_they_are_created() -> Result<()> 
     assert_eq!(budget.waiting_jobs(), 0);
     let data = read_bytes(store.as_ref(), "table/file.parquet").await?;
     assert_eq!(read_parquet(data)?.1.num_rows(), 4000);
+    Ok(())
+}
+
+/// A sorted local write funnels multiple sorted partitions through
+/// `SortPreservingMergeExec` into one writer task. Narrow `Int8` dictionary keys
+/// must be unpacked beforehand so merging >127 distinct values across partitions
+/// does not fail with `DictionaryKeyOverflowError`.
+#[tokio::test]
+async fn test_sorted_single_writer_merges_narrow_dictionary_partitions_without_overflow()
+-> Result<()> {
+    use datafusion::arrow::array::Int8Array;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", dict_type, false),
+    ]));
+    // 8 partitions x 30 unique strings per partition = 240 unique strings (> i8::MAX = 127).
+    let mut partitions = Vec::with_capacity(8);
+    let mut expected_rows = Vec::with_capacity(240);
+    for p in 0..8_i64 {
+        let ids: Vec<i64> = (0..30_i64).map(|i| i * 8 + p).collect();
+        let dict_values: Vec<String> = (0..30).map(|i| format!("part-{p}-val-{i:02}")).collect();
+        for (&id, val) in ids.iter().zip(&dict_values) {
+            expected_rows.push((id, val.clone()));
+        }
+        let keys = Int8Array::from_iter_values(0..30_i8);
+        let values = StringArray::from(dict_values);
+        let dict: ArrayRef = Arc::new(DictionaryArray::try_new(keys, Arc::new(values))?);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(ids)), dict],
+        )?;
+        partitions.push(vec![batch]);
+    }
+    expected_rows.sort_by_key(|(id, _)| *id);
+
+    let (ctx, store) = memory_context()?;
+    let source = MemorySourceConfig::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+    let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new(
+        "id", 0,
+    )))])
+    .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+    let sorted_input: Arc<dyn ExecutionPlan> =
+        Arc::new(SortExec::new(ordering.clone(), source).with_preserve_partitioning(true));
+    let resolved_input =
+        plan_writer_input(sorted_input, &[], 8, true, Some(ordering.clone().into()))?.resolve()?;
+    let writer = ParquetWriteExec::try_new(
+        resolved_input,
+        ObjectStoreUrl::parse("memory://")?,
+        Path::from("table"),
+        WRITE_ID,
+        vec![],
+        TableParquetOptions::default(),
+        ".parquet".to_string(),
+        Some(ordering),
+        true,
+        NonZeroUsize::MIN,
+    )?
+    .try_with_schema(Arc::clone(&schema))?;
+
+    let mut config = ConfigOptions::default();
+    config.execution.target_partitions = 8;
+    let plan = EnsureRequirements::new().optimize(commit_exec(Arc::new(writer))?, &config)?;
+    let display = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(display.contains("SortPreservingMergeExec"), "{display}");
+
+    let output = collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(count_value(&output)?, vec![240]);
+    let files: Vec<_> = list_files(store.as_ref())
+        .await?
+        .into_iter()
+        .filter(|(file, _)| !file.ends_with("_SUCCESS"))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let data = read_bytes(store.as_ref(), &files[0].0).await?;
+    let columns = read_file_values(data, &schema)?;
+    let ids = columns[0].as_primitive::<Int64Type>();
+    let tags = cast(&columns[1], &DataType::Utf8)?;
+    let tags = tags.as_string::<i32>();
+    let actual: Vec<(i64, String)> = (0..ids.len())
+        .map(|i| (ids.value(i), tags.value(i).to_string()))
+        .collect();
+    assert_eq!(actual, expected_rows);
     Ok(())
 }

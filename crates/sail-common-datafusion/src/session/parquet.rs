@@ -12,6 +12,7 @@ pub struct ParquetWriteConfig {
     max_records_per_file: i64,
     max_file_size: u64,
     write_success_file: bool,
+    single_writer_task: bool,
 }
 
 impl ParquetWriteConfig {
@@ -21,6 +22,7 @@ impl ParquetWriteConfig {
             max_records_per_file: 0,
             max_file_size: 0,
             write_success_file: true,
+            single_writer_task: false,
         }
     }
 
@@ -33,6 +35,19 @@ impl ParquetWriteConfig {
     /// Whether a write completes with a `_SUCCESS` file.
     pub fn write_success_file(&self) -> bool {
         self.write_success_file
+    }
+
+    /// Sets whether one task writes the data of a write when neither the query
+    /// nor partition columns define how the data is divided among tasks.
+    pub fn with_single_writer_task(mut self, single_writer_task: bool) -> Self {
+        self.single_writer_task = single_writer_task;
+        self
+    }
+
+    /// Whether one task writes the data of a write when neither the query
+    /// nor partition columns define how the data is divided among tasks.
+    pub fn single_writer_task(&self) -> bool {
+        self.single_writer_task
     }
 
     /// Sets the limits on the rows and the size in bytes of each file.

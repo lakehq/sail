@@ -25,7 +25,8 @@ use crate::repartition::{ExplicitRepartitionState, initialize_exchange, take_exc
 /// did not ask for. It is planned below an operator that works best when it
 /// has all rows of a key in one partition, such as a writer that writes one file
 /// for each key in each of its partitions. The physical optimizer removes it
-/// when the query defines the partitions of its input, see `KeepExplicitPartitions`.
+/// when the executed partitions of its input already have this distribution,
+/// see `RemoveSatisfiedKeyDistribution`.
 ///
 /// Each output partition buffers a limited number of batches of the batch size
 /// of the session, and the input is read only as fast as the output partitions

@@ -261,8 +261,8 @@ async fn plan_file_write(
         .collect::<Vec<_>>();
     // The file sink of DataFusion takes the values of the partition columns
     // as the strings that it writes in the names of the partition directories.
-    let names_partition_directories = format.names_partition_directories();
-    let physical_input = if table_partition_cols.is_empty() || names_partition_directories {
+    let writes_table_directory = format.writes_table_directory();
+    let physical_input = if table_partition_cols.is_empty() || writes_table_directory {
         physical_input
     } else {
         let schema = physical_input.schema();
@@ -316,12 +316,12 @@ async fn plan_file_write(
             },
         )
         .await?;
-    let plan: Arc<dyn ExecutionPlan> = if partition_by.is_empty() || names_partition_directories {
+    let plan: Arc<dyn ExecutionPlan> = if partition_by.is_empty() || writes_table_directory {
         plan
     } else {
         Arc::new(HivePartitionWriteExec::new(plan))
     };
-    if *overwrite && !format.replaces_existing_files() {
+    if *overwrite && !writes_table_directory {
         let delete = Arc::new(FileDeleteExec::new(
             object_store_url,
             table_path.prefix().clone(),
