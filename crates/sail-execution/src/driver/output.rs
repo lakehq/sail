@@ -202,7 +202,15 @@ impl Stream for JobOutputStream {
                     stream,
                     retry_cause,
                 })) => {
-                    if self.emitted.contains(&OutputPartition::from(&key)) {
+                    let partition = OutputPartition::from(&key);
+                    // The driver sends each stream from its own task, so the stream of an
+                    // earlier attempt can arrive after the stream of a later attempt, even
+                    // after the later attempt has produced output. It is never read.
+                    let superseded = self
+                        .latest_attempts
+                        .get(&partition)
+                        .is_some_and(|latest| *latest > key.attempt);
+                    if !superseded && self.emitted.contains(&partition) {
                         self.state = JobOutputState::Failed;
                         // The output of the earlier attempt cannot be taken back, so the
                         // job fails with the cause of its task failures so far.
@@ -215,15 +223,7 @@ impl Stream for JobOutputStream {
                         };
                         return Poll::Ready(Some(Err(DataFusionError::External(Box::new(error)))));
                     }
-                    let partition = OutputPartition::from(&key);
-                    // The driver sends each stream from its own task, so the stream of an
-                    // earlier attempt can arrive after the stream of a later attempt.
-                    // It must not replace the later attempt, so it is never read.
-                    if !self
-                        .latest_attempts
-                        .get(&partition)
-                        .is_some_and(|latest| *latest > key.attempt)
-                    {
+                    if !superseded {
                         self.latest_attempts.insert(partition, key.attempt);
                         inner.iter_mut().for_each(|s| s.mute_if_needed(&key));
                         inner.push(TaskStreamWrapper::new(key, stream));
@@ -671,6 +671,66 @@ mod tests {
             Pin::new(&mut output).poll_next(&mut cx),
             Poll::Ready(None)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn late_stream_of_earlier_attempt_is_ignored_after_retry_output() -> Result<()> {
+        let batch = |value| {
+            RecordBatch::try_from_iter([(
+                "value",
+                Arc::new(Int32Array::from(vec![value])) as ArrayRef,
+            )])
+        };
+        let (sender, receiver) = mpsc::channel(2);
+        let mut output = JobOutputStream::new(receiver);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let (retry, retry_stream) = futures::channel::mpsc::unbounded();
+
+        // The retry's stream arrives first and produces output.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(retry_stream),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(retry.unbounded_send(Ok(batch(42)?)).is_ok());
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch(42)?
+        ));
+        // The stream of the earlier attempt arrives after that output. It is ignored
+        // rather than failing the job as a conflicting attempt.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Ok(batch(7)?)])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        drop(sender);
+
+        assert!(retry.unbounded_send(Ok(batch(43)?)).is_ok());
+        drop(retry);
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch(43)?
+        ));
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(&output.state, JobOutputState::Completed));
         Ok(())
     }
 
