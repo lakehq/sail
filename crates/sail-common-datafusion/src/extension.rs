@@ -117,7 +117,7 @@ pub fn task_context_with_extension<T: Send + Sync + 'static>(
 pub struct TaskCommitMessages {
     /// `None` when the task has ended.
     messages: Mutex<Option<Vec<Vec<u8>>>>,
-    /// The largest number of bytes that the messages of the task can have.
+    /// The largest number of bytes that one message of the task can have.
     limit: usize,
 }
 
@@ -126,8 +126,8 @@ pub struct TaskCommitMessages {
 pub enum TaskCommitMessageRefusal {
     /// The task has ended already.
     TaskEnded,
-    /// The messages of the task would have more bytes than whoever runs
-    /// the task can take, which is the limit.
+    /// A message has more bytes than whoever runs the task can take
+    /// in one message, which is the limit.
     TooLarge { limit: usize },
 }
 
@@ -139,8 +139,9 @@ impl Default for TaskCommitMessages {
 
 impl TaskCommitMessages {
     /// Creates the commit messages of a task whose runner can take at most
-    /// `limit` bytes of messages, for example since it sends them in a request
-    /// of a limited size.
+    /// `limit` bytes in one message, for example since it sends the messages
+    /// in requests of a limited size. A task that has more to tell adds
+    /// several messages.
     pub fn with_limit(limit: usize) -> Self {
         Self {
             messages: Mutex::new(Some(vec![])),
@@ -159,14 +160,18 @@ impl TaskCommitMessages {
 
     /// Adds a message, or refuses it.
     pub fn add(&self, message: Vec<u8>) -> Result<(), TaskCommitMessageRefusal> {
+        self.add_all(vec![message])
+    }
+
+    /// Adds all the messages, or refuses all of them.
+    pub fn add_all(&self, added: Vec<Vec<u8>>) -> Result<(), TaskCommitMessageRefusal> {
         let Some(messages) = &mut *self.messages() else {
             return Err(TaskCommitMessageRefusal::TaskEnded);
         };
-        let size: usize = messages.iter().map(Vec::len).sum();
-        if size.saturating_add(message.len()) > self.limit {
+        if added.iter().any(|message| message.len() > self.limit) {
             return Err(TaskCommitMessageRefusal::TooLarge { limit: self.limit });
         }
-        messages.push(message);
+        messages.extend(added);
         Ok(())
     }
 
@@ -193,8 +198,9 @@ pub trait JobCommit: Debug + Send + Sync {
     /// and the work of the tasks that have not sent a message is removed as
     /// well then. This is also called with no messages after the commit of
     /// a job that has attempted a task more than once. Tasks of the job that
-    /// are canceled can still be working then, and they remove their own work. The work starts when the returned future is
-    /// polled, and it runs to its end from then on.
+    /// are canceled can still be working then, and they remove their own work.
+    /// The work starts when the returned future is polled, and it runs to its
+    /// end from then on.
     fn abort(&self, messages: Vec<Vec<u8>>, ended: bool) -> BoxFuture<'static, ()>;
 }
 
@@ -230,10 +236,17 @@ mod tests {
         let too_large = Err(TaskCommitMessageRefusal::TooLarge { limit: 3 });
         assert_eq!(messages.add(message(b"abcd")), too_large);
         assert_eq!(messages.add(message(b"ab")), Ok(()));
-        // The limit is for all messages of the task together.
-        assert_eq!(messages.add(message(b"cd")), too_large);
-        assert_eq!(messages.add(message(b"c")), Ok(()));
-        assert_eq!(messages.end(), vec![message(b"ab"), message(b"c")]);
+        // The limit is for each message, and a task can add any number of them.
+        assert_eq!(messages.add(message(b"cde")), Ok(()));
+        // Messages that are added together are all added or all refused.
+        let added = vec![message(b"f"), message(b"ghij")];
+        assert_eq!(messages.add_all(added), too_large);
+        let added = vec![message(b"f"), message(b"g")];
+        assert_eq!(messages.add_all(added.clone()), Ok(()));
+        let all = [vec![message(b"ab"), message(b"cde")], added.clone()].concat();
+        assert_eq!(messages.end(), all);
+        let ended = Err(TaskCommitMessageRefusal::TaskEnded);
+        assert_eq!(messages.add_all(added), ended);
     }
 
     #[test]

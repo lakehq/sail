@@ -34,7 +34,6 @@ use crate::formats::parquet::writer::task::{
     ClosingFile, DirectoryWriter, FileFactory, reserve_or_flush,
 };
 use crate::listing::partition_write::partition_directory_values;
-use crate::listing::staging::StagedFile;
 
 /// The values of the partition columns as they are written in the directory names.
 type PartitionKey = Vec<String>;
@@ -477,12 +476,7 @@ impl PartitionedWriter {
         }
     }
 
-    pub async fn write(
-        &mut self,
-        factory: &FileFactory,
-        batch: &RecordBatch,
-        written: &mut Vec<StagedFile>,
-    ) -> Result<()> {
+    pub async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
         let (parts, data) = {
             let _timer = factory.elapsed_compute().timer();
             (self.router.split(batch)?, self.router.file_columns(batch)?)
@@ -492,7 +486,7 @@ impl PartitionedWriter {
                 if self.clustered {
                     // The rows of the open directory have ended,
                     // and the directory of these rows is opened next.
-                    self.close_open(factory, written, 1).await?;
+                    self.close_open(factory, 1).await?;
                 } else if self.open.len() >= self.max_open_files {
                     let rows = part.take(batch)?;
                     self.rows_sorted.add(rows.num_rows());
@@ -509,9 +503,7 @@ impl PartitionedWriter {
                 }
             }
             let rows = part.take(&data)?;
-            self.directory(part.key)
-                .write(factory, &rows, written)
-                .await?;
+            self.directory(part.key).write(factory, &rows).await?;
         }
         Ok(())
     }
@@ -532,19 +524,13 @@ impl PartitionedWriter {
 
     /// Starts to complete the files of the open directories, before the given
     /// number of other directories receive rows.
-    async fn close_open(
-        &mut self,
-        factory: &FileFactory,
-        written: &mut Vec<StagedFile>,
-        others: usize,
-    ) -> Result<()> {
+    async fn close_open(&mut self, factory: &FileFactory, others: usize) -> Result<()> {
         let open = std::mem::take(&mut self.open);
         for mut writer in open.into_values() {
             if self.clustered {
                 self.clustered_files = writer.next_counter();
             }
-            self.start_close(&mut writer, factory, written, others)
-                .await?;
+            self.start_close(&mut writer, factory, others).await?;
         }
         Ok(())
     }
@@ -560,23 +546,18 @@ impl PartitionedWriter {
         &mut self,
         writer: &mut DirectoryWriter,
         factory: &FileFactory,
-        written: &mut Vec<StagedFile>,
         others: usize,
     ) -> Result<()> {
         self.closing.extend(writer.start_close(factory));
         let limit = self.max_open_files.saturating_sub(self.open.len() + others);
-        self.wait_for_closing(limit, written).await
+        self.wait_for_closing(limit).await
     }
 
     /// Waits for the files that are being completed until at most the given number remains.
-    async fn wait_for_closing(
-        &mut self,
-        limit: usize,
-        written: &mut Vec<StagedFile>,
-    ) -> Result<()> {
+    async fn wait_for_closing(&mut self, limit: usize) -> Result<()> {
         while self.closing.len() > limit {
             if let Some(file) = self.closing.pop_front() {
-                written.push(file.wait().await?);
+                file.wait().await?;
             }
         }
         Ok(())
@@ -585,11 +566,11 @@ impl PartitionedWriter {
     /// Adds the rows of the files of the open directories to the files as row
     /// groups, and waits for the files that are being completed, so that
     /// no file keeps rows or row groups in memory.
-    pub async fn flush(&mut self, written: &mut Vec<StagedFile>) -> Result<()> {
+    pub async fn flush(&mut self) -> Result<()> {
         for writer in self.open.values_mut() {
-            writer.flush(written).await?;
+            writer.flush().await?;
         }
-        self.wait_for_closing(0, written).await
+        self.wait_for_closing(0).await
     }
 
     /// The memory of the files in the open directories and of the files
@@ -605,15 +586,14 @@ impl PartitionedWriter {
     pub async fn close(
         &mut self,
         factory: &FileFactory,
-        written: &mut Vec<StagedFile>,
         reservation: &MemoryReservation,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<()> {
         // The sorted rows are written to one directory at a time.
         let others = usize::from(self.overflow.is_some());
-        self.close_open(factory, written, others).await?;
+        self.close_open(factory, others).await?;
         let Some(mut overflow) = self.overflow.take() else {
-            return self.wait_for_closing(0, written).await;
+            return self.wait_for_closing(0).await;
         };
         // The rows of a partition key are next to each other, so one directory is open at a time.
         let mut current: Option<(u32, DirectoryWriter)> = None;
@@ -637,15 +617,13 @@ impl PartitionedWriter {
                     current => {
                         if let Some((_, mut writer)) = current.take() {
                             // The directory of the next rows is open as well.
-                            self.start_close(&mut writer, factory, written, 1).await?;
+                            self.start_close(&mut writer, factory, 1).await?;
                         }
                         let directory = self.router.directory(&self.table_path, overflow.key(id)?);
                         &mut current.insert((id, DirectoryWriter::new(directory))).1
                     }
                 };
-                writer
-                    .write(factory, &data.slice(start, length), written)
-                    .await?;
+                writer.write(factory, &data.slice(start, length)).await?;
                 start += length;
             }
             let size = |writer: &Option<(u32, DirectoryWriter)>, files: &Self| {
@@ -654,17 +632,17 @@ impl PartitionedWriter {
             let total = size(&current, self);
             let flush = async {
                 if let Some((_, writer)) = &mut current {
-                    writer.flush(written).await?;
+                    writer.flush().await?;
                 }
-                self.wait_for_closing(0, written).await
+                self.wait_for_closing(0).await
             };
             if reserve_or_flush(reservation, pool, total, flush).await? {
                 reservation.try_resize(size(&current, self))?;
             }
         }
         if let Some((_, mut writer)) = current {
-            self.start_close(&mut writer, factory, written, 0).await?;
+            self.start_close(&mut writer, factory, 0).await?;
         }
-        self.wait_for_closing(0, written).await
+        self.wait_for_closing(0).await
     }
 }

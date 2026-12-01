@@ -251,7 +251,7 @@ pub struct TaskAttemptDescriptor {
     pub job_output_fetched: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskState {
     /// The task attempt has been created, but is not assigned to any worker.
     /// A task attempt is only created when the task region is eligible for scheduling.

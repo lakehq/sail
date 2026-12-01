@@ -108,7 +108,7 @@ impl JobScheduler {
         Ok((job_id, stream))
     }
 
-    /// Records the commit messages of a task attempt that has ended.
+    /// Records the commit messages of a task attempt.
     /// Returns the work that aborts the messages when the job has ended.
     pub fn add_commit_messages(
         &mut self,
@@ -216,13 +216,16 @@ impl JobScheduler {
         }
     }
 
+    /// Updates the status of a task attempt, and returns `true` when the task
+    /// attempt changed. Repeated `Running` status reports that only carry
+    /// intermediate commit messages leave an already-running attempt unchanged.
     pub fn update_task(
         &mut self,
         key: &TaskKey,
         state: TaskState,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
-    ) {
+    ) -> bool {
         let event_reporter = self.event_reporter.clone();
         let session_id = self.options.session_id.clone();
         let Some(attempt) = self
@@ -233,9 +236,17 @@ impl JobScheduler {
             .and_then(|task| task.attempts.get_mut(key.attempt))
         else {
             warn!("{} not found", TaskKeyDisplay(key));
-            return;
+            return false;
         };
-        attempt.state = attempt.state.consolidate(state);
+        let next = attempt.state.consolidate(state);
+        if matches!(state, TaskState::Running)
+            && next == attempt.state
+            && message.is_none()
+            && cause.is_none()
+        {
+            return false;
+        }
+        attempt.state = next;
         attempt.messages.extend(message);
         if let Some(cause) = cause {
             attempt.cause = Some(cause);
@@ -249,6 +260,7 @@ impl JobScheduler {
             status: attempt.state.status().to_string(),
             updated_at: Utc::now(),
         });
+        true
     }
 
     pub fn get_task_state(&self, key: &TaskKey) -> Option<TaskState> {

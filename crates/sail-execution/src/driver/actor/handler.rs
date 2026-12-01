@@ -297,9 +297,12 @@ impl DriverActor {
         }
         match status {
             TaskStatus::Running => {
-                self.job_scheduler
-                    .update_task(&key, TaskState::Running, message, cause);
-                self.refresh_job(ctx, key.job_id);
+                if self
+                    .job_scheduler
+                    .update_task(&key, TaskState::Running, message, cause)
+                {
+                    self.refresh_job(ctx, key.job_id);
+                }
             }
             TaskStatus::Succeeded => {
                 self.job_scheduler
@@ -1077,6 +1080,82 @@ mod tests {
         }
         settle().await;
         assert_eq!(driver.calls.take(), vec![abort(&["s1p0a0"], false)]);
+        Ok(())
+    }
+
+    /// A task attempt with a large list of staged files sends its commit
+    /// messages in several `Running` reports before the status that ends it.
+    /// Intermediate `Running` reports do not re-trigger task state transitions.
+    #[tokio::test]
+    async fn task_messages_of_several_reports_are_committed_together() -> Result<(), TestError> {
+        use crate::driver::job_scheduler::TaskState;
+
+        let mut driver = Driver::try_new("commit-split-report", |commit| commit)?;
+        let key0 = TaskKey {
+            job_id: driver.job_id,
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        assert!(
+            driver
+                .actor
+                .job_scheduler
+                .update_task(&key0, TaskState::Running, None, None)
+        );
+        assert!(
+            !driver
+                .actor
+                .job_scheduler
+                .update_task(&key0, TaskState::Running, None, None)
+        );
+
+        // An attempt sends two parts and then fails.
+        driver.report((0, 0, 0), TaskStatus::Running, vec![message("a0p0")], 1);
+        driver.report((0, 0, 0), TaskStatus::Failed, vec![message("a0p1")], 2);
+
+        // On the second attempt, task (0, 0, 1) sends its messages in three
+        // reports, each delivered twice.
+        for _ in 0..2 {
+            driver.report((0, 0, 1), TaskStatus::Running, vec![message("a1p0")], 3);
+        }
+        for _ in 0..2 {
+            driver.report((0, 0, 1), TaskStatus::Running, vec![message("a1p1")], 4);
+        }
+        for _ in 0..2 {
+            driver.report((0, 0, 1), TaskStatus::Succeeded, vec![message("a1p2")], 5);
+        }
+        let mut expected = vec!["a1p0".to_string(), "a1p1".to_string(), "a1p2".to_string()];
+        for (i, (stage, partition)) in TASKS.into_iter().skip(1).enumerate() {
+            let payload = format!("s{stage}p{partition}a1");
+            driver.report(
+                (stage, partition, 1),
+                TaskStatus::Succeeded,
+                vec![message(&payload)],
+                10 + i as u64,
+            );
+            expected.push(payload);
+        }
+        assert_eq!(driver.status(), "DRAINING");
+        driver.end(JobOutputOutcome::Completed).await??;
+        assert_eq!(driver.status(), "SUCCEEDED");
+        assert_eq!(
+            driver.calls.take(),
+            vec![
+                abort(&["a0p0", "a0p1"], false),
+                commit(&strs(&expected)),
+                abort(&[], true),
+            ]
+        );
+
+        // After the job has ended, each late report is aborted once.
+        driver.report((1, 0, 0), TaskStatus::Running, vec![message("late0")], 20);
+        driver.report((1, 0, 0), TaskStatus::Canceled, vec![message("late1")], 21);
+        settle().await;
+        assert_eq!(
+            driver.calls.take(),
+            vec![abort(&["late0"], false), abort(&["late1"], false)]
+        );
         Ok(())
     }
 

@@ -29,7 +29,7 @@ use crate::formats::parquet::writer::partition::{PartitionRouter, PartitionedWri
 use crate::formats::parquet::writer::resources::{EncodeBudget, EncodeResources};
 use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
 use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
-use crate::listing::commit::{commit_message, panic_message, writer_output_batch};
+use crate::listing::commit::{commit_messages, panic_message, writer_output_batch};
 use crate::listing::part_file::part_file_name;
 use crate::listing::staging::{Publisher, StagedFile};
 
@@ -126,8 +126,8 @@ struct TaskFiles {
 
 #[derive(Default)]
 struct TaskFilesState {
-    staged: Vec<StagedFile>,
-    /// Whether the task has ended without adding its commit message.
+    staged: Vec<Option<StagedFile>>,
+    /// Whether the task has ended without adding its commit messages.
     abandoned: bool,
 }
 
@@ -154,15 +154,23 @@ impl TaskFiles {
     /// of the file and abandons its upload. Once the last data of the file
     /// is being uploaded, the task keeps running, and it removes the staged
     /// file if the writer task has been abandoned by the time the file is staged.
-    async fn close(self: &Arc<Self>, writer: ParquetFileWriter) -> Result<StagedFile> {
+    async fn close(self: &Arc<Self>, writer: ParquetFileWriter) -> Result<()> {
         self.start_close(writer)
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
     }
 
     /// Starts to upload the remaining data of a file as [`Self::close`] does,
-    /// without waiting for it.
-    fn start_close(self: &Arc<Self>, writer: ParquetFileWriter) -> JoinHandle<Result<StagedFile>> {
+    /// without waiting for it, preserving file creation order in `staged`.
+    fn start_close(self: &Arc<Self>, writer: ParquetFileWriter) -> JoinHandle<Result<()>> {
+        let index = {
+            let mut state = self.state();
+            let index = state.staged.len();
+            if !state.abandoned {
+                state.staged.push(None);
+            }
+            index
+        };
         let files = Arc::clone(self);
         tokio::spawn(async move {
             let mut writer = writer;
@@ -174,22 +182,57 @@ impl TaskFiles {
             let file = writer.close().await?;
             let abandoned = {
                 let mut state = files.state();
-                if !state.abandoned {
-                    state.staged.push(file.clone());
+                if state.abandoned {
+                    Some(file)
+                } else {
+                    if let Some(slot) = state.staged.get_mut(index) {
+                        *slot = Some(file);
+                    }
+                    None
                 }
-                state.abandoned
             };
-            if abandoned {
-                files.publisher.abort(&file).await;
+            if let Some(file) = abandoned {
+                files
+                    .publisher
+                    .abort(&files.table_path, &files.write_id, &file)
+                    .await;
             }
-            Ok(file)
+            Ok(())
         })
     }
 
-    /// The commit message of the task is added, so the commit of the write
-    /// owns the files from here on.
-    fn release(&self) {
-        self.state().staged.clear();
+    fn record_metrics(&self, metrics: &ParquetWriteMetrics) {
+        let state = self.state();
+        for file in state.staged.iter().flatten() {
+            metrics.record(file);
+        }
+    }
+
+    /// Adds the commit messages of the staged files to `messages`, releasing
+    /// the staged file list from this task when accepted, and returns the
+    /// number of rows written.
+    fn report(&self, messages: &TaskCommitMessages) -> Result<u64> {
+        let mut state = self.state();
+        let file_count = state.staged.iter().flatten().count();
+        let count = state
+            .staged
+            .iter()
+            .flatten()
+            .map(|file| file.num_rows)
+            .sum();
+        let encoded = commit_messages(&self.table_path, state.staged.iter().flatten())?;
+        match messages.add_all(encoded) {
+            Ok(()) => {
+                state.staged = Vec::new();
+                Ok(count)
+            }
+            Err(TaskCommitMessageRefusal::TaskEnded) => exec_err!("the write is canceled"),
+            Err(TaskCommitMessageRefusal::TooLarge { limit }) => exec_err!(
+                "a writer task of the write cannot report its {file_count} files: the entry \
+                of one file in the list is larger than the {limit} bytes that \
+                a task can report in one message"
+            ),
+        }
     }
 }
 
@@ -199,10 +242,13 @@ struct AbandonGuard(Arc<TaskFiles>);
 
 impl Drop for AbandonGuard {
     fn drop(&mut self) {
-        let staged = {
+        let staged: Vec<StagedFile> = {
             let mut state = self.0.state();
             state.abandoned = true;
             std::mem::take(&mut state.staged)
+                .into_iter()
+                .flatten()
+                .collect()
         };
         // The files that are being completed stop encoding.
         self.0.abandoned.cancel();
@@ -227,7 +273,12 @@ impl Drop for AbandonGuard {
             self.0.table_path
         );
         let files = Arc::clone(&self.0);
-        runtime.spawn(async move { files.publisher.abort_all(&staged).await });
+        runtime.spawn(async move {
+            files
+                .publisher
+                .abort_all(&files.table_path, &files.write_id, &staged)
+                .await
+        });
     }
 }
 
@@ -357,7 +408,7 @@ pub(super) struct DirectoryWriter {
 
 /// A file that has all its rows and is being completed.
 pub(super) struct ClosingFile {
-    task: JoinHandle<Result<StagedFile>>,
+    task: JoinHandle<Result<()>>,
     /// The memory that the file used when it received its last row.
     memory_size: usize,
 }
@@ -377,7 +428,7 @@ impl ClosingFile {
     }
 
     /// Waits until the file is staged.
-    pub async fn wait(self) -> Result<StagedFile> {
+    pub async fn wait(self) -> Result<()> {
         self.task
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -417,12 +468,7 @@ impl DirectoryWriter {
 
     /// Writes rows to the files of the directory. The rows have the data types
     /// of the files, or the values of dictionaries in place of the dictionaries.
-    pub async fn write(
-        &mut self,
-        factory: &FileFactory,
-        batch: &RecordBatch,
-        written: &mut Vec<StagedFile>,
-    ) -> Result<()> {
+    pub async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
         let mut batch = batch.clone();
         loop {
             let writer = self.open(factory)?;
@@ -450,7 +496,7 @@ impl DirectoryWriter {
                 // The file is completed while the next file receives rows, so that
                 // the task does not stop reading its input until the row groups
                 // of the file are encoded. Only one file is completed at a time.
-                self.wait_for_closing(written).await?;
+                self.wait_for_closing().await?;
                 if let Some(writer) = self.writer.take() {
                     self.closing = Some(ClosingFile::start(factory, *writer));
                 }
@@ -476,8 +522,8 @@ impl DirectoryWriter {
     /// Adds the rows of the open file to the file as row groups, and waits for
     /// the file that is being completed, so that no file of the directory
     /// keeps rows or row groups in memory.
-    pub async fn flush(&mut self, written: &mut Vec<StagedFile>) -> Result<()> {
-        self.wait_for_closing(written).await?;
+    pub async fn flush(&mut self) -> Result<()> {
+        self.wait_for_closing().await?;
         if let Some(writer) = &mut self.writer {
             writer.flush().await?;
         }
@@ -485,21 +531,17 @@ impl DirectoryWriter {
     }
 
     /// Waits for the file that is being completed.
-    async fn wait_for_closing(&mut self, written: &mut Vec<StagedFile>) -> Result<()> {
+    async fn wait_for_closing(&mut self) -> Result<()> {
         if let Some(closing) = self.closing.take() {
-            written.push(closing.wait().await?);
+            closing.wait().await?;
         }
         Ok(())
     }
 
-    pub async fn close(
-        &mut self,
-        factory: &FileFactory,
-        written: &mut Vec<StagedFile>,
-    ) -> Result<()> {
-        self.wait_for_closing(written).await?;
+    pub async fn close(&mut self, factory: &FileFactory) -> Result<()> {
+        self.wait_for_closing().await?;
         if let Some(writer) = self.writer.take() {
-            written.push(factory.files.close(*writer).await?);
+            factory.files.close(*writer).await?;
         }
         Ok(())
     }
@@ -521,15 +563,10 @@ enum TaskOutput {
 }
 
 impl TaskOutput {
-    async fn write(
-        &mut self,
-        factory: &FileFactory,
-        batch: &RecordBatch,
-        written: &mut Vec<StagedFile>,
-    ) -> Result<()> {
+    async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
         match self {
-            Self::Directory(x) => x.write(factory, batch, written).await,
-            Self::Partitioned(x) => x.write(factory, batch, written).await,
+            Self::Directory(x) => x.write(factory, batch).await,
+            Self::Partitioned(x) => x.write(factory, batch).await,
         }
     }
 
@@ -542,10 +579,10 @@ impl TaskOutput {
 
     /// Adds the rows of all files to the files as row groups, so that the files
     /// keep no rows and no row groups in memory.
-    async fn flush(&mut self, written: &mut Vec<StagedFile>) -> Result<()> {
+    async fn flush(&mut self) -> Result<()> {
         match self {
-            Self::Directory(x) => x.flush(written).await,
-            Self::Partitioned(x) => x.flush(written).await,
+            Self::Directory(x) => x.flush().await,
+            Self::Partitioned(x) => x.flush().await,
         }
     }
 
@@ -553,13 +590,12 @@ impl TaskOutput {
     async fn close(
         &mut self,
         factory: &FileFactory,
-        written: &mut Vec<StagedFile>,
         reservation: &MemoryReservation,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<()> {
         match self {
-            Self::Directory(x) => x.close(factory, written).await,
-            Self::Partitioned(x) => x.close(factory, written, reservation, pool).await,
+            Self::Directory(x) => x.close(factory).await,
+            Self::Partitioned(x) => x.close(factory, reservation, pool).await,
         }
     }
 }
@@ -636,40 +672,31 @@ pub fn write_partition(
                 let guard = AbandonGuard(Arc::clone(&files));
                 let messages = TaskCommitMessages::of(&task.context);
                 let partitions = task.partitions;
-                let written =
-                    AssertUnwindSafe(write_files(task, files, input, reservation, metrics))
-                        .catch_unwind()
-                        .await
-                        .unwrap_or_else(|panic| {
-                            internal_err!(
-                                "a writer task of the write has panicked: {}",
-                                panic_message(panic.as_ref())
-                            )
-                        });
+                let written = AssertUnwindSafe(write_files(
+                    task,
+                    Arc::clone(&files),
+                    input,
+                    reservation,
+                    metrics,
+                ))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|panic| {
+                    internal_err!(
+                        "a writer task of the write has panicked: {}",
+                        panic_message(panic.as_ref())
+                    )
+                });
                 // The commit of the write owns the files once it has the commit
-                // message of the task. The task removes them in any other case.
-                let reported = written.and_then(|written| {
+                // messages of the task. The task removes them in any other case.
+                let reported = written.and_then(|()| {
                     let Some(messages) = messages else {
                         return internal_err!(
                             "a writer task is executed without the commit of its write"
                         );
                     };
-                    let count = written.iter().map(|file| file.num_rows).sum();
-                    match messages.add(commit_message(&written)?) {
-                        Ok(()) => {
-                            guard.0.release();
-                            writer_output_batch(count, partitions)
-                        }
-                        Err(TaskCommitMessageRefusal::TaskEnded) => {
-                            exec_err!("the write is canceled")
-                        }
-                        Err(TaskCommitMessageRefusal::TooLarge { limit }) => exec_err!(
-                            "a writer task of the write has written {} files, and the list of \
-                            its files is larger than the {limit} bytes that a task can report: \
-                            the write must have fewer files for each task",
-                            written.len()
-                        ),
-                    }
+                    let count = guard.0.report(&messages)?;
+                    writer_output_batch(count, partitions)
                 });
                 Some((reported, State::Ended))
             }
@@ -684,26 +711,25 @@ async fn write_rows(
     output: &mut TaskOutput,
     factory: &FileFactory,
     batch: &RecordBatch,
-    written: &mut Vec<StagedFile>,
     reservation: &MemoryReservation,
     pool: &Arc<dyn MemoryPool>,
 ) -> Result<()> {
-    output.write(factory, batch, written).await?;
+    output.write(factory, batch).await?;
     let size = output.memory_size();
-    if reserve_or_flush(reservation, pool, size, output.flush(written)).await? {
+    if reserve_or_flush(reservation, pool, size, output.flush()).await? {
         reservation.try_resize(output.memory_size())?;
     }
     Ok(())
 }
 
-/// Writes the files of one input partition and returns the staged files.
+/// Writes the files of one input partition into `files`.
 async fn write_files(
     task: ParquetWriteTask,
     files: Arc<TaskFiles>,
     mut input: SendableRecordBatchStream,
     reservation: MemoryReservation,
     metrics: ParquetWriteMetrics,
-) -> Result<Vec<StagedFile>> {
+) -> Result<()> {
     let partition = task.partition;
     let input_schema = input.schema();
     let (mut output, schema) = if task.partition_columns.is_empty() {
@@ -745,8 +771,7 @@ async fn write_files(
     };
     let batch_size = task.context.session_config().batch_size();
     let partitioned = !task.partition_columns.is_empty();
-    let factory = FileFactory::try_new(task, files, &input_schema, schema, resources)?;
-    let mut written = vec![];
+    let factory = FileFactory::try_new(task, Arc::clone(&files), &input_schema, schema, resources)?;
     // The batches of a partitioned write are divided by their partition keys,
     // which has a cost for each batch and each key that does not depend on
     // the rows. So batches with fewer rows than half a batch of the session,
@@ -767,15 +792,7 @@ async fn write_files(
                 .iter()
                 .any(|field| contains_dictionary(field.data_type()))
         {
-            write_rows(
-                &mut output,
-                &factory,
-                &batch,
-                &mut written,
-                &reservation,
-                &pool,
-            )
-            .await?;
+            write_rows(&mut output, &factory, &batch, &reservation, &pool).await?;
             continue;
         }
         let combined = combined.get_or_insert_with(|| {
@@ -784,29 +801,13 @@ async fn write_files(
         });
         combined.push_batch(batch)?;
         while let Some(batch) = combined.next_completed_batch() {
-            write_rows(
-                &mut output,
-                &factory,
-                &batch,
-                &mut written,
-                &reservation,
-                &pool,
-            )
-            .await?;
+            write_rows(&mut output, &factory, &batch, &reservation, &pool).await?;
         }
     }
     if let Some(mut combined) = combined {
         combined.finish_buffered_batch()?;
         while let Some(batch) = combined.next_completed_batch() {
-            write_rows(
-                &mut output,
-                &factory,
-                &batch,
-                &mut written,
-                &reservation,
-                &pool,
-            )
-            .await?;
+            write_rows(&mut output, &factory, &batch, &reservation, &pool).await?;
         }
     }
     if let TaskOutput::Directory(output) = &mut output
@@ -820,12 +821,8 @@ async fn write_files(
         // so that an empty result can still be written.
         output.open(&factory)?;
     }
-    output
-        .close(&factory, &mut written, &reservation, &pool)
-        .await?;
+    output.close(&factory, &reservation, &pool).await?;
     reservation.free();
-    for file in &written {
-        metrics.record(file);
-    }
-    Ok(written)
+    files.record_metrics(&metrics);
+    Ok(())
 }

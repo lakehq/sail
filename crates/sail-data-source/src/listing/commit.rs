@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Formatter;
+use std::io::Read;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, UInt64Array};
@@ -26,40 +28,187 @@ use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::{
     JobCommit, TaskCommitMessages, task_context_with_extension,
 };
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::listing::staging::{
-    PUBLISH_CONCURRENCY, Publisher, StagedFile, is_staged_name, is_staged_name_of_write,
+    PUBLISH_CONCURRENCY, Publish, Publisher, StagedFile, is_staged_name, is_staged_name_of_write,
 };
 
 /// The name of the empty file that marks a completed write.
 const SUCCESS_FILE_NAME: &str = "_SUCCESS";
 
-/// Builds the commit message of a writer task that has staged the files.
-///
-/// The task gives the message to whoever runs it, see [`TaskCommitMessages`],
-/// and it does not own the files after that. The commit of the write receives
-/// the messages of the tasks that have succeeded, and it publishes or removes
-/// their files. The files are not known to the commit in any other way.
-pub fn commit_message(files: &[StagedFile]) -> Result<Vec<u8>> {
-    serde_json::to_vec(files)
+/// The uncompressed JSON byte size at which a writer task continues its file
+/// list in another zstd-compressed commit message.
+const COMMIT_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// Fast zstd compression level for task commit payloads.
+const COMMIT_MESSAGE_ZSTD_LEVEL: i32 = 1;
+
+/// Upper bound on the decompressed byte size of a single commit message.
+const MAX_COMMIT_MESSAGE_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
+
+#[derive(Serialize)]
+struct CommitFile<'a> {
+    location: &'a str,
+    size: u64,
+    num_rows: u64,
+    publish: &'a Publish,
+}
+
+#[derive(Deserialize)]
+struct DecodedCommitFile<'a> {
+    #[serde(borrow)]
+    location: Cow<'a, str>,
+    size: u64,
+    num_rows: u64,
+    publish: Publish,
+}
+
+fn relative_location<'a>(table_path: &Path, location: &'a Path) -> Result<&'a str> {
+    let raw = location.as_ref();
+    let relative = if table_path.as_ref().is_empty() {
+        Some(raw)
+    } else {
+        raw.strip_prefix(table_path.as_ref())
+            .and_then(|s| s.strip_prefix('/'))
+    };
+    match relative.filter(|s| !s.is_empty()) {
+        Some(relative) => Ok(relative),
+        None => internal_err!(
+            "invalid commit message of a writer task: file {location} is outside table directory {table_path}"
+        ),
+    }
+}
+
+fn resolve_location(table_path: &Path, relative: &str) -> Result<Path> {
+    if relative.is_empty() || relative.starts_with('/') || relative.ends_with('/') {
+        return internal_err!(
+            "invalid commit message of a writer task: invalid relative path {relative:?}"
+        );
+    }
+    let full: Cow<'_, str> = if table_path.as_ref().is_empty() {
+        Cow::Borrowed(relative)
+    } else {
+        Cow::Owned(format!("{}/{relative}", table_path.as_ref()))
+    };
+    Path::parse(full.as_ref())
         .map_err(|e| internal_datafusion_err!("invalid commit message of a writer task: {e}"))
 }
 
-/// Returns the staged files of the commit messages of writer tasks, and
-/// the error of the first message that is invalid. The files of all valid
-/// messages are returned in any case, so that they can be removed.
-fn staged_files(messages: &[Vec<u8>]) -> (Vec<StagedFile>, Result<()>) {
+fn compress_commit_message(raw: &[u8]) -> Result<Vec<u8>> {
+    zstd::stream::encode_all(raw, COMMIT_MESSAGE_ZSTD_LEVEL)
+        .map_err(|e| internal_datafusion_err!("invalid commit message of a writer task: {e}"))
+}
+
+fn decompress_commit_message(
+    message: &[u8],
+    max_decompressed_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.clear();
+    let decoder = zstd::stream::read::Decoder::with_buffer(message)
+        .map_err(|e| internal_datafusion_err!("invalid commit message of a writer task: {e}"))?;
+    decoder
+        .take((max_decompressed_size + 1) as u64)
+        .read_to_end(out)
+        .map_err(|e| internal_datafusion_err!("invalid commit message of a writer task: {e}"))?;
+    if out.len() > max_decompressed_size {
+        return internal_err!(
+            "invalid commit message of a writer task: decompressed message exceeds {max_decompressed_size} bytes"
+        );
+    }
+    Ok(())
+}
+
+/// Builds the compressed commit messages of a writer task that has staged the
+/// files under `table_path`. There is at least one message, and each contains a
+/// zstd-compressed slice of the file list with `table_path`-relative locations.
+pub fn commit_messages<'a>(
+    table_path: &Path,
+    files: impl IntoIterator<Item = &'a StagedFile>,
+) -> Result<Vec<Vec<u8>>> {
+    commit_messages_of_size(table_path, files, COMMIT_MESSAGE_SIZE)
+}
+
+fn commit_messages_of_size<'a>(
+    table_path: &Path,
+    files: impl IntoIterator<Item = &'a StagedFile>,
+    size: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let mut messages = vec![];
+    let mut raw = vec![b'['];
+    let mut entry = vec![];
+    for file in files {
+        entry.clear();
+        let item = CommitFile {
+            location: relative_location(table_path, &file.location)?,
+            size: file.size,
+            num_rows: file.num_rows,
+            publish: &file.publish,
+        };
+        serde_json::to_writer(&mut entry, &item).map_err(|e| {
+            internal_datafusion_err!("invalid commit message of a writer task: {e}")
+        })?;
+        if raw.len() > 1 {
+            if raw.len() + entry.len() + 2 > size {
+                raw.push(b']');
+                messages.push(compress_commit_message(&raw)?);
+                raw.clear();
+                raw.push(b'[');
+            } else {
+                raw.push(b',');
+            }
+        }
+        raw.extend_from_slice(&entry);
+    }
+    raw.push(b']');
+    messages.push(compress_commit_message(&raw)?);
+    Ok(messages)
+}
+
+/// Returns the staged files of the commit messages of writer tasks, consuming
+/// each compressed message as it is decoded, and the error of the first message
+/// that is invalid. The files of all valid messages are returned in any case,
+/// so that they can be removed.
+pub(crate) fn staged_files(
+    table_path: &Path,
+    messages: Vec<Vec<u8>>,
+) -> (Vec<StagedFile>, Result<()>) {
+    staged_files_with_limit(table_path, messages, MAX_COMMIT_MESSAGE_DECOMPRESSED_SIZE)
+}
+
+fn staged_files_with_limit(
+    table_path: &Path,
+    messages: Vec<Vec<u8>>,
+    max_decompressed_size: usize,
+) -> (Vec<StagedFile>, Result<()>) {
     let mut files = vec![];
+    let mut raw = vec![];
     let mut result = Ok(());
     for message in messages {
-        match serde_json::from_slice::<Vec<StagedFile>>(message) {
-            Ok(message) => files.extend(message),
-            Err(e) => {
-                result = result.and(internal_err!(
-                    "invalid commit message of a writer task: {e}"
-                ));
-            }
+        let decoded = decompress_commit_message(&message, max_decompressed_size, &mut raw)
+            .and_then(|()| {
+                drop(message);
+                let items: Vec<DecodedCommitFile<'_>> =
+                    serde_json::from_slice(&raw).map_err(|e| {
+                        internal_datafusion_err!("invalid commit message of a writer task: {e}")
+                    })?;
+                items
+                    .into_iter()
+                    .map(|item| {
+                        Ok(StagedFile {
+                            location: resolve_location(table_path, &item.location)?,
+                            size: item.size,
+                            num_rows: item.num_rows,
+                            publish: item.publish,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            });
+        match decoded {
+            Ok(chunk) => files.extend(chunk),
+            Err(e) => result = result.and(Err(e)),
         }
     }
     (files, result)
@@ -128,8 +277,12 @@ impl WriteCommit {
             self.table_path
         );
         let publisher = self.publisher.clone();
+        let table_path = self.table_path.clone();
+        let write_id = self.write_id;
         // The files are removed whether or not the task is awaited.
-        let _ = tokio::spawn(async move { publisher.abort_all(&files).await }).await;
+        let _ =
+            tokio::spawn(async move { publisher.abort_all(&table_path, &write_id, &files).await })
+                .await;
     }
 
     /// Lists the content of the table directory that an overwrite replaces.
@@ -164,7 +317,11 @@ impl WriteCommit {
         stream::iter(0..files.len())
             .map(|i| async move {
                 let result = match files.get(i) {
-                    Some(file) => self.publisher.publish(file).await,
+                    Some(file) => {
+                        self.publisher
+                            .publish(&self.table_path, &self.write_id, file)
+                            .await
+                    }
                     None => internal_err!("missing staged file"),
                 };
                 result.err().map(|e| (i, e))
@@ -300,7 +457,9 @@ impl WriteCommit {
             .filter(|(i, _)| unpublished.contains(i))
             .map(|(_, file)| file)
             .collect();
-        self.publisher.abort_all(&staged).await;
+        self.publisher
+            .abort_all(&self.table_path, &self.write_id, &staged)
+            .await;
         let undone = async {
             delete_files(store, locations).await?;
             if restore_success_file {
@@ -388,7 +547,7 @@ impl JobCommit for WriteCommit {
     fn commit(&self, messages: Vec<Vec<u8>>) -> BoxFuture<'static, Result<()>> {
         let commit = self.clone();
         run_to_end(async move {
-            let (files, valid) = staged_files(&messages);
+            let (files, valid) = staged_files(&commit.table_path, messages);
             match valid {
                 Ok(()) => commit.clone().publish(files).await,
                 Err(e) => {
@@ -405,7 +564,7 @@ impl JobCommit for WriteCommit {
         async move {
             // The files are removed whether or not the task is awaited.
             let _ = tokio::spawn(async move {
-                let (files, valid) = staged_files(&messages);
+                let (files, valid) = staged_files(&commit.table_path, messages);
                 if let Err(e) = valid {
                     log::warn!(
                         "staged files of the write {} to {} are not removed: {e}",
@@ -975,6 +1134,14 @@ mod tests {
         }
     }
 
+    /// The commit message of a writer task with a short list of files.
+    fn commit_message(files: &[StagedFile]) -> Result<Vec<u8>> {
+        match <[_; 1]>::try_from(commit_messages(&Path::from("table"), files)?) {
+            Ok([message]) => Ok(message),
+            Err(messages) => internal_err!("{} commit messages", messages.len()),
+        }
+    }
+
     /// The payload of the commit message of a writer task with the files.
     fn message(files: &[&StagedFile]) -> Result<Vec<u8>> {
         let files: Vec<StagedFile> = files.iter().map(|x| (*x).clone()).collect();
@@ -987,14 +1154,13 @@ mod tests {
 
     #[test]
     fn test_commit_message_round_trip() -> Result<()> {
+        let table = Path::from("table");
         let files = vec![
             StagedFile {
                 location: Path::from("table/a.parquet"),
                 size: 3,
                 num_rows: 4,
-                publish: Publish::Rename {
-                    staged: Path::from("table/_staged-x"),
-                },
+                publish: Publish::Rename(Uuid::from_u128(9)),
             },
             StagedFile {
                 location: Path::from("table/p=1/b c%.parquet"),
@@ -1016,22 +1182,74 @@ mod tests {
             },
         ];
         let message = commit_message(&files)?;
-        assert_eq!(staged_files(std::slice::from_ref(&message)).0, files);
+        assert_eq!(staged_files(&table, vec![message.clone()]).0, files);
         // The files of the messages of all tasks, also of a task without files.
         let empty = commit_message(&[])?;
         let first = commit_message(&files[..1])?;
         let second = commit_message(&files[1..])?;
-        assert_eq!(staged_files(&[first, empty.clone(), second]).0, files);
-        assert_eq!(staged_files(&[empty]).0, vec![]);
-        assert_eq!(staged_files(&[]).0, vec![]);
+        assert_eq!(
+            staged_files(&table, vec![first, empty.clone(), second]).0,
+            files
+        );
+        assert_eq!(staged_files(&table, vec![empty]).0, vec![]);
+        assert_eq!(staged_files(&table, vec![]).0, vec![]);
+
+        // Root table directory (empty table_path) round-trips cleanly too.
+        let root = Path::default();
+        let root_files = vec![StagedFile {
+            location: Path::from("p=1/b c%.parquet"),
+            size: 7,
+            num_rows: 8,
+            publish: Publish::Rename(Uuid::from_u128(11)),
+        }];
+        let root_msgs = commit_messages(&root, &root_files)?;
+        assert_eq!(staged_files(&root, root_msgs).0, root_files);
+
+        // A list that is larger than the uncompressed chunk target continues
+        // in other compressed messages; each message has at least one file.
+        let raw_len = |slice: &[StagedFile]| -> Result<usize> {
+            let compressed = commit_message(slice)?;
+            let mut raw = vec![];
+            decompress_commit_message(&compressed, MAX_COMMIT_MESSAGE_DECOMPRESSED_SIZE, &mut raw)?;
+            Ok(raw.len())
+        };
+        let entry0 = raw_len(&files[..1])? - 2;
+        let entry1 = raw_len(&files[1..2])? - 2;
+        let two = 2 + entry0 + 1 + entry1;
+        let total = raw_len(&files)?;
+        for (size, counts) in [
+            (0, vec![1, 1, 1]),
+            (two - 1, vec![1, 2]),
+            (two, vec![2, 1]),
+            (total - 1, vec![2, 1]),
+            (total, vec![3]),
+        ] {
+            let messages = commit_messages_of_size(&table, &files, size)?;
+            let lengths: Vec<usize> = messages
+                .iter()
+                .map(|m| staged_files(&table, vec![m.clone()]).0.len())
+                .collect();
+            assert_eq!(lengths, counts, "{size}");
+            assert_eq!(staged_files(&table, messages).0, files, "{size}");
+        }
+
+        // Bounded streaming decompression rejects payloads exceeding the limit.
+        let (_, over_limit) = staged_files_with_limit(&table, vec![message.clone()], 4);
+        assert!(
+            matches!(&over_limit, Err(DataFusionError::Internal(e)) if e.contains("exceeds 4 bytes")),
+            "{over_limit:?}"
+        );
 
         for payload in [
             b"".to_vec(),
             b"{}".to_vec(),
-            b"[{\"location\":\"table/a.parquet\"}]".to_vec(),
+            compress_commit_message(b"[{\"location\":\"a.parquet\"}]")?,
+            compress_commit_message(
+                b"[{\"location\":\"/a.parquet\",\"size\":1,\"num_rows\":1,\"publish\":{\"Rename\":\"00000000-0000-0000-0000-000000000001\"}}]",
+            )?,
             message[..message.len() - 1].to_vec(),
         ] {
-            let (files, result) = staged_files(&[payload]);
+            let (files, result) = staged_files(&table, vec![payload]);
             assert_eq!(files, vec![]);
             assert!(
                 matches!(&result, Err(DataFusionError::Internal(e)) if e.contains("invalid commit message")),
@@ -1236,7 +1454,10 @@ mod tests {
             expected.push("table/old.parquet");
             assert_eq!(write.store.objects().await?, expected, "{mode:?}");
             // The file that the other write has staged is kept.
-            write.publisher.publish(&other_write).await?;
+            write
+                .publisher
+                .publish(&Path::from("table"), &OTHER_WRITE_ID, &other_write)
+                .await?;
             let mut expected = vec!["table/._staged-*.tmp"; leftover];
             expected.extend([
                 "table/_SUCCESS",
@@ -1328,7 +1549,8 @@ mod tests {
             );
 
             // The file is published again.
-            write.publisher.publish(&a).await?;
+            let table = Path::from("table");
+            write.publisher.publish(&table, &WRITE_ID, &a).await?;
             assert_eq!(write.store.count(mode.publish_request()), 3);
             assert_eq!(write.store.count("HEAD"), 2);
             assert_eq!(write.read("table/a.parquet").await?.as_ref(), b"data");
@@ -1336,7 +1558,13 @@ mod tests {
             // An object of another size at the location is not the file.
             let mut other = a.clone();
             other.size += 1;
-            assert!(write.publisher.publish(&other).await.is_err());
+            assert!(
+                write
+                    .publisher
+                    .publish(&table, &WRITE_ID, &other)
+                    .await
+                    .is_err()
+            );
         }
         Ok(())
     }

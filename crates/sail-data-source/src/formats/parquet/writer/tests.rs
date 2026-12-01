@@ -85,7 +85,7 @@ use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
 use crate::listing::commit::{
-    FileWriteCommitExec, job_commit, writer_output_batch, writer_output_schema,
+    FileWriteCommitExec, job_commit, staged_files, writer_output_batch, writer_output_schema,
 };
 use crate::listing::staging::{Publisher, StagedFile, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
@@ -204,8 +204,9 @@ async fn run_task_with_pool(
 
 /// Publishes the staged files of a writer task, as the commit of the write does.
 async fn publish_files(publisher: &Publisher, files: &[StagedFile]) -> Result<()> {
+    let table_path = Path::from("table");
     for file in files {
-        publisher.publish(file).await?;
+        publisher.publish(&table_path, &WRITE_ID, file).await?;
     }
     Ok(())
 }
@@ -296,13 +297,12 @@ fn task_stream(
 /// The staged files of the commit messages that a writer task has given.
 fn message_files(messages: &TaskCommitMessages) -> Result<Vec<StagedFile>> {
     let messages = messages.end();
-    let [message] = messages.as_slice() else {
-        return Err(internal_datafusion_err!(
-            "expected one commit message but found {}",
-            messages.len()
-        ));
-    };
-    serde_json::from_slice(message).map_err(|e| internal_datafusion_err!("{e}"))
+    if messages.is_empty() {
+        return Err(internal_datafusion_err!("missing commit messages"));
+    }
+    let (files, valid) = staged_files(&Path::from("table"), messages);
+    valid?;
+    Ok(files)
 }
 
 /// Reads the output of a writer task to its end, and returns the staged files
@@ -4376,8 +4376,9 @@ async fn test_task_whose_commit_message_is_refused_removes_staged_files() -> Res
     Ok(())
 }
 
-/// A writer task whose commit message is larger than what its runner can
-/// report fails with the number of its files, and removes what it has staged.
+/// A writer task with a commit message that is larger than what its runner
+/// can report in one message fails with the number of its files, and removes
+/// what it has staged.
 #[tokio::test]
 async fn test_task_whose_commit_message_is_too_large_removes_staged_files() -> Result<()> {
     for mode in Mode::ALL {
@@ -4401,7 +4402,7 @@ async fn test_task_whose_commit_message_is_too_large_removes_staged_files() -> R
             matches!(
                 &result,
                 Some(Err(DataFusionError::Execution(e)))
-                    if e.contains("has written 2 files")
+                    if e.contains("cannot report its 2 files")
                         && e.contains("larger than the 16 bytes that a task can report")
             ),
             "{mode:?} {result:?}"

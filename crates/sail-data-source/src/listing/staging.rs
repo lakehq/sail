@@ -106,6 +106,15 @@ fn staged_name_prefix(write_id: &Uuid) -> String {
     format!("{STAGED_NAME_PREFIX}{}-", write_id.as_hyphenated())
 }
 
+/// The hidden path in `table_path` at which a file of `write_id` with `id` is staged.
+pub(crate) fn staged_file_path(table_path: &Path, write_id: &Uuid, id: &Uuid) -> Path {
+    table_path.clone().join(format!(
+        "{}{}",
+        staged_name_prefix(write_id),
+        id.as_hyphenated()
+    ))
+}
+
 /// Returns whether the name is the name of an object that the write has
 /// staged, in the sense of [`is_staged_name`].
 pub(crate) fn is_staged_name_of_write(name: &str, write_id: &Uuid) -> bool {
@@ -129,29 +138,12 @@ pub(crate) fn is_staged_name_of_write(name: &str, write_id: &Uuid) -> bool {
 /// any number from 8 to 512.
 pub(crate) const PUBLISH_CONCURRENCY: usize = 64;
 
-/// The paths of the staged files in a commit message are strings.
-mod path_string {
-    use object_store::path::Path;
-    use serde::de::Error;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(path.as_ref())
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Path, D::Error> {
-        Path::parse(String::deserialize(deserializer)?).map_err(D::Error::custom)
-    }
-}
-
 /// How a file that a writer task has uploaded becomes visible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Publish {
-    /// The file is an object at a hidden location, which is renamed.
-    Rename {
-        #[serde(with = "path_string")]
-        staged: Path,
-    },
+    /// The file is an object at a hidden location in the table directory,
+    /// identified by this UUID, which is renamed.
+    Rename(Uuid),
     /// The parts of the file are uploaded, and the upload is completed.
     Multipart {
         upload_id: String,
@@ -161,10 +153,9 @@ pub enum Publish {
 }
 
 /// A file that a writer task has uploaded and that no reader can see yet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedFile {
     /// The location that the file has when it is published.
-    #[serde(with = "path_string")]
     pub location: Path,
     pub size: u64,
     pub num_rows: u64,
@@ -236,17 +227,13 @@ impl Publisher {
             Self::Rename { store } => {
                 // The name is unique to the file, so that no attempt of
                 // a writer task writes to the object of another attempt.
-                let name = format!(
-                    "{}{}",
-                    staged_name_prefix(write_id),
-                    Uuid::new_v4().as_hyphenated()
-                );
-                let staged = table_path.clone().join(name);
-                let writer = BufWriter::with_capacity(Arc::clone(store), staged.clone(), part_size)
+                let id = Uuid::new_v4();
+                let staged = staged_file_path(table_path, write_id, &id);
+                let writer = BufWriter::with_capacity(Arc::clone(store), staged, part_size)
                     .with_max_concurrency(max_concurrency);
                 UploadState::Rename {
                     writer: Box::new(writer),
-                    staged,
+                    id,
                     part_size,
                     size: 0,
                 }
@@ -280,7 +267,7 @@ impl Publisher {
     pub fn accepts(&self, file: &StagedFile) -> bool {
         matches!(
             (self, &file.publish),
-            (Self::Rename { .. }, Publish::Rename { .. })
+            (Self::Rename { .. }, Publish::Rename(_))
                 | (Self::Multipart { .. }, Publish::Multipart { .. })
         )
     }
@@ -294,10 +281,16 @@ impl Publisher {
     /// the upload. The file is therefore published after any failure
     /// if an object of its size is at its location. The location is unique
     /// to the write, so the object cannot be another file.
-    pub async fn publish(&self, file: &StagedFile) -> Result<()> {
+    pub async fn publish(
+        &self,
+        table_path: &Path,
+        write_id: &Uuid,
+        file: &StagedFile,
+    ) -> Result<()> {
         let result = match (self, &file.publish) {
-            (Self::Rename { store }, Publish::Rename { staged }) => {
-                store.rename(staged, &file.location).await
+            (Self::Rename { store }, Publish::Rename(id)) => {
+                let staged = staged_file_path(table_path, write_id, id);
+                store.rename(&staged, &file.location).await
             }
             (Self::Multipart { multipart, .. }, Publish::Multipart { upload_id, parts }) => {
                 let parts = parts
@@ -312,7 +305,7 @@ impl Publisher {
                     .map(|_| ())
             }
             (Self::Rename { .. }, Publish::Multipart { .. })
-            | (Self::Multipart { .. }, Publish::Rename { .. }) => {
+            | (Self::Multipart { .. }, Publish::Rename(_)) => {
                 return internal_err!(
                     "the file {} is staged in another way than files are published",
                     file.location
@@ -330,12 +323,15 @@ impl Publisher {
 
     /// Removes what the file occupies before it is published.
     /// A failure is logged. The file is not visible in any case.
-    pub async fn abort(&self, file: &StagedFile) {
+    pub async fn abort(&self, table_path: &Path, write_id: &Uuid, file: &StagedFile) {
         let result = match (self, &file.publish) {
-            (_, Publish::Rename { staged }) => match self.store().delete(staged).await {
-                Err(object_store::Error::NotFound { .. }) => Ok(()),
-                result => result,
-            },
+            (_, Publish::Rename(id)) => {
+                let staged = staged_file_path(table_path, write_id, id);
+                match self.store().delete(&staged).await {
+                    Err(object_store::Error::NotFound { .. }) => Ok(()),
+                    result => result,
+                }
+            }
             (Self::Multipart { multipart, .. }, Publish::Multipart { upload_id, .. }) => {
                 multipart.abort_multipart(&file.location, upload_id).await
             }
@@ -360,9 +356,14 @@ impl Publisher {
 
     /// Removes what the files occupy before they are published.
     /// The requests are limited as the requests that publish files are.
-    pub async fn abort_all(&self, files: &[StagedFile]) {
+    pub async fn abort_all(&self, table_path: &Path, write_id: &Uuid, files: &[StagedFile]) {
         for files in files.chunks(PUBLISH_CONCURRENCY) {
-            futures::future::join_all(files.iter().map(|file| self.abort(file))).await;
+            futures::future::join_all(
+                files
+                    .iter()
+                    .map(|file| self.abort(table_path, write_id, file)),
+            )
+            .await;
         }
     }
 }
@@ -382,7 +383,7 @@ pub struct StagedUpload {
 enum UploadState {
     Rename {
         writer: Box<BufWriter>,
-        staged: Path,
+        id: Uuid,
         part_size: usize,
         /// The size in bytes of the data that was added.
         size: usize,
@@ -401,11 +402,11 @@ impl StagedUpload {
     /// of the file writer that read the file without a commit.
     #[cfg(test)]
     pub(crate) fn direct(store: Arc<dyn ObjectStore>, location: Path, part_size: usize) -> Self {
-        let writer = BufWriter::with_capacity(store, location.clone(), part_size);
+        let writer = BufWriter::with_capacity(store, location, part_size);
         Self {
             inner: UploadState::Rename {
                 writer: Box::new(writer),
-                staged: location,
+                id: Uuid::nil(),
                 part_size,
                 size: 0,
             },
@@ -462,13 +463,11 @@ impl StagedUpload {
     /// The result is the same when this is called again.
     pub async fn finish(&mut self) -> Result<Publish> {
         let publish = match std::mem::replace(&mut self.inner, UploadState::Failed) {
-            UploadState::Rename {
-                mut writer, staged, ..
-            } => {
+            UploadState::Rename { mut writer, id, .. } => {
                 use tokio::io::AsyncWriteExt;
                 writer.shutdown().await?;
                 self.buffered.store(0, Ordering::Relaxed);
-                Publish::Rename { staged }
+                Publish::Rename(id)
             }
             UploadState::Multipart { writer, parts, .. } => {
                 writer.finish().await?;
@@ -729,9 +728,10 @@ mod tests {
     async fn test_staged_object_is_hidden_from_readers() -> Result<()> {
         let store = FaultStore::new();
         let mut upload = upload(&store, Mode::Rename, 2);
-        let Publish::Rename { staged } = upload.finish().await? else {
+        let Publish::Rename(id) = upload.finish().await? else {
             return internal_err!("unexpected upload");
         };
+        let staged = staged_file_path(&Path::from("table"), &WRITE_ID, &id);
         let name = staged.filename().unwrap_or_default();
         assert_eq!(staged, Path::from("table").join(name));
         assert!(name.starts_with("_staged-00000000-0000-0000-0000-000000000007-"));
@@ -794,7 +794,9 @@ mod tests {
 
             let file = staged_file(publish, 5);
             assert!(publisher.accepts(&file));
-            publisher.publish(&file).await?;
+            publisher
+                .publish(&Path::from("table"), &WRITE_ID, &file)
+                .await?;
             assert_eq!(store.objects().await?, vec!["table/p=1/file.parquet"]);
             assert_eq!(store.open_uploads(), Vec::<String>::new());
             let data = store.inner().get(&file.location).await?.bytes().await?;
@@ -921,11 +923,12 @@ mod tests {
             upload.put(Bytes::from_static(b"abc")).await?;
             let file = staged_file(upload.finish().await?, 3);
             drop(upload);
-            publisher.abort(&file).await;
+            let table = Path::from("table");
+            publisher.abort(&table, &WRITE_ID, &file).await;
             store.wait_for(&[]).await?;
             // A failure to remove the file is not an error.
-            publisher.abort(&file).await;
-            assert!(publisher.publish(&file).await.is_err());
+            publisher.abort(&table, &WRITE_ID, &file).await;
+            assert!(publisher.publish(&table, &WRITE_ID, &file).await.is_err());
             store.wait_for(&[]).await?;
         }
         Ok(())
@@ -1020,7 +1023,9 @@ mod tests {
             num_rows: 1,
             publish: attempts.swap_remove(0),
         };
-        publisher.publish(&file).await?;
+        publisher
+            .publish(&Path::from("table"), &WRITE_ID, &file)
+            .await?;
         let data = blocks.objects.get(&location).await?.bytes().await?;
         assert_eq!(data.as_ref(), b"first attempt");
         Ok(())
