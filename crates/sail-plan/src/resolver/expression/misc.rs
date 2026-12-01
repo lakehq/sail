@@ -70,17 +70,9 @@ impl PlanResolver<'_> {
         state: &PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let name = placeholder.clone();
-        let field = placeholder.get(1..).and_then(|key| {
-            state
-                .get_param_value(key)
-                .or_else(|| {
-                    key.parse::<usize>()
-                        .ok()
-                        .and_then(|index| index.checked_sub(1))
-                        .and_then(|index| state.get_positional_param_value(index))
-                })
-                .map(|value| Arc::new(Field::new("", value.data_type(), true)))
-        });
+        let field = state
+            .placeholder_value(&placeholder)
+            .map(|value| Arc::new(Field::new("", value.data_type(), true)));
         let expr = expr::Expr::Placeholder(expr::Placeholder::new_with_field(placeholder, field));
         Ok(NamedExpr::new(vec![name], expr))
     }
@@ -118,35 +110,7 @@ impl PlanResolver<'_> {
         expr: expr::Expr,
         state: &PlanResolverState,
     ) -> PlanResult<String> {
-        use datafusion_common::tree_node::{Transformed, TreeNode};
-        let expr = expr
-            .transform(|e| {
-                if let expr::Expr::Placeholder(expr::Placeholder { id, .. }) = &e {
-                    if id.is_empty() {
-                        return Ok(Transformed::no(e));
-                    }
-                    // Strip the leading prefix character (e.g. ':' or '$') from the
-                    // placeholder id to get the param key, mirroring DataFusion's own
-                    // `get_placeholders_with_values` which does `id[1..]`.
-                    let key = &id[1..];
-                    // Try named parameter.
-                    if let Some(scalar) = state.get_param_value(key) {
-                        return Ok(Transformed::yes(expr::Expr::Literal(scalar.clone(), None)));
-                    }
-                    // Try positional parameter (key is a 1-based integer index).
-                    if let Ok(index) = key.parse::<usize>()
-                        && index > 0
-                        && let Some(scalar) = state.get_positional_param_value(index - 1)
-                    {
-                        return Ok(Transformed::yes(expr::Expr::Literal(scalar.clone(), None)));
-                    }
-                }
-                Ok(Transformed::no(e))
-            })
-            .map_err(|e| {
-                PlanError::invalid(format!("IDENTIFIER placeholder substitution failed: {e}"))
-            })?
-            .data;
+        let expr = state.bind_query_parameters(expr)?;
         let evaluator = LiteralEvaluator::new();
         // Any placeholder that was not substituted above (e.g. because it had no
         // matching parameter) will cause the evaluation to fail here, since the
