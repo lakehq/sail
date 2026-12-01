@@ -82,15 +82,18 @@ fn jaro_winkler_similarity(args: &[ArrayRef]) -> Result<ArrayRef> {
 }
 
 fn compute_jaro_winkler(left: &str, right: &str) -> f64 {
+    // Identical strings (including two empty strings) always score exactly 1.0. Check this first
+    // so equal values skip the quadratic matching loop.
+    if left == right {
+        return 1.0;
+    }
+
     // Spark compares UTF-16 code units (`String.charAt`), so a supplementary character counts as
     // two units. Do the same to match its results.
     let s1: Vec<u16> = left.encode_utf16().collect();
     let s2: Vec<u16> = right.encode_utf16().collect();
     let (len1, len2) = (s1.len(), s2.len());
 
-    if len1 == 0 && len2 == 0 {
-        return 1.0;
-    }
     if len1 == 0 || len2 == 0 {
         return 0.0;
     }
@@ -207,6 +210,9 @@ mod tests {
     fn test_identical_and_empty() {
         assert_close(compute_jaro_winkler("", ""), 1.0);
         assert_close(compute_jaro_winkler("abc", "abc"), 1.0);
+        assert_close(compute_jaro_winkler("\u{1F600}a", "\u{1F600}a"), 1.0);
+        let long = "abcdefghij".repeat(10_000);
+        assert_eq!(compute_jaro_winkler(&long, &long), 1.0);
         assert_close(compute_jaro_winkler("abc", ""), 0.0);
         assert_close(compute_jaro_winkler("", "abc"), 0.0);
     }
