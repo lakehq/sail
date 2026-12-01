@@ -912,7 +912,7 @@ mod tests {
 
     use crate::driver::job_scheduler::commit_tests::{
         CommitCalls, RecordingCommit, TASKS, TestError, abort, accept_job, commit, driver_options,
-        job_status, message, settle,
+        job_status, message, settle, strs,
     };
     use crate::driver::output::JobOutputOutcome;
     use crate::driver::{DriverActor, TaskStatus};
@@ -1034,10 +1034,6 @@ mod tests {
         fn status(&self) -> &'static str {
             job_status(&self.actor.job_scheduler, self.job_id)
         }
-    }
-
-    fn strs(payloads: &[String]) -> Vec<&str> {
-        payloads.iter().map(String::as_str).collect()
     }
 
     /// A worker sends a report again, with the same sequence, when it has not

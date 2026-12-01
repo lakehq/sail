@@ -24,47 +24,32 @@ use datafusion::parquet::file::properties::{DEFAULT_WRITE_BATCH_SIZE, WriterProp
 use datafusion::parquet::file::writer::SerializedFileWriter;
 use datafusion_datasource::write::SharedBuffer;
 use sail_common_datafusion::data_type::contains_dictionary;
+use sail_common_datafusion::error::panic_message;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
 use crate::formats::parquet::writer::resources::{ActiveFile, EncodeResources, Waiting};
-use crate::listing::commit::panic_message;
 use crate::listing::staging::{Publish, StagedUpload, upload_error};
 
 /// The size of the encoded data of a file that is kept in memory
 /// before the data is handed to the upload.
 const UPLOAD_THRESHOLD: usize = 1024 * 1024;
 
-/// The time for which a task encodes or copies data before it lets the other
-/// tasks of the runtime run, since the jobs run on the threads of the runtime.
-/// Arrow 60.2, 24 threads, 48 files of 16 columns: a query of a second session
-/// took 34 to 37 ms at the 99th percentile with 2 ms, 69 to 91 ms with 10 ms,
-/// and 94 to 154 ms with 20 ms.
+/// CPU time budget before a column-encode or batch-coalesce task yields to the
+/// Tokio worker so concurrent queries and network I/O on the shared runtime run promptly.
 const TIME_SLICE: Duration = Duration::from_millis(2);
 
-/// The size of the values of the largest column of a row group at which
-/// the row group ends when the options of the write do not limit the size
-/// of a row group.
-///
-/// The values of a column of a row group are encoded by one thread at
-/// a time, so a file whose rows are mostly in one column is encoded by as
-/// many threads as it has row groups that are not complete. The limit is on
-/// the largest column and not on the row group, since a row group with fewer
-/// rows costs a table with many columns. This is also the size at which Spark
-/// ends a row group.
+/// Default uncompressed byte limit on the largest column of a row group, matching
+/// Spark's 128 MiB block size so single-column-heavy schemas overlap row groups
+/// across threads without forcing tiny row groups on wide tables.
 const COLUMN_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 
-/// The number of rows below which a batch is combined with the batches after it
-/// before its rows are encoded or kept for the jobs. A column writer takes at
-/// most [`DEFAULT_WRITE_BATCH_SIZE`] rows at a time, so larger batches are not
-/// combined.
+/// Row count below which incoming batches are coalesced before slicing or queuing,
+/// matching the [`DEFAULT_WRITE_BATCH_SIZE`] granularity of `ArrowColumnWriter`.
 const SMALL_BATCH_ROWS: usize = DEFAULT_WRITE_BATCH_SIZE;
 
-/// The number of small batches that are combined at a time. This is the square
-/// root of [`SMALL_BATCH_ROWS`]: batches of one row are combined to batches of
-/// this number of rows, and this number of those are combined to a batch that
-/// is no longer small. So a row is copied twice at most, and a file keeps
-/// less than twice this number of small batches.
+/// Two-level coalescing radix (`sqrt(SMALL_BATCH_ROWS)`), copying any small-batch
+/// row at most twice while retaining fewer than `2 * SMALL_BATCH_COUNT` batches.
 const SMALL_BATCH_COUNT: usize = 32;
 const _: () = assert!(SMALL_BATCH_COUNT * SMALL_BATCH_COUNT == SMALL_BATCH_ROWS);
 
@@ -73,32 +58,14 @@ const _: () = assert!(SMALL_BATCH_COUNT * SMALL_BATCH_COUNT == SMALL_BATCH_ROWS)
 /// from `ArrowColumnWriter::memory_size()`.
 const ZSTD_COMPRESSOR_BYTES: usize = 768 * 1024;
 
-/// Encodes a Parquet file.
+/// Encodes a Parquet file by slicing row groups into slabs and running one
+/// job per top-level column per slab on the Tokio runtime, chaining column
+/// writers across slabs and appending completed row groups in file order.
 ///
-/// The writer task divides its input into row groups, and it collects the rows
-/// of a row group in slabs. It starts one job for each top-level column
-/// of a slab. The job of a column continues with the column writers of the job
-/// of the same column for the slab before it, and the job of the last slab
-/// of a row group completes the column. The writer task does not wait for
-/// the jobs, so the jobs of several slabs and row groups run at the same time
-/// on the threads of the runtime. The row groups are added to the file
-/// in order as they are completed.
-///
-/// The file takes no memory from the memory pool itself. The writer task
-/// reserves [`Self::memory_size`] after each batch. When the memory pool does
-/// not have that memory, it calls [`Self::wait_for_jobs`], and [`Self::flush`]
-/// if that does not return enough.
-///
-/// A row group ends when it has the largest number of rows of a row group,
-/// or when its values have the largest size of a row group. This is the size
-/// of the values before they are encoded, which is known without waiting for
-/// the jobs, so the limit does not change how many columns are encoded at
-/// the same time.
-///
-/// Batches of few rows are combined before they are encoded. Each column
-/// writer then receives the same arrays in the same order as it does in [`ArrowWriter`] for the combined batches, so the file has the same
-/// content as the file that [`ArrowWriter`] writes for them, unless a row group
-/// ends at the limit on the size of its values or a batch is larger than a slab.
+/// The writer task tracks [`Self::memory_size`] in its `MemoryPool` reservation
+/// and drains queued jobs ([`Self::wait_for_jobs`]) or flushes open row groups
+/// ([`Self::flush`]) under pool or process memory pressure. Small incoming
+/// batches are coalesced beforehand so column writers receive full-sized arrays.
 pub(super) struct ColumnEncoder {
     writer: SerializedFileWriter<SharedBuffer>,
     /// The encoded data that has not been handed to the upload.

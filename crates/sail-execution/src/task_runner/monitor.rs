@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::any::Any;
 use std::sync::Arc;
 
 use datafusion::execution::SendableRecordBatchStream;
@@ -9,7 +8,7 @@ use fastrace::future::FutureExt;
 use futures::StreamExt;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::SpanAttribute;
-use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::error::{CommonErrorCause, panic_message};
 use sail_common_datafusion::extension::TaskCommitMessages;
 use sail_python_udf::error::PyErrExtractor;
 use tokio::sync::oneshot;
@@ -100,7 +99,10 @@ impl TaskMonitor {
             Ok(()) => None,
             Err(error) if error.is_cancelled() => None,
             Err(error) if error.is_panic() => {
-                let message = format!("task panicked: {}", Self::panic_message(error.into_panic()));
+                let message = format!(
+                    "task panicked: {}",
+                    panic_message(error.into_panic().as_ref())
+                );
                 Some(Self::status(
                     key,
                     TaskStatus::Failed,
@@ -153,16 +155,6 @@ impl TaskMonitor {
             *commit_messages = messages.end();
         }
         message
-    }
-
-    fn panic_message(payload: Box<dyn Any + Send>) -> String {
-        if let Some(message) = payload.downcast_ref::<&str>() {
-            (*message).to_string()
-        } else if let Some(message) = payload.downcast_ref::<String>() {
-            message.clone()
-        } else {
-            "unknown panic".to_string()
-        }
     }
 
     /// Waits for a cancellation signal and builds a canceled status message.
@@ -489,18 +481,5 @@ mod tests {
             task_status(TaskMonitor::with_commit_messages(status(), &messages))?;
         assert!(commit_messages.is_empty());
         Ok(())
-    }
-
-    #[test]
-    fn extracts_panic_messages() {
-        assert_eq!(
-            TaskMonitor::panic_message(Box::new("literal panic")),
-            "literal panic"
-        );
-        assert_eq!(
-            TaskMonitor::panic_message(Box::new("owned panic".to_string())),
-            "owned panic"
-        );
-        assert_eq!(TaskMonitor::panic_message(Box::new(42)), "unknown panic");
     }
 }

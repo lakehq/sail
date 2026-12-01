@@ -9,31 +9,18 @@ use datafusion::physical_plan::metrics::Time;
 use sail_common::process_memory::available_memory;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-/// The largest size of the input that the jobs of a row group receive at a time.
-///
-/// A job encodes the values of one column for a whole slab before its thread
-/// encodes another column, which is faster than encoding the columns batch
-/// by batch, and more so the more values of a column a slab has.
+/// Maximum uncompressed input bytes per row-group slab before dividing a batch.
 const SLAB_BYTES: usize = 64 * 1024 * 1024;
 
-/// The size of the input that the job of a column receives at a time, which
-/// gives the size of a slab for a file with fewer than 64 columns.
-/// Arrow 60.2, 24 threads, 48 files of 16 columns: the process used 8.0 GiB
-/// with this size and 9.1 GiB with slabs of 64 MiB.
+/// Target uncompressed input bytes per column in a slab, scaling slab size down
+/// for narrow schemas so queued slabs do not retain 64 MiB across few columns.
 const COLUMN_SLAB_BYTES: usize = 1024 * 1024;
 
-/// The number of jobs that encode at the same time for each thread of the runtime.
-/// Arrow 60.2, 24 threads, 48 files of 16 columns: with 64 jobs for each thread,
-/// a query of a second session took 1.0 to 1.3 s at the 99th percentile
-/// instead of 72 to 81 ms, and the process used 10.7 GiB instead of 8.0 GiB.
+/// Concurrent column-encode jobs permitted per worker thread on the Tokio runtime.
 const JOBS_PER_THREAD: usize = 1;
 
-/// The number of jobs that may wait for their turn to encode for each job
-/// that may encode at the same time. The files start no more jobs while
-/// this number of jobs is waiting, so the rows and the column writers
-/// of more jobs than that are not kept in memory.
-/// Arrow 60.2, 24 threads, 48 files of 16 columns: the process used 8.0 GiB
-/// with this limit and 9.6 GiB without it.
+/// Waiting column-encode jobs permitted per active job permit before files pause
+/// spawning more jobs, bounding buffered input slices and open column writers.
 const QUEUE_PER_JOB: usize = 1;
 
 /// The smallest row-group byte limit imposed under memory pressure, and the
@@ -54,7 +41,7 @@ const RECLAIM_CEILING_DIVISOR: u64 = 8;
 /// their jobs that wait for that, the size of the input of a job, and the
 /// process memory bounds.
 #[derive(Debug)]
-pub struct EncodeLimits {
+pub(super) struct EncodeLimits {
     /// The largest size of the input that the jobs of a row group receive at a time.
     slab_bytes: usize,
     /// The size of the input that the job of a column receives at a time.
@@ -123,7 +110,7 @@ fn runtime_threads() -> usize {
 
 impl EncodeLimits {
     /// Creates the limits of files whose jobs run on the runtime of the caller.
-    pub fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Self::with_slabs_and_memory(SLAB_BYTES, COLUMN_SLAB_BYTES, available_memory())
     }
 
@@ -170,7 +157,7 @@ impl EncodeLimits {
     /// The limits that all files of this process share. The number of jobs
     /// that encode at the same time follows from the number of worker threads
     /// of the runtime that calls this first.
-    pub fn of_process() -> Arc<Self> {
+    pub(super) fn of_process() -> Arc<Self> {
         Arc::clone(PROCESS_LIMITS.get_or_init(Self::new))
     }
 
@@ -201,7 +188,7 @@ impl EncodeLimits {
 }
 
 /// What the files of a writer task share for encoding.
-pub struct EncodeResources {
+pub(super) struct EncodeResources {
     limits: Arc<EncodeLimits>,
     pool: Arc<dyn MemoryPool>,
     reserved: AtomicUsize,
@@ -216,7 +203,7 @@ impl Drop for EncodeResources {
 
 impl EncodeResources {
     /// Creates the resources of a writer task.
-    pub fn new(
+    pub(super) fn new(
         limits: Arc<EncodeLimits>,
         pool: Arc<dyn MemoryPool>,
         elapsed_compute: Time,
@@ -281,12 +268,8 @@ impl EncodeResources {
         os_limit.min(pool_limit)
     }
 
-    /// Waits while the jobs of the process that wait for their turn to encode
-    /// are as many as the queue allows. A file calls this before it starts
-    /// jobs: more jobs would not be encoded sooner, and they would keep their
-    /// rows and the column writers of their row group in memory while they
-    /// wait. The jobs that are waited for need nothing but a thread, so they
-    /// have their turn whatever the file that waits does.
+    /// Waits until the number of waiting encode jobs across the process is below
+    /// the queue limit before starting new jobs.
     pub(super) async fn admit(&self) {
         loop {
             let turn = self.limits.turn.notified();
@@ -297,19 +280,12 @@ impl EncodeResources {
         }
     }
 
-    /// Counts a job as waiting for its turn to encode, from the time when
-    /// the job is created. A job that is created for a column without a job
-    /// waits for nothing but its turn, and a file must not start more jobs
-    /// before the job is counted, which the task of the job would do only
-    /// when a thread runs it.
+    /// Counts a newly created job as waiting immediately, before a worker thread polls it.
     pub(super) fn waiting(&self) -> Waiting {
         Waiting::new(&self.limits)
     }
 
-    /// Waits until a job may encode. The job may encode until the returned
-    /// value is dropped. A job must not wait for anything but its turn
-    /// on a thread while it has the value. The job is counted as waiting
-    /// from here on unless it has been counted since it was created.
+    /// Acquires a concurrent encode permit, counting the caller as waiting until acquired.
     pub(super) async fn job(&self, waiting: Option<Waiting>) -> Result<OwnedSemaphorePermit> {
         let _waiting = waiting.unwrap_or_else(|| self.waiting());
         Arc::clone(&self.limits.jobs)

@@ -68,7 +68,7 @@ pub(super) struct PartitionRouter {
 }
 
 impl PartitionRouter {
-    pub fn try_new(input_schema: &SchemaRef, partition_columns: &[String]) -> Result<Self> {
+    pub(super) fn try_new(input_schema: &SchemaRef, partition_columns: &[String]) -> Result<Self> {
         let column_indices = partition_columns
             .iter()
             .map(|name| {
@@ -103,7 +103,7 @@ impl PartitionRouter {
     }
 
     /// The schema of the files, which is the input schema without the partition columns.
-    pub fn file_schema(&self) -> &SchemaRef {
+    pub(super) fn file_schema(&self) -> &SchemaRef {
         &self.file_schema
     }
 
@@ -111,7 +111,7 @@ impl PartitionRouter {
     ///
     /// Values that differ and that have the same name in the directories
     /// are returned separately with the same key.
-    pub fn split(&mut self, batch: &RecordBatch) -> Result<Vec<KeyRows>> {
+    pub(super) fn split(&mut self, batch: &RecordBatch) -> Result<Vec<KeyRows>> {
         let keys = batch.project(&self.column_indices)?;
         let one_key = |router: &Self| {
             let key = router.keys(&keys.slice(0, 1))?.pop();
@@ -451,7 +451,7 @@ pub(super) struct PartitionedWriter {
 }
 
 impl PartitionedWriter {
-    pub fn new(
+    pub(super) fn new(
         router: PartitionRouter,
         table_path: Path,
         max_open_files: usize,
@@ -477,7 +477,7 @@ impl PartitionedWriter {
         }
     }
 
-    pub async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
+    pub(super) async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
         let (parts, data) = {
             let _timer = factory.elapsed_compute().timer();
             (self.router.split(batch)?, self.router.file_columns(batch)?)
@@ -566,7 +566,7 @@ impl PartitionedWriter {
 
     /// Waits for the jobs of the files of the open directories and for
     /// the files that are being completed, which ends no row group early.
-    pub async fn wait_for_jobs(&mut self) -> Result<()> {
+    pub(super) async fn wait_for_jobs(&mut self) -> Result<()> {
         for writer in self.open.values_mut() {
             writer.wait_for_jobs().await?;
         }
@@ -576,7 +576,7 @@ impl PartitionedWriter {
     /// Adds the rows of the files of the open directories to the files as row
     /// groups, and waits for the files that are being completed, so that
     /// no file keeps rows or row groups in memory.
-    pub async fn flush(&mut self) -> Result<()> {
+    pub(super) async fn flush(&mut self) -> Result<()> {
         for writer in self.open.values_mut() {
             writer.flush().await?;
         }
@@ -584,7 +584,7 @@ impl PartitionedWriter {
     }
 
     /// The flushable row-group memory of the files in the open directories.
-    pub fn flushable_size(&self) -> usize {
+    pub(super) fn flushable_size(&self) -> usize {
         self.open
             .values()
             .map(|writer| writer.flushable_size())
@@ -593,7 +593,7 @@ impl PartitionedWriter {
 
     /// The memory of the files in the open directories and of the files
     /// that are being completed.
-    pub fn memory_size(&self) -> usize {
+    pub(super) fn memory_size(&self) -> usize {
         let open: usize = self.open.values().map(|writer| writer.memory_size()).sum();
         let closing: usize = self.closing.iter().map(|file| file.memory_size()).sum();
         open + closing
@@ -601,7 +601,7 @@ impl PartitionedWriter {
 
     /// Completes the files of the open directories, and writes the rows that were
     /// sorted. The reservation follows the memory of the files while these rows are written.
-    pub async fn close(
+    pub(super) async fn close(
         &mut self,
         factory: &FileFactory,
         reservation: &MemoryReservation,

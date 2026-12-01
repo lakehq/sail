@@ -337,6 +337,11 @@ mod tests {
 
     use super::{DynamicObjectStoreRegistry, ObjectStoreKey, is_aliyun_oss_url};
 
+    fn test_registry() -> DynamicObjectStoreRegistry {
+        let handle = Handle::current();
+        DynamicObjectStoreRegistry::new(RuntimeHandle::new(handle.clone(), handle))
+    }
+
     #[test]
     fn object_store_key_separates_session_fingerprints() {
         let url = Url::parse("s3://bucket/table/path").unwrap();
@@ -351,9 +356,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_prefers_registered_session_store() {
-        let handle = Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        let registry = DynamicObjectStoreRegistry::new(runtime);
+        let registry = test_registry();
         let url = Url::parse("file:///tmp/sail-object-store-session-test").unwrap();
         let store_a: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let store_b: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -380,9 +383,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_has_multipart_interface_of_created_stores() {
-        let handle = Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        let registry = DynamicObjectStoreRegistry::new(runtime);
+        let registry = test_registry();
         let multipart = |url: &str| {
             registry
                 .multipart_store(&Url::parse(url).unwrap())
@@ -407,9 +408,7 @@ mod tests {
 
     #[tokio::test]
     async fn multipart_interface_writes_to_the_object_store_of_the_registry() {
-        let handle = Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        let registry = DynamicObjectStoreRegistry::new(runtime);
+        let registry = test_registry();
         let url = Url::parse("memory:///").unwrap();
         let store = registry.get_store(&url).unwrap();
         let multipart = registry.multipart_store(&url).unwrap().unwrap();

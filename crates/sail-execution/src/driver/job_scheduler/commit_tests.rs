@@ -362,7 +362,7 @@ impl Job {
     }
 }
 
-fn strs(payloads: &[String]) -> Vec<&str> {
+pub(crate) fn strs(payloads: &[String]) -> Vec<&str> {
     payloads.iter().map(String::as_str).collect()
 }
 

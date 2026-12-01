@@ -19,7 +19,7 @@ use uuid::Uuid;
 /// The name does not depend on the attempt of the writer task. Only the files
 /// of one attempt of each writer partition are ever published, so a write
 /// produces the same names whether or not its tasks were attempted again.
-pub fn part_file_name(
+pub(crate) fn part_file_name(
     partition: usize,
     write_id: &Uuid,
     counter: u32,

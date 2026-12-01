@@ -311,11 +311,9 @@ impl JobScheduler {
             &event_reporter,
             &session_id,
         ));
-        // A job with a commit produces its output only when every task of the
-        // job has succeeded. While the job runs, a failed upstream task can
-        // close its stream without an error for a downstream task, whose
-        // partial output would otherwise keep the job from attempting its
-        // tasks again.
+        // A job with a commit produces a single postcondition output batch that
+        // is valid only once every task region has succeeded, whereas non-commit
+        // queries stream output incrementally while running.
         if job.commits.commit.is_none() {
             actions.extend(Self::extend_job_output(job_id, job));
         }

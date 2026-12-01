@@ -2,13 +2,13 @@
 
 mod encoder;
 pub mod exec;
-pub mod file;
+mod file;
 mod list_view;
-pub(super) mod partition;
-pub mod resources;
+mod partition;
+mod resources;
 mod schema;
 mod sorting;
-pub mod task;
+mod task;
 
 #[cfg(test)]
 mod tests;

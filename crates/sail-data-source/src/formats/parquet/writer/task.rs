@@ -17,6 +17,7 @@ use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
 use futures::{FutureExt, Stream, StreamExt};
 use object_store::path::Path;
 use sail_common_datafusion::data_type::contains_dictionary;
+use sail_common_datafusion::error::panic_message;
 use sail_common_datafusion::extension::{TaskCommitMessageRefusal, TaskCommitMessages};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -31,54 +32,54 @@ use crate::formats::parquet::writer::resources::{
 };
 use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
 use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
-use crate::listing::commit::{commit_messages, panic_message, writer_output_batch};
+use crate::listing::commit::{commit_messages, writer_output_batch};
 use crate::listing::part_file::part_file_name;
 use crate::listing::staging::{Publisher, StagedFile};
 
 /// The description of the work of one Parquet writer task.
-pub struct ParquetWriteTask {
+pub(super) struct ParquetWriteTask {
     /// Uploads the files of the task to the object store of the table.
-    pub publisher: Publisher,
+    pub(super) publisher: Publisher,
     /// The root directory of the table.
-    pub table_path: Path,
-    pub write_id: Uuid,
+    pub(super) table_path: Path,
+    pub(super) write_id: Uuid,
     /// The index of the writer partition of the task.
-    pub partition: usize,
+    pub(super) partition: usize,
     /// The number of writer partitions of the write.
-    pub partitions: usize,
+    pub(super) partitions: usize,
     /// The file name suffix such as `.zstd.parquet`.
-    pub file_suffix: String,
+    pub(super) file_suffix: String,
     /// The columns whose values determine the directory of each row.
     /// These columns are not written to the files.
-    pub partition_columns: Vec<String>,
-    pub options: TableParquetOptions,
+    pub(super) partition_columns: Vec<String>,
+    pub(super) options: TableParquetOptions,
     /// The ordering that the input is required to have.
-    pub ordering: Option<LexOrdering>,
+    pub(super) ordering: Option<LexOrdering>,
     /// Whether the ordering of the input is recorded in the file metadata.
-    pub write_sorting_columns: bool,
+    pub(super) write_sorting_columns: bool,
     /// The size in bytes of the parts in which each file is uploaded.
-    pub buffer_size: usize,
+    pub(super) part_size: usize,
     /// The maximum number of rows in each file, or zero when there is no limit.
     /// The task continues with a new file when a file has this number of rows.
-    pub max_records_per_file: u64,
+    pub(super) max_records_per_file: u64,
     /// The size in bytes at which the task continues with a new file,
     /// or zero when there is no limit. The size is checked when a row group
     /// has all its rows, so a file can be larger than this.
-    pub max_file_size: u64,
+    pub(super) max_file_size: u64,
     /// The number of partition directories that the task writes to at the same
     /// time when the data has partition columns. The rows of the other directories
     /// are sorted and written when the input has ended.
-    pub max_open_files: usize,
+    pub(super) max_open_files: usize,
     /// The context of the task, which has the memory pool and the temporary files
     /// for the rows that are sorted.
-    pub context: Arc<TaskContext>,
+    pub(super) context: Arc<TaskContext>,
     /// The memory that the files of the task share with the other files
     /// of the process for the rows that are not encoded.
-    pub limits: Arc<EncodeLimits>,
+    pub(super) limits: Arc<EncodeLimits>,
 }
 
 /// The metrics of one Parquet writer task.
-pub struct ParquetWriteMetrics {
+pub(super) struct ParquetWriteMetrics {
     rows_written: Count,
     bytes_written: Count,
     files_written: Count,
@@ -88,7 +89,7 @@ pub struct ParquetWriteMetrics {
 }
 
 impl ParquetWriteMetrics {
-    pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+    pub(super) fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         Self {
             rows_written: MetricBuilder::new(metrics).counter("rows_written", partition),
             bytes_written: MetricBuilder::new(metrics).counter("bytes_written", partition),
@@ -289,7 +290,7 @@ pub(super) struct FileFactory {
     schema: SchemaRef,
     props: WriterProperties,
     skip_arrow_metadata: bool,
-    buffer_size: usize,
+    part_size: usize,
     max_records_per_file: u64,
     max_file_size: u64,
     resources: Arc<EncodeResources>,
@@ -322,7 +323,7 @@ impl FileFactory {
             schema,
             props: builder.build(),
             skip_arrow_metadata,
-            buffer_size: task.buffer_size,
+            part_size: task.part_size,
             max_records_per_file: task.max_records_per_file,
             max_file_size: task.max_file_size,
             resources,
@@ -343,7 +344,7 @@ impl FileFactory {
             &files.table_path,
             &files.write_id,
             location.clone(),
-            self.buffer_size,
+            self.part_size,
             MAX_UPLOAD_CONCURRENCY,
         );
         ParquetFileWriter::try_new(
@@ -352,7 +353,7 @@ impl FileFactory {
             Arc::clone(&self.schema),
             self.props.clone(),
             self.skip_arrow_metadata,
-            self.buffer_size,
+            self.part_size,
             Arc::clone(&self.resources),
         )
     }
@@ -363,7 +364,7 @@ impl FileFactory {
     }
 
     /// The time that the task has spent on encoding.
-    pub fn elapsed_compute(&self) -> &Time {
+    pub(super) fn elapsed_compute(&self) -> &Time {
         self.resources.elapsed_compute()
     }
 }
@@ -407,12 +408,12 @@ impl ClosingFile {
     }
 
     /// The memory that the task counts for the file until the file is staged.
-    pub fn memory_size(&self) -> usize {
+    pub(super) fn memory_size(&self) -> usize {
         self.memory_size
     }
 
     /// Waits until the file is staged.
-    pub async fn wait(self) -> Result<()> {
+    pub(super) async fn wait(self) -> Result<()> {
         self.task
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -420,12 +421,12 @@ impl ClosingFile {
 }
 
 impl DirectoryWriter {
-    pub fn new(directory: Path) -> Self {
+    pub(super) fn new(directory: Path) -> Self {
         Self::starting_at(directory, 0)
     }
 
     /// Returns the writer whose first file has the given number in its name.
-    pub fn starting_at(directory: Path, counter: u32) -> Self {
+    pub(super) fn starting_at(directory: Path, counter: u32) -> Self {
         Self {
             directory,
             writer: None,
@@ -435,7 +436,7 @@ impl DirectoryWriter {
     }
 
     /// The number in the name of the next file.
-    pub fn next_counter(&self) -> u32 {
+    pub(super) fn next_counter(&self) -> u32 {
         self.next_counter
     }
 
@@ -452,7 +453,7 @@ impl DirectoryWriter {
 
     /// Writes rows to the files of the directory. The rows have the data types
     /// of the files, or the values of dictionaries in place of the dictionaries.
-    pub async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
+    pub(super) async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
         let mut batch = batch.clone();
         loop {
             let writer = self.open(factory)?;
@@ -498,18 +499,18 @@ impl DirectoryWriter {
         self.next_counter > 0
     }
 
-    pub fn flushable_size(&self) -> usize {
+    pub(super) fn flushable_size(&self) -> usize {
         self.writer.as_ref().map_or(0, |x| x.flushable_size())
     }
 
-    pub fn memory_size(&self) -> usize {
+    pub(super) fn memory_size(&self) -> usize {
         self.writer.as_ref().map_or(0, |x| x.memory_size())
             + self.closing.as_ref().map_or(0, |x| x.memory_size)
     }
 
     /// Waits for the jobs of the open file and for the file that is being
     /// completed, which ends no row group early.
-    pub async fn wait_for_jobs(&mut self) -> Result<()> {
+    pub(super) async fn wait_for_jobs(&mut self) -> Result<()> {
         self.wait_for_closing().await?;
         if let Some(writer) = &mut self.writer {
             writer.wait_for_jobs().await?;
@@ -520,7 +521,7 @@ impl DirectoryWriter {
     /// Adds the rows of the open file to the file as row groups, and waits for
     /// the file that is being completed, so that no file of the directory
     /// keeps rows or row groups in memory.
-    pub async fn flush(&mut self) -> Result<()> {
+    pub(super) async fn flush(&mut self) -> Result<()> {
         self.wait_for_closing().await?;
         if let Some(writer) = &mut self.writer {
             writer.flush().await?;
@@ -536,7 +537,7 @@ impl DirectoryWriter {
         Ok(())
     }
 
-    pub async fn close(&mut self, factory: &FileFactory) -> Result<()> {
+    pub(super) async fn close(&mut self, factory: &FileFactory) -> Result<()> {
         self.wait_for_closing().await?;
         if let Some(writer) = self.writer.take() {
             factory.files.close(*writer).await?;
@@ -546,7 +547,7 @@ impl DirectoryWriter {
 
     /// Starts to complete the files of the directory, and returns the files
     /// that are being completed. More rows for the directory go to a new file.
-    pub fn start_close(&mut self, factory: &FileFactory) -> Vec<ClosingFile> {
+    pub(super) fn start_close(&mut self, factory: &FileFactory) -> Vec<ClosingFile> {
         let closing = self.closing.take();
         let writer = self.writer.take();
         let writer = writer.map(|writer| ClosingFile::start(factory, *writer));
@@ -647,7 +648,7 @@ pub(super) fn try_reserve(
 /// staged.
 ///
 /// A panic of the task or of its input is returned as an error.
-pub fn write_partition(
+pub(super) fn write_partition(
     task: ParquetWriteTask,
     input: SendableRecordBatchStream,
     reservation: MemoryReservation,

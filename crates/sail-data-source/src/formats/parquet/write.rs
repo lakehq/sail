@@ -43,7 +43,7 @@ impl WriteFormat for ParquetWriteFormat {
             .clone()
             .into_table_options()
             .map_err(DataFusionError::from)?;
-        let file_suffix = file_suffix(&options);
+        let file_suffix = file_suffix(&options).to_string();
         let ListingSinkInput {
             input,
             sink,
@@ -157,17 +157,16 @@ fn sorted_input_ordering(input: &Arc<dyn ExecutionPlan>) -> Option<LexOrdering> 
 ///
 /// The codecs have the file extensions that Spark writes, which are the extensions of
 /// `org.apache.parquet.hadoop.metadata.CompressionCodecName` in parquet-java.
-fn file_suffix(options: &TableParquetOptions) -> String {
-    let codec = match options.global.compression {
-        None | Some(DFParquetCompression::Uncompressed) => return ".parquet".to_string(),
-        Some(DFParquetCompression::Snappy) => "snappy",
-        Some(DFParquetCompression::Gzip(_)) => "gz",
-        Some(DFParquetCompression::Brotli(_)) => "br",
-        Some(DFParquetCompression::Lz4) => "lz4hadoop",
-        Some(DFParquetCompression::Zstd(_)) => "zstd",
-        Some(DFParquetCompression::Lz4Raw) => "lz4raw",
-    };
-    format!(".{codec}.parquet")
+fn file_suffix(options: &TableParquetOptions) -> &'static str {
+    match options.global.compression {
+        None | Some(DFParquetCompression::Uncompressed) => ".parquet",
+        Some(DFParquetCompression::Snappy) => ".snappy.parquet",
+        Some(DFParquetCompression::Gzip(_)) => ".gz.parquet",
+        Some(DFParquetCompression::Brotli(_)) => ".br.parquet",
+        Some(DFParquetCompression::Lz4) => ".lz4hadoop.parquet",
+        Some(DFParquetCompression::Zstd(_)) => ".zstd.parquet",
+        Some(DFParquetCompression::Lz4Raw) => ".lz4raw.parquet",
+    }
 }
 
 #[cfg(test)]

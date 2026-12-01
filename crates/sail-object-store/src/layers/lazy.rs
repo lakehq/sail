@@ -207,6 +207,7 @@ where
 }
 
 #[async_trait::async_trait]
+#[warn(clippy::missing_trait_methods)]
 impl<S, F, Fut> MultipartStore for LazyObjectStore<S, F>
 where
     S: MultipartStore,

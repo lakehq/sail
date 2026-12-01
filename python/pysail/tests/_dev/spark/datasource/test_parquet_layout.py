@@ -503,6 +503,7 @@ def test_parquet_empty_partitioned_write(spark, tmp_path):
 @pytest.mark.parametrize(
     ("compression", "suffix", "codec"),
     [
+        ("uncompressed", ".parquet", "UNCOMPRESSED"),
         ("zstd", ".zstd.parquet", "ZSTD"),
         ("gzip", ".gz.parquet", "GZIP"),
         ("snappy", ".snappy.parquet", "SNAPPY"),
@@ -519,17 +520,10 @@ def test_parquet_write_compression_in_file_name(spark, tmp_path, compression, su
     spark.range(0, 10, 1, 1).write.option("compression", compression).parquet(str(path))
     (file,) = data_files(path)
     assert _PART_FILE_RE.match(file.name) is not None
-    assert file.name.endswith(f"-c000{suffix}")
+    assert re.fullmatch(rf"part-00000-{_UUID}-c000{re.escape(suffix)}", file.name) is not None
     if codec is not None:
         assert pq.ParquetFile(path / file).metadata.row_group(0).column(0).compression == codec
     assert sorted(r.id for r in spark.read.parquet(str(path)).collect()) == list(range(10))
-
-
-def test_parquet_write_uncompressed_file_name(spark, tmp_path):
-    path = tmp_path / "uncompressed"
-    spark.range(0, 10, 1, 1).write.option("compression", "uncompressed").parquet(str(path))
-    (file,) = data_files(path)
-    assert re.fullmatch(rf"part-00000-{_UUID}-c000\.parquet", file.name) is not None
 
 
 def test_parquet_sorted_write_reads_back_in_file_name_order(spark, tmp_path):

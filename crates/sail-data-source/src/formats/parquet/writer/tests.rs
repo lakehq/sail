@@ -70,6 +70,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use sail_common_datafusion::data_type::{
     contains_dictionary, map_dictionaries, without_dictionaries,
 };
+use sail_common_datafusion::error::panic_message;
 use sail_common_datafusion::extension::{TaskCommitMessages, task_context_with_extension};
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
@@ -107,7 +108,7 @@ fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask 
         options: TableParquetOptions::default(),
         ordering: None,
         write_sorting_columns: false,
-        buffer_size: 10 * 1024 * 1024,
+        part_size: 10 * 1024 * 1024,
         max_records_per_file: 0,
         max_file_size: 0,
         max_open_files: 100,
@@ -177,19 +178,22 @@ async fn run_task_with_pool(
         .with_memory_pool(Arc::clone(pool))
         .build_arc()?;
     task.context = Arc::new(TaskContext::default().with_runtime(runtime));
-    let reservation = MemoryConsumer::new("test").register(pool);
-    let metrics = ExecutionPlanMetricsSet::new();
-    let partition = task.partition;
+    run_task_and_metrics(task, schema, batches, pool)
+        .await
+        .map(|(files, _)| files)
+}
+
+async fn run_task_and_metrics(
+    task: ParquetWriteTask,
+    schema: &SchemaRef,
+    batches: Vec<RecordBatch>,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(Vec<StagedFile>, ExecutionPlanMetricsSet)> {
     let publisher = task.publisher.clone();
-    let files = read_files(task_stream(
-        task,
-        test_stream(schema, batches),
-        reservation,
-        ParquetWriteMetrics::new(&metrics, partition),
-    ))
-    .await?;
+    let (stream, metrics) = task_stream_with_pool(task, test_stream(schema, batches), pool);
+    let files = read_files(stream).await?;
     publish_files(&publisher, &files).await?;
-    Ok(files)
+    Ok((files, metrics))
 }
 
 /// Publishes the staged files of a writer task, as the commit of the write does.
@@ -208,18 +212,35 @@ fn file_writer(
     schema: SchemaRef,
     props: WriterProperties,
     skip_arrow_metadata: bool,
-    buffer_size: usize,
+    part_size: usize,
     resources: Arc<EncodeResources>,
 ) -> Result<ParquetFileWriter> {
-    let upload = StagedUpload::direct(store, location.clone(), buffer_size);
+    let upload = StagedUpload::direct(store, location.clone(), part_size);
     ParquetFileWriter::try_new(
         upload,
         location,
         schema,
         props,
         skip_arrow_metadata,
-        buffer_size,
+        part_size,
         resources,
+    )
+}
+
+fn default_file_writer(
+    store: Arc<dyn ObjectStore>,
+    schema: SchemaRef,
+    props: WriterProperties,
+    limits: Arc<EncodeLimits>,
+) -> Result<ParquetFileWriter> {
+    file_writer(
+        store,
+        Path::from("file.parquet"),
+        schema,
+        props,
+        false,
+        10 * 1024 * 1024,
+        test_resources(limits),
     )
 }
 
@@ -231,18 +252,7 @@ async fn run_task_for_metric(
     metric: &str,
 ) -> Result<usize> {
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-    let reservation = MemoryConsumer::new("test").register(&pool);
-    let metrics = ExecutionPlanMetricsSet::new();
-    let partition = task.partition;
-    let publisher = task.publisher.clone();
-    let files = read_files(task_stream(
-        task,
-        test_stream(schema, batches),
-        reservation,
-        ParquetWriteMetrics::new(&metrics, partition),
-    ))
-    .await?;
-    publish_files(&publisher, &files).await?;
+    let (_, metrics) = run_task_and_metrics(task, schema, batches, &pool).await?;
     metrics
         .clone_inner()
         .sum_by_name(metric)
@@ -282,6 +292,28 @@ fn task_stream(
         stream: write_partition(task, input, reservation, metrics).boxed(),
         messages,
     }
+}
+
+fn task_stream_with_pool(
+    task: ParquetWriteTask,
+    input: SendableRecordBatchStream,
+    pool: &Arc<dyn MemoryPool>,
+) -> (TaskStream, ExecutionPlanMetricsSet) {
+    let metrics = ExecutionPlanMetricsSet::new();
+    let partition = task.partition;
+    let stream = task_stream(
+        task,
+        input,
+        MemoryConsumer::new("test").register(pool),
+        ParquetWriteMetrics::new(&metrics, partition),
+    );
+    (stream, metrics)
+}
+
+fn alive_tasks() -> usize {
+    tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
 }
 
 /// The staged files of the commit messages that a writer task has given.
@@ -392,7 +424,7 @@ async fn test_upload_larger_than_buffer() -> Result<()> {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let schema = int_schema();
     let mut task = test_task(Arc::clone(&store), 0);
-    task.buffer_size = 1024;
+    task.part_size = 1024;
     task.options.global.compression = Some(DFParquetCompression::Uncompressed);
     let batches = vec![
         int_batch(&schema, 0..5000)?,
@@ -617,14 +649,8 @@ async fn test_failed_input_leaves_no_file() -> Result<()> {
         ]),
     ));
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-    let metrics = ExecutionPlanMetricsSet::new();
-    let result = read_files(task_stream(
-        test_task(Arc::clone(&store), 0),
-        input,
-        MemoryConsumer::new("test").register(&pool),
-        ParquetWriteMetrics::new(&metrics, 0),
-    ))
-    .await;
+    let (stream, _) = task_stream_with_pool(test_task(Arc::clone(&store), 0), input, &pool);
+    let result = read_files(stream).await;
     assert!(matches!(result, Err(e) if e.to_string().contains("input failure")));
     assert_eq!(list_files(store.as_ref()).await?, vec![]);
     assert_eq!(pool.reserved(), 0);
@@ -782,9 +808,7 @@ async fn test_tasks_that_share_a_small_memory_pool_write_their_files() -> Result
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_canceled_task_returns_its_memory_to_the_memory_pool() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     let schema = int_schema();
     let store = FaultStore::new();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
@@ -799,13 +823,7 @@ async fn test_canceled_task_returns_its_memory_to_the_memory_pool() -> Result<()
     // The input does not end, so the task waits for more data with the rows
     // of a row group that is not in the file.
     let input = task_input(&schema, large_batches(&schema, 5)?, false);
-    let metrics = ExecutionPlanMetricsSet::new();
-    let mut stream = Box::pin(task_stream(
-        task,
-        input,
-        MemoryConsumer::new("test").register(&pool),
-        ParquetWriteMetrics::new(&metrics, 0),
-    ));
+    let mut stream = Box::pin(task_stream_with_pool(task, input, &pool).0);
     let waiting = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next());
     assert!(waiting.await.is_err());
     assert!(pool.reserved() >= 5 * 20_000 * 8, "{}", pool.reserved());
@@ -821,17 +839,13 @@ async fn test_metrics() -> Result<()> {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let schema = int_schema();
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-    let metrics = ExecutionPlanMetricsSet::new();
-    let task = test_task(Arc::clone(&store), 0);
-    let publisher = task.publisher.clone();
-    let staged = read_files(task_stream(
-        task,
-        test_stream(&schema, vec![int_batch(&schema, 0..3)?]),
-        MemoryConsumer::new("test").register(&pool),
-        ParquetWriteMetrics::new(&metrics, 0),
-    ))
+    let (_, metrics) = run_task_and_metrics(
+        test_task(Arc::clone(&store), 0),
+        &schema,
+        vec![int_batch(&schema, 0..3)?],
+        &pool,
+    )
     .await?;
-    publish_files(&publisher, &staged).await?;
     let files = list_files(store.as_ref()).await?;
     let metrics = metrics.clone_inner();
     let value = |name: &str| {
@@ -1241,17 +1255,6 @@ fn reference_file(
     )?;
     writer.write(batch)?;
     writer.into_inner()
-}
-
-/// The message of a panic.
-fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
-    match panic.downcast::<String>() {
-        Ok(message) => *message,
-        Err(panic) => match panic.downcast::<&str>() {
-            Ok(message) => message.to_string(),
-            Err(_) => "unknown panic".to_string(),
-        },
-    }
 }
 
 #[tokio::test]
@@ -2787,9 +2790,7 @@ fn sorted_key_batches() -> Result<Vec<RecordBatch>> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_partition_sort_panic_fails_the_task() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     let batches = sorted_key_batches()?;
     let schema = batches[0].schema();
     // The sort panics when it asks for memory after the task has read its input,
@@ -2822,9 +2823,7 @@ async fn test_partition_sort_panic_fails_the_task() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_partition_sort_error_fails_the_task() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     let batches = sorted_key_batches()?;
     let schema = batches[0].schema();
     let size: usize = batches.iter().map(|x| x.get_array_memory_size()).sum();
@@ -2858,9 +2857,7 @@ async fn test_partition_sort_error_fails_the_task() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_partition_input_error_with_sorted_keys_leaves_no_file() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     let batches = sorted_key_batches()?;
     let schema = batches[0].schema();
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
@@ -2884,9 +2881,7 @@ async fn test_partition_input_error_with_sorted_keys_leaves_no_file() -> Result<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_partition_canceled_task_with_sorted_keys_leaves_no_file() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     let batches = sorted_key_batches()?;
     let schema = batches[0].schema();
 
@@ -2936,9 +2931,7 @@ async fn test_partition_canceled_task_with_sorted_keys_leaves_no_file() -> Resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_partition_failed_file_fails_the_task() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     // The file of one directory fails when it is completed, which happens while
     // the task writes to other directories. The directory is one that is open
     // while the input is read, one whose rows are sorted, or one of a clustered input.
@@ -2978,6 +2971,71 @@ async fn test_partition_failed_file_fails_the_task() -> Result<()> {
     Ok(())
 }
 
+struct WriteExecBuilder {
+    input: Arc<dyn ExecutionPlan>,
+    partition_columns: Vec<String>,
+    options: TableParquetOptions,
+    file_suffix: &'static str,
+    ordering: Option<LexOrdering>,
+    write_sorting_columns: bool,
+    max_open_files: NonZeroUsize,
+}
+
+impl WriteExecBuilder {
+    fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+        Self {
+            input,
+            partition_columns: vec![],
+            options: TableParquetOptions::default(),
+            file_suffix: ".parquet",
+            ordering: None,
+            write_sorting_columns: false,
+            max_open_files: NonZeroUsize::MIN,
+        }
+    }
+
+    fn partition_columns(mut self, columns: &[&str]) -> Self {
+        self.partition_columns = columns.iter().map(|c| (*c).to_string()).collect();
+        self
+    }
+
+    fn options(mut self, options: TableParquetOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    fn file_suffix(mut self, suffix: &'static str) -> Self {
+        self.file_suffix = suffix;
+        self
+    }
+
+    fn ordering(mut self, ordering: Option<LexOrdering>, write_sorting_columns: bool) -> Self {
+        self.ordering = ordering;
+        self.write_sorting_columns = write_sorting_columns;
+        self
+    }
+
+    fn max_open_files(mut self, max_open_files: NonZeroUsize) -> Self {
+        self.max_open_files = max_open_files;
+        self
+    }
+
+    fn build(self) -> Result<ParquetWriteExec> {
+        ParquetWriteExec::try_new(
+            self.input,
+            ObjectStoreUrl::parse("memory://")?,
+            Path::from("table"),
+            WRITE_ID,
+            self.partition_columns,
+            self.options,
+            self.file_suffix.to_string(),
+            self.ordering,
+            self.write_sorting_columns,
+            self.max_open_files,
+        )
+    }
+}
+
 /// Returns the plan that writes the input with the partition column `p`,
 /// with its rows distributed by the column unless the partitions of the input are kept.
 fn partitioned_write_plan(
@@ -2992,18 +3050,11 @@ fn partitioned_write_plan(
             vec![Arc::new(Column::new("p", input.schema().index_of("p")?))];
         Arc::new(KeyDistributionExec::new(input, keys, target_partitions))
     };
-    let writer = ParquetWriteExec::try_new(
-        input,
-        ObjectStoreUrl::parse("memory://")?,
-        Path::from("table"),
-        WRITE_ID,
-        vec!["p".to_string()],
-        TableParquetOptions::default(),
-        ".parquet".to_string(),
-        None,
-        false,
-        NonZeroUsize::new(100).ok_or_else(|| internal_datafusion_err!("zero"))?,
-    )?;
+    let max_open = NonZeroUsize::new(100).ok_or_else(|| internal_datafusion_err!("zero"))?;
+    let writer = WriteExecBuilder::new(input)
+        .partition_columns(&["p"])
+        .max_open_files(max_open)
+        .build()?;
     let mut config = ConfigOptions::default();
     config.execution.target_partitions = target_partitions;
     let plan = EnsureRequirements::new().optimize(commit_exec(Arc::new(writer))?, &config)?;
@@ -3309,18 +3360,10 @@ fn write_exec(
     write_sorting_columns: bool,
 ) -> Result<ParquetWriteExec> {
     let input = MemorySourceConfig::try_new_exec(partitions, Arc::clone(schema), None)?;
-    ParquetWriteExec::try_new(
-        input,
-        ObjectStoreUrl::parse("memory://")?,
-        Path::from("table"),
-        WRITE_ID,
-        vec![],
-        TableParquetOptions::default(),
-        ".zstd.parquet".to_string(),
-        ordering,
-        write_sorting_columns,
-        NonZeroUsize::MIN,
-    )
+    WriteExecBuilder::new(input)
+        .file_suffix(".zstd.parquet")
+        .ordering(ordering, write_sorting_columns)
+        .build()
 }
 
 fn commit_exec(writer: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
@@ -3332,14 +3375,8 @@ fn commit_exec(writer: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>>
     )))
 }
 
-/// The configuration of a plan that is executed in one process and attempted
-/// once, whose commit publishes the files of the write itself.
-fn commit_config() -> SessionConfig {
-    SessionConfig::new()
-}
-
 fn memory_context() -> Result<(SessionContext, Arc<dyn ObjectStore>)> {
-    let ctx = SessionContext::new_with_config(commit_config());
+    let ctx = SessionContext::new_with_config(SessionConfig::new());
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     ctx.register_object_store(
         ObjectStoreUrl::parse("memory://")?.as_ref(),
@@ -3449,7 +3486,7 @@ fn fault_context(
     use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 
     let store = FaultStore::new();
-    let mut config = commit_config();
+    let mut config = SessionConfig::new();
     if mode == Mode::Multipart {
         let multipart = Arc::clone(&store);
         config = config.with_extension(Arc::new(MultipartStoreProvider::new(move |_| {
@@ -3614,57 +3651,60 @@ impl datafusion::physical_plan::streaming::PartitionStream for TestInput {
     }
 }
 
+#[expect(deprecated)]
+fn two_stream_commit_plan(
+    schema: &SchemaRef,
+    second: Arc<dyn datafusion::physical_plan::streaming::PartitionStream>,
+    batch_size: usize,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+
+    let inputs: Vec<Arc<dyn PartitionStream>> = vec![
+        Arc::new(TestInput {
+            schema: Arc::clone(schema),
+            batch: int_batch(schema, 0..5)?,
+            ends: true,
+        }),
+        second,
+    ];
+    let input = StreamingTableExec::try_new(Arc::clone(schema), inputs, None, [], false, None)?;
+    let writer = WriteExecBuilder::new(Arc::new(input))
+        .file_suffix(".zstd.parquet")
+        .build()?;
+    let counts = CoalesceBatchesExec::new(
+        Arc::new(CoalescePartitionsExec::new(Arc::new(writer))),
+        batch_size,
+    );
+    Ok(Arc::new(FileWriteCommitExec::new(
+        Arc::new(counts),
+        ObjectStoreUrl::parse("memory://")?,
+        Path::from("table"),
+        WRITE_ID,
+    )))
+}
+
 /// The writer task that has ended has given its commit message to the commit
 /// of the write when the write is canceled, and its output waits in the input
 /// of the commit, as it does in the input that reads it from other workers,
 /// which collects the outputs into larger batches. The commit removes the files
 /// of the message, and the writer tasks that are running are stopped.
 #[tokio::test]
-#[expect(deprecated)]
 async fn test_canceled_write_removes_the_files_of_all_writer_tasks() -> Result<()> {
-    use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
-    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-
     for mode in Mode::ALL {
         let (ctx, store) = fault_context(mode, RuntimeEnvBuilder::new())?;
         let schema = int_schema();
         // The first writer task ends, and the second one waits for its input.
-        let inputs: Vec<Arc<dyn PartitionStream>> = vec![
-            Arc::new(TestInput {
-                schema: Arc::clone(&schema),
-                batch: int_batch(&schema, 0..5)?,
-                ends: true,
-            }),
-            Arc::new(TestInput {
-                schema: Arc::clone(&schema),
-                batch: int_batch(&schema, 5..12)?,
-                ends: false,
-            }),
-        ];
-        let input =
-            StreamingTableExec::try_new(Arc::clone(&schema), inputs, None, [], false, None)?;
-        let writer = ParquetWriteExec::try_new(
-            Arc::new(input),
-            ObjectStoreUrl::parse("memory://")?,
-            Path::from("table"),
-            WRITE_ID,
-            vec![],
-            TableParquetOptions::default(),
-            ".zstd.parquet".to_string(),
-            None,
-            false,
-            NonZeroUsize::MIN,
-        )?;
-        let counts = CoalesceBatchesExec::new(
-            Arc::new(CoalescePartitionsExec::new(Arc::new(writer))),
+        let second = Arc::new(TestInput {
+            schema: Arc::clone(&schema),
+            batch: int_batch(&schema, 5..12)?,
+            ends: false,
+        });
+        let plan = two_stream_commit_plan(
+            &schema,
+            second,
             ctx.task_ctx().session_config().batch_size(),
-        );
-        let plan = Arc::new(FileWriteCommitExec::new(
-            Arc::new(counts),
-            ObjectStoreUrl::parse("memory://")?,
-            Path::from("table"),
-            WRITE_ID,
-        ));
+        )?;
         let commit = tokio::spawn(collect(plan, ctx.task_ctx()));
         wait_for_staged(&store, mode, 1).await?;
         assert!(!commit.is_finished());
@@ -3713,50 +3753,20 @@ impl datafusion::physical_plan::streaming::PartitionStream for PanickingInput {
 /// writer task panics. The panic is an error of its task, so the commit
 /// fails and removes the files of the message.
 #[tokio::test]
-#[expect(deprecated)]
 async fn test_panic_of_a_writer_task_removes_the_files_of_all_writer_tasks() -> Result<()> {
-    use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
-    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-
     for mode in Mode::ALL {
         let (ctx, store) = fault_context(mode, RuntimeEnvBuilder::new())?;
         let schema = int_schema();
-        let inputs: Vec<Arc<dyn PartitionStream>> = vec![
-            Arc::new(TestInput {
-                schema: Arc::clone(&schema),
-                batch: int_batch(&schema, 0..5)?,
-                ends: true,
-            }),
-            Arc::new(PanickingInput {
-                schema: Arc::clone(&schema),
-                store: Arc::clone(&store),
-                mode,
-            }),
-        ];
-        let input =
-            StreamingTableExec::try_new(Arc::clone(&schema), inputs, None, [], false, None)?;
-        let writer = ParquetWriteExec::try_new(
-            Arc::new(input),
-            ObjectStoreUrl::parse("memory://")?,
-            Path::from("table"),
-            WRITE_ID,
-            vec![],
-            TableParquetOptions::default(),
-            ".zstd.parquet".to_string(),
-            None,
-            false,
-            NonZeroUsize::MIN,
-        )?;
-        let counts = CoalesceBatchesExec::new(
-            Arc::new(CoalescePartitionsExec::new(Arc::new(writer))),
+        let second = Arc::new(PanickingInput {
+            schema: Arc::clone(&schema),
+            store: Arc::clone(&store),
+            mode,
+        });
+        let plan = two_stream_commit_plan(
+            &schema,
+            second,
             ctx.task_ctx().session_config().batch_size(),
-        );
-        let plan = Arc::new(FileWriteCommitExec::new(
-            Arc::new(counts),
-            ObjectStoreUrl::parse("memory://")?,
-            Path::from("table"),
-            WRITE_ID,
-        ));
+        )?;
         let result = collect(plan, ctx.task_ctx()).await;
         assert!(
             matches!(
@@ -3820,9 +3830,7 @@ impl datafusion::physical_plan::streaming::PartitionStream for EndlessInput {
 async fn test_failed_or_canceled_write_stops_the_distribution_of_its_rows() -> Result<()> {
     use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     for mode in Mode::ALL {
         for fails in [true, false] {
             let case = format!("{mode:?} fails: {fails}");
@@ -3852,18 +3860,13 @@ async fn test_failed_or_canceled_write_stops_the_distribution_of_its_rows() -> R
                 StreamingTableExec::try_new(Arc::clone(&schema), inputs, None, [], false, None)?;
             // One of the four writer tasks has all rows, and the others wait for rows.
             let keys: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("p", 0))];
-            let writer = ParquetWriteExec::try_new(
-                Arc::new(KeyDistributionExec::new(Arc::new(source), keys, 4)),
-                ObjectStoreUrl::parse("memory://")?,
-                Path::from("table"),
-                WRITE_ID,
-                vec!["p".to_string()],
-                TableParquetOptions::default(),
-                ".parquet".to_string(),
-                None,
-                false,
-                NonZeroUsize::MIN,
-            )?
+            let writer = WriteExecBuilder::new(Arc::new(KeyDistributionExec::new(
+                Arc::new(source),
+                keys,
+                4,
+            )))
+            .partition_columns(&["p"])
+            .build()?
             .with_max_records_per_file(1000);
             let commit = tokio::spawn(collect(commit_exec(Arc::new(writer))?, ctx.task_ctx()));
             match gate {
@@ -4017,18 +4020,9 @@ fn test_write_plan_requires_input_ordering() -> Result<()> {
 fn test_write_plan_validation() -> Result<()> {
     let schema = int_schema();
     let input = MemorySourceConfig::try_new_exec(&[vec![]], schema, None)?;
-    let result = ParquetWriteExec::try_new(
-        input,
-        ObjectStoreUrl::parse("memory://")?,
-        Path::from("table"),
-        WRITE_ID,
-        vec!["missing".to_string()],
-        TableParquetOptions::default(),
-        ".parquet".to_string(),
-        None,
-        false,
-        NonZeroUsize::MIN,
-    );
+    let result = WriteExecBuilder::new(input)
+        .partition_columns(&["missing"])
+        .build();
     assert!(
         matches!(&result, Err(e) if e.to_string().contains("partition column missing does not exist"))
     );
@@ -4098,18 +4092,12 @@ async fn test_rows_require_column_in_files() -> Result<()> {
         ),
     ] {
         let (ctx, store) = memory_context()?;
-        let writer = Arc::new(ParquetWriteExec::try_new(
-            MemorySourceConfig::try_new_exec(&partitions, schema, None)?,
-            ObjectStoreUrl::parse("memory://")?,
-            Path::from("table"),
-            WRITE_ID,
-            partition_columns.iter().map(|x| x.to_string()).collect(),
-            TableParquetOptions::default(),
-            ".parquet".to_string(),
-            None,
-            false,
-            NonZeroUsize::MIN,
-        )?);
+        let input = MemorySourceConfig::try_new_exec(&partitions, schema, None)?;
+        let writer = Arc::new(
+            WriteExecBuilder::new(input)
+                .partition_columns(&partition_columns)
+                .build()?,
+        );
         let result = collect(commit_exec(writer)?, ctx.task_ctx()).await;
         let files = list_files(store.as_ref()).await?;
         let files: Vec<_> = files.iter().map(|(path, _)| path.as_str()).collect();
@@ -4131,18 +4119,12 @@ async fn test_rows_require_column_in_files() -> Result<()> {
 
     // One column that is not a partition column is enough.
     let (ctx, store) = memory_context()?;
-    let writer = Arc::new(ParquetWriteExec::try_new(
-        MemorySourceConfig::try_new_exec(&[vec![batch(0..3)?]], Arc::clone(&schema), None)?,
-        ObjectStoreUrl::parse("memory://")?,
-        Path::from("table"),
-        WRITE_ID,
-        vec!["a".to_string()],
-        TableParquetOptions::default(),
-        ".parquet".to_string(),
-        None,
-        false,
-        NonZeroUsize::MIN,
-    )?);
+    let input = MemorySourceConfig::try_new_exec(&[vec![batch(0..3)?]], Arc::clone(&schema), None)?;
+    let writer = Arc::new(
+        WriteExecBuilder::new(input)
+            .partition_columns(&["a"])
+            .build()?,
+    );
     let output = collect(commit_exec(writer)?, ctx.task_ctx()).await?;
     assert_eq!(count_value(&output)?, vec![3]);
     let files = list_files(store.as_ref()).await?;
@@ -4190,22 +4172,15 @@ async fn test_write_plan_writes_planned_schema() -> Result<()> {
         ),
     ] {
         let (ctx, store) = memory_context()?;
-        let writer = ParquetWriteExec::try_new(
-            MemorySourceConfig::try_new_exec(
-                &[vec![batch.clone()]],
-                Arc::clone(&input_schema),
-                None,
-            )?,
-            ObjectStoreUrl::parse("memory://")?,
-            Path::from("table"),
-            WRITE_ID,
-            partition_columns.iter().map(|x| x.to_string()).collect(),
-            options,
-            ".parquet".to_string(),
+        let writer = WriteExecBuilder::new(MemorySourceConfig::try_new_exec(
+            &[vec![batch.clone()]],
+            Arc::clone(&input_schema),
             None,
-            false,
-            NonZeroUsize::MAX,
-        )?;
+        )?)
+        .partition_columns(&partition_columns)
+        .options(options)
+        .max_open_files(NonZeroUsize::MAX)
+        .build()?;
         assert_eq!(writer.data_schema(), &input_schema);
         let writer = Arc::new(writer.try_with_schema(Arc::clone(&planned))?);
         let output = collect(commit_exec(writer)?, ctx.task_ctx()).await?;
@@ -4246,18 +4221,9 @@ fn test_write_plan_validates_parquet_options_without_panicking() -> Result<()> {
     let input: Arc<dyn ExecutionPlan> =
         MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
     let make_plan = |options: TableParquetOptions| {
-        ParquetWriteExec::try_new(
-            Arc::clone(&input),
-            ObjectStoreUrl::parse("memory://")?,
-            Path::from("table"),
-            WRITE_ID,
-            vec![],
-            options,
-            ".parquet".to_string(),
-            None,
-            false,
-            NonZeroUsize::MIN,
-        )
+        WriteExecBuilder::new(Arc::clone(&input))
+            .options(options)
+            .build()
     };
 
     let mut zero_rg = TableParquetOptions::default();
@@ -4352,22 +4318,16 @@ async fn test_write_plan_passes_task_limits() -> Result<()> {
         let (ctx, store) = memory_context()?;
         let max_open_files = NonZeroUsize::new(max_open_files)
             .ok_or_else(|| internal_datafusion_err!("invalid number of open files"))?;
-        let writer = Arc::new(ParquetWriteExec::try_new(
-            MemorySourceConfig::try_new_exec(
+        let writer = Arc::new(
+            WriteExecBuilder::new(MemorySourceConfig::try_new_exec(
                 std::slice::from_ref(&batches),
                 Arc::clone(&schema),
                 None,
-            )?,
-            ObjectStoreUrl::parse("memory://")?,
-            Path::from("table"),
-            WRITE_ID,
-            vec!["a".to_string()],
-            TableParquetOptions::default(),
-            ".parquet".to_string(),
-            None,
-            false,
-            max_open_files,
-        )?);
+            )?)
+            .partition_columns(&["a"])
+            .max_open_files(max_open_files)
+            .build()?,
+        );
         // The limits are kept when the plan is rewritten.
         let input = Arc::clone(writer.input());
         let plan = writer.replace_children(
@@ -4461,13 +4421,7 @@ fn two_file_task(store: Arc<dyn ObjectStore>) -> ParquetWriteTask {
 
 fn write_stream(task: ParquetWriteTask, input: SendableRecordBatchStream) -> TaskStream {
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-    let metrics = ExecutionPlanMetricsSet::new();
-    task_stream(
-        task,
-        input,
-        MemoryConsumer::new("test").register(&pool),
-        ParquetWriteMetrics::new(&metrics, 0),
-    )
+    task_stream_with_pool(task, input, &pool).0
 }
 
 /// A task that stages its files in the way of the mode,
@@ -4544,11 +4498,7 @@ async fn test_failed_task_removes_staged_files() -> Result<()> {
         if store.requests().is_empty() {
             continue;
         }
-        let removal = match mode {
-            Mode::Rename => "DELETE",
-            Mode::Multipart => "ABORT",
-        };
-        store.wait_for_requests(removal, 1).await?;
+        store.wait_for_requests(mode.abort_request(), 1).await?;
         let name = file_name(0, 0, ".parquet");
         let expected = match mode {
             Mode::Rename => vec![
@@ -4644,11 +4594,7 @@ async fn test_task_whose_commit_message_is_refused_removes_staged_files() -> Res
         assert!(stream.next().await.is_none());
         store.wait_for(&[]).await?;
         // The files were staged and are removed.
-        let removal = match mode {
-            Mode::Rename => "DELETE",
-            Mode::Multipart => "ABORT",
-        };
-        assert_eq!(store.count(removal), 2, "{mode:?}");
+        assert_eq!(store.count(mode.abort_request()), 2, "{mode:?}");
         assert_eq!(store.count(mode.publish_request()), 0);
         assert!(stream.messages.end().is_empty());
     }
@@ -4688,11 +4634,7 @@ async fn test_task_whose_commit_message_is_too_large_removes_staged_files() -> R
         );
         assert!(stream.next().await.is_none());
         store.wait_for(&[]).await?;
-        let removal = match mode {
-            Mode::Rename => "DELETE",
-            Mode::Multipart => "ABORT",
-        };
-        assert_eq!(store.count(removal), 2, "{mode:?}");
+        assert_eq!(store.count(mode.abort_request()), 2, "{mode:?}");
         assert_eq!(store.count(mode.publish_request()), 0);
         assert!(messages.end().is_empty());
     }
@@ -4723,18 +4665,15 @@ async fn test_task_without_commit_messages_removes_staged_files() -> Result<()> 
             "{mode:?} {result:?}"
         );
         store.wait_for(&[]).await?;
-        let removal = match mode {
-            Mode::Rename => "DELETE",
-            Mode::Multipart => "ABORT",
-        };
-        assert_eq!(store.count(removal), 2, "{mode:?}");
+        assert_eq!(store.count(mode.abort_request()), 2, "{mode:?}");
         assert_eq!(store.count(mode.publish_request()), 0);
     }
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_canceled_task_removes_file_that_is_staged_later() -> Result<()> {
+    let tasks = alive_tasks();
     // The request that the task is waiting for when it is canceled.
     for (mode, request) in [
         (Mode::Rename, "PUT"),
@@ -4744,7 +4683,10 @@ async fn test_canceled_task_removes_file_that_is_staged_later() -> Result<()> {
         let store = FaultStore::new();
         let gate = store.hold(request);
         let schema = int_schema();
-        let input = test_stream(&schema, vec![int_batch(&schema, 0..7)?]);
+        let input = test_stream(
+            &schema,
+            vec![int_batch(&schema, 0..7)?, int_batch(&schema, 7..30)?],
+        );
         let mut task = fault_task(&store, mode);
         task.max_records_per_file = 0;
         let mut stream = Box::pin(write_stream(task, input));
@@ -4757,18 +4699,10 @@ async fn test_canceled_task_removes_file_that_is_staged_later() -> Result<()> {
 
         // The request ends after the cancellation, and what it has stored is removed.
         gate.open();
-        let removal = match mode {
-            Mode::Rename => "DELETE",
-            Mode::Multipart => "ABORT",
-        };
-        for _ in 0..2000 {
-            if store.count(removal) == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        assert_eq!(store.count(removal), 1, "{mode:?} {request}");
+        store.wait_for_requests(mode.abort_request(), 1).await?;
+        assert_eq!(store.count(mode.abort_request()), 1, "{mode:?} {request}");
         store.wait_for(&[]).await?;
+        wait_for_tasks(tasks).await?;
     }
     Ok(())
 }
@@ -4795,7 +4729,7 @@ fn large_batches(schema: &SchemaRef, batches: usize) -> Result<Vec<RecordBatch>>
 fn large_file_task(store: &Arc<FaultStore>, mode: Mode) -> ParquetWriteTask {
     let mut task = test_task(Arc::clone(store) as Arc<dyn ObjectStore>, 0);
     task.publisher = store.publisher(mode);
-    task.buffer_size = 256 * 1024;
+    task.part_size = 256 * 1024;
     task.options.global.max_row_group_size = 20_000;
     task
 }
@@ -4992,9 +4926,7 @@ async fn test_partitioned_task_stages_the_files_of_all_directories() -> Result<(
 async fn test_partitioned_task_that_fails_or_is_canceled_leaves_nothing() -> Result<()> {
     // The tasks that complete or remove files in the background have ended
     // when the runtime has its tasks from before the write.
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     for mode in Mode::ALL {
         for (name, key, max_open_files, clustered) in PARTITIONED_CASES {
             let batches = keyed_batches(1000, 100, key)?;
@@ -5053,12 +4985,8 @@ async fn test_partitioned_task_that_fails_or_is_canceled_leaves_nothing() -> Res
             gate.open();
             wait_for_tasks(tasks).await?;
             store.wait_for(&[]).await?;
-            let removal = match mode {
-                Mode::Rename => "DELETE",
-                Mode::Multipart => "ABORT",
-            };
             store
-                .wait_for_requests(removal, max_open_files.min(40))
+                .wait_for_requests(mode.abort_request(), max_open_files.min(40))
                 .await?;
             assert_eq!(store.count(mode.publish_request()), 0, "{case}");
         }
@@ -5073,9 +5001,7 @@ async fn test_partitioned_task_counts_the_memory_of_files_that_are_being_complet
     async fn reserved(
         input: impl FnOnce(&Arc<FaultStore>) -> (ParquetWriteTask, SendableRecordBatchStream),
     ) -> Result<usize> {
-        let tasks = tokio::runtime::Handle::current()
-            .metrics()
-            .num_alive_tasks();
+        let tasks = alive_tasks();
         let store = FaultStore::new();
         // The file of the first key is not staged before the gate is opened.
         let gate = store.hold_at("PART", "p=0/");
@@ -5086,13 +5012,7 @@ async fn test_partitioned_task_counts_the_memory_of_files_that_are_being_complet
         task.options.global.dictionary_enabled = Some(false);
         task.options.global.compression = Some(DFParquetCompression::Uncompressed);
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let metrics = ExecutionPlanMetricsSet::new();
-        let mut stream = Box::pin(task_stream(
-            task,
-            input,
-            MemoryConsumer::new("test").register(&pool),
-            ParquetWriteMetrics::new(&metrics, 0),
-        ));
+        let mut stream = Box::pin(task_stream_with_pool(task, input, &pool).0);
         let waiting = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next());
         assert!(waiting.await.is_err());
         let reserved = pool.reserved();
@@ -5422,8 +5342,8 @@ async fn test_jobs_write_the_file_of_the_arrow_writer() -> Result<()> {
             let mut task = test_task(Arc::clone(&store), 0);
             task.options = options.clone();
             task.limits = limits;
-            // The upload buffer is small, so that the file is uploaded in parts.
-            task.buffer_size = 64 * 1024;
+            // The upload part size is small, so that the file is uploaded in parts.
+            task.part_size = 64 * 1024;
             let staged = run_task(task, &schema, batches.clone()).await?;
             let name = file_name(0, 0, ".parquet");
             assert_eq!(
@@ -5493,14 +5413,11 @@ async fn write_file_without_task(
     let schema = batches[0].schema();
     let mut options = options.clone();
     options.arrow_schema(&schema);
-    let mut writer = file_writer(
+    let mut writer = default_file_writer(
         Arc::clone(store),
-        Path::from("file.parquet"),
         schema,
         WriterPropertiesBuilder::try_from(&options)?.build(),
-        false,
-        10 * 1024 * 1024,
-        test_resources(limits),
+        limits,
     )?;
     for batch in batches {
         writer.write(batch).await?;
@@ -5529,9 +5446,7 @@ fn batch_with_column_that_is_not_encoded() -> Result<RecordBatch> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_encoding_reports_error_of_job() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     let batch = batch_with_column_that_is_not_encoded()?;
     for byte_limit in [false, true] {
         let mut options = TableParquetOptions::default();
@@ -5830,9 +5745,8 @@ async fn test_encoded_list_views_are_written_with_content_defined_chunking() -> 
     Ok(())
 }
 
-/// The Arrow writer of version 59.2.0 panicked with content-defined chunking
-/// for a boolean column with the writer version 2.0 when a chunk ended where
-/// a data page ended. The Arrow writer of version 60.2.0 writes the column.
+/// Verifies that content-defined chunking writes a Parquet v2 boolean column
+/// cleanly when a chunk boundary coincides with a data-page boundary.
 #[tokio::test]
 async fn test_boolean_column_is_written_with_content_defined_chunking() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, false)]));
@@ -6128,7 +6042,7 @@ async fn check_encoding_with_random_settings(
     let mut task = test_task(Arc::clone(&store), 0);
     task.options = options;
     task.limits = limits;
-    task.buffer_size = rng.choose(&[64 * 1024, 10 * 1024 * 1024]);
+    task.part_size = rng.choose(&[64 * 1024, 10 * 1024 * 1024]);
     run_task(task, &source.schema(), batches).await?;
     let data = read_bytes(store.as_ref(), &name).await?;
     assert!(data == expected, "{case}");
@@ -6227,17 +6141,13 @@ async fn test_rows_are_counted_by_the_size_of_their_values() -> Result<()> {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     // The values of a batch have 16 KB of integers and 128 KB of strings,
     // and the buffers of a batch have more than 4 MB.
-    let resources = test_resources(EncodeLimits::with_slab_bytes(256 * 1024));
     let mut options = options.clone();
     options.arrow_schema(&schema);
-    let mut writer = file_writer(
+    let mut writer = default_file_writer(
         Arc::clone(&store),
-        Path::from("file.parquet"),
         Arc::clone(&schema),
         WriterPropertiesBuilder::try_from(&options)?.build(),
-        false,
-        10 * 1024 * 1024,
-        Arc::clone(&resources),
+        EncodeLimits::with_slab_bytes(256 * 1024),
     )?;
     writer.write(&batches[0]).await?;
     assert_eq!(writer.memory_size(), 2000 * 8 + 2000 * 16 + 2000 * 48);
@@ -6410,23 +6320,20 @@ async fn test_encoding_reports_batch_with_other_columns() -> Result<()> {
 
 /// Waits until the runtime has no more tasks than the given number.
 async fn wait_for_tasks(tasks: usize) -> Result<()> {
-    let metrics = tokio::runtime::Handle::current().metrics();
     for _ in 0..500 {
-        if metrics.num_alive_tasks() <= tasks {
+        if alive_tasks() <= tasks {
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     Err(internal_datafusion_err!(
         "expected {tasks} tasks but found {}",
-        metrics.num_alive_tasks()
+        alive_tasks()
     ))
 }
 
 async fn check_dropped_file_writer_ends_its_jobs() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     let schema = three_int_schema();
     let column: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000));
     let batch = RecordBatch::try_new(
@@ -6443,19 +6350,15 @@ async fn check_dropped_file_writer_ends_its_jobs() -> Result<()> {
         (true, 64 * 1024),
     ] {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let resources = test_resources(EncodeLimits::with_slab_bytes(slab));
         let mut props = WriterProperties::builder().set_max_row_group_row_count(Some(10_000));
         if byte_limit {
             props = props.set_max_row_group_bytes(Some(1024 * 1024 * 1024));
         }
-        let mut writer = file_writer(
+        let mut writer = default_file_writer(
             Arc::clone(&store),
-            Path::from("file.parquet"),
             Arc::clone(&schema),
             props.build(),
-            false,
-            10 * 1024 * 1024,
-            Arc::clone(&resources),
+            EncodeLimits::with_slab_bytes(slab),
         )?;
         // The third row group is receiving rows when the writer is dropped,
         // and it has rows that no job has received.
@@ -6492,9 +6395,7 @@ async fn test_dropped_file_writer_ends_its_running_jobs() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_dropped_file_writer_stops_a_job_that_is_encoding() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     // The row group has 1.6 GB of values in 400 batches of the same arrays,
     // which take many seconds to encode. The job of the column is encoding
     // when the writer is dropped, and it stops at the next batch instead of
@@ -6505,18 +6406,15 @@ async fn test_dropped_file_writer_stops_a_job_that_is_encoding() -> Result<()> {
     ));
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![strings])?;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let mut writer = file_writer(
+    let mut writer = default_file_writer(
         Arc::clone(&store),
-        Path::from("file.parquet"),
         Arc::clone(&schema),
         WriterProperties::builder()
             .set_max_row_group_row_count(Some(100_000_000))
             .set_max_row_group_bytes(Some(usize::MAX))
             .set_compression(Compression::ZSTD(Default::default()))
             .build(),
-        false,
-        10 * 1024 * 1024,
-        test_resources(EncodeLimits::with_slab_bytes(usize::MAX)),
+        EncodeLimits::with_slab_bytes(usize::MAX),
     )?;
     for _ in 0..400 {
         writer.write(&batch).await?;
@@ -6534,9 +6432,7 @@ async fn test_dropped_file_writer_stops_a_job_that_is_encoding() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_canceled_task_with_jobs_removes_staged_files_and_ends_tasks() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     let schema = int_schema();
     // The input does not end, so the task waits for more data after it
     // has staged its first file, with row groups of the second file
@@ -6559,45 +6455,9 @@ async fn test_canceled_task_with_jobs_removes_staged_files_and_ends_tasks() -> R
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_canceled_task_with_jobs_removes_file_that_is_staged_later() -> Result<()> {
-    let store = FaultStore::new();
-    let gate = store.hold("PUT");
-    let schema = int_schema();
-    let input = test_stream(
-        &schema,
-        vec![int_batch(&schema, 0..7)?, int_batch(&schema, 7..30)?],
-    );
-    let mut task = fault_task(&store, Mode::Rename);
-    task.max_records_per_file = 0;
-    let mut stream = Box::pin(write_stream(task, input));
-
-    // The task is canceled while the request that stores its file is running.
-    tokio::select! {
-        _ = stream.next() => return Err(internal_datafusion_err!("the write must wait")),
-        _ = gate.wait_for(1) => {}
-    }
-    drop(stream);
-    assert_eq!(store.objects().await?, Vec::<String>::new());
-
-    // The request ends after the cancellation, and the object is deleted.
-    gate.open();
-    for _ in 0..2000 {
-        if store.count("DELETE") == 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
-    assert_eq!(store.count("DELETE"), 1);
-    store.wait_for(&[]).await?;
-    Ok(())
-}
-
 #[tokio::test]
 async fn test_canceled_task_stops_the_file_that_is_being_completed() -> Result<()> {
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let tasks = alive_tasks();
     let schema = int_schema();
     let store = FaultStore::new();
     // The object store does not answer the requests for the parts of a file.
@@ -6795,17 +6655,13 @@ async fn test_batch_that_is_larger_than_a_slab_is_divided() -> Result<()> {
     for (slab, row_group) in [(100_000, 1024 * 1024), (100_000, 30_000), (1000, 30_000)] {
         let case = format!("slab {slab} row group {row_group}");
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let limits = EncodeLimits::with_slab_bytes(slab);
-        let mut writer = file_writer(
+        let mut writer = default_file_writer(
             Arc::clone(&store),
-            Path::from("file.parquet"),
             Arc::clone(&schema),
             WriterProperties::builder()
                 .set_max_row_group_row_count(Some(row_group))
                 .build(),
-            false,
-            10 * 1024 * 1024,
-            test_resources(Arc::clone(&limits)),
+            EncodeLimits::with_slab_bytes(slab),
         )?;
         writer.write(&batch).await?;
         let file = writer.close().await?;
@@ -6840,14 +6696,11 @@ async fn test_batches_of_few_rows_are_combined() -> Result<()> {
     for limits in slab_cases(&combined) {
         let case = format!("{limits:?}");
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let mut writer = file_writer(
+        let mut writer = default_file_writer(
             Arc::clone(&store),
-            Path::from("file.parquet"),
             Arc::clone(&schema),
             WriterPropertiesBuilder::try_from(&options)?.build(),
-            false,
-            10 * 1024 * 1024,
-            test_resources(Arc::clone(&limits)),
+            Arc::clone(&limits),
         )?;
         for batch in &batches {
             writer.write(batch).await?;
@@ -7100,7 +6953,7 @@ async fn test_arrow_type_support() -> Result<()> {
                     .map_err(|e| {
                         internal_datafusion_err!(
                             "panic for {data_type}: {}",
-                            panic_message(e.into_panic())
+                            panic_message(e.into_panic().as_ref())
                         )
                     })?
             };
@@ -7758,19 +7611,14 @@ async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> R
                     Column::new("p", 0),
                 ))])
                 .filter(|_| sorted);
-                let writer = ParquetWriteExec::try_new(
-                    input,
-                    ObjectStoreUrl::parse("memory://")?,
-                    Path::from("table"),
-                    WRITE_ID,
-                    vec!["p".to_string()],
-                    TableParquetOptions::default(),
-                    ".parquet".to_string(),
-                    ordering,
-                    false,
-                    NonZeroUsize::new(3).ok_or_else(|| internal_datafusion_err!("zero"))?,
-                )?
-                .try_with_schema(Arc::clone(&schema))?;
+                let max_open =
+                    NonZeroUsize::new(3).ok_or_else(|| internal_datafusion_err!("zero"))?;
+                let writer = WriteExecBuilder::new(input)
+                    .partition_columns(&["p"])
+                    .ordering(ordering, false)
+                    .max_open_files(max_open)
+                    .build()?
+                    .try_with_schema(Arc::clone(&schema))?;
                 let mut config = ConfigOptions::default();
                 config.execution.target_partitions = 2;
                 let plan =
@@ -7920,19 +7768,10 @@ async fn test_sorted_single_writer_merges_narrow_dictionary_partitions_without_o
         Arc::new(SortExec::new(ordering.clone(), source).with_preserve_partitioning(true));
     let resolved_input =
         plan_writer_input(sorted_input, &[], 8, true, Some(ordering.clone().into()))?.resolve()?;
-    let writer = ParquetWriteExec::try_new(
-        resolved_input,
-        ObjectStoreUrl::parse("memory://")?,
-        Path::from("table"),
-        WRITE_ID,
-        vec![],
-        TableParquetOptions::default(),
-        ".parquet".to_string(),
-        Some(ordering),
-        true,
-        NonZeroUsize::MIN,
-    )?
-    .try_with_schema(Arc::clone(&schema))?;
+    let writer = WriteExecBuilder::new(resolved_input)
+        .ordering(Some(ordering), true)
+        .build()?
+        .try_with_schema(Arc::clone(&schema))?;
 
     let mut config = ConfigOptions::default();
     config.execution.target_partitions = 8;

@@ -42,17 +42,9 @@ const UPLOAD_PART_SIZE: usize = 10 * 1024 * 1024;
 /// This is the limit of Amazon S3 and Google Cloud Storage.
 const MAX_UPLOAD_PARTS: u64 = 10_000;
 
-/// Returns the size in bytes at which a task continues with a new file.
-/// A size of zero means that the size of a file is not limited, which is
-/// the case when the object store does not limit the number of parts of a file,
-/// as for the local file system and HDFS.
-///
-/// Otherwise an upload fails when it has more parts than the object store
-/// accepts, so a task continues with a new file before a file has the largest
-/// number of parts. A tenth of the parts is left for the row groups that are
-/// being encoded when the size of the file is checked. The parts are not made
-/// larger for a larger file, since the data of a part is in memory until
-/// the part is stored, for each file that a task has open.
+/// Returns the byte threshold (90% of `MAX_UPLOAD_PARTS * UPLOAD_PART_SIZE`, leaving
+/// headroom for in-flight row groups) at which a task rolls to a new file on stores
+/// with a multipart part limit, or `0` (unlimited) on stores without one.
 pub(super) fn file_size_limit(limits_parts: bool) -> u64 {
     if limits_parts {
         UPLOAD_PART_SIZE as u64 * (MAX_UPLOAD_PARTS / 10 * 9)
@@ -332,7 +324,7 @@ impl ExecutionPlan for ParquetWriteExec {
             options: self.options.clone(),
             ordering: self.ordering.clone(),
             write_sorting_columns: self.write_sorting_columns,
-            buffer_size: UPLOAD_PART_SIZE,
+            part_size: UPLOAD_PART_SIZE,
             max_records_per_file: self.max_records_per_file,
             max_file_size,
             max_open_files: self.max_open_files_per_task.get(),

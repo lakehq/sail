@@ -123,24 +123,13 @@ pub(crate) fn is_staged_name_of_write(name: &str, write_id: &Uuid) -> bool {
         .starts_with(&staged_name_prefix(write_id))
 }
 
-/// The number of files that are published or removed at the same time.
-///
-/// A file is published with one small request, and the commit publishes
-/// the files of all writer tasks, so the requests are sent concurrently.
-/// The number matters when a request takes tens of milliseconds, as with
-/// a remote object store: 64 requests of 20 milliseconds each are 3,200
-/// requests per second, which is about the 3,500 write requests per second
-/// that Amazon S3 accepts for a prefix, so more requests at the same time
-/// would not publish faster there, and the client would be asked to slow
-/// down. The number does not matter when a request takes a millisecond:
-/// with an S3-compatible object store on the same host (SeaweedFS), 1,000
-/// and 10,000 files were published at 3,000 to 5,000 files per second with
-/// any number from 8 to 512.
+/// Maximum concurrent object-store requests when publishing or aborting staged files
+/// at job end, hiding per-request latency while bounding connection and prefix load.
 pub(crate) const PUBLISH_CONCURRENCY: usize = 64;
 
 /// How a file that a writer task has uploaded becomes visible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Publish {
+pub(crate) enum Publish {
     /// The file is an object at a hidden location in the table directory,
     /// identified by this UUID, which is renamed.
     Rename(Uuid),
@@ -154,12 +143,12 @@ pub enum Publish {
 
 /// A file that a writer task has uploaded and that no reader can see yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagedFile {
+pub(crate) struct StagedFile {
     /// The location that the file has when it is published.
-    pub location: Path,
-    pub size: u64,
-    pub num_rows: u64,
-    pub publish: Publish,
+    pub(crate) location: Path,
+    pub(crate) size: u64,
+    pub(crate) num_rows: u64,
+    pub(crate) publish: Publish,
 }
 
 /// Uploads the files of a write and makes them visible.
@@ -204,7 +193,7 @@ impl Publisher {
         })
     }
 
-    pub fn store(&self) -> &Arc<dyn ObjectStore> {
+    pub(crate) fn store(&self) -> &Arc<dyn ObjectStore> {
         match self {
             Self::Rename { store } | Self::Multipart { store, .. } => store,
         }
@@ -214,7 +203,7 @@ impl Publisher {
     ///
     /// The file is uploaded in parts of `part_size` bytes,
     /// with at most `max_concurrency` parts at the same time.
-    pub fn upload(
+    pub(crate) fn upload(
         &self,
         table_path: &Path,
         write_id: &Uuid,
@@ -259,12 +248,12 @@ impl Publisher {
 
     /// Whether the files have a largest number of parts, which is the case
     /// for the object stores with a multipart upload interface.
-    pub fn limits_parts(&self) -> bool {
+    pub(crate) fn limits_parts(&self) -> bool {
         matches!(self, Self::Multipart { .. })
     }
 
     /// Whether the file is staged in the way in which this publishes files.
-    pub fn accepts(&self, file: &StagedFile) -> bool {
+    pub(crate) fn accepts(&self, file: &StagedFile) -> bool {
         matches!(
             (self, &file.publish),
             (Self::Rename { .. }, Publish::Rename(_))
@@ -281,7 +270,7 @@ impl Publisher {
     /// the upload. The file is therefore published after any failure
     /// if an object of its size is at its location. The location is unique
     /// to the write, so the object cannot be another file.
-    pub async fn publish(
+    pub(crate) async fn publish(
         &self,
         table_path: &Path,
         write_id: &Uuid,
@@ -323,7 +312,7 @@ impl Publisher {
 
     /// Removes what the file occupies before it is published.
     /// A failure is logged. The file is not visible in any case.
-    pub async fn abort(&self, table_path: &Path, write_id: &Uuid, file: &StagedFile) {
+    pub(crate) async fn abort(&self, table_path: &Path, write_id: &Uuid, file: &StagedFile) {
         let result = match (self, &file.publish) {
             (_, Publish::Rename(id)) => {
                 let staged = staged_file_path(table_path, write_id, id);
@@ -356,7 +345,7 @@ impl Publisher {
 
     /// Removes what the files occupy before they are published.
     /// The requests are limited as the requests that publish files are.
-    pub async fn abort_all(&self, table_path: &Path, write_id: &Uuid, files: &[StagedFile]) {
+    pub(crate) async fn abort_all(&self, table_path: &Path, write_id: &Uuid, files: &[StagedFile]) {
         for files in files.chunks(PUBLISH_CONCURRENCY) {
             futures::future::join_all(
                 files
@@ -374,7 +363,7 @@ impl Publisher {
 /// succeeded, and what it has stored is removed then. After that, the caller
 /// owns the staged file and removes it with [`Publisher::abort`] if the file
 /// is not to be published.
-pub struct StagedUpload {
+pub(crate) struct StagedUpload {
     inner: UploadState,
     /// The size in bytes of the data that was added and that is not stored.
     buffered: Arc<AtomicUsize>,
@@ -424,12 +413,12 @@ impl StagedUpload {
     /// as a whole while the file is smaller than a part, so the data of
     /// the part that is not full is counted. The parts that are being
     /// written are not counted for such an upload.
-    pub fn buffered(&self) -> Arc<AtomicUsize> {
+    pub(crate) fn buffered(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.buffered)
     }
 
     /// Adds data to the file. This waits when too many parts are being uploaded.
-    pub async fn put(&mut self, data: Bytes) -> Result<()> {
+    pub(crate) async fn put(&mut self, data: Bytes) -> Result<()> {
         match &mut self.inner {
             UploadState::Rename {
                 writer,
@@ -461,7 +450,7 @@ impl StagedUpload {
 
     /// Uploads the remaining data, and returns how the file is published.
     /// The result is the same when this is called again.
-    pub async fn finish(&mut self) -> Result<Publish> {
+    pub(crate) async fn finish(&mut self) -> Result<Publish> {
         let publish = match std::mem::replace(&mut self.inner, UploadState::Failed) {
             UploadState::Rename { mut writer, id, .. } => {
                 use tokio::io::AsyncWriteExt;
@@ -881,12 +870,7 @@ mod tests {
             gate.open();
             // The upload is created by the request that was running,
             // and it is aborted when the requests for the parts have ended.
-            for _ in 0..2000 {
-                if store.count("ABORT") == 1 {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
+            store.wait_for_requests("ABORT", 1).await?;
             assert_eq!(store.count("CREATE"), 1);
             assert_eq!(store.count("ABORT"), 1);
             store.wait_for(&[]).await?;

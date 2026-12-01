@@ -31,6 +31,7 @@ use datafusion::physical_plan::{
 use datafusion_common::{DataFusionError, Result, Statistics, internal_err, plan_err};
 use futures::{FutureExt, Stream, StreamExt};
 use sail_common_datafusion::data_type::contains_dictionary;
+use sail_common_datafusion::error::panic_payload_str;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::repartition::{
     DEFAULT_REPARTITION_BUFFER_SIZE, RepartitionBufferConfig,
@@ -96,12 +97,12 @@ impl RowRoundRobinPartitioner {
     }
 }
 
-pub(crate) struct RoundRobinReceiverStream {
-    state: Arc<Mutex<ExplicitRepartitionState>>,
+pub(crate) struct ExchangeReceiverStream {
+    state: Arc<Mutex<ExchangeState>>,
     inner: Receiver<Result<RecordBatch>>,
 }
 
-impl Stream for RoundRobinReceiverStream {
+impl Stream for ExchangeReceiverStream {
     type Item = Result<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -109,7 +110,7 @@ impl Stream for RoundRobinReceiverStream {
     }
 }
 
-impl Drop for RoundRobinReceiverStream {
+impl Drop for ExchangeReceiverStream {
     fn drop(&mut self) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -127,12 +128,33 @@ impl Drop for RoundRobinReceiverStream {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ExplicitRepartitionState {
+pub(crate) struct ExchangeState {
     receivers: Option<Vec<Option<Receiver<Result<RecordBatch>>>>>,
     active_streams: usize,
     /// Handles to spawned tasks, removed once every output receiver has been
     /// taken and the active output stream count reaches zero.
     tasks: Option<Vec<SpawnedTask<()>>>,
+}
+
+pub(crate) fn compute_exchange_properties(
+    input: &Arc<dyn ExecutionPlan>,
+    partitioning: Partitioning,
+) -> Arc<PlanProperties> {
+    let mut eq_properties = input.equivalence_properties().clone();
+    if input.output_partitioning().partition_count() > 1 {
+        eq_properties.clear_orderings();
+        eq_properties.clear_per_partition_constants();
+    }
+    Arc::new(
+        PlanProperties::new(
+            eq_properties,
+            partitioning,
+            input.pipeline_behavior(),
+            input.boundedness(),
+        )
+        .with_scheduling_type(SchedulingType::Cooperative)
+        .with_evaluation_type(EvaluationType::Eager),
+    )
 }
 
 /// A physical plan node for explicit repartitioning in the query.
@@ -141,52 +163,21 @@ pub(crate) struct ExplicitRepartitionState {
 pub struct ExplicitRepartitionExec {
     input: Arc<dyn ExecutionPlan>,
     properties: Arc<PlanProperties>,
-    state: Arc<Mutex<ExplicitRepartitionState>>,
+    state: Arc<Mutex<ExchangeState>>,
 }
 
 impl ExplicitRepartitionExec {
     pub fn new(input: Arc<dyn ExecutionPlan>, partitioning: Partitioning) -> Self {
-        let mut eq_properties = input.equivalence_properties().clone();
-        if input.output_partitioning().partition_count() > 1 {
-            eq_properties.clear_orderings();
-            eq_properties.clear_per_partition_constants();
-        }
-        let properties = Arc::new(
-            PlanProperties::new(
-                eq_properties,
-                partitioning,
-                input.pipeline_behavior(),
-                input.boundedness(),
-            )
-            .with_scheduling_type(SchedulingType::Cooperative)
-            .with_evaluation_type(EvaluationType::Eager),
-        );
+        let properties = compute_exchange_properties(&input, partitioning);
         Self {
             input,
             properties,
-            state: Arc::new(Mutex::new(ExplicitRepartitionState::default())),
+            state: Arc::new(Mutex::new(ExchangeState::default())),
         }
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
         &self.input
-    }
-
-    fn initialize_round_robin(
-        &self,
-        output_partitions: usize,
-        context: Arc<TaskContext>,
-    ) -> Result<()> {
-        initialize_exchange(
-            &self.state,
-            &self.input,
-            &Partitioning::RoundRobinBatch(output_partitions),
-            context,
-        )
-    }
-
-    fn take_round_robin_output(&self, partition: usize) -> Result<RoundRobinReceiverStream> {
-        take_exchange_output(&self.state, partition)
     }
 }
 
@@ -340,7 +331,7 @@ impl RowPartitioner {
 /// holds are therefore limited, however slowly an output partition is read.
 /// The output partitions must be read independently of each other.
 pub(crate) fn initialize_exchange(
-    state: &Mutex<ExplicitRepartitionState>,
+    state: &Mutex<ExchangeState>,
     input: &Arc<dyn ExecutionPlan>,
     partitioning: &Partitioning,
     context: Arc<TaskContext>,
@@ -353,7 +344,7 @@ pub(crate) fn initialize_exchange(
     }
 
     let output_partitions = partitioning.partition_count();
-    let buffer_size = round_robin_buffer_size(context.as_ref());
+    let buffer_size = exchange_buffer_size(context.as_ref());
     let input_partition_count = input.output_partitioning().partition_count();
     let mut senders = Vec::with_capacity(output_partitions);
     let mut receivers = Vec::with_capacity(output_partitions);
@@ -382,7 +373,7 @@ pub(crate) fn initialize_exchange(
             hash_outputs.as_ref(),
         );
         tasks.push(SpawnedTask::spawn(async move {
-            let read = execute_round_robin_input_partition(
+            let read = execute_exchange_input_partition(
                 input,
                 output_senders.clone(),
                 input_partition,
@@ -392,13 +383,9 @@ pub(crate) fn initialize_exchange(
             // partitions as the end of the input does. The output partitions
             // receive an error instead, since they have not received all rows.
             if let Err(panic) = AssertUnwindSafe(read).catch_unwind().await {
-                let message = panic
-                    .downcast_ref::<&str>()
-                    .map(|x| x.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
+                let message = panic_payload_str(panic.as_ref()).unwrap_or_default();
                 let mut output_senders = output_senders.into_iter().map(Some).collect::<Vec<_>>();
-                broadcast_round_robin_error(
+                broadcast_exchange_error(
                     &mut output_senders,
                     DataFusionError::Execution(format!(
                         "repartition panicked on input partition {input_partition}: {message}"
@@ -416,9 +403,9 @@ pub(crate) fn initialize_exchange(
 
 /// Returns the stream of an output partition, which can be taken once.
 pub(crate) fn take_exchange_output(
-    state: &Arc<Mutex<ExplicitRepartitionState>>,
+    state: &Arc<Mutex<ExchangeState>>,
     partition: usize,
-) -> Result<RoundRobinReceiverStream> {
+) -> Result<ExchangeReceiverStream> {
     let shared = Arc::clone(state);
     let mut state = state.lock().map_err(|_| {
         datafusion_common::DataFusionError::Execution("repartition state lock poisoned".to_string())
@@ -441,13 +428,13 @@ pub(crate) fn take_exchange_output(
         ))
     })?;
     state.active_streams += 1;
-    Ok(RoundRobinReceiverStream {
+    Ok(ExchangeReceiverStream {
         state: shared,
         inner: receiver,
     })
 }
 
-fn round_robin_buffer_size(context: &TaskContext) -> usize {
+fn exchange_buffer_size(context: &TaskContext) -> usize {
     context
         .extension::<RepartitionBufferConfig>()
         .map(|config| config.buffer_size())
@@ -456,7 +443,7 @@ fn round_robin_buffer_size(context: &TaskContext) -> usize {
 
 /// Returns the batches for the output partitions, given the rows of the next
 /// batch of the input partition, or given nothing when the input partition has ended.
-fn partition_round_robin_batch(
+fn partition_exchange_batch(
     partitioner: &mut RowPartitioner,
     batch: Option<RecordBatch>,
 ) -> Result<Vec<(usize, RecordBatch)>> {
@@ -472,7 +459,7 @@ fn partition_round_robin_batch(
     Ok(partitions)
 }
 
-fn prune_closed_round_robin_senders(
+fn prune_closed_exchange_senders(
     output_senders: &mut [Option<Sender<Result<RecordBatch>>>],
 ) -> bool {
     let mut active = false;
@@ -489,7 +476,7 @@ fn prune_closed_round_robin_senders(
 
 /// Sends the batches to their output partitions, and returns whether
 /// an output partition is still read.
-async fn send_round_robin_partitions(
+async fn send_exchange_partitions(
     output_senders: &mut [Option<Sender<Result<RecordBatch>>>],
     partitions: Vec<(usize, RecordBatch)>,
 ) -> bool {
@@ -504,10 +491,10 @@ async fn send_round_robin_partitions(
             *output = None;
         }
     }
-    prune_closed_round_robin_senders(output_senders)
+    prune_closed_exchange_senders(output_senders)
 }
 
-async fn wait_for_all_round_robin_outputs_closed(
+async fn wait_for_all_exchange_outputs_closed(
     output_senders: &[Option<Sender<Result<RecordBatch>>>],
 ) {
     futures::future::join_all(
@@ -519,7 +506,7 @@ async fn wait_for_all_round_robin_outputs_closed(
     .await;
 }
 
-async fn execute_round_robin_input_partition(
+async fn execute_exchange_input_partition(
     mut input: SendableRecordBatchStream,
     output_senders: Vec<Sender<Result<RecordBatch>>>,
     input_partition: usize,
@@ -529,7 +516,7 @@ async fn execute_round_robin_input_partition(
     let mut partitioner = match partitioner {
         Ok(partitioner) => partitioner,
         Err(error) => {
-            broadcast_round_robin_error(
+            broadcast_exchange_error(
                 &mut output_senders,
                 error.context("failed to initialize repartition"),
             )
@@ -538,17 +525,17 @@ async fn execute_round_robin_input_partition(
         }
     };
 
-    while prune_closed_round_robin_senders(&mut output_senders) {
+    while prune_closed_exchange_senders(&mut output_senders) {
         let item = tokio::select! {
             biased;
-            _ = wait_for_all_round_robin_outputs_closed(&output_senders) => return,
+            _ = wait_for_all_exchange_outputs_closed(&output_senders) => return,
             item = input.next() => item,
         };
         let ended = item.is_none();
         // The error of the input is passed on as it is, so that the output
         // partitions fail with the error that the input has failed with.
         let partitions = item.transpose().and_then(|batch| {
-            partition_round_robin_batch(&mut partitioner, batch).map_err(|error| {
+            partition_exchange_batch(&mut partitioner, batch).map_err(|error| {
                 error.context(format!(
                     "repartition failed on input partition {input_partition}"
                 ))
@@ -556,12 +543,12 @@ async fn execute_round_robin_input_partition(
         });
         match partitions {
             Ok(partitions) => {
-                if !send_round_robin_partitions(&mut output_senders, partitions).await || ended {
+                if !send_exchange_partitions(&mut output_senders, partitions).await || ended {
                     return;
                 }
             }
             Err(error) => {
-                broadcast_round_robin_error(&mut output_senders, error).await;
+                broadcast_exchange_error(&mut output_senders, error).await;
                 return;
             }
         }
@@ -569,7 +556,7 @@ async fn execute_round_robin_input_partition(
 }
 
 /// Sends the error to every output partition that is still read.
-async fn broadcast_round_robin_error(
+async fn broadcast_exchange_error(
     output_senders: &mut [Option<Sender<Result<RecordBatch>>>],
     error: DataFusionError,
 ) {
@@ -679,9 +666,14 @@ impl ExecutionPlan for ExplicitRepartitionExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         match &self.properties.partitioning {
-            Partitioning::RoundRobinBatch(output_partitions) => {
-                self.initialize_round_robin(*output_partitions, context)?;
-                let stream = self.take_round_robin_output(partition)?;
+            Partitioning::RoundRobinBatch(_) => {
+                initialize_exchange(
+                    &self.state,
+                    &self.input,
+                    &self.properties.partitioning,
+                    context,
+                )?;
+                let stream = take_exchange_output(&self.state, partition)?;
                 Ok(Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),
                     stream,

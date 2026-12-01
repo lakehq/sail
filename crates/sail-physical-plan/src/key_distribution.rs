@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
-use datafusion::physical_plan::execution_plan::{
-    CardinalityEffect, EvaluationType, SchedulingType,
-};
+use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -16,7 +14,9 @@ use datafusion::physical_plan::{
 };
 use datafusion_common::{Result, Statistics, plan_err};
 
-use crate::repartition::{ExplicitRepartitionState, initialize_exchange, take_exchange_output};
+use crate::repartition::{
+    ExchangeState, compute_exchange_properties, initialize_exchange, take_exchange_output,
+};
 
 /// Distributes the rows of its input among its output partitions by the values
 /// of key expressions, so that the rows with the same values are in one partition.
@@ -38,7 +38,7 @@ use crate::repartition::{ExplicitRepartitionState, initialize_exchange, take_exc
 pub struct KeyDistributionExec {
     input: Arc<dyn ExecutionPlan>,
     properties: Arc<PlanProperties>,
-    state: Arc<Mutex<ExplicitRepartitionState>>,
+    state: Arc<Mutex<ExchangeState>>,
 }
 
 impl KeyDistributionExec {
@@ -47,25 +47,11 @@ impl KeyDistributionExec {
         keys: Vec<Arc<dyn PhysicalExpr>>,
         partitions: usize,
     ) -> Self {
-        let mut eq_properties = input.equivalence_properties().clone();
-        if input.output_partitioning().partition_count() > 1 {
-            eq_properties.clear_orderings();
-            eq_properties.clear_per_partition_constants();
-        }
-        let properties = Arc::new(
-            PlanProperties::new(
-                eq_properties,
-                Partitioning::Hash(keys, partitions),
-                input.pipeline_behavior(),
-                input.boundedness(),
-            )
-            .with_scheduling_type(SchedulingType::Cooperative)
-            .with_evaluation_type(EvaluationType::Eager),
-        );
+        let properties = compute_exchange_properties(&input, Partitioning::Hash(keys, partitions));
         Self {
             input,
             properties,
-            state: Arc::new(Mutex::new(ExplicitRepartitionState::default())),
+            state: Arc::new(Mutex::new(ExchangeState::default())),
         }
     }
 
@@ -264,20 +250,28 @@ mod tests {
         Ok((KeyDistributionExec::new(Arc::new(input), keys, 8), read))
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_rows_of_a_key_are_in_one_partition() -> Result<()> {
-        let (plan, _) = distribution(3, 50)?;
-        let context = Arc::new(TaskContext::default());
-        let streams = (0..8)
-            .map(|i| plan.execute(i, Arc::clone(&context)))
+    async fn collect_partitions(
+        plan: &KeyDistributionExec,
+        partitions: usize,
+        context: &Arc<TaskContext>,
+    ) -> Result<Vec<Result<Vec<RecordBatch>>>> {
+        let streams = (0..partitions)
+            .map(|i| plan.execute(i, Arc::clone(context)))
             .collect::<Result<Vec<_>>>()?;
-        let partitions = futures::future::try_join_all(
+        futures::future::try_join_all(
             streams
                 .into_iter()
                 .map(|stream| tokio::spawn(stream.try_collect::<Vec<_>>())),
         )
         .await
-        .map_err(|e| datafusion_common::DataFusionError::ExecutionJoin(Box::new(e)))?;
+        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_rows_of_a_key_are_in_one_partition() -> Result<()> {
+        let (plan, _) = distribution(3, 50)?;
+        let context = Arc::new(TaskContext::default());
+        let partitions = collect_partitions(&plan, 8, &context).await?;
         let mut seen: HashSet<i64> = HashSet::new();
         let mut rows = 0;
         let mut full = 0;
@@ -377,16 +371,7 @@ mod tests {
         let keys: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("k", 0))];
         let plan = KeyDistributionExec::new(Arc::new(input), keys, 8);
         let context = Arc::new(TaskContext::default());
-        let streams = (0..8)
-            .map(|i| plan.execute(i, Arc::clone(&context)))
-            .collect::<Result<Vec<_>>>()?;
-        let outputs = futures::future::try_join_all(
-            streams
-                .into_iter()
-                .map(|stream| tokio::spawn(stream.try_collect::<Vec<_>>())),
-        )
-        .await
-        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?;
+        let outputs = collect_partitions(&plan, 8, &context).await?;
         let mut rows = 0;
         let mut values = HashSet::new();
         for batches in outputs {
@@ -477,16 +462,7 @@ mod tests {
         let keys: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("k", 0))];
         let plan = KeyDistributionExec::new(Arc::new(input), keys, 8);
         let context = Arc::new(TaskContext::default());
-        let streams = (0..8)
-            .map(|i| plan.execute(i, Arc::clone(&context)))
-            .collect::<Result<Vec<_>>>()?;
-        let outputs = futures::future::try_join_all(
-            streams
-                .into_iter()
-                .map(|stream| tokio::spawn(stream.try_collect::<Vec<_>>())),
-        )
-        .await
-        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?;
+        let outputs = collect_partitions(&plan, 8, &context).await?;
         Ok(outputs.into_iter().map(|output| output.err()).collect())
     }
 

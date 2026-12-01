@@ -33,6 +33,7 @@ fn span(name: &'static str, path: &Path) -> Span {
 }
 
 #[async_trait::async_trait]
+#[warn(clippy::missing_trait_methods)]
 impl MultipartStore for RuntimeAwareMultipartStore {
     async fn create_multipart(&self, path: &Path) -> Result<MultipartId> {
         debug!("create_multipart: path: {path:?}");

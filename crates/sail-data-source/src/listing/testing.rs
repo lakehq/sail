@@ -41,6 +41,14 @@ impl Mode {
             Mode::Multipart => "COMPLETE",
         }
     }
+
+    /// The kind of the request that removes a staged file before it is published.
+    pub fn abort_request(&self) -> &'static str {
+        match self {
+            Mode::Rename => "DELETE",
+            Mode::Multipart => "ABORT",
+        }
+    }
 }
 
 /// A fault of the requests of one kind.
@@ -92,11 +100,15 @@ struct Shared {
 }
 
 impl Shared {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Records a request, and waits and fails as the test has asked for.
     /// Returns whether the response of the request is to be lost.
     async fn request(&self, kind: &'static str, detail: String) -> object_store::Result<bool> {
         let (gate, fault) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state();
             let gate = state
                 .gates
                 .get(kind)
@@ -200,13 +212,12 @@ impl FaultStore {
         &self.inner
     }
 
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.shared.state()
+    }
+
     fn fault(&self, fault: Fault) {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.faults.push(fault);
+        self.state().faults.push(fault);
     }
 
     /// Fails one request of the kind after `skip` such requests.
@@ -259,35 +270,22 @@ impl FaultStore {
             semaphore: Semaphore::new(0),
             waiting: AtomicUsize::new(0),
         });
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.gates.insert(kind, (location, Arc::clone(&gate)));
+        self.state()
+            .gates
+            .insert(kind, (location, Arc::clone(&gate)));
         gate
     }
 
     /// The requests that were received, with the random part
     /// of the names of staged objects replaced.
     pub fn requests(&self) -> Vec<String> {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.requests.iter().map(|x| normalize(x)).collect()
+        self.state().requests.iter().map(|x| normalize(x)).collect()
     }
 
     /// The number of requests of the kind that were received.
     pub fn count(&self, kind: &str) -> usize {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         let prefix = format!("{kind} ");
-        state
+        self.state()
             .requests
             .iter()
             .filter(|x| x.starts_with(&prefix))
@@ -295,22 +293,12 @@ impl FaultStore {
     }
 
     pub fn clear_requests(&self) {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .requests
-            .clear();
+        self.state().requests.clear();
     }
 
     /// The locations of the multipart uploads that are neither completed nor aborted.
     pub fn open_uploads(&self) -> Vec<String> {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut uploads: Vec<_> = state.uploads.values().cloned().collect();
+        let mut uploads: Vec<_> = self.state().uploads.values().cloned().collect();
         uploads.sort();
         uploads
     }
@@ -474,12 +462,7 @@ impl MultipartStore for FaultStore {
     async fn create_multipart(&self, path: &Path) -> object_store::Result<MultipartId> {
         let lost = self.shared.request("CREATE", path.to_string()).await?;
         let id = self.inner.create_multipart(path).await?;
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.uploads.insert(id.clone(), path.to_string());
+        self.state().uploads.insert(id.clone(), path.to_string());
         if lost { Err(failure("CREATE")) } else { Ok(id) }
     }
 
@@ -503,12 +486,7 @@ impl MultipartStore for FaultStore {
     ) -> object_store::Result<PutResult> {
         let lost = self.shared.request("COMPLETE", path.to_string()).await?;
         let result = self.inner.complete_multipart(path, id, parts).await?;
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .uploads
-            .remove(id);
+        self.state().uploads.remove(id);
         if lost {
             Err(failure("COMPLETE"))
         } else {
@@ -519,12 +497,7 @@ impl MultipartStore for FaultStore {
     async fn abort_multipart(&self, path: &Path, id: &MultipartId) -> object_store::Result<()> {
         self.shared.request("ABORT", path.to_string()).await?;
         self.inner.abort_multipart(path, id).await?;
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .uploads
-            .remove(id);
+        self.state().uploads.remove(id);
         Ok(())
     }
 }

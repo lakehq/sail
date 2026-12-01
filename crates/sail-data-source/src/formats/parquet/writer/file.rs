@@ -129,7 +129,7 @@ pub(super) fn build_writer_properties_builder(
 /// The file is not visible in the object store when [`Self::close`] succeeds.
 /// It becomes visible when the staged file that is returned is published.
 /// Dropping the writer before that abandons the upload.
-pub struct ParquetFileWriter {
+pub(super) struct ParquetFileWriter {
     inner: FileEncoder,
     /// The size of the data that is handed to the upload and not stored.
     uploading: Arc<AtomicUsize>,
@@ -152,14 +152,14 @@ enum FileEncoder {
 impl ParquetFileWriter {
     /// Creates the writer of the file at the location, with the upload
     /// that was started for it. The encoded data is handed to the upload
-    /// in pieces of at most `buffer_size` bytes.
-    pub fn try_new(
+    /// in pieces of at most `part_size` bytes.
+    pub(super) fn try_new(
         writer: StagedUpload,
         location: Path,
         schema: SchemaRef,
         props: WriterProperties,
         skip_arrow_metadata: bool,
-        buffer_size: usize,
+        part_size: usize,
         resources: Arc<EncodeResources>,
     ) -> Result<Self> {
         let uploading = writer.buffered();
@@ -168,7 +168,7 @@ impl ParquetFileWriter {
         let inner = if props.content_defined_chunking().is_none() {
             FileEncoder::Columns(Box::new(ColumnEncoder::try_new(
                 writer,
-                buffer_size,
+                part_size,
                 schema,
                 props,
                 skip_arrow_metadata,
@@ -199,7 +199,7 @@ impl ParquetFileWriter {
 
     /// Writes a batch to the file.
     /// Returns whether a row group received its last row during the call.
-    pub async fn write(&mut self, batch: &RecordBatch) -> Result<bool> {
+    pub(super) async fn write(&mut self, batch: &RecordBatch) -> Result<bool> {
         let flushed = match &mut self.inner {
             FileEncoder::Arrow {
                 writer,
@@ -226,7 +226,7 @@ impl ParquetFileWriter {
     }
 
     /// The number of rows written to the file so far.
-    pub fn rows(&self) -> u64 {
+    pub(super) fn rows(&self) -> u64 {
         self.rows
     }
 
@@ -239,7 +239,7 @@ impl ParquetFileWriter {
     /// this is called. The size is not known before the file has a row group.
     /// This waits for the first row group once the rows that the file has
     /// received have the given size before they are encoded.
-    pub async fn reaches_size(&mut self, size: u64) -> Result<bool> {
+    pub(super) async fn reaches_size(&mut self, size: u64) -> Result<bool> {
         let (bytes, rows) = match &mut self.inner {
             FileEncoder::Arrow { writer, .. } => (
                 writer.bytes_written(),
@@ -265,7 +265,7 @@ impl ParquetFileWriter {
 
     /// The number of row groups that have rows and are not in the file.
     #[cfg(test)]
-    pub fn row_groups_in_flight(&self) -> usize {
+    pub(super) fn row_groups_in_flight(&self) -> usize {
         match &self.inner {
             FileEncoder::Arrow { writer, .. } => usize::from(writer.in_progress_rows() > 0),
             FileEncoder::Columns(writer) => writer.row_groups_in_flight(),
@@ -274,7 +274,7 @@ impl ParquetFileWriter {
 
     /// The memory of the rows and row groups of the file that [`Self::flush`]
     /// adds to the file, excluding encoded data in the file buffer and upload.
-    pub fn flushable_size(&self) -> usize {
+    pub(super) fn flushable_size(&self) -> usize {
         match &self.inner {
             FileEncoder::Arrow { writer, .. } => writer.memory_size(),
             FileEncoder::Columns(writer) => writer.flushable_size(),
@@ -285,7 +285,7 @@ impl ParquetFileWriter {
     /// pool: the rows that are not encoded, the column writers, the row groups
     /// that are encoded and not in the file, and the encoded data that
     /// the object store has not stored.
-    pub fn memory_size(&self) -> usize {
+    pub(super) fn memory_size(&self) -> usize {
         match &self.inner {
             FileEncoder::Arrow { writer, .. } => {
                 writer.memory_size() + self.uploading.load(Ordering::Relaxed)
@@ -297,7 +297,7 @@ impl ParquetFileWriter {
     /// Encodes the rows that the file keeps for its jobs, and adds the row
     /// groups that have all their rows to the file. No row group ends early.
     /// A file that is encoded with content-defined chunking keeps no such rows.
-    pub async fn wait_for_jobs(&mut self) -> Result<()> {
+    pub(super) async fn wait_for_jobs(&mut self) -> Result<()> {
         match &mut self.inner {
             FileEncoder::Arrow { .. } => Ok(()),
             FileEncoder::Columns(writer) => Ok(writer.wait_for_jobs().await?),
@@ -307,7 +307,7 @@ impl ParquetFileWriter {
     /// Encodes the rows that the file has received and adds them to the file
     /// as row groups, so that the file keeps no rows and no row group in memory.
     /// The rows that the file receives after that are in another row group.
-    pub async fn flush(&mut self) -> Result<()> {
+    pub(super) async fn flush(&mut self) -> Result<()> {
         match &mut self.inner {
             FileEncoder::Arrow { writer, .. } => {
                 let _timer = self.resources.elapsed_compute().timer();
@@ -318,7 +318,7 @@ impl ParquetFileWriter {
     }
 
     /// Writes the remaining data and the footer, and uploads what remains.
-    pub async fn close(self) -> Result<StagedFile> {
+    pub(super) async fn close(self) -> Result<StagedFile> {
         let (size, publish) = match self.inner {
             FileEncoder::Arrow { mut writer, .. } => {
                 let _timer = self.resources.elapsed_compute().timer();

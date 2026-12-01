@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Formatter;
@@ -127,7 +126,7 @@ fn decompress_commit_message(
 /// Builds the compressed commit messages of a writer task that has staged the
 /// files under `table_path`. There is at least one message, and each contains a
 /// zstd-compressed slice of the file list with `table_path`-relative locations.
-pub fn commit_messages<'a>(
+pub(crate) fn commit_messages<'a>(
     table_path: &Path,
     files: impl IntoIterator<Item = &'a StagedFile>,
 ) -> Result<Vec<Vec<u8>>> {
@@ -255,18 +254,9 @@ async fn run_to_end(work: impl Future<Output = Result<()>> + Send + 'static) -> 
         Ok(result) => result,
         Err(e) => Err(commit_state_unknown(
             "the task that publishes the files of the write has not ended",
-            Some(DataFusionError::External(Box::new(e))),
+            DataFusionError::External(Box::new(e)),
         )),
     }
-}
-
-/// The message of a panic, for the error that reports the panic.
-pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
-    panic
-        .downcast_ref::<&str>()
-        .map(|x| x.to_string())
-        .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_string())
 }
 
 /// The commit of a write: the work that makes the staged files of the writer
@@ -541,7 +531,7 @@ impl WriteCommit {
                                     "the write could not prepare the table directory ({error}), \
                                     and the previous content could not be restored"
                                 ),
-                                Some(restore_err),
+                                restore_err,
                             )
                         }
                     })
@@ -567,7 +557,7 @@ impl WriteCommit {
             commit_state_unknown(
                 "the files of the write are published, but the old content \
                 of the table directory could not be deleted",
-                Some(e),
+                e,
             )
         })?;
         if self.write_success_file {
@@ -578,7 +568,7 @@ impl WriteCommit {
                     commit_state_unknown(
                         "the files of the write are published, \
                         but the _SUCCESS file could not be written",
-                        Some(e.into()),
+                        e.into(),
                     )
                 })?;
         }
@@ -649,7 +639,7 @@ impl WriteCommit {
                         "the files of the write could not be published ({error}), \
                         and the files that were published could not be deleted"
                     ),
-                    Some(e),
+                    e,
                 )
             }
         }
@@ -749,15 +739,11 @@ impl JobCommit for WriteCommit {
 /// Returns the error of a commit that has changed the table directory and
 /// that has not completed. The client of the write receives the error, and nothing
 /// attempts the write again.
-fn commit_state_unknown(
-    message: impl Into<String>,
-    source: Option<DataFusionError>,
-) -> DataFusionError {
-    let message = message.into();
-    DataFusionError::External(Box::new(match source {
-        Some(source) => CommitStateUnknownError::with_source(message, source),
-        None => CommitStateUnknownError::from(message),
-    }))
+fn commit_state_unknown(message: impl Into<String>, source: DataFusionError) -> DataFusionError {
+    DataFusionError::External(Box::new(CommitStateUnknownError::with_source(
+        message.into(),
+        source,
+    )))
 }
 
 /// Completes a listing table write after all writer tasks have finished.
@@ -970,7 +956,7 @@ pub fn count_schema() -> SchemaRef {
 }
 
 /// The output of the commit of a write.
-pub fn count_batch(count: u64) -> Result<RecordBatch> {
+fn count_batch(count: u64) -> Result<RecordBatch> {
     let count: ArrayRef = Arc::new(UInt64Array::from(vec![count]));
     Ok(RecordBatch::try_new(count_schema(), vec![count])?)
 }
@@ -978,7 +964,7 @@ pub fn count_batch(count: u64) -> Result<RecordBatch> {
 /// The output of a writer task: the number of rows that the task has written,
 /// and the number of writer tasks of the write, by which the commit of
 /// the write knows whether it has the output of all of them.
-pub fn writer_output_schema() -> SchemaRef {
+pub(crate) fn writer_output_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("count", DataType::UInt64, false),
         Field::new("tasks", DataType::UInt64, false),
@@ -986,7 +972,7 @@ pub fn writer_output_schema() -> SchemaRef {
 }
 
 /// The output of one of the writer tasks of a write.
-pub fn writer_output_batch(count: u64, tasks: usize) -> Result<RecordBatch> {
+pub(crate) fn writer_output_batch(count: u64, tasks: usize) -> Result<RecordBatch> {
     let count: ArrayRef = Arc::new(UInt64Array::from(vec![count]));
     let tasks: ArrayRef = Arc::new(UInt64Array::from(vec![tasks as u64]));
     Ok(RecordBatch::try_new(
