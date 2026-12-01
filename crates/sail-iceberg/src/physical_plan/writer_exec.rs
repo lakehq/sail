@@ -663,7 +663,17 @@ impl ExecutionPlan for IcebergWriterExec {
                         &table_url,
                     )?;
                     position_deletes
-                        .finish_deletion_vectors(&table_store, &data_store_ctx, &data_location)
+                        .finish_deletion_vectors(
+                            &table_store,
+                            &data_store_ctx,
+                            &data_location,
+                            context
+                                .session_config()
+                                .options()
+                                .execution
+                                .parquet
+                                .metadata_size_hint,
+                        )
                         .await?
                 } else {
                     position_deletes
