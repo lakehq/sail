@@ -12,6 +12,7 @@ use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{Expr, LogicalPlan};
 use sail_common::spec;
+use sail_function::scalar::datetime::timestamp::TimestampParser;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::TABLE_CHANGES;
@@ -45,19 +46,19 @@ impl PlanResolver<'_> {
 
         let session = self.ctx.state();
         let context = SimplifyContext::builder()
-            .with_schema(schema)
+            .with_schema(Arc::clone(&schema))
             .with_config_options(Arc::clone(session.config_options()))
             .with_query_execution_start_time(session.execution_props().query_execution_start_time)
             .build();
         let simplifier = ExprSimplifier::new(context);
         let mut options = vec![("readChangeFeed".to_string(), "true".to_string())];
         for (prefix, argument) in ["starting", "ending"].into_iter().zip(arguments) {
-            let expr = state.bind_query_parameters(argument)?;
+            let expr = simplifier.coerce(state.bind_query_parameters(argument)?, &schema)?;
             options.push(cdf_boundary_option(
                 function,
                 prefix,
                 simplifier.simplify(expr)?,
-                self.config.session_timezone_label(),
+                &self.config.session_timezone,
             )?);
         }
 
@@ -109,34 +110,28 @@ fn cdf_boundary_option(
     function: &str,
     prefix: &str,
     expr: Expr,
-    timezone: Arc<str>,
+    timezone: &str,
 ) -> PlanResult<(String, String)> {
     let Expr::Literal(value, _) = expr else {
         return Err(PlanError::invalid(format!(
             "{function} requires a constant {prefix} boundary"
         )));
     };
-    let (kind, value) = match value {
-        ScalarValue::Int32(Some(version)) => ("Version", version.to_string()),
-        ScalarValue::Int64(Some(version)) => ("Version", version.to_string()),
-        value if value.is_null() => {
-            return Err(PlanError::invalid(format!(
-                "{function} {prefix} boundary cannot be NULL"
-            )));
+    if value.is_null() {
+        return Err(PlanError::invalid(format!(
+            "{function} {prefix} boundary cannot be NULL"
+        )));
+    }
+    let micros = match &value {
+        ScalarValue::Int32(_) | ScalarValue::Int64(_) => {
+            return Ok((format!("{prefix}Version"), value.to_string()));
         }
-        value
-            if value.try_as_str().is_some()
-                || matches!(value.data_type(), DataType::Timestamp(_, Some(_))) =>
-        {
-            let timestamp =
-                value.cast_to(&DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)))?;
-            let micros = i64::try_from(timestamp)?;
-            let datetime = DateTime::from_timestamp_micros(micros)
-                .ok_or_else(|| PlanError::invalid("CDF boundary timestamp is out of range"))?;
-            (
-                "Timestamp",
-                datetime.to_rfc3339_opts(SecondsFormat::Micros, true),
-            )
+        value if let Some(Some(text)) = value.try_as_str() => TimestampParser::Ltz {
+            default_timezone: timezone.to_owned(),
+        }
+        .parse_unformatted(text)?,
+        value if let DataType::Timestamp(_, Some(zone)) = value.data_type() => {
+            i64::try_from(value.cast_to(&DataType::Timestamp(TimeUnit::Microsecond, Some(zone)))?)?
         }
         other => {
             return Err(PlanError::invalid(format!(
@@ -145,5 +140,10 @@ fn cdf_boundary_option(
             )));
         }
     };
-    Ok((format!("{prefix}{kind}"), value))
+    let datetime = DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| PlanError::invalid("CDF boundary timestamp is out of range"))?;
+    Ok((
+        format!("{prefix}Timestamp"),
+        datetime.to_rfc3339_opts(SecondsFormat::Micros, true),
+    ))
 }

@@ -656,7 +656,7 @@ def test_cdf_table_functions(spark, tmp_path):
     try:
         spark.sql("INSERT INTO cdf_sql_test VALUES (11)")
         spark.sql("INSERT INTO cdf_sql_test VALUES (22)")
-        query = "SELECT * FROM TaBlE_ChAnGeS('default.`cdf_sql_test`', 0 + 1, 1L) AS c WHERE c.id > 10"
+        query = "SELECT * FROM TaBlE_ChAnGeS('default.`cdf_sql_test`', 0L + 1, 1L) AS c WHERE c.id > 10"
         changes = spark.sql(query)
         assert changes.columns == ["id", "_change_type", "_commit_version", "_commit_timestamp"]
         assert changes.schema["_commit_timestamp"].dataType == TimestampType()
@@ -665,7 +665,7 @@ def test_cdf_table_functions(spark, tmp_path):
             assert spark.sql(f"SELECT id, _commit_version FROM {source}").collect() == [(22, 2)]  # noqa: S608
         assert (
             spark.sql(
-                "SELECT count(*) FROM table_changes(:table, :start)",
+                "SELECT count(*) FROM table_changes(:table, :start + 0L)",
                 args={"table": "cdf_sql_test", "start": 1},
             ).first()[0]
             == 2
@@ -698,6 +698,33 @@ def test_cdf_table_function_timestamp_boundaries(spark, tmp_path):
             assert spark.sql(f"SELECT id, _commit_version FROM {source} {bounds})").collect() == [(1, 1)]  # noqa: S608
         with pytest.raises(Exception, match="endingTimestamp is after the latest"):
             spark.sql(f"SELECT * FROM {source} 0, current_timestamp())").collect()  # noqa: S608
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", zone)
+
+
+@pytest.mark.parametrize(
+    ("boundary", "instant"),
+    [
+        ("2023", "2023-01-01T08:00:00+00:00"),
+        ("2023-11-05 01:30:00", "2023-11-05T08:30:00+00:00"),
+    ],
+)
+def test_cdf_table_function_local_timestamp(spark, tmp_path, boundary, instant):
+    path = tmp_path / "local_timestamp"
+    spark.range(1).write.format("delta").option("delta.enableChangeDataFeed", "true").save(str(path))
+    spark.range(1, 2).write.format("delta").mode("append").save(str(path))
+    for version in range(2):
+        # The second commit is one hour later, the other occurrence of 01:30 during the fall overlap.
+        timestamp = datetime.fromisoformat(instant).timestamp() + 3600 * version
+        os.utime(path / "_delta_log" / f"{version:020}.json", (timestamp, timestamp))
+    zone = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+    try:
+        rows = spark.sql(
+            "SELECT id, _commit_version FROM table_changes_by_path(:path, :boundary, :boundary)",
+            args={"path": str(path), "boundary": boundary},
+        ).collect()
+        assert rows == [(0, 0)]
     finally:
         spark.conf.set("spark.sql.session.timeZone", zone)
 
