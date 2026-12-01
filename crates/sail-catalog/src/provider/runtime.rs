@@ -9,7 +9,7 @@ use tokio::runtime::Handle;
 use super::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, StageTableOptions,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -103,6 +103,26 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
             .spawn(async move { inner.create_table(&database, &table, options).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute create_table: {e}")))?
+    }
+
+    async fn register_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        let inner = self.inner.clone();
+        let database = database.clone();
+        let table = table.to_owned();
+        let metadata_file = metadata_file.to_owned();
+        self.handle
+            .spawn(async move {
+                inner
+                    .register_iceberg_table(&database, &table, &metadata_file)
+                    .await
+            })
+            .await
+            .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn stage_table_replacement(

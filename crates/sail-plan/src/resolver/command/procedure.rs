@@ -247,10 +247,17 @@ impl PlanResolver<'_> {
             procedure,
         };
         if lake_source_name == "iceberg"
-            && matches!(invocation.procedure.name.as_str(), "migrate" | "snapshot")
+            && matches!(
+                invocation.procedure.name.as_str(),
+                "migrate" | "snapshot" | "register_table"
+            )
         {
-            self.bind_migration_tables(&manager, &mut invocation)
-                .await?;
+            self.bind_iceberg_catalog_procedure_tables(
+                &manager,
+                &procedure_catalog,
+                &mut invocation,
+            )
+            .await?;
         }
         let (target, mut planning_target) = match &invocation.procedure.target {
             LakeProcedureTarget::Catalog => (
@@ -455,12 +462,13 @@ impl PlanResolver<'_> {
         }))
     }
 
-    async fn bind_migration_tables(
+    async fn bind_iceberg_catalog_procedure_tables(
         &self,
         manager: &CatalogManager,
+        procedure_catalog: &str,
         invocation: &mut LakeProcedureInvocation,
     ) -> PlanResult<()> {
-        // Spark resolves both names in the caller's current namespace. Bind them before execution.
+        let register = invocation.procedure.name == "register_table";
         let mut destination = None;
         for (parameter, value) in invocation
             .procedure
@@ -480,8 +488,20 @@ impl PlanResolver<'_> {
                 let parsed = sail_sql_analyzer::expression::from_ast_object_name(
                     sail_sql_analyzer::parser::parse_object_name(name)?,
                 )?;
-                let parts =
-                    manager.resolve_fully_qualified_object_name(&Vec::<String>::from(parsed))?;
+                let parts = Vec::<String>::from(parsed);
+                let parts = if register {
+                    let reference = manager
+                        .resolve_table_reference_with_default_catalog(procedure_catalog, &parts)?;
+                    if reference.catalog() != procedure_catalog {
+                        return Err(PlanError::invalid(format!(
+                            "Cannot run procedure from catalog '{procedure_catalog}' against table '{name}' in catalog '{}'",
+                            reference.catalog()
+                        )));
+                    }
+                    reference.into_parts()
+                } else {
+                    manager.resolve_fully_qualified_object_name(&parts)?
+                };
                 *name = parts
                     .iter()
                     .map(|part| format!("`{}`", part.replace('`', "``")))

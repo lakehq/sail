@@ -7,6 +7,7 @@ import pyarrow as pa
 import pytest
 from pyiceberg.schema import Schema
 from pyiceberg.types import LongType, NestedField
+from pyspark.errors import PySparkException
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.plan import normalize_plan_text
@@ -642,3 +643,60 @@ def test_snapshot_procedures_on_diverged_history(spark, tmp_path):
         assert spark.table(table).orderBy("id").collect() == [(1,), (2,)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
+def test_register_table_at_metadata_file(spark, sql_catalog, tmp_path, populated):
+    # Apache Iceberg TestRegisterTableProcedure.testRegisterTable, with a newer unregistered snapshot.
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    source = sql_catalog.create_table("default.source", schema, location=(tmp_path / "source").as_uri())
+    if populated:
+        source.append(pa.table({"id": [1, 2]}))
+    metadata_file = source.metadata_location
+    expected = (source.current_snapshot().snapshot_id, 2, 1) if populated else (None, None, None)
+    source.append(pa.table({"id": [3]}))
+    files = set((tmp_path / "source").rglob("*"))
+    try:
+        result = spark.sql(
+            f"CALL sail.system.register_table(metadata_file => '{escape_sql_string_literal(metadata_file)}', "
+            "table => 'default.`registered.table`')"
+        )
+        assert (
+            result.schema.simpleString()
+            == "struct<current_snapshot_id:bigint,total_records_count:bigint,total_data_files_count:bigint>"
+        )
+        assert all(field.nullable for field in result.schema)
+        assert [tuple(row) for row in result.collect()] == [expected]
+        with pytest.raises(Exception, match="already exists"):
+            spark.sql(
+                f"CALL system.register_table('default.`registered.table`', '{source.metadata_location}')"
+            ).collect()
+        assert [r.id for r in spark.table("default.`registered.table`").orderBy("id").collect()] == (
+            [1, 2] if populated else []
+        )
+        assert set((tmp_path / "source").rglob("*")) == files
+    finally:
+        spark.sql("DROP TABLE IF EXISTS default.`registered.table`")
+    assert source.scan().to_arrow().num_rows == (3 if populated else 1)
+
+
+def test_register_table_preserves_existing_view(spark, sql_catalog):
+    source = sql_catalog.create_table("default.source", Schema(NestedField(1, "id", LongType(), required=False)))
+    spark.sql("CREATE VIEW registered_view AS SELECT 42 AS id")
+    try:
+        with pytest.raises(PySparkException, match="View already exists"):
+            spark.sql(f"CALL system.register_table('registered_view', '{source.metadata_location}')").collect()
+        assert spark.table("registered_view").first().id == 42
+    finally:
+        spark.sql("DROP VIEW registered_view")
+
+
+def test_register_table_rejects_invalid_metadata(spark, tmp_path):
+    path = tmp_path / "bad.metadata.json"
+    path.write_text("{}", encoding="utf-8")
+    for metadata_file in ["", str(path), str(tmp_path / "missing.metadata.json")]:
+        with pytest.raises(PySparkException):
+            spark.sql(
+                f"CALL system.register_table('invalid_registration', '{escape_sql_string_literal(metadata_file)}')"
+            ).collect()
+        assert not spark.catalog.tableExists("invalid_registration")

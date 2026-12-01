@@ -534,6 +534,12 @@ impl CatalogProvider for MemoryCatalogProvider {
             CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
         })?;
         db.check_known(table)?;
+        if db.views.contains_key(table) {
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::View,
+                table.into(),
+            ));
+        }
         if let Some(status) = db.tables.get(table) {
             match mode {
                 CreateTableMode::CreateIfNotExists => return Ok(status.clone()),
