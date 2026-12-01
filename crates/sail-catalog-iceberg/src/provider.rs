@@ -1529,7 +1529,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             name: table.to_string(),
             location,
             schema: Box::new(crate::r#gen::Schema::try_from(schema)?),
-            partition_spec,
+            partition_spec: Some(Box::new(partition_spec)),
             write_order,
             stage_create: Some(false),
             properties: if props.is_empty() { None } else { Some(props) },
@@ -1572,11 +1572,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         };
         let StageTableOptions::Definition(options) = options else {
             return Err(CatalogError::UnsupportedCapability(
-                "shallow clone in the Iceberg REST catalog".into(),
+                "file-table migration or shallow clone in the Iceberg REST catalog".into(),
             ));
         };
         if !options.format.eq_ignore_ascii_case("iceberg")
-            || !options.mode.is_replace()
+            || !(options.mode.is_replace()
+                || options.mode == sail_catalog::provider::CreateTableMode::Create)
             || options.bucket_by.is_some()
             || !options.constraints.is_empty()
         {
@@ -1593,6 +1594,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .load_table_result(database, table, config.access_delegation())
             .await;
         let (result, existing) = match loaded {
+            Ok(_) if !options.mode.is_replace() => {
+                return Err(CatalogError::AlreadyExists(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ));
+            }
             Ok(result) => (result, true),
             Err(CatalogError::NotFound(CatalogObject::Table, _))
                 if !options.mode.replace_requires_existing() =>
@@ -1618,11 +1625,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         (minimum.max(version) as i32).to_string(),
                     );
                 }
+                let partition_spec = build_partition_spec(&options.partition_by, None, &names)?;
                 let request = crate::r#gen::CreateTableRequest {
                     name: table.to_string(),
                     location: options.location.clone(),
                     schema: Box::new(crate::r#gen::Schema::try_from(schema)?),
-                    partition_spec: build_partition_spec(&options.partition_by, None, &names)?,
+                    partition_spec: Some(Box::new(partition_spec)),
                     write_order: build_sort_order(&options.sort_by, &names)?,
                     stage_create: Some(true),
                     properties: Some(properties),
@@ -1702,6 +1710,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             }
         };
         Ok(TableReplacement {
+            migration_backup: None,
             catalog_table,
             authority,
             require_existing: options.mode.replace_requires_existing(),
@@ -2612,12 +2621,7 @@ fn columns_to_nested_fields(
         } = col;
 
         let arrow_field = arrow::datatypes::Field::new(name, data_type.clone(), *nullable)
-            .with_metadata(
-                metadata
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            );
+            .with_metadata(metadata.iter().collect::<arrow::datatypes::Metadata>());
         let field_type = arrow_field_to_iceberg(&arrow_field)
             .map_err(CatalogError::DataFusionError)?
             .field_type
@@ -2678,10 +2682,7 @@ fn build_partition_spec(
     partition_by: &[CatalogPartitionField],
     bucket_by: Option<&CatalogTableBucketBy>,
     name_to_id: &HashMap<String, i32>,
-) -> CatalogResult<Option<Box<crate::r#gen::PartitionSpec>>> {
-    if partition_by.is_empty() && bucket_by.is_none() {
-        return Ok(None);
-    }
+) -> CatalogResult<crate::r#gen::PartitionSpec> {
     let mut partition_spec_builder = sail_iceberg::PartitionSpec::builder();
     for field in partition_by {
         if let Some(&source_id) = name_to_id.get(&field.column) {
@@ -2737,7 +2738,7 @@ fn build_partition_spec(
         }
     }
     let spec = partition_spec_builder.build();
-    Ok(Some(Box::new(crate::r#gen::PartitionSpec {
+    Ok(crate::r#gen::PartitionSpec {
         spec_id: Some(spec.spec_id()),
         fields: spec
             .fields()
@@ -2749,7 +2750,7 @@ fn build_partition_spec(
                 transform: Box::new(crate::r#gen::Transform(f.transform.to_string())),
             })
             .collect(),
-    })))
+    })
 }
 
 fn build_sort_order(
@@ -2926,6 +2927,35 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     use super::*;
+
+    #[test]
+    fn partition_statistics_updates_round_trip_through_rest_commit() -> serde_json::Result<()> {
+        use sail_iceberg::spec::{PartitionStatisticsFile, TableUpdate};
+
+        for (update, expected) in [
+            (
+                TableUpdate::SetPartitionStatistics {
+                    partition_statistics: PartitionStatisticsFile {
+                        snapshot_id: 17,
+                        statistics_path: "file:///stats.parquet".to_owned(),
+                        file_size_in_bytes: 401,
+                    },
+                },
+                serde_json::json!({"action": "set-partition-statistics", "partition-statistics": {
+                    "snapshot-id": 17, "statistics-path": "file:///stats.parquet", "file-size-in-bytes": 401
+                }}),
+            ),
+            (
+                TableUpdate::RemovePartitionStatistics { snapshot_id: 17 },
+                serde_json::json!({"action": "remove-partition-statistics", "snapshot-id": 17}),
+            ),
+        ] {
+            let rest: crate::r#gen::TableUpdate =
+                serde_json::from_value(serde_json::to_value(update)?)?;
+            assert_eq!(serde_json::to_value(rest)?, expected);
+        }
+        Ok(())
+    }
 
     struct TestContext {
         name: String,

@@ -930,13 +930,23 @@ pub(crate) async fn plan_iceberg_write(
             Table::load_with_metadata_location(
                 ctx.runtime_env().as_ref(),
                 table_url.clone(),
-                Some(metadata_path.clone()),
+                Some(
+                    planned_metadata_location
+                        .as_ref()
+                        .or(metadata_location.as_ref().filter(|_| catalog_managed_table))
+                        .unwrap_or(metadata_path)
+                        .clone(),
+                ),
             )
             .await?,
         )
     } else {
         None
     };
+    // The loaded table may be rooted at its metadata location rather than the given path.
+    let table_url = table
+        .as_ref()
+        .map_or(table_url, |table| table.table_url().clone());
     let existing_partition_columns = table
         .as_ref()
         .map(IcebergLakeSource::partition_columns_from_metadata)
@@ -1470,8 +1480,7 @@ fn create_table_arrow_schema(columns: Vec<LakeSourceCreateTableColumn>) -> Resul
                 if let Some(comment) = comment {
                     metadata.insert(ICEBERG_ARROW_FIELD_DOC_KEY.to_string(), comment);
                 }
-                let mut field = ArrowField::new(name, data_type, nullable)
-                    .with_metadata(metadata.into_iter().collect());
+                let mut field = ArrowField::new(name, data_type, nullable).with_metadata(metadata);
                 field = with_variant_extension_if_marked_storage(field);
                 Ok(field)
             },
@@ -1503,7 +1512,7 @@ pub(crate) fn create_table_partition_spec(
     Ok(partition_spec_builder.build())
 }
 
-fn iceberg_table_properties_from_catalog_create(
+pub(crate) fn iceberg_table_properties_from_catalog_create(
     properties: Vec<(String, String)>,
 ) -> Result<Vec<(String, String)>> {
     let catalog_table_option = sail_common_datafusion::datasource::CATALOG_TABLE_OPTION;

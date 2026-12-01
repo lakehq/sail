@@ -317,6 +317,7 @@ struct SnapshotChanges {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RewriteStats {
+    removed_bytes: u64,
     parent_live_files: i64,
     parent_live_rows: i64,
     deleted_files: i64,
@@ -325,6 +326,7 @@ struct RewriteStats {
 
 #[derive(Debug, Default)]
 struct RemovedPositionDeletes {
+    removed_bytes: u64,
     equality_delete_files: u64,
     equality_deletes: u64,
     position_delete_files: u64,
@@ -451,6 +453,7 @@ pub(crate) struct PreparedSnapshotCommit {
 pub(crate) struct CreatedPathCleanup {
     store_ctx: StoreContext,
     created_paths: Vec<ObjectPath>,
+    external_paths: Vec<(std::sync::Arc<dyn object_store::ObjectStore>, ObjectPath)>,
     cleanup_on_drop: bool,
 }
 
@@ -459,6 +462,7 @@ impl CreatedPathCleanup {
         Self {
             store_ctx,
             created_paths: Vec::new(),
+            external_paths: Vec::new(),
             cleanup_on_drop: true,
         }
     }
@@ -467,15 +471,33 @@ impl CreatedPathCleanup {
         self.created_paths.push(path);
     }
 
+    pub(crate) fn register_at(
+        &mut self,
+        store: std::sync::Arc<dyn object_store::ObjectStore>,
+        path: ObjectPath,
+    ) {
+        if std::sync::Arc::ptr_eq(&store, &self.store_ctx.prefixed) {
+            self.register(path);
+        } else {
+            self.external_paths.push((store, path));
+        }
+    }
+
     pub(crate) async fn cleanup(&mut self) {
         let paths = std::mem::take(&mut self.created_paths);
         self.cleanup_on_drop = false;
-        cleanup_created_paths(&self.store_ctx, &paths).await;
+        cleanup_created_paths(
+            &self.store_ctx,
+            &paths,
+            std::mem::take(&mut self.external_paths),
+        )
+        .await;
     }
 
     pub(crate) fn disarm(&mut self) {
         self.cleanup_on_drop = false;
         self.created_paths.clear();
+        self.external_paths.clear();
     }
 
     pub(crate) fn publication_started(&mut self) {
@@ -489,15 +511,18 @@ impl CreatedPathCleanup {
 
 impl Drop for CreatedPathCleanup {
     fn drop(&mut self) {
-        if !self.cleanup_on_drop || self.created_paths.is_empty() {
+        if !self.cleanup_on_drop
+            || (self.created_paths.is_empty() && self.external_paths.is_empty())
+        {
             return;
         }
         let store_ctx = self.store_ctx.clone();
         let paths = std::mem::take(&mut self.created_paths);
+        let external = std::mem::take(&mut self.external_paths);
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
-                    cleanup_created_paths(&store_ctx, &paths).await;
+                    cleanup_created_paths(&store_ctx, &paths, external).await;
                 });
             }
             Err(error) => {
@@ -536,7 +561,18 @@ impl PreparedSnapshotCommit {
     }
 }
 
-async fn cleanup_created_paths(store_ctx: &StoreContext, paths: &[ObjectPath]) {
+async fn cleanup_created_paths(
+    store_ctx: &StoreContext,
+    paths: &[ObjectPath],
+    external: Vec<(std::sync::Arc<dyn object_store::ObjectStore>, ObjectPath)>,
+) {
+    for (store, path) in external {
+        if let Err(error) = store.delete(&path).await
+            && !matches!(error, object_store::Error::NotFound { .. })
+        {
+            log::warn!("Failed to remove uncommitted Iceberg object {path}: {error}");
+        }
+    }
     let paths = paths.iter().rev().cloned().collect::<Vec<_>>();
     let locations = futures::stream::iter(paths.into_iter().map(Ok));
     let mut deletions = store_ctx.prefixed.delete_stream(Box::pin(locations));
@@ -752,6 +788,15 @@ impl<'a> SnapshotProducer<'a> {
                     Self::materialize_inherited_entry(entry.as_ref().clone(), &parent, &mut None)?;
                 entry.data_file.partition_spec_id = parent.partition_spec_id;
                 if removes(&entry.data_file) {
+                    let bytes = match entry.data_file.content_size_in_bytes {
+                        Some(size) => u64::try_from(size)
+                            .map_err(|_| "Invalid Iceberg delete content size")?,
+                        None => entry.data_file.file_size_in_bytes,
+                    };
+                    removed.removed_bytes = removed
+                        .removed_bytes
+                        .checked_add(bytes)
+                        .ok_or("Iceberg removed delete file size overflow")?;
                     let rows = if entry.data_file.content
                         == crate::spec::DataContentType::EqualityDeletes
                     {
@@ -899,6 +944,10 @@ impl<'a> SnapshotProducer<'a> {
                 )?;
                 entry.data_file.partition_spec_id = parent_manifest_file.partition_spec_id;
                 if removed_data_file_paths.contains(&entry.data_file.file_path) {
+                    stats.removed_bytes = stats
+                        .removed_bytes
+                        .checked_add(entry.data_file.file_size_in_bytes)
+                        .ok_or("Iceberg removed data file size overflow")?;
                     stats.deleted_files = stats
                         .deleted_files
                         .checked_add(1)
@@ -1141,34 +1190,16 @@ impl<'a> SnapshotProducer<'a> {
         let new_sequence_number = self.tx.next_sequence_number(format_version)?;
 
         let parent_snapshot = self.tx.snapshot();
-        let parent_manifest_list_path_str = parent_snapshot.manifest_list();
         let mut parent_manifest_entries = Vec::new();
-
         if !self.is_bootstrap
             && update_kind.carries_parent_manifests()
-            && !parent_manifest_list_path_str.is_empty()
+            && (!parent_snapshot.manifest_list().is_empty()
+                || parent_snapshot.manifests().is_some())
         {
-            let (store_ref, manifest_list_path) = store_ctx
-                .resolve(parent_manifest_list_path_str)
-                .map_err(|e| format!("{}", e))?;
-
-            log::trace!(
-                "snapshot producer: loading parent manifest list: {}",
-                manifest_list_path
-            );
-            let manifest_list_data = store_ref
-                .get(&manifest_list_path)
-                .await
-                .map_err(|e| format!("Failed to get parent manifest list: {}", e))?
-                .bytes()
-                .await
-                .map_err(|e| format!("Failed to read parent manifest list bytes: {}", e))?;
             let parent_manifest_list =
-                crate::spec::ManifestList::parse_with_version(&manifest_list_data, format_version)?;
-            log::trace!(
-                "snapshot producer: found parent manifest files: {}",
-                parent_manifest_list.entries().len()
-            );
+                crate::io::load_snapshot_manifest_list(store_ctx, parent_snapshot)
+                    .await
+                    .map_err(|e| format!("Failed to load parent manifest list: {e}"))?;
             for mut manifest_file in parent_manifest_list.into_entries() {
                 populate_retained_manifest_counts(store_ctx, &mut manifest_file).await?;
                 parent_manifest_entries.push(manifest_file);
@@ -1243,6 +1274,16 @@ impl<'a> SnapshotProducer<'a> {
         };
 
         if let Some(stats) = rewrite_stats {
+            let removed_bytes = stats
+                .removed_bytes
+                .checked_add(removed_position_deletes.removed_bytes)
+                .ok_or("Iceberg removed file size overflow")?;
+            if update_kind == SnapshotUpdateKind::RewriteDataFiles && removed_bytes > 0 {
+                summary = summary.with_property(
+                    summary_properties::REMOVED_FILES_SIZE,
+                    removed_bytes.to_string(),
+                );
+            }
             let added_files = i64::try_from(added_data_file_count)
                 .map_err(|_| "Iceberg added data file count exceeds i64".to_string())?;
             let added_rows = i64::try_from(added_records)

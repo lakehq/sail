@@ -10,16 +10,19 @@ use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::common::config::{CsvOptions, TableParquetOptions};
 use datafusion::common::parsers::CompressionTypeVariant;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{
     Constraint, Constraints, JoinSide, Result, ScalarValue, Statistics, plan_datafusion_err,
     plan_err,
 };
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
+use datafusion::datasource::physical_plan::parquet::{
+    CachedParquetFileReaderFactory, ParquetFileReaderFactory,
+};
 use datafusion::datasource::physical_plan::{
-    ArrowSource, AvroSource, FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig,
-    FileSource, JsonSource, ParquetSource,
+    FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig, FileSource, JsonSource,
+    ParquetSource,
 };
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::{DataSource, DataSourceExec};
@@ -28,8 +31,8 @@ use datafusion::execution::{SessionStateDefaults, TaskContext};
 use datafusion::functions::core::greatest::GreatestFunc;
 use datafusion::functions::core::input_file_name::InputFileNameFunc;
 use datafusion::functions::core::least::LeastFunc;
+use datafusion::functions::core::overlay::OverlayFunc;
 use datafusion::functions::core::with_metadata::WithMetadataFunc;
-use datafusion::functions::string::overlay::OverlayFunc;
 use datafusion::functions::string::repeat::RepeatFunc;
 use datafusion::functions_nested::extract::ArrayElement;
 use datafusion::functions_nested::map_extract::MapExtract;
@@ -47,6 +50,7 @@ use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use datafusion::physical_expr::equivalence::{EquivalenceClass, EquivalenceGroup};
 use datafusion::physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr::{
     AcrossPartitions, ConstExpr, EquivalenceProperties, LexOrdering, LexRequirement, Partitioning,
     PhysicalExpr, PhysicalSortExpr,
@@ -112,11 +116,12 @@ use sail_common_datafusion::input_file::{
 use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
 use sail_common_datafusion::schema_evolution::{
-    SchemaEvolutionCastColumnExpr, SchemaEvolutionDefaultExpr,
-    SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, SchemaEvolutionTimezoneMode,
-    StructFieldMatching,
+    SchemaEvolutionCastColumnExpr, SchemaEvolutionCastMode, SchemaEvolutionDefaultExpr,
+    SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
 };
 use sail_common_datafusion::udf::StreamUDF;
+use sail_data_source::formats::arrow::ArrowSource;
+use sail_data_source::formats::avro::AvroSource;
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
 use sail_data_source::formats::csv::CsvSource;
@@ -130,6 +135,7 @@ use sail_data_source::formats::socket::{SocketReadOptions, SocketSourceExec};
 use sail_data_source::formats::text::source::TextSource;
 use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
 use sail_data_source::listing::delete::FileDeleteExec;
+use sail_data_source::listing::partition_write::{HivePartitionFloat, HivePartitionWriteExec};
 use sail_data_source::options::r#gen::RateReadOptions;
 use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
@@ -143,9 +149,11 @@ use sail_delta_lake::spec::{
 };
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
 use sail_function::aggregate::array_agg::ArrayAgg;
+use sail_function::aggregate::bit_and_or_xor::{BitwiseOperation, BitwiseOperationType};
 use sail_function::aggregate::bitmap_and_agg::BitmapAndAgg;
 use sail_function::aggregate::bitmap_construct_agg::BitmapConstructAgg;
 use sail_function::aggregate::bitmap_or_agg::BitmapOrAgg;
+use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::first_last::{FirstValue, LastValue};
 use sail_function::aggregate::grouping_id::GroupingId;
@@ -178,6 +186,7 @@ use sail_function::scalar::collection::element::CollectionElement;
 use sail_function::scalar::collection::reverse::Reverse;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
+use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::correlation_cast::CorrelationCast;
 use sail_function::scalar::csv::SchemaOfCsv;
@@ -252,6 +261,8 @@ use sail_function::scalar::mixed_numeric::MixedNumeric;
 use sail_function::scalar::multi_expr::MultiExpr;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::predicate::rewrite_like_pattern::RewriteLikePatternFunc;
+use sail_function::scalar::predicate::rlike::RLike;
+use sail_function::scalar::spark_order_key::SparkOrderKey;
 use sail_function::scalar::string::base32::{FromBase32, ToBase32};
 use sail_function::scalar::string::base64::{Base64, Unbase64};
 use sail_function::scalar::string::btrim::BTrimFunc;
@@ -303,6 +314,7 @@ use sail_function::scalar::xml::to_xml::ToXml;
 use sail_function::scalar::xml::xpath::Xpath;
 use sail_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
 use sail_function::window::{FirstLastValue, FirstLastValueKind, Ntile};
+use sail_iceberg::datasource::imported_source::IcebergImportedFileSource;
 use sail_iceberg::physical_plan::merge_metadata_exec::UnsupportedIcebergRowScanExec;
 use sail_iceberg::physical_plan::{
     IcebergCommitExec, IcebergDeleteApplyExec, IcebergDiscoveryExec,
@@ -324,6 +336,11 @@ use sail_physical_plan::map_partitions::MapPartitionsExec;
 use sail_physical_plan::merge_cardinality_check::MergeCardinalityCheckExec;
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
 use sail_physical_plan::range::RangeExec;
+use sail_physical_plan::range_sample::{RangePartitionResampleExec, RangePartitionSampleExec};
+use sail_physical_plan::range_split::{
+    RangeChannelExec, RangeResampleDecisionExec, RangeResampleExec, RangeSampleOptions,
+    RangeSplitPointsExec,
+};
 use sail_physical_plan::remote_checkpoint::{
     CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
 };
@@ -697,7 +714,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 predicate,
                 output_partitioning,
                 struct_field_matching,
-                timezone_mode,
+                cast_mode,
                 virtual_columns,
             }) => {
                 let mut base_config = try_decode_message(&base_config)?;
@@ -754,8 +771,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     &object_store_url,
                     &ctx.session_id(),
                 );
-                let reader_factory =
-                    Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+                let cast_mode = Self::try_decode_schema_evolution_cast_mode(cast_mode)?;
+                let cached_reader = CachedParquetFileReaderFactory::new(store, metadata_cache);
+                let reader_factory: Arc<dyn ParquetFileReaderFactory> =
+                    if cast_mode == SchemaEvolutionCastMode::Parquet {
+                        Arc::new(
+                            sail_data_source::formats::parquet::ListingParquetReaderFactory(
+                                cached_reader,
+                            ),
+                        )
+                    } else {
+                        Arc::new(cached_reader)
+                    };
                 let mut source = ParquetSource::new(table_schema)
                     .with_parquet_file_reader_factory(reader_factory)
                     .with_table_parquet_options(options);
@@ -770,19 +797,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 )?;
                 let struct_field_matching =
                     Self::try_decode_struct_field_matching(struct_field_matching)?;
-                let timezone_mode = Self::try_decode_schema_evolution_timezone_mode(timezone_mode)?;
-                let adapter_factory = match timezone_mode {
-                    SchemaEvolutionTimezoneMode::Strict => {
-                        SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(
-                            struct_field_matching,
-                        )
-                    }
-                    SchemaEvolutionTimezoneMode::Relaxed => {
-                        SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new_relaxed_timezone(
-                            struct_field_matching,
-                        )
-                    }
-                };
+                let adapter_factory =
+                    SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::with_cast_mode(
+                        struct_field_matching,
+                        cast_mode,
+                    );
                 let source = FileScanConfigBuilder::from(source)
                     .with_expr_adapter(Some(Arc::new(adapter_factory)))
                     .build();
@@ -800,14 +819,21 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 Ok(Arc::new(scan))
             }
-            NodeKind::Arrow(r#gen::ArrowExecNode { base_config }) => {
+            NodeKind::Arrow(r#gen::ArrowExecNode {
+                base_config,
+                struct_field_matching,
+            }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let field_matching = Self::try_decode_struct_field_matching(struct_field_matching)?;
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(ArrowSource::new_file_source(table_schema)),
+                    Arc::new(
+                        ArrowSource::new_file_source(table_schema)
+                            .with_field_matching(field_matching),
+                    ),
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
@@ -858,34 +884,31 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 base_config,
                 format,
             }) => {
-                let format = match format.as_str() {
-                    "avro" => sail_iceberg::spec::DataFileFormat::Avro,
-                    "orc" => sail_iceberg::spec::DataFileFormat::Orc,
-                    _ => return plan_err!("Invalid imported Iceberg file format: {format}"),
-                };
+                if format != "avro" {
+                    return plan_err!("Unsupported imported Iceberg file format: {format}");
+                }
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(
-                        sail_iceberg::datasource::imported_source::IcebergImportedFileSource::new(
-                            table_schema,
-                            format,
-                        ),
-                    ),
+                    Arc::new(IcebergImportedFileSource::new(table_schema)),
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
-            NodeKind::Avro(r#gen::AvroExecNode { base_config }) => {
+            NodeKind::Avro(r#gen::AvroExecNode {
+                base_config,
+                struct_field_matching,
+            }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let field_matching = Self::try_decode_struct_field_matching(struct_field_matching)?;
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(AvroSource::new(table_schema)),
+                    Arc::new(AvroSource::new(table_schema).with_field_matching(field_matching)),
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
@@ -1016,6 +1039,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 partition_prefix_len,
                 fetch,
                 window_fn_kind,
+                ranking_field,
             }) => {
                 let [input] = inputs else {
                     return plan_err!(
@@ -1051,13 +1075,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         expr.len().saturating_sub(1)
                     );
                 }
-                Ok(Arc::new(PartitionedTopKExec::try_new(
+                let mut top_k = PartitionedTopKExec::try_new(
                     Arc::clone(input),
                     expr,
                     partition_prefix_len,
                     fetch,
                     window_fn_kind,
-                )?))
+                )?;
+                if let Some(ranking_field) = ranking_field {
+                    top_k = top_k.with_ranking_field(try_decode_field_ref(&ranking_field)?)?;
+                }
+                Ok(Arc::new(top_k))
             }
             NodeKind::DeltaWriter(delta_writer) => {
                 let r#gen::DeltaWriterExecNode {
@@ -1481,6 +1509,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .map_err(|e| plan_datafusion_err!("invalid file delete path: {e}"))?;
                 Ok(Arc::new(FileDeleteExec::new(object_store_url, path)))
             }
+            NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                Ok(Arc::new(HivePartitionWriteExec::new(input)))
+            }
             NodeKind::StreamCollector(r#gen::StreamCollectorExecNode { input }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1584,6 +1617,80 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
                     column_name,
                     Arc::new(schema),
+                )?))
+            }
+            NodeKind::RangePartitionResample(r#gen::RangePartitionResampleExecNode {
+                input,
+                fraction,
+                partitions,
+            }) => Ok(Arc::new(RangePartitionResampleExec::try_new(
+                try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
+                fraction,
+                partitions
+                    .into_iter()
+                    .map(|p| usize::try_from(p).map_err(|e| plan_datafusion_err!("{e}")))
+                    .collect::<Result<Vec<_>>>()?,
+            )?)),
+            NodeKind::RangePartitionSample(r#gen::RangePartitionSampleExecNode {
+                input,
+                sample_size,
+            }) => Ok(Arc::new(RangePartitionSampleExec::try_new(
+                try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
+                usize::try_from(sample_size).map_err(|e| plan_datafusion_err!("{e}"))?,
+            )?)),
+            NodeKind::RangeSplitPoints(r#gen::RangeSplitPointsExecNode {
+                sample,
+                resample,
+                options,
+            }) => Ok(Arc::new(RangeSplitPointsExec::try_new(
+                try_decode_physical_plan_with_converter(ctx, self, proto_converter, &sample)?,
+                try_decode_physical_plan_with_converter(ctx, self, proto_converter, &resample)?,
+                decode_range_sample_options(options)?,
+            )?)),
+            NodeKind::RangeResample(r#gen::RangeResampleExecNode { input, decisions }) => {
+                Ok(Arc::new(RangeResampleExec::try_new(
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
+                    try_decode_physical_plan_with_converter(
+                        ctx,
+                        self,
+                        proto_converter,
+                        &decisions,
+                    )?,
+                )?))
+            }
+            NodeKind::RangeResampleDecision(r#gen::RangeResampleDecisionExecNode {
+                sample,
+                options,
+            }) => Ok(Arc::new(RangeResampleDecisionExec::try_new(
+                try_decode_physical_plan_with_converter(ctx, self, proto_converter, &sample)?,
+                decode_range_sample_options(options)?,
+            )?)),
+            NodeKind::RangeChannel(r#gen::RangeChannelExecNode {
+                input,
+                split_points,
+                ordering,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let split_points = try_decode_physical_plan_with_converter(
+                    ctx,
+                    self,
+                    proto_converter,
+                    &split_points,
+                )?;
+                let ordering = ordering.ok_or_else(|| {
+                    plan_datafusion_err!("RangeChannelExec is missing its ordering")
+                })?;
+                let ordering = self.try_decode_lex_ordering(
+                    &ordering,
+                    input.schema().as_ref(),
+                    ctx,
+                    proto_converter,
+                )?;
+                Ok(Arc::new(RangeChannelExec::try_new(
+                    input,
+                    split_points,
+                    ordering,
                 )?))
             }
             NodeKind::SeededRandom(r#gen::SeededRandomExecNode {
@@ -2390,10 +2497,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 stage_input.properties().equivalence_properties(),
                 proto_converter,
             )?;
-            let partitioning = self.try_encode_partitioning(
-                stage_input.properties().output_partitioning(),
-                proto_converter,
-            )?;
+            let partitioning = stage_input.properties().output_partitioning();
+            let partitioning = match partitioning {
+                Partitioning::Hash(exprs, count) if exprs.iter().any(uses_stage_scalar) => self
+                    .try_encode_partitioning(
+                        &Partitioning::UnknownPartitioning(*count),
+                        proto_converter,
+                    )?,
+                _ => self.try_encode_partitioning(partitioning, proto_converter)?,
+            };
             let bounded = match stage_input.properties().boundedness {
                 Boundedness::Bounded => true,
                 Boundedness::Unbounded {
@@ -2621,6 +2733,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 partition_prefix_len,
                 fetch,
                 window_fn_kind: Self::try_encode_partitioned_top_k_window_fn_kind(top_k.fn_kind()),
+                ranking_field: top_k
+                    .ranking_field()
+                    .map(try_encode_field_ref)
+                    .transpose()?,
             })
         } else if let Some(data_source) = node.downcast_ref::<RemoteDataSourceExec>() {
             let data_source = data_source.data_source();
@@ -2695,8 +2811,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         options,
                     })
                 } else if let Some(parquet_source) = file_source.downcast_ref::<ParquetSource>() {
+                    // The Parquet node carries the adapter configuration separately.
+                    let mut base_scan = file_scan.clone();
+                    base_scan.expr_adapter_factory = None;
                     let base_config = try_encode_message(serialize_file_scan_config(
-                        file_scan,
+                        &base_scan,
                         self,
                         proto_converter,
                     )?)?;
@@ -2714,7 +2833,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             )
                         })
                         .transpose()?;
-                    let (struct_field_matching, timezone_mode) =
+                    let (struct_field_matching, cast_mode) =
                         Self::parquet_schema_evolution_modes(file_scan)?;
                     NodeKind::Parquet(r#gen::ParquetExecNode {
                         base_config,
@@ -2724,9 +2843,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         struct_field_matching: Self::try_encode_struct_field_matching(
                             struct_field_matching,
                         ),
-                        timezone_mode: Self::try_encode_schema_evolution_timezone_mode(
-                            timezone_mode,
-                        ),
+                        cast_mode: Self::try_encode_schema_evolution_cast_mode(cast_mode),
                         virtual_columns: parquet_source
                             .table_schema()
                             .virtual_columns()
@@ -2746,23 +2863,40 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         base_config,
                         file_compression_type,
                     })
-                } else if file_source.is::<ArrowSource>() {
+                } else if let Some(arrow_source) = file_source.downcast_ref::<ArrowSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
                         proto_converter,
                     )?)?;
-                    NodeKind::Arrow(r#gen::ArrowExecNode { base_config })
-                } else if let Some(imported) = file_source.downcast_ref::<sail_iceberg::datasource::imported_source::IcebergImportedFileSource>() {
-                    let base_config = try_encode_message(serialize_file_scan_config(file_scan, self, proto_converter)?)?;
-                    NodeKind::IcebergImported(r#gen::IcebergImportedExecNode { base_config, format: match imported.format() { sail_iceberg::spec::DataFileFormat::Orc => "orc", _ => "avro" }.into() })
-                } else if file_source.is::<AvroSource>() {
+                    let struct_field_matching =
+                        Self::try_encode_struct_field_matching(arrow_source.field_matching());
+                    NodeKind::Arrow(r#gen::ArrowExecNode {
+                        base_config,
+                        struct_field_matching,
+                    })
+                } else if file_source.is::<IcebergImportedFileSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
                         proto_converter,
                     )?)?;
-                    NodeKind::Avro(r#gen::AvroExecNode { base_config })
+                    NodeKind::IcebergImported(r#gen::IcebergImportedExecNode {
+                        base_config,
+                        format: "avro".into(),
+                    })
+                } else if let Some(avro_source) = file_source.downcast_ref::<AvroSource>() {
+                    let base_config = try_encode_message(serialize_file_scan_config(
+                        file_scan,
+                        self,
+                        proto_converter,
+                    )?)?;
+                    let struct_field_matching =
+                        Self::try_encode_struct_field_matching(avro_source.field_matching());
+                    NodeKind::Avro(r#gen::AvroExecNode {
+                        base_config,
+                        struct_field_matching,
+                    })
                 } else {
                     return plan_err!("unsupported data source node: {data_source:?}");
                 }
@@ -3226,6 +3360,79 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 column_name: spark_partition_id.column_name().to_string(),
                 schema,
             })
+        } else if let Some(resample) = node.downcast_ref::<RangePartitionResampleExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                resample.input().clone(),
+            )?;
+            NodeKind::RangePartitionResample(r#gen::RangePartitionResampleExecNode {
+                input,
+                fraction: resample.fraction(),
+                partitions: resample.partitions().iter().map(|&p| p as u64).collect(),
+            })
+        } else if let Some(sample) = node.downcast_ref::<RangePartitionSampleExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                sample.input().clone(),
+            )?;
+            NodeKind::RangePartitionSample(r#gen::RangePartitionSampleExecNode {
+                input,
+                sample_size: sample.sample_size() as u64,
+            })
+        } else if let Some(split_points) = node.downcast_ref::<RangeSplitPointsExec>() {
+            NodeKind::RangeSplitPoints(r#gen::RangeSplitPointsExecNode {
+                sample: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    split_points.sample().clone(),
+                )?,
+                resample: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    split_points.resample().clone(),
+                )?,
+                options: Some(encode_range_sample_options(split_points.options())),
+            })
+        } else if let Some(decision) = node.downcast_ref::<RangeResampleDecisionExec>() {
+            NodeKind::RangeResampleDecision(r#gen::RangeResampleDecisionExecNode {
+                sample: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    decision.sample().clone(),
+                )?,
+                options: Some(encode_range_sample_options(decision.options())),
+            })
+        } else if let Some(resample) = node.downcast_ref::<RangeResampleExec>() {
+            NodeKind::RangeResample(r#gen::RangeResampleExecNode {
+                input: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    resample.input().clone(),
+                )?,
+                decisions: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    resample.decisions().clone(),
+                )?,
+            })
+        } else if let Some(channel) = node.downcast_ref::<RangeChannelExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                channel.input().clone(),
+            )?;
+            let split_points = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                channel.split_points().clone(),
+            )?;
+            NodeKind::RangeChannel(r#gen::RangeChannelExecNode {
+                input,
+                split_points,
+                ordering: Some(self.try_encode_lex_ordering(channel.ordering(), proto_converter)?),
+            })
         } else if let Some(coalesce) = node.downcast_ref::<CoalesceExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,
@@ -3677,6 +3884,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 input,
                 rewrite_data_files,
             })
+        } else if let Some(write) = node.downcast_ref::<HivePartitionWriteExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                Arc::clone(write.input()),
+            )?;
+            NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input })
         } else if let Some(file_delete_exec) = node.downcast_ref::<FileDeleteExec>() {
             NodeKind::FileDelete(r#gen::FileDeleteExecNode {
                 object_store_url: file_delete_exec.object_store_url().as_str().to_string(),
@@ -3825,6 +4039,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = XpathTyped::new(kind);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
+            UdfKind::VariantToJson(r#gen::SparkToJsonUdf { session_timezone }) => {
+                let udf = VariantToJsonUdf::new(Arc::from(session_timezone));
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
+            UdfKind::SparkToJson(r#gen::SparkToJsonUdf { session_timezone }) => {
+                let udf = ToJson::new(Arc::from(session_timezone));
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
             UdfKind::SparkToXml(r#gen::SparkToXmlUdf { session_timezone }) => {
                 let udf = ToXml::new(Arc::from(session_timezone));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
@@ -3889,6 +4111,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     _ => return plan_err!("unknown string conversion function: {name}"),
                 };
                 return Ok(Arc::new(udf));
+            }
+            UdfKind::SparkFloatToDecimal(r#gen::SparkFloatToDecimalUdf {
+                precision,
+                scale,
+                null_on_overflow,
+            }) => {
+                let precision = u8::try_from(precision)
+                    .map_err(|_| plan_datafusion_err!("invalid decimal precision: {precision}"))?;
+                let scale = i8::try_from(scale)
+                    .map_err(|_| plan_datafusion_err!("invalid decimal scale: {scale}"))?;
+                let udf = FloatToDecimal::new(precision, scale, null_on_overflow);
+                return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf { session_timezone }) => {
                 let udf = DateFormat::new(Arc::from(session_timezone));
@@ -4056,6 +4290,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             "spark_array_compact" => Ok(Arc::new(ScalarUDF::from(ArrayCompact::new()))),
             "spark_cast_string_to_int32" => Ok(Arc::new(ScalarUDF::from(CastStringToInt32::new()))),
+            "sail_hive_partition_float" => {
+                Ok(Arc::new(ScalarUDF::from(HivePartitionFloat::default())))
+            }
             "vector_cosine_similarity" => {
                 Ok(Arc::new(ScalarUDF::from(VectorCosineSimilarity::new())))
             }
@@ -4096,13 +4333,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             "correlation_cast" => Ok(Arc::new(ScalarUDF::from(CorrelationCast::new()))),
             "normalize_float_keys" => Ok(Arc::new(ScalarUDF::from(NormalizeFloatKeys::new()))),
+            "normalize_nan_and_zero" => Ok(Arc::new(ScalarUDF::from(
+                NormalizeFloatKeys::nan_and_zero(),
+            ))),
+            "spark_order_key" => Ok(Arc::new(ScalarUDF::from(SparkOrderKey::new(false)))),
+            "spark_order_key_desc" => Ok(Arc::new(ScalarUDF::from(SparkOrderKey::new(true)))),
             "raise_error" => Ok(Arc::new(ScalarUDF::from(RaiseError::new()))),
             "scalar_subquery_result" => Ok(Arc::new(ScalarUDF::from(ScalarSubqueryResult::new()))),
             "random_poisson" => Ok(Arc::new(ScalarUDF::from(RandPoisson::new()))),
             "randn" => Ok(Arc::new(ScalarUDF::from(Randn::new()))),
             "spark_cast_to_variant" => Ok(Arc::new(ScalarUDF::from(CastToVariant::new()))),
             "is_variant_null" => Ok(Arc::new(ScalarUDF::from(IsVariantNullUdf::new()))),
-            "variant_to_json" => Ok(Arc::new(ScalarUDF::from(VariantToJsonUdf::new()))),
+            "variant_to_json" => Ok(Arc::new(ScalarUDF::from(VariantToJsonUdf::default()))),
             "spark_variant_explode" => Ok(Arc::new(ScalarUDF::from(VariantExplodeUdf::new()))),
             "to_variant_object" => Ok(Arc::new(ScalarUDF::from(ToVariantObjectUdf::new()))),
             "schema_of_variant" => Ok(Arc::new(ScalarUDF::from(SchemaOfVariantUdf::new()))),
@@ -4152,6 +4394,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "crc32" => Ok(Arc::new(ScalarUDF::from(SparkCrc32::new()))),
             "overlay" => Ok(Arc::new(ScalarUDF::from(OverlayFunc::new()))),
             "repeat" => Ok(Arc::new(ScalarUDF::from(RepeatFunc::new()))),
+            "spark_rlike" => Ok(Arc::new(ScalarUDF::from(RLike::default()))),
             "rewrite_like_pattern" => Ok(Arc::new(ScalarUDF::from(RewriteLikePatternFunc::new()))),
             "json_tuple" => Ok(Arc::new(ScalarUDF::from(JsonTuple::new()))),
             "json_length" | "json_len" => Ok(sail_function::scalar::json::json_length_udf()),
@@ -4199,6 +4442,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Ok(Arc::new(ScalarUDF::from(SparkLuhnCheck::new())))
             }
             "negate_duration" => Ok(Arc::new(ScalarUDF::from(NegateDuration::new()))),
+            "spark_try_timestamp_add_interval" => Ok(Arc::new(ScalarUDF::from(
+                TimestampAddInterval::try_variant(),
+            ))),
             "spark_timestamp_add_interval" => {
                 Ok(Arc::new(ScalarUDF::from(TimestampAddInterval::new())))
             }
@@ -4247,7 +4493,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_try_mod" | "try_mod" => Ok(Arc::new(ScalarUDF::from(TryMod::new()))),
             "spark_try_multiply" | "try_multiply" => Ok(Arc::new(ScalarUDF::from(TryMult::new()))),
             "spark_version" | "version" => Ok(Arc::new(ScalarUDF::from(Version::new()))),
-            "spark_to_json" | "to_json" => Ok(Arc::new(ScalarUDF::from(ToJson::new()))),
+            "spark_to_json" | "to_json" => Ok(Arc::new(ScalarUDF::from(ToJson::new("UTC".into())))),
             "spark_try_subtract" | "try_subtract" => {
                 Ok(Arc::new(ScalarUDF::from(TrySubtract::new())))
             }
@@ -4287,6 +4533,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<ArrayPosition>()
             || node_inner.is::<ArrayCompact>()
             || node_inner.is::<CastStringToInt32>()
+            || node_inner.is::<HivePartitionFloat>()
             || node_inner.is::<VectorCosineSimilarity>()
             || node_inner.is::<VectorInnerProduct>()
             || node_inner.is::<VectorL2Distance>()
@@ -4301,6 +4548,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<RtrimFunc>()
             || node_inner.is::<ReplaceFunc>()
             || node_inner.is::<NormalizeFloatKeys>()
+            || node_inner.is::<SparkOrderKey>()
             || node_inner.is::<MixedNumeric>()
             || node_inner.is::<CorrelationCast>()
             || node_inner.is::<FormatStringFunc>()
@@ -4336,6 +4584,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<Randn>()
             || node_inner.is::<Random>()
             || node_inner.is::<RandPoisson>()
+            || node_inner.is::<RLike>()
             || node_inner.is::<RewriteLikePatternFunc>()
             || node_inner.is::<AESDecrypt>()
             || node_inner.is::<AESEncrypt>()
@@ -4409,12 +4658,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<Unbase64>()
             || node_inner.is::<Uniform>()
             || node_inner.is::<UnHex>()
-            || node_inner.is::<VariantToJsonUdf>()
             || node_inner.is::<Version>()
             || node_inner.is::<SparkWidthBucket>()
             || node_inner.is::<SparkXxhash64>()
             || node_inner.is::<YearMonthIntervalMonths>()
-            || node_inner.is::<ToJson>()
             || node_inner.is::<TryUrlDecode>()
             || node_inner.is::<UrlDecode>()
             || node_inner.is::<UrlEncode>()
@@ -4489,6 +4736,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(_func) = node.inner().downcast_ref::<XpathTyped>() {
             let name = node.name().to_string();
             UdfKind::XpathTyped(r#gen::XpathTypedUdf { name })
+        } else if let Some(func) = node.inner().downcast_ref::<VariantToJsonUdf>() {
+            let session_timezone = func.timezone().to_string();
+            UdfKind::VariantToJson(r#gen::SparkToJsonUdf { session_timezone })
+        } else if let Some(func) = node.inner().downcast_ref::<ToJson>() {
+            let session_timezone = func.session_timezone().to_string();
+            UdfKind::SparkToJson(r#gen::SparkToJsonUdf { session_timezone })
         } else if let Some(func) = node.inner().downcast_ref::<ToXml>() {
             let session_timezone = func.session_timezone().to_string();
             UdfKind::SparkToXml(r#gen::SparkToXmlUdf { session_timezone })
@@ -4551,6 +4804,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::SparkSequence(r#gen::SparkSequenceUdf {
                 session_timezone,
                 ansi_mode,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<FloatToDecimal>() {
+            UdfKind::SparkFloatToDecimal(r#gen::SparkFloatToDecimalUdf {
+                precision: u32::from(func.precision()),
+                scale: i32::from(func.scale()),
+                null_on_overflow: func.null_on_overflow(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<DateFormat>() {
             let session_timezone = func.session_timezone().to_string();
@@ -4698,11 +4957,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         let ExtendedAggregateUdf { udaf_kind } = udaf;
         match udaf_kind {
             Some(UdafKind::Standard(r#gen::StandardUdaf {})) => match name {
+                "bit_and" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
+                    BitwiseOperationType::And,
+                )))),
+                "bit_or" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
+                    BitwiseOperationType::Or,
+                )))),
+                "bit_xor" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
+                    BitwiseOperationType::Xor,
+                )))),
                 "bitmap_and_agg" => Ok(Arc::new(AggregateUDF::from(BitmapAndAgg::new()))),
                 "bitmap_construct_agg" => {
                     Ok(Arc::new(AggregateUDF::from(BitmapConstructAgg::new())))
                 }
                 "bitmap_or_agg" => Ok(Arc::new(AggregateUDF::from(BitmapOrAgg::new()))),
+                "bool_and" => Ok(Arc::new(AggregateUDF::from(BoolAnd::new()))),
+                "bool_or" => Ok(Arc::new(AggregateUDF::from(BoolOr::new()))),
                 "count_min_sketch" => Ok(Arc::new(AggregateUDF::from(CountMinSketch::new()))),
                 "grouping_id" => Ok(Arc::new(AggregateUDF::from(GroupingId::new()))),
                 "histogram_numeric" => Ok(Arc::new(AggregateUDF::from(HistogramNumeric::new()))),
@@ -4883,9 +5153,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
         let udaf_kind = if node.inner().is::<Max>()
             || node.inner().is::<Min>()
+            || node.inner().is::<BitwiseOperation>()
             || node.inner().is::<BitmapAndAgg>()
             || node.inner().is::<BitmapConstructAgg>()
             || node.inner().is::<BitmapOrAgg>()
+            || node.inner().is::<BoolAnd>()
+            || node.inner().is::<BoolOr>()
             || node.inner().is::<CountMinSketch>()
             || node.inner().is::<GroupingId>()
             || node.inner().is::<HistogramNumeric>()
@@ -5089,28 +5362,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 )?))
             }
             ExprKind::SchemaEvolutionCast(node) => {
-                let (input, input_field, target_field, matching, timezone_mode) = self
+                let (input, input_field, target_field, matching, cast_mode) = self
                     .try_decode_cast_column_expr(&node, inputs, "SchemaEvolutionCastColumnExpr")?;
-                let cast = match timezone_mode {
-                    SchemaEvolutionTimezoneMode::Strict => {
-                        SchemaEvolutionCastColumnExpr::new_with_matching(
-                            input,
-                            input_field,
-                            target_field,
-                            None,
-                            matching,
-                        )
-                    }
-                    SchemaEvolutionTimezoneMode::Relaxed => {
-                        SchemaEvolutionCastColumnExpr::new_relaxed_timezone(
-                            input,
-                            input_field,
-                            target_field,
-                            None,
-                            matching,
-                        )
-                    }
-                };
+                let cast = SchemaEvolutionCastColumnExpr::from_parts(
+                    input,
+                    input_field,
+                    target_field,
+                    None,
+                    matching,
+                    cast_mode,
+                );
                 Ok(Arc::new(cast))
             }
             // Lambdas are handled in converter.rs, but we leave it here for defensive programming.
@@ -5175,7 +5436,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 cast.input_field().as_ref(),
                 cast.target_field().as_ref(),
                 cast.matching(),
-                cast.timezone_mode(),
+                cast.cast_mode(),
             )?;
             ExprKind::SchemaEvolutionCast(node)
         } else if let Some(default) = node.downcast_ref::<SchemaEvolutionDefaultExpr>() {
@@ -5223,13 +5484,13 @@ impl RemoteExecutionCodec {
         Arc<Field>,
         Arc<Field>,
         StructFieldMatching,
-        SchemaEvolutionTimezoneMode,
+        SchemaEvolutionCastMode,
     )> {
         let CastColumnExprNode {
             input_schema,
             target_schema,
             struct_field_matching,
-            timezone_mode,
+            cast_mode,
         } = node;
         if inputs.len() != 1 {
             return plan_err!(
@@ -5259,7 +5520,7 @@ impl RemoteExecutionCodec {
             Arc::new(input_field),
             Arc::new(target_field),
             Self::try_decode_struct_field_matching(*struct_field_matching)?,
-            Self::try_decode_schema_evolution_timezone_mode(*timezone_mode)?,
+            Self::try_decode_schema_evolution_cast_mode(*cast_mode)?,
         ))
     }
 
@@ -5268,7 +5529,7 @@ impl RemoteExecutionCodec {
         input_field: &Field,
         target_field: &Field,
         matching: StructFieldMatching,
-        timezone_mode: SchemaEvolutionTimezoneMode,
+        cast_mode: SchemaEvolutionCastMode,
     ) -> Result<CastColumnExprNode> {
         let input_schema = Schema::new(vec![input_field.clone()]);
         let input_schema = try_encode_schema(&input_schema)?;
@@ -5278,7 +5539,7 @@ impl RemoteExecutionCodec {
             input_schema,
             target_schema,
             struct_field_matching: Self::try_encode_struct_field_matching(matching),
-            timezone_mode: Self::try_encode_schema_evolution_timezone_mode(timezone_mode),
+            cast_mode: Self::try_encode_schema_evolution_cast_mode(cast_mode),
         })
     }
 
@@ -5289,6 +5550,9 @@ impl RemoteExecutionCodec {
             r#gen::StructFieldMatching::Name => Ok(StructFieldMatching::Name),
             r#gen::StructFieldMatching::PhysicalName => Ok(StructFieldMatching::PhysicalName),
             r#gen::StructFieldMatching::FieldId => Ok(StructFieldMatching::FieldId),
+            r#gen::StructFieldMatching::CaseInsensitiveName => {
+                Ok(StructFieldMatching::CaseInsensitiveName)
+            }
         }
     }
 
@@ -5297,39 +5561,48 @@ impl RemoteExecutionCodec {
             StructFieldMatching::Name => r#gen::StructFieldMatching::Name,
             StructFieldMatching::PhysicalName => r#gen::StructFieldMatching::PhysicalName,
             StructFieldMatching::FieldId => r#gen::StructFieldMatching::FieldId,
+            StructFieldMatching::CaseInsensitiveName => {
+                r#gen::StructFieldMatching::CaseInsensitiveName
+            }
         }) as i32
     }
 
-    fn try_decode_schema_evolution_timezone_mode(mode: i32) -> Result<SchemaEvolutionTimezoneMode> {
-        match r#gen::SchemaEvolutionTimezoneMode::try_from(mode)
-            .map_err(|_| plan_datafusion_err!("invalid schema evolution timezone mode"))?
+    fn try_decode_schema_evolution_cast_mode(mode: i32) -> Result<SchemaEvolutionCastMode> {
+        match r#gen::SchemaEvolutionCastMode::try_from(mode)
+            .map_err(|_| plan_datafusion_err!("invalid schema evolution cast mode"))?
         {
-            r#gen::SchemaEvolutionTimezoneMode::Strict => Ok(SchemaEvolutionTimezoneMode::Strict),
-            r#gen::SchemaEvolutionTimezoneMode::Relaxed => Ok(SchemaEvolutionTimezoneMode::Relaxed),
+            r#gen::SchemaEvolutionCastMode::Parquet => Ok(SchemaEvolutionCastMode::Parquet),
+            r#gen::SchemaEvolutionCastMode::Strict => Ok(SchemaEvolutionCastMode::Strict),
+            r#gen::SchemaEvolutionCastMode::RelaxedTimezone => {
+                Ok(SchemaEvolutionCastMode::RelaxedTimezone)
+            }
         }
     }
 
-    fn try_encode_schema_evolution_timezone_mode(mode: SchemaEvolutionTimezoneMode) -> i32 {
+    fn try_encode_schema_evolution_cast_mode(mode: SchemaEvolutionCastMode) -> i32 {
         (match mode {
-            SchemaEvolutionTimezoneMode::Strict => r#gen::SchemaEvolutionTimezoneMode::Strict,
-            SchemaEvolutionTimezoneMode::Relaxed => r#gen::SchemaEvolutionTimezoneMode::Relaxed,
+            SchemaEvolutionCastMode::Parquet => r#gen::SchemaEvolutionCastMode::Parquet,
+            SchemaEvolutionCastMode::Strict => r#gen::SchemaEvolutionCastMode::Strict,
+            SchemaEvolutionCastMode::RelaxedTimezone => {
+                r#gen::SchemaEvolutionCastMode::RelaxedTimezone
+            }
         }) as i32
     }
 
     fn parquet_schema_evolution_modes(
         file_scan: &FileScanConfig,
-    ) -> Result<(StructFieldMatching, SchemaEvolutionTimezoneMode)> {
+    ) -> Result<(StructFieldMatching, SchemaEvolutionCastMode)> {
         let Some(factory) = file_scan.expr_adapter_factory.as_ref() else {
             return Ok((
                 Self::parquet_struct_field_matching(file_scan),
-                SchemaEvolutionTimezoneMode::Strict,
+                SchemaEvolutionCastMode::Strict,
             ));
         };
 
         let field_name = "__sail_schema_evolution_codec_probe";
         let field_id = "1";
         // Every supported identity resolves the same field, while the type difference
-        // forces the adapter to expose its matching and timezone modes through a cast.
+        // forces the adapter to expose its matching and cast modes through a cast.
         let logical_field =
             Field::new(field_name, DataType::Int64, true).with_metadata(HashMap::from([
                 (
@@ -5351,18 +5624,18 @@ impl RemoteExecutionCodec {
         let adapter = factory.create(logical_schema, physical_schema)?;
         let rewritten = adapter.rewrite(Arc::new(Column::new(field_name, 0)))?;
         if let Some(cast) = rewritten.downcast_ref::<SchemaEvolutionCastColumnExpr>() {
-            return Ok((cast.matching(), cast.timezone_mode()));
+            return Ok((cast.matching(), cast.cast_mode()));
         }
 
         Ok((
             Self::parquet_struct_field_matching(file_scan),
-            SchemaEvolutionTimezoneMode::Strict,
+            SchemaEvolutionCastMode::Strict,
         ))
     }
 
     fn parquet_struct_field_matching(file_scan: &FileScanConfig) -> StructFieldMatching {
         fn field_or_descendant_contains_metadata(field: &Field, keys: &[&str]) -> bool {
-            if keys.iter().any(|key| field.metadata().contains_key(*key)) {
+            if keys.iter().any(|key| field.metadata().contains_key(key)) {
                 return true;
             }
             match field.data_type() {
@@ -5544,6 +5817,11 @@ impl RemoteExecutionCodec {
             .transpose()?;
         Ok(DeltaCommitContext {
             base_snapshot,
+            transaction: context
+                .transaction_json
+                .as_deref()
+                .map(|s| self.try_decode_json(s, "Delta transaction"))
+                .transpose()?,
             identity_columns_to_track: context.identity_columns_to_track.clone(),
             identity_writer_partitions: context
                 .identity_writer_partitions
@@ -5566,6 +5844,11 @@ impl RemoteExecutionCodec {
             .transpose()?;
         Ok(r#gen::DeltaCommitContext {
             base_snapshot,
+            transaction_json: context
+                .transaction
+                .as_ref()
+                .map(|txn| self.try_encode_json(txn, "Delta transaction"))
+                .transpose()?,
             identity_columns_to_track: context.identity_columns_to_track.clone(),
             identity_writer_partitions: context
                 .identity_writer_partitions
@@ -6086,6 +6369,7 @@ impl RemoteExecutionCodec {
             }
             r#gen::PartitionedTopKWindowFnKind::RowNumber => Ok(WindowFnKind::RowNumber),
             r#gen::PartitionedTopKWindowFnKind::Rank => Ok(WindowFnKind::Rank),
+            r#gen::PartitionedTopKWindowFnKind::DenseRank => Ok(WindowFnKind::DenseRank),
         }
     }
 
@@ -6093,6 +6377,7 @@ impl RemoteExecutionCodec {
         (match kind {
             WindowFnKind::RowNumber => r#gen::PartitionedTopKWindowFnKind::RowNumber,
             WindowFnKind::Rank => r#gen::PartitionedTopKWindowFnKind::Rank,
+            WindowFnKind::DenseRank => r#gen::PartitionedTopKWindowFnKind::DenseRank,
         }) as i32
     }
 
@@ -6180,6 +6465,7 @@ impl RemoteExecutionCodec {
     ) -> Result<r#gen::EquivalenceClass> {
         let exprs = class
             .iter()
+            .filter(|expr| !uses_stage_scalar(expr))
             .map(|expr| try_encode_physical_expr_with_converter(self, proto_converter, expr))
             .collect::<Result<Vec<_>>>()?;
         Ok(r#gen::EquivalenceClass { exprs })
@@ -6286,6 +6572,10 @@ impl RemoteExecutionCodec {
             .iter()
             .map(|class| self.try_encode_equivalence_class(class, proto_converter))
             .collect::<Result<Vec<_>>>()?;
+        let classes = classes
+            .into_iter()
+            .filter(|class| !class.exprs.is_empty())
+            .collect();
         Ok(r#gen::EquivalenceGroup { classes })
     }
 
@@ -6335,10 +6625,15 @@ impl RemoteExecutionCodec {
         let constants = eq_properties
             .constants()
             .iter()
+            .filter(|constant| !uses_stage_scalar(&constant.expr))
             .map(|x| self.try_encode_constant_expression(x, proto_converter))
             .collect::<Result<Vec<_>>>()?;
-        let orderings =
-            self.try_encode_lex_orderings(eq_properties.oeq_class(), proto_converter)?;
+        let orderings = eq_properties
+            .oeq_class()
+            .iter()
+            .filter(|ordering| !ordering.iter().any(|expr| uses_stage_scalar(&expr.expr)))
+            .map(|ordering| self.try_encode_lex_ordering(ordering, proto_converter))
+            .collect::<Result<_>>()?;
         let constraints = eq_properties
             .constraints()
             .iter()
@@ -6609,6 +6904,52 @@ impl RemoteExecutionCodec {
     }
 }
 
+/// Stage metadata can infer constants from scalar predicates in the producer.
+/// The consumer receives the materialized rows and has no access to that scalar scope.
+fn uses_stage_scalar(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.exists(|part| Ok(part.is::<ScalarSubqueryExpr>()))
+        .unwrap_or(true)
+}
+
+fn encode_range_sample_options(options: &RangeSampleOptions) -> r#gen::RangeSampleOptions {
+    r#gen::RangeSampleOptions {
+        sort_options: options
+            .sort_options
+            .iter()
+            .map(|x| r#gen::SortOptions {
+                descending: x.descending,
+                nulls_first: x.nulls_first,
+            })
+            .collect(),
+        num_partitions: options.num_partitions as u64,
+        sample_size: options.sample_size,
+        partition_sample_size: options.partition_sample_size as u64,
+    }
+}
+
+fn decode_range_sample_options(
+    options: Option<r#gen::RangeSampleOptions>,
+) -> Result<RangeSampleOptions> {
+    let Some(options) = options else {
+        return plan_err!("range sample options are missing");
+    };
+    Ok(RangeSampleOptions {
+        sort_options: options
+            .sort_options
+            .into_iter()
+            .map(|x| SortOptions {
+                descending: x.descending,
+                nulls_first: x.nulls_first,
+            })
+            .collect(),
+        num_partitions: usize::try_from(options.num_partitions)
+            .map_err(|e| plan_datafusion_err!("{e}"))?,
+        sample_size: options.sample_size,
+        partition_sample_size: usize::try_from(options.partition_sample_size)
+            .map_err(|e| plan_datafusion_err!("{e}"))?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
@@ -6775,16 +7116,13 @@ mod tests {
 
     #[test]
     fn uuid_codec_preserves_nested_metadata_and_error_mode() -> Result<()> {
-        let uuid = Field::new("u", DataType::FixedSizeBinary(16), true).with_metadata(
-            [
-                (
-                    sail_common_datafusion::uuid::UUID_METADATA_KEY.to_string(),
-                    sail_common_datafusion::uuid::UUID_EXTENSION_NAME.to_string(),
-                ),
-                ("PARQUET:field_id".to_string(), "17".to_string()),
-            ]
-            .into(),
-        );
+        let uuid = Field::new("u", DataType::FixedSizeBinary(16), true).with_metadata([
+            (
+                sail_common_datafusion::uuid::UUID_METADATA_KEY.to_string(),
+                sail_common_datafusion::uuid::UUID_EXTENSION_NAME.to_string(),
+            ),
+            ("PARQUET:field_id".to_string(), "17".to_string()),
+        ]);
         let target = Arc::new(Field::new(
             "s",
             DataType::Struct(vec![Arc::new(uuid)].into()),
@@ -6818,6 +7156,21 @@ mod tests {
         let decoded = round_trip_udaf(AggregateUDF::from(Min::new()))?;
         assert!(decoded.inner().is::<Min>());
         assert_eq!(decoded.name(), "min");
+        for (operation, name) in [
+            (BitwiseOperationType::And, "bit_and"),
+            (BitwiseOperationType::Or, "bit_or"),
+            (BitwiseOperationType::Xor, "bit_xor"),
+        ] {
+            let decoded = round_trip_udaf(AggregateUDF::from(BitwiseOperation::new(operation)))?;
+            assert!(decoded.inner().is::<BitwiseOperation>());
+            assert_eq!(decoded.name(), name);
+        }
+        let decoded = round_trip_udaf(AggregateUDF::from(BoolAnd::new()))?;
+        assert!(decoded.inner().is::<BoolAnd>());
+        assert_eq!(decoded.name(), "bool_and");
+        let decoded = round_trip_udaf(AggregateUDF::from(BoolOr::new()))?;
+        assert!(decoded.inner().is::<BoolOr>());
+        assert_eq!(decoded.name(), "bool_or");
         for is_input_pre_ordered in [false, true] {
             let decoded = round_trip_udaf(AggregateUDF::from(ArrayAgg::new(is_input_pre_ordered)))?;
             let array_agg = decoded
@@ -7702,6 +8055,7 @@ mod tests {
         use sail_iceberg::operations::replacement::IcebergTableReplacement;
         let replacement: IcebergTableReplacement = serde_json::from_value(serde_json::json!({
             "catalog": TableReplacement {
+            migration_backup: None,
                 catalog_table: vec!["catalog".into(), "namespace".into(), "table".into()],
                 authority: sail_common_datafusion::catalog::ReplacementAuthority::Path { catalog_generation: 11, database_generation: 22, table_generation: 33 },
                 require_existing: true, existing: true,
@@ -8072,6 +8426,7 @@ mod tests {
     fn test_struct_field_matching_proto_round_trip_and_default() -> Result<()> {
         for mode in [
             StructFieldMatching::Name,
+            StructFieldMatching::CaseInsensitiveName,
             StructFieldMatching::PhysicalName,
             StructFieldMatching::FieldId,
         ] {
@@ -8091,16 +8446,17 @@ mod tests {
         assert!(RemoteExecutionCodec::try_decode_struct_field_matching(i32::MAX).is_err());
 
         for mode in [
-            SchemaEvolutionTimezoneMode::Strict,
-            SchemaEvolutionTimezoneMode::Relaxed,
+            SchemaEvolutionCastMode::Strict,
+            SchemaEvolutionCastMode::RelaxedTimezone,
+            SchemaEvolutionCastMode::Parquet,
         ] {
-            let encoded = RemoteExecutionCodec::try_encode_schema_evolution_timezone_mode(mode);
+            let encoded = RemoteExecutionCodec::try_encode_schema_evolution_cast_mode(mode);
             assert_eq!(
-                RemoteExecutionCodec::try_decode_schema_evolution_timezone_mode(encoded)?,
+                RemoteExecutionCodec::try_decode_schema_evolution_cast_mode(encoded)?,
                 mode
             );
         }
-        assert!(RemoteExecutionCodec::try_decode_schema_evolution_timezone_mode(i32::MAX).is_err());
+        assert!(RemoteExecutionCodec::try_decode_schema_evolution_cast_mode(i32::MAX).is_err());
         Ok(())
     }
 
@@ -8114,23 +8470,19 @@ mod tests {
 
         for matching in [
             StructFieldMatching::Name,
+            StructFieldMatching::CaseInsensitiveName,
             StructFieldMatching::PhysicalName,
             StructFieldMatching::FieldId,
         ] {
-            for timezone_mode in [
-                SchemaEvolutionTimezoneMode::Strict,
-                SchemaEvolutionTimezoneMode::Relaxed,
+            for cast_mode in [
+                SchemaEvolutionCastMode::Strict,
+                SchemaEvolutionCastMode::RelaxedTimezone,
+                SchemaEvolutionCastMode::Parquet,
             ] {
-                let adapter_factory = match timezone_mode {
-                    SchemaEvolutionTimezoneMode::Strict => {
-                        SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(matching)
-                    }
-                    SchemaEvolutionTimezoneMode::Relaxed => {
-                        SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new_relaxed_timezone(
-                            matching,
-                        )
-                    }
-                };
+                let adapter_factory =
+                    SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::with_cast_mode(
+                        matching, cast_mode,
+                    );
                 let parquet_source = Arc::new(ParquetSource::new(Arc::clone(&table_schema)));
                 let file_scan = FileScanConfigBuilder::new(
                     datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
@@ -8141,7 +8493,7 @@ mod tests {
 
                 assert_eq!(
                     RemoteExecutionCodec::parquet_schema_evolution_modes(&file_scan)?,
-                    (matching, timezone_mode)
+                    (matching, cast_mode)
                 );
             }
         }
@@ -8193,6 +8545,64 @@ mod tests {
 
         assert_eq!(file_scan.file_compression_type, FileCompressionType::GZIP);
         assert_eq!(csv_source.options(), &expected_options);
+        Ok(())
+    }
+
+    #[test]
+    fn test_remote_plan_round_trip_preserves_arrow_and_avro_struct_field_matching() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let codec = RemoteExecutionCodec;
+
+        for matching in [
+            StructFieldMatching::Name,
+            StructFieldMatching::CaseInsensitiveName,
+        ] {
+            let arrow_source = Arc::new(
+                ArrowSource::new_file_source(Arc::clone(&schema)).with_field_matching(matching),
+            );
+            let arrow_scan = FileScanConfigBuilder::new(
+                datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+                arrow_source,
+            )
+            .build();
+            let arrow_plan = DataSourceExec::from_data_source(arrow_scan) as Arc<dyn ExecutionPlan>;
+            let arrow_bytes = crate::proto::encode_remote_physical_plan(&codec, arrow_plan)?;
+            let decoded_arrow = crate::proto::decode_remote_physical_plan(
+                &TaskContext::default(),
+                &codec,
+                &arrow_bytes,
+            )?;
+            let decoded_arrow = decoded_arrow
+                .downcast_ref::<DataSourceExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data source"))?;
+            let (_, decoded_arrow_source) = decoded_arrow
+                .downcast_to_file_source::<ArrowSource>()
+                .ok_or_else(|| plan_datafusion_err!("decoded file source is not Sail Arrow"))?;
+            assert_eq!(decoded_arrow_source.field_matching(), matching);
+
+            let avro_source =
+                Arc::new(AvroSource::new(Arc::clone(&schema)).with_field_matching(matching));
+            let avro_scan = FileScanConfigBuilder::new(
+                datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+                avro_source,
+            )
+            .build();
+            let avro_plan = DataSourceExec::from_data_source(avro_scan) as Arc<dyn ExecutionPlan>;
+            let avro_bytes = crate::proto::encode_remote_physical_plan(&codec, avro_plan)?;
+            let decoded_avro = crate::proto::decode_remote_physical_plan(
+                &TaskContext::default(),
+                &codec,
+                &avro_bytes,
+            )?;
+            let decoded_avro = decoded_avro
+                .downcast_ref::<DataSourceExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data source"))?;
+            let (_, decoded_avro_source) = decoded_avro
+                .downcast_to_file_source::<AvroSource>()
+                .ok_or_else(|| plan_datafusion_err!("decoded file source is not Sail Avro"))?;
+            assert_eq!(decoded_avro_source.field_matching(), matching);
+        }
+
         Ok(())
     }
 
@@ -8413,7 +8823,7 @@ mod tests {
     }
 
     #[test]
-    fn test_round_trip_schema_evolution_cast_preserves_timezone_mode() -> Result<()> {
+    fn test_round_trip_schema_evolution_cast_preserves_cast_mode() -> Result<()> {
         let input_field = Arc::new(Field::new(
             "event_time",
             DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
@@ -8443,8 +8853,8 @@ mod tests {
 
         assert_eq!(decoded.matching(), StructFieldMatching::PhysicalName);
         assert_eq!(
-            decoded.timezone_mode(),
-            SchemaEvolutionTimezoneMode::Relaxed
+            decoded.cast_mode(),
+            SchemaEvolutionCastMode::RelaxedTimezone
         );
         Ok(())
     }
@@ -8635,6 +9045,19 @@ mod tests {
         let decoded = round_trip_udf(ScalarUDF::from(NormalizeFloatKeys::new()))?;
         downcast_udf::<NormalizeFloatKeys>(&decoded, "NormalizeFloatKeys")?;
         assert_eq!(decoded.name(), "normalize_float_keys");
+        let decoded = round_trip_udf(ScalarUDF::from(NormalizeFloatKeys::nan_and_zero()))?;
+        let decoded = downcast_udf::<NormalizeFloatKeys>(&decoded, "NormalizeFloatKeys")?;
+        assert_eq!(decoded, &NormalizeFloatKeys::nan_and_zero());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_spark_order_key_udf() -> Result<()> {
+        for descending in [false, true] {
+            let decoded = round_trip_udf(ScalarUDF::from(SparkOrderKey::new(descending)))?;
+            let decoded = downcast_udf::<SparkOrderKey>(&decoded, "SparkOrderKey")?;
+            assert_eq!(decoded, &SparkOrderKey::new(descending));
+        }
         Ok(())
     }
 
@@ -9944,6 +10367,113 @@ mod tests {
     }
 
     #[test]
+    fn test_range_partition_sample_round_trip() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+        use sail_physical_plan::range_sample::RangePartitionSampleExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, true)]));
+        let plan = RangePartitionSampleExec::try_new(Arc::new(EmptyExec::new(schema)), 300)?;
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, Arc::new(plan.clone()))?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<RangePartitionSampleExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected range partition sample"))?;
+        assert_eq!(decoded.sample_size(), 300);
+        assert_eq!(decoded.schema(), plan.schema());
+        Ok(())
+    }
+
+    #[test]
+    fn test_range_partition_resample_round_trip() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+        use sail_physical_plan::range_sample::RangePartitionResampleExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, true)]));
+        let input = Arc::new(RepartitionExec::try_new(
+            Arc::new(EmptyExec::new(schema)),
+            Partitioning::RoundRobinBatch(4),
+        )?);
+        let plan = RangePartitionResampleExec::try_new(input, 0.25, vec![1, 3])?;
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, Arc::new(plan.clone()))?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<RangePartitionResampleExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected range partition resample"))?;
+        assert_eq!(decoded.fraction(), 0.25);
+        assert_eq!(decoded.partitions(), &[1, 3]);
+        assert_eq!(decoded.schema(), plan.schema());
+        Ok(())
+    }
+
+    #[test]
+    fn test_range_split_points_and_channel_round_trip() -> Result<()> {
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::expressions::Column;
+        use sail_physical_plan::range_sample::RangePartitionSampleExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, true)]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let options = SortOptions {
+            descending: true,
+            nulls_first: false,
+        };
+        let sample: Arc<dyn ExecutionPlan> =
+            Arc::new(RangePartitionSampleExec::try_new(Arc::clone(&input), 30)?);
+        let sample_options = RangeSampleOptions {
+            sort_options: vec![options],
+            num_partitions: 5,
+            sample_size: 100.0,
+            partition_sample_size: 30,
+        };
+        let resample = Arc::new(RangeResampleExec::try_new(
+            Arc::clone(&input),
+            Arc::new(RangeResampleDecisionExec::try_new(
+                Arc::clone(&sample),
+                sample_options.clone(),
+            )?),
+        )?);
+        let split_points = Arc::new(RangeSplitPointsExec::try_new(
+            sample,
+            resample,
+            sample_options.clone(),
+        )?);
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("key", 0)),
+            options,
+        )])
+        .ok_or_else(|| plan_datafusion_err!("expected an ordering"))?;
+        let plan = RangeChannelExec::try_new(input, split_points, ordering.clone())?;
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, Arc::new(plan.clone()))?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<RangeChannelExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected range channel"))?;
+        assert_eq!(decoded.ordering(), &ordering);
+        assert_eq!(decoded.schema(), plan.schema());
+        let split_points = decoded
+            .split_points()
+            .downcast_ref::<RangeSplitPointsExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected range split points"))?;
+        assert_eq!(split_points.options(), &sample_options);
+        let resample = split_points
+            .resample()
+            .downcast_ref::<RangeResampleExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected range resample"))?;
+        let decision = resample
+            .decisions()
+            .downcast_ref::<RangeResampleDecisionExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected range resample decision"))?;
+        assert_eq!(decision.options(), &sample_options);
+        Ok(())
+    }
+
+    #[test]
     fn test_range_output_partitioning_round_trip() -> Result<()> {
         use datafusion::physical_expr::{RangePartitioning, SplitPoint};
 
@@ -9967,7 +10497,9 @@ mod tests {
         let encoded = encode_remote_partitioning(&codec, &Partitioning::Range(expected.clone()))?;
         let wire: task_gen::TaskOutputDistribution = TaskOutputDistribution::Range {
             partitioning: Arc::from(encoded),
-            channels: 3,
+            // Range repartitioning keeps its requested partition count, so a sample
+            // with fewer split points leaves the last channels empty.
+            channels: 4,
         }
         .into();
         let distribution = wire
@@ -9986,11 +10518,12 @@ mod tests {
             .map_err(|error| {
                 plan_datafusion_err!("failed to decode range partitioning: {error}")
             })?;
-        let ShufflePartitioning::Range(actual) = actual else {
+        let ShufflePartitioning::Range(actual, channels) = actual else {
             return plan_err!("expected range partitioning, got {actual}");
         };
 
         assert_eq!(actual, expected);
+        assert_eq!(channels, 4);
         Ok(())
     }
 
@@ -10634,6 +11167,20 @@ mod tests {
     }
 
     #[test]
+    fn test_round_trip_json_udfs_preserve_timezone() -> Result<()> {
+        let timezone = "Asia/Shanghai";
+        let decoded = round_trip_udf(ScalarUDF::from(VariantToJsonUdf::new(timezone.into())))?;
+        let decoded = downcast_udf::<VariantToJsonUdf>(&decoded, "VariantToJsonUdf")?;
+        assert_eq!(decoded.timezone(), timezone);
+
+        let decoded = round_trip_udf(ScalarUDF::from(ToJson::new(timezone.into())))?;
+        let decoded = downcast_udf::<ToJson>(&decoded, "ToJson")?;
+        assert_eq!(decoded.session_timezone(), timezone);
+
+        Ok(())
+    }
+
+    #[test]
     fn test_round_trip_qualified_interval_parsing() -> Result<()> {
         use datafusion::arrow::array::StringArray;
         use datafusion::common::DFSchema;
@@ -10717,6 +11264,18 @@ mod tests {
                 .downcast_ref::<DayTimeIntervalToCalendarInterval>()
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_float_to_decimal_preserves_options() -> Result<()> {
+        let decoded = round_trip_udf(ScalarUDF::from(FloatToDecimal::new(38, -2, true)))?;
+
+        let decoded = downcast_udf::<FloatToDecimal>(&decoded, "FloatToDecimal")?;
+        assert_eq!(decoded.precision(), 38);
+        assert_eq!(decoded.scale(), -2);
+        assert!(decoded.null_on_overflow());
+
         Ok(())
     }
 

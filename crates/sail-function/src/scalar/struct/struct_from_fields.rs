@@ -27,26 +27,22 @@ pub fn to_struct_array(
         );
     }
 
-    let vec: Vec<_> = args
-        .iter()
-        .zip(field_names.iter())
-        .zip(arg_fields.iter())
-        .map(|((arg, field_name), arg_field)| {
-            Ok((
-                Arc::new(
-                    Field::new(
-                        field_name.as_str(),
-                        arg.data_type().clone(),
-                        arg_field.is_nullable(),
-                    )
-                    .with_metadata(arg_field.metadata().clone()),
-                ),
-                arg.clone(),
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut fields = Vec::with_capacity(args.len());
+    let mut arrays = Vec::with_capacity(args.len());
+    for ((arg, field_name), arg_field) in args.iter().zip(field_names.iter()).zip(arg_fields.iter())
+    {
+        fields.push(Arc::new(
+            Field::new(
+                field_name.as_str(),
+                arg.data_type().clone(),
+                arg_field.is_nullable(),
+            )
+            .with_metadata(arg_field.metadata().clone()),
+        ));
+        arrays.push(arg.clone());
+    }
 
-    Ok(Arc::new(StructArray::from(vec)))
+    Ok(Arc::new(StructArray::try_new(fields.into(), arrays, None)?))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -103,7 +99,7 @@ impl ScalarUDFImpl for StructFromFields {
             .collect();
 
         // The struct value itself is never NULL — only child fields may be.
-        // StructArray::from() creates no null bitmap, and Spark's struct()
+        // StructArray::try_new() creates no null bitmap, and Spark's struct()
         // always returns non-nullable.
         let struct_type = DataType::Struct(Fields::from(fields));
         Ok(Arc::new(Field::new(self.name(), struct_type, false)))
@@ -132,5 +128,23 @@ impl ScalarUDFImpl for StructFromFields {
             self.field_names.as_slice(),
             arg_fields.as_slice(),
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::Int32Array;
+
+    use super::*;
+
+    #[test]
+    fn to_struct_array_rejects_nulls_for_non_nullable_field_without_panicking() -> Result<()> {
+        let arg: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None]));
+        let field = Arc::new(Field::new("c", DataType::Int32, false));
+        let Err(err) = to_struct_array(&[arg], &["c".to_string()], &[field]) else {
+            return exec_err!("expected non-nullable struct field to reject nulls");
+        };
+        assert!(err.to_string().contains("non-nullable"));
+        Ok(())
     }
 }

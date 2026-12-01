@@ -72,9 +72,9 @@
   signatures:
     - "approx_percentile(col, percentage [, accuracy])"
   usage: |2-
-    
-        approx_percentile(col, percentage [, accuracy]) - Returns the approximate `percentile` of the numeric or
-          ansi interval column `col` which is the smallest value in the ordered `col` values (sorted
+
+        approx_percentile(col, percentage [, accuracy]) - Returns the approximate `percentile` of the numeric,
+          ansi interval or TIME column `col` which is the smallest value in the ordered `col` values (sorted
           from least to greatest) such that no more than `percentage` of `col` values is less than
           the value or equal to that value. The value of percentage must be between 0.0 and 1.0.
           The `accuracy` parameter (default: 10000) is a positive numeric literal which controls
@@ -84,8 +84,19 @@
           In this case, returns the approximate percentile array of column `col` at the given
           percentage array.
       
+  arguments: |2-
+
+        Arguments:
+          * col - The numeric, ANSI interval or TIME column whose percentile is
+              computed.
+          * percentage - A value (or array of values) between 0.0 and 1.0 specifying
+              the percentile(s) to compute.
+          * accuracy - Optional. A positive numeric literal (default: 10000) that
+              controls approximation accuracy at the cost of memory. Higher values
+              yield better accuracy; `1.0/accuracy` is the relative error.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT approx_percentile(col, array(0.5, 0.4, 0.1), 100) FROM VALUES (0), (1), (2), (10) AS tab(col);
            [1,1,0]
@@ -97,6 +108,110 @@
            [0 00:00:01.000000000,0 00:00:02.000000000]
       
   since: "2.1.0"
+
+- name: "approx_top_k"
+  scope: "sql_builtin"
+  group: "agg_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.aggregate.ApproxTopK"
+  signatures:
+    - "approx_top_k(expr, k, maxItemsTracked)"
+  usage: |2-
+
+        approx_top_k(expr, k, maxItemsTracked) - Returns top k items with their frequency.
+          `k` An optional INTEGER literal greater than 0. If k is not specified, it defaults to 5.
+          `maxItemsTracked` An optional INTEGER literal greater than or equal to k and has upper limit of 1000000. If maxItemsTracked is not specified, it defaults to 10000.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The expression to compute the top k most frequent items of.
+            An expression that evaluates to a boolean, numeric, date, timestamp, or string.
+          * k - The number of top items to return.
+            An expression that evaluates to an integer. Must be a constant.
+          * maxItemsTracked - The maximum number of items to track in the sketch.
+            An expression that evaluates to an integer. Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT approx_top_k(expr) FROM VALUES (0), (0), (1), (1), (2), (3), (4), (4) AS tab(expr);
+           [{"item":0,"count":2},{"item":4,"count":2},{"item":1,"count":2},{"item":2,"count":1},{"item":3,"count":1}]
+
+          > SELECT approx_top_k(expr, 2) FROM VALUES 'a', 'b', 'c', 'c', 'c', 'c', 'd', 'd' AS tab(expr);
+           [{"item":"c","count":4},{"item":"d","count":2}]
+
+          > SELECT approx_top_k(expr, 10, 100) FROM VALUES (0), (1), (1), (2), (2), (2) AS tab(expr);
+           [{"item":2,"count":3},{"item":1,"count":2},{"item":0,"count":1}]
+      
+  note: |2-
+
+        When `expr` is a string with a non-UTF8_BINARY collation, values that are equal under the
+        collation are counted as one item, and the returned item is one of the actual input values of
+        that group; which one is returned is not deterministic (as with the `mode` function).
+      
+  since: "4.1.0"
+
+- name: "approx_top_k_accumulate"
+  scope: "sql_builtin"
+  group: "agg_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.aggregate.ApproxTopKAccumulate"
+  signatures:
+    - "approx_top_k_accumulate(expr, maxItemsTracked)"
+  usage: |2-
+
+        approx_top_k_accumulate(expr, maxItemsTracked) - Accumulates items into a sketch.
+          `maxItemsTracked` An optional positive INTEGER literal with upper limit of 1000000. If maxItemsTracked is not specified, it defaults to 10000.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The expression whose values are accumulated into the sketch.
+            An expression that evaluates to a boolean, numeric, date, timestamp, or string.
+          * maxItemsTracked - The maximum number of items to track in the sketch.
+            An expression that evaluates to an integer. Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT approx_top_k_estimate(approx_top_k_accumulate(expr)) FROM VALUES (0), (0), (1), (1), (2), (3), (4), (4) AS tab(expr);
+           [{"item":0,"count":2},{"item":4,"count":2},{"item":1,"count":2},{"item":2,"count":1},{"item":3,"count":1}]
+
+          > SELECT approx_top_k_estimate(approx_top_k_accumulate(expr, 100), 2) FROM VALUES 'a', 'b', 'c', 'c', 'c', 'c', 'd', 'd' AS tab(expr);
+           [{"item":"c","count":4},{"item":"d","count":2}]
+      
+  since: "4.1.0"
+
+- name: "approx_top_k_combine"
+  scope: "sql_builtin"
+  group: "agg_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.aggregate.ApproxTopKCombine"
+  signatures:
+    - "approx_top_k_combine(state, maxItemsTracked)"
+  usage: |2-
+
+        approx_top_k_combine(state, maxItemsTracked) - Combines multiple sketches into a single sketch.
+          `maxItemsTracked` An optional positive INTEGER literal with upper limit of 1000000. If maxItemsTracked is specified, it will be set for the combined sketch. If maxItemsTracked is not specified, the input sketches must have the same maxItemsTracked value, otherwise an error will be thrown. The output sketch will use the same value from the input sketches.
+      
+  arguments: |2-
+
+        Arguments:
+          * state - The sketch state to combine, as produced by approx_top_k_accumulate.
+              An expression that evaluates to the sketch state struct.
+          * maxItemsTracked - Optional. The maximum number of items to track in the combined
+              sketch, with an upper limit of 1000000. An expression that evaluates to an integer.
+              Must be a constant. If not specified, the input sketches must share the same
+              maxItemsTracked value, which is used for the output sketch.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT approx_top_k_estimate(approx_top_k_combine(sketch, 10000), 5) FROM (SELECT approx_top_k_accumulate(expr) AS sketch FROM VALUES (0), (0), (1), (1) AS tab(expr) UNION ALL SELECT approx_top_k_accumulate(expr) AS sketch FROM VALUES (2), (3), (4), (4) AS tab(expr));
+           [{"item":0,"count":2},{"item":4,"count":2},{"item":1,"count":2},{"item":2,"count":1},{"item":3,"count":1}]
+      
+  since: "4.1.0"
 
 - name: "array_agg"
   scope: "sql_builtin"
@@ -332,6 +447,32 @@
         on the order of the rows which may be non-deterministic after a shuffle.
       
   since: "2.0.0"
+
+- name: "collect_union"
+  scope: "sql_builtin"
+  group: "agg_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.aggregate.CollectUnion"
+  signatures:
+    - "collect_union(expr)"
+  usage: "collect_union(expr) - Collects and returns the distinct union of the elements of array `expr`."
+  arguments: |2-
+
+        Arguments:
+          * expr - An array expression whose elements are collected into a set across rows.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT collect_union(col) FROM VALUES (array(1, 2)), (array(2, 3)), (array(1)) AS tab(col);
+           [1,2,3]
+      
+  note: |2-
+
+        The function is non-deterministic because the order of collected results depends
+        on the order of the rows which may be non-deterministic after a shuffle.
+      
+  since: "4.3.0"
 
 - name: "corr"
   scope: "sql_builtin"
@@ -638,12 +779,21 @@
   signatures:
     - "hll_union_agg(expr, allowDifferentLgConfigK)"
   usage: |2-
-    
-        hll_union_agg(expr, allowDifferentLgConfigK) - Returns the estimated number of unique values.
+
+        hll_union_agg(expr, allowDifferentLgConfigK) - Returns the merged HllSketch's updatable binary representation.
           `allowDifferentLgConfigK` (optional) Allow sketches with different lgConfigK values
            to be unioned (defaults to false).
+  arguments: |2-
+
+        Arguments:
+          * expr - The binary representation of an HllSketch to merge.
+              An expression that evaluates to binary.
+          * allowDifferentLgConfigK - Optional. Whether to allow sketches with different
+              lgConfigK values to be unioned. An expression that evaluates to a boolean.
+              Defaults to false.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT hll_sketch_estimate(hll_union_agg(sketch, true)) FROM (SELECT hll_sketch_agg(col) as sketch FROM VALUES (1) tab(col) UNION ALL SELECT hll_sketch_agg(col, 20) as sketch FROM VALUES (1) tab(col));
            1
@@ -715,6 +865,102 @@
            6
       
   since: "4.1.2"
+
+- name: "kll_sketch_agg_bigint"
+  scope: "sql_builtin"
+  group: "agg_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.aggregate.KllSketchAggBigint"
+  signatures:
+    - "kll_sketch_agg_bigint(expr[, k])"
+  usage: |2-
+
+        kll_sketch_agg_bigint(expr[, k]) - Returns the KllLongsSketch compact binary representation.
+          The optional k parameter controls the size and accuracy of the sketch (default 200, range 8-65535).
+          Larger k values provide more accurate quantile estimates but result in larger, slower sketches.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The expression to aggregate into the KLL sketch.
+              An expression that evaluates to an integral.
+          * k - Optional. The parameter controlling the size and accuracy of the sketch.
+              An expression that evaluates to an integer between 8 and 65535. Must be a
+              constant. Defaults to 200.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT LENGTH(kll_sketch_to_string_bigint(kll_sketch_agg_bigint(col))) > 0 FROM VALUES (1), (2), (3), (4), (5) tab(col);
+           true
+          > SELECT LENGTH(kll_sketch_to_string_bigint(kll_sketch_agg_bigint(col, 400))) > 0 FROM VALUES (1), (2), (3), (4), (5) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_agg_double"
+  scope: "sql_builtin"
+  group: "agg_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.aggregate.KllSketchAggDouble"
+  signatures:
+    - "kll_sketch_agg_double(expr[, k])"
+  usage: |2-
+
+        kll_sketch_agg_double(expr[, k]) - Returns the KllDoublesSketch compact binary representation.
+          The optional k parameter controls the size and accuracy of the sketch (default 200, range 8-65535).
+          Larger k values provide more accurate quantile estimates but result in larger, slower sketches.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The expression to aggregate into the KLL sketch.
+              An expression that evaluates to a float or double.
+          * k - Optional. The parameter controlling the size and accuracy of the sketch.
+              An expression that evaluates to an integer between 8 and 65535. Must be a
+              constant. Defaults to 200.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT LENGTH(kll_sketch_to_string_double(kll_sketch_agg_double(col))) > 0 FROM VALUES (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE)), (CAST(3.0 AS DOUBLE)), (CAST(4.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) tab(col);
+           true
+          > SELECT LENGTH(kll_sketch_to_string_double(kll_sketch_agg_double(col, 400))) > 0 FROM VALUES (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE)), (CAST(3.0 AS DOUBLE)), (CAST(4.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_agg_float"
+  scope: "sql_builtin"
+  group: "agg_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.aggregate.KllSketchAggFloat"
+  signatures:
+    - "kll_sketch_agg_float(expr[, k])"
+  usage: |2-
+
+        kll_sketch_agg_float(expr[, k]) - Returns the KllFloatsSketch compact binary representation.
+          The optional k parameter controls the size and accuracy of the sketch (default 200, range 8-65535).
+          Larger k values provide more accurate quantile estimates but result in larger, slower sketches.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The expression to aggregate into the KLL sketch.
+              An expression that evaluates to a float.
+          * k - Optional. The parameter controlling the size and accuracy of the sketch.
+              An expression that evaluates to an integer between 8 and 65535. Must be a
+              constant. Defaults to 200.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT LENGTH(kll_sketch_to_string_float(kll_sketch_agg_float(col))) > 0 FROM VALUES (CAST(1.0 AS FLOAT)), (CAST(2.0 AS FLOAT)), (CAST(3.0 AS FLOAT)), (CAST(4.0 AS FLOAT)), (CAST(5.0 AS FLOAT)) tab(col);
+           true
+          > SELECT LENGTH(kll_sketch_to_string_float(kll_sketch_agg_float(col, 400))) > 0 FROM VALUES (CAST(1.0 AS FLOAT)), (CAST(2.0 AS FLOAT)), (CAST(3.0 AS FLOAT)), (CAST(4.0 AS FLOAT)), (CAST(5.0 AS FLOAT)) tab(col);
+           true
+      
+  since: "4.1.0"
 
 - name: "kurtosis"
   scope: "sql_builtin"
@@ -930,9 +1176,15 @@
   class_name: "org.apache.spark.sql.catalyst.expressions.aggregate.Median"
   signatures:
     - "median(col)"
-  usage: "median(col) - Returns the median of numeric or ANSI interval column `col`."
+  usage: "median(col) - Returns the median of numeric, ANSI interval or TIME column `col`."
+  arguments: |2-
+
+        Arguments:
+          * col - The column to compute the median of.
+            An expression that evaluates to a numeric, interval, or time.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT median(col) FROM VALUES (0), (10) AS tab(col);
            5.0
@@ -1035,19 +1287,29 @@
     - "percentile(col, percentage [, frequency])"
     - "percentile(col, array(percentage1 [, percentage2]...) [, frequency])"
   usage: |2-
-    
-          percentile(col, percentage [, frequency]) - Returns the exact percentile value of numeric
-           or ANSI interval column `col` at the given percentage. The value of percentage must be
+
+          percentile(col, percentage [, frequency]) - Returns the exact percentile value of numeric,
+           ANSI interval or TIME column `col` at the given percentage. The value of percentage must be
            between 0.0 and 1.0. The value of frequency should be positive integral
-    
+
           percentile(col, array(percentage1 [, percentage2]...) [, frequency]) - Returns the exact
           percentile value array of numeric column `col` at the given percentage(s). Each value
           of the percentage array must be between 0.0 and 1.0. The value of frequency should be
           positive integral
-    
+
           
+  arguments: |2-
+
+        Arguments:
+          * col - The column to compute the percentile of.
+              An expression that evaluates to a numeric, ANSI interval, or time.
+          * percentage - The percentile(s) to compute, each between 0.0 and 1.0. Either a
+              single numeric value or an array of numeric values. Must be foldable.
+          * frequency - Optional. The number of times each value should be counted.
+              An expression that evaluates to a positive integral value. Defaults to 1.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT percentile(col, 0.3) FROM VALUES (0), (10) AS tab(col);
            3.0
@@ -1068,9 +1330,9 @@
   signatures:
     - "percentile_approx(col, percentage [, accuracy])"
   usage: |2-
-    
-        percentile_approx(col, percentage [, accuracy]) - Returns the approximate `percentile` of the numeric or
-          ansi interval column `col` which is the smallest value in the ordered `col` values (sorted
+
+        percentile_approx(col, percentage [, accuracy]) - Returns the approximate `percentile` of the numeric,
+          ansi interval or TIME column `col` which is the smallest value in the ordered `col` values (sorted
           from least to greatest) such that no more than `percentage` of `col` values is less than
           the value or equal to that value. The value of percentage must be between 0.0 and 1.0.
           The `accuracy` parameter (default: 10000) is a positive numeric literal which controls
@@ -1080,8 +1342,19 @@
           In this case, returns the approximate percentile array of column `col` at the given
           percentage array.
       
+  arguments: |2-
+
+        Arguments:
+          * col - The numeric, ANSI interval or TIME column whose percentile is
+              computed.
+          * percentage - A value (or array of values) between 0.0 and 1.0 specifying
+              the percentile(s) to compute.
+          * accuracy - Optional. A positive numeric literal (default: 10000) that
+              controls approximation accuracy at the cost of memory. Higher values
+              yield better accuracy; `1.0/accuracy` is the relative error.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT percentile_approx(col, array(0.5, 0.4, 0.1), 100) FROM VALUES (0), (1), (2), (10) AS tab(col);
            [1,1,0]
@@ -1101,9 +1374,16 @@
   class_name: "org.apache.spark.sql.catalyst.expressions.aggregate.PercentileContBuilder"
   signatures:
     - "percentile_cont(percentage) WITHIN GROUP (ORDER BY col)"
-  usage: "percentile_cont(percentage) WITHIN GROUP (ORDER BY col) - Return a percentile value based on a continuous distribution of numeric or ANSI interval column `col` at the given `percentage` (specified in ORDER BY clause)."
+  usage: "percentile_cont(percentage) WITHIN GROUP (ORDER BY col) - Return a percentile value based on a continuous distribution of numeric, ANSI interval or TIME column `col` at the given `percentage` (specified in ORDER BY clause)."
+  arguments: |2-
+
+        Arguments:
+          * percentage - The percentile to compute, between 0.0 and 1.0. Must be foldable.
+          * col - The column to compute the percentile of, specified in the ORDER BY clause.
+              An expression that evaluates to a numeric, ANSI interval, or time.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT percentile_cont(0.25) WITHIN GROUP (ORDER BY col) FROM VALUES (0), (10) AS tab(col);
            2.5
@@ -1119,9 +1399,16 @@
   class_name: "org.apache.spark.sql.catalyst.expressions.aggregate.PercentileDiscBuilder"
   signatures:
     - "percentile_disc(percentage) WITHIN GROUP (ORDER BY col)"
-  usage: "percentile_disc(percentage) WITHIN GROUP (ORDER BY col) - Return a percentile value based on a discrete distribution of numeric or ANSI interval column `col` at the given `percentage` (specified in ORDER BY clause)."
+  usage: "percentile_disc(percentage) WITHIN GROUP (ORDER BY col) - Return a percentile value based on a discrete distribution of numeric, ANSI interval or TIME column `col` at the given `percentage` (specified in ORDER BY clause)."
+  arguments: |2-
+
+        Arguments:
+          * percentage - The percentile to compute, between 0.0 and 1.0. Must be foldable.
+          * col - The column to compute the percentile of, specified in the ORDER BY clause.
+              An expression that evaluates to a numeric, ANSI interval, or time.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT percentile_disc(0.25) WITHIN GROUP (ORDER BY col) FROM VALUES (0), (10) AS tab(col);
            0.0

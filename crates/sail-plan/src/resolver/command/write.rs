@@ -142,7 +142,7 @@ pub(super) struct WritePlanBuilder {
     mode: Option<WriteMode>,
     format: Option<String>,
     partition_by: Vec<CatalogPartitionField>,
-    insert_partition: Vec<spec::Identifier>,
+    insert_partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
     bucket_by: Option<spec::SaveBucketBy>,
     sort_by: Vec<spec::SortOrder>,
     cluster_by: Vec<spec::ObjectName>,
@@ -209,8 +209,11 @@ impl WritePlanBuilder {
         self
     }
 
-    /// Sets the all-dynamic INSERT clause to validate against the target metadata.
-    pub fn with_insert_partition(mut self, partition: Vec<spec::Identifier>) -> Self {
+    /// Sets the INSERT partition clause to resolve against the target metadata.
+    pub fn with_insert_partition(
+        mut self,
+        partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
+    ) -> Self {
         self.insert_partition = partition;
         self
     }
@@ -313,6 +316,7 @@ impl PlanResolver<'_> {
             lakehouse_table: None,
         };
         let mut preconditions = vec![];
+        let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
         match target {
             WriteTarget::DataSource => {
@@ -349,8 +353,9 @@ impl PlanResolver<'_> {
             }
             WriteTarget::Table {
                 table,
-                column_match,
+                mut column_match,
             } => {
+                let mut partition_predicate = None;
                 let info = self.resolve_table_info(&table).await?;
                 let mode = match mode {
                     WriteMode::SaveAsTableOverwrite { replace_where } => {
@@ -414,7 +419,20 @@ impl PlanResolver<'_> {
                         | WriteMode::TruncatePartitions
                 );
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
-                    self.validate_insert_partition(&insert_partition, info)?;
+                    let static_values = self
+                        .resolve_insert_partition(insert_partition, info, state)
+                        .await?;
+                    if !static_values.is_empty() {
+                        (input, column_match) = Self::add_static_partition_columns(
+                            input,
+                            column_match,
+                            info,
+                            &static_values,
+                        )?;
+                        if matches!(mode, WriteMode::Truncate) && !use_session_overwrite_mode {
+                            partition_predicate = Self::static_partition_predicate(static_values);
+                        }
+                    }
                     if !table_properties.is_empty() {
                         return Err(PlanError::invalid(
                             "cannot specify table properties when writing to an existing table",
@@ -705,6 +723,11 @@ impl PlanResolver<'_> {
                         table_replacement = Some(replacement);
                     }
                     if table_replacement.is_none() {
+                        // A retried Delta overwrite may be a no-op. In that case
+                        // preserve the existing catalog entry as well as the data.
+                        skip_preconditions_on_empty_exec = info.is_some()
+                            && write_format.eq_ignore_ascii_case("delta")
+                            && matches!(mode, WriteMode::Replace { .. });
                         let command = CatalogCommand::CreateTable {
                             table: table.clone().into(),
                             options: create_options,
@@ -722,6 +745,10 @@ impl PlanResolver<'_> {
 
                 sink_info.mode = if let Some(replacement) = table_replacement {
                     SinkMode::ReplaceTable(Box::new(replacement))
+                } else if let Some(predicate) = partition_predicate {
+                    SinkMode::OverwriteIf {
+                        condition: Box::new(ExprWithSource::new(predicate, None)),
+                    }
                 } else {
                     self.resolve_write_mode(mode, schema_for_cond.as_ref(), state)
                         .await?
@@ -755,7 +782,10 @@ impl PlanResolver<'_> {
             .create_writer(&self.ctx.state(), sink_info)
             .await?;
         Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(BarrierNode::new(preconditions, Arc::new(plan))),
+            node: Arc::new(
+                BarrierNode::new(preconditions, Arc::new(plan))
+                    .with_skip_preconditions_on_empty_exec(skip_preconditions_on_empty_exec),
+            ),
         }))
     }
 
@@ -1129,7 +1159,7 @@ impl PlanResolver<'_> {
     /// TIMESTAMP value in the session time zone for a TIMESTAMP_NTZ column, and Arrow in UTC.
     // TODO: Spark does the same for nested TIMESTAMP_NTZ fields, which still take the UTC
     //  wall-clock time here.
-    fn cast_to_column(
+    pub(super) fn cast_to_column(
         &self,
         expr: Expr,
         field: &datafusion::arrow::datatypes::Field,
@@ -2105,7 +2135,7 @@ impl TableInfo {
         column.default.is_some() || self.default_values.contains_key(&column.name)
     }
 
-    fn column_is_omittable(
+    pub(super) fn column_is_omittable(
         &self,
         column: &TableColumnStatus,
         column_match: &WriteColumnMatch,

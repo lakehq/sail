@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::FieldRef;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
 use datafusion::execution::cache::TableScopedPath;
 use datafusion::execution::cache::cache_manager::CachedFileList;
 use datafusion::logical_expr::{Expr, Volatility};
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::tree_node::TreeNode;
-use datafusion_common::{DataFusionError, GetExt, Result, internal_datafusion_err, plan_err};
+use datafusion_common::{DataFusionError, GetExt, Result, exec_err, plan_err};
 use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_session::Session;
@@ -19,7 +19,10 @@ use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use sail_cache::scope::listing_table_ref;
+use sail_common_datafusion::schema_evolution::{StructFieldIndex, StructFieldMatching};
+use sail_common_datafusion::session::config::SessionConfigService;
 
+use crate::listing::partition::{BasePathOptions, PartitionDiscovery};
 use crate::listing::source::ListingFileSample;
 use crate::url::PathGlobFilter;
 
@@ -68,9 +71,189 @@ pub fn try_merge_normalized(
     schemas: impl IntoIterator<Item = Schema>,
     nanoseconds: NanosecondTimestamps,
 ) -> Result<Schema> {
-    Ok(Schema::try_merge(schemas.into_iter().map(|schema| {
-        normalize_unsupported_fields(&schema, nanoseconds)
-    }))?)
+    try_merge_normalized_with_matching(schemas, nanoseconds, StructFieldMatching::Name)
+}
+
+/// Merges per-file inferred schemas with field-name matching controlled by `matching`,
+/// normalizing each schema before merging.
+///
+/// When `matching` is [`StructFieldMatching::CaseInsensitiveName`], corresponding top-level
+/// and nested struct fields across files that differ only in casing are aligned to the
+/// first-seen casing before [`Schema::try_merge`], preventing duplicate columns or struct
+/// fields in inferred multi-file schemas.
+pub fn try_merge_normalized_with_matching(
+    schemas: impl IntoIterator<Item = Schema>,
+    nanoseconds: NanosecondTimestamps,
+    matching: StructFieldMatching,
+) -> Result<Schema> {
+    let mut normalized = schemas
+        .into_iter()
+        .map(|schema| normalize_unsupported_fields(&schema, nanoseconds));
+    if matching == StructFieldMatching::Name {
+        return Ok(Schema::try_merge(normalized)?);
+    }
+    let Some(first) = normalized.next() else {
+        return Ok(Schema::empty());
+    };
+    let mut merged = Schema::try_merge([first])?;
+    for schema in normalized {
+        let schema = Schema::try_merge([schema])?;
+        let aligned = align_schema_for_merge(&merged, &schema, matching)?;
+        merged = Schema::try_merge([merged, aligned])?;
+    }
+    Ok(merged)
+}
+
+fn align_schema_for_merge(
+    base: &Schema,
+    incoming: &Schema,
+    matching: StructFieldMatching,
+) -> Result<Schema> {
+    let fields = align_struct_fields_for_merge(base.fields(), incoming.fields(), matching)?;
+    Ok(Schema::new_with_metadata(
+        fields,
+        incoming.metadata().clone(),
+    ))
+}
+
+fn align_struct_fields_for_merge(
+    base_fields: &Fields,
+    incoming_fields: &Fields,
+    matching: StructFieldMatching,
+) -> Result<Fields> {
+    if incoming_fields.is_empty() {
+        return Ok(Fields::empty());
+    }
+    let index = StructFieldIndex::new(base_fields, matching);
+    let mut matched_base = vec![false; base_fields.len()];
+    let mut aligned = Vec::with_capacity(incoming_fields.len());
+    for field in incoming_fields {
+        if let Some((base_idx, base_field)) = index.find_matching_field(field)? {
+            if matched_base[base_idx] {
+                return exec_err!("Multiple physical fields match '{}'", base_field.name());
+            }
+            matched_base[base_idx] = true;
+            let aligned_type =
+                align_data_type_for_merge(base_field.data_type(), field.data_type(), matching)?;
+            aligned.push(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_name(base_field.name().clone())
+                    .with_data_type(aligned_type),
+            ));
+        } else {
+            aligned.push(Arc::clone(field));
+        }
+    }
+    Ok(aligned.into())
+}
+
+fn align_child_field_for_merge(
+    base_field: &Arc<Field>,
+    incoming_field: &Arc<Field>,
+    matching: StructFieldMatching,
+) -> Result<Arc<Field>> {
+    let aligned_type =
+        align_data_type_for_merge(base_field.data_type(), incoming_field.data_type(), matching)?;
+    if &aligned_type == incoming_field.data_type() {
+        Ok(Arc::clone(incoming_field))
+    } else {
+        Ok(Arc::new(
+            incoming_field.as_ref().clone().with_data_type(aligned_type),
+        ))
+    }
+}
+
+fn align_data_type_for_merge(
+    base: &DataType,
+    incoming: &DataType,
+    matching: StructFieldMatching,
+) -> Result<DataType> {
+    Ok(match (base, incoming) {
+        (DataType::Struct(base_fields), DataType::Struct(incoming_fields)) => DataType::Struct(
+            align_struct_fields_for_merge(base_fields, incoming_fields, matching)?,
+        ),
+        (DataType::List(base_elem), DataType::List(incoming_elem)) => DataType::List(
+            align_child_field_for_merge(base_elem, incoming_elem, matching)?,
+        ),
+        (DataType::LargeList(base_elem), DataType::LargeList(incoming_elem)) => {
+            DataType::LargeList(align_child_field_for_merge(
+                base_elem,
+                incoming_elem,
+                matching,
+            )?)
+        }
+        (
+            DataType::FixedSizeList(base_elem, base_len),
+            DataType::FixedSizeList(incoming_elem, incoming_len),
+        ) if base_len == incoming_len => DataType::FixedSizeList(
+            align_child_field_for_merge(base_elem, incoming_elem, matching)?,
+            *incoming_len,
+        ),
+        (DataType::ListView(base_elem), DataType::ListView(incoming_elem)) => DataType::ListView(
+            align_child_field_for_merge(base_elem, incoming_elem, matching)?,
+        ),
+        (DataType::LargeListView(base_elem), DataType::LargeListView(incoming_elem)) => {
+            DataType::LargeListView(align_child_field_for_merge(
+                base_elem,
+                incoming_elem,
+                matching,
+            )?)
+        }
+        (DataType::Map(base_entries, _), DataType::Map(incoming_entries, sorted)) => {
+            let aligned_entries = match (base_entries.data_type(), incoming_entries.data_type()) {
+                (DataType::Struct(base_kv), DataType::Struct(incoming_kv))
+                    if base_kv.len() == incoming_kv.len() =>
+                {
+                    let kv = base_kv
+                        .iter()
+                        .zip(incoming_kv.iter())
+                        .map(|(b, i)| align_child_field_for_merge(b, i, matching))
+                        .collect::<Result<Fields>>()?;
+                    Arc::new(
+                        incoming_entries
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(kv)),
+                    )
+                }
+                _ => Arc::clone(incoming_entries),
+            };
+            DataType::Map(aligned_entries, *sorted)
+        }
+        (DataType::Dictionary(_, base_val), DataType::Dictionary(incoming_key, incoming_val)) => {
+            DataType::Dictionary(
+                incoming_key.clone(),
+                Box::new(align_data_type_for_merge(base_val, incoming_val, matching)?),
+            )
+        }
+        (
+            DataType::RunEndEncoded(_, base_val),
+            DataType::RunEndEncoded(incoming_ends, incoming_val),
+        ) => DataType::RunEndEncoded(
+            Arc::clone(incoming_ends),
+            align_child_field_for_merge(base_val, incoming_val, matching)?,
+        ),
+        (
+            DataType::Union(base_fields, base_mode),
+            DataType::Union(incoming_fields, incoming_mode),
+        ) if base_mode == incoming_mode => {
+            let mut aligned = Vec::with_capacity(incoming_fields.len());
+            for (tid, incoming_field) in incoming_fields.iter() {
+                if let Some((_, base_field)) = base_fields.iter().find(|(id, _)| *id == tid) {
+                    aligned.push((
+                        tid,
+                        align_child_field_for_merge(base_field, incoming_field, matching)?,
+                    ));
+                } else {
+                    aligned.push((tid, Arc::clone(incoming_field)));
+                }
+            }
+            DataType::Union(aligned.into_iter().collect(), *incoming_mode)
+        }
+        _ => incoming.clone(),
+    })
 }
 
 fn normalize_unsupported_fields(schema: &Schema, nanoseconds: NanosecondTimestamps) -> Schema {
@@ -155,118 +338,273 @@ pub fn infer_listing_compression(
     Ok(inferred)
 }
 
-/// List up to 10 files per URL into in-memory groups, suitable for schema inference, compression
-/// inference, and partition inference.
-///
-/// File extensions are intentionally ignored since `ListingTableUrl` carries the filtering glob
-/// already, and Spark reads every non-hidden file regardless of extension.
-pub async fn sample_listing_files<'a>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaSampling {
+    Sample,
+    /// Multiline CSV infers types from whole files, including loose files in a partitioned table.
+    MultilineCsv,
+    /// Ordinary Parquet reads use the existing bounded sample when mergeSchema is unset.
+    SampleParquet,
+    /// Prefer a summary footer, falling back to the lexicographically first data file.
+    SingleParquet,
+    MergeParquet {
+        summaries_only: bool,
+    },
+}
+
+/// Collect the files needed for schema and compression inference. Bounded samples are per
+/// original input, and partition discovery examines every leaf directory below basePath.
+pub(super) async fn sample_listing_files<'a>(
     ctx: &dyn Session,
-    urls: &'a [ListingTableUrl],
-    path_glob_filter: Option<&'a PathGlobFilter>,
-) -> Result<Vec<ListingFileSample<'a>>> {
-    let mut samples = vec![];
-    for url in urls {
-        let store = ctx.runtime_env().object_store(url)?;
-        let objects: Vec<_> = list_all_files(url, ctx, store.as_ref(), path_glob_filter)
-            .await?
-            // Empty files can't contribute to schema / partition inference and may error when read.
-            .try_filter(|meta| futures::future::ready(meta.size > 0))
-            .take(10)
-            .try_collect()
-            .await?;
-        samples.push(ListingFileSample {
-            url,
-            store,
-            objects,
-        });
-    }
-    Ok(samples)
-}
+    inputs: &'a [Vec<ListingTableUrl>],
+    path_glob_filter: Option<&PathGlobFilter>,
+    partition_directories_only: bool,
+    base_path: Option<&BasePathOptions>,
+    recursive: bool,
+    registered: bool,
+    sampling: SchemaSampling,
+) -> Result<(Vec<ListingFileSample<'a>>, PartitionDiscovery)> {
+    const SAMPLE_SIZE: usize = 10;
+    let merge = matches!(sampling, SchemaSampling::MergeParquet { .. });
+    let all_files = merge || sampling == SchemaSampling::MultilineCsv;
+    let directory_order =
+        sampling == SchemaSampling::MultilineCsv && uses_directory_listing(ctx, inputs)?;
+    let mut discovery = PartitionDiscovery::default();
+    let mut samples = Vec::new();
+    let mut direct_samples = Vec::new();
+    let mut footer = None;
+    let mut direct_footer = None;
 
-pub fn validate_partitions(
-    files: &[ListingFileSample<'_>],
-    table_partition_fields: &[FieldRef],
-) -> Result<()> {
-    if table_partition_fields.is_empty() {
-        return Ok(());
-    }
-    let inferred = infer_partitions(files)?;
-    if inferred.is_empty() {
-        return Ok(());
-    }
-
-    for group in files {
-        if !group.url.is_collection() {
-            return plan_err!(
-                "Can't create a partitioned table backed by a single file, \
-            perhaps the URL is missing a trailing slash?"
-            );
-        }
-
-        let table_partition_names = table_partition_fields
-            .iter()
-            .map(|f| f.name().clone())
-            .collect::<Vec<_>>();
-
-        if inferred.len() < table_partition_names.len() {
-            return plan_err!(
-                "Inferred partitions to be {:?}, but got {:?}",
-                inferred,
-                table_partition_names
-            );
-        }
-
-        // Match prefix to allow creating tables with partial partitions.
-        for (idx, col) in table_partition_names.iter().enumerate() {
-            if inferred.get(idx) != Some(col) {
-                return plan_err!(
-                    "Inferred partitions to be {:?}, but got {:?}",
-                    inferred,
-                    table_partition_names
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn infer_partitions(files: &[ListingFileSample<'_>]) -> Result<Vec<String>> {
-    let mut inferred: Option<Vec<String>> = None;
-    for group in files {
-        for file in &group.objects {
-            let path_parts = group
-                .url
-                .strip_prefix(&file.location)
-                .ok_or_else(|| {
-                    internal_datafusion_err!(
-                        "failed to strip listing prefix from object location: {}",
-                        file.location
+    for roots in inputs {
+        let Some(first) = roots.first() else { continue };
+        // Glob alternatives from one input use the same object store.
+        let store = ctx.runtime_env().object_store(first)?;
+        let mut objects = Vec::new();
+        let mut direct = Vec::new();
+        let mut has_listed_file = false;
+        let mut has_direct_file = false;
+        'roots: for url in roots {
+            let start = objects.len();
+            let mut files = if registered {
+                list_partition_files(url, store.as_ref(), None).await?
+            } else {
+                list_all_files(url, ctx, store.as_ref(), None, partition_directories_only).await?
+            };
+            while let Some(file) = files.try_next().await? {
+                let selected = matches_path_glob_filter(path_glob_filter, &file.location);
+                let name = file.location.filename().unwrap_or_default();
+                let metadata_file = is_metadata_file(name);
+                let partitioned = if metadata_file {
+                    true
+                } else if let Some(base) = base_path {
+                    // Even empty and filtered files participate in partition discovery.
+                    discovery.observe(url, &file.location, Some(base))?
+                } else {
+                    if !recursive && !registered && selected && file.size > 0 {
+                        discovery.observe(url, &file.location, None)?;
+                    }
+                    true
+                };
+                if !selected {
+                    continue;
+                }
+                let direct_input = base_path.is_some() && is_direct_input(url, &file.location);
+                has_listed_file |= partitioned;
+                has_direct_file |= direct_input;
+                // Spark excludes metadata prefixes from row scans and partition discovery.
+                // Only the two exact filenames receive special treatment when choosing footers.
+                let parquet_summary = matches!(name, "_common_metadata" | "_metadata");
+                if (metadata_file
+                    && matches!(
+                        sampling,
+                        SchemaSampling::Sample | SchemaSampling::MultilineCsv
+                    ))
+                    || (!parquet_summary && file.size == 0)
+                {
+                    continue;
+                }
+                if sampling == SchemaSampling::SingleParquet
+                    || (sampling == SchemaSampling::SampleParquet && parquet_summary)
+                {
+                    if direct_input {
+                        keep_parquet_footer(&mut direct_footer, url, &store, &file);
+                    }
+                    keep_parquet_footer(&mut footer, url, &store, &file);
+                    continue;
+                }
+                if !parquet_summary
+                    && matches!(
+                        sampling,
+                        SchemaSampling::MergeParquet {
+                            summaries_only: true
+                        }
                     )
-                })?
-                .collect::<Vec<_>>();
-
-            let keys = path_parts
-                .into_iter()
-                .rev()
-                .skip(1) // get parents only and skip the file itself
-                .rev()
-                .filter(|s| s.contains('='))
-                .map(|s| s.split('=').next().unwrap_or("").to_string())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>();
-
-            match &mut inferred {
-                None => inferred = Some(keys),
-                Some(x) if x == &keys => {}
-                Some(x) => {
-                    return plan_err!("found mixed partition values {x:?} and {keys:?}");
+                {
+                    continue;
+                }
+                if direct_input && (all_files || direct.len() < SAMPLE_SIZE) {
+                    direct.push(file.clone());
+                }
+                if (partitioned || all_files) && (all_files || objects.len() < SAMPLE_SIZE) {
+                    objects.push(file);
+                }
+                if base_path.is_none() && !all_files && objects.len() == SAMPLE_SIZE {
+                    break 'roots;
                 }
             }
+            if directory_order && url.is_collection() {
+                order_csv_directory_files(&mut objects, start, url.prefix());
+            }
         }
+        samples.push(ListingFileSample {
+            url: first,
+            store,
+            objects,
+            has_listed_file,
+        });
+        direct_samples.push((direct, has_direct_file));
     }
+    if base_path.is_some() && !discovery.has_partitions() {
+        for (sample, (direct, listed)) in samples.iter_mut().zip(direct_samples) {
+            sample.objects = direct;
+            sample.has_listed_file = listed;
+        }
+        footer = direct_footer;
+    }
+    if let Some((url, store, object)) = footer {
+        samples = vec![ListingFileSample {
+            url,
+            store,
+            objects: vec![object],
+            has_listed_file: true,
+        }];
+    }
+    Ok((samples, discovery))
+}
 
-    Ok(inferred.unwrap_or_default())
+/// Spark can use a flat recursive listing for a single root on configured filesystems.
+fn uses_directory_listing(ctx: &dyn Session, inputs: &[Vec<ListingTableUrl>]) -> Result<bool> {
+    let [roots] = inputs else { return Ok(true) };
+    let [url] = roots.as_slice() else {
+        return Ok(true);
+    };
+    let schemes = ctx
+        .config()
+        .get_extension::<SessionConfigService>()
+        .map(|service| service.get_option("spark.sql.sources.useListFilesFileSystemList"))
+        .transpose()?
+        .flatten();
+    Ok(!schemes
+        .as_deref()
+        .unwrap_or("s3a")
+        .split(',')
+        .any(|scheme| scheme.trim().eq_ignore_ascii_case(url.scheme())))
+}
+
+/// Hadoop emits the immediate files in each directory before walking its child directories.
+/// Preserve the listing order of sibling directories and of files in the same directory.
+fn order_csv_directory_files(files: &mut Vec<ObjectMeta>, start: usize, root: &Path) {
+    if files.len() - start < 2 {
+        return;
+    }
+    fn relative<'a>(file: &'a ObjectMeta, root: &Path) -> &'a str {
+        file.location
+            .as_ref()
+            .strip_prefix(root.as_ref())
+            .unwrap_or(file.location.as_ref())
+            .trim_start_matches('/')
+    }
+    if files[start..]
+        .iter()
+        .all(|file| !relative(file, root).contains('/'))
+    {
+        return;
+    }
+    let mut directories = HashMap::<String, usize>::new();
+    let mut entries = Vec::new();
+    for file in files.drain(start..) {
+        let path = relative(&file, root);
+        let mut order = Vec::new();
+        for (end, _) in path.match_indices('/') {
+            let directory = &path[..end];
+            let id = match directories.get(directory) {
+                Some(&id) => id,
+                None => {
+                    let id = directories.len();
+                    directories.insert(directory.to_owned(), id);
+                    id
+                }
+            };
+            order.push(id);
+        }
+        entries.push((order, file));
+    }
+    // Ancestor keys are strict prefixes of their descendants.
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    files.extend(entries.into_iter().map(|(_, file)| file));
+}
+
+/// Spark orders Parquet schemas by Hadoop Path.toString, a qualified, decoded UTF-16 string.
+pub(crate) fn parquet_path_sort_key<'a>(
+    url: &'a ListingTableUrl,
+    path: &'a Path,
+) -> impl Iterator<Item = u16> + 'a {
+    url.get_url()[..url::Position::BeforePath]
+        .encode_utf16()
+        .chain([u16::from(b'/')])
+        .chain(path.as_ref().encode_utf16())
+}
+
+// Spark prefers _common_metadata over _metadata, then the lexicographically first path.
+fn keep_parquet_footer<'a>(
+    current: &mut Option<(&'a ListingTableUrl, Arc<dyn ObjectStore>, ObjectMeta)>,
+    url: &'a ListingTableUrl,
+    store: &Arc<dyn ObjectStore>,
+    file: &ObjectMeta,
+) {
+    let key = |file: &ObjectMeta| match file.location.filename() {
+        Some("_common_metadata") => 0,
+        Some("_metadata") => 1,
+        _ => 2,
+    };
+    if current.as_ref().is_none_or(|(previous_url, _, previous)| {
+        key(file)
+            .cmp(&key(previous))
+            .then_with(|| {
+                parquet_path_sort_key(url, &file.location)
+                    .cmp(parquet_path_sort_key(previous_url, &previous.location))
+            })
+            .is_lt()
+    }) {
+        *current = Some((url, Arc::clone(store), file.clone()));
+    }
+}
+
+pub(super) fn is_direct_input(url: &ListingTableUrl, path: &Path) -> bool {
+    url.strip_prefix(path)
+        .is_some_and(|mut parts| parts.nth(1).is_none())
+}
+
+/// List only direct children. Nested prefixes may belong to other registered partitions.
+pub(super) async fn list_partition_files<'a>(
+    url: &'a ListingTableUrl,
+    store: &dyn ObjectStore,
+    filter: Option<&'a PathGlobFilter>,
+) -> Result<BoxStream<'a, Result<ObjectMeta>>> {
+    let listing = store.list_with_delimiter(Some(url.prefix())).await?;
+    Ok(futures::stream::iter(
+        listing
+            .objects
+            .into_iter()
+            .filter(move |object| {
+                // Object stores can return a directory marker for the prefix itself.
+                &object.location != url.prefix()
+                    && !has_hidden_path_component(url, &object.location)
+                    && matches_path_glob_filter(filter, &object.location)
+            })
+            .map(Ok),
+    )
+    .boxed())
 }
 
 pub async fn list_all_files<'a>(
@@ -274,6 +612,7 @@ pub async fn list_all_files<'a>(
     ctx: &'a dyn Session,
     store: &'a dyn ObjectStore,
     path_glob_filter: Option<&'a PathGlobFilter>,
+    partition_directories_only: bool,
 ) -> Result<BoxStream<'a, Result<ObjectMeta>>> {
     let exec_options = &ctx.config_options().execution;
     let ignore_subdirectory = exec_options.listing_table_ignore_subdirectory;
@@ -304,12 +643,26 @@ pub async fn list_all_files<'a>(
         .try_filter(move |meta| {
             let path = &meta.location;
             let included = url.contains(path, ignore_subdirectory)
+                && (!partition_directories_only || in_partition_directories(url, path))
                 && !has_hidden_path_component(url, path)
                 && matches_path_glob_filter(path_glob_filter, path);
             futures::future::ready(included)
         })
         .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
         .boxed())
+}
+
+/// A migrated file table owns root files and Hive partition directories only.
+pub(super) fn in_partition_directories(root: &ListingTableUrl, location: &Path) -> bool {
+    root.strip_prefix(location).is_some_and(|segments| {
+        let mut segments = segments.peekable();
+        while let Some(part) = segments.next() {
+            if segments.peek().is_some() && !part.contains('=') {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 pub fn matches_path_glob_filter(
@@ -323,18 +676,26 @@ pub fn matches_path_glob_filter(
     })
 }
 
+fn has_metadata_prefix(name: &str) -> bool {
+    name.starts_with("_common_metadata") || name.starts_with("_metadata")
+}
+
+pub fn is_metadata_file(name: &str) -> bool {
+    !name.contains('=') && has_metadata_prefix(name)
+}
+
+pub fn is_hidden_path_name(name: &str) -> bool {
+    let exclude = (name.starts_with('_') && !name.contains('='))
+        || name.starts_with('.')
+        || name.ends_with("._COPYING_");
+    exclude && !has_metadata_prefix(name)
+}
+
 /// Returns `true` if the path is hidden per Spark's `HadoopFSUtils.shouldFilterOutPathName`.
 pub fn has_hidden_path_component(url: &ListingTableUrl, location: &Path) -> bool {
-    let is_hidden = |name: &str| {
-        let exclude = (name.starts_with('_') && !name.contains('='))
-            || name.starts_with('.')
-            || name.ends_with("._COPYING_");
-        let keep = name.starts_with("_common_metadata") || name.starts_with("_metadata");
-        exclude && !keep
-    };
     url.strip_prefix(location)
-        .is_some_and(|mut segments| segments.any(is_hidden))
-        || location.filename().is_some_and(is_hidden)
+        .is_some_and(|mut segments| segments.any(is_hidden_path_name))
+        || location.filename().is_some_and(is_hidden_path_name)
 }
 
 pub fn can_be_evaluated_for_partition_pruning(
@@ -390,9 +751,11 @@ mod tests {
 
     use datafusion::datasource::listing::helpers::pruned_partition_list;
     use datafusion::prelude::SessionContext;
+    use datafusion_common::internal_datafusion_err;
     use object_store::PutPayload;
     use object_store::memory::InMemory;
     use sail_cache::scope::scoped_listing_url;
+    use sail_common_datafusion::schema_evolution::find_matching_struct_field;
 
     use super::*;
 
@@ -613,6 +976,461 @@ mod tests {
         assert_eq!(merged.field(0).data_type(), &us);
     }
 
+    #[test]
+    fn test_try_merge_normalized_with_matching_case_insensitive() {
+        let s1 = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
+                true,
+            ),
+            Field::new(
+                "arr",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(vec![Field::new("p", DataType::Int32, true)].into()),
+                    true,
+                ))),
+                true,
+            ),
+        ]);
+        let s2 = Schema::new(vec![
+            Field::new("A", DataType::Int32, true),
+            Field::new(
+                "S",
+                DataType::Struct(
+                    vec![
+                        Field::new("X", DataType::Int32, true),
+                        Field::new("y", DataType::Utf8, true),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+            Field::new(
+                "ARR",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(vec![Field::new("P", DataType::Int32, true)].into()),
+                    true,
+                ))),
+                true,
+            ),
+        ]);
+
+        // Case-insensitive merge aligns top-level and nested struct field names.
+        let merged = try_merge_normalized_with_matching(
+            [s1.clone(), s2.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(merged.fields().len(), 3);
+        assert_eq!(merged.field(0).name(), "a");
+        assert_eq!(merged.field(1).name(), "s");
+        assert!(matches!(
+            merged.field(1).data_type(),
+            DataType::Struct(fields)
+                if fields.len() == 2 && fields[0].name() == "x" && fields[1].name() == "y"
+        ));
+        assert!(matches!(
+            merged.field(2).data_type(),
+            DataType::List(elem)
+                if matches!(
+                    elem.data_type(),
+                    DataType::Struct(fields) if fields.len() == 1 && fields[0].name() == "p"
+                )
+        ));
+
+        // Case-sensitive merge keeps distinct casings as separate fields.
+        let merged_cs = try_merge_normalized_with_matching(
+            [s1.clone(), s2],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::Name,
+        )
+        .unwrap();
+        assert_eq!(merged_cs.fields().len(), 6);
+
+        // Single-file duplicate casing collides cleanly under CaseInsensitiveName.
+        let dup = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+        ]);
+        assert!(
+            try_merge_normalized_with_matching(
+                [s1, dup],
+                NanosecondTimestamps::Report,
+                StructFieldMatching::CaseInsensitiveName,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_try_merge_normalized_with_matching_edge_cases() {
+        // 0 schemas -> empty schema.
+        let empty = try_merge_normalized_with_matching(
+            [],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert!(empty.fields().is_empty());
+
+        // 1 schema with exact duplicate identical-type columns deduplicates identically to Name.
+        let dup_same = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let merged_ci = try_merge_normalized_with_matching(
+            [dup_same.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let merged_cs = try_merge_normalized_with_matching(
+            [dup_same.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::Name,
+        )
+        .unwrap();
+        assert_eq!(merged_ci, merged_cs);
+        assert_eq!(merged_ci.fields().len(), 2);
+        assert_eq!(merged_ci.field(0).name(), "a");
+        assert!(merged_ci.field(0).is_nullable());
+        assert_eq!(merged_ci.field(1).name(), "b");
+
+        // 1 schema with exact duplicate conflicting-type columns fails cleanly with schema merge error.
+        let dup_conflict = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let err = try_merge_normalized_with_matching(
+            [dup_conflict],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Fail to merge schema field 'a'"),
+            "unexpected error: {err}"
+        );
+
+        // 1 schema with mixed-case collision preserves both fields (no exact duplicate) so
+        // unrelated column projections succeed while projecting 'a' fails cleanly at scan time.
+        let mixed_case = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let merged_mixed = try_merge_normalized_with_matching(
+            [mixed_case.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(merged_mixed.fields().len(), 3);
+
+        // 2 schemas: [a, a, b] + [A, B] and reversed [A, B] + [a, a, b] both merge cleanly.
+        let clean_upper = Schema::new(vec![
+            Field::new("A", DataType::Int32, true),
+            Field::new("B", DataType::Int32, true),
+        ]);
+        let merged_ab = try_merge_normalized_with_matching(
+            [dup_same.clone(), clean_upper.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(merged_ab.fields().len(), 2);
+        assert_eq!(merged_ab.field(0).name(), "a");
+        assert_eq!(merged_ab.field(1).name(), "b");
+
+        let merged_ba = try_merge_normalized_with_matching(
+            [clean_upper.clone(), dup_same],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(merged_ba.fields().len(), 2);
+        assert_eq!(merged_ba.field(0).name(), "A");
+        assert_eq!(merged_ba.field(1).name(), "B");
+
+        // 2 schemas with mixed-case collision in first file fails cleanly with multiple-match error.
+        let err_mixed_2 = try_merge_normalized_with_matching(
+            [mixed_case, clean_upper],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_mixed_2
+                .to_string()
+                .contains("Multiple physical fields match"),
+            "unexpected error: {err_mixed_2}"
+        );
+
+        // Nested structs: duplicate/mixed-case fields inside a struct collide cleanly across files.
+        let nested_mixed = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("x", DataType::Int32, true),
+                    Field::new("X", DataType::Int32, true),
+                ]
+                .into(),
+            ),
+            true,
+        )]);
+        let nested_clean = Schema::new(vec![Field::new(
+            "S",
+            DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
+            true,
+        )]);
+        let err_nested_1 = try_merge_normalized_with_matching(
+            [nested_mixed.clone(), nested_clean.clone()],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_nested_1
+                .to_string()
+                .contains("Multiple physical fields match"),
+            "unexpected error: {err_nested_1}"
+        );
+        let err_nested_2 = try_merge_normalized_with_matching(
+            [nested_clean.clone(), nested_mixed],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_nested_2
+                .to_string()
+                .contains("Multiple physical fields match"),
+            "unexpected error: {err_nested_2}"
+        );
+
+        let nested_dup_exact = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("x", DataType::Int32, true),
+                    Field::new("x", DataType::Int32, true),
+                ]
+                .into(),
+            ),
+            true,
+        )]);
+        let err_nested_dup = try_merge_normalized_with_matching(
+            [nested_dup_exact, nested_clean],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_nested_dup
+                .to_string()
+                .contains("Multiple physical fields match"),
+            "unexpected error: {err_nested_dup}"
+        );
+    }
+
+    #[test]
+    fn test_align_struct_fields_for_merge_ambiguity_and_unmatched() {
+        // Duplicate normalized key in base_fields: when matched by incoming, error matches
+        // `find_matching_struct_field` verbatim (reporting the incoming field's name).
+        let base_dup: Fields = vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]
+        .into();
+        let incoming_match: Fields = vec![Field::new("A", DataType::Int32, true)].into();
+        let expected_err = find_matching_struct_field(
+            &base_dup,
+            &incoming_match[0],
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        let actual_err = align_struct_fields_for_merge(
+            &base_dup,
+            &incoming_match,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert_eq!(actual_err.to_string(), expected_err.to_string());
+        assert!(
+            actual_err
+                .to_string()
+                .contains("Multiple physical fields match 'A'"),
+            "unexpected error: {actual_err}"
+        );
+
+        // Duplicate normalized key in base_fields that NO incoming field matches produces no
+        // spurious error, matching `find_matching_struct_field`.
+        let incoming_unmatched: Fields = vec![
+            Field::new("B", DataType::Int32, true),
+            Field::new("c", DataType::Utf8, true),
+        ]
+        .into();
+        let aligned = align_struct_fields_for_merge(
+            &base_dup,
+            &incoming_unmatched,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert_eq!(aligned.len(), 2);
+        assert_eq!(aligned[0].name(), "b");
+        assert_eq!(aligned[1].name(), "c");
+
+        let merged_unmatched = try_merge_normalized_with_matching(
+            [
+                Schema::new(base_dup.clone()),
+                Schema::new(incoming_unmatched),
+            ],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let merged_names: Vec<&str> = merged_unmatched
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(merged_names, vec!["a", "A", "b", "c"]);
+
+        // Duplicate normalized key in incoming_fields matching the same base field reports
+        // the base field's name.
+        let base_single: Fields = vec![Field::new("Col", DataType::Int32, true)].into();
+        let incoming_dup: Fields = vec![
+            Field::new("col", DataType::Int32, true),
+            Field::new("COL", DataType::Int32, true),
+        ]
+        .into();
+        let err_incoming = align_struct_fields_for_merge(
+            &base_single,
+            &incoming_dup,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err_incoming
+                .to_string()
+                .contains("Multiple physical fields match 'Col'"),
+            "unexpected error: {err_incoming}"
+        );
+
+        // Empty incoming_fields returns empty without failing on base duplicates.
+        let empty = align_struct_fields_for_merge(
+            &base_dup,
+            &Fields::empty(),
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+
+        // Non-CaseInsensitiveName fallback matches exact names only.
+        let aligned_name =
+            align_struct_fields_for_merge(&base_single, &incoming_dup, StructFieldMatching::Name)
+                .unwrap();
+        assert_eq!(aligned_name.len(), 2);
+        assert_eq!(aligned_name[0].name(), "col");
+        assert_eq!(aligned_name[1].name(), "COL");
+    }
+
+    #[test]
+    fn test_try_merge_normalized_with_matching_unicode_case_insensitive() {
+        // Unicode casing uses `str::to_lowercase()`, matching `find_matching_struct_field`.
+        let s1 = Schema::new(vec![
+            Field::new("Ä", DataType::Int32, true),
+            Field::new("Ω", DataType::Int32, true),
+            Field::new("Σ", DataType::Int32, true),
+            Field::new("ß", DataType::Int32, true),
+            Field::new("İ", DataType::Int32, true),
+        ]);
+        let s2 = Schema::new(vec![
+            Field::new("ä", DataType::Int32, true),
+            Field::new("ω", DataType::Int32, true),
+            Field::new("σ", DataType::Int32, true),
+            Field::new("SS", DataType::Int32, true),
+            Field::new("i", DataType::Int32, true),
+        ]);
+        let merged = try_merge_normalized_with_matching(
+            [s1, s2],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let names: Vec<&str> = merged.fields().iter().map(|f| f.name().as_str()).collect();
+        // Ä/ä, Ω/ω, Σ/σ fold together; ß != ss and İ ("i\u{307}") != i stay distinct.
+        assert_eq!(names, vec!["Ä", "Ω", "Σ", "ß", "İ", "SS", "i"]);
+
+        // Duplicate Unicode keys in base behave identically when matched vs unmatched.
+        let base_unicode_dup = Schema::new(vec![
+            Field::new("Ä", DataType::Int32, true),
+            Field::new("ä", DataType::Int32, true),
+            Field::new("Ω", DataType::Int32, true),
+        ]);
+        let unmatched = Schema::new(vec![Field::new("ω", DataType::Int32, true)]);
+        let merged_ok = try_merge_normalized_with_matching(
+            [base_unicode_dup.clone(), unmatched],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+        let ok_names: Vec<&str> = merged_ok
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(ok_names, vec!["Ä", "ä", "Ω"]);
+
+        let matched = Schema::new(vec![Field::new("ä", DataType::Int32, true)]);
+        let err = try_merge_normalized_with_matching(
+            [base_unicode_dup, matched],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Multiple physical fields match 'ä'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_try_merge_normalized_with_matching_wide_schema() {
+        const NUM_COLS: usize = 2_000;
+        let base_fields: Vec<Field> = (0..NUM_COLS)
+            .map(|i| Field::new(format!("col_{i}"), DataType::Int32, true))
+            .collect();
+        // Second file lists all columns in reverse order with uppercase names plus one new column.
+        let mut incoming_fields: Vec<Field> = (0..NUM_COLS)
+            .rev()
+            .map(|i| Field::new(format!("COL_{i}"), DataType::Int32, true))
+            .collect();
+        incoming_fields.push(Field::new("extra_col", DataType::Utf8, true));
+
+        let merged = try_merge_normalized_with_matching(
+            [Schema::new(base_fields), Schema::new(incoming_fields)],
+            NanosecondTimestamps::Report,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap();
+
+        assert_eq!(merged.fields().len(), NUM_COLS + 1);
+        for i in 0..NUM_COLS {
+            assert_eq!(merged.field(i).name(), &format!("col_{i}"));
+        }
+        assert_eq!(merged.field(NUM_COLS).name(), "extra_col");
+    }
+
     #[tokio::test]
     async fn file_listing_cache_keeps_object_stores_apart() -> Result<()> {
         let ctx = SessionContext::new();
@@ -632,7 +1450,7 @@ mod tests {
                 )
                 .await?;
             let url = ListingTableUrl::parse(format!("s3://{bucket}/data/"))?;
-            let files = list_all_files(&url, &state, &store, None)
+            let files = list_all_files(&url, &state, &store, None, false)
                 .await?
                 .map_ok(|meta| meta.location.to_string())
                 .try_collect::<Vec<_>>()

@@ -17,12 +17,17 @@ use sail_common_datafusion::lakeprocedure::{
 
 mod add_files;
 mod arguments;
+mod cherrypick;
 mod descriptor;
 mod expire_snapshots;
+mod import_schema;
 mod logical;
+mod manifest;
+pub(crate) mod migration;
 mod rewrite_data_files;
 mod rewrite_manifests;
 pub(crate) mod snapshot;
+mod stats;
 pub(crate) mod table;
 
 use arguments::{
@@ -94,6 +99,14 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     LakeProcedureAccess::MetadataCommit => None,
                 }
             }
+            LakeProcedurePlanningTarget::Catalog { .. }
+                if matches!(
+                    procedure_type,
+                    IcebergProcedureType::Migrate | IcebergProcedureType::Snapshot
+                ) =>
+            {
+                None
+            }
             LakeProcedurePlanningTarget::Catalog { .. } => {
                 return plan_err!("Iceberg system procedures require a table target");
             }
@@ -126,6 +139,18 @@ pub(crate) async fn execute_iceberg_procedure(
         );
     };
     match procedure_type {
+        IcebergProcedureType::ComputeTableStats | IcebergProcedureType::ComputePartitionStats => {
+            let operation = stats::ComputeStats::new(procedure_type, &invocation)?;
+            commit_snapshot_operation(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                operation,
+                invocation.procedure.schema(),
+            )
+            .await
+        }
         IcebergProcedureType::AddFiles => {
             let operation = add_files::AddFiles::from_invocation(&invocation)?;
             commit_snapshot_operation(
@@ -143,6 +168,22 @@ pub(crate) async fn execute_iceberg_procedure(
                 load_current_metadata(ctx, &table_url, table_properties, lakehouse_table.as_ref())
                     .await?;
             ancestors_output(&metadata, &invocation)
+        }
+        IcebergProcedureType::CherrypickSnapshot | IcebergProcedureType::PublishChanges => {
+            let source = if procedure_type == IcebergProcedureType::CherrypickSnapshot {
+                cherrypick::CherryPick::Snapshot(required_i64(&invocation, "snapshot_id")?)
+            } else {
+                cherrypick::CherryPick::Wap(required_string(&invocation, "wap_id")?)
+            };
+            commit_snapshot_operation(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                source,
+                invocation.procedure.schema(),
+            )
+            .await
         }
         IcebergProcedureType::ExpireSnapshots => {
             let operation = expire_snapshots::ExpireSnapshots::from_invocation(&invocation)?;
@@ -315,12 +356,18 @@ mod tests {
                 "rollback_to_snapshot",
                 "rollback_to_timestamp",
                 "set_current_snapshot",
+                "cherrypick_snapshot",
                 "rewrite_data_files",
                 "rewrite_manifests",
                 "expire_snapshots",
+                "migrate",
+                "snapshot",
                 "add_files",
                 "ancestors_of",
+                "publish_changes",
                 "fast_forward",
+                "compute_table_stats",
+                "compute_partition_stats",
             ]
         );
     }

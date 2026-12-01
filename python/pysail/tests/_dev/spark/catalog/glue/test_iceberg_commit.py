@@ -458,7 +458,6 @@ def test_copy_on_write_advances_glue_metadata_pointer(spark, moto_endpoint, tmp_
 def test_add_files_uses_registered_glue_partitions(spark, moto_endpoint, tmp_path):
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from pyarrow import orc
 
     database = "test_db"
     source = "glue_import_source"
@@ -479,22 +478,27 @@ def test_add_files_uses_registered_glue_partitions(spark, moto_endpoint, tmp_pat
         call = f"CALL system.add_files('{target}', '{database}.{source}'"
         assert tuple(spark.sql(f"{call})").first()) == (0, 0)
         client = _glue_client(moto_endpoint)
-        for value, row_id in [("a", 1), ("b", 2)]:
+        for value, row_id in [("a", 1), ("b", 2), ("orc", 3)]:
             location = tmp_path / f"part%20{value}"
             location.mkdir()
-            orc.write_table(pa.table({"id": [row_id]}), location / "part.orc")
+            descriptor = {"Location": location.as_uri().replace("%2520", "%20")}
+            if value != "orc":
+                pq.write_table(pa.table({"id": [row_id]}), location / "part.parquet")
+            if value == "b":
+                descriptor["InputFormat"] = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
+            elif value == "orc":
+                descriptor["InputFormat"] = "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"
             client.create_partition(
                 DatabaseName=database,
                 TableName=source,
                 PartitionInput={
                     "Values": ["zone", value],
-                    "StorageDescriptor": {
-                        "Location": location.as_uri().replace("%2520", "%20"),
-                        "InputFormat": "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat",
-                        "SerdeInfo": {"SerializationLibrary": "org.apache.hadoop.hive.ql.io.orc.OrcSerde"},
-                    },
+                    "StorageDescriptor": descriptor,
                 },
             )
+        with pytest.raises(Exception, match="Unsupported add_files partition format: orc"):
+            spark.sql(f"{call})").collect()
+        assert spark.table(target).count() == 0
         assert tuple(spark.sql(f"{call}, partition_filter => map('p', 'b'))").first()) == (1, None)
         assert [tuple(row) for row in spark.table(target).collect()] == [(2, "zone", "b")]
         assert tuple(spark.sql(f"{call}, partition_filter => map('p', 'a', 'area', 'zone'))").first()) == (1, None)
@@ -505,3 +509,60 @@ def test_add_files_uses_registered_glue_partitions(spark, moto_endpoint, tmp_pat
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {target}")
         spark.sql(f"DROP TABLE IF EXISTS {database}.{source}")
+
+
+def test_stats_procedures(spark, tmp_path, moto_endpoint):
+    from pysail.tests._dev.spark.catalog.stats_utils import check_iceberg_stats
+    from pysail.tests._dev.spark.iceberg.utils import _local_file_path
+
+    def read_metadata():
+        return json.loads(_local_file_path(_metadata_location(moto_endpoint, "test_db", "procedure_stats")).read_text())
+
+    check_iceberg_stats(spark, "test_db.procedure_stats", read_metadata, tmp_path / "stats")
+
+
+@pytest.mark.parametrize("transform", ["years(dt)", "months(dt)", "days(dt)", "hours(ts)", "bucket(16, id)"])
+def test_stats_for_glue_partition_transforms(spark, tmp_path, moto_endpoint, transform):
+    import pyarrow.parquet as pq
+
+    from pysail.tests._dev.spark.iceberg.test_iceberg_stats import _blobs
+    from pysail.tests._dev.spark.iceberg.utils import _local_file_path
+
+    name = "test_db.transform_stats"
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, dt DATE, ts TIMESTAMP) USING iceberg PARTITIONED BY ({transform}) "
+        f"LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+    )
+    try:
+        spark.sql(f"""INSERT INTO {name} VALUES
+            (1, DATE '2023-03-15', TIMESTAMP '2023-03-15 10:30:00'),
+            (2, DATE '2024-06-20', TIMESTAMP '2024-06-20 14:45:00')""")
+        stats = spark.sql(f"CALL system.compute_partition_stats('{name}')").first()[0]
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        pointer = _metadata_location(moto_endpoint, "test_db", "transform_stats")
+        metadata = json.loads(_local_file_path(pointer).read_text())
+        expected = {"years": "year", "months": "month", "days": "day", "hours": "hour", "bucket": "bucket[16]"}
+        assert metadata["partition-specs"][0]["fields"][0]["transform"] == expected[transform.split("(")[0]]
+        assert metadata["partition-statistics"][0]["statistics-path"] == stats
+        assert sum(r["data_record_count"] for r in pq.read_table(_local_file_path(stats)).to_pylist()) == 2
+        assert _blobs(metadata["statistics"][0])[1][0] == 2
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_snapshot_publication(spark, moto_endpoint, tmp_path):
+    from pysail.testing._dev.spark.iceberg import exercise_snapshot_publication
+
+    database = "glue_publication"
+    table = f"{database}.items"
+    spark.sql(f"CREATE DATABASE {database}")
+    try:
+        spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+
+        def load_table():
+            pointer = _metadata_location(moto_endpoint, database, "items")
+            return pointer, _load_metadata_json(pointer)
+
+        exercise_snapshot_publication(spark, table, load_table)
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")

@@ -311,7 +311,11 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<expr::E
         | DataType::Union(_, _) => Err(PlanError::invalid(format!(
             "`{name}` does not support {data_type} input"
         ))),
-        _ => Ok(ScalarUDF::from(ToUtf8::new()).call(vec![arg])),
+        _ => Ok(ScalarUDF::from(
+            ToUtf8::new()
+                .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
+        )
+        .call(vec![arg])),
     }
 }
 
@@ -395,7 +399,7 @@ fn implicit_string_argument(
             }
             ScalarUDF::new_from_impl(
                 ToUtf8::new()
-                    .with_timezone(Some(function_context.plan_config.session_timezone_label())),
+                    .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
             )
             .call(arguments)
         }
@@ -473,8 +477,7 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .map_err(|_| PlanError::invalid("to_char requires 2 arguments"))?;
     match value.get_type(function_context.schema)? {
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
-            let timezone = function_context.plan_config.session_timezone.clone();
-            Ok(date_format(value, format, timezone.to_string()))
+            date_format(value, format, &function_context)
         }
         DataType::Binary
         | DataType::LargeBinary
@@ -536,7 +539,17 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("format_string", F::udf(FormatStringFunc::new())),
         ("from_base32", F::udf(FromBase32::new())),
         ("initcap", F::unary(expr_fn::initcap)),
-        ("instr", F::binary(expr_fn::instr)),
+        (
+            "instr",
+            F::custom(|input| match input.arguments.len() {
+                2 => {
+                    let (string, substring) = input.arguments.two()?;
+                    Ok(expr_fn::instr(string, substring))
+                }
+                3 | 4 => Err(PlanError::todo("function: instr with start or occurrence")),
+                _ => Err(PlanError::invalid("instr requires 2, 3, or 4 arguments")),
+            }),
+        ),
         ("is_valid_utf8", F::custom(is_valid_utf8)),
         (
             "jaro_winkler_similarity",

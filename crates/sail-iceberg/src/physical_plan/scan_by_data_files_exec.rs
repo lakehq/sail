@@ -334,7 +334,9 @@ impl ScanByDataFilesState {
             .map(|field| {
                 let index = read_schema.index_of(field.name())?;
                 let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-                let expression = if read_schema.field(index).data_type() == field.data_type() {
+                let expression = if read_schema.field(index).data_type() == field.data_type()
+                    && read_schema.field(index).is_nullable() == field.is_nullable()
+                {
                     column
                 } else {
                     Arc::new(SchemaEvolutionCastColumnExpr::new_with_matching(
@@ -467,15 +469,16 @@ impl ScanByDataFilesState {
                 )
                 .await?
             }
-            DataFileFormat::Avro | DataFileFormat::Orc => (
+            DataFileFormat::Avro => (
                 file_groups,
-                Arc::new(IcebergImportedFileSource::new(
-                    TableSchema::from(self.file_schema.clone()),
-                    format,
-                )),
+                Arc::new(IcebergImportedFileSource::new(TableSchema::from(
+                    self.file_schema.clone(),
+                ))),
             ),
-            DataFileFormat::Puffin => {
-                return datafusion_common::exec_err!("Cannot read Puffin as an Iceberg data file");
+            format => {
+                return datafusion_common::exec_err!(
+                    "Unsupported Iceberg data file format: {format:?}"
+                );
             }
         };
         let mut file_scan_config = FileScanConfigBuilder::new(object_store_url, source)

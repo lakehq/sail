@@ -249,6 +249,15 @@ pub(crate) fn apply_snapshot_updates(
 ) -> Result<()> {
     let previous_entry =
         previous_metadata_log_entry(table_url, previous_metadata_file, metadata.last_updated_ms)?;
+    apply_snapshot_actions(metadata, updates)?;
+    metadata.metadata_log.push(previous_entry);
+    Ok(())
+}
+
+pub(crate) fn apply_snapshot_actions(
+    metadata: &mut TableMetadata,
+    updates: &[TableUpdate],
+) -> Result<()> {
     let timestamp_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     for update in updates {
         match update {
@@ -325,6 +334,22 @@ pub(crate) fn apply_snapshot_updates(
                     .partition_specs
                     .retain(|spec| !spec_ids.contains(&spec.spec_id()));
             }
+            TableUpdate::SetStatistics { statistics } => {
+                metadata
+                    .statistics
+                    .retain(|file| file.snapshot_id != statistics.snapshot_id);
+                metadata.statistics.push(statistics.clone());
+            }
+            TableUpdate::SetPartitionStatistics {
+                partition_statistics,
+            } => {
+                metadata
+                    .partition_statistics
+                    .retain(|file| file.snapshot_id != partition_statistics.snapshot_id);
+                metadata
+                    .partition_statistics
+                    .push(partition_statistics.clone());
+            }
             TableUpdate::RemoveStatistics { snapshot_id } => metadata
                 .statistics
                 .retain(|file| file.snapshot_id != *snapshot_id),
@@ -335,7 +360,6 @@ pub(crate) fn apply_snapshot_updates(
         }
     }
     metadata.last_updated_ms = timestamp_ms;
-    metadata.metadata_log.push(previous_entry);
     Ok(())
 }
 
