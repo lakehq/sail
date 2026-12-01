@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::Schema;
@@ -20,8 +21,9 @@ use crate::stream::writer::{TaskStreamChannelSink, TaskStreamSink};
 use crate::task::definition::TaskDefinition;
 use crate::task_runner::monitor::TaskMonitor;
 use crate::task_runner::preparation::TaskPreparation;
-use crate::task_runner::{TaskRunnerActor, TaskRunnerPlacement};
-use crate::worker::{WorkerLocation, WorkerMessage};
+use crate::task_runner::{TaskBatchContext, TaskRunnerActor, TaskRunnerPlacement};
+use crate::worker::r#gen::JobSession;
+use crate::worker::{WorkerLocation, WorkerMessage, create_job_context};
 
 impl TaskRunnerActor {
     pub(super) fn handle_run_task_batch(
@@ -31,7 +33,7 @@ impl TaskRunnerActor {
         stage: usize,
         tasks: Vec<TaskAttempt>,
         definition: Arc<TaskDefinition>,
-        context: Arc<TaskContext>,
+        context: TaskBatchContext,
         peers: Vec<WorkerLocation>,
     ) -> ExecutionResult<()> {
         // Peer tracking is independent of task admission, including canceled or replayed batches.
@@ -64,6 +66,18 @@ impl TaskRunnerActor {
         let proto = Arc::new(PhysicalPlanNode::decode(definition.plan.as_ref()).map_err(
             |error| ExecutionError::InvalidArgument(format!("invalid physical plan: {error}")),
         )?);
+        // Build the job context so task preparation converts the plan with the job's options.
+        let context = match context {
+            TaskBatchContext::Driver(context) => context,
+            TaskBatchContext::Worker(session) => {
+                let TaskRunnerPlacement::Worker { context, .. } = &self.placement else {
+                    return Err(ExecutionError::InternalError(
+                        "worker task batch sent to driver task runner".to_string(),
+                    ));
+                };
+                Self::resolve_job_context(&mut self.job_contexts, job_id, context, &session)?
+            }
+        };
         self.tasks.record_batch(job_id, stage, &tasks);
         for task in tasks {
             let key = task.task_key(job_id, stage);
@@ -93,8 +107,26 @@ impl TaskRunnerActor {
         ActorAction::Continue
     }
 
+    /// Returns the task context of a job on a worker, which is created on the first task batch
+    /// of the job and dropped when the job is closed (a lost `CleanUpJob` keeps it until the
+    /// worker stops, like the other per-job state).
+    pub(super) fn resolve_job_context(
+        job_contexts: &mut HashMap<JobId, Arc<TaskContext>>,
+        job_id: JobId,
+        worker: &TaskContext,
+        session: &JobSession,
+    ) -> ExecutionResult<Arc<TaskContext>> {
+        if let Some(context) = job_contexts.get(&job_id) {
+            return Ok(context.clone());
+        }
+        let context = Arc::new(create_job_context(worker, session.config_options()?));
+        job_contexts.insert(job_id, context.clone());
+        Ok(context)
+    }
+
     pub(super) fn handle_close_job(&mut self, job_id: JobId) -> ActorAction {
         self.tasks.close_job(job_id);
+        self.job_contexts.remove(&job_id);
         self.extensions.local_streams.remove_streams(job_id, None);
         self.signals.retain(|key, _| key.job_id != job_id);
         ActorAction::Continue

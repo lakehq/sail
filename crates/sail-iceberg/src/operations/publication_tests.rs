@@ -34,6 +34,7 @@ use super::bootstrap::{
 };
 use super::replacement::{commit_replacement, prepare_replacement};
 use super::replacement_test_support::{ReplacementFault, ReplacementStore};
+use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::datasource::type_converter::arrow_schema_to_iceberg;
 use crate::io::StoreContext;
 use crate::lake_source::IcebergLakeSource;
@@ -45,6 +46,7 @@ use crate::physical_plan::commit::commit_exec::IcebergCommitExec;
 use crate::spec::{DataFile, PartitionSpec, TableMetadata, TableRequirement};
 use crate::table::metadata_loader::{
     find_latest_metadata_file, load_metadata_file_bytes, metadata_file_version_from_path,
+    table_metadata_location,
 };
 use crate::utils::metadata::metadata_files_for_version;
 
@@ -102,6 +104,7 @@ fn commit(url: &Url, file: DataFile) -> IcebergCommitInfo {
         snapshot_properties: Default::default(),
         table_uri: url.to_string(),
         row_count: 1,
+        dynamic_partition_overwrite: false,
         action_summary: None,
         data_files: vec![file],
         delete_files: vec![],
@@ -548,5 +551,233 @@ async fn cancellation_after_metadata_put_retains_readable_snapshot() -> TestResu
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry() -> TestResult {
+    use sail_catalog::provider::AlterTableOptions;
+    use sail_common_datafusion::catalog::*;
+
+    // Versions 1 and 2 exist. The write is planned while the catalog entry still records version
+    // 1, and another commit moved the entry to version 2 before this write commits.
+    let f = fixture("none", true).await?;
+    f.store.disabled.store(true, Ordering::SeqCst);
+    let location = |version: i32| {
+        table_metadata_location(&f.url, &format!("metadata/v{version}.metadata.json"))
+    };
+    let namespace = Namespace::try_from(vec!["db".to_string()])?;
+    let provider = Arc::new(MemoryCatalogProvider::new(
+        "memory".into(),
+        namespace.clone(),
+        None,
+    ));
+    provider
+        .create_table(
+            &namespace,
+            "t",
+            CreateTableOptions {
+                columns: vec![CreateTableColumnOptions {
+                    metadata: Default::default(),
+                    name: "old".into(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                    comment: None,
+                    default: None,
+                    generated_always_as: None,
+                    identity: None,
+                }],
+                comment: None,
+                constraints: vec![],
+                location: Some(f.url.to_string()),
+                format: "iceberg".into(),
+                partition_by: vec![],
+                sort_by: vec![],
+                bucket_by: None,
+                mode: CreateTableMode::Create,
+                properties: vec![("metadata-location".into(), location(2)?)],
+                is_external: true,
+                is_write_precondition: false,
+            },
+        )
+        .await?;
+    let manager = Arc::new(CatalogManager::try_new(CatalogManagerOptions {
+        catalogs: HashMap::from([(
+            "memory".into(),
+            provider.clone() as Arc<dyn CatalogProvider>,
+        )]),
+        default_catalog: "memory".into(),
+        default_database: vec!["db".into()],
+        global_temporary_database: vec!["global_temp".into()],
+    })?);
+    let session = SessionContext::new_with_config(SessionConfig::new().with_extension(manager));
+    session
+        .runtime_env()
+        .register_object_store(&f.url, f.store.clone());
+    let lakehouse_table = LakehouseExecutionContext::catalog_table_context(
+        CatalogProviderId("memory".into()),
+        vec!["memory".into(), "db".into(), "t".into()],
+        CatalogTableIdentity {
+            table_id: None,
+            table_uri: Some(f.url.to_string()),
+        },
+        LakehouseOperation::Write,
+        LakehouseFormat::Iceberg,
+        LakehouseAuthority::PathManaged,
+        ScanAuthority::ClientLakeSource,
+    );
+    let recorded = || async {
+        let status = provider.get_table(&namespace, "t").await?;
+        let TableKind::Table { properties, .. } = status.kind else {
+            return Err("table entry".into());
+        };
+        TestResult::Ok(crate::lake_source::metadata_location_from_properties(
+            &properties,
+        ))
+    };
+
+    let commit = |value: i64| {
+        let session = &session;
+        let lakehouse_table = &lakehouse_table;
+        let f = &f;
+        async move {
+            let file = data_file(&f.context, "old", 1, value).await?;
+            let schema = iceberg_action_schema()?;
+            let actions = datafusion::arrow::compute::concat_batches(
+                &schema,
+                &[
+                    encode_add_data_files(vec![file])?,
+                    encode_commit_meta(CommitMeta {
+                        table_uri: f.url.to_string(),
+                        row_count: 1,
+                        table_properties: vec![("metadata-location".into(), location(1)?)],
+                        lakehouse_table: Some(lakehouse_table.clone()),
+                        ..Default::default()
+                    })?,
+                ],
+            )?;
+            let input = MemorySourceConfig::try_new_exec(&[vec![actions]], schema, None)?;
+            IcebergCommitExec::new(input, f.url.clone(), None, SnapshotUpdateKind::FastAppend)
+                .execute(0, session.task_ctx())?
+                .try_collect::<Vec<_>>()
+                .await?;
+            TestResult::Ok(())
+        }
+    };
+
+    // Each write is planned while the entry records version 1. The entry moved while the write
+    // ran to an older version than the commit, and the mirror advances to the commit. Or it moved
+    // to a newer version, and the mirror stays there, as it would after a newer commit published
+    // first, without checking that the file exists.
+    for (value, entry, committed, mirrored) in [(1, None, 3, 3), (2, Some(9), 4, 9)] {
+        if let Some(entry) = entry {
+            provider
+                .alter_table(
+                    &namespace,
+                    "t",
+                    AlterTableOptions::SetTableProperties {
+                        properties: vec![("metadata-location".into(), location(entry)?)],
+                    },
+                )
+                .await?;
+        }
+        commit(value).await?;
+
+        let latest = find_latest_metadata_file(&f.context.base, &f.url).await?;
+        assert_eq!(metadata_file_version_from_path(&latest), Some(committed));
+        assert_eq!(recorded().await?, Some(location(mirrored)?));
+    }
+    let latest = find_latest_metadata_file(&f.context.base, &f.url).await?;
+    let metadata =
+        TableMetadata::from_json(&load_metadata_file_bytes(&f.context.base, &latest).await?)?;
+    assert_eq!(rows(&f.context, &metadata).await?, vec![0, 1, 2]);
+
+    // An entry that moved to the metadata of another table, such as a table that replaced this
+    // one under the same name, or that no longer records a location although the write was
+    // planned with one, is left unchanged and the commit state is unknown.
+    let other = "file:///other/metadata/v1.metadata.json".to_string();
+    let replacements = [
+        AlterTableOptions::SetTableProperties {
+            properties: vec![("metadata-location".into(), other.clone())],
+        },
+        AlterTableOptions::UnsetTableProperties {
+            keys: vec!["metadata-location".into()],
+            if_exists: false,
+        },
+    ];
+    for (value, (replacement, expected)) in
+        (3..).zip(replacements.into_iter().zip([Some(other), None]))
+    {
+        provider.alter_table(&namespace, "t", replacement).await?;
+        let error = commit(value)
+            .await
+            .err()
+            .ok_or("commit into a replaced entry")?;
+        assert!(
+            error
+                .to_string()
+                .contains("could not update the catalog pointer"),
+            "{error}"
+        );
+        assert_eq!(recorded().await?, expected);
+    }
+
+    // The write chose its version after it read the planned location, so an entry that still
+    // records that location never records a newer commit. The commit replaces it, whether it
+    // records an existing or missing newer version, a file of another table, or a file named
+    // another way. An entry that moved to a newer file in the metadata directory, of either
+    // naming style, stays. One that moved to an older file is replaced.
+    let table = vec!["memory".to_string(), "db".to_string(), "t".to_string()];
+    let task = session.task_ctx();
+    let coordinator = IcebergCatalogCommitCoordinator::new(task.as_ref(), &table);
+    f.context
+        .base
+        .put(
+            &Path::from("table/metadata/v20.metadata.json"),
+            Bytes::from("{}").into(),
+        )
+        .await?;
+    let named = |version: i32| {
+        table_metadata_location(
+            &f.url,
+            &format!("metadata/{version:05}-2b9c4f0e-7d1a-4f3e-9a51-6c0d8e2f1a3b.metadata.json"),
+        )
+    };
+    let planned = location(5)?;
+    let cases = [
+        (location(20)?, None, 7, location(7)?),
+        (location(30)?, None, 7, location(7)?),
+        (
+            "memory:///other/metadata/v40.metadata.json".to_string(),
+            None,
+            8,
+            location(8)?,
+        ),
+        (named(50)?, None, 9, location(9)?),
+        (location(20)?, Some(planned.clone()), 10, location(20)?),
+        (location(30)?, Some(planned.clone()), 10, location(30)?),
+        (named(50)?, Some(planned.clone()), 10, named(50)?),
+        (location(6)?, Some(planned.clone()), 10, location(10)?),
+        (named(7)?, Some(planned.clone()), 10, location(10)?),
+    ];
+    for (entry, planned, version, expected) in cases {
+        provider
+            .alter_table(
+                &namespace,
+                "t",
+                AlterTableOptions::SetTableProperties {
+                    properties: vec![("metadata-location".into(), entry.clone())],
+                },
+            )
+            .await?;
+        coordinator
+            .publish_filesystem_metadata_location(
+                Some(planned.as_deref().unwrap_or(&entry)),
+                &location(version)?,
+                5,
+            )
+            .await?;
+        assert_eq!(recorded().await?, Some(expected), "{entry} {planned:?}");
+    }
     Ok(())
 }

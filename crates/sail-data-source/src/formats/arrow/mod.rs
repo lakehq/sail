@@ -6,12 +6,14 @@ use sail_common_datafusion::datasource::OptionLayer;
 
 use crate::listing::source::{FormatFactory, ListingDataSource};
 
-// Some of the code in the `read` and `write` modules is adapted from the DataFusion `ArrowFormat` implementation.
+// Some of the Arrow implementation is adapted from DataFusion's `ArrowFormat` and `ArrowSource`.
 
 mod read;
+mod source;
 mod write;
 
 pub use read::ArrowReadFormat;
+pub use source::ArrowSource;
 pub use write::ArrowWriteFormat;
 
 pub type ArrowDataSource = ListingDataSource<ArrowFormatFactory>;
@@ -28,7 +30,7 @@ impl FormatFactory for ArrowFormatFactory {
     }
 
     fn read(_ctx: &dyn Session, _options: Vec<OptionLayer>) -> Result<Self::Read> {
-        Ok(ArrowReadFormat)
+        Ok(ArrowReadFormat::default())
     }
 
     fn write(_ctx: &dyn Session, _options: Vec<OptionLayer>) -> Result<Self::Write> {

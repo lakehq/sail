@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -25,6 +25,7 @@ use sail_common_datafusion::datasource::{
     DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode, SourceInfo,
     find_path_in_options, get_partition_columns_and_file_schema,
 };
+use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use url::Url;
 
@@ -236,16 +237,18 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         let has_explicit_schema = explicit_schema.is_some();
         let (schema, physical) = match explicit_schema {
             Some(schema) => {
-                // Parquet resolves requested fields per file, including case-insensitive matches.
-                let physical =
-                    if T::name() == "parquet" || (read_case_sensitive && !positional_partitions) {
-                        None
-                    } else {
-                        read_format
-                            .infer_schema(ctx, &sampled_files, compression)
-                            .await
-                            .ok()
-                    };
+                // Parquet, Arrow, and Avro resolve requested fields per file,
+                // including case-insensitive matches.
+                let physical = if matches!(T::name(), "parquet" | "arrow" | "avro")
+                    || (read_case_sensitive && !positional_partitions)
+                {
+                    None
+                } else {
+                    read_format
+                        .infer_schema(ctx, &sampled_files, compression)
+                        .await
+                        .ok()
+                };
                 // Spark matches a user-specified schema against the physical file
                 // columns case-insensitively by default (`spark.sql.caseSensitive=false`).
                 // Reconcile the user column names to the physical names up front so that both
@@ -353,22 +356,16 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             }
         }
 
-        // A Hive partition directory can supply NULL even when the files or the
-        // requested schema declare the partition column as non-nullable.
-        let partition_fields: Vec<_> = partition_fields
-            .into_iter()
-            .map(|field| Arc::new(field.as_ref().clone().with_nullable(true)))
-            .collect();
+        // File-backed listing reads treat data and partition columns as nullable
+        // recursively, matching Spark's `asNullable` semantics on file sources.
+        let schema = nullable_listing_table_schema(schema.as_ref(), partition_fields);
         let base_path = base_path
             .map(|options| {
                 discovery
-                    .resolve_values(&options, &partition_fields)
+                    .resolve_values(&options, schema.table_partition_cols())
                     .map(Arc::new)
             })
             .transpose()?;
-        let schema = TableSchema::builder(schema)
-            .with_table_partition_cols(partition_fields)
-            .build();
         let output_projection = output_columns
             .map(|names| {
                 names
@@ -445,9 +442,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             recursive_file_lookup: false,
             base_path: None,
             output_projection: None,
-            schema: TableSchema::builder(Arc::new(file_schema))
-                .with_table_partition_cols(fields)
-                .build(),
+            schema: nullable_listing_table_schema(&file_schema, fields),
             constraints: info.constraints,
             file_sort_order: vec![info.sort_order],
             collect_stat: ctx.config().collect_statistics(),
@@ -538,6 +533,22 @@ async fn listing_target_nonempty(ctx: &dyn Session, url: &Url) -> Result<bool> {
     let path = ListingTableUrl::try_new(url.clone(), None)?;
     let store = ctx.runtime_env().object_store(&path)?;
     Ok(store.list(Some(path.prefix())).try_next().await?.is_some())
+}
+
+/// Builds a listing [`TableSchema`] whose file columns and partition columns
+/// are recursively nullable, preserving schema metadata and Arrow container invariants.
+pub(super) fn nullable_listing_table_schema(
+    file_schema: &Schema,
+    partition_fields: Vec<FieldRef>,
+) -> TableSchema {
+    let file_schema = Arc::new(nullable_query_schema(file_schema));
+    let partition_fields: Vec<_> = partition_fields
+        .into_iter()
+        .map(|field| Arc::new(nullable_query_field(field.as_ref())))
+        .collect();
+    TableSchema::builder(file_schema)
+        .with_table_partition_cols(partition_fields)
+        .build()
 }
 
 // Reconciles a user-specified schema's field names with the physical file schema

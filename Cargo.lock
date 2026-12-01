@@ -7236,6 +7236,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "async-trait",
+ "bytes",
  "chrono",
  "datafusion",
  "datafusion-common",
@@ -7602,6 +7603,7 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
+ "zstd 0.14.4",
 ]
 
 [[package]]
