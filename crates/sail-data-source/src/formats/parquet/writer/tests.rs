@@ -84,11 +84,16 @@ use crate::formats::parquet::writer::schema::file_schema;
 use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
-use crate::listing::commit::{FileWriteCommitExec, count_batch, count_schema, job_commit};
+use crate::listing::commit::{
+    FileWriteCommitExec, job_commit, writer_output_batch, writer_output_schema,
+};
 use crate::listing::staging::{Publisher, StagedFile, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
 
 const WRITE_ID: Uuid = Uuid::from_u128(0x0f1e2d3c_4b5a_4978_8a9b_acbdcedfe0f1);
+
+/// The number of writer partitions that the test tasks report with their output.
+const TASK_PARTITIONS: usize = 4;
 
 fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask {
     ParquetWriteTask {
@@ -96,6 +101,7 @@ fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask 
         table_path: Path::from("table"),
         write_id: WRITE_ID,
         partition,
+        partitions: TASK_PARTITIONS,
         file_suffix: ".parquet".to_string(),
         partition_columns: vec![],
         options: TableParquetOptions::default(),
@@ -307,7 +313,7 @@ async fn read_files(output: TaskStream) -> Result<Vec<StagedFile>> {
     let files = message_files(&messages)?;
     // The output is one row with the number of rows of the files.
     let count = files.iter().map(|file| file.num_rows).sum();
-    assert_eq!(batches, vec![count_batch(count)?]);
+    assert_eq!(batches, vec![writer_output_batch(count, TASK_PARTITIONS)?]);
     Ok(files)
 }
 
@@ -3148,7 +3154,7 @@ async fn test_write_and_commit_plan() -> Result<()> {
         writer.properties().output_partitioning().partition_count(),
         3
     );
-    assert_eq!(writer.schema(), count_schema());
+    assert_eq!(writer.schema(), writer_output_schema());
     assert_eq!(writer.benefits_from_input_partitioning(), vec![false]);
     assert_eq!(writer.required_input_ordering(), vec![None]);
     assert!(matches!(
@@ -4316,7 +4322,10 @@ async fn test_task_gives_its_staged_files_to_the_commit_with_its_message() -> Re
         let store = FaultStore::new();
         let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
         let mut stream = write_stream(fault_task(&store, mode), input);
-        assert_eq!(stream.next().await.transpose()?, Some(count_batch(21)?));
+        assert_eq!(
+            stream.next().await.transpose()?,
+            Some(writer_output_batch(21, TASK_PARTITIONS)?)
+        );
         // The reader stops after the output, and the task leaves the files
         // to the commit of the write.
         drop(stream.stream);

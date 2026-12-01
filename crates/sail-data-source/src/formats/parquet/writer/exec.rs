@@ -29,7 +29,7 @@ use crate::formats::parquet::writer::schema::check_file_columns;
 use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
-use crate::listing::commit::count_schema;
+use crate::listing::commit::writer_output_schema;
 use crate::listing::staging::Publisher;
 
 /// The size in bytes of the parts in which a file is uploaded.
@@ -136,7 +136,7 @@ impl ParquetWriteExec {
         }
         check_columns(&schema, &partition_columns)?;
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(count_schema()),
+            EquivalenceProperties::new(writer_output_schema()),
             // The plan has at least one partition, so that a table is written
             // for an input without partitions in the same way as for an empty input.
             Partitioning::UnknownPartitioning(input.output_partitioning().partition_count().max(1)),
@@ -332,6 +332,7 @@ impl ExecutionPlan for ParquetWriteExec {
             table_path: self.table_path.clone(),
             write_id: self.write_id,
             partition,
+            partitions: self.properties.partitioning.partition_count(),
             file_suffix: self.file_suffix.clone(),
             partition_columns: self.partition_columns.clone(),
             options: self.options.clone(),

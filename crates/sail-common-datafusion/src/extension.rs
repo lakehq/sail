@@ -104,22 +104,6 @@ pub fn task_context_with_extension<T: Send + Sync + 'static>(
     ))
 }
 
-/// The number of the attempt of the task that a plan is executed for, starting at 0.
-///
-/// A job runner that can attempt a task again puts this in the session configuration
-/// of the task context of each attempt. A plan that is executed in another way is
-/// attempted once and does not have it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TaskAttempt(pub usize);
-
-impl TaskAttempt {
-    /// Returns the number of the attempt of the task that the task context is for.
-    pub fn of(context: &TaskContext) -> Option<usize> {
-        let attempt = context.session_config().get_extension::<Self>()?;
-        Some(attempt.0)
-    }
-}
-
 /// The commit messages of one attempt of a task. A message is what the task
 /// tells the commit of its job when the task has succeeded, for example
 /// the files that the task has staged for a write.

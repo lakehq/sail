@@ -299,7 +299,14 @@ impl JobScheduler {
             &event_reporter,
             &session_id,
         ));
-        actions.extend(Self::extend_job_output(job_id, job));
+        // A job with a commit produces its output only when every task of the
+        // job has succeeded. While the job runs, a failed upstream task can
+        // close its stream without an error for a downstream task, whose
+        // partial output would otherwise keep the job from attempting its
+        // tasks again.
+        if job.commits.commit.is_none() {
+            actions.extend(Self::extend_job_output(job_id, job));
+        }
         actions.extend(Self::clean_up_job_by_stage(
             job_id,
             job,
@@ -336,6 +343,9 @@ impl JobScheduler {
             .iter()
             .all(|x| matches!(x.state, TaskRegionState::Succeeded))
         {
+            if job.commits.commit.is_some() {
+                actions.extend(Self::extend_job_output(job_id, job));
+            }
             // This drops `JobOutputManager` in the job state,
             // so that `JobOutputStream` turns to the draining state as well.
             job.state = JobState::Draining;

@@ -251,13 +251,15 @@ impl DriverActor {
         job_id: JobId,
         outcome: JobOutputOutcome,
     ) -> ActorAction {
+        // Cancel running tasks before ending the commit, so workers stop
+        // staging files before leftover staged objects are listed.
+        self.clean_up_job(ctx, job_id, outcome);
         // The commit of a job that has failed or is canceled is aborted.
         // Nothing is left to do here for a commit that has been run.
         let commit = self.job_scheduler.end_job_commits(job_id, outcome);
         ctx.spawn(async move {
             let _ = commit.await;
         });
-        self.clean_up_job(ctx, job_id, outcome);
         self.run_tasks(ctx);
         self.reconcile_worker_demands(ctx);
         ActorAction::Continue

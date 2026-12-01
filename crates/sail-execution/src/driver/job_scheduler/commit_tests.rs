@@ -81,6 +81,8 @@ impl CommitCalls {
 pub(crate) struct RecordingCommit {
     /// The error of the commit, if the commit fails.
     error: Option<String>,
+    /// The panic message of the commit, if the commit panics.
+    panic: Option<String>,
     /// The commit ends when it has a permit, if this is set.
     gate: Option<Arc<Semaphore>>,
     calls: CommitCalls,
@@ -90,6 +92,7 @@ impl RecordingCommit {
     pub(crate) fn new(calls: &CommitCalls) -> Self {
         Self {
             error: None,
+            panic: None,
             gate: None,
             calls: calls.clone(),
         }
@@ -97,6 +100,11 @@ impl RecordingCommit {
 
     pub(crate) fn with_error(mut self, error: &str) -> Self {
         self.error = Some(error.to_string());
+        self
+    }
+
+    pub(crate) fn with_panic(mut self, panic: &str) -> Self {
+        self.panic = Some(panic.to_string());
         self
     }
 
@@ -117,13 +125,16 @@ impl RecordingCommit {
 impl JobCommit for RecordingCommit {
     fn commit(&self, messages: Vec<Vec<u8>>) -> BoxFuture<'static, Result<()>> {
         let calls = self.calls.clone();
-        let (error, gate) = (self.error.clone(), self.gate.clone());
+        let (error, panic, gate) = (self.error.clone(), self.panic.clone(), self.gate.clone());
         async move {
             calls.record(CommitCall::Commit {
                 payloads: Self::payloads(messages),
             });
             if let Some(gate) = gate {
                 let _permit = gate.acquire().await;
+            }
+            if let Some(panic) = panic {
+                std::panic::resume_unwind(Box::new(panic));
             }
             match error {
                 Some(error) => Err(DataFusionError::Execution(error)),
@@ -750,5 +761,185 @@ async fn scheduler_that_stops_does_not_abort_a_job_that_has_ended()
     settle().await;
     assert_eq!(job.calls.take(), vec![]);
     assert_eq!(job.status(), "SUCCEEDED");
+    Ok(())
+}
+
+#[tokio::test]
+async fn panicking_commit_reports_commit_state_unknown() -> std::result::Result<(), TestError> {
+    let calls = CommitCalls::default();
+    let panicking = RecordingCommit::new(&calls).with_panic("commit panic");
+    let mut job = Job::with_commit("commit-panic", 4, calls, panicking)?;
+    let last = job.succeed_all(0).await;
+    let result = job.end(JobOutputOutcome::Completed).await;
+    let Err(error) = result else {
+        return Err("the panicking commit must fail".into());
+    };
+    let cause = CommonErrorCause::new::<sail_python_udf::error::PyErrExtractor>(&error);
+    assert!(
+        matches!(
+            &cause,
+            CommonErrorCause::CommitStateUnknown(m)
+                if m.contains("the commit of the job has not ended")
+        ),
+        "{cause:?}"
+    );
+    assert!(!cause.is_retryable());
+    assert_eq!(job.status(), "FAILED");
+    assert_eq!(
+        job.calls.take(),
+        vec![abort(&[], false), commit(&strs(&last))]
+    );
+    Ok(())
+}
+
+/// For a job with a commit, output streams are attached only after every task
+/// in every stage has succeeded, so neither a final-stage failure nor an
+/// upstream-stage failure after premature downstream EOF can lock out retries.
+#[tokio::test]
+async fn commit_job_defers_output_until_all_regions_succeed() -> std::result::Result<(), TestError>
+{
+    use datafusion::arrow::array::RecordBatch;
+    use futures::TryStreamExt;
+
+    use super::JobAction;
+    use crate::driver::output::JobOutputItem;
+
+    // Test both final-stage failure ((1, 1, 0) fails after (1, 0, 0) succeeded)
+    // and multi-stage upstream failure ((0, 1, 0) fails after both final-stage
+    // tasks (1, 0, 0) and (1, 1, 0) already succeeded on clean Flight EOF).
+    for failing_task in [(1, 1), (0, 1)] {
+        let mut job = Job::try_new("commit-defer-output", 4)?;
+        for task in TASKS {
+            if task == failing_task {
+                continue;
+            }
+            let key = job.key((task.0, task.1, 0));
+            job.scheduler
+                .update_task(&key, TaskState::Succeeded, None, None);
+            let actions = job.scheduler.refresh_job(job.job_id);
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, JobAction::ExtendJobOutput { .. })),
+                "premature ExtendJobOutput for {failing_task:?}: {actions:?}"
+            );
+        }
+        assert_eq!(job.status(), "RUNNING");
+
+        // Now the remaining task fails on attempt 0; the region schedules attempt 1.
+        let failed = job.key((failing_task.0, failing_task.1, 0));
+        let cause = CommonErrorCause::Execution("boom once".into());
+        job.scheduler
+            .update_task(&failed, TaskState::Failed, None, Some(cause));
+        let actions = job.scheduler.refresh_job(job.job_id);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, JobAction::ExtendJobOutput { .. })),
+            "unexpected ExtendJobOutput on failure: {actions:?}"
+        );
+        for (stage, partition) in TASKS {
+            job.assert_state((stage, partition, 1), "CREATED");
+        }
+
+        // All tasks succeed on attempt 1; only the last task emits ExtendJobOutput.
+        let mut extended = vec![];
+        for (i, (stage, partition)) in TASKS.into_iter().enumerate() {
+            let key = job.key((stage, partition, 1));
+            assert!(
+                job.scheduler
+                    .add_commit_messages(&key, vec![message(&format!("s{stage}p{partition}a1"))])
+                    .is_none()
+            );
+            job.scheduler
+                .update_task(&key, TaskState::Succeeded, None, None);
+            let actions = job.scheduler.refresh_job(job.job_id);
+            let outputs: Vec<_> = actions
+                .into_iter()
+                .filter_map(|a| match a {
+                    JobAction::ExtendJobOutput {
+                        handle,
+                        key,
+                        retry_cause,
+                        ..
+                    } => Some((handle, key, retry_cause)),
+                    _ => None,
+                })
+                .collect();
+            if i + 1 < TASKS.len() {
+                assert!(outputs.is_empty(), "{outputs:?}");
+                assert_eq!(job.status(), "RUNNING");
+            } else {
+                extended = outputs;
+                assert_eq!(job.status(), "DRAINING");
+            }
+        }
+        assert_eq!(extended.len(), 2);
+        for (handle, key, retry_cause) in extended {
+            assert_eq!((key.stage, key.attempt), (1, 1));
+            let batch = RecordBatch::try_new_with_options(
+                Arc::new(Schema::empty()),
+                vec![],
+                &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(1)),
+            )?;
+            handle
+                .send(JobOutputItem::Stream {
+                    key,
+                    stream: Box::pin(futures::stream::iter([Ok(batch)])),
+                    retry_cause,
+                })
+                .await;
+        }
+        let batches: Vec<RecordBatch> = (&mut job._output).try_collect().await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    }
+    Ok(())
+}
+
+/// Permanent failure across attempts preserves the real user error even when
+/// failures land on different partitions of stage 0 and stage 1 tasks succeed
+/// with empty output before cancellation.
+#[tokio::test]
+async fn permanent_failure_of_a_commit_job_preserves_the_user_error()
+-> std::result::Result<(), TestError> {
+    use sail_common_datafusion::error::PythonErrorCause;
+
+    use super::JobAction;
+
+    let mut job = Job::try_new("commit-permanent-error", 4)?;
+    let user_cause = CommonErrorCause::Python(PythonErrorCause {
+        summary: "ValueError: permanent user error".to_string(),
+        traceback: None,
+    });
+    let mut final_cause = None;
+    for attempt in 0..4 {
+        for partition in [0, 1] {
+            let downstream = job.key((1, partition, attempt));
+            job.scheduler
+                .update_task(&downstream, TaskState::Succeeded, None, None);
+            job.scheduler.refresh_job(job.job_id);
+        }
+        let failing = job.key((0, attempt % 2, attempt));
+        job.scheduler.update_task(
+            &failing,
+            TaskState::Failed,
+            Some("ValueError: permanent user error".into()),
+            Some(user_cause.clone()),
+        );
+        for action in job.scheduler.refresh_job(job.job_id) {
+            if let JobAction::FailJobOutput { cause, .. } = action {
+                final_cause = Some(cause);
+            }
+        }
+    }
+    assert_eq!(job.status(), "FAILED");
+    assert!(
+        matches!(
+            &final_cause,
+            Some(CommonErrorCause::Python(PythonErrorCause { summary, .. }))
+                if summary == "ValueError: permanent user error"
+        ),
+        "{final_cause:?}"
+    );
     Ok(())
 }

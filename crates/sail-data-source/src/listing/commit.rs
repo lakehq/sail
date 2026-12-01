@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch, UInt64Array};
+use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -595,20 +595,45 @@ impl Drop for LocalCommit {
     }
 }
 
-/// Returns the sum of the numbers of rows that the writer tasks have returned.
-async fn count_rows(mut input: SendableRecordBatchStream) -> Result<u64> {
-    let mut count = 0;
-    while let Some(batch) = input.try_next().await? {
-        let [counts] = batch.columns() else {
-            return internal_err!("invalid output of a writer task");
-        };
-        count += as_uint64_array(counts)?.iter().flatten().sum::<u64>();
-    }
-    Ok(count)
+/// An input stream that ended before every writer task returned its output.
+struct IncompleteWrite {
+    received: u64,
+    expected: Option<u64>,
 }
 
-/// The output of a writer task and of the commit of a write, which is
-/// the same as the output schema of the DataFusion data sink.
+/// Returns the sum of the numbers of rows that the writer tasks have returned,
+/// or [`IncompleteWrite`] when the output of any writer task is missing.
+async fn count_rows(
+    mut input: SendableRecordBatchStream,
+) -> Result<std::result::Result<u64, IncompleteWrite>> {
+    let mut count = 0;
+    let mut received = 0;
+    let mut expected = None;
+    while let Some(batch) = input.try_next().await? {
+        let [counts, tasks] = batch.columns() else {
+            return internal_err!("invalid output of a writer task");
+        };
+        let counts = as_uint64_array(counts)?;
+        let tasks = as_uint64_array(tasks)?;
+        if counts.null_count() != 0 || tasks.null_count() != 0 {
+            return internal_err!("invalid output of a writer task");
+        }
+        count += counts.values().iter().sum::<u64>();
+        for &tasks in tasks.values() {
+            if *expected.get_or_insert(tasks) != tasks {
+                return internal_err!("the writer tasks disagree on their number");
+            }
+            received += 1;
+        }
+    }
+    if expected != Some(received) {
+        return Ok(Err(IncompleteWrite { received, expected }));
+    }
+    Ok(Ok(count))
+}
+
+/// The output of the commit of a write, which is the same as the output
+/// schema of the DataFusion data sink.
 pub fn count_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new(
         "count",
@@ -617,10 +642,30 @@ pub fn count_schema() -> SchemaRef {
     )]))
 }
 
-/// The output of a writer task and of the commit of a write.
+/// The output of the commit of a write.
 pub fn count_batch(count: u64) -> Result<RecordBatch> {
     let count: ArrayRef = Arc::new(UInt64Array::from(vec![count]));
     Ok(RecordBatch::try_new(count_schema(), vec![count])?)
+}
+
+/// The output of a writer task: the number of rows that the task has written,
+/// and the number of writer tasks of the write, by which the commit of
+/// the write knows whether it has the output of all of them.
+pub fn writer_output_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("count", DataType::UInt64, false),
+        Field::new("tasks", DataType::UInt64, false),
+    ]))
+}
+
+/// The output of one of the writer tasks of a write.
+pub fn writer_output_batch(count: u64, tasks: usize) -> Result<RecordBatch> {
+    let count: ArrayRef = Arc::new(UInt64Array::from(vec![count]));
+    let tasks: ArrayRef = Arc::new(UInt64Array::from(vec![tasks as u64]));
+    Ok(RecordBatch::try_new(
+        writer_output_schema(),
+        vec![count, tasks],
+    )?)
 }
 
 impl DisplayAs for FileWriteCommitExec {
@@ -703,9 +748,20 @@ impl ExecutionPlan for FileWriteCommitExec {
         }
         let schema = self.schema();
         if TaskCommitMessages::of(&context).is_some() {
-            // The job runner commits the write.
+            // The job runner commits the write and attaches the job output only
+            // once every task of the job has succeeded. When a writer task has
+            // failed, its stream can end without an error for a reader in
+            // another process; this task then produces no output without
+            // failing, so the error of the writer task stays the cause of a
+            // failed job.
             let input = self.input.execute(0, context)?;
-            let output = stream::once(async move { count_batch(count_rows(input).await?) });
+            let output = stream::once(async move {
+                match count_rows(input).await? {
+                    Ok(count) => Ok(Some(count_batch(count)?)),
+                    Err(_) => Ok(None),
+                }
+            })
+            .filter_map(|item| async move { item.transpose() });
             return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)));
         }
         let local = LocalCommit {
@@ -718,7 +774,15 @@ impl ExecutionPlan for FileWriteCommitExec {
             // The input is dropped at its end or at its first error, which
             // stops the writer tasks. A writer task that stages its files
             // after that keeps them, and removes them itself.
-            let count = count_rows(input).await?;
+            let count = match count_rows(input).await? {
+                Ok(count) => count,
+                Err(IncompleteWrite { received, expected }) => {
+                    return exec_err!(
+                        "the write is incomplete: the output of {received} of {} writer tasks has arrived",
+                        expected.map_or("its".to_string(), |tasks| tasks.to_string())
+                    );
+                }
+            };
             local.commit.commit(local.messages.end()).await?;
             count_batch(count)
         });
@@ -1559,13 +1623,15 @@ mod tests {
     #[derive(Debug, Clone, Copy)]
     enum End {
         Ends,
+        /// The output ends without the output of one of the writer tasks.
+        EndsEarly,
         Fails,
         Waits,
     }
 
     /// The writer tasks of a write as the input of its commit. Each task gives
     /// the commit message of its files to the commit messages of the task
-    /// context, and it outputs its number of rows.
+    /// context, and it outputs its number of rows and the number of tasks.
     #[derive(Debug)]
     struct TestInput {
         tasks: Vec<Vec<StagedFile>>,
@@ -1578,7 +1644,7 @@ mod tests {
     impl TestInput {
         fn new(tasks: Vec<Vec<StagedFile>>, end: End) -> Arc<Self> {
             let properties = Arc::new(PlanProperties::new(
-                EquivalenceProperties::new(count_schema()),
+                EquivalenceProperties::new(writer_output_schema()),
                 Partitioning::UnknownPartitioning(1),
                 EmissionType::Incremental,
                 Boundedness::Bounded,
@@ -1651,20 +1717,21 @@ mod tests {
                 .ok_or_else(|| internal_datafusion_err!("missing commit messages"))?;
             *self.messages.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(Arc::clone(&messages));
+            let tasks = self.tasks.len() + usize::from(matches!(self.end, End::EndsEarly));
             let outputs = stream::iter(self.tasks.clone()).map(move |files| {
                 let count = files.iter().map(|file| file.num_rows).sum();
                 match messages.add(commit_message(&files)?) {
-                    Ok(()) => count_batch(count),
+                    Ok(()) => writer_output_batch(count, tasks),
                     Err(_) => exec_err!("the write is canceled"),
                 }
             });
             let end: BoxStream<'static, Result<RecordBatch>> = match self.end {
-                End::Ends => stream::empty().boxed(),
+                End::Ends | End::EndsEarly => stream::empty().boxed(),
                 End::Fails => stream::once(async { exec_err!("writer failure") }).boxed(),
                 End::Waits => stream::pending().boxed(),
             };
             Ok(Box::pin(RecordBatchStreamAdapter::new(
-                count_schema(),
+                writer_output_schema(),
                 outputs.chain(end),
             )))
         }
@@ -1729,7 +1796,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_plan_without_a_job_aborts_when_its_input_fails() -> Result<()> {
-        for mode in Mode::ALL {
+        // An input that ends without the output of a writer task has failed as well.
+        let incomplete = "the write is incomplete: the output of 2 of 3 writer tasks has arrived";
+        let ends = [(End::Fails, "writer failure"), (End::EndsEarly, incomplete)];
+        for (mode, (end, error)) in Mode::ALL
+            .into_iter()
+            .flat_map(|mode| ends.iter().map(move |(end, error)| (mode, (*end, *error))))
+        {
             let write = TestWrite::new(mode);
             let old = ["table/_SUCCESS", "table/old.parquet"];
             for path in old {
@@ -1737,12 +1810,12 @@ mod tests {
             }
             let a = write.stage("table/a.parquet").await?;
             let b = write.stage("table/b.parquet").await?;
-            let input = TestInput::new(vec![vec![a], vec![b]], End::Fails);
+            let input = TestInput::new(vec![vec![a], vec![b]], end);
             write.store.clear_requests();
             let output = commit_exec(&input, true)?.execute(0, write.context()?)?;
             let result = count(output).await;
             assert!(
-                matches!(&result, Err(e) if e.to_string().contains("writer failure")),
+                matches!(&result, Err(e) if e.to_string().contains(error)),
                 "{result:?}"
             );
             // The staged files of the messages that were added are removed.
@@ -1840,6 +1913,24 @@ mod tests {
                 write.store.objects().await?,
                 vec!["table/_SUCCESS", "table/a.parquet", "table/b.parquet"]
             );
+        }
+        Ok(())
+    }
+
+    /// In a job, the output of a writer task that has failed can end without
+    /// an error. The commit operator produces no output without failing, so
+    /// the error of the writer task stays the cause of a failed job.
+    #[tokio::test]
+    async fn test_commit_plan_of_a_job_produces_no_output_without_the_output_of_a_writer_task()
+    -> Result<()> {
+        let write = TestWrite::new(Mode::Rename);
+        let a = write.stage("table/a.parquet").await?;
+        for tasks in [vec![vec![a]], vec![]] {
+            let input = TestInput::new(tasks, End::EndsEarly);
+            let messages = Arc::new(TaskCommitMessages::default());
+            let context = task_context_with_extension(write.context()?.as_ref(), messages);
+            let counts = count(commit_exec(&input, false)?.execute(0, context)?).await?;
+            assert!(counts.is_empty());
         }
         Ok(())
     }

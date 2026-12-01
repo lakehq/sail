@@ -29,7 +29,7 @@ use crate::formats::parquet::writer::partition::{PartitionRouter, PartitionedWri
 use crate::formats::parquet::writer::resources::{EncodeBudget, EncodeResources};
 use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
 use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
-use crate::listing::commit::{commit_message, count_batch, panic_message};
+use crate::listing::commit::{commit_message, panic_message, writer_output_batch};
 use crate::listing::part_file::part_file_name;
 use crate::listing::staging::{Publisher, StagedFile};
 
@@ -48,6 +48,8 @@ pub struct ParquetWriteTask {
     pub write_id: Uuid,
     /// The index of the writer partition of the task.
     pub partition: usize,
+    /// The number of writer partitions of the write.
+    pub partitions: usize,
     /// The file name suffix such as `.zstd.parquet`.
     pub file_suffix: String,
     /// The columns whose values determine the directory of each row.
@@ -592,7 +594,8 @@ where
 
 /// Writes one input partition.
 ///
-/// The stream has a single item, which is the number of rows written.
+/// The stream has a single item, which is the number of rows written and
+/// the number of writer partitions of the write.
 /// The task has staged the files, and none of them is visible to the readers
 /// of the table. Before the item is returned, the task adds its commit
 /// message, which lists the files, to the [`TaskCommitMessages`] of its task
@@ -632,6 +635,7 @@ pub fn write_partition(
                 ));
                 let guard = AbandonGuard(Arc::clone(&files));
                 let messages = TaskCommitMessages::of(&task.context);
+                let partitions = task.partitions;
                 let written =
                     AssertUnwindSafe(write_files(task, files, input, reservation, metrics))
                         .catch_unwind()
@@ -654,7 +658,7 @@ pub fn write_partition(
                     match messages.add(commit_message(&written)?) {
                         Ok(()) => {
                             guard.0.release();
-                            count_batch(count)
+                            writer_output_batch(count, partitions)
                         }
                         Err(TaskCommitMessageRefusal::TaskEnded) => {
                             exec_err!("the write is canceled")
