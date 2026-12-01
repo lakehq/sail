@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use datafusion::execution::TaskContext;
 use log::debug;
 use prost::Message;
 use sail_common::actor::ActorHandle;
@@ -11,7 +10,7 @@ use tonic::{Request, Response, Status};
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{TaskAttempt, TaskKey};
 use crate::task::definition::TaskDefinition;
-use crate::task_runner::{TaskRunnerActor, TaskRunnerMessage};
+use crate::task_runner::{TaskBatchContext, TaskRunnerActor, TaskRunnerMessage};
 use crate::worker::r#gen::worker_service_server::WorkerService;
 use crate::worker::r#gen::{
     CleanUpJobRequest, CleanUpJobResponse, RunTaskBatchRequest, RunTaskBatchResponse,
@@ -22,19 +21,16 @@ use crate::worker::{WorkerActor, WorkerMessage};
 pub struct WorkerServer {
     worker: ActorHandle<WorkerActor>,
     task_runner: ActorHandle<TaskRunnerActor>,
-    context: Arc<TaskContext>,
 }
 
 impl WorkerServer {
     pub fn new(
         worker: ActorHandle<WorkerActor>,
         task_runner: ActorHandle<TaskRunnerActor>,
-        context: Arc<TaskContext>,
     ) -> Self {
         Self {
             worker,
             task_runner,
-            context,
         }
     }
 }
@@ -53,7 +49,9 @@ impl WorkerService for WorkerServer {
             tasks,
             definition,
             peers,
+            session,
         } = request;
+        let session = session.ok_or_else(|| Status::invalid_argument("missing job session"))?;
         let peers = peers
             .into_iter()
             .map(|x| x.try_into())
@@ -80,7 +78,7 @@ impl WorkerService for WorkerServer {
                 stage,
                 tasks,
                 definition: Arc::new(TaskDefinition::try_from(definition)?),
-                context: self.context.clone(),
+                context: TaskBatchContext::Worker(Arc::new(session)),
                 peers,
                 result,
             })

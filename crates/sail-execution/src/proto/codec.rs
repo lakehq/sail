@@ -115,6 +115,7 @@ use sail_common_datafusion::input_file::{
 };
 use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
+use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionCastMode, SchemaEvolutionDefaultExpr,
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
@@ -783,9 +784,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     } else {
                         Arc::new(cached_reader)
                     };
-                let mut source = ParquetSource::new(table_schema)
-                    .with_parquet_file_reader_factory(reader_factory)
-                    .with_table_parquet_options(options);
+                let mut source = with_parquet_options(ParquetSource::new(table_schema), options)
+                    .with_parquet_file_reader_factory(reader_factory);
                 if let Some(predicate) = predicate {
                     source = source.with_predicate(predicate);
                 }
@@ -8704,6 +8704,52 @@ mod tests {
         assert_eq!(
             decoded.evaluate(&batch)?.into_array(2)?.to_data(),
             expression.evaluate(&batch)?.into_array(2)?.to_data()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_parquet_source_preserves_metadata_size_hint() -> Result<()> {
+        let table_schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )]));
+        let mut options = TableParquetOptions::default();
+        options.global.metadata_size_hint = Some(12345);
+        let source = with_parquet_options(ParquetSource::new(table_schema), options);
+        let file_scan = FileScanConfigBuilder::new(
+            datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+            Arc::new(source),
+        )
+        .build();
+        let plan = DataSourceExec::from_data_source(file_scan) as Arc<dyn ExecutionPlan>;
+        let codec = RemoteExecutionCodec;
+
+        let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
+        let decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<DataSourceExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data source"))?;
+        let (_, parquet_source) = decoded
+            .downcast_to_file_source::<ParquetSource>()
+            .ok_or_else(|| plan_datafusion_err!("decoded file source is not Parquet"))?;
+
+        assert_eq!(
+            parquet_source
+                .table_parquet_options()
+                .global
+                .metadata_size_hint,
+            Some(12345)
+        );
+        // The source field is private, so compare against the same source with the hint applied.
+        assert_eq!(
+            format!("{parquet_source:?}"),
+            format!(
+                "{:?}",
+                parquet_source.clone().with_metadata_size_hint(12345)
+            )
         );
         Ok(())
     }
