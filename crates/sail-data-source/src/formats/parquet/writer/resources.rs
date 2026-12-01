@@ -60,7 +60,7 @@ pub(super) struct EncodeLimits {
     waiting: AtomicUsize,
     /// The number of waiting jobs at which the files start no more jobs.
     queue: usize,
-    /// Wakes a file that waits to start jobs when a job has had its turn.
+    /// Wakes files that wait to start jobs when waiting jobs drop below the queue limit.
     turn: Notify,
 }
 
@@ -69,15 +69,17 @@ pub(super) struct Waiting(Arc<EncodeLimits>);
 
 impl Waiting {
     fn new(limits: &Arc<EncodeLimits>) -> Self {
-        limits.waiting.fetch_add(1, Ordering::AcqRel);
+        limits.waiting.fetch_add(1, Ordering::SeqCst);
         Self(Arc::clone(limits))
     }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
-        self.0.turn.notify_one();
+        let prev = self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+        if prev == self.0.queue {
+            self.0.turn.notify_waiters();
+        }
     }
 }
 
@@ -171,7 +173,13 @@ impl EncodeLimits {
     /// The number of jobs that are counted as waiting for their turn to encode.
     #[cfg(test)]
     pub(super) fn waiting_jobs(&self) -> usize {
-        self.waiting.load(Ordering::Acquire)
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    /// The number of waiting jobs at which files pause starting new jobs.
+    #[cfg(test)]
+    pub(super) fn queue_limit(&self) -> usize {
+        self.queue
     }
 
     /// The memory currently recorded across the writer tasks of these limits.
@@ -272,8 +280,12 @@ impl EncodeResources {
     /// the queue limit before starting new jobs.
     pub(super) async fn admit(&self) {
         loop {
-            let turn = self.limits.turn.notified();
-            if self.limits.waiting.load(Ordering::Acquire) < self.limits.queue {
+            if self.limits.waiting.load(Ordering::SeqCst) < self.limits.queue {
+                return;
+            }
+            let mut turn = std::pin::pin!(self.limits.turn.notified());
+            turn.as_mut().enable();
+            if self.limits.waiting.load(Ordering::SeqCst) < self.limits.queue {
                 return;
             }
             turn.await;

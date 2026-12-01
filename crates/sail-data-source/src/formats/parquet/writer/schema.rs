@@ -108,7 +108,7 @@ fn find_unsupported_type(data_type: &DataType) -> Option<&DataType> {
         | DataType::RunEndEncoded(_, field) => return find_unsupported_type(field.data_type()),
         DataType::Map(field, _) => match field.data_type() {
             DataType::Struct(fields) if fields.len() == 2 => {
-                if is_map_key_nullable(&fields[0]) {
+                if unencoded_nullable(&fields[0]) {
                     true
                 } else {
                     return fields
@@ -124,15 +124,16 @@ fn find_unsupported_type(data_type: &DataType) -> Option<&DataType> {
     unsupported.then_some(data_type)
 }
 
-fn is_map_key_nullable(key: &Field) -> bool {
-    let mut nullable = key.is_nullable();
-    let mut key_type = key.data_type();
+/// Returns the logical nullability of a field after unwrapping dictionary and run-end encodings.
+pub(super) fn unencoded_nullable(field: &Field) -> bool {
+    let mut nullable = field.is_nullable();
+    let mut data_type = field.data_type();
     loop {
-        match key_type {
-            DataType::Dictionary(_, value) => key_type = value,
+        match data_type {
+            DataType::Dictionary(_, value) => data_type = value,
             DataType::RunEndEncoded(_, value) => {
                 nullable |= value.is_nullable();
-                key_type = value.data_type();
+                data_type = value.data_type();
             }
             _ => return nullable,
         }

@@ -7810,13 +7810,14 @@ fn test_pressure_gated_row_group_budget_and_active_files() {
     let mut guards: Vec<_> = (0..5000).map(|_| resources.enter_file()).collect();
     assert_eq!(limits.active_files(), 5000);
 
-    // Below half of row_group_budget (128 MiB), Tier 1 returns usize::MAX even
-    // when thousands of partition files are open simultaneously.
+    // Below half of row_group_budget (128 MiB), file_row_group_bytes() returns usize::MAX
+    // even when thousands of partition files are open simultaneously.
     resources.record_memory(128 * 1024 * 1024 - 1);
     assert_eq!(resources.file_row_group_bytes(), usize::MAX);
     assert!(!resources.is_over_ceiling());
 
-    // At or above 128 MiB, Tier 1 clamps per-file row-group bytes with a 4 MiB floor.
+    // At or above 128 MiB, file_row_group_bytes() clamps per-file row-group bytes
+    // with a 4 MiB floor.
     resources.record_memory(128 * 1024 * 1024);
     assert_eq!(resources.file_row_group_bytes(), 4 * 1024 * 1024);
 
@@ -7891,4 +7892,89 @@ async fn test_zstd_open_column_writer_memory_accounting() -> Result<()> {
     assert_eq!(writer.flushable_size(), 0);
     writer.close().await?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_admit_wakes_all_parked_callers_when_queue_drops_below_limit() -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let limits = EncodeLimits::new();
+        let queue = limits.queue_limit();
+        assert_eq!(queue, 2);
+        let guards: Vec<_> = (0..queue)
+            .map(|_| test_resources(Arc::clone(&limits)).waiting())
+            .collect();
+        assert_eq!(limits.waiting_jobs(), queue);
+
+        // Park M = 8 > Q concurrent admit() callers deterministically while waiting == Q,
+        // and verify all 8 wake and complete when the Q guards drop even though none of
+        // the woken callers creates a new Waiting guard.
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        let mut parked = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let resources = test_resources(Arc::clone(&limits));
+            let mut fut = Box::pin(async move {
+                resources.admit().await;
+            });
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            parked.push(fut);
+        }
+
+        let handles: Vec<_> = parked.into_iter().map(tokio::spawn).collect();
+        tokio::task::yield_now().await;
+        drop(guards);
+        assert_eq!(limits.waiting_jobs(), 0);
+
+        for handle in handles {
+            handle
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
+        assert_eq!(limits.waiting_jobs(), 0);
+        Ok::<(), DataFusionError>(())
+    })
+    .await
+    .map_err(|e| DataFusionError::External(Box::new(e)))?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_admit_and_waiting_concurrent_stress_no_lost_wakeups() -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let limits = EncodeLimits::new();
+        assert_eq!(limits.queue_limit(), 4);
+        let completed = Arc::new(AtomicUsize::new(0));
+        let tasks = 16;
+        let iterations = 400;
+
+        let handles: Vec<_> = (0..tasks)
+            .map(|task_idx| {
+                let resources = test_resources(Arc::clone(&limits));
+                let completed = Arc::clone(&completed);
+                tokio::spawn(async move {
+                    for iter in 0..iterations {
+                        resources.admit().await;
+                        // Half the admissions create Waiting guards and half simulate
+                        // direct permit hand-off on already-running column jobs.
+                        if (task_idx + iter) % 2 == 0 {
+                            let _guard = resources.waiting();
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
+                        completed.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
+        assert_eq!(completed.load(Ordering::Relaxed), tasks * iterations);
+        assert_eq!(limits.waiting_jobs(), 0);
+        Ok::<(), DataFusionError>(())
+    })
+    .await
+    .map_err(|e| DataFusionError::External(Box::new(e)))?
 }

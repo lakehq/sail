@@ -314,14 +314,14 @@ def test_parquet_write_preserves_repartition_across_broadcast_join(spark, tmp_pa
 
 
 def test_parquet_write_coalesce_above_projection_keeps_upstream_partitions_and_sort(spark, tmp_path):
-    # Bug A(1): coalesce(10) over 4 upstream partitions with a projection must write 4 files.
+    # coalesce(10) over 4 upstream partitions with a projection must write 4 files.
     rows = 200_000
     coalesced_path = tmp_path / "coalesce10"
     spark.range(0, rows, 1, 4).selectExpr("id + 1 AS id").coalesce(10).write.parquet(str(coalesced_path))
     assert len(data_files(coalesced_path)) == 4
     assert spark.read.parquet(str(coalesced_path)).count() == rows
 
-    # Bug A(2): 1-partition sortWithinPartitions -> projection -> coalesce(1) keeps sort
+    # A 1-partition sortWithinPartitions -> projection -> coalesce(1) keeps sort
     # without inserting a duplicate SortExec.
     sorted_rows = 100_000
     sorted_df = (

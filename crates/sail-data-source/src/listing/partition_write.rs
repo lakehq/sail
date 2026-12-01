@@ -14,6 +14,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
+use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, internal_err};
 
@@ -25,7 +26,10 @@ use datafusion_common::{Result, internal_err};
 /// its cast to a string. A row without a value has the name of the default
 /// partition. `data_type` is the data type of the column, and `values` can be
 /// the values of a dictionary of that data type in place of the dictionary.
-pub fn partition_directory_values(data_type: &DataType, values: &ArrayRef) -> Result<StringArray> {
+pub(crate) fn partition_directory_values(
+    data_type: &DataType,
+    values: &ArrayRef,
+) -> Result<StringArray> {
     fn display<T: ArrowPrimitiveType>(values: &ArrayRef) -> Result<ArrayRef>
     where
         T::Native: std::fmt::Display,
@@ -105,7 +109,6 @@ impl ScalarUDFImpl for HivePartitionValue {
         )(&args.args)
     }
 }
-use datafusion_common::tree_node::TreeNodeRecursion;
 
 /// Lets listing sinks write the Spark Hive null marker as a partition value.
 #[derive(Debug)]

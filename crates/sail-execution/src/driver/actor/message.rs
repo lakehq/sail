@@ -79,7 +79,7 @@ pub enum DriverMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
-        /// What the task attempt tells the commit of its job, when it has ended.
+        /// What the task attempt tells the commit of its job, in one or more reports.
         commit_messages: Vec<Vec<u8>>,
         /// The sequence number from the worker,
         /// or [None] if it is a forced update within the driver.

@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn test_coalesce_above_projection_strips_round_robin_and_preserves_sort() -> Result<()> {
-        // Bug A(1): 4 partitions -> computed projection -> coalesce(10) must yield 4 partitions
+        // 4 partitions -> computed projection -> coalesce(10) must yield 4 partitions
         // (not 8 from `TARGET_PARTITIONS`).
         let projected = projection(source(4)?)?;
         let coalesced: Arc<dyn ExecutionPlan> = Arc::new(ExplicitRepartitionExec::new(
@@ -345,7 +345,7 @@ mod tests {
         );
         assert!(!text.contains("RoundRobinBatch"), "{text}");
 
-        // Bug A(2a): 1 partition -> sortWithinPartitions -> projection -> coalesce(1)
+        // 1 partition -> sortWithinPartitions -> projection -> coalesce(1)
         // with explicit ordering keeps the single sort without adding a second `SortExec`.
         let ord = LexOrdering::new([PhysicalSortExpr::new_default(column("o", 1))])
             .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(text.matches("SortExec").count(), 1, "{text}");
         assert!(!text.contains("RoundRobinBatch"), "{text}");
 
-        // Bug A(2b): when `projection(sorted)` hides the sort key `o` (`o + 1 AS o`),
+        // When `projection(sorted)` hides the sort key `o` (`o + 1 AS o`),
         // `output_ordering()` is `None` (so `WriterInputExec` has `ordering = None`) and
         // `ParquetWriteExec` above (`TestSinkExec`) does not maintain input order. Both
         // projections (below and above `SortExec`) must have their temporary

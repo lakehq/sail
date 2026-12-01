@@ -73,8 +73,7 @@ pub(super) struct ParquetWriteTask {
     /// The context of the task, which has the memory pool and the temporary files
     /// for the rows that are sorted.
     pub(super) context: Arc<TaskContext>,
-    /// The memory that the files of the task share with the other files
-    /// of the process for the rows that are not encoded.
+    /// The encoding job and process-memory limits shared across files in this process.
     pub(super) limits: Arc<EncodeLimits>,
 }
 

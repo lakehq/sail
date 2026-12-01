@@ -24,7 +24,7 @@ use crate::driver::DriverActor;
 use crate::driver::job_scheduler::state::{
     JobDescriptor, RangeShuffleState, StageState, TaskAttemptDescriptor, TaskRegionState, TaskState,
 };
-use crate::driver::job_scheduler::topology::TaskRegionTopology;
+use crate::driver::job_scheduler::topology::{TaskRegionTopology, TaskTopology};
 use crate::driver::job_scheduler::{JobAction, JobScheduler, JobState};
 use crate::driver::output::{JobOutputOutcome, build_job_output};
 use crate::error::{ExecutionError, ExecutionResult};
@@ -284,12 +284,12 @@ impl JobScheduler {
     ///   1. For each task region, if any task attempt fails, all existing task attempts
     ///      in the region are canceled if not already.
     ///   2. If any task in the final stages is running or has succeeded, all its channels are
-    ///      added as job output streams if not already.
-    ///   3. For each stage, if all the stages that consume it have succeeded, remove
-    ///      the output streams of the stage if not already.
-    ///   4. If any task fails without allowing a retry or exceeds the maximum allowed
+    ///      added as job output streams if not already (deferred until step 5 for commit jobs).
+    ///   3. If any task fails without allowing a retry or exceeds the maximum allowed
     ///      attempts, the task region and the job are marked as failed.
-    ///   5. If all the tasks in the final stages have succeeded, the job is marked as succeeded.
+    ///   4. For each stage, if the task regions of the stage and all the stages that consume
+    ///      it have succeeded, remove the output streams of the stage if not already.
+    ///   5. If all the task regions have succeeded, the job is marked as succeeded.
     ///   6. For each task region, schedule the tasks of the region if all the dependency
     ///      regions have succeeded.
     pub fn refresh_job(&mut self, job_id: JobId) -> Vec<JobAction> {
@@ -317,12 +317,6 @@ impl JobScheduler {
         if job.commits.commit.is_none() {
             actions.extend(Self::extend_job_output(job_id, job));
         }
-        actions.extend(Self::clean_up_job_by_stage(
-            job_id,
-            job,
-            &event_reporter,
-            &session_id,
-        ));
 
         Self::update_task_regions(job, self.options.task_max_attempts);
 
@@ -347,6 +341,13 @@ impl JobScheduler {
             });
             return actions;
         }
+
+        actions.extend(Self::clean_up_job_by_stage(
+            job_id,
+            job,
+            &event_reporter,
+            &session_id,
+        ));
 
         if job
             .regions
@@ -575,20 +576,26 @@ impl JobScheduler {
             if matches!(job.stages[s].state, StageState::Inactive) {
                 continue;
             }
-            let all_consumers_succeeded = stage.consumers.iter().all(|&c| {
-                let partitions = job.graph.stages()[c]
-                    .plan
-                    .output_partitioning()
-                    .partition_count();
-                (0..partitions).all(|p| {
-                    job.stages[c].tasks[p]
-                        .attempts
-                        .last()
-                        .is_some_and(|a| matches!(a.state, TaskState::Succeeded))
-                })
-            });
+            let stage_regions_succeeded = |stage_idx: usize| {
+                !job.waits_for_range_shuffle(stage_idx)
+                    && (0..job.stages[stage_idx].tasks.len()).all(|p| {
+                        job.topology
+                            .task_regions
+                            .get(&TaskTopology {
+                                stage: stage_idx,
+                                partition: p,
+                            })
+                            .and_then(|&r| job.regions.get(r))
+                            .is_some_and(|region| {
+                                matches!(region.state, TaskRegionState::Succeeded)
+                            })
+                    })
+            };
+            let all_consumers_succeeded = !stage.consumers.is_empty()
+                && stage_regions_succeeded(s)
+                && stage.consumers.iter().copied().all(stage_regions_succeeded);
 
-            if all_consumers_succeeded && !stage.consumers.is_empty() {
+            if all_consumers_succeeded {
                 job.stages[s].state = StageState::Inactive;
                 event_reporter.report(SystemEvent::StageUpdated {
                     session_id: session_id.to_string(),

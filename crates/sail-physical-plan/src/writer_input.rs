@@ -154,7 +154,7 @@ fn plain_type(data_type: &DataType) -> Option<DataType> {
 /// partitioned writer's sort) combine dictionary arrays and can overflow narrow
 /// dictionary key types (`Int8`, `UInt8`, `Int16`). Replacing dictionaries with
 /// their value types avoids key overflow while preserving column names and order.
-pub fn without_dictionary_columns(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+fn without_dictionary_columns(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = input.schema();
     let fields = schema.fields();
     if !fields.iter().any(|x| plain_type(x.data_type()).is_some()) {
@@ -265,7 +265,7 @@ impl WriterInputExec {
         Self::new(input, WriterInputMode::QueryPartitions, ordering)
     }
 
-    pub fn single_partition(
+    fn single_partition(
         input: Arc<dyn ExecutionPlan>,
         ordering: Option<OrderingRequirements>,
     ) -> Self {

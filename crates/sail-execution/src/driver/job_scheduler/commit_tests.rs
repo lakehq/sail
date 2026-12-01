@@ -15,7 +15,7 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sail_common::actor::{ActorContext, ActorSystem};
-use sail_common::config::{AppConfig, SystemCatalogStore};
+use sail_common::config::{AppConfig, ShuffleBackend, SystemCatalogStore};
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::extension::JobCommit;
@@ -184,8 +184,19 @@ pub(crate) fn driver_options(
     name: &str,
     task_max_attempts: usize,
 ) -> std::result::Result<(DriverOptions, DriverComponents), TestError> {
+    driver_options_with_shuffle(name, task_max_attempts, None)
+}
+
+fn driver_options_with_shuffle(
+    name: &str,
+    task_max_attempts: usize,
+    shuffle_backend: Option<ShuffleBackend>,
+) -> std::result::Result<(DriverOptions, DriverComponents), TestError> {
     let mut config = AppConfig::load()?;
     config.cluster.task_max_attempts = task_max_attempts;
+    if let Some(shuffle_backend) = shuffle_backend {
+        config.cluster.shuffle_backend = shuffle_backend;
+    }
     config.catalog.system.store = SystemCatalogStore::Memory;
     config.telemetry.export_traces = false;
     config.telemetry.export_metrics = false;
@@ -792,9 +803,10 @@ async fn panicking_commit_reports_commit_state_unknown() -> std::result::Result<
     Ok(())
 }
 
-/// For a job with a commit, output streams are attached only after every task
-/// in every stage has succeeded, so neither a final-stage failure nor an
-/// upstream-stage failure after premature downstream EOF can lock out retries.
+/// For a job with a commit, output streams are attached and upstream stages are
+/// cleaned up only after every task region has succeeded, so neither a
+/// final-stage failure nor an upstream-stage failure after premature downstream
+/// EOF can lock out retries or delete retry streams prematurely.
 #[tokio::test]
 async fn commit_job_defers_output_until_all_regions_succeed() -> std::result::Result<(), TestError>
 {
@@ -818,10 +830,13 @@ async fn commit_job_defers_output_until_all_regions_succeed() -> std::result::Re
                 .update_task(&key, TaskState::Succeeded, None, None);
             let actions = job.scheduler.refresh_job(job.job_id);
             assert!(
-                !actions
-                    .iter()
-                    .any(|a| matches!(a, JobAction::ExtendJobOutput { .. })),
-                "premature ExtendJobOutput for {failing_task:?}: {actions:?}"
+                !actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        JobAction::ExtendJobOutput { .. } | JobAction::CleanUpJob { .. }
+                    )
+                }),
+                "premature ExtendJobOutput or CleanUpJob for {failing_task:?}: {actions:?}"
             );
         }
         assert_eq!(job.status(), "RUNNING");
@@ -833,16 +848,20 @@ async fn commit_job_defers_output_until_all_regions_succeed() -> std::result::Re
             .update_task(&failed, TaskState::Failed, None, Some(cause));
         let actions = job.scheduler.refresh_job(job.job_id);
         assert!(
-            !actions
-                .iter()
-                .any(|a| matches!(a, JobAction::ExtendJobOutput { .. })),
-            "unexpected ExtendJobOutput on failure: {actions:?}"
+            !actions.iter().any(|a| {
+                matches!(
+                    a,
+                    JobAction::ExtendJobOutput { .. } | JobAction::CleanUpJob { .. }
+                )
+            }),
+            "unexpected ExtendJobOutput or CleanUpJob on failure: {actions:?}"
         );
         for (stage, partition) in TASKS {
             job.assert_state((stage, partition, 1), "CREATED");
         }
 
-        // All tasks succeed on attempt 1; only the last task emits ExtendJobOutput.
+        // All tasks succeed on attempt 1; only the last task emits CleanUpJob(0)
+        // and ExtendJobOutput.
         let mut extended = vec![];
         for (i, (stage, partition)) in TASKS.into_iter().enumerate() {
             let key = job.key((stage, partition, 1));
@@ -854,22 +873,26 @@ async fn commit_job_defers_output_until_all_regions_succeed() -> std::result::Re
             job.scheduler
                 .update_task(&key, TaskState::Succeeded, None, None);
             let actions = job.scheduler.refresh_job(job.job_id);
-            let outputs: Vec<_> = actions
-                .into_iter()
-                .filter_map(|a| match a {
+            let mut cleanups = vec![];
+            let mut outputs = vec![];
+            for action in actions {
+                match action {
+                    JobAction::CleanUpJob { stage, .. } => cleanups.push(stage),
                     JobAction::ExtendJobOutput {
                         handle,
                         key,
                         retry_cause,
                         ..
-                    } => Some((handle, key, retry_cause)),
-                    _ => None,
-                })
-                .collect();
+                    } => outputs.push((handle, key, retry_cause)),
+                    _ => {}
+                }
+            }
             if i + 1 < TASKS.len() {
+                assert!(cleanups.is_empty(), "{cleanups:?}");
                 assert!(outputs.is_empty(), "{outputs:?}");
                 assert_eq!(job.status(), "RUNNING");
             } else {
+                assert_eq!(cleanups, vec![Some(0)]);
                 extended = outputs;
                 assert_eq!(job.status(), "DRAINING");
             }
@@ -941,5 +964,192 @@ async fn permanent_failure_of_a_commit_job_preserves_the_user_error()
         ),
         "{final_cause:?}"
     );
+    Ok(())
+}
+
+/// Under storage shuffle, Region 0 pipelines Stage 0 (`ParquetWriteExec`) into
+/// blocking Stage 1 (the storage shuffle collector), which feeds pipelined
+/// Region 1 consisting of Stage 2 (`FileWriteCommitExec` on the driver) and
+/// Stage 3 (worker forward pass-through). If Stage 2 succeeds before Stage 3
+/// fails retryably, Stage 1's storage shuffle files must remain intact until
+/// Region 1 retries and succeeds in full.
+#[tokio::test]
+async fn storage_shuffle_commit_job_defers_stage_cleanup_until_consumer_region_succeeds()
+-> std::result::Result<(), TestError> {
+    use std::num::NonZeroUsize;
+
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::common::config::TableParquetOptions;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::prelude::SessionContext;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use sail_common::config::{ShuffleCompression, StorageShuffleBackend};
+    use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
+    use sail_data_source::listing::commit::FileWriteCommitExec;
+    use url::Url;
+    use uuid::Uuid;
+
+    use super::JobAction;
+    use crate::job_graph::{InputMode, OutputMode, TaskPlacement};
+
+    let (options, components) = driver_options_with_shuffle(
+        "storage-commit-stage-cleanup",
+        4,
+        Some(ShuffleBackend::Storage(StorageShuffleBackend {
+            path: None,
+            max_file_size: 1,
+            compression: ShuffleCompression::None,
+        })),
+    )?;
+    let mut scheduler = JobScheduler::new(
+        JobSchedulerOptions::from(&options),
+        components.event_reporter.clone(),
+    );
+    let mut system = ActorSystem::new();
+    let driver = system.spawn::<DriverActor>((options, components));
+    let mut ctx = ActorContext::new(&driver);
+
+    let session = SessionContext::new();
+    session.register_object_store(&Url::parse("memory://test/")?, Arc::new(InMemory::new()));
+    let store_url = ObjectStoreUrl::parse("memory://test/")?;
+    let write_id = Uuid::from_u128(1);
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let input = Arc::new(EmptyExec::new(schema).with_partitions(2));
+    let writer: Arc<dyn ExecutionPlan> = Arc::new(ParquetWriteExec::try_new(
+        input,
+        store_url.clone(),
+        Path::from("table"),
+        write_id,
+        vec![],
+        TableParquetOptions::default(),
+        ".parquet".to_string(),
+        None,
+        false,
+        NonZeroUsize::MIN,
+    )?);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(FileWriteCommitExec::new(
+        Arc::new(CoalescePartitionsExec::new(writer)),
+        store_url,
+        Path::from("table"),
+        write_id,
+    ));
+
+    let (job_id, _output) = scheduler.accept_job(&mut ctx, plan, session.task_ctx())?;
+    {
+        let graph = &scheduler.jobs[&job_id].graph;
+        assert_eq!(graph.stages().len(), 4);
+        assert!(matches!(graph.stages()[0].mode, OutputMode::Pipelined));
+        assert!(matches!(graph.stages()[1].mode, OutputMode::Blocking));
+        assert_eq!(graph.stages()[2].placement, TaskPlacement::Driver);
+        assert!(matches!(graph.stages()[2].mode, OutputMode::Pipelined));
+        assert_eq!(graph.stages()[3].placement, TaskPlacement::Worker);
+        assert!(
+            graph.stages()[3]
+                .inputs
+                .iter()
+                .any(|input| input.stage == 2 && matches!(input.mode, InputMode::Forward))
+        );
+    }
+
+    let key = |stage, partition, attempt| TaskKey {
+        job_id,
+        stage,
+        partition,
+        attempt,
+    };
+    let cleanups = |actions: &[JobAction]| {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                JobAction::CleanUpJob { stage, .. } => Some(*stage),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let has_output = |actions: &[JobAction]| {
+        actions
+            .iter()
+            .any(|action| matches!(action, JobAction::ExtendJobOutput { .. }))
+    };
+
+    // Schedule and complete Region 0 ([Stage 0, Stage 1]); Stage 0 is cleaned up once
+    // Region 0 succeeds, and downstream pipelined Region 1 ([Stage 2, Stage 3]) starts.
+    let actions = scheduler.refresh_job(job_id);
+    assert!(cleanups(&actions).is_empty());
+    assert_eq!(
+        scheduler.get_task_state(&key(0, 0, 0)),
+        Some(TaskState::Created)
+    );
+    assert_eq!(
+        scheduler.get_task_state(&key(0, 1, 0)),
+        Some(TaskState::Created)
+    );
+    assert_eq!(
+        scheduler.get_task_state(&key(1, 0, 0)),
+        Some(TaskState::Created)
+    );
+    assert_eq!(scheduler.get_task_state(&key(2, 0, 0)), None);
+
+    scheduler.update_task(&key(0, 0, 0), TaskState::Succeeded, None, None);
+    scheduler.update_task(&key(0, 1, 0), TaskState::Succeeded, None, None);
+    assert!(cleanups(&scheduler.refresh_job(job_id)).is_empty());
+    scheduler.update_task(&key(1, 0, 0), TaskState::Succeeded, None, None);
+    let actions = scheduler.refresh_job(job_id);
+    assert_eq!(cleanups(&actions), vec![Some(0)]);
+    assert!(!has_output(&actions));
+    assert_eq!(
+        scheduler.get_task_state(&key(2, 0, 0)),
+        Some(TaskState::Created)
+    );
+    assert_eq!(
+        scheduler.get_task_state(&key(3, 0, 0)),
+        Some(TaskState::Created)
+    );
+
+    // Stage 2 (`FileWriteCommitExec` on Driver) succeeds before Stage 3 finishes:
+    // Stage 1's blocking storage shuffle files must NOT be cleaned up yet.
+    scheduler.update_task(&key(2, 0, 0), TaskState::Succeeded, None, None);
+    let actions = scheduler.refresh_job(job_id);
+    assert!(cleanups(&actions).is_empty(), "{actions:?}");
+    assert!(!has_output(&actions), "{actions:?}");
+
+    // Pipelined Stage 3 fails retryably; Region 1 reschedules (2, 0, 1) and (3, 0, 1),
+    // and Stage 1's storage shuffle files remain intact for (2, 0, 1) to re-read.
+    scheduler.update_task(
+        &key(3, 0, 0),
+        TaskState::Failed,
+        None,
+        Some(CommonErrorCause::Execution("worker forward lost".into())),
+    );
+    let actions = scheduler.refresh_job(job_id);
+    assert!(cleanups(&actions).is_empty(), "{actions:?}");
+    assert!(!has_output(&actions), "{actions:?}");
+    assert_eq!(scheduler.get_task_state(&key(0, 0, 1)), None);
+    assert_eq!(scheduler.get_task_state(&key(1, 0, 1)), None);
+    assert_eq!(
+        scheduler.get_task_state(&key(2, 0, 1)),
+        Some(TaskState::Created)
+    );
+    assert_eq!(
+        scheduler.get_task_state(&key(3, 0, 1)),
+        Some(TaskState::Created)
+    );
+
+    // Attempt 1 of Stage 2 succeeds first; cleanup still waits for Stage 3.
+    scheduler.update_task(&key(2, 0, 1), TaskState::Succeeded, None, None);
+    let actions = scheduler.refresh_job(job_id);
+    assert!(cleanups(&actions).is_empty(), "{actions:?}");
+    assert!(!has_output(&actions), "{actions:?}");
+
+    // Attempt 1 of Stage 3 succeeds; now Region 1 reaches Succeeded, cleaning up
+    // Stages 1 and 2 and attaching the commit job output.
+    scheduler.update_task(&key(3, 0, 1), TaskState::Succeeded, None, None);
+    let actions = scheduler.refresh_job(job_id);
+    assert_eq!(cleanups(&actions), vec![Some(1), Some(2)]);
+    assert!(has_output(&actions));
+    assert_eq!(job_status(&scheduler, job_id), "DRAINING");
     Ok(())
 }

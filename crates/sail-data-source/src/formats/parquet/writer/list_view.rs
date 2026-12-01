@@ -18,8 +18,10 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion::arrow::error::ArrowError;
+
+use crate::formats::parquet::writer::schema::unencoded_nullable;
 
 /// Returns whether the data type is a list view or has a list view at any depth.
 pub(super) fn contains_list_view(data_type: &DataType) -> bool {
@@ -62,21 +64,6 @@ pub(super) fn with_ordered_list_views(rows: &RecordBatch) -> Result<RecordBatch,
     };
     let options = RecordBatchOptions::new().with_row_count(Some(rows.num_rows()));
     RecordBatch::try_new_with_options(schema, columns, &options)
-}
-
-fn unencoded_nullable(field: &Field) -> bool {
-    let mut nullable = field.is_nullable();
-    let mut data_type = field.data_type();
-    loop {
-        match data_type {
-            DataType::Dictionary(_, value) => data_type = value,
-            DataType::RunEndEncoded(_, value) => {
-                nullable |= value.is_nullable();
-                data_type = value.data_type();
-            }
-            _ => return nullable,
-        }
-    }
 }
 
 fn ordered_field(field: &FieldRef, array: &ArrayRef) -> Result<(FieldRef, ArrayRef), ArrowError> {
