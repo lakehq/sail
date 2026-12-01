@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::parquet::arrow::AsyncArrowWriter;
 use datafusion::parquet::arrow::arrow_writer::ArrowWriterOptions;
-use datafusion::parquet::arrow::{ArrowWriter, AsyncArrowWriter};
 use datafusion::parquet::file::properties::{
     DEFAULT_WRITE_BATCH_SIZE, WriterProperties, WriterPropertiesBuilder,
 };
@@ -94,10 +94,31 @@ pub(super) fn build_writer_properties_builder(
                 "min_chunk_size must be positive".to_string(),
             ));
         }
+        let (Ok(min_chunk_size), Ok(max_chunk_size)) = (
+            i64::try_from(cdc.min_chunk_size),
+            i64::try_from(cdc.max_chunk_size),
+        ) else {
+            return Err(DataFusionError::Configuration(
+                "chunk sizes must fit in 64-bit signed integer".to_string(),
+            ));
+        };
         if cdc.max_chunk_size <= cdc.min_chunk_size {
             return Err(DataFusionError::Configuration(format!(
                 "max_chunk_size ({}) must be greater than min_chunk_size ({})",
                 cdc.max_chunk_size, cdc.min_chunk_size
+            )));
+        }
+        let avg_chunk_size = min_chunk_size.midpoint(max_chunk_size);
+        let target_size = (avg_chunk_size - min_chunk_size) / 8;
+        let mask_bits = if target_size > 0 {
+            63 - i64::from(target_size.leading_zeros())
+        } else {
+            0
+        };
+        let effective_bits = mask_bits - i64::from(cdc.norm_level);
+        if !(1..=63).contains(&effective_bits) {
+            return Err(DataFusionError::Configuration(format!(
+                "The number of bits in the CDC mask must be between 1 and 63, got {effective_bits}"
             )));
         }
     }
@@ -121,18 +142,7 @@ pub(super) fn build_writer_properties_builder(
     };
     options.global.data_page_row_count_limit = page_rows;
     options.global.write_batch_size = page_rows.min(DEFAULT_WRITE_BATCH_SIZE);
-    let builder = WriterPropertiesBuilder::try_from(&options)?;
-    if options.global.content_defined_chunking.enabled
-        && let Some(cdc) = builder.clone().build().content_defined_chunking().cloned()
-    {
-        let probe_schema = Arc::new(Schema::new(vec![Field::new("_", DataType::Int32, true)]));
-        let probe_props = WriterProperties::builder()
-            .set_content_defined_chunking(Some(cdc))
-            .build();
-        ArrowWriter::try_new(Vec::new(), probe_schema, Some(probe_props))
-            .map_err(|e| DataFusionError::Configuration(e.to_string()))?;
-    }
-    Ok(builder)
+    WriterPropertiesBuilder::try_from(&options)
 }
 
 /// A Parquet file that is being written to an object store.

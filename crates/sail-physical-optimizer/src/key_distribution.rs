@@ -525,6 +525,7 @@ mod tests {
             let mut plan: Arc<dyn ExecutionPlan> = Arc::new(TestSinkExec::new(writer_node));
             let mut config = ConfigOptions::default();
             config.execution.target_partitions = TARGET_PARTITIONS;
+            config.optimizer.repartition_file_scans = true;
             for rule in get_physical_optimizers(PhysicalOptimizerOptions::default()) {
                 plan = rule.optimize(plan, &config)?;
             }
@@ -594,7 +595,7 @@ mod tests {
         // EnsureRequirements expands the aggregate to TARGET_PARTITIONS, and the sorted
         // partitions must not be coalesced unsorted.
         let agg_swp: Arc<dyn ExecutionPlan> = Arc::new(
-            SortExec::new(ord, aggregate(source(1)?, &["p", "o"])?)
+            SortExec::new(ord.clone(), aggregate(source(1)?, &["p", "o"])?)
                 .with_preserve_partitioning(true),
         );
         let agg_plan = optimize_sink(drop_sort_key(agg_swp)?)?;
@@ -605,6 +606,31 @@ mod tests {
             "{agg_text}"
         );
         assert!(!agg_text.contains("CoalescePartitionsExec"), "{agg_text}");
+
+        // 1-partition multi-batch leaf `DataSourceExec` (> batch_size rows) that
+        // `EnsureRequirements` splits via `repartition_file_scans = true` keeps its
+        // split sorted partitions without inserting an unsorted `CoalescePartitionsExec`.
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..2_000));
+        let batch = RecordBatch::try_new(schema(), vec![Arc::clone(&values), values])?;
+        let batches = [vec![batch; TARGET_PARTITIONS]];
+        let splittable_1part: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&batches, schema(), None)?;
+        assert_eq!(splittable_1part.output_partitioning().partition_count(), 1);
+        let split_swp: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord, splittable_1part).with_preserve_partitioning(true));
+        let split_plan = optimize_sink(drop_sort_key(split_swp)?)?;
+        let split_text = displayable(split_plan.as_ref()).indent(true).to_string();
+        assert_eq!(
+            split_plan.output_partitioning().partition_count(),
+            TARGET_PARTITIONS,
+            "{split_text}"
+        );
+        assert_eq!(split_text.matches("SortExec").count(), 1, "{split_text}");
+        assert!(
+            !split_text.contains("CoalescePartitionsExec"),
+            "{split_text}"
+        );
+        assert!(!split_text.contains("RoundRobinBatch"), "{split_text}");
 
         Ok(())
     }

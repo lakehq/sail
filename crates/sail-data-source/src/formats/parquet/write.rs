@@ -256,10 +256,7 @@ mod tests {
         let Some(single) = plan.downcast_ref::<WriterInputExec>() else {
             return Err(internal_datafusion_err!("missing single-partition marker"));
         };
-        assert!(matches!(
-            single.mode(),
-            WriterInputMode::SinglePartition { .. }
-        ));
+        assert!(matches!(single.mode(), WriterInputMode::SinglePartition));
         assert!(single.input().is::<DataSourceExec>());
 
         for single_writer_task in [false, true] {
@@ -297,10 +294,7 @@ mod tests {
         let Some(single) = plan.downcast_ref::<WriterInputExec>() else {
             return Err(internal_datafusion_err!("missing single-partition marker"));
         };
-        assert!(matches!(
-            single.mode(),
-            WriterInputMode::SinglePartition { .. }
-        ));
+        assert!(matches!(single.mode(), WriterInputMode::SinglePartition));
         assert!(single.input().is::<CoalescePartitionsExec>());
 
         let columns = ["c".to_string()];

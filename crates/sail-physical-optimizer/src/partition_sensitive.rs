@@ -68,29 +68,8 @@ impl PhysicalOptimizerRule for KeepPartitionSensitiveInputs {
         plan.transform_up(|plan| {
             if let Some(writer) = plan.downcast_ref::<WriterInputExec>() {
                 return match writer.mode() {
-                    WriterInputMode::Unresolved { .. }
-                    | WriterInputMode::SinglePartition {
-                        preserve_order: false,
-                    } => Ok(Transformed::yes(Arc::clone(writer.input()))),
-                    WriterInputMode::SinglePartition {
-                        preserve_order: true,
-                    } => {
-                        let input = Arc::clone(writer.input());
-                        if let Some(coalesce) = input.downcast_ref::<CoalescePartitionsExec>()
-                            && coalesce.fetch().is_none()
-                        {
-                            let stripped = strip_query_round_robin(Arc::clone(coalesce.input()))?;
-                            if stripped.data.output_partitioning().partition_count() <= 1 {
-                                return Ok(Transformed::yes(stripped.data));
-                            }
-                            if stripped.transformed {
-                                return Ok(Transformed::yes(replace_children_if_necessary(
-                                    input,
-                                    vec![stripped.data],
-                                )?));
-                            }
-                        }
-                        Ok(Transformed::yes(input))
+                    WriterInputMode::Unresolved { .. } | WriterInputMode::SinglePartition => {
+                        Ok(Transformed::yes(Arc::clone(writer.input())))
                     }
                     WriterInputMode::QueryPartitions => {
                         if writer.ordering().is_some()

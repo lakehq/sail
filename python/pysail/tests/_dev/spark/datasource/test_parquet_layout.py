@@ -674,6 +674,56 @@ def test_parquet_write_preserves_hidden_sort_order(spark, tmp_path):
     assert len(global_keys) == rows
     assert global_keys == sorted(global_keys)
 
+    # Single-file >1 MiB scans split by `repartition_file_scans` keep per-file sort order.
+    scan_rows = 10_000
+    src_pq = tmp_path / "single_src_pq"
+    src_pq.mkdir()
+    ids = list(range(scan_rows))
+    vs = [sort_key(i) for i in ids]
+    pads = [f"{i:08d}-" + ("x" * 240) for i in ids]
+    pq_tbl = pa.table(
+        {
+            "id": pa.array(ids, type=pa.int64()),
+            "v": pa.array(vs, type=pa.int64()),
+            "pad": pa.array(pads, type=pa.string()),
+        }
+    )
+    pq.write_table(pq_tbl, src_pq / "single.parquet", row_group_size=2500, compression="none")
+    out_pq = tmp_path / "single_out_pq"
+    spark.read.parquet(str(src_pq)).sortWithinPartitions("v").select("id").write.parquet(str(out_pq))
+    pq_files = data_files(out_pq)
+    assert pq_files
+    total = 0
+    for file in pq_files:
+        keys = [sort_key(x) for x in pq.read_table(out_pq / file).column("id").to_pylist()]
+        assert keys == sorted(keys), file
+        total += len(keys)
+    assert total == scan_rows
+
+    csv_rows = 6000
+    src_csv = tmp_path / "single_src_csv"
+    src_csv.mkdir()
+    (src_csv / "single.csv").write_text(
+        "id,v,pad\n" + "".join(f"{i},{sort_key(i)},{'y' * 240}\n" for i in range(csv_rows))
+    )
+    out_csv = tmp_path / "single_out_csv"
+    (
+        spark.read.option("header", "true")
+        .schema("id BIGINT, v BIGINT, pad STRING")
+        .csv(str(src_csv))
+        .sortWithinPartitions("v")
+        .select("id")
+        .write.parquet(str(out_csv))
+    )
+    csv_files = data_files(out_csv)
+    assert csv_files
+    total = 0
+    for file in csv_files:
+        keys = [sort_key(x) for x in pq.read_table(out_csv / file).column("id").to_pylist()]
+        assert keys == sorted(keys), file
+        total += len(keys)
+    assert total == csv_rows
+
 
 @pytest.mark.skipif(is_jvm_spark(), reason="Sail option maxOpenFilesPerTask")
 def test_parquet_partitioned_write_colliding_directory_values_keep_sort(spark, tmp_path):

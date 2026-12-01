@@ -4245,10 +4245,20 @@ fn test_write_plan_validates_parquet_options_without_panicking() -> Result<()> {
     let mut cdc_norm = TableParquetOptions::default();
     cdc_norm.global.content_defined_chunking.enabled = true;
     cdc_norm.global.content_defined_chunking.norm_level = 64;
+    let mut cdc_norm_min = TableParquetOptions::default();
+    cdc_norm_min.global.content_defined_chunking.enabled = true;
+    cdc_norm_min.global.content_defined_chunking.norm_level = i32::MIN;
+    let mut cdc_norm_max = TableParquetOptions::default();
+    cdc_norm_max.global.content_defined_chunking.enabled = true;
+    cdc_norm_max.global.content_defined_chunking.norm_level = i32::MAX;
     let mut cdc_mask = TableParquetOptions::default();
     cdc_mask.global.content_defined_chunking.enabled = true;
     cdc_mask.global.content_defined_chunking.min_chunk_size = 1;
     cdc_mask.global.content_defined_chunking.max_chunk_size = 2;
+    let mut cdc_max_i64 = TableParquetOptions::default();
+    cdc_max_i64.global.content_defined_chunking.enabled = true;
+    cdc_max_i64.global.content_defined_chunking.min_chunk_size = 1;
+    cdc_max_i64.global.content_defined_chunking.max_chunk_size = (i64::MAX as usize) + 1;
     let mut cdc_i64 = TableParquetOptions::default();
     cdc_i64.global.content_defined_chunking.enabled = true;
     cdc_i64.global.content_defined_chunking.min_chunk_size = (u64::MAX - 1) as usize;
@@ -4272,10 +4282,19 @@ fn test_write_plan_validates_parquet_options_without_panicking() -> Result<()> {
             "The number of bits in the CDC mask must be between 1 and 63",
         ),
         (
+            cdc_norm_min,
+            "The number of bits in the CDC mask must be between 1 and 63",
+        ),
+        (
+            cdc_norm_max,
+            "The number of bits in the CDC mask must be between 1 and 63",
+        ),
+        (
             cdc_mask,
             "The number of bits in the CDC mask must be between 1 and 63, got 0",
         ),
-        (cdc_i64, "min_chunk_size must be non-negative"),
+        (cdc_max_i64, "chunk sizes must fit in 64-bit signed integer"),
+        (cdc_i64, "chunk sizes must fit in 64-bit signed integer"),
     ] {
         let result = make_plan(options);
         assert!(

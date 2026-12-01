@@ -187,11 +187,7 @@ pub enum WriterInputMode {
     /// Keep the partitions defined by the query and remove optimizer round-robins below.
     QueryPartitions,
     /// Require a single input partition for a single local writer task.
-    SinglePartition {
-        /// Remove optimizer round-robins below `CoalescePartitionsExec` when an upstream
-        /// sort's ordering is hidden from `EquivalenceProperties` by a projection.
-        preserve_order: bool,
-    },
+    SinglePartition,
 }
 
 /// Auxiliary physical plan node that resolves and enforces the input layout of a
@@ -207,7 +203,7 @@ pub enum WriterInputMode {
 ///    - Otherwise, `single_writer_task` -> [`WriterInputMode::SinglePartition`] (with
 ///      dictionary columns unpacked when `ordering` is present so `SortPreservingMergeExec`
 ///      cannot overflow narrow dictionary keys), or [`WriterInputMode::QueryPartitions`]
-///      when a hidden multi-partition sort cannot be merge-sorted into one partition.
+///      when an upstream sort's ordering is hidden from `EquivalenceProperties` by a projection.
 ///    - Otherwise (plain cluster write) -> unchanged `input`.
 /// 2. `EnsureRequirements` enforces `SinglePartition` (via `CoalescePartitionsExec` or
 ///    `SortPreservingMergeExec`) and any `ordering`.
@@ -270,26 +266,7 @@ impl WriterInputExec {
         input: Arc<dyn ExecutionPlan>,
         ordering: Option<OrderingRequirements>,
     ) -> Self {
-        Self::new(
-            input,
-            WriterInputMode::SinglePartition {
-                preserve_order: false,
-            },
-            ordering,
-        )
-    }
-
-    pub fn single_partition_ordered(
-        input: Arc<dyn ExecutionPlan>,
-        ordering: Option<OrderingRequirements>,
-    ) -> Self {
-        Self::new(
-            input,
-            WriterInputMode::SinglePartition {
-                preserve_order: true,
-            },
-            ordering,
-        )
+        Self::new(input, WriterInputMode::SinglePartition, ordering)
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -366,7 +343,7 @@ impl ExecutionPlan for WriterInputExec {
 
     fn required_input_distribution(&self) -> Vec<Distribution> {
         match self.mode {
-            WriterInputMode::SinglePartition { .. } => vec![Distribution::SinglePartition],
+            WriterInputMode::SinglePartition => vec![Distribution::SinglePartition],
             WriterInputMode::Unresolved { .. } | WriterInputMode::QueryPartitions => {
                 vec![Distribution::UnspecifiedDistribution]
             }
