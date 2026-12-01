@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::listing::staging::{
     PUBLISH_CONCURRENCY, Publish, Publisher, StagedFile, is_staged_name, is_staged_name_of_write,
+    staged_file_path,
 };
 
 /// The name of the empty file that marks a completed write.
@@ -214,7 +215,22 @@ fn staged_files_with_limit(
     (files, result)
 }
 
-/// Deletes the files. A file that does not exist is not an error.
+fn has_io_error_kind(error: &object_store::Error, kind: std::io::ErrorKind) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(err) = source {
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == kind)
+        {
+            return true;
+        }
+        source = err.source();
+    }
+    false
+}
+
+/// Deletes the files. A file that does not exist is not an error, including
+/// when a directory component of its path is a regular file.
 /// All files are tried, and the first error is returned.
 async fn delete_files(store: &Arc<dyn ObjectStore>, files: Vec<Path>) -> Result<()> {
     let mut deleted = store.delete_stream(stream::iter(files.into_iter().map(Ok)).boxed());
@@ -222,6 +238,7 @@ async fn delete_files(store: &Arc<dyn ObjectStore>, files: Vec<Path>) -> Result<
     while let Some(file) = deleted.next().await {
         match file {
             Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) if has_io_error_kind(&e, std::io::ErrorKind::NotADirectory) => {}
             Err(e) => result = result.and(Err(e.into())),
         }
     }
@@ -261,6 +278,8 @@ struct WriteCommit {
     overwrite: bool,
     /// Whether the `_SUCCESS` file is written.
     write_success_file: bool,
+    /// Whether the store is the root local file system (`file:///`).
+    local_fs_root: bool,
 }
 
 impl WriteCommit {
@@ -309,6 +328,114 @@ impl WriteCommit {
             }
         }
         Ok((locations, has_success_file))
+    }
+
+    /// Moves aside any existing object in `old_content` whose path is a parent
+    /// directory of a file in `files` when publishing by rename.
+    ///
+    /// On a file system, a regular file at `table/p=1` blocks creating
+    /// `table/p=1/part-0.parquet`. Renaming `table/p=1` to a hidden staged path
+    /// before `publish_files` lets the new directory be created, replaces the
+    /// entry in `old_content` so step 3 deletes the staged-aside file rather
+    /// than the new directory, and records `(original, staged_aside)` so
+    /// `undo` can restore it if publication fails.
+    async fn stage_aside_blockers(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        files: &[StagedFile],
+        old_content: &mut [Path],
+    ) -> std::result::Result<Vec<(Path, Path)>, (DataFusionError, Vec<(Path, Path)>)> {
+        if !matches!(self.publisher, Publisher::Rename { .. }) || old_content.is_empty() {
+            return Ok(vec![]);
+        }
+        let table_len = self.table_path.as_ref().len();
+        let mut ancestors: HashSet<&str> = HashSet::new();
+        for file in files {
+            let mut path = file.location.as_ref();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if parent.len() <= table_len || !ancestors.insert(parent) {
+                    break;
+                }
+                path = parent;
+            }
+        }
+        if ancestors.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut moved = vec![];
+        for old in old_content.iter_mut() {
+            if ancestors.contains(old.as_ref()) {
+                let aside = staged_file_path(&self.table_path, &self.write_id, &Uuid::new_v4());
+                if let Err(e) = store.rename(old, &aside).await {
+                    return Err((e.into(), moved));
+                }
+                let original = std::mem::replace(old, aside.clone());
+                moved.push((original, aside));
+            }
+        }
+        Ok(moved)
+    }
+
+    async fn remove_empty_local_dirs(&self, files: &[StagedFile], root: &Path) {
+        let local = object_store::local::LocalFileSystem::new();
+        let prefix = format!("{}/", root.as_ref());
+        let mut dirs: Vec<&str> = vec![root.as_ref()];
+        for file in files {
+            let mut path = file.location.as_ref();
+            if !path.starts_with(&prefix) {
+                continue;
+            }
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if parent.len() <= root.as_ref().len() {
+                    break;
+                }
+                dirs.push(parent);
+                path = parent;
+            }
+        }
+        dirs.sort_by_key(|d| (std::cmp::Reverse(d.len()), *d));
+        dirs.dedup();
+        for dir in dirs {
+            if let Ok(obj_path) = Path::parse(dir)
+                && let Ok(fs_path) = local.path_to_filesystem(&obj_path)
+            {
+                let _ = tokio::fs::remove_dir(fs_path).await;
+            }
+        }
+    }
+
+    /// Restores old files that were moved aside before `publish_files`.
+    /// If restoring fails, deletes any remaining staged-aside files so hidden
+    /// objects do not leak, and returns the first restoration error.
+    async fn restore_moved_aside(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        files: &[StagedFile],
+        moved_aside: Vec<(Path, Path)>,
+    ) -> Result<()> {
+        if moved_aside.is_empty() {
+            return Ok(());
+        }
+        let mut result: Result<()> = Ok(());
+        let mut unmended = vec![];
+        for (original, aside) in moved_aside.into_iter().rev() {
+            let mut outcome = store.rename(&aside, &original).await;
+            if let Err(e) = &outcome
+                && self.local_fs_root
+                && has_io_error_kind(e, std::io::ErrorKind::IsADirectory)
+            {
+                self.remove_empty_local_dirs(files, &original).await;
+                outcome = store.rename(&aside, &original).await;
+            }
+            if let Err(e) = outcome {
+                result = result.and(Err(e.into()));
+                unmended.push(aside);
+            }
+        }
+        if !unmended.is_empty() {
+            let _ = delete_files(store, unmended).await;
+        }
+        result
     }
 
     /// Publishes the files. Returns the indices of the files that are not
@@ -382,15 +509,44 @@ impl WriteCommit {
                 );
             }
             if !self.overwrite {
-                return Ok((vec![], false));
+                return Ok((vec![], false, vec![]));
             }
-            let (old_content, has_success_file) = self.list_old_content(&files).await?;
+            let (mut old_content, has_success_file) = self.list_old_content(&files).await?;
             if has_success_file {
                 delete_files(&store, vec![success_file.clone()]).await?;
             }
-            Ok((old_content, has_success_file))
+            match self
+                .stage_aside_blockers(&store, &files, &mut old_content)
+                .await
+            {
+                Ok(moved_aside) => Ok((old_content, has_success_file, moved_aside)),
+                Err((error, moved_aside)) => {
+                    let restored = self.restore_moved_aside(&store, &[], moved_aside).await;
+                    let restored = match (restored, has_success_file) {
+                        (Ok(()), true) => store
+                            .put(&success_file, PutPayload::default())
+                            .await
+                            .map(|_| ())
+                            .map_err(DataFusionError::from),
+                        (other, _) => other,
+                    };
+                    Err(match restored {
+                        Ok(()) => error,
+                        Err(restore_err) => {
+                            let _ = delete_files(&store, vec![success_file.clone()]).await;
+                            commit_state_unknown(
+                                format!(
+                                    "the write could not prepare the table directory ({error}), \
+                                    and the previous content could not be restored"
+                                ),
+                                Some(restore_err),
+                            )
+                        }
+                    })
+                }
+            }
         };
-        let (old_content, had_success_file) = match prepared.await {
+        let (old_content, had_success_file, moved_aside) = match prepared.await {
             Ok(prepared) => prepared,
             Err(e) => {
                 self.remove(files).await;
@@ -400,7 +556,9 @@ impl WriteCommit {
 
         let failed = self.publish_files(&files).await;
         if !failed.is_empty() {
-            return Err(self.undo(files, failed, had_success_file).await);
+            return Err(self
+                .undo(files, failed, moved_aside, had_success_file)
+                .await);
         }
 
         delete_files(&store, old_content).await.map_err(|e| {
@@ -431,6 +589,7 @@ impl WriteCommit {
         &self,
         files: Vec<StagedFile>,
         failed: Vec<(usize, DataFusionError)>,
+        moved_aside: Vec<(Path, Path)>,
         restore_success_file: bool,
     ) -> DataFusionError {
         let store = self.publisher.store();
@@ -451,17 +610,19 @@ impl WriteCommit {
         // A request that has failed can still take effect later, so the locations
         // of all files are deleted, also of the files that are not published.
         let locations: Vec<Path> = files.iter().map(|file| file.location.clone()).collect();
-        let staged: Vec<_> = files
-            .into_iter()
+        let staged: Vec<StagedFile> = files
+            .iter()
             .enumerate()
             .filter(|(i, _)| unpublished.contains(i))
-            .map(|(_, file)| file)
+            .map(|(_, file)| file.clone())
             .collect();
         self.publisher
             .abort_all(&self.table_path, &self.write_id, &staged)
             .await;
         let undone = async {
-            delete_files(store, locations).await?;
+            let deleted = delete_files(store, locations).await;
+            let restored = self.restore_moved_aside(store, &files, moved_aside).await;
+            deleted.and(restored)?;
             if restore_success_file {
                 store.put(&success_file, PutPayload::default()).await?;
             }
@@ -704,6 +865,7 @@ impl FileWriteCommitExec {
             write_id: self.write_id,
             overwrite: self.overwrite,
             write_success_file: self.write_success_file,
+            local_fs_root: self.object_store_url.as_str() == "file:///",
         })
     }
 }
@@ -1033,6 +1195,7 @@ mod tests {
                 write_id: WRITE_ID,
                 overwrite,
                 write_success_file: self.success_file,
+                local_fs_root: false,
             }
         }
 
@@ -1616,6 +1779,187 @@ mod tests {
                 assert_eq!(write.store.open_uploads(), Vec::<String>::new());
             }
         }
+        Ok(())
+    }
+
+    /// On a local file system, an existing regular file at a partition
+    /// directory path (`k=1`) blocks an append cleanly (undoing published
+    /// siblings and preserving `k=1` and `_SUCCESS`), and is replaced cleanly
+    /// by an overwrite (or restored if publication fails partway through).
+    #[tokio::test]
+    async fn test_commit_on_local_filesystem_with_regular_file_at_partition_directory() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+        let publisher = Publisher::Rename {
+            store: Arc::clone(&store),
+        };
+        let table = Path::from_filesystem_path(dir.path())
+            .map_err(|e| internal_datafusion_err!("invalid directory path: {e}"))?;
+        let success = resolve_location(&table, "_SUCCESS")?;
+        let blocker = resolve_location(&table, "k=1")?;
+        let existing = resolve_location(&table, "k=0/old.parquet")?;
+        store.put(&success, PutPayload::default()).await?;
+        store.put(&blocker, "blocker".into()).await?;
+        store.put(&existing, "old".into()).await?;
+
+        let stage = |rel: &'static str, data: &'static str| {
+            let publisher = publisher.clone();
+            let table = table.clone();
+            async move {
+                let location = resolve_location(&table, rel)?;
+                let mut upload = publisher.upload(&table, &WRITE_ID, location.clone(), 4, 2);
+                upload.put(Bytes::from_static(data.as_bytes())).await?;
+                let publish = upload.finish().await?;
+                Ok::<_, DataFusionError>(StagedFile {
+                    location,
+                    size: data.len() as u64,
+                    num_rows: 1,
+                    publish,
+                })
+            }
+        };
+        let list_rel = || {
+            let store = Arc::clone(&store);
+            let table = table.clone();
+            async move {
+                let mut paths: Vec<String> = store
+                    .list(Some(&table))
+                    .map_ok(|meta| {
+                        meta.location
+                            .as_ref()
+                            .strip_prefix(table.as_ref())
+                            .and_then(|s| s.strip_prefix('/'))
+                            .unwrap_or(meta.location.as_ref())
+                            .to_string()
+                    })
+                    .try_collect()
+                    .await?;
+                paths.sort();
+                Ok::<_, DataFusionError>(paths)
+            }
+        };
+        let make_commit = |overwrite: bool| WriteCommit {
+            publisher: publisher.clone(),
+            table_path: table.clone(),
+            write_id: WRITE_ID,
+            overwrite,
+            write_success_file: true,
+            local_fs_root: true,
+        };
+
+        // 1. Append fails cleanly, deletes published siblings, and keeps `k=1` and `_SUCCESS`.
+        let a = stage("k=2/a.parquet", "new-a").await?;
+        let b = stage("k=1/b.parquet", "new-b").await?;
+        let append_err = match make_commit(false)
+            .commit(commit_messages(&table, &[a, b])?)
+            .await
+        {
+            Err(e) => e,
+            Ok(()) => return internal_err!("append must fail when k=1 is a regular file"),
+        };
+        assert!(!is_state_unknown(&append_err), "{append_err}");
+        assert!(
+            append_err
+                .to_string()
+                .contains("as it was before the write"),
+            "{append_err}"
+        );
+        assert_eq!(
+            list_rel().await?,
+            vec!["_SUCCESS", "k=0/old.parquet", "k=1"]
+        );
+        assert_eq!(
+            store.get(&blocker).await?.bytes().await?.as_ref(),
+            b"blocker"
+        );
+
+        // 2. Overwrite that fails partway through (after `k=1/b.parquet` created
+        //    directory `k=1/`) removes the empty directory and restores `k=1` as a file.
+        let b_ok = stage("k=1/sub/b.parquet", "new-b").await?;
+        let missing = stage("k=2/missing.parquet", "gone").await?;
+        if let Publish::Rename(id) = &missing.publish {
+            store
+                .delete(&staged_file_path(&table, &WRITE_ID, id))
+                .await?;
+        }
+        let partial_err = match make_commit(true)
+            .commit(commit_messages(&table, &[b_ok, missing])?)
+            .await
+        {
+            Err(e) => e,
+            Ok(()) => return internal_err!("overwrite with missing staged file must fail"),
+        };
+        assert!(!is_state_unknown(&partial_err), "{partial_err}");
+        assert_eq!(
+            list_rel().await?,
+            vec!["_SUCCESS", "k=0/old.parquet", "k=1"]
+        );
+        assert_eq!(
+            store.get(&blocker).await?.bytes().await?.as_ref(),
+            b"blocker"
+        );
+
+        // 3. Overwrite succeeds, replacing regular file `k=1` with `k=1/b.parquet`.
+        let a = stage("k=2/a.parquet", "new-a").await?;
+        let b = stage("k=1/b.parquet", "new-b").await?;
+        make_commit(true)
+            .commit(commit_messages(&table, &[a, b])?)
+            .await?;
+        assert_eq!(
+            list_rel().await?,
+            vec!["_SUCCESS", "k=1/b.parquet", "k=2/a.parquet"]
+        );
+        assert_eq!(
+            store
+                .get(&resolve_location(&table, "k=1/b.parquet")?)
+                .await?
+                .bytes()
+                .await?
+                .as_ref(),
+            b"new-b"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_restores_moved_aside_blocker_when_publish_fails() -> Result<()> {
+        // Step 1 failure partway through moving multiple blockers aside restores
+        // already-moved blockers and `_SUCCESS`.
+        let write = TestWrite::new(Mode::Rename);
+        for path in ["table/_SUCCESS", "table/p=1", "table/p=2"] {
+            write.put(path).await?;
+        }
+        let a = write.stage("table/p=1/a.parquet").await?;
+        let b = write.stage("table/p=2/b.parquet").await?;
+        write.store.fail("RENAME", 1);
+        let err = match write.overwrite(vec![message(&[&a, &b])?]).await {
+            Err(e) => e,
+            Ok(()) => return internal_err!("overwrite must fail on second stage-aside rename"),
+        };
+        assert!(!is_state_unknown(&err), "{err}");
+        assert_eq!(
+            write.store.objects().await?,
+            vec!["table/_SUCCESS", "table/p=1", "table/p=2"]
+        );
+
+        // Step 2 failure during `publish_files` restores moved-aside blockers and `_SUCCESS`.
+        let write = TestWrite::new(Mode::Rename);
+        for path in ["table/_SUCCESS", "table/p=1"] {
+            write.put(path).await?;
+        }
+        let a = write.stage("table/p=1/a.parquet").await?;
+        let b = write.stage("table/p=2/b.parquet").await?;
+        write.store.fail_at("RENAME", "b.parquet");
+        let err = match write.overwrite(vec![message(&[&a, &b])?]).await {
+            Err(e) => e,
+            Ok(()) => return internal_err!("overwrite must fail on b.parquet rename"),
+        };
+        assert!(!is_state_unknown(&err), "{err}");
+        assert_eq!(
+            write.store.objects().await?,
+            vec!["table/_SUCCESS", "table/p=1"]
+        );
         Ok(())
     }
 
