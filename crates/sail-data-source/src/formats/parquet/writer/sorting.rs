@@ -1,32 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion::arrow::datatypes::Schema;
+use datafusion::parquet::arrow::ArrowSchemaConverter;
 use datafusion::parquet::file::metadata::SortingColumn;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 
+enum SortKeyResolution {
+    /// A column absent from `writer_schema` (such as a Hive partition column),
+    /// which is constant within each file and can be skipped without breaking
+    /// the lexicographic sort prefix.
+    PartitionColumn,
+    /// A non-nested top-level column in `writer_schema` mapped to its 0-based
+    /// Parquet leaf column index.
+    LeafColumn(SortingColumn),
+    /// A computed expression or nested column that cannot be represented as a
+    /// single unambiguous Parquet leaf `SortingColumn`.
+    Unrepresentable,
+}
+
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/500744d5c25499055e3b2ca46b022bc425989203/datafusion/datasource-parquet/src/metadata.rs#L954-L1016
-/// Convert a [`PhysicalSortExpr`] to a Parquet [`SortingColumn`].
-///
-/// Returns `Ok(None)` if the referenced column is not in `writer_schema`, such as a
-/// hive partition column that is removed before writing the Parquet file. Returns
-/// `Err` if the expression is not a simple column reference or references a column
-/// outside `input_schema`.
-pub(crate) fn sort_expr_to_sorting_column(
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/metadata.rs#L1126-L1182
+/// Resolve a [`PhysicalSortExpr`] against `input_schema`, `writer_schema`, and
+/// the 0-based Parquet leaf column indices of `writer_schema`.
+fn resolve_sorting_column(
     sort_expr: &PhysicalSortExpr,
     input_schema: &Schema,
     writer_schema: &Schema,
-) -> Result<Option<SortingColumn>> {
-    let column = sort_expr.expr.downcast_ref::<Column>().ok_or_else(|| {
-        DataFusionError::Plan(format!(
-            "Parquet sorting_columns only supports simple column references, \
-                 but got expression: {}",
-            sort_expr.expr
-        ))
-    })?;
+    leaf_indices: &[Option<usize>],
+) -> Result<SortKeyResolution> {
+    let Some(column) = sort_expr.expr.downcast_ref::<Column>() else {
+        return Ok(SortKeyResolution::Unrepresentable);
+    };
 
     let input_field = input_schema.fields().get(column.index()).ok_or_else(|| {
         internal_datafusion_err!(
@@ -36,17 +43,24 @@ pub(crate) fn sort_expr_to_sorting_column(
             input_schema.fields().len()
         )
     })?;
-    let Some((writer_index, _)) = writer_schema.column_with_name(input_field.name()) else {
-        return Ok(None);
+    let Some((writer_index, writer_field)) = writer_schema.column_with_name(input_field.name())
+    else {
+        return Ok(SortKeyResolution::PartitionColumn);
+    };
+    if writer_field.data_type().is_nested() {
+        return Ok(SortKeyResolution::Unrepresentable);
+    }
+    let Some(leaf_index) = leaf_indices.get(writer_index).copied().flatten() else {
+        return Ok(SortKeyResolution::Unrepresentable);
     };
 
-    let column_idx: i32 = writer_index.try_into().map_err(|_| {
+    let column_idx: i32 = leaf_index.try_into().map_err(|_| {
         DataFusionError::Plan(format!(
-            "Column index {writer_index} is too large to be represented as i32"
+            "Column index {leaf_index} is too large to be represented as i32"
         ))
     })?;
 
-    Ok(Some(SortingColumn {
+    Ok(SortKeyResolution::LeafColumn(SortingColumn {
         column_idx,
         descending: sort_expr.options.descending,
         nulls_first: sort_expr.options.nulls_first,
@@ -55,19 +69,34 @@ pub(crate) fn sort_expr_to_sorting_column(
 
 /// Convert a [`LexOrdering`] to `Vec<SortingColumn>` for Parquet.
 ///
-/// Columns that are not present in `writer_schema` are omitted from the resulting
-/// metadata. Returns `Err` if any expression is not a simple column reference or
-/// references a column outside `input_schema`.
+/// Partition columns absent from `writer_schema` are skipped because they are
+/// constant within every file. Conversion stops at the first non-partition sort
+/// key that cannot be represented as a single top-level Parquet leaf column,
+/// preserving any valid sort prefix before it.
 pub(crate) fn lex_ordering_to_sorting_columns(
     ordering: &LexOrdering,
     input_schema: &Schema,
     writer_schema: &Schema,
 ) -> Result<Vec<SortingColumn>> {
-    ordering
-        .iter()
-        .filter_map(|sort_expr| {
-            sort_expr_to_sorting_column(sort_expr, input_schema, writer_schema).transpose()
-        })
-        .collect()
+    let parquet_schema = ArrowSchemaConverter::new().convert(writer_schema)?;
+    let mut leaf_indices = vec![None; writer_schema.fields().len()];
+    for leaf in 0..parquet_schema.num_columns() {
+        let root = parquet_schema.get_column_root_idx(leaf);
+        if let Some(field) = writer_schema.fields().get(root)
+            && !field.data_type().is_nested()
+        {
+            leaf_indices[root] = Some(leaf);
+        }
+    }
+
+    let mut columns = Vec::with_capacity(ordering.len());
+    for sort_expr in ordering {
+        match resolve_sorting_column(sort_expr, input_schema, writer_schema, &leaf_indices)? {
+            SortKeyResolution::PartitionColumn => continue,
+            SortKeyResolution::LeafColumn(column) => columns.push(column),
+            SortKeyResolution::Unrepresentable => break,
+        }
+    }
+    Ok(columns)
 }
 // SPDX-SnippetEnd

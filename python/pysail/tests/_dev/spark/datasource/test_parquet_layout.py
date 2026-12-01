@@ -4,9 +4,9 @@ import os
 import re
 
 import pyarrow as pa
-import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 import pytest
+from pyarrow import ipc
 from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
 
@@ -107,6 +107,20 @@ def test_parquet_max_records_per_file(spark, tmp_path):
     assert len(write_ids(path)) == 1
     assert_success_marker(path)
     assert sorted(r.id for r in spark.read.parquet(str(path)).collect()) == list(range(5))
+
+    conf_path = tmp_path / "records_conf"
+    override_path = tmp_path / "records_override"
+    reset_path = tmp_path / "records_reset"
+    spark.conf.set("spark.sql.files.maxRecordsPerFile", "2")
+    try:
+        spark.range(0, 5, 1, 1).coalesce(1).write.parquet(str(conf_path))
+        assert [pq.read_metadata(conf_path / f).num_rows for f in data_files(conf_path)] == [2, 2, 1]
+        spark.range(0, 5, 1, 1).coalesce(1).write.option("maxRecordsPerFile", 0).parquet(str(override_path))
+        assert [pq.read_metadata(override_path / f).num_rows for f in data_files(override_path)] == [5]
+    finally:
+        spark.sql("RESET spark.sql.files.maxRecordsPerFile")
+    spark.range(0, 5, 1, 1).coalesce(1).write.parquet(str(reset_path))
+    assert [pq.read_metadata(reset_path / f).num_rows for f in data_files(reset_path)] == [5]
 
 
 def test_parquet_write_without_success_file(spark, tmp_path):
@@ -329,7 +343,9 @@ def test_parquet_write_coalesce_above_projection_keeps_upstream_partitions_and_s
         try:
             sorted_df.createOrReplaceTempView("v_sorted_coalesce1")
             spark.sql(f"CREATE TABLE t_sorted_coalesce1 (id BIGINT) USING PARQUET LOCATION '{explain_dir}'")
-            explain_rows = spark.sql("EXPLAIN INSERT INTO t_sorted_coalesce1 SELECT id FROM v_sorted_coalesce1").collect()
+            explain_rows = spark.sql(
+                "EXPLAIN INSERT INTO t_sorted_coalesce1 SELECT id FROM v_sorted_coalesce1"
+            ).collect()
             plan_text = "\n".join(str(r[0]) for r in explain_rows)
             assert plan_text.count("SortExec") == 1, plan_text
             assert "RepartitionExec" not in plan_text, plan_text
@@ -349,7 +365,7 @@ def test_parquet_sorted_local_write_of_int8_dictionary_across_partitions(spark, 
     for p in range(8):
         ids = [i * 8 + p for i in range(30)]
         tags = [f"part-{p}-val-{i:02d}" for i in range(30)]
-        expected.extend(zip(ids, tags))
+        expected.extend(zip(ids, tags, strict=True))
         batch = pa.RecordBatch.from_arrays(
             [
                 pa.array(ids, type=pa.int64()),
@@ -365,7 +381,7 @@ def test_parquet_sorted_local_write_of_int8_dictionary_across_partitions(spark, 
     spark.read.format("arrow").load(str(src_dir)).sortWithinPartitions("id").write.parquet(str(out_dir))
     (file,) = data_files(out_dir)
     table = pq.read_table(out_dir / file)
-    actual = list(zip(table.column("id").to_pylist(), table.column("tag").to_pylist()))
+    actual = list(zip(table.column("id").to_pylist(), table.column("tag").to_pylist(), strict=True))
     assert actual == expected
 
 
@@ -404,8 +420,7 @@ def test_parquet_write_preserves_repartition_across_union_subquery_and_cte(spark
 
         cte_repart_path = tmp_path / "cte_repart"
         spark.sql(
-            "WITH r AS (SELECT /*+ REPARTITION(4) */ id + 1 AS id FROM v_base) "
-            "SELECT id + 1 AS id FROM r WHERE id >= 0"
+            "WITH r AS (SELECT /*+ REPARTITION(4) */ id + 1 AS id FROM v_base) SELECT id + 1 AS id FROM r WHERE id >= 0"
         ).write.parquet(str(cte_repart_path))
         assert len(data_files(cte_repart_path)) == 4
         assert spark.read.parquet(str(cte_repart_path)).count() == rows
@@ -525,6 +540,26 @@ def test_parquet_sorted_write_reads_back_in_file_name_order(spark, tmp_path):
         values.extend(pq.read_table(path / file).column("id").to_pylist())
     assert values == list(range(999, -1, -1))
     assert_success_marker(path)
+
+
+def test_parquet_sort_by_after_multi_leaf_nested_columns(spark, tmp_path):
+    df = spark.sql(
+        "SELECT named_struct('a', id, 'd', id) AS s, "
+        "map(id, id * 10) AS m, "
+        "CASE id WHEN 1 THEN 30 WHEN 2 THEN 10 ELSE 20 END AS d, "
+        "id AS x "
+        "FROM VALUES (3), (1), (2) AS t(id)"
+    ).coalesce(1)
+    for name, sorted_df in [
+        ("within_partitions", df.sortWithinPartitions("x")),
+        ("order_by", df.orderBy("x")),
+    ]:
+        path = tmp_path / name
+        sorted_df.write.parquet(str(path))
+        (file,) = data_files(path)
+        assert pq.read_table(path / file).column("x").to_pylist() == [1, 2, 3]
+        rows = spark.read.parquet(str(path)).select("d", "x").orderBy("d").collect()
+        assert [(r.d, r.x) for r in rows] == [(10, 2), (20, 3), (30, 1)]
 
 
 def test_parquet_failed_write_has_no_success_marker(spark, tmp_path):

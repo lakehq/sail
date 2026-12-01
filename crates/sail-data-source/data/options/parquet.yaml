@@ -731,7 +731,8 @@
     The rows for other partition directories are sorted by their partition directory
     and written after the task has read all its input.
     So the number of files does not depend on this option: each write task writes one file
-    per partition directory, unless a limit on the rows or the size of a file is reached.
+    per partition directory, unless a file reaches the limit on its rows, or about 88 GiB
+    (9,000 parts of 10 MiB) on an object store that uploads a file in parts.
     A larger value sorts fewer rows and uses more memory, since each open file buffers
     the rows of one row group.
     The sorted rows are kept in memory, or in temporary files when the memory pool has a limit.
@@ -766,6 +767,12 @@
         - writeSuccessFile
         - mapreduce.fileoutputcommitter.marksuccessfuljobs
       parser: crate::options::parsers::parse_bool
+    - type: table_property
+      keys:
+        - option.write_success_file
+        - option.writeSuccessFile
+        - option.mapreduce.fileoutputcommitter.marksuccessfuljobs
+      parser: crate::options::parsers::parse_bool
 
 - key: max_records_per_file
   description: |
@@ -790,34 +797,6 @@
         - option.max_records_per_file
         - option.maxRecordsPerFile
       parser: crate::options::parsers::parse_i64
-
-- key: max_file_size
-  description: |
-    (Writing) The target maximum size in bytes of each Parquet file.
-    When the size of a file is expected to reach this value at the end of a row group,
-    the write task continues with a new file.
-    A file can be larger than this value by about the size of one row group,
-    and the row group at which a file ends can differ between runs of the same write.
-    If the value is `0`, there is no limit.
-    A file that is uploaded to an object store in parts is at most about 88 GiB in any case,
-    which is 9,000 parts of 10 MiB.
-    This limit applies together with `max_records_per_file`, whichever is reached first.
-    Defaults to the Sail configuration option `parquet.max_file_size`.
-  supported: true
-  rust_type: u64
-  scopes:
-    - write
-  origins:
-    - type: option
-      keys:
-        - max_file_size
-        - maxFileSize
-      parser: crate::options::parsers::parse_u64
-    - type: table_property
-      keys:
-        - option.max_file_size
-        - option.maxFileSize
-      parser: crate::options::parsers::parse_u64
 
 - key: content_defined_chunking_enabled
   description: |

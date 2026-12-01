@@ -9,9 +9,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::parquet::file::metadata::SortingColumn;
-use datafusion::parquet::file::properties::{
-    DEFAULT_WRITE_BATCH_SIZE, WriterProperties, WriterPropertiesBuilder,
-};
+use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, Time};
 use datafusion_common::config::TableParquetOptions;
@@ -24,7 +22,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::formats::parquet::writer::file::{MAX_UPLOAD_CONCURRENCY, ParquetFileWriter};
+use crate::formats::parquet::writer::file::{
+    MAX_UPLOAD_CONCURRENCY, ParquetFileWriter, build_writer_properties_builder,
+};
 use crate::formats::parquet::writer::partition::{PartitionRouter, PartitionedWriter};
 use crate::formats::parquet::writer::resources::{EncodeBudget, EncodeResources};
 use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
@@ -32,12 +32,6 @@ use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
 use crate::listing::commit::{commit_messages, panic_message, writer_output_batch};
 use crate::listing::part_file::part_file_name;
 use crate::listing::staging::{Publisher, StagedFile};
-
-/// The limit on the rows of a data page that the Arrow writer is given when
-/// the rows of a page are not limited. The header of a data page counts
-/// the values of the page with a 32-bit signed integer, so a page cannot
-/// have more rows than this.
-const UNLIMITED_PAGE_ROWS: usize = i32::MAX as usize;
 
 /// The description of the work of one Parquet writer task.
 pub struct ParquetWriteTask {
@@ -307,26 +301,9 @@ impl FileFactory {
         schema: SchemaRef,
         resources: Arc<EncodeResources>,
     ) -> Result<Self> {
-        let mut options = task.options;
         let schema = file_schema(&schema);
-        let skip_arrow_metadata = options.global.skip_arrow_metadata;
-        if !skip_arrow_metadata {
-            options.arrow_schema(&schema);
-        }
-        // A limit of zero means that the rows of a data page are not limited,
-        // and the Arrow writer does not accept zero for either of the two values.
-        // The limits of a data page are checked each time a number of rows has been
-        // written to a column, which is the number of the Arrow writer for a column
-        // that has values missing or repeated, and the limit on the rows of a page
-        // otherwise. The number is at most the limit on the rows of a page, so that
-        // a page does not get more rows than a small limit allows.
-        let page_rows = match options.global.data_page_row_count_limit {
-            0 => UNLIMITED_PAGE_ROWS,
-            rows => rows,
-        };
-        options.global.data_page_row_count_limit = page_rows;
-        options.global.write_batch_size = page_rows.min(DEFAULT_WRITE_BATCH_SIZE);
-        let mut builder = WriterPropertiesBuilder::try_from(&options)?;
+        let skip_arrow_metadata = task.options.global.skip_arrow_metadata;
+        let mut builder = build_writer_properties_builder(&task.options, Some(&schema))?;
         if let Some(sorting) = task
             .ordering
             .as_ref()

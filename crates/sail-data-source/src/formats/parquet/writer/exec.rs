@@ -25,6 +25,7 @@ use datafusion_common::{Result, internal_err, not_impl_err, plan_err};
 use object_store::path::Path;
 use uuid::Uuid;
 
+use crate::formats::parquet::writer::file::build_writer_properties_builder;
 use crate::formats::parquet::writer::partition::check_partition_column;
 use crate::formats::parquet::writer::resources::EncodeBudget;
 use crate::formats::parquet::writer::schema::check_file_columns;
@@ -42,27 +43,21 @@ const UPLOAD_PART_SIZE: usize = 10 * 1024 * 1024;
 const MAX_UPLOAD_PARTS: u64 = 10_000;
 
 /// Returns the size in bytes at which a task continues with a new file.
-/// A size of zero means that the size of a file is not limited.
-///
-/// The limit on the size of a file is used as it is when the object store
-/// does not limit the number of parts of a file, which is the case for
-/// the local file system and HDFS.
+/// A size of zero means that the size of a file is not limited, which is
+/// the case when the object store does not limit the number of parts of a file,
+/// as for the local file system and HDFS.
 ///
 /// Otherwise an upload fails when it has more parts than the object store
 /// accepts, so a task continues with a new file before a file has the largest
-/// number of parts, also when the limit on the size of a file is larger or
-/// when the size is not limited. A tenth of the parts is left for the row
-/// groups that are being encoded when the size of the file is checked.
-/// The parts are not made larger for a larger file, since the data of a part
-/// is in memory until the part is stored, for each file that a task has open.
-pub(super) fn file_size_limit(max_file_size: u64, limits_parts: bool) -> u64 {
-    if !limits_parts {
-        return max_file_size;
-    }
-    let upload_limit = UPLOAD_PART_SIZE as u64 * (MAX_UPLOAD_PARTS / 10 * 9);
-    match max_file_size {
-        0 => upload_limit,
-        size => size.min(upload_limit),
+/// number of parts. A tenth of the parts is left for the row groups that are
+/// being encoded when the size of the file is checked. The parts are not made
+/// larger for a larger file, since the data of a part is in memory until
+/// the part is stored, for each file that a task has open.
+pub(super) fn file_size_limit(limits_parts: bool) -> u64 {
+    if limits_parts {
+        UPLOAD_PART_SIZE as u64 * (MAX_UPLOAD_PARTS / 10 * 9)
+    } else {
+        0
     }
 }
 
@@ -101,8 +96,6 @@ pub struct ParquetWriteExec {
     max_open_files_per_task: NonZeroUsize,
     /// The maximum number of rows in each file, or zero when there is no limit.
     max_records_per_file: u64,
-    /// The target maximum size in bytes of each file, or zero when there is no limit.
-    max_file_size: u64,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -137,6 +130,7 @@ impl ParquetWriteExec {
             }
         }
         check_columns(&schema, &partition_columns)?;
+        build_writer_properties_builder(&options, None)?;
         let properties = Arc::new(
             PlanProperties::new(
                 EquivalenceProperties::new(writer_output_schema()),
@@ -164,7 +158,6 @@ impl ParquetWriteExec {
             write_sorting_columns,
             max_open_files_per_task,
             max_records_per_file: 0,
-            max_file_size: 0,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -178,20 +171,15 @@ impl ParquetWriteExec {
         Ok(self)
     }
 
-    /// Returns the plan with the given limits on the rows and the size in bytes
-    /// of each file. A limit of zero means that there is no limit.
-    pub fn with_file_limits(mut self, max_records_per_file: u64, max_file_size: u64) -> Self {
+    /// Returns the plan with the given limit on the rows of each file.
+    /// A limit of zero means that there is no limit.
+    pub fn with_max_records_per_file(mut self, max_records_per_file: u64) -> Self {
         self.max_records_per_file = max_records_per_file;
-        self.max_file_size = max_file_size;
         self
     }
 
     pub fn max_records_per_file(&self) -> u64 {
         self.max_records_per_file
-    }
-
-    pub fn max_file_size(&self) -> u64 {
-        self.max_file_size
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -311,7 +299,7 @@ impl ExecutionPlan for ParquetWriteExec {
         )?;
         Ok(Arc::new(
             plan.try_with_schema(Arc::clone(&self.schema))?
-                .with_file_limits(self.max_records_per_file, self.max_file_size),
+                .with_max_records_per_file(self.max_records_per_file),
         ))
     }
 
@@ -332,7 +320,7 @@ impl ExecutionPlan for ParquetWriteExec {
                 Box::pin(EmptyRecordBatchStream::new(Arc::clone(&self.schema)))
             };
         let publisher = Publisher::try_new(&context, &self.object_store_url)?;
-        let max_file_size = file_size_limit(self.max_file_size, publisher.limits_parts());
+        let max_file_size = file_size_limit(publisher.limits_parts());
         let task = ParquetWriteTask {
             publisher,
             table_path: self.table_path.clone(),

@@ -18,7 +18,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion::arrow::error::ArrowError;
 
 /// Returns whether the data type is a list view or has a list view at any depth.
@@ -28,7 +28,9 @@ pub(super) fn contains_list_view(data_type: &DataType) -> bool {
         DataType::List(field)
         | DataType::LargeList(field)
         | DataType::FixedSizeList(field, _)
-        | DataType::Map(field, _) => contains_list_view(field.data_type()),
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => contains_list_view(field.data_type()),
+        DataType::Dictionary(_, value) => contains_list_view(value),
         DataType::Struct(fields) => fields
             .iter()
             .any(|field| contains_list_view(field.data_type())),
@@ -38,15 +40,63 @@ pub(super) fn contains_list_view(data_type: &DataType) -> bool {
 
 /// Returns the rows with the lists of each list view array, at any depth,
 /// in the order of the rows in the array of their values.
-/// The rows have the same data types and the same values.
+/// Dictionaries and run-end encodings wrapping list views are expanded to their
+/// logical value arrays, which the Arrow Parquet writer accepts directly.
 pub(super) fn with_ordered_list_views(rows: &RecordBatch) -> Result<RecordBatch, ArrowError> {
-    let columns = rows
-        .columns()
-        .iter()
-        .map(ordered)
-        .collect::<Result<Vec<_>, _>>()?;
+    let schema = rows.schema();
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    let mut columns = Vec::with_capacity(rows.num_columns());
+    let mut schema_changed = false;
+    for (field, column) in schema.fields().iter().zip(rows.columns()) {
+        let (ordered_f, ordered_c) = ordered_field(field, column)?;
+        if !Arc::ptr_eq(&ordered_f, field) {
+            schema_changed = true;
+        }
+        fields.push(ordered_f);
+        columns.push(ordered_c);
+    }
+    let schema = if schema_changed {
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    } else {
+        schema
+    };
     let options = RecordBatchOptions::new().with_row_count(Some(rows.num_rows()));
-    RecordBatch::try_new_with_options(rows.schema(), columns, &options)
+    RecordBatch::try_new_with_options(schema, columns, &options)
+}
+
+fn unencoded_nullable(field: &Field) -> bool {
+    let mut nullable = field.is_nullable();
+    let mut data_type = field.data_type();
+    loop {
+        match data_type {
+            DataType::Dictionary(_, value) => data_type = value,
+            DataType::RunEndEncoded(_, value) => {
+                nullable |= value.is_nullable();
+                data_type = value.data_type();
+            }
+            _ => return nullable,
+        }
+    }
+}
+
+fn ordered_field(field: &FieldRef, array: &ArrayRef) -> Result<(FieldRef, ArrayRef), ArrowError> {
+    if !contains_list_view(array.data_type()) {
+        return Ok((Arc::clone(field), Arc::clone(array)));
+    }
+    let array = ordered(array)?;
+    let nullable = unencoded_nullable(field);
+    let field = if field.data_type() == array.data_type() && field.is_nullable() == nullable {
+        Arc::clone(field)
+    } else {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(array.data_type().clone())
+                .with_nullable(nullable),
+        )
+    };
+    Ok((field, array))
 }
 
 fn ordered(array: &ArrayRef) -> Result<ArrayRef, ArrowError> {
@@ -54,6 +104,8 @@ fn ordered(array: &ArrayRef) -> Result<ArrayRef, ArrowError> {
         return Ok(Arc::clone(array));
     }
     match array.data_type() {
+        DataType::RunEndEncoded(_, field) => ordered(&cast(array, field.data_type())?),
+        DataType::Dictionary(_, value) => ordered(&cast(array, value)?),
         DataType::ListView(field) => {
             ordered_list_view::<i32>(array, field, DataType::List(Arc::clone(field)))
         }
@@ -64,10 +116,11 @@ fn ordered(array: &ArrayRef) -> Result<ArrayRef, ArrowError> {
         DataType::LargeList(field) => ordered_list::<i64>(array, field),
         DataType::FixedSizeList(field, size) => {
             let list = array.as_fixed_size_list();
+            let (field, values) = ordered_field(field, list.values())?;
             let list = FixedSizeListArray::try_new_with_length(
-                Arc::clone(field),
+                field,
                 *size,
-                ordered(list.values())?,
+                values,
                 list.nulls().cloned(),
                 list.len(),
             )?;
@@ -76,10 +129,11 @@ fn ordered(array: &ArrayRef) -> Result<ArrayRef, ArrowError> {
         DataType::Map(field, sorted) => {
             let map = array.as_map();
             let entries: ArrayRef = Arc::new(map.entries().clone());
+            let (field, entries) = ordered_field(field, &entries)?;
             let map = MapArray::try_new(
-                Arc::clone(field),
+                field,
                 map.offsets().clone(),
-                ordered(&entries)?.as_struct().clone(),
+                entries.as_struct().clone(),
                 map.nulls().cloned(),
                 *sorted,
             )?;
@@ -87,13 +141,15 @@ fn ordered(array: &ArrayRef) -> Result<ArrayRef, ArrowError> {
         }
         DataType::Struct(fields) => {
             let values = array.as_struct();
-            let columns = values
-                .columns()
-                .iter()
-                .map(ordered)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut new_fields = Vec::with_capacity(fields.len());
+            let mut columns = Vec::with_capacity(values.num_columns());
+            for (field, column) in fields.iter().zip(values.columns()) {
+                let (ordered_f, ordered_c) = ordered_field(field, column)?;
+                new_fields.push(ordered_f);
+                columns.push(ordered_c);
+            }
             let values = StructArray::try_new_with_length(
-                fields.clone(),
+                new_fields.into(),
                 columns,
                 values.nulls().cloned(),
                 values.len(),
@@ -109,12 +165,9 @@ fn ordered_list<O: OffsetSizeTrait>(
     field: &FieldRef,
 ) -> Result<ArrayRef, ArrowError> {
     let list = array.as_list::<O>();
-    let list = GenericListArray::try_new(
-        Arc::clone(field),
-        list.offsets().clone(),
-        ordered(list.values())?,
-        list.nulls().cloned(),
-    )?;
+    let (field, values) = ordered_field(field, list.values())?;
+    let list =
+        GenericListArray::try_new(field, list.offsets().clone(), values, list.nulls().cloned())?;
     Ok(Arc::new(list))
 }
 
@@ -131,12 +184,7 @@ fn ordered_list_view<O: OffsetSizeTrait>(
     let offsets = list.offsets();
     let sizes: ScalarBuffer<O> = offsets.lengths().map(O::usize_as).collect();
     let offsets = offsets.inner().slice(0, list.len());
-    let list = GenericListViewArray::try_new(
-        Arc::clone(field),
-        offsets,
-        sizes,
-        ordered(list.values())?,
-        list.nulls().cloned(),
-    )?;
+    let (field, values) = ordered_field(field, list.values())?;
+    let list = GenericListViewArray::try_new(field, offsets, sizes, values, list.nulls().cloned())?;
     Ok(Arc::new(list))
 }

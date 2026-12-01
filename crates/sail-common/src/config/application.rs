@@ -638,7 +638,6 @@ pub struct ParquetConfig {
     pub max_open_files_per_task: NonZeroUsize,
     pub write_success_file: bool,
     pub max_records_per_file: i64,
-    pub max_file_size: u64,
     pub content_defined_chunking: ParquetCdcConfig,
     pub file_statistics_cache: FileStatisticsCacheConfig,
     pub file_metadata_cache: FileMetadataCacheConfig,

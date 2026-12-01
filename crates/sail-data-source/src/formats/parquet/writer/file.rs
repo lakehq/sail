@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -8,22 +7,122 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::parquet::arrow::AsyncArrowWriter;
 use datafusion::parquet::arrow::arrow_writer::ArrowWriterOptions;
-use datafusion::parquet::errors as parquet;
-use datafusion::parquet::file::properties::WriterProperties;
-use datafusion_common::{Result, not_impl_err};
-use futures::FutureExt;
+use datafusion::parquet::file::properties::{
+    DEFAULT_WRITE_BATCH_SIZE, WriterProperties, WriterPropertiesBuilder,
+};
+use datafusion_common::config::TableParquetOptions;
+use datafusion_common::parquet_config::DFParquetEncoding;
+use datafusion_common::{DataFusionError, Result};
 use object_store::path::Path;
 
 use crate::formats::parquet::writer::encoder::ColumnEncoder;
 use crate::formats::parquet::writer::list_view::{contains_list_view, with_ordered_list_views};
 use crate::formats::parquet::writer::resources::EncodeResources;
-use crate::listing::commit::panic_message;
 use crate::listing::staging::{StagedFile, StagedUpload};
 
 /// The maximum number of concurrent part uploads for one file.
 /// Many files can be written at the same time, so this is lower than
 /// the default of the object store writer.
 pub(super) const MAX_UPLOAD_CONCURRENCY: usize = 4;
+
+/// The limit on the rows of a data page that the Arrow writer is given when
+/// the rows of a page are not limited. The header of a data page counts
+/// the values of the page with a 32-bit signed integer, so a page cannot
+/// have more rows than this.
+const UNLIMITED_PAGE_ROWS: usize = i32::MAX as usize;
+
+/// Builds a [`WriterPropertiesBuilder`] from `options`, validating every range
+/// precondition that `parquet-rs` enforces with `assert!` or `panic!` so that
+/// invalid options fail with [`DataFusionError::Configuration`] at plan time
+/// instead of panicking.
+pub(super) fn build_writer_properties_builder(
+    options: &TableParquetOptions,
+    schema: Option<&SchemaRef>,
+) -> Result<WriterPropertiesBuilder> {
+    let global = &options.global;
+    if global.max_row_group_size == 0 {
+        return Err(DataFusionError::Configuration(
+            "Cannot have a 0 max row group row count".to_string(),
+        ));
+    }
+    if global.column_index_truncate_length == Some(0) {
+        return Err(DataFusionError::Configuration(
+            "Cannot have a 0 column index truncate length".to_string(),
+        ));
+    }
+    if global.statistics_truncate_length == Some(0) {
+        return Err(DataFusionError::Configuration(
+            "Cannot have a 0 statistics truncate length".to_string(),
+        ));
+    }
+    let check_fpp = |fpp: f64| -> Result<()> {
+        if !(fpp > 0.0 && fpp < 1.0) {
+            return Err(DataFusionError::Configuration(format!(
+                "fpp must be between 0.0 and 1.0 exclusive, got {fpp}"
+            )));
+        }
+        Ok(())
+    };
+    if let Some(fpp) = global.bloom_filter_fpp {
+        check_fpp(fpp)?;
+    }
+    if matches!(
+        global.encoding,
+        Some(DFParquetEncoding::PlainDictionary | DFParquetEncoding::RleDictionary)
+    ) {
+        return Err(DataFusionError::Configuration(
+            "Dictionary encoding can not be used as fallback encoding".to_string(),
+        ));
+    }
+    for col_options in options.column_specific_options.values() {
+        if let Some(fpp) = col_options.bloom_filter_fpp {
+            check_fpp(fpp)?;
+        }
+        if let Some(encoding) = &col_options.encoding
+            && let Ok(DFParquetEncoding::PlainDictionary | DFParquetEncoding::RleDictionary) =
+                encoding.parse::<DFParquetEncoding>()
+        {
+            return Err(DataFusionError::Configuration(
+                "Dictionary encoding can not be used as fallback encoding".to_string(),
+            ));
+        }
+    }
+    let cdc = &global.content_defined_chunking;
+    if cdc.enabled {
+        if cdc.min_chunk_size == 0 {
+            return Err(DataFusionError::Configuration(
+                "min_chunk_size must be positive".to_string(),
+            ));
+        }
+        if cdc.max_chunk_size <= cdc.min_chunk_size {
+            return Err(DataFusionError::Configuration(format!(
+                "max_chunk_size ({}) must be greater than min_chunk_size ({})",
+                cdc.max_chunk_size, cdc.min_chunk_size
+            )));
+        }
+    }
+
+    let mut options = options.clone();
+    match schema {
+        Some(schema) if !options.global.skip_arrow_metadata => options.arrow_schema(schema),
+        None => options.global.skip_arrow_metadata = true,
+        _ => {}
+    }
+    // A limit of zero means that the rows of a data page are not limited,
+    // and the Arrow writer does not accept zero for either of the two values.
+    // The limits of a data page are checked each time a number of rows has been
+    // written to a column, which is the number of the Arrow writer for a column
+    // that has values missing or repeated, and the limit on the rows of a page
+    // otherwise. The number is at most the limit on the rows of a page, so that
+    // a page does not get more rows than a small limit allows.
+    let page_rows = match options.global.data_page_row_count_limit {
+        0 => UNLIMITED_PAGE_ROWS,
+        rows => rows,
+    };
+    options.global.data_page_row_count_limit = page_rows;
+    options.global.write_batch_size = page_rows.min(DEFAULT_WRITE_BATCH_SIZE);
+    WriterPropertiesBuilder::try_from(&options)
+}
 
 /// A Parquet file that is being written to an object store.
 ///
@@ -48,26 +147,6 @@ enum FileEncoder {
     },
     /// Encodes the columns of the file in jobs.
     Columns(Box<ColumnEncoder>),
-}
-
-/// Runs the Arrow writer for a file that is encoded with content-defined
-/// chunking, and returns a panic of the Arrow writer as an error.
-///
-/// The Arrow writer of the `parquet` crate in version 59.2.0 panics for some
-/// rows of a boolean column with the writer version 2.0, when a chunk ends
-/// where a data page ends (https://github.com/apache/arrow-rs/issues/10929,
-/// fixed in version 60.2.0). The rows that it panics for are not known before
-/// they are encoded, and the file is not written in either case, so the write
-/// is reported as not supported. The writer must not be used after the error.
-async fn chunked<T>(work: impl Future<Output = parquet::Result<T>>) -> Result<T> {
-    match AssertUnwindSafe(work).catch_unwind().await {
-        Ok(result) => Ok(result?),
-        Err(panic) => not_impl_err!(
-            "Parquet write with content-defined chunking does not support this data \
-            with these options: the Arrow writer has failed with: {}",
-            panic_message(panic.as_ref())
-        ),
-    }
 }
 
 impl ParquetFileWriter {
@@ -130,9 +209,9 @@ impl ParquetFileWriter {
                 let row_groups = writer.flushed_row_groups().len();
                 if *has_list_views {
                     let batch = with_ordered_list_views(batch)?;
-                    chunked(writer.write(&batch)).await?;
+                    writer.write(&batch).await?;
                 } else {
-                    chunked(writer.write(batch)).await?;
+                    writer.write(batch).await?;
                 }
                 writer.flushed_row_groups().len() > row_groups
             }
@@ -218,7 +297,7 @@ impl ParquetFileWriter {
         match &mut self.inner {
             FileEncoder::Arrow { writer, .. } => {
                 let _timer = self.resources.elapsed_compute().timer();
-                chunked(writer.flush()).await
+                Ok(writer.flush().await?)
             }
             FileEncoder::Columns(writer) => Ok(writer.flush().await?),
         }
@@ -229,7 +308,7 @@ impl ParquetFileWriter {
         let (size, publish) = match self.inner {
             FileEncoder::Arrow { mut writer, .. } => {
                 let _timer = self.resources.elapsed_compute().timer();
-                chunked(writer.finish()).await?;
+                writer.finish().await?;
                 let size = writer.bytes_written();
                 (size, writer.into_inner().finish().await?)
             }

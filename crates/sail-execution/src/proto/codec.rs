@@ -1522,7 +1522,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 max_open_files_per_task,
                 schema,
                 max_records_per_file,
-                max_file_size,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1563,7 +1562,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         max_open_files_per_task,
                     )?
                     .try_with_schema(Arc::new(try_decode_schema(&schema)?))?
-                    .with_file_limits(max_records_per_file, max_file_size),
+                    .with_max_records_per_file(max_records_per_file),
                 ))
             }
             NodeKind::FileWriteCommit(r#gen::FileWriteCommitExecNode {
@@ -3997,7 +3996,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 max_open_files_per_task: write.max_open_files_per_task().get() as u64,
                 schema: try_encode_schema(write.data_schema().as_ref())?,
                 max_records_per_file: write.max_records_per_file(),
-                max_file_size: write.max_file_size(),
             })
         } else if let Some(commit) = node.downcast_ref::<FileWriteCommitExec>() {
             NodeKind::FileWriteCommit(r#gen::FileWriteCommitExecNode {
@@ -10399,7 +10397,7 @@ mod tests {
                 write_sorting_columns,
                 max_open_files_per_task,
             )?
-            .with_file_limits(max_records_per_file, u64::MAX - 7);
+            .with_max_records_per_file(max_records_per_file);
             let bytes = try_encode_physical_plan(&codec, Arc::new(write))?;
             let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
             let decoded = decoded
@@ -10417,7 +10415,6 @@ mod tests {
             assert_eq!(decoded.write_sorting_columns(), write_sorting_columns);
             assert_eq!(decoded.max_open_files_per_task(), max_open_files_per_task);
             assert_eq!(decoded.max_records_per_file(), max_records_per_file);
-            assert_eq!(decoded.max_file_size(), u64::MAX - 7);
             assert_eq!(decoded.required_input_ordering(), required_ordering);
             assert_eq!(decoded.input().schema(), schema);
             assert_eq!(

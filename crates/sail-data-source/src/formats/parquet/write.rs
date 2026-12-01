@@ -37,7 +37,6 @@ impl WriteFormat for ParquetWriteFormat {
         let max_open_files_per_task = self.options.max_open_files_per_task;
         // A limit on the rows of a file that is not positive means that there is no limit.
         let max_records_per_file = u64::try_from(self.options.max_records_per_file).unwrap_or(0);
-        let max_file_size = self.options.max_file_size;
         let write_success_file = self.options.write_success_file;
         let options = self
             .options
@@ -93,7 +92,7 @@ impl WriteFormat for ParquetWriteFormat {
                 max_open_files_per_task,
             )?
             .try_with_schema(schema)?
-            .with_file_limits(max_records_per_file, max_file_size),
+            .with_max_records_per_file(max_records_per_file),
         );
         Ok(Arc::new(
             FileWriteCommitExec::new(writer, sink.object_store_url, table_path, write_id)

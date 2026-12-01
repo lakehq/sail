@@ -145,7 +145,6 @@ impl BuildPartialOptions<ParquetWritePartialOptions> for TableParquetOptions {
             bloom_filter_ndv: Some(self.global.bloom_filter_ndv),
             max_open_files_per_task: None,
             max_records_per_file: None,
-            max_file_size: None,
             write_success_file: None,
             content_defined_chunking_enabled: Some(self.global.content_defined_chunking.enabled),
             content_defined_chunking_min_chunk_size: Some(
@@ -181,7 +180,6 @@ impl ParquetWriteOptions {
             bloom_filter_ndv,
             max_open_files_per_task: _,
             max_records_per_file: _,
-            max_file_size: _,
             write_success_file: _,
             content_defined_chunking_enabled,
             content_defined_chunking_min_chunk_size,
@@ -282,10 +280,17 @@ impl ResolveOptions for ParquetWriteOptions {
         partial.merge(ParquetWritePartialOptions {
             max_open_files_per_task: Some(config.max_open_files_per_task()),
             max_records_per_file: Some(config.max_records_per_file()),
-            max_file_size: Some(config.max_file_size()),
             write_success_file: Some(config.write_success_file()),
             ..Default::default()
         });
+        // Read only explicitly set session overrides so Spark's default `0` does not
+        // clobber `parquet.max_records_per_file` from the application configuration.
+        let key = "spark.sql.files.maxRecordsPerFile";
+        if let Some(service) = ctx.config().get_extension::<SessionConfigService>()
+            && let Some(value) = service.get_options_with_prefix(key)?.get(key)
+        {
+            partial.max_records_per_file = Some(crate::options::parsers::parse_i64(key, value)?);
+        }
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
@@ -324,40 +329,93 @@ mod tests {
 
     #[test]
     fn test_resolve_parquet_file_limits() -> datafusion_common::Result<()> {
-        let config = SessionConfig::new().with_extension(Arc::new(
-            ParquetWriteConfig::new(NonZeroUsize::MIN).with_file_limits(5, 6),
-        ));
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use sail_common_datafusion::session::config::{
+            SessionConfigProvider, SessionConfigService,
+        };
+
+        #[derive(Default)]
+        struct MapProvider(Mutex<BTreeMap<String, String>>);
+
+        impl SessionConfigProvider for MapProvider {
+            fn get_options(&self, keys: &[&str]) -> datafusion_common::Result<Vec<Option<String>>> {
+                let map = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Ok(keys.iter().map(|k| map.get(*k).cloned()).collect())
+            }
+
+            fn get_options_with_prefix(
+                &self,
+                prefix: &str,
+            ) -> datafusion_common::Result<BTreeMap<String, String>> {
+                let map = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Ok(map
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(prefix))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect())
+            }
+        }
+
+        let provider = Arc::new(MapProvider::default());
+        let config = SessionConfig::new()
+            .with_extension(Arc::new(
+                ParquetWriteConfig::new(NonZeroUsize::MIN).with_max_records_per_file(5),
+            ))
+            .with_extension(Arc::new(SessionConfigService::new(
+                Arc::clone(&provider) as Arc<dyn SessionConfigProvider>
+            )));
         let state = SessionContext::new_with_config(config).state();
         let resolve = |layers| ParquetWriteOptions::resolve(&state, layers);
 
-        // The values of the session are used when the write does not set the options.
+        // The values of the application configuration are used when neither the session
+        // nor the write sets the options.
         let options = resolve(vec![])?;
         assert_eq!(options.max_records_per_file, 5);
-        assert_eq!(options.max_file_size, 6);
 
-        let options = resolve(vec![option_list(&[
-            ("maxRecordsPerFile", "1000"),
-            ("maxFileSize", "4294967296"),
-        ])])?;
+        // `spark.sql.files.maxRecordsPerFile` overrides the application configuration,
+        // is overridden by table properties and write options, and reverts on `RESET`.
+        provider
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                "spark.sql.files.maxRecordsPerFile".to_string(),
+                "2".to_string(),
+            );
+        assert_eq!(resolve(vec![])?.max_records_per_file, 2);
+
+        let options = resolve(vec![option_list(&[("maxRecordsPerFile", "1000")])])?;
         assert_eq!(options.max_records_per_file, 1000);
-        assert_eq!(options.max_file_size, 4294967296);
 
-        // A table can have the limits as properties, and an option of the write
+        // A table can have the limit as a property, and an option of the write
         // is used before the property of the table.
         let properties = OptionLayer::TablePropertyList {
-            items: vec![
-                ("option.max_records_per_file".to_string(), "7".to_string()),
-                ("option.max_file_size".to_string(), "8".to_string()),
-            ],
+            items: vec![("option.max_records_per_file".to_string(), "7".to_string())],
         };
         let options = resolve(vec![properties.clone()])?;
         assert_eq!(options.max_records_per_file, 7);
-        assert_eq!(options.max_file_size, 8);
-        let options = resolve(vec![properties, option_list(&[("max_file_size", "0")])])?;
-        assert_eq!(options.max_records_per_file, 7);
-        assert_eq!(options.max_file_size, 0);
+        let options = resolve(vec![
+            properties,
+            option_list(&[("max_records_per_file", "0")]),
+        ])?;
+        assert_eq!(options.max_records_per_file, 0);
 
-        // The `_SUCCESS` file is written unless the session or the write says otherwise.
+        provider
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove("spark.sql.files.maxRecordsPerFile");
+        assert_eq!(resolve(vec![])?.max_records_per_file, 5);
+
+        // The `_SUCCESS` file is written unless the session, table property, or write says otherwise.
         assert!(options.write_success_file);
         for key in [
             "write_success_file",
@@ -366,6 +424,13 @@ mod tests {
         ] {
             let options = resolve(vec![option_list(&[(key, "false")])])?;
             assert!(!options.write_success_file, "{key}");
+            let table_prop = OptionLayer::TablePropertyList {
+                items: vec![(format!("option.{key}"), "false".to_string())],
+            };
+            let options = resolve(vec![table_prop.clone()])?;
+            assert!(!options.write_success_file, "option.{key}");
+            let options = resolve(vec![table_prop, option_list(&[(key, "true")])])?;
+            assert!(options.write_success_file, "override option.{key}");
         }
         let config = SessionConfig::new().with_extension(Arc::new(
             ParquetWriteConfig::new(NonZeroUsize::MIN).with_write_success_file(false),
@@ -382,8 +447,6 @@ mod tests {
         for (key, value) in [
             ("max_records_per_file", "1.5"),
             ("max_records_per_file", "many"),
-            ("max_file_size", "-1"),
-            ("max_file_size", "1.5"),
         ] {
             let result = resolve(vec![option_list(&[(key, value)])]);
             assert!(

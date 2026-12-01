@@ -3084,6 +3084,138 @@ async fn test_partition_sorting_columns() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_sorting_columns_use_leaf_indices_and_truncate_prefix() -> Result<()> {
+    use datafusion::datasource::physical_plan::parquet::metadata::ordering_from_parquet_metadata;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::BinaryExpr;
+
+    use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
+
+    // Schema:
+    //   0: p (Int32, partition column — removed from writer_schema)
+    //   1: s (Struct<a: Int32, d: Int32>, 2 Parquet leaves: 0, 1)
+    //   2: m (Map<Int32, Int32>, 2 Parquet leaves: 2, 3)
+    //   3: single (Struct<d: Int32>, 1 Parquet leaf: 4, leaf name "d")
+    //   4: d (Int64, Parquet leaf 5)
+    //   5: x (Int64, Parquet leaf 6)
+    let map_entries = Field::new(
+        "entries",
+        DataType::Struct(
+            vec![
+                Field::new("key", DataType::Int32, false),
+                Field::new("value", DataType::Int32, true),
+            ]
+            .into(),
+        ),
+        false,
+    );
+    let file_fields = vec![
+        Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("d", DataType::Int32, true),
+                ]
+                .into(),
+            ),
+            true,
+        ),
+        Field::new("m", DataType::Map(Arc::new(map_entries), false), true),
+        Field::new(
+            "single",
+            DataType::Struct(vec![Field::new("d", DataType::Int32, true)].into()),
+            true,
+        ),
+        Field::new("d", DataType::Int64, true),
+        Field::new("x", DataType::Int64, true),
+    ];
+    let mut input_fields = vec![Field::new("p", DataType::Int32, true)];
+    input_fields.extend(file_fields.clone());
+    let input_schema = Schema::new(input_fields);
+    let writer_schema = Arc::new(Schema::new(file_fields));
+
+    // Partition column `p` is skipped; `x` resolves to Parquet leaf 6 (not top-level index 4!).
+    let ordering = LexOrdering::new([
+        PhysicalSortExpr::new_default(Arc::new(Column::new("p", 0))),
+        PhysicalSortExpr::new(Arc::new(Column::new("x", 5)), SortOptions::new(true, false)),
+    ])
+    .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+    let sorting = lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema)?;
+    assert_eq!(
+        sorting,
+        vec![SortingColumn {
+            column_idx: 6,
+            descending: true,
+            nulls_first: false,
+        }]
+    );
+
+    // Verify round-trip through `ArrowWriter` + `ordering_from_parquet_metadata` resolves `x`, not `d`!
+    let props = WriterProperties::builder()
+        .set_sorting_columns(Some(sorting))
+        .build();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&writer_schema),
+        writer_schema
+            .fields()
+            .iter()
+            .map(|f| new_null_array(f.data_type(), 2))
+            .collect(),
+    )?;
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, Arc::clone(&writer_schema), Some(props))?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let metadata = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))?
+        .metadata()
+        .clone();
+    let recovered = ordering_from_parquet_metadata(&metadata, &writer_schema)?
+        .ok_or_else(|| internal_datafusion_err!("missing recovered ordering"))?;
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].expr.to_string(), "x@4");
+
+    // Nested columns (`s`, `single`) cannot be represented as Parquet leaf sorting columns,
+    // and secondary sort keys after an unrepresentable key must NOT be promoted to primary!
+    for bad_first in [
+        PhysicalSortExpr::new_default(Arc::new(Column::new("s", 1))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("single", 3))),
+    ] {
+        let ordering = LexOrdering::new([
+            bad_first,
+            PhysicalSortExpr::new_default(Arc::new(Column::new("d", 4))),
+        ])
+        .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+        assert_eq!(
+            lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema)?,
+            vec![]
+        );
+    }
+
+    // Valid prefix before a nested column or computed expression is preserved.
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("d", 4)),
+        Operator::Plus,
+        Arc::new(Column::new("x", 5)),
+    ));
+    let ordering = LexOrdering::new([
+        PhysicalSortExpr::new_default(Arc::new(Column::new("d", 4))),
+        PhysicalSortExpr::new_default(expr),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("x", 5))),
+    ])
+    .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+    assert_eq!(
+        lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema)?,
+        vec![SortingColumn {
+            column_idx: 5,
+            descending: false,
+            nulls_first: true,
+        }]
+    );
+    Ok(())
+}
+
 fn write_exec(
     partitions: &[Vec<RecordBatch>],
     schema: &SchemaRef,
@@ -3646,7 +3778,7 @@ async fn test_failed_or_canceled_write_stops_the_distribution_of_its_rows() -> R
                 false,
                 NonZeroUsize::MIN,
             )?
-            .with_file_limits(1000, 0);
+            .with_max_records_per_file(1000);
             let commit = tokio::spawn(collect(commit_exec(Arc::new(writer))?, ctx.task_ctx()));
             match gate {
                 None => {
@@ -4015,31 +4147,92 @@ async fn test_write_plan_writes_planned_schema() -> Result<()> {
 fn test_file_size_limit_of_upload() {
     use crate::formats::parquet::writer::exec::file_size_limit;
 
-    const GB: u64 = 1024 * 1024 * 1024;
     // An object store that limits the parts of a file: a file has at most
     // nine tenths of the parts that an upload can have, which are 10 MiB each.
-    let limit = 9000 * 10 * 1024 * 1024;
-    assert_eq!(file_size_limit(0, true), limit);
-    assert_eq!(file_size_limit(5, true), 5);
-    assert_eq!(file_size_limit(64 * GB, true), 64 * GB);
-    assert_eq!(file_size_limit(limit, true), limit);
-    assert_eq!(file_size_limit(limit + 1, true), limit);
-    assert_eq!(file_size_limit(u64::MAX, true), limit);
+    assert_eq!(file_size_limit(true), 9000 * 10 * 1024 * 1024);
     // An object store that does not limit the parts of a file.
-    for size in [0, 5, 900 * GB, u64::MAX] {
-        assert_eq!(file_size_limit(size, false), size);
+    assert_eq!(file_size_limit(false), 0);
+}
+
+#[test]
+fn test_write_plan_validates_parquet_options_without_panicking() -> Result<()> {
+    let schema = int_schema();
+    let input: Arc<dyn ExecutionPlan> =
+        MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+    let make_plan = |options: TableParquetOptions| {
+        ParquetWriteExec::try_new(
+            Arc::clone(&input),
+            ObjectStoreUrl::parse("memory://")?,
+            Path::from("table"),
+            WRITE_ID,
+            vec![],
+            options,
+            ".parquet".to_string(),
+            None,
+            false,
+            NonZeroUsize::MIN,
+        )
+    };
+
+    let mut zero_rg = TableParquetOptions::default();
+    zero_rg.global.max_row_group_size = 0;
+    let mut zero_col_idx = TableParquetOptions::default();
+    zero_col_idx.global.column_index_truncate_length = Some(0);
+    let mut zero_stats = TableParquetOptions::default();
+    zero_stats.global.statistics_truncate_length = Some(0);
+    let mut bad_fpp = TableParquetOptions::default();
+    bad_fpp.global.bloom_filter_on_write = true;
+    bad_fpp.global.bloom_filter_fpp = Some(1.5);
+    let mut zero_cdc_min = TableParquetOptions::default();
+    zero_cdc_min.global.content_defined_chunking.enabled = true;
+    zero_cdc_min.global.content_defined_chunking.min_chunk_size = 0;
+    let mut bad_cdc_max = TableParquetOptions::default();
+    bad_cdc_max.global.content_defined_chunking.enabled = true;
+    bad_cdc_max.global.content_defined_chunking.min_chunk_size = 4096;
+    bad_cdc_max.global.content_defined_chunking.max_chunk_size = 4096;
+
+    for (options, expected_substr) in [
+        (zero_rg, "Cannot have a 0 max row group row count"),
+        (zero_col_idx, "Cannot have a 0 column index truncate length"),
+        (zero_stats, "Cannot have a 0 statistics truncate length"),
+        (
+            bad_fpp,
+            "fpp must be between 0.0 and 1.0 exclusive, got 1.5",
+        ),
+        (zero_cdc_min, "min_chunk_size must be positive"),
+        (
+            bad_cdc_max,
+            "max_chunk_size (4096) must be greater than min_chunk_size (4096)",
+        ),
+    ] {
+        let result = make_plan(options);
+        assert!(
+            matches!(
+                &result,
+                Err(DataFusionError::Configuration(msg)) if msg.contains(expected_substr)
+            ),
+            "{expected_substr}: {result:?}"
+        );
     }
+
+    // Disabled CDC and `data_page_row_count_limit = 0` are accepted cleanly.
+    let mut ok_options = TableParquetOptions::default();
+    ok_options.global.data_page_row_count_limit = 0;
+    ok_options.global.content_defined_chunking.enabled = false;
+    ok_options.global.content_defined_chunking.min_chunk_size = 0;
+    make_plan(ok_options)?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn test_write_plan_passes_file_limits() -> Result<()> {
     let schema = int_schema();
     let partitions = vec![vec![int_batch(&schema, 0..5)?]];
-    for (max_records_per_file, max_file_size, files) in [(0, 0, 1), (2, 0, 3), (0, 1, 1)] {
+    for (max_records_per_file, files) in [(0, 1), (2, 3)] {
         let (ctx, store) = memory_context()?;
         let writer = Arc::new(
             write_exec(&partitions, &schema, None, false)?
-                .with_file_limits(max_records_per_file, max_file_size),
+                .with_max_records_per_file(max_records_per_file),
         );
         // The limits are kept when the plan is rewritten.
         let input = Arc::clone(writer.input());
@@ -4049,8 +4242,8 @@ async fn test_write_plan_passes_file_limits() -> Result<()> {
         )?;
         let limits = writer
             .downcast_ref::<ParquetWriteExec>()
-            .map(|x| (x.max_records_per_file(), x.max_file_size()));
-        assert_eq!(limits, Some((max_records_per_file, max_file_size)));
+            .map(|x| x.max_records_per_file());
+        assert_eq!(limits, Some(max_records_per_file));
         collect(commit_exec(writer)?, ctx.task_ctx()).await?;
         // The table has the files and the `_SUCCESS` file.
         assert_eq!(list_files(store.as_ref()).await?.len(), files + 1);
@@ -5311,13 +5504,34 @@ async fn test_jobs_are_not_used_with_content_defined_chunking() -> Result<()> {
     Ok(())
 }
 
-/// The data type with a list in place of each list view, at any depth.
+/// The data type with a list in place of each list view, at any depth,
+/// and with dictionaries and run-end encodings unwrapped to their values.
 fn list_type(data_type: &DataType) -> DataType {
     let list = |field: &Arc<Field>| {
-        let data_type = list_type(field.data_type());
-        Arc::new(field.as_ref().clone().with_data_type(data_type))
+        let mut nullable = field.is_nullable();
+        let mut current = field.data_type();
+        loop {
+            match current {
+                DataType::Dictionary(_, v) => current = v,
+                DataType::RunEndEncoded(_, v) => {
+                    nullable |= v.is_nullable();
+                    current = v.data_type();
+                }
+                _ => break,
+            }
+        }
+        let data_type = list_type(current);
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(data_type)
+                .with_nullable(nullable),
+        )
     };
     match data_type {
+        DataType::RunEndEncoded(_, field) => list_type(field.data_type()),
+        DataType::Dictionary(_, value) => list_type(value),
         DataType::ListView(field) | DataType::List(field) => DataType::List(list(field)),
         DataType::LargeListView(field) | DataType::LargeList(field) => {
             DataType::LargeList(list(field))
@@ -5424,6 +5638,96 @@ async fn test_list_views_in_any_order_are_written_with_content_defined_chunking(
         // The rows arrive in several batches, with and without rows of their own order.
         let batches = vec![batch.slice(0, 40), batch.slice(40, 1), batch.slice(41, 59)];
         run_task(task, &schema, batches).await?;
+        let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
+        let (_, rows) = read_parquet(data)?;
+        assert_eq!(rows.num_rows(), batch.num_rows());
+        for (field, (expected, actual)) in schema
+            .fields()
+            .iter()
+            .zip(batch.columns().iter().zip(rows.columns()))
+        {
+            let data_type = list_type(field.data_type());
+            assert_eq!(
+                &cast(actual, &data_type)?,
+                &cast(expected, &data_type)?,
+                "{}, chunking {chunking}",
+                field.name()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_encoded_list_views_are_written_with_content_defined_chunking() -> Result<()> {
+    use datafusion::arrow::array::Int8Array;
+
+    let item = Arc::new(Field::new_list_field(DataType::Int64, true));
+    let base_lists: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>([
+        Some(vec![Some(10), Some(20)]),
+        Some(vec![Some(30)]),
+        None,
+    ]));
+    let list_view = cast(&base_lists, &DataType::ListView(Arc::clone(&item)))?;
+    let large_list_view = cast(&base_lists, &DataType::LargeListView(Arc::clone(&item)))?;
+
+    // Repeated and descending keys/runs expand via `take` to non-monotonic ListView offsets,
+    // which panics in `parquet` 60.2.0 `slice_for_chunk` unless expanded before `ordered`.
+    let dict_keys = Int8Array::from(vec![Some(1), Some(0), Some(1), None, Some(0), Some(2)]);
+    let dict_lv: ArrayRef = Arc::new(DictionaryArray::try_new(
+        dict_keys.clone(),
+        Arc::clone(&list_view),
+    )?);
+    let dict_llv: ArrayRef = Arc::new(DictionaryArray::try_new(
+        dict_keys,
+        Arc::clone(&large_list_view),
+    )?);
+
+    let run_ends = Int32Array::from(vec![2, 4, 6]);
+    let ree_lv: ArrayRef = Arc::new(RunArray::try_new(&run_ends, list_view.as_ref())?);
+    let ree_llv: ArrayRef = Arc::new(RunArray::try_new(&run_ends, large_list_view.as_ref())?);
+
+    // Non-nullable Struct child field wrapping a RunEndEncoded array whose values field is nullable
+    // (with logical nulls masked by the outer Struct null buffer).
+    let nested_struct: ArrayRef = Arc::new(StructArray::try_new(
+        vec![
+            Field::new("ree_lv", ree_lv.data_type().clone(), false),
+            Field::new("dict_lv", dict_lv.data_type().clone(), true),
+        ]
+        .into(),
+        vec![Arc::clone(&ree_lv), Arc::clone(&dict_lv)],
+        Some(NullBuffer::from(vec![true, true, true, true, false, false])),
+    )?);
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("dict_lv", dict_lv.data_type().clone(), true),
+        Field::new("dict_llv", dict_llv.data_type().clone(), true),
+        Field::new("ree_lv", ree_lv.data_type().clone(), false),
+        Field::new("ree_llv", ree_llv.data_type().clone(), false),
+        Field::new("nested", nested_struct.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![dict_lv, dict_llv, ree_lv, ree_llv, nested_struct],
+    )?;
+
+    let mut options = TableParquetOptions::default();
+    options.global.content_defined_chunking.enabled = true;
+    let reference = {
+        let (options, batch) = (options.clone(), batch.clone());
+        tokio::task::spawn_blocking(move || reference_file_of_batches(&options, &[batch])).await
+    };
+    assert!(
+        reference.is_err_and(|e| e.is_panic()),
+        "the Arrow writer writes encoded list views with repeated offsets"
+    );
+
+    for chunking in [true, false] {
+        options.global.content_defined_chunking.enabled = chunking;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = test_task(Arc::clone(&store), 0);
+        task.options = options.clone();
+        run_task(task, &schema, vec![batch.clone()]).await?;
         let data = read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?;
         let (_, rows) = read_parquet(data)?;
         assert_eq!(rows.num_rows(), batch.num_rows());
@@ -6855,6 +7159,36 @@ fn nested_type_cases() -> Result<Vec<DataType>> {
         types.push(ree(DataType::Int32, ree(DataType::Int32, t.clone())));
         types.push(t);
     }
+    // Map keys that are directly nullable or nullable through RunEndEncoded / Dictionary wrappers.
+    let nullable_key_map = |key: Field| {
+        DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(vec![key, Field::new("value", DataType::Int64, true)].into()),
+                false,
+            )),
+            false,
+        )
+    };
+    types.push(nullable_key_map(Field::new("key", DataType::Int32, true)));
+    types.push(nullable_key_map(Field::new(
+        "key",
+        ree(DataType::Int32, DataType::Int32),
+        false,
+    )));
+    types.push(nullable_key_map(Field::new(
+        "key",
+        dict(DataType::Int8, ree(DataType::Int32, DataType::Utf8)),
+        false,
+    )));
+    types.push(nullable_key_map(Field::new(
+        "key",
+        DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Int32, false)),
+        ),
+        false,
+    )));
     Ok(types)
 }
 

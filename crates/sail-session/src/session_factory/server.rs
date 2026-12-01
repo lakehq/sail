@@ -148,10 +148,7 @@ impl ServerSessionFactory {
             )))
             .with_extension(Arc::new(
                 ParquetWriteConfig::new(self.config.parquet.max_open_files_per_task)
-                    .with_file_limits(
-                        self.config.parquet.max_records_per_file,
-                        self.config.parquet.max_file_size,
-                    )
+                    .with_max_records_per_file(self.config.parquet.max_records_per_file)
                     .with_write_success_file(self.config.parquet.write_success_file)
                     // The tasks of one process share its threads and its memory, and
                     // a file is encoded in parallel, so one task writes as fast as many.

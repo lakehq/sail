@@ -10,7 +10,6 @@ use crate::extension::SessionExtension;
 pub struct ParquetWriteConfig {
     max_open_files_per_task: NonZeroUsize,
     max_records_per_file: i64,
-    max_file_size: u64,
     write_success_file: bool,
     single_writer_task: bool,
 }
@@ -20,7 +19,6 @@ impl ParquetWriteConfig {
         Self {
             max_open_files_per_task,
             max_records_per_file: 0,
-            max_file_size: 0,
             write_success_file: true,
             single_writer_task: false,
         }
@@ -50,10 +48,9 @@ impl ParquetWriteConfig {
         self.single_writer_task
     }
 
-    /// Sets the limits on the rows and the size in bytes of each file.
-    pub fn with_file_limits(mut self, max_records_per_file: i64, max_file_size: u64) -> Self {
+    /// Sets the limit on the rows of each file.
+    pub fn with_max_records_per_file(mut self, max_records_per_file: i64) -> Self {
         self.max_records_per_file = max_records_per_file;
-        self.max_file_size = max_file_size;
         self
     }
 
@@ -61,12 +58,6 @@ impl ParquetWriteConfig {
     /// There is no limit when the value is zero or negative.
     pub fn max_records_per_file(&self) -> i64 {
         self.max_records_per_file
-    }
-
-    /// The target maximum size in bytes of each file,
-    /// or `0` when there is no limit.
-    pub fn max_file_size(&self) -> u64 {
-        self.max_file_size
     }
 
     /// The maximum number of files that one write task keeps open

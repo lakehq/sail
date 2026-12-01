@@ -1095,7 +1095,6 @@ message ParquetWriteExecNode {
   uint64 max_open_files_per_task = 10;
   bytes schema = 11;
   uint64 max_records_per_file = 12;
-  uint64 max_file_size = 13;
 }
 
 message FileWriteCommitExecNode {

@@ -108,9 +108,13 @@ fn find_unsupported_type(data_type: &DataType) -> Option<&DataType> {
         | DataType::RunEndEncoded(_, field) => return find_unsupported_type(field.data_type()),
         DataType::Map(field, _) => match field.data_type() {
             DataType::Struct(fields) if fields.len() == 2 => {
-                return fields
-                    .iter()
-                    .find_map(|field| find_unsupported_type(field.data_type()));
+                if is_map_key_nullable(&fields[0]) {
+                    true
+                } else {
+                    return fields
+                        .iter()
+                        .find_map(|field| find_unsupported_type(field.data_type()));
+                }
             }
             _ => true,
         },
@@ -118,4 +122,19 @@ fn find_unsupported_type(data_type: &DataType) -> Option<&DataType> {
         _ => false,
     };
     unsupported.then_some(data_type)
+}
+
+fn is_map_key_nullable(key: &Field) -> bool {
+    let mut nullable = key.is_nullable();
+    let mut key_type = key.data_type();
+    loop {
+        match key_type {
+            DataType::Dictionary(_, value) => key_type = value,
+            DataType::RunEndEncoded(_, value) => {
+                nullable |= value.is_nullable();
+                key_type = value.data_type();
+            }
+            _ => return nullable,
+        }
+    }
 }
