@@ -206,7 +206,8 @@ pub enum WriterInputMode {
 ///      columns unpacked.
 ///    - Otherwise, `single_writer_task` -> [`WriterInputMode::SinglePartition`] (with
 ///      dictionary columns unpacked when `ordering` is present so `SortPreservingMergeExec`
-///      cannot overflow narrow dictionary keys).
+///      cannot overflow narrow dictionary keys), or [`WriterInputMode::QueryPartitions`]
+///      when a hidden multi-partition sort cannot be merge-sorted into one partition.
 ///    - Otherwise (plain cluster write) -> unchanged `input`.
 /// 2. `EnsureRequirements` enforces `SinglePartition` (via `CoalescePartitionsExec` or
 ///    `SortPreservingMergeExec`) and any `ordering`.

@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
-    FixedSizeBinaryArray, FixedSizeListArray, Float64Array, Int32Array, Int64Array, Int64Builder,
-    IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeListArray,
-    LargeListViewArray, ListArray, ListViewArray, MapArray, MapBuilder, NullArray, PrimitiveArray,
-    RecordBatch, RecordBatchOptions, RunArray, StringArray, StringBuilder, StringViewArray,
-    StructArray, UInt32Array, UnionArray, make_array, new_null_array,
+    FixedSizeBinaryArray, FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array,
+    Int64Builder, IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
+    LargeListArray, LargeListViewArray, ListArray, ListViewArray, MapArray, MapBuilder, NullArray,
+    PrimitiveArray, RecordBatch, RecordBatchOptions, RunArray, StringArray, StringBuilder,
+    StringViewArray, StructArray, UInt32Array, UnionArray, make_array, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{SortOptions, can_cast_types, cast, concat, concat_batches, take};
@@ -4242,6 +4242,17 @@ fn test_write_plan_validates_parquet_options_without_panicking() -> Result<()> {
     bad_cdc_max.global.content_defined_chunking.enabled = true;
     bad_cdc_max.global.content_defined_chunking.min_chunk_size = 4096;
     bad_cdc_max.global.content_defined_chunking.max_chunk_size = 4096;
+    let mut cdc_norm = TableParquetOptions::default();
+    cdc_norm.global.content_defined_chunking.enabled = true;
+    cdc_norm.global.content_defined_chunking.norm_level = 64;
+    let mut cdc_mask = TableParquetOptions::default();
+    cdc_mask.global.content_defined_chunking.enabled = true;
+    cdc_mask.global.content_defined_chunking.min_chunk_size = 1;
+    cdc_mask.global.content_defined_chunking.max_chunk_size = 2;
+    let mut cdc_i64 = TableParquetOptions::default();
+    cdc_i64.global.content_defined_chunking.enabled = true;
+    cdc_i64.global.content_defined_chunking.min_chunk_size = (u64::MAX - 1) as usize;
+    cdc_i64.global.content_defined_chunking.max_chunk_size = u64::MAX as usize;
 
     for (options, expected_substr) in [
         (zero_rg, "Cannot have a 0 max row group row count"),
@@ -4256,6 +4267,15 @@ fn test_write_plan_validates_parquet_options_without_panicking() -> Result<()> {
             bad_cdc_max,
             "max_chunk_size (4096) must be greater than min_chunk_size (4096)",
         ),
+        (
+            cdc_norm,
+            "The number of bits in the CDC mask must be between 1 and 63",
+        ),
+        (
+            cdc_mask,
+            "The number of bits in the CDC mask must be between 1 and 63, got 0",
+        ),
+        (cdc_i64, "min_chunk_size must be non-negative"),
     ] {
         let result = make_plan(options);
         assert!(
@@ -7977,4 +7997,249 @@ async fn test_admit_and_waiting_concurrent_stress_no_lost_wakeups() -> Result<()
     })
     .await
     .map_err(|e| DataFusionError::External(Box::new(e)))?
+}
+
+#[tokio::test]
+async fn test_partition_colliding_directory_values_keep_input_ordering() -> Result<()> {
+    async fn read_dir_values(store: &dyn ObjectStore) -> Result<Vec<(String, Vec<i64>)>> {
+        let mut by_file = Vec::new();
+        for (file, _) in list_files(store).await? {
+            let (_, data) = read_parquet(read_bytes(store, &file).await?)?;
+            let values = data.column(0).as_primitive::<Int64Type>().values().to_vec();
+            by_file.push((file, values));
+        }
+        Ok(by_file)
+    }
+    let v_order = |schema: &SchemaRef| {
+        LexOrdering::new([PhysicalSortExpr::new(
+            Arc::new(Column::new("v", 1)),
+            SortOptions::new(false, true),
+        )])
+        .filter(|_| schema.fields().len() == 2)
+    };
+    let file_name = |directory: &str, counter: usize| {
+        format!("table/p={directory}/part-00000-{WRITE_ID}.c{counter:03}.parquet")
+    };
+
+    // Non-clustered writes (`!clustered`): colliding raw values written to the same
+    // directory keep `[1, 2, 3, 4]` at both `max_open_files = 100` and `max_open_files = 1`.
+    let non_clustered_cases = vec![
+        (
+            Arc::new(StringArray::from(vec![
+                Some("other"),
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                None,
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                None,
+            ])) as ArrayRef,
+            vec![
+                (file_name("__HIVE_DEFAULT_PARTITION__", 0), vec![1, 2, 3, 4]),
+                (file_name("other", 0), vec![0]),
+            ],
+        ),
+        (
+            Arc::new(StringArray::from(vec![
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                None,
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                None,
+            ])),
+            vec![(file_name("__HIVE_DEFAULT_PARTITION__", 0), vec![1, 2, 3, 4])],
+        ),
+        (
+            Arc::new(Float32Array::from(vec![
+                Some(1.0_f32),
+                Some(f32::NAN),
+                Some(-f32::NAN),
+                Some(f32::NAN),
+                Some(-f32::NAN),
+            ])),
+            vec![
+                (file_name("1", 0), vec![0]),
+                (file_name("NaN", 0), vec![1, 2, 3, 4]),
+            ],
+        ),
+        (
+            Arc::new(Float64Array::from(vec![
+                Some(1.0_f64),
+                Some(f64::NAN),
+                Some(-f64::NAN),
+                Some(f64::NAN),
+                Some(-f64::NAN),
+            ])),
+            vec![
+                (file_name("1", 0), vec![0]),
+                (file_name("NaN", 0), vec![1, 2, 3, 4]),
+            ],
+        ),
+    ];
+
+    for (p_col, expected) in non_clustered_cases {
+        let n = p_col.len() as i64;
+        let start = if n == 4 { 1_i64 } else { 0_i64 };
+        let v_col: ArrayRef = Arc::new(Int64Array::from_iter_values(start..start + n));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", p_col.data_type().clone(), true),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![p_col, v_col])?;
+        for max_open_files in [100, 1] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let mut task = partition_task(Arc::clone(&store), 0, &["p"]);
+            task.max_open_files = max_open_files;
+            task.ordering = v_order(&schema);
+            run_task(task, &schema, vec![batch.clone()]).await?;
+            assert_eq!(
+                read_dir_values(store.as_ref()).await?,
+                expected,
+                "max_open_files={max_open_files}, schema={schema}"
+            );
+        }
+    }
+
+    // Clustered writes (`orderBy("p", "v")`): separate runs of `NULL`, `"a"`, and
+    // `"__HIVE_DEFAULT_PARTITION__"` write separate sorted files `.c000`, `.c001`, `.c002`
+    // whether `NULL` sorts first (adjacent to `"__HIVE_DEFAULT_PARTITION__"`) or last.
+    let clustered_schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    for (nulls_first, p_vals, v_vals, expected) in [
+        (
+            true,
+            vec![
+                None,
+                None,
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                Some("a"),
+            ],
+            vec![10_i64, 20, 5, 15, 1],
+            vec![
+                (file_name("__HIVE_DEFAULT_PARTITION__", 0), vec![10, 20]),
+                (file_name("__HIVE_DEFAULT_PARTITION__", 1), vec![5, 15]),
+                (file_name("a", 2), vec![1]),
+            ],
+        ),
+        (
+            false,
+            vec![
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                Some("a"),
+                None,
+                None,
+            ],
+            vec![5_i64, 15, 1, 10, 20],
+            vec![
+                (file_name("__HIVE_DEFAULT_PARTITION__", 0), vec![5, 15]),
+                (file_name("__HIVE_DEFAULT_PARTITION__", 2), vec![10, 20]),
+                (file_name("a", 1), vec![1]),
+            ],
+        ),
+    ] {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&clustered_schema),
+            vec![
+                Arc::new(StringArray::from(p_vals)),
+                Arc::new(Int64Array::from(v_vals)),
+            ],
+        )?;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = partition_task(Arc::clone(&store), 0, &["p"]);
+        task.ordering = LexOrdering::new([
+            PhysicalSortExpr::new(
+                Arc::new(Column::new("p", 0)),
+                SortOptions::new(false, nulls_first),
+            ),
+            PhysicalSortExpr::new(
+                Arc::new(Column::new("v", 1)),
+                SortOptions::new(false, nulls_first),
+            ),
+        ]);
+        run_task(task, &clustered_schema, vec![batch]).await?;
+        assert_eq!(
+            read_dir_values(store.as_ref()).await?,
+            expected,
+            "nulls_first={nulls_first}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_partition_finite_pool_releases_open_files_before_overflow_merge() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int32, false),
+        Field::new("payload", DataType::Binary, false),
+    ]));
+    let make_payload = |seed: u64, len: usize| -> Vec<u8> {
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xff) as u8
+            })
+            .collect()
+    };
+    let make_batch = |keys: Vec<i32>, row_bytes: usize, seed_base: u64| -> Result<RecordBatch> {
+        let payloads: Vec<Vec<u8>> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, _)| make_payload(seed_base + i as u64, row_bytes))
+            .collect();
+        let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        Ok(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(keys)),
+                Arc::new(BinaryArray::from_vec(refs)),
+            ],
+        )?)
+    };
+
+    // 1. Open 4 slots (`p = 0..4`) with tiny rows.
+    let open_init = make_batch(vec![0, 1, 2, 3], 16, 1)?;
+    // 2. Feed two batches of overflow keys (`p = 4..12`) so `SortExec` spills multiple
+    //    runs to temporary files while the pool still has free headroom.
+    let overflow_keys_1: Vec<i32> = (0..128).map(|i| 4 + (i % 8)).collect();
+    let overflow_keys_2: Vec<i32> = (0..128).map(|i| 4 + ((i + 3) % 8)).collect();
+    let overflow_1 = make_batch(overflow_keys_1, 1024, 1_000)?;
+    let overflow_2 = make_batch(overflow_keys_2, 1024, 2_000)?;
+    // 3. Fill the 4 open files' staging buffers to ~1.8 MiB inside a 2 MiB GreedyMemoryPool
+    //    (leaving < 512 KiB free, so `ExternalSorterMerge`'s 512 KiB reservation succeeds
+    //    only when `PartitionedWriter::close` releases the closed open files first).
+    let heavy_open_keys: Vec<i32> = (0..1800).map(|i| i % 4).collect();
+    let heavy_open = make_batch(heavy_open_keys, 1024, 10_000)?;
+
+    let limit = 2 * 1024 * 1024;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()?;
+    let config = SessionConfig::new()
+        .with_batch_size(64)
+        .with_sort_spill_reservation_bytes(512 * 1024)
+        .with_sort_in_place_threshold_bytes(0);
+    let context = TaskContext::default()
+        .with_session_config(config)
+        .with_runtime(Arc::clone(&runtime));
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task = partition_task(Arc::clone(&store), 0, &["p"]);
+    task.max_open_files = 4;
+    task.options.global.compression = Some(DFParquetCompression::Uncompressed);
+    task.context = Arc::new(context);
+
+    let (files, _) = run_task_and_metrics(
+        task,
+        &schema,
+        vec![open_init, overflow_1, overflow_2, heavy_open],
+        &pool,
+    )
+    .await?;
+    assert_eq!(files.len(), 12);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
 }

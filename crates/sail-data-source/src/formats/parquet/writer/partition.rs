@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -9,9 +9,9 @@ use datafusion::arrow::array::{RecordBatch, Scalar, UInt32Array, new_empty_array
 use datafusion::arrow::compute::kernels::cmp::not_distinct;
 use datafusion::arrow::compute::take_record_batch;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::arrow::row::{RowConverter, SortField};
+use datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion::common::runtime::SpawnedTask;
-use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
@@ -42,6 +42,9 @@ type PartitionKey = Vec<String>;
 /// The rows of a batch that have the same values of the partition columns.
 pub(super) struct KeyRows {
     key: PartitionKey,
+    /// The encoded values of the partition columns when separate runs with the
+    /// same directory name are kept apart.
+    raw_key: Option<OwnedRow>,
     /// The indices of the rows, or nothing when these are all rows of the batch.
     rows: Option<UInt32Array>,
 }
@@ -107,35 +110,68 @@ impl PartitionRouter {
         &self.file_schema
     }
 
-    /// Returns the rows of a non-empty batch for each distinct value of the partition columns.
-    ///
-    /// Values that differ and that have the same name in the directories
-    /// are returned separately with the same key.
-    pub(super) fn split(&mut self, batch: &RecordBatch) -> Result<Vec<KeyRows>> {
-        let keys = batch.project(&self.column_indices)?;
-        let one_key = |router: &Self| {
-            let key = router.keys(&keys.slice(0, 1))?.pop();
-            let key = key.ok_or_else(|| internal_datafusion_err!("missing partition key"))?;
-            Ok(vec![KeyRows { key, rows: None }])
-        };
-        if has_one_key(&keys) {
-            return one_key(self);
-        }
-        let converter = match &mut self.converter {
-            Some(converter) => converter,
+    fn converter(&mut self, keys: &RecordBatch) -> Result<&RowConverter> {
+        match &mut self.converter {
+            Some(converter) => Ok(converter),
             converter @ None => {
                 let fields = keys
                     .columns()
                     .iter()
                     .map(|column| SortField::new(column.data_type().clone()))
                     .collect();
-                converter.insert(RowConverter::new(fields)?)
+                Ok(converter.insert(RowConverter::new(fields)?))
             }
-        };
-        let rows = converter.convert_columns(keys.columns())?;
+        }
+    }
+
+    /// Returns the rows of a non-empty batch for each distinct value of the partition columns.
+    ///
+    /// When `merge_same_keys` is true, distinct raw values that format to the same
+    /// directory name are merged in input row order so rows written to the same
+    /// directory keep the sort order of the input. When `merge_same_keys` is false,
+    /// separate contiguous runs are returned separately with their raw key so each
+    /// run is written to its own file.
+    pub(super) fn split(
+        &mut self,
+        batch: &RecordBatch,
+        merge_same_keys: bool,
+    ) -> Result<Vec<KeyRows>> {
+        let keys = batch.project(&self.column_indices)?;
+        if has_one_key(&keys) {
+            let one = keys.slice(0, 1);
+            let raw_key = if merge_same_keys {
+                None
+            } else {
+                Some(
+                    self.converter(&one)?
+                        .convert_columns(one.columns())?
+                        .row(0)
+                        .owned(),
+                )
+            };
+            let key = self
+                .keys(&one)?
+                .pop()
+                .ok_or_else(|| internal_datafusion_err!("missing partition key"))?;
+            return Ok(vec![KeyRows {
+                key,
+                raw_key,
+                rows: None,
+            }]);
+        }
+        let rows = self.converter(&keys)?.convert_columns(keys.columns())?;
         let first = rows.row(0);
         if rows.iter().all(|row| row == first) {
-            return one_key(self);
+            let raw_key = (!merge_same_keys).then(|| first.owned());
+            let key = self
+                .keys(&keys.slice(0, 1))?
+                .pop()
+                .ok_or_else(|| internal_datafusion_err!("missing partition key"))?;
+            return Ok(vec![KeyRows {
+                key,
+                raw_key,
+                rows: None,
+            }]);
         }
         let mut indices: Vec<Vec<u32>> = vec![];
         let mut groups = HashMap::new();
@@ -153,13 +189,60 @@ impl PartitionRouter {
             .iter()
             .map(|indices| indices.first().copied())
             .collect();
-        let keys = self.keys(&take_record_batch(&keys, &first_rows)?)?;
-        Ok(keys
+        let formatted = self.keys(&take_record_batch(&keys, &first_rows)?)?;
+        if merge_same_keys && has_duplicate_keys(&formatted) {
+            let mut positions: HashMap<PartitionKey, usize> =
+                HashMap::with_capacity(formatted.len());
+            let mut merged: Vec<(PartitionKey, Vec<u32>, bool)> =
+                Vec::with_capacity(formatted.len());
+            for (key, group_indices) in formatted.into_iter().zip(indices) {
+                if let Some(&pos) = positions.get(&key) {
+                    if let Some((_, existing, collided)) = merged.get_mut(pos) {
+                        existing.extend(group_indices);
+                        *collided = true;
+                    }
+                } else {
+                    positions.insert(key.clone(), merged.len());
+                    merged.push((key, group_indices, false));
+                }
+            }
+            if merged.len() == 1
+                && let Some((key, _, _)) = merged.pop()
+            {
+                return Ok(vec![KeyRows {
+                    key,
+                    raw_key: None,
+                    rows: None,
+                }]);
+            }
+            return Ok(merged
+                .into_iter()
+                .map(|(key, mut group_indices, collided)| {
+                    if collided {
+                        group_indices.sort_unstable();
+                    }
+                    KeyRows {
+                        key,
+                        raw_key: None,
+                        rows: Some(UInt32Array::from(group_indices)),
+                    }
+                })
+                .collect());
+        }
+        Ok(formatted
             .into_iter()
             .zip(indices)
-            .map(|(key, indices)| KeyRows {
-                key,
-                rows: Some(UInt32Array::from(indices)),
+            .map(|(key, group_indices)| {
+                let raw_key = if merge_same_keys {
+                    None
+                } else {
+                    group_indices.first().map(|&i| rows.row(i as usize).owned())
+                };
+                KeyRows {
+                    key,
+                    raw_key,
+                    rows: Some(UInt32Array::from(group_indices)),
+                }
             })
             .collect())
     }
@@ -231,6 +314,18 @@ fn has_one_key(keys: &RecordBatch) -> bool {
         let first = Scalar::new(column.slice(0, 1));
         not_distinct(column, &first).is_ok_and(|same| same.true_count() == column.len())
     })
+}
+
+/// Returns whether two or more groups formatted to the same directory key.
+fn has_duplicate_keys(keys: &[PartitionKey]) -> bool {
+    if keys.len() <= 8 {
+        return keys
+            .iter()
+            .enumerate()
+            .any(|(i, key)| keys[..i].contains(key));
+    }
+    let mut seen = HashSet::with_capacity(keys.len());
+    keys.iter().any(|key| !seen.insert(key.as_slice()))
 }
 
 /// The capacity of the channels through which the rows of the overflow
@@ -437,6 +532,8 @@ pub(super) struct PartitionedWriter {
     context: Arc<TaskContext>,
     rows_sorted: Count,
     open: HashMap<PartitionKey, DirectoryWriter>,
+    /// The encoded partition values of the open directory when `clustered` is set.
+    clustered_key: Option<OwnedRow>,
     /// The number of files that the task has written for an input in which the rows
     /// of each partition key are next to each other. The files of such an input are
     /// numbered across the directories, so that the files of a directory have
@@ -471,6 +568,7 @@ impl PartitionedWriter {
             context,
             rows_sorted,
             open: HashMap::new(),
+            clustered_key: None,
             clustered_files: 0,
             closing: VecDeque::new(),
             overflow: None,
@@ -480,28 +578,32 @@ impl PartitionedWriter {
     pub(super) async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
         let (parts, data) = {
             let _timer = factory.elapsed_compute().timer();
-            (self.router.split(batch)?, self.router.file_columns(batch)?)
+            (
+                self.router.split(batch, !self.clustered)?,
+                self.router.file_columns(batch)?,
+            )
         };
-        for part in parts {
-            if !self.open.contains_key(&part.key) {
-                if self.clustered {
-                    // The rows of the open directory have ended,
-                    // and the directory of these rows is opened next.
+        for mut part in parts {
+            if self.clustered {
+                if self.clustered_key.as_ref() != part.raw_key.as_ref() {
+                    // The rows of the open run have ended,
+                    // and the directory of the next run is opened next.
                     self.close_open(factory, 1).await?;
-                } else if self.open.len() >= self.max_open_files {
-                    let rows = part.take(batch)?;
-                    self.rows_sorted.add(rows.num_rows());
-                    let overflow = match &mut self.overflow {
-                        Some(overflow) => overflow,
-                        overflow @ None => overflow.insert(Overflow::try_new(
-                            &batch.schema(),
-                            self.ordering.as_ref(),
-                            &self.context,
-                        )?),
-                    };
-                    overflow.add(part.key, rows).await?;
-                    continue;
+                    self.clustered_key = part.raw_key.take();
                 }
+            } else if !self.open.contains_key(&part.key) && self.open.len() >= self.max_open_files {
+                let rows = part.take(batch)?;
+                self.rows_sorted.add(rows.num_rows());
+                let overflow = match &mut self.overflow {
+                    Some(overflow) => overflow,
+                    overflow @ None => overflow.insert(Overflow::try_new(
+                        &batch.schema(),
+                        self.ordering.as_ref(),
+                        &self.context,
+                    )?),
+                };
+                overflow.add(part.key, rows).await?;
+                continue;
             }
             let rows = part.take(&data)?;
             self.directory(part.key).write(factory, &rows).await?;
@@ -613,6 +715,12 @@ impl PartitionedWriter {
         let Some(mut overflow) = self.overflow.take() else {
             return self.wait_for_closing(0).await;
         };
+        if matches!(pool.memory_limit(), MemoryLimit::Finite(_)) {
+            self.wait_for_closing(0).await?;
+            let size = self.memory_size();
+            factory.resources().record_memory(size);
+            reservation.resize(size);
+        }
         // The rows of a partition key are next to each other, so one directory is open at a time.
         let mut current: Option<(u32, DirectoryWriter)> = None;
         while let Some(batch) = overflow.next().await? {

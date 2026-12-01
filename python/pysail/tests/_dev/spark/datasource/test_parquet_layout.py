@@ -619,3 +619,122 @@ def test_parquet_write_file_metadata(spark, tmp_path):
     assert metadata.created_by.startswith("sail version")
     assert b"ARROW:schema" in metadata.metadata
     assert metadata.row_group(0).column(0).compression == "ZSTD"
+
+
+def test_parquet_write_preserves_hidden_sort_order(spark, tmp_path):
+    rows = 5000
+    df = spark.range(0, rows, 1, 4).selectExpr("id", "(id * 7919) % 20011 AS v")
+
+    def sort_key(i):
+        return (i * 7919) % 20011
+
+    drop_path = tmp_path / "swp_drop"
+    df.sortWithinPartitions("v").select("id").write.parquet(str(drop_path))
+    drop_files = data_files(drop_path)
+    assert len(drop_files) == 4
+    total = 0
+    for file in drop_files:
+        keys = [sort_key(x) for x in pq.read_table(drop_path / file).column("id").to_pylist()]
+        assert keys == sorted(keys), file
+        total += len(keys)
+    assert total == rows
+
+    expr_path = tmp_path / "swp_expr"
+    df.sortWithinPartitions("v").selectExpr("id", "v + 1 AS v2").write.parquet(str(expr_path))
+    expr_files = data_files(expr_path)
+    assert len(expr_files) == 4
+    total = 0
+    for file in expr_files:
+        vals = pq.read_table(expr_path / file).column("v2").to_pylist()
+        assert vals == sorted(vals), file
+        total += len(vals)
+    assert total == rows
+
+    small = spark.range(0, 5, 1, 1).selectExpr("id AS k", "id * 10 AS w")
+    df_k = spark.range(0, rows, 1, 4).selectExpr("id", "id % 5 AS k", "(id * 7919) % 20011 AS v")
+    bcast_path = tmp_path / "bcast_swp_drop"
+    df_k.join(F.broadcast(small), "k").sortWithinPartitions("v").select("id").write.parquet(str(bcast_path))
+    bcast_files = data_files(bcast_path)
+    assert len(bcast_files) == 4
+    total = 0
+    for file in bcast_files:
+        keys = [sort_key(x) for x in pq.read_table(bcast_path / file).column("id").to_pylist()]
+        assert keys == sorted(keys), file
+        total += len(keys)
+    assert total == rows
+
+    global_path = tmp_path / "orderby_drop"
+    df.orderBy("v").select("id").write.parquet(str(global_path))
+    global_files = data_files(global_path)
+    if not _CLUSTER and not is_jvm_spark():
+        assert len(global_files) == 1
+    global_keys = []
+    for file in global_files:
+        global_keys.extend(sort_key(x) for x in pq.read_table(global_path / file).column("id").to_pylist())
+    assert len(global_keys) == rows
+    assert global_keys == sorted(global_keys)
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Sail option maxOpenFilesPerTask")
+def test_parquet_partitioned_write_colliding_directory_values_keep_sort(spark, tmp_path):
+    cases = [
+        (
+            "string",
+            "SELECT p, v FROM VALUES "
+            "('other', 0), "
+            "('__HIVE_DEFAULT_PARTITION__', 1), "
+            "(CAST(NULL AS STRING), 2), "
+            "('__HIVE_DEFAULT_PARTITION__', 3), "
+            "(CAST(NULL AS STRING), 4) AS t(p, v)",
+            "p=__HIVE_DEFAULT_PARTITION__",
+        ),
+        (
+            "float",
+            "SELECT p, v FROM VALUES "
+            "(CAST(1.0 AS FLOAT), 0), "
+            "(CAST('NaN' AS FLOAT), 1), "
+            "(-CAST('NaN' AS FLOAT), 2), "
+            "(CAST('NaN' AS FLOAT), 3), "
+            "(-CAST('NaN' AS FLOAT), 4) AS t(p, v)",
+            "p=NaN",
+        ),
+        (
+            "double",
+            "SELECT p, v FROM VALUES "
+            "(CAST(1.0 AS DOUBLE), 0), "
+            "(CAST('NaN' AS DOUBLE), 1), "
+            "(-CAST('NaN' AS DOUBLE), 2), "
+            "(CAST('NaN' AS DOUBLE), 3), "
+            "(-CAST('NaN' AS DOUBLE), 4) AS t(p, v)",
+            "p=NaN",
+        ),
+    ]
+    for case_name, sql_query, subdir in cases:
+        base_df = spark.sql(sql_query)
+        for layout_name, ordered_df in [
+            ("orderby", base_df.orderBy("v")),
+            ("swp", base_df.repartition(1).sortWithinPartitions("v")),
+        ]:
+            for mof in [100, 1]:
+                out = tmp_path / f"{case_name}_{layout_name}_mof{mof}"
+                ordered_df.write.option("maxOpenFilesPerTask", mof).partitionBy("p").parquet(str(out))
+                pfiles = sorted((out / subdir).glob("*.parquet"))
+                v_per_file = [pq.ParquetFile(f).read(columns=["v"]).column("v").to_pylist() for f in pfiles]
+                assert v_per_file == [[1, 2, 3, 4]], (case_name, layout_name, mof, v_per_file)
+
+    clustered_path = tmp_path / "clustered"
+    spark.sql(
+        "SELECT p, v FROM VALUES "
+        "(CAST(NULL AS STRING), 10), "
+        "(CAST(NULL AS STRING), 20), "
+        "('a', 1), "
+        "('__HIVE_DEFAULT_PARTITION__', 5), "
+        "('__HIVE_DEFAULT_PARTITION__', 15) AS t(p, v)"
+    ).orderBy("p", "v").write.partitionBy("p").parquet(str(clustered_path))
+    files = data_files(clustered_path)
+    assert len(files) == 3, files
+    counters = sorted(_PART_FILE_RE.match(f.name).group("counter") for f in files)
+    assert counters == ["000", "001", "002"]
+    for file in files:
+        vals = pq.ParquetFile(clustered_path / file).read(columns=["v"]).column("v").to_pylist()
+        assert vals == sorted(vals), (file, vals)

@@ -8,14 +8,16 @@ use datafusion::config::ConfigOptions;
 use datafusion::physical_expr::{Distribution, OrderingRequirements, Partitioning};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, replace_children_if_necessary,
 };
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
-use sail_physical_plan::writer_input::{WriterInputExec, WriterInputMode};
+use sail_physical_plan::writer_input::{WriterInputExec, WriterInputMode, query_partition_child};
 
 /// Resolves [`WriterInputExec`] nodes after join selection and filter pushdown,
 /// and immediately before `EnsureRequirements`.
@@ -26,7 +28,7 @@ impl PhysicalOptimizerRule for ResolveWriterInputs {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|plan| {
             let Some(writer_input) = plan.downcast_ref::<WriterInputExec>() else {
@@ -51,7 +53,11 @@ impl PhysicalOptimizerRule for ResolveWriterInputs {
                         Arc::new(WriterInputExec::query_partitions(input, None))
                     }
                     WriterInputMode::SinglePartition { .. } => {
-                        Arc::new(WriterInputExec::single_partition_ordered(input, None))
+                        if stays_single_partition(&input, config.execution.target_partitions) {
+                            Arc::new(WriterInputExec::single_partition_ordered(input, None))
+                        } else {
+                            Arc::new(WriterInputExec::query_partitions(input, None))
+                        }
                     }
                     WriterInputMode::Unresolved { .. } => resolved,
                 };
@@ -151,4 +157,75 @@ fn preserve_hidden_sort(plan: Arc<dyn ExecutionPlan>) -> Result<(Arc<dyn Executi
         }
     }
     Ok((plan, false))
+}
+
+/// Returns whether `plan` is guaranteed to have at most one output partition
+/// after `EnsureRequirements` and `KeepPartitionSensitiveInputs` strip
+/// optimizer-added round-robin repartitions.
+///
+/// When a sort's ordering is hidden from `output_ordering()` by a column-dropping
+/// or computed projection, cross-partition merge-sorting is no longer possible,
+/// and `CoalescePartitionsExec` across multiple sorted partitions would interleave
+/// batches and lose per-file sort order.
+fn stays_single_partition(plan: &Arc<dyn ExecutionPlan>, target_partitions: usize) -> bool {
+    if plan.output_partitioning().partition_count() > 1 {
+        return false;
+    }
+    if target_partitions <= 1 {
+        return true;
+    }
+    let mut plan = plan;
+    loop {
+        if plan.output_partitioning().partition_count() > 1 {
+            return false;
+        }
+        if let Some(req) = plan.downcast_ref::<OutputRequirementExec>() {
+            if matches!(
+                req.input_distribution_requirements()
+                    .into_per_child()
+                    .first(),
+                Some(Distribution::SinglePartition)
+            ) {
+                return true;
+            }
+            let Some(child) = req.children().into_iter().next() else {
+                return true;
+            };
+            plan = child;
+            continue;
+        }
+        if plan.is::<SortPreservingMergeExec>() || plan.is::<CoalescePartitionsExec>() {
+            return true;
+        }
+        if let Some(sort) = plan.downcast_ref::<SortExec>()
+            && !sort.preserve_partitioning()
+        {
+            return true;
+        }
+        if let Some(union) = plan.downcast_ref::<UnionExec>() {
+            return union.inputs().len() <= 1
+                && union
+                    .inputs()
+                    .iter()
+                    .all(|c| stays_single_partition(c, target_partitions));
+        }
+        if let Some(idx) = query_partition_child(plan)
+            && let Some(child) = plan.children().into_iter().nth(idx)
+        {
+            plan = child;
+            continue;
+        }
+        if plan.children().is_empty() {
+            return true;
+        }
+        return plan
+            .input_distribution_requirements()
+            .into_per_child()
+            .iter()
+            .all(|d| matches!(d, Distribution::SinglePartition))
+            && !plan
+                .benefits_from_input_partitioning()
+                .into_iter()
+                .any(|b| b);
+    }
 }

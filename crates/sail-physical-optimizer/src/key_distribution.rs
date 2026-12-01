@@ -79,6 +79,7 @@ mod tests {
     use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
     use datafusion::physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
     use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
     use datafusion::physical_plan::union::UnionExec;
     use datafusion_physical_expr::{Partitioning, PhysicalExpr};
     use sail_physical_plan::barrier::BarrierExec;
@@ -495,6 +496,115 @@ mod tests {
             rep(4)?,
         ));
         assert_eq!(query_partitions(barrier)?, 4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_hidden_sort_preserves_partitions_or_single_merged_writer_in_local_mode() -> Result<()> {
+        let ord = LexOrdering::new([PhysicalSortExpr::new_default(column("o", 1))])
+            .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+        let drop_sort_key = |input: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(ProjectionExec::try_new(
+                vec![ProjectionExpr {
+                    expr: column("p", 0),
+                    alias: "p".to_string(),
+                }],
+                input,
+            )?))
+        };
+        let optimize_sink = |input: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+            assert!(input.output_ordering().is_none());
+            let writer_node: Arc<dyn ExecutionPlan> = Arc::new(WriterInputExec::unresolved(
+                input,
+                vec![],
+                TARGET_PARTITIONS,
+                true,
+                None,
+            ));
+            let mut plan: Arc<dyn ExecutionPlan> = Arc::new(TestSinkExec::new(writer_node));
+            let mut config = ConfigOptions::default();
+            config.execution.target_partitions = TARGET_PARTITIONS;
+            for rule in get_physical_optimizers(PhysicalOptimizerOptions::default()) {
+                plan = rule.optimize(plan, &config)?;
+            }
+            Ok(plan)
+        };
+
+        // 4-partition sortWithinPartitions followed by a column-dropping or computed
+        // projection keeps the 4 sorted partitions instead of coalescing unsorted.
+        let swp_4: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord.clone(), source(4)?).with_preserve_partitioning(true));
+        for hidden in [
+            drop_sort_key(Arc::clone(&swp_4))?,
+            projection(Arc::clone(&swp_4))?,
+        ] {
+            let plan = optimize_sink(hidden)?;
+            let text = displayable(plan.as_ref()).indent(true).to_string();
+            assert_eq!(plan.output_partitioning().partition_count(), 4, "{text}");
+            assert_eq!(text.matches("SortExec").count(), 1, "{text}");
+            assert!(!text.contains("CoalescePartitionsExec"), "{text}");
+            assert!(!text.contains("RoundRobinBatch"), "{text}");
+        }
+
+        // Broadcast join -> sortWithinPartitions -> drop sort key keeps 4 sorted partitions.
+        let large = source_with_rows(4, 50_000)?;
+        let small = source_with_rows(1, 5)?;
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            large,
+            small,
+            vec![(column("p", 0), column("p", 0))],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let join_ord = LexOrdering::new([PhysicalSortExpr::new_default(column("o", 1))])
+            .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+        let join_swp: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(join_ord, join).with_preserve_partitioning(true));
+        let join_plan = optimize_sink(drop_sort_key(join_swp)?)?;
+        let join_text = displayable(join_plan.as_ref()).indent(true).to_string();
+        assert_eq!(
+            join_plan.output_partitioning().partition_count(),
+            4,
+            "{join_text}"
+        );
+        assert_eq!(join_text.matches("SortExec").count(), 1, "{join_text}");
+        assert!(!join_text.contains("CoalescePartitionsExec"), "{join_text}");
+        assert!(!join_text.contains("RoundRobinBatch"), "{join_text}");
+
+        // Global orderBy (both SortExec(preserve_partitioning=false) and SortPreservingMergeExec)
+        // followed by a column-dropping projection still writes 1 globally sorted partition.
+        let global_sort: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(ord.clone(), source(4)?));
+        let spm_sort: Arc<dyn ExecutionPlan> =
+            Arc::new(SortPreservingMergeExec::new(ord.clone(), swp_4));
+        for global in [drop_sort_key(global_sort)?, drop_sort_key(spm_sort)?] {
+            let plan = optimize_sink(global)?;
+            let text = displayable(plan.as_ref()).indent(true).to_string();
+            assert_eq!(plan.output_partitioning().partition_count(), 1, "{text}");
+            assert_eq!(text.matches("SortPreservingMergeExec").count(), 1, "{text}");
+            assert!(!text.contains("CoalescePartitionsExec"), "{text}");
+            assert!(!text.contains("RoundRobinBatch"), "{text}");
+        }
+
+        // 1-partition source -> partitioned aggregate -> sortWithinPartitions -> drop sort key:
+        // EnsureRequirements expands the aggregate to TARGET_PARTITIONS, and the sorted
+        // partitions must not be coalesced unsorted.
+        let agg_swp: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(ord, aggregate(source(1)?, &["p", "o"])?)
+                .with_preserve_partitioning(true),
+        );
+        let agg_plan = optimize_sink(drop_sort_key(agg_swp)?)?;
+        let agg_text = displayable(agg_plan.as_ref()).indent(true).to_string();
+        assert_eq!(
+            agg_plan.output_partitioning().partition_count(),
+            TARGET_PARTITIONS,
+            "{agg_text}"
+        );
+        assert!(!agg_text.contains("CoalescePartitionsExec"), "{agg_text}");
 
         Ok(())
     }

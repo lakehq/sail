@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::parquet::arrow::AsyncArrowWriter;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::parquet::arrow::arrow_writer::ArrowWriterOptions;
+use datafusion::parquet::arrow::{ArrowWriter, AsyncArrowWriter};
 use datafusion::parquet::file::properties::{
     DEFAULT_WRITE_BATCH_SIZE, WriterProperties, WriterPropertiesBuilder,
 };
@@ -121,7 +121,18 @@ pub(super) fn build_writer_properties_builder(
     };
     options.global.data_page_row_count_limit = page_rows;
     options.global.write_batch_size = page_rows.min(DEFAULT_WRITE_BATCH_SIZE);
-    WriterPropertiesBuilder::try_from(&options)
+    let builder = WriterPropertiesBuilder::try_from(&options)?;
+    if options.global.content_defined_chunking.enabled
+        && let Some(cdc) = builder.clone().build().content_defined_chunking().cloned()
+    {
+        let probe_schema = Arc::new(Schema::new(vec![Field::new("_", DataType::Int32, true)]));
+        let probe_props = WriterProperties::builder()
+            .set_content_defined_chunking(Some(cdc))
+            .build();
+        ArrowWriter::try_new(Vec::new(), probe_schema, Some(probe_props))
+            .map_err(|e| DataFusionError::Configuration(e.to_string()))?;
+    }
+    Ok(builder)
 }
 
 /// A Parquet file that is being written to an object store.
