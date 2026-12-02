@@ -3,12 +3,12 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{BooleanArray, StringArray};
+use datafusion::arrow::array::{AsArray, BooleanArray, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::kernels::boolean::{is_null, or};
 use datafusion::arrow::compute::kernels::concat_elements::concat_elements_dyn;
 use datafusion::arrow::compute::kernels::nullif::nullif;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type, Float64Type};
 use datafusion::functions::string::concat::ConcatFunc;
 use datafusion_common::utils::list_ndims;
 use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
@@ -18,6 +18,7 @@ use datafusion_expr::{
     TypeSignature, Volatility,
 };
 use datafusion_functions_nested::concat::ArrayConcat;
+use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::utils::items::ItemTaker;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -246,7 +247,7 @@ fn cast_columnar_values(
         .into_iter()
         .map(|value| {
             let is_timestamp = matches!(value.data_type(), DataType::Timestamp(_, _));
-            match value {
+            match spark_format_float(value) {
                 ColumnarValue::Scalar(scalar) => {
                     let casted = scalar.cast_to(target_type)?;
                     if is_timestamp {
@@ -270,6 +271,41 @@ fn cast_columnar_values(
             }
         })
         .collect()
+}
+
+/// Turns a float or double argument into a string the way Spark does, with Java's
+/// `Double.toString` / `Float.toString` (`1.0E7`, `1.0E-4`, `Infinity`). This is the
+/// format Sail already uses for `show()`, where Arrow's cast would give `10000000.0`,
+/// `0.0001` and `inf`. Other values are returned unchanged.
+fn spark_format_float(value: ColumnarValue) -> ColumnarValue {
+    match value {
+        ColumnarValue::Scalar(ScalarValue::Float32(value)) => {
+            ColumnarValue::Scalar(ScalarValue::Utf8(value.map(spark_f32_to_string)))
+        }
+        ColumnarValue::Scalar(ScalarValue::Float64(value)) => {
+            ColumnarValue::Scalar(ScalarValue::Utf8(value.map(spark_f64_to_string)))
+        }
+        ColumnarValue::Array(array) => match array.data_type() {
+            DataType::Float32 => {
+                let strings: StringArray = array
+                    .as_primitive::<Float32Type>()
+                    .iter()
+                    .map(|value| value.map(spark_f32_to_string))
+                    .collect();
+                ColumnarValue::Array(Arc::new(strings))
+            }
+            DataType::Float64 => {
+                let strings: StringArray = array
+                    .as_primitive::<Float64Type>()
+                    .iter()
+                    .map(|value| value.map(spark_f64_to_string))
+                    .collect();
+                ColumnarValue::Array(Arc::new(strings))
+            }
+            _ => ColumnarValue::Array(array),
+        },
+        other => other,
+    }
 }
 
 /// Arrow formats timestamps as ISO 8601 (e.g. "2024-01-15T12:00:00Z" or
