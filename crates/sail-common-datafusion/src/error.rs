@@ -60,6 +60,19 @@ impl fmt::Display for CommitStateUnknownError {
 #[error("commit requires replanning: {0}")]
 pub struct CommitRequiresReplanningError(pub String);
 
+/// Extracts the message string slice from a caught panic payload if it is a `&str` or `String`.
+pub fn panic_payload_str(panic: &(dyn std::any::Any + Send)) -> Option<&str> {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+}
+
+/// Returns the message of a caught panic payload, or `"unknown panic"` for non-string payloads.
+pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic_payload_str(panic).unwrap_or("unknown panic")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PythonErrorCause {
     pub summary: String,
@@ -369,5 +382,18 @@ mod tests {
             matches!(&cause, CommonErrorCause::CommitStateUnknown(message) if message == expected)
         );
         assert!(!cause.is_retryable());
+    }
+
+    #[test]
+    fn extracts_panic_messages() {
+        let literal: Box<dyn std::any::Any + Send> = Box::new("literal panic");
+        let owned: Box<dyn std::any::Any + Send> = Box::new("owned panic".to_string());
+        let non_str: Box<dyn std::any::Any + Send> = Box::new(42);
+        assert_eq!(panic_payload_str(literal.as_ref()), Some("literal panic"));
+        assert_eq!(panic_message(literal.as_ref()), "literal panic");
+        assert_eq!(panic_payload_str(owned.as_ref()), Some("owned panic"));
+        assert_eq!(panic_message(owned.as_ref()), "owned panic");
+        assert_eq!(panic_payload_str(non_str.as_ref()), None);
+        assert_eq!(panic_message(non_str.as_ref()), "unknown panic");
     }
 }

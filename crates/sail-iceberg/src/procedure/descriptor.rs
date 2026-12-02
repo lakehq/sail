@@ -117,6 +117,27 @@ impl IcebergProcedureType {
         let timestamp = LakeProcedureDataType::TimestampMicros;
         let string_map = LakeProcedureDataType::StringMap;
         let (parameters, output, access) = match self {
+            Self::ComputeTableStats => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("snapshot_id", long),
+                    LakeProcedureParameter::optional("columns", LakeProcedureDataType::StringArray),
+                ],
+                vec![LakeProcedureField::new("statistics_file", string, true)],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::ComputePartitionStats => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("snapshot_id", long),
+                ],
+                vec![LakeProcedureField::new(
+                    "partition_statistics_file",
+                    string,
+                    true,
+                )],
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::Migrate | Self::Snapshot => {
                 let migrate = self == Self::Migrate;
                 let mut params = if migrate {
@@ -161,6 +182,21 @@ impl IcebergProcedureType {
                     LakeProcedureAccess::MetadataCommit,
                 )
             }
+            Self::RegisterTable => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("metadata_file", string),
+                ],
+                [
+                    "current_snapshot_id",
+                    "total_records_count",
+                    "total_data_files_count",
+                ]
+                .into_iter()
+                .map(|name| LakeProcedureField::new(name, long, true))
+                .collect(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::AddFiles => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -197,6 +233,21 @@ impl IcebergProcedureType {
                 snapshot_change_output(false),
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::CherrypickSnapshot | Self::PublishChanges => {
+                let selector = if self == Self::CherrypickSnapshot {
+                    LakeProcedureParameter::required("snapshot_id", long)
+                } else {
+                    LakeProcedureParameter::required("wap_id", string)
+                };
+                (
+                    vec![LakeProcedureParameter::required("table", string), selector],
+                    vec![
+                        LakeProcedureField::new("source_snapshot_id", long, false),
+                        LakeProcedureField::new("current_snapshot_id", long, false),
+                    ],
+                    LakeProcedureAccess::MetadataCommit,
+                )
+            }
             Self::RollbackToTimestamp => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -268,6 +319,39 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::RemoveOrphanFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("older_than", timestamp),
+                    LakeProcedureParameter::optional("location", string),
+                    LakeProcedureParameter::optional("dry_run", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional(
+                        "max_concurrent_deletes",
+                        LakeProcedureDataType::Int32,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "file_list_view",
+                        LakeProcedureDataType::RelationName,
+                    ),
+                    LakeProcedureParameter::optional("equal_schemes", string_map),
+                    LakeProcedureParameter::optional("equal_authorities", string_map),
+                    LakeProcedureParameter::optional("prefix_mismatch_mode", string),
+                    LakeProcedureParameter::optional(
+                        "prefix_listing",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "stream_results",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                ],
+                vec![LakeProcedureField::new(
+                    "orphan_file_location",
+                    string,
+                    false,
+                )],
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::ExpireSnapshots => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -323,7 +407,7 @@ impl IcebergProcedureType {
             parameters,
             output,
             access,
-            target: if matches!(self, Self::Migrate | Self::Snapshot) {
+            target: if matches!(self, Self::Migrate | Self::Snapshot | Self::RegisterTable) {
                 LakeProcedureTarget::Catalog
             } else {
                 LakeProcedureTarget::table("table")

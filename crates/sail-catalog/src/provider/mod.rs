@@ -26,6 +26,12 @@ use crate::lakehouse::{
 pub type TablePublication =
     std::pin::Pin<Box<dyn std::future::Future<Output = CatalogResult<()>> + Send + 'static>>;
 
+/// The current snapshot reported by the catalog that registered the table.
+pub struct RegisteredIcebergSnapshot {
+    pub id: i64,
+    pub summary: std::collections::HashMap<String, String>,
+}
+
 /// A trait that defines the interface for a catalog.
 /// A catalog contains *databases*, where each database has a multi-level name
 /// that represents a *namespace*.
@@ -77,6 +83,18 @@ pub trait CatalogProvider: Send + Sync {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus>;
+
+    /// Register a metadata file on the catalog server and return its current snapshot summary.
+    async fn register_iceberg_table(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        Err(CatalogError::UnsupportedCapability(
+            "server-side Iceberg table registration".into(),
+        ))
+    }
 
     /// Stage an Iceberg replacement without changing visible catalog or storage state.
     async fn stage_table_replacement(

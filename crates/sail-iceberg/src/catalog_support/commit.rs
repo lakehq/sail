@@ -19,6 +19,7 @@ use crate::lake_source::{
 };
 use crate::spec::catalog::TableUpdate;
 use crate::spec::{TableMetadata, TableRequirement};
+use crate::table::metadata_loader::metadata_file_version_from_path;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) enum CatalogCommitOutcome {
@@ -156,7 +157,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         }
     }
 
-    pub(crate) async fn load_expiration_table(
+    pub(crate) async fn load_gc_table(
         context: &C,
         catalog_table: &[String],
     ) -> Result<sail_catalog::lakehouse::LakehouseResolvedTable> {
@@ -184,7 +185,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         };
         if !supported || resolved.execution.format != LakehouseFormat::Iceberg {
             return plan_err!(
-                "expire_snapshots supports only filesystem-authoritative tables and Iceberg REST catalogs; pointer-authoritative registrations (including Glue and HMS) are unsupported"
+                "Iceberg garbage collection supports only filesystem-authoritative tables and Iceberg REST catalogs; pointer-authoritative registrations (including Glue and HMS) are unsupported"
             );
         }
         Ok(resolved)
@@ -279,6 +280,66 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }
 
+    /// Records a filesystem-authoritative commit in the catalog entry of the table.
+    ///
+    /// The versioned metadata file is the commit, and the catalog entry only mirrors its
+    /// location, so the swap expects the location the entry records now. The write chose its
+    /// version from a listing of the metadata directory made after it read the planned location,
+    /// so an entry that still records the planned location never records a newer commit and is
+    /// replaced, whatever it records. An entry that moved while the write ran to a newer metadata
+    /// file in the metadata directory of this commit is left unchanged, so the entry never moves
+    /// back from a newer commit. An entry that moved to a location outside that directory, or to
+    /// no location, no longer describes the written table, so it is a conflict.
+    pub(crate) async fn publish_filesystem_metadata_location(
+        &self,
+        planned_metadata_location: Option<&str>,
+        new_metadata_location: &str,
+        max_attempts: usize,
+    ) -> Result<()> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let manager = self.context.extension::<CatalogManager>()?;
+            let status = manager
+                .get_table(self.catalog_table)
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let properties = match status.kind {
+                TableKind::Table { properties, .. } => properties,
+                _ => vec![],
+            };
+            let recorded = metadata_location_from_properties(&properties);
+            if recorded.as_deref() == Some(new_metadata_location) {
+                return Ok(());
+            }
+            if recorded.as_deref() != planned_metadata_location {
+                let Some(recorded) = recorded.as_deref().filter(|recorded| {
+                    metadata_directory(recorded) == metadata_directory(new_metadata_location)
+                }) else {
+                    return Err(DataFusionError::External(Box::new(CatalogError::Conflict(
+                        format!(
+                            "the catalog entry records metadata location {} instead of a metadata file of the written table",
+                            recorded.as_deref().unwrap_or("<none>")
+                        ),
+                    ))));
+                };
+                if metadata_file_version_from_path(recorded)
+                    .zip(metadata_file_version_from_path(new_metadata_location))
+                    .is_some_and(|(recorded, new)| recorded > new)
+                {
+                    return Ok(());
+                }
+            }
+            match self
+                .update_metadata_location(&properties, recorded.as_deref(), new_metadata_location)
+                .await
+            {
+                Err(error) if is_catalog_conflict(&error) && attempt < max_attempts => continue,
+                result => return result,
+            }
+        }
+    }
+
     pub(crate) async fn update_metadata_location_with_alter(
         &self,
         existing_properties: &[(String, String)],
@@ -316,6 +377,17 @@ fn metadata_location_update_options(
         ));
     }
     AlterTableOptions::SetTableProperties { properties }
+}
+
+fn metadata_directory(metadata_location: &str) -> Option<&str> {
+    metadata_location
+        .rsplit_once('/')
+        .map(|(directory, _)| directory)
+}
+
+pub(crate) fn is_catalog_conflict(error: &DataFusionError) -> bool {
+    matches!(error, DataFusionError::External(error)
+        if matches!(error.downcast_ref::<CatalogError>(), Some(CatalogError::Conflict(_))))
 }
 
 pub(crate) fn catalog_table_info_from_status(status: &TableStatus) -> CatalogTableInfo {

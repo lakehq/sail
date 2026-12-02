@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
+use datafusion::execution::TaskContext;
 use sail_common::actor::ActorHandle;
 use sail_common::utils::retry::RetryStrategy;
 
@@ -38,8 +41,9 @@ pub enum TaskRunnerPlacement {
         sequence: u64,
         driver: DriverClientSet,
         worker: ActorHandle<WorkerActor>,
-        peers: PeerTracker,
+        peers: Box<PeerTracker>,
         retry_strategy: RetryStrategy,
+        context: Arc<TaskContext>,
     },
 }
 

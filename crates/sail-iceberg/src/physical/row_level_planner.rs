@@ -47,6 +47,7 @@ pub(crate) async fn plan_iceberg_row_level_write(
             metadata_location,
         )
         .await?;
+        let table_url = table.table_url().clone();
         return plan_metadata_delete(session, node, &table, &table_url)
             .await?
             .ok_or_else(|| {
@@ -88,6 +89,7 @@ async fn plan_iceberg_merge_on_read(
         metadata_location_for_load,
     )
     .await?;
+    let table_url = table.table_url().clone();
     ensure_current_row_level_mode(&table, node)?;
     if node.command() == RowLevelCommand::Delete
         && let Some(plan) = plan_metadata_delete(session, node, &table, &table_url).await?
@@ -149,6 +151,7 @@ async fn plan_iceberg_copy_on_write(
         metadata_location,
     )
     .await?;
+    let table_url = table.table_url().clone();
     ensure_current_row_level_mode(&table, node)?;
     let [input] = physical_inputs else {
         return plan_err!("Iceberg copy-on-write requires exactly one write-plan input");

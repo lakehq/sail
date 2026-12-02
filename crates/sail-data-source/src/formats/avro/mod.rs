@@ -6,12 +6,14 @@ use sail_common_datafusion::datasource::OptionLayer;
 
 use crate::listing::source::{FormatFactory, ListingDataSource};
 
-// Some of the code in the `read` and `write` modules is adapted from the DataFusion `AvroFormat` implementation.
+// Some of the Avro implementation is adapted from DataFusion's `AvroFormat` and `AvroSource`.
 
 mod read;
+mod source;
 mod write;
 
 pub use read::AvroReadFormat;
+pub use source::AvroSource;
 pub use write::AvroWriteFormat;
 
 pub type AvroDataSource = ListingDataSource<AvroFormatFactory>;
@@ -28,7 +30,7 @@ impl FormatFactory for AvroFormatFactory {
     }
 
     fn read(_ctx: &dyn Session, _options: Vec<OptionLayer>) -> Result<Self::Read> {
-        Ok(AvroReadFormat)
+        Ok(AvroReadFormat::default())
     }
 
     fn write(_ctx: &dyn Session, _options: Vec<OptionLayer>) -> Result<Self::Write> {

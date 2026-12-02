@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -120,6 +121,43 @@ impl JobRunner for LocalJobRunner {
     }
 }
 
+/// Applies the settings that cluster execution requires, on the driver that plans for the
+/// cluster and on workers.
+///
+/// Each task of a stage decodes its own copy of the plan, so the partitions of a stage cannot
+/// share state within a process. DataFusion's coordinated nested loop join fallback and its
+/// hash join dynamic filter both assume that every partition of the plan reports to
+/// process-local state, so both are disabled. Task-local TopK and aggregate dynamic filters
+/// remain enabled.
+pub fn apply_cluster_constraints(options: &mut ConfigOptions) {
+    options.execution.enable_nlj_coordinated_fallback = false;
+    options.optimizer.enable_join_dynamic_filter_pushdown = false;
+}
+
+/// Reapplies [`apply_cluster_constraints`] to a job's driver task context when a session
+/// command (such as `SET datafusion.optimizer.enable_dynamic_filter_pushdown = true`) has
+/// re-enabled an option that cluster execution must keep disabled.
+pub(crate) fn constrain_job_context(context: Arc<TaskContext>) -> Arc<TaskContext> {
+    let options = context.session_config().options();
+    if !options.execution.enable_nlj_coordinated_fallback
+        && !options.optimizer.enable_join_dynamic_filter_pushdown
+    {
+        return context;
+    }
+    let mut config = context.session_config().clone();
+    apply_cluster_constraints(config.options_mut());
+    Arc::new(TaskContext::new(
+        context.task_id(),
+        context.session_id(),
+        config,
+        context.scalar_functions().clone(),
+        context.higher_order_functions().clone(),
+        context.aggregate_functions().clone(),
+        context.window_functions().clone(),
+        context.runtime_env(),
+    ))
+}
+
 pub struct ClusterJobRunner {
     driver: DriverHandle,
     shuffle_backend: ShuffleBackendKind,
@@ -160,17 +198,17 @@ impl JobRunner for ClusterJobRunner {
             "execution plan\n{}",
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
-        let graph = JobGraph::try_new(
+        let context = ctx.task_ctx();
+        let job = PlannedJob::try_new(
             plan,
             JobGraphOptions {
                 shuffle_backend: self.shuffle_backend.clone(),
             },
+            &context,
         )
-        .map_err(|error| internal_datafusion_err!("{error}"))?;
-        log::debug!("job graph\n{graph}");
-        let job = PlannedJob::try_from(graph)
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let stream = execute_job(&self.driver, job, ctx.task_ctx()).await?;
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        log::debug!("job graph\n{}", job.graph);
+        let stream = execute_job(&self.driver, job, context).await?;
         Ok(QueryCancellation::cancel_stream_on_shutdown(ctx, stream))
     }
 
@@ -209,7 +247,6 @@ mod tests {
     use datafusion::physical_expr::PhysicalSortExpr;
     use datafusion::physical_expr::expressions::col;
     use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-    use futures::StreamExt;
     use sail_physical_plan::range_repartition::RangeSample;
     use sail_physical_plan::range_sample::RangePartitionSampleExec;
 

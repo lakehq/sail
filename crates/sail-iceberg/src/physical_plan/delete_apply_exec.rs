@@ -2,12 +2,10 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::ops::Range;
 use std::sync::Arc;
 
 use async_stream::try_stream;
 use async_trait::async_trait;
-use bytes::Bytes;
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StructArray, make_array};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::filter_record_batch;
@@ -30,21 +28,18 @@ use datafusion::physical_plan::{
 };
 use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Result};
-use futures::future::BoxFuture;
 use futures::stream::TryStreamExt;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowReaderOptions, RowSelection, RowSelector};
-use parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder};
-use parquet::errors::{ParquetError, Result as ParquetResult};
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::schema::types::SchemaDescriptor;
 use roaring::RoaringTreemap;
 use sail_common_datafusion::input_file::{
     InputFileMetadata, project_input_file_metadata_stream,
     projection_references_input_file_metadata,
 };
+use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use url::Url;
 
 use crate::io::StoreContext;
@@ -167,60 +162,6 @@ fn select_live_parquet_rows(
     Ok(Some(Arc::new(
         scan.clone().with_data_source(Arc::new(config)),
     )))
-}
-
-#[derive(Clone)]
-struct ObjectStoreParquetReader {
-    store: Arc<dyn ObjectStore>,
-    path: ObjectPath,
-    size: u64,
-}
-
-impl ObjectStoreParquetReader {
-    fn new(store: Arc<dyn ObjectStore>, path: ObjectPath, size: u64) -> Self {
-        Self { store, path, size }
-    }
-}
-
-impl AsyncFileReader for ObjectStoreParquetReader {
-    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
-        Box::pin(async move {
-            self.store
-                .get_range(&self.path, range)
-                .await
-                .map_err(parquet_object_store_error)
-        })
-    }
-
-    fn get_byte_ranges(
-        &mut self,
-        ranges: Vec<Range<u64>>,
-    ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
-        Box::pin(async move {
-            self.store
-                .get_ranges(&self.path, &ranges)
-                .await
-                .map_err(parquet_object_store_error)
-        })
-    }
-
-    fn get_metadata<'a>(
-        &'a mut self,
-        options: Option<&'a ArrowReaderOptions>,
-    ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
-        let size = self.size;
-        Box::pin(async move {
-            let metadata = ParquetMetaDataReader::new()
-                .with_arrow_reader_options(options)
-                .load_and_finish(self, size)
-                .await?;
-            Ok(Arc::new(metadata))
-        })
-    }
-}
-
-fn parquet_object_store_error(error: object_store::Error) -> ParquetError {
-    ParquetError::External(Box::new(error))
 }
 
 #[derive(Debug, Clone)]
@@ -521,9 +462,20 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
                 .get_store(&parsed_table_url)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             let store_ctx = StoreContext::new(base_store, &parsed_table_url)?;
+            let metadata_size_hint = context
+                .session_config()
+                .options()
+                .execution
+                .parquet
+                .metadata_size_hint;
 
-            let mut deleted_positions =
-                load_deleted_positions(&store_ctx, &positional_deletes, &data_file_path).await?;
+            let mut deleted_positions = load_deleted_positions(
+                &store_ctx,
+                &positional_deletes,
+                &data_file_path,
+                metadata_size_hint,
+            )
+            .await?;
 
             // Materialize selections at the execution site, after worker decoding.
             let input = if !deleted_positions.is_empty() {
@@ -542,7 +494,13 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
             // Equality field IDs may differ between delete files, so each file is
             // loaded and matched independently.
             let loaded_equality_deletes =
-                load_equality_deletes(&store_ctx, &equality_deletes, &iceberg_schema).await?;
+                load_equality_deletes(
+                    &store_ctx,
+                    &equality_deletes,
+                    &iceberg_schema,
+                    metadata_size_hint,
+                )
+                .await?;
 
             let mut row_offset: u64 = 0;
             let mut stream = input.execute(0, Arc::clone(&context))?;
@@ -588,6 +546,7 @@ pub(crate) async fn load_deleted_positions(
     store_ctx: &StoreContext,
     delete_files: &[PositionDeleteFile],
     data_file_path: &str,
+    metadata_size_hint: Option<usize>,
 ) -> Result<RoaringTreemap> {
     if delete_files.is_empty() {
         return Ok(RoaringTreemap::new());
@@ -624,7 +583,8 @@ pub(crate) async fn load_deleted_positions(
             }
         };
         let (store, path) = store_ctx.resolve(file_path)?;
-        let delete_batches = read_parquet_all(store.clone(), &path, file_size).await?;
+        let delete_batches =
+            read_parquet_all(store.clone(), &path, file_size, metadata_size_hint).await?;
         for batch in delete_batches {
             let file_paths = batch
                 .column_by_name(POS_DELETE_FILE_PATH_COL)
@@ -748,6 +708,7 @@ async fn load_equality_deletes(
     store_ctx: &StoreContext,
     delete_files: &[EqualityDeleteFile],
     iceberg_schema: &IcebergSchema,
+    metadata_size_hint: Option<usize>,
 ) -> Result<Vec<LoadedEqualityDelete>> {
     if delete_files.is_empty() {
         return Ok(Vec::new());
@@ -782,6 +743,7 @@ async fn load_equality_deletes(
             delete_file.size,
             &key_fields,
             &delete_file.path,
+            metadata_size_hint,
         )
         .await?;
         let mut deleted_rows = HashSet::new();
@@ -929,8 +891,9 @@ async fn read_equality_delete_keys(
     size: u64,
     key_fields: &[EqualityKeyField],
     display_path: &str,
+    metadata_size_hint: Option<usize>,
 ) -> Result<Vec<Vec<ArrayRef>>> {
-    let reader = ObjectStoreParquetReader::new(store, path.clone(), size);
+    let reader = ObjectStoreParquetReader::new(store, path.clone(), size, metadata_size_hint);
     let builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -966,8 +929,9 @@ async fn read_parquet_all(
     store: Arc<dyn object_store::ObjectStore>,
     path: &ObjectPath,
     size: u64,
+    metadata_size_hint: Option<usize>,
 ) -> Result<Vec<RecordBatch>> {
-    let reader = ObjectStoreParquetReader::new(store, path.clone(), size);
+    let reader = ObjectStoreParquetReader::new(store, path.clone(), size, metadata_size_hint);
     let builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -1028,11 +992,13 @@ fn compute_delete_mask(
 mod tests {
     #![expect(clippy::unwrap_used)]
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use datafusion::arrow::row::{RowConverter, SortField};
     use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::physical_plan::FileScanConfigBuilder;
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::physical_plan::collect;
@@ -1040,12 +1006,15 @@ mod tests {
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion_common::Statistics;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
-    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use parquet::file::properties::WriterProperties;
     use parquet::schema::parser::parse_message_type;
 
     use super::*;
+    use crate::io::test_store::TestStore;
+    use crate::spec::{NestedField, PrimitiveType, Type};
 
     #[tokio::test]
     async fn unsupported_delete_formats_are_rejected_before_file_io() -> Result<()> {
@@ -1061,7 +1030,7 @@ mod tests {
                 size: 123,
                 file_format,
             }];
-            let error = load_deleted_positions(&store_ctx, &positions, "data.parquet")
+            let error = load_deleted_positions(&store_ctx, &positions, "data.parquet", None)
                 .await
                 .unwrap_err();
             assert!(
@@ -1073,7 +1042,7 @@ mod tests {
                 file_format,
                 equality_ids: vec![1],
             }];
-            let error = load_equality_deletes(&store_ctx, &equality, &schema)
+            let error = load_equality_deletes(&store_ctx, &equality, &schema, None)
                 .await
                 .err()
                 .unwrap();
@@ -1105,6 +1074,134 @@ mod tests {
         );
         let fragmented = RoaringTreemap::from_iter((0..20_000).step_by(2));
         assert!(live_row_selection(&fragmented, 20_000).is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_files_use_the_session_metadata_size_hint() -> Result<()> {
+        let pos_delete_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(POS_DELETE_FILE_PATH_COL, DataType::Utf8, false),
+            Field::new(POS_DELETE_POS_COL, DataType::Int64, false),
+        ]));
+        let data_file_path = "memory://iceberg/table/data.parquet";
+        let pos_deletes = RecordBatch::try_new(
+            pos_delete_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![data_file_path; 2])),
+                Arc::new(Int64Array::from(vec![1, 3])),
+            ],
+        )?;
+        let mut pos_writer = ArrowWriter::try_new(Vec::new(), pos_delete_schema, None)?;
+        pos_writer.write(&pos_deletes)?;
+        let pos_bytes = pos_writer.into_inner()?;
+        let pos_size = pos_bytes.len() as u64;
+
+        let eq_delete_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false)
+                .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]),
+        ]));
+        let eq_deletes = RecordBatch::try_new(
+            eq_delete_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![0, 4]))],
+        )?;
+        let mut eq_writer = ArrowWriter::try_new(Vec::new(), eq_delete_schema, None)?;
+        eq_writer.write(&eq_deletes)?;
+        let eq_bytes = eq_writer.into_inner()?;
+        let eq_size = eq_bytes.len() as u64;
+
+        let table_url = Url::parse("memory://iceberg/table/").unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values(0..5))],
+        )?;
+        let iceberg_schema = IcebergSchema::builder()
+            .with_fields([Arc::new(NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Long),
+            ))])
+            .build()
+            .unwrap();
+
+        // Both position-delete and equality-delete Parquet files must honor the session hint:
+        // a hint covering the whole file reads it in one request, while a smaller hint reads
+        // the footer first.
+        for (bytes, size, positional, equality, expected_ids) in [
+            (
+                &pos_bytes,
+                pos_size,
+                vec![PositionDeleteFile::File {
+                    path: "memory://iceberg/table/deletes.parquet".to_string(),
+                    size: pos_size,
+                    file_format: DataFileFormat::Parquet,
+                }],
+                vec![],
+                vec![0, 2, 4],
+            ),
+            (
+                &eq_bytes,
+                eq_size,
+                vec![],
+                vec![EqualityDeleteFile {
+                    path: "memory://iceberg/table/deletes.parquet".to_string(),
+                    size: eq_size,
+                    file_format: DataFileFormat::Parquet,
+                    equality_ids: vec![1],
+                }],
+                vec![1, 2, 3],
+            ),
+        ] {
+            for hint in [size as usize, 16] {
+                let store = Arc::new(TestStore::new(Arc::new(InMemory::new())));
+                store
+                    .put(
+                        &ObjectPath::from("table/deletes.parquet"),
+                        bytes.clone().into(),
+                    )
+                    .await?;
+                let mut config = SessionConfig::new();
+                config.options_mut().execution.parquet.metadata_size_hint = Some(hint);
+                let ctx = SessionContext::new_with_config(config);
+                ctx.register_object_store(&table_url, store.clone());
+
+                let input =
+                    MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], schema.clone(), None)?;
+                let apply = Arc::new(IcebergDeleteApplyExec::new(
+                    input,
+                    data_file_path.to_string(),
+                    positional.clone(),
+                    equality.clone(),
+                    table_url.to_string(),
+                    iceberg_schema.clone(),
+                ));
+                let batches = collect(apply, ctx.task_ctx()).await?;
+                let ids = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(ids, expected_ids);
+                let largest_read = store.largest_read.load(Ordering::Relaxed);
+                if hint == size as usize {
+                    assert_eq!(largest_read, hint);
+                } else {
+                    assert!(largest_read < size as usize, "largest read {largest_read}");
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn scan_vector(

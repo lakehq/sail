@@ -36,26 +36,35 @@ impl ExtensionOptions for SparkSessionTimeZone {
     }
 }
 
+/// Insert the Spark session time zone extension without modifying `execution.time_zone`.
+pub fn insert_spark_session_time_zone(options: &mut ConfigOptions, time_zone: impl Into<String>) {
+    options
+        .extensions
+        .insert(SparkSessionTimeZone(time_zone.into()));
+}
+
 /// Keep the original Spark time zone alongside the label used by Arrow and DataFusion.
 pub fn set_spark_session_time_zone(options: &mut ConfigOptions, time_zone: &str) -> Result<()> {
     options.execution.time_zone = Some(arrow_timezone_label(time_zone).parse()?);
-    options
-        .extensions
-        .insert(SparkSessionTimeZone(time_zone.to_owned()));
+    insert_spark_session_time_zone(options, time_zone);
     Ok(())
 }
 
-/// Read the session time zone with full Spark offset precision when available.
-pub fn session_time_zone(options: &ConfigOptions) -> Option<&str> {
+/// Read the Spark session time zone extension when set.
+pub fn spark_session_time_zone(options: &ConfigOptions) -> Option<&str> {
     options
         .extensions
         .get::<SparkSessionTimeZone>()
         .map(|zone| zone.0.as_str())
-        .or_else(|| {
-            options
-                .execution
-                .time_zone
-                .as_ref()
-                .map(|zone| zone.as_str())
-        })
+}
+
+/// Read the session time zone with full Spark offset precision when available.
+pub fn session_time_zone(options: &ConfigOptions) -> Option<&str> {
+    spark_session_time_zone(options).or_else(|| {
+        options
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|zone| zone.as_str())
+    })
 }

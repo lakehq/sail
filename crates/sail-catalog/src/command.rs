@@ -61,6 +61,9 @@ pub enum CatalogCommand {
     SetCurrentDatabase {
         database: Vec<String>,
     },
+    SetCurrentNamespace {
+        name: Vec<String>,
+    },
     CreateDatabase {
         database: Vec<String>,
         options: CreateDatabaseOptions,
@@ -212,6 +215,7 @@ impl CatalogCommand {
             CatalogCommand::ListCatalogs { .. } => "ListCatalogs",
             CatalogCommand::CurrentDatabase => "CurrentDatabase",
             CatalogCommand::SetCurrentDatabase { .. } => "SetCurrentDatabase",
+            CatalogCommand::SetCurrentNamespace { .. } => "SetCurrentNamespace",
             CatalogCommand::CreateDatabase { .. } => "CreateDatabase",
             CatalogCommand::DatabaseExists { .. } => "DatabaseExists",
             CatalogCommand::GetDatabase { .. } => "GetDatabase",
@@ -276,6 +280,7 @@ impl CatalogCommand {
             }
             CatalogCommand::SetCurrentCatalog { .. }
             | CatalogCommand::SetCurrentDatabase { .. }
+            | CatalogCommand::SetCurrentNamespace { .. }
             | CatalogCommand::RegisterFunction { .. }
             | CatalogCommand::RegisterTableFunction { .. } => display.empty().schema()?,
             CatalogCommand::CurrentCatalog | CatalogCommand::CurrentDatabase => {
@@ -339,6 +344,10 @@ impl CatalogCommand {
             }
             CatalogCommand::SetCurrentDatabase { database } => {
                 manager.set_default_database(database).await?;
+                display.empty().to_record_batch(vec![])?
+            }
+            CatalogCommand::SetCurrentNamespace { name } => {
+                manager.set_current_namespace(name).await?;
                 display.empty().to_record_batch(vec![])?
             }
             CatalogCommand::CreateDatabase { database, options } => {
@@ -1114,28 +1123,7 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
             options.columns = schema
                 .fields()
                 .iter()
-                .map(|field| {
-                    let features =
-                        sail_common_datafusion::column_features::ColumnFeatures::from_field(field);
-                    crate::provider::CreateTableColumnOptions {
-                        metadata: field
-                            .metadata()
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect(),
-                        name: field.name().clone(),
-                        data_type: field.data_type().clone(),
-                        nullable: field.is_nullable(),
-                        comment: field
-                            .metadata()
-                            .get("comment")
-                            .or_else(|| field.metadata().get("doc"))
-                            .cloned(),
-                        default: features.current_default(),
-                        generated_always_as: features.generation_expression(),
-                        identity: features.identity(),
-                    }
-                })
+                .map(|field| crate::provider::CreateTableColumnOptions::from(field.as_ref()))
                 .collect();
         }
         if let Some(partition_by) = metadata.partition_by {

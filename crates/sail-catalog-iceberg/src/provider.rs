@@ -16,7 +16,7 @@ use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
     DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace, PartitionTransform,
-    StageTableOptions,
+    RegisteredIcebergSnapshot, StageTableOptions,
 };
 use sail_catalog::utils::{get_property, quote_name_if_needed, quote_namespace_if_needed};
 use sail_common::utils::http::SAIL_USER_AGENT;
@@ -574,6 +574,41 @@ impl IcebergRestCatalogProvider {
             ));
         }
         Ok(())
+    }
+
+    async fn register_metadata_file(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<crate::r#gen::LoadTableResult> {
+        let config = self.resolved_catalog_config().await?;
+        let prefix = config.prefix().map(ToOwned::to_owned);
+        let namespace = config.namespace_string(database)?;
+        let request = crate::r#gen::RegisterTableRequest {
+            name: table.to_owned(),
+            metadata_location: metadata_file.to_owned(),
+            overwrite: Some(false),
+        };
+        self.with_auth_retry(|client| {
+            let prefix = prefix.clone();
+            let namespace = namespace.clone();
+            let request = request.clone();
+            async move { client.register_table(prefix, namespace, request).await }
+        })
+        .await?
+        .map(|response| response.inner)
+        .map_err(|error| {
+            if error.status() == Some(reqwest::StatusCode::CONFLICT) {
+                CatalogError::AlreadyExists(CatalogObject::Table, table.to_owned())
+            } else if Self::commit_state_is_unknown(&error) {
+                CatalogError::CommitStateUnknown(
+                    format!("Failed to confirm Iceberg table registration: {error}").into(),
+                )
+            } else {
+                CatalogError::External(format!("Failed to register Iceberg table: {error}"))
+            }
+        })
     }
 
     /// Converts an Iceberg REST API table load result into a catalog `TableStatus`.
@@ -1418,6 +1453,40 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         drop_namespace().await
     }
 
+    async fn register_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        let result = self
+            .register_metadata_file(database, table, metadata_file)
+            .await?;
+        let metadata = result.metadata;
+        let current_snapshot_id = metadata
+            .refs
+            .as_ref()
+            .and_then(|refs| refs.0.get("main"))
+            .map(|reference| reference.snapshot_id)
+            .or(metadata.current_snapshot_id)
+            .filter(|id| *id != -1);
+        let Some(id) = current_snapshot_id else {
+            return Ok(None);
+        };
+        let snapshot = metadata
+            .snapshots
+            .into_iter()
+            .flatten()
+            .find(|snapshot| snapshot.snapshot_id == id)
+            .ok_or_else(|| {
+                CatalogError::RemoteProtocol(format!("Missing registered Iceberg snapshot {id}"))
+            })?;
+        Ok(Some(RegisteredIcebergSnapshot {
+            id,
+            summary: snapshot.summary.additional_properties,
+        }))
+    }
+
     async fn create_table(
         &self,
         database: &Namespace,
@@ -1445,8 +1514,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             )));
         }
 
-        let catalog_config = self.resolved_catalog_config().await?;
-
         if mode.ignore_if_exists()
             && let Ok(existing) = self.get_table(database, table).await
         {
@@ -1466,27 +1533,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     .map(|(key, value)| (key.as_str(), value.as_str())),
             )
         {
-            let request = crate::r#gen::RegisterTableRequest {
-                name: table.to_string(),
-                metadata_location: metadata_location.to_string(),
-                overwrite: Some(false),
-            };
-            let prefix = catalog_config.prefix().map(ToOwned::to_owned);
-            let namespace = catalog_config.namespace_string(database)?;
             let result = self
-                .with_auth_retry(|client| {
-                    let prefix = prefix.clone();
-                    let namespace = namespace.clone();
-                    let request = request.clone();
-                    async move { client.register_table(prefix, namespace, request).await }
-                })
-                .await?
-                .map_err(|error| {
-                    CatalogError::External(format!("Failed to register Iceberg table: {error}"))
-                })?;
-            return Self::load_table_result_to_status(&self.name, database, table, result.inner);
+                .register_metadata_file(database, table, metadata_location)
+                .await?;
+            return Self::load_table_result_to_status(&self.name, database, table, result);
         }
 
+        let catalog_config = self.resolved_catalog_config().await?;
         let format_version = requested_iceberg_format_version(&properties)?;
         let fields = columns_to_nested_fields(&columns, format_version)?;
 
@@ -1529,7 +1582,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             name: table.to_string(),
             location,
             schema: Box::new(crate::r#gen::Schema::try_from(schema)?),
-            partition_spec,
+            partition_spec: Some(Box::new(partition_spec)),
             write_order,
             stage_create: Some(false),
             properties: if props.is_empty() { None } else { Some(props) },
@@ -1625,11 +1678,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         (minimum.max(version) as i32).to_string(),
                     );
                 }
+                let partition_spec = build_partition_spec(&options.partition_by, None, &names)?;
                 let request = crate::r#gen::CreateTableRequest {
                     name: table.to_string(),
                     location: options.location.clone(),
                     schema: Box::new(crate::r#gen::Schema::try_from(schema)?),
-                    partition_spec: build_partition_spec(&options.partition_by, None, &names)?,
+                    partition_spec: Some(Box::new(partition_spec)),
                     write_order: build_sort_order(&options.sort_by, &names)?,
                     stage_create: Some(true),
                     properties: Some(properties),
@@ -2681,10 +2735,7 @@ fn build_partition_spec(
     partition_by: &[CatalogPartitionField],
     bucket_by: Option<&CatalogTableBucketBy>,
     name_to_id: &HashMap<String, i32>,
-) -> CatalogResult<Option<Box<crate::r#gen::PartitionSpec>>> {
-    if partition_by.is_empty() && bucket_by.is_none() {
-        return Ok(None);
-    }
+) -> CatalogResult<crate::r#gen::PartitionSpec> {
     let mut partition_spec_builder = sail_iceberg::PartitionSpec::builder();
     for field in partition_by {
         if let Some(&source_id) = name_to_id.get(&field.column) {
@@ -2740,7 +2791,7 @@ fn build_partition_spec(
         }
     }
     let spec = partition_spec_builder.build();
-    Ok(Some(Box::new(crate::r#gen::PartitionSpec {
+    Ok(crate::r#gen::PartitionSpec {
         spec_id: Some(spec.spec_id()),
         fields: spec
             .fields()
@@ -2752,7 +2803,7 @@ fn build_partition_spec(
                 transform: Box::new(crate::r#gen::Transform(f.transform.to_string())),
             })
             .collect(),
-    })))
+    })
 }
 
 fn build_sort_order(

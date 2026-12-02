@@ -17,6 +17,16 @@ use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamChannelSink, TaskStreamSink};
 use crate::task::definition::TaskDefinition;
 use crate::worker::WorkerLocation;
+use crate::worker::r#gen::JobSession;
+
+/// Where the tasks of a batch get their task context from.
+pub enum TaskBatchContext {
+    /// The task context of the job, for tasks that run on the driver.
+    Driver(Arc<TaskContext>),
+    /// The driver session settings of the job, from which the worker builds
+    /// the task context of the job.
+    Worker(Arc<JobSession>),
+}
 
 pub enum TaskRunnerMessage {
     RunTaskBatch {
@@ -24,7 +34,7 @@ pub enum TaskRunnerMessage {
         stage: usize,
         tasks: Vec<TaskAttempt>,
         definition: Arc<TaskDefinition<PhysicalPlanNode>>,
-        context: Arc<TaskContext>,
+        context: TaskBatchContext,
         peers: Vec<WorkerLocation>,
         result: oneshot::Sender<ExecutionResult<()>>,
     },
@@ -36,6 +46,8 @@ pub enum TaskRunnerMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        /// What the task attempt tells the commit of its job, when it has ended.
+        commit_messages: Vec<Vec<u8>>,
     },
     ProbePendingLocalStream {
         key: TaskStreamKey,
@@ -171,6 +183,7 @@ impl SpanAssociation for TaskRunnerMessage {
                 status,
                 message,
                 cause,
+                commit_messages: _,
             } => {
                 properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
                 properties.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));

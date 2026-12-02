@@ -24,6 +24,7 @@ impl Actor for TaskRunnerActor {
             compute,
             signals: Default::default(),
             tasks: Default::default(),
+            job_contexts: Default::default(),
             extensions,
             placement,
         }
@@ -55,7 +56,8 @@ impl Actor for TaskRunnerActor {
                 status,
                 message,
                 cause,
-            } => self.handle_report_task_status(ctx, key, status, message, cause),
+                commit_messages,
+            } => self.handle_report_task_status(ctx, key, status, message, cause, commit_messages),
             TaskRunnerMessage::ProbePendingLocalStream { key, probe } => {
                 self.handle_probe_pending_local_stream(key, probe)
             }

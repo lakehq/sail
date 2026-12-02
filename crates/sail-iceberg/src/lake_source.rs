@@ -930,13 +930,23 @@ pub(crate) async fn plan_iceberg_write(
             Table::load_with_metadata_location(
                 ctx.runtime_env().as_ref(),
                 table_url.clone(),
-                Some(metadata_path.clone()),
+                Some(
+                    planned_metadata_location
+                        .as_ref()
+                        .or(metadata_location.as_ref().filter(|_| catalog_managed_table))
+                        .unwrap_or(metadata_path)
+                        .clone(),
+                ),
             )
             .await?,
         )
     } else {
         None
     };
+    // The loaded table may be rooted at its metadata location rather than the given path.
+    let table_url = table
+        .as_ref()
+        .map_or(table_url, |table| table.table_url().clone());
     let existing_partition_columns = table
         .as_ref()
         .map(IcebergLakeSource::partition_columns_from_metadata)
@@ -1406,7 +1416,7 @@ impl IcebergLakeSource {
     }
 }
 
-fn partition_columns_from_table_metadata(
+pub(crate) fn partition_columns_from_table_metadata(
     metadata: &TableMetadata,
 ) -> Result<Vec<CatalogPartitionField>> {
     let spec = match metadata.default_partition_spec() {

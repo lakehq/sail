@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference};
-use datafusion_expr::{LogicalPlan, TableSource};
+use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use sail_catalog::lakehouse::LakehouseResolvedTable;
 use sail_common::spec;
 use sail_common_datafusion::catalog::TableStatus;
@@ -599,14 +600,25 @@ impl PlanResolverState {
         &mut self.config
     }
 
-    /// Returns the named parameter value for the given name, if any.
-    pub fn get_param_value(&self, name: &str) -> Option<&ScalarValue> {
-        self.param_values.get(name)
+    pub fn placeholder_value(&self, id: &str) -> Option<&ScalarValue> {
+        let key = id.get(1..)?;
+        self.param_values.get(key).or_else(|| {
+            let index = key.parse::<usize>().ok()?.checked_sub(1)?;
+            self.positional_param_values.get(index)
+        })
     }
 
-    /// Returns the positional parameter value at the given 0-based index, if any.
-    pub fn get_positional_param_value(&self, index: usize) -> Option<&ScalarValue> {
-        self.positional_param_values.get(index)
+    /// Binds parameters in expressions that must be evaluated during resolution.
+    pub fn bind_query_parameters(&self, expr: Expr) -> datafusion_common::Result<Expr> {
+        expr.transform(|expr| {
+            if let Expr::Placeholder(parameter) = &expr
+                && let Some(value) = self.placeholder_value(&parameter.id)
+            {
+                return Ok(Transformed::yes(Expr::Literal(value.clone(), None)));
+            }
+            Ok(Transformed::no(expr))
+        })
+        .data()
     }
 
     /// Enters a scope where the given lambda function parameters are in scope.

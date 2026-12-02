@@ -3,7 +3,6 @@
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
     use std::thread;
 
     use datafusion::arrow::array::RecordBatch;
@@ -12,20 +11,17 @@ mod tests {
     use futures::stream::TryStreamExt;
     use pyo3::Python;
     use sail_common::actor::ActorSystem;
-    use sail_common::config::AppConfig;
-    use sail_common::runtime::RuntimeManager;
     use sail_common::tests::test_gold_set;
     use sail_common_datafusion::extension::SessionExtensionAccessor;
     use sail_common_datafusion::session::job::JobService;
     use sail_common_spark::data_type::JsonDataType;
     use sail_plan::resolve_and_execute_plan;
-    use sail_telemetry::telemetry::init_telemetry;
-    use sail_telemetry::{ResourceKind, ResourceOptions};
     use serde::{Deserialize, Serialize};
 
     use crate::error::{SparkError, SparkResult};
     use crate::session::SparkSession;
     use crate::session_manager::create_spark_session_manager;
+    use crate::session_manager::tests::test_runtime;
     use crate::spark::connect::relation::RelType;
     use crate::spark::connect::{Relation, Sql};
 
@@ -63,18 +59,7 @@ mod tests {
     fn test_sql_function() -> Result<(), Box<dyn std::error::Error>> {
         // Initialize Python for Python data source registration when creating sessions.
         Python::initialize();
-        let config = Arc::new(AppConfig::load()?);
-        let runtime = RuntimeManager::try_new(&config.runtime)?;
-        let handle = runtime.handle();
-        handle.primary().block_on(async {
-            init_telemetry(
-                &config.telemetry,
-                &config.catalog.system,
-                ResourceOptions {
-                    kind: ResourceKind::Server,
-                },
-            )
-        })?;
+        let (config, handle) = test_runtime()?;
         let mut system = ActorSystem::new();
         // The driver gateway is initialized before the session manager in cluster mode, so the
         // manager must be created inside an async context.

@@ -82,7 +82,8 @@ impl PlanResolver<'_> {
 
         let canonical_function_name = function_name.to_ascii_lowercase();
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
-        if let Some(udf) = catalog_manager.get_function(&canonical_function_name)?
+        let registered = catalog_manager.get_function(&canonical_function_name)?;
+        if let Some(udf) = &registered
             && udf.inner().is::<PySparkUnresolvedUDF>()
         {
             state.config_mut().arrow_allow_large_var_types = true;
@@ -122,7 +123,8 @@ impl PlanResolver<'_> {
 
         // FIXME: `is_user_defined_function` is always false,
         //   so we need to check UDFs before built-in functions.
-        let func = match catalog_manager.get_function(&canonical_function_name)? {
+        let is_builtin = registered.is_none();
+        let func = match registered {
             Some(udf) => {
                 if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
                     return Err(PlanError::invalid("invalid scalar function clause"));
@@ -283,6 +285,15 @@ impl PlanResolver<'_> {
             } else {
                 argument_display_names
             };
+        // Spark renders the microsecond overload as its zero-argument expression.
+        if is_builtin
+            && matches!(
+                canonical_function_name.as_str(),
+                "current_timestamp" | "now" | "localtimestamp"
+            )
+        {
+            argument_display_names.clear();
+        }
         // Only the built-in norm displays its default degree, not same-named UDFs.
         if let Expr::ScalarFunction(function) = &func
             && function.func.inner().is::<VectorNorm>()

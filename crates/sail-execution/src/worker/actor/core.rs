@@ -113,8 +113,9 @@ impl Actor for WorkerActor {
                     sequence: 42,
                     driver: self.driver_client_set.clone(),
                     worker,
-                    peers: PeerTracker::new(PeerTrackerOptions::from(&self.options)),
+                    peers: Box::new(PeerTracker::new(PeerTrackerOptions::from(&self.options))),
                     retry_strategy: self.options.rpc_retry_strategy.clone(),
+                    context: self.options.session.task_ctx(),
                 },
             });
         self.task_runner = Some(task_runner.clone());
@@ -124,13 +125,11 @@ impl Actor for WorkerActor {
         );
         let server = mem::take(&mut self.server);
         let span = Span::enter_with_local_parent("WorkerActor::serve");
-        let task_context = self.options.session.task_ctx();
         self.server = server
             .start(
                 Self::serve(
                     ctx.handle().clone(),
                     task_runner,
-                    task_context,
                     self.options.runtime.compute().clone(),
                     addr,
                     self.options.shuffle_backend.flight_compression(),

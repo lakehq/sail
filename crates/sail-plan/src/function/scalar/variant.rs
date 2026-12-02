@@ -28,8 +28,19 @@ pub(super) fn list_built_in_variant_functions() -> Vec<(&'static str, ScalarFunc
         // schema_of_variant_agg is registered as an aggregate function
         ("to_variant_object", F::udf(ToVariantObjectUdf::new())),
         ("try_parse_json", F::udf(ParseJson::new(true))),
+        (
+            "try_variant_array_append",
+            F::unknown("try_variant_array_append"),
+        ),
         ("try_variant_get", variant_get(true)),
+        ("variant_array_append", F::unknown("variant_array_append")),
+        ("variant_delete", F::unknown("variant_delete")),
+        ("try_variant_insert", F::unknown("try_variant_insert")),
+        ("try_variant_set", F::unknown("try_variant_set")),
         ("variant_get", variant_get(false)),
+        ("variant_insert", F::unknown("variant_insert")),
+        ("variant_set", F::unknown("variant_set")),
+        ("variant_strip_nulls", F::unknown("variant_strip_nulls")),
         (
             "variant_to_json",
             F::custom(|input| {

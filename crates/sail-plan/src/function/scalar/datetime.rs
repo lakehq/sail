@@ -17,7 +17,7 @@ use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_spark::function::datetime::make_dt_interval::SparkMakeDtInterval;
 use datafusion_spark::function::datetime::make_interval::SparkMakeInterval;
 use sail_common::utils::datetime::{MICROS_PER_DAY, is_fixed_zero_offset_timezone};
-use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzLazy};
@@ -895,9 +895,11 @@ fn try_to_timestamp(input: ScalarFunctionInput, timestamp_ntz: bool) -> PlanResu
 
 /// Shared `to_timestamp` / `try_to_timestamp` (+ `_ntz`) planner.
 ///
-/// The 1-arg form goes through `cast` / `try_cast`, which route strings to
-/// `Timestamp` (honoring ANSI for the strict variant) and cast other types.
-/// The 2-arg form parses the value with the given format via `Timestamp`.
+/// With one argument, `Timestamp` parses strings for either target and converts numeric
+/// epoch seconds for LTZ. Other inputs use a cast or try-cast, with the session time
+/// zone applied when converting between LTZ and NTZ or from a date to LTZ.
+/// With a format, strings are parsed using that format. Timestamps retain their
+/// stored microseconds, and dates are interpreted at midnight in the session time zone.
 fn timestamp_with_try(
     input: ScalarFunctionInput,
     timestamp_ntz: bool,
@@ -913,12 +915,7 @@ fn timestamp_with_try(
     if input.arguments.len() == 1 {
         let expr = input.arguments.one()?;
         let expr_type = expr.get_type(input.function_context.schema)?;
-        if matches!(
-            expr_type,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        ) {
-            // Strings parse through Timestamp, which honors ANSI (errors
-            // under ANSI, NULL otherwise) for the strict variant.
+        if expr_type.is_string() || (!timestamp_ntz && expr_type.is_numeric()) {
             let udf = ScalarUDF::from(Timestamp::try_new(timezone, ansi_mode, is_try)?);
             Ok(udf.call(vec![expr]))
         } else {
@@ -1031,15 +1028,31 @@ fn unix_time_unit(input: ScalarFunctionInput, time_unit: TimeUnit) -> PlanResult
 }
 
 fn current_timestamp_microseconds(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    if input.arguments.is_empty() {
-        let timezone = input.function_context.plan_config.session_timezone.clone();
-        Ok(ScalarUDF::from(TimestampNow::new(timezone, TimeUnit::Microsecond)).call(vec![]))
-    } else {
-        Err(PlanError::invalid(format!(
-            "current_timestamp takes 0 arguments, got {:?}",
-            input.arguments
-        )))
+    match input.arguments.as_slice() {
+        [] => {}
+        [precision] => {
+            let invalid =
+                || PlanError::invalid("timestamp precision must be a constant integer from 6 to 9");
+            if precision.is_volatile() || !precision.column_refs().is_empty() {
+                return Err(invalid());
+            }
+            let value = LiteralEvaluator::new()
+                .evaluate(precision)
+                .map_err(|_| invalid())?;
+            match LiteralValue(&value).try_to_i32().map_err(|_| invalid())? {
+                6 => {}
+                7..=9 => return Err(PlanError::todo("nanosecond timestamp precision")),
+                _ => return Err(invalid()),
+            }
+        }
+        _ => {
+            return Err(PlanError::invalid(
+                "expected zero arguments or a timestamp precision",
+            ));
+        }
     }
+    let timezone = input.function_context.plan_config.session_timezone.clone();
+    Ok(ScalarUDF::from(TimestampNow::new(timezone, TimeUnit::Microsecond)).call(vec![]))
 }
 
 fn current_localtimestamp_microseconds(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -1637,6 +1650,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             "last_day",
             F::custom(|input| date_udf(input, ScalarUDF::from(LastDay::new()))),
         ),
+        ("localtime", F::unknown("localtime")),
         (
             "localtimestamp",
             F::custom(current_localtimestamp_microseconds),
@@ -1717,6 +1731,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
                 )
             }),
         ),
+        ("timestamp_nanos", F::unknown("timestamp_nanos")),
         (
             "timestamp_seconds",
             F::unary(|arg| {
@@ -1732,6 +1747,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
         ("timestamp_diff", F::custom(datediff)),
         ("to_date", F::custom(to_date)),
         ("to_time", F::custom(to_time)),
+        ("try_to_date", F::unknown("try_to_date")),
         ("try_to_time", F::custom(try_to_time)),
         (
             "to_timestamp",
@@ -1801,6 +1817,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             "unix_millis",
             F::custom(|input| unix_time_unit(input, TimeUnit::Millisecond)),
         ),
+        ("unix_nanos", F::unknown("unix_nanos")),
         (
             "unix_seconds",
             F::custom(|input| unix_time_unit(input, TimeUnit::Second)),

@@ -50,6 +50,7 @@ class _CommitGate:
         self.response: object = None
         self._target: tuple[list[str], str] | None = None
         self._claimed = False
+        self.repeat = False
         self._lock = threading.Lock()
         self.snapshot_only = True
         self.update_action: str | None = None
@@ -95,7 +96,7 @@ class _CommitGate:
             ):
                 return None
             self.request_count += 1
-            if self._claimed:
+            if self._claimed and not self.repeat:
                 return None
             self._claimed = True
             self.request = payload
@@ -482,6 +483,67 @@ def test_metadata_tables_follow_rest_catalog_pointer(
     assert current_entry.latest_snapshot_id == metadata["current-snapshot-id"]
 
 
+@pytest.mark.parametrize("summary", ["empty", "complete", "operation-only"])
+def test_register_table_uses_rest_catalog(
+    spark: SparkSession, iceberg_rest_endpoint: str, seaweedfs_host_endpoint: str, summary: str
+) -> None:
+    source = f"sail.{NAMESPACE}.register_source"
+    dest = f"sail.{NAMESPACE}.register_dest"
+    spark.sql(f"CREATE TABLE {source} (id BIGINT) USING iceberg")
+    try:
+        if summary != "empty":
+            spark.sql(f"INSERT INTO {source} VALUES (1), (2)")  # noqa: S608
+        saved = _load_table(iceberg_rest_endpoint, "register_source")
+        pointer = saved["metadata-location"]
+        spark.sql(f"INSERT INTO {source} VALUES (3)")  # noqa: S608
+        expected = (None, None, None)
+        if summary != "empty":
+            expected = (saved["metadata"]["current-snapshot-id"], 2, 1)
+        if summary == "operation-only":
+            file_io = PyArrowFileIO(
+                {
+                    "s3.endpoint": seaweedfs_host_endpoint,
+                    "s3.access-key-id": "admin",
+                    "s3.secret-access-key": "password",
+                    "s3.region": "us-east-1",
+                }
+            )
+            with file_io.new_input(pointer).open() as stream:
+                metadata = json.load(stream)
+            _current_snapshot(metadata)["summary"] = {"operation": "append"}
+            pointer = pointer.removesuffix(".metadata.json") + "-sparse.metadata.json"
+            with file_io.new_output(pointer).create() as out:
+                out.write(json.dumps(metadata).encode())
+            expected = (metadata["current-snapshot-id"], None, None)
+        catalogs = (
+            f'[{{name="rest",type="iceberg-rest",uri="{iceberg_rest_endpoint}"}},'
+            '{name="files",type="memory",initial_database=["default"]}]'
+        )
+        # Only the REST server has access to the metadata file from this session.
+        with (
+            spark_connect_server(
+                envs={
+                    "SAIL_CATALOG__LIST": catalogs,
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "files",
+                    "AWS_ENDPOINT": "http://127.0.0.1:1",
+                }
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            client = sessions.create()
+            with pytest.raises(PySparkException, match=r"against table.*in catalog 'files'"):
+                client.sql(f"CALL rest.system.register_table('files.default.wrong_catalog', '{pointer}')").collect()
+            call = f"CALL rest.system.register_table('{NAMESPACE}.register_dest', '{pointer}')"
+            assert tuple(client.sql(call).first()) == expected
+            with pytest.raises(PySparkException, match="already exists"):
+                client.sql(call).collect()
+        assert _load_table(iceberg_rest_endpoint, "register_dest")["metadata-location"] == pointer
+        assert [r.id for r in spark.table(dest).orderBy("id").collect()] == ([] if summary == "empty" else [1, 2])
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dest}")
+        spark.sql(f"DROP TABLE {source}")
+
+
 def test_snapshot_procedure_commits_through_rest_catalog(
     spark: SparkSession,
     iceberg_rest_endpoint: str,
@@ -527,6 +589,50 @@ def test_snapshot_procedure_commits_through_rest_catalog(
 
     rows = spark.sql(f"SELECT id FROM {table_fqn} ORDER BY id").collect()  # noqa: S608
     assert [row.id for row in rows] == [1]
+
+
+@pytest.mark.parametrize("other_commit", ["append", "publish"])
+def test_publish_changes_after_rest_commit_conflict(
+    spark, gated_remote, commit_gate_proxy, iceberg_rest_endpoint, other_commit
+):
+    name = f"concurrent_publish_{other_commit}"
+    table = f"sail.{NAMESPACE}.{name}"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg")
+    spark.range(1).writeTo(table).append()
+    base = _load_table(iceberg_rest_endpoint, name)["metadata"]["current-snapshot-id"]
+    spark.range(1, 2).writeTo(table).option("snapshot-property.wap.id", "audit").append()
+    source = _load_table(iceberg_rest_endpoint, name)["metadata"]["current-snapshot-id"]
+    spark.sql(f"CALL sail.system.rollback_to_snapshot('{table}', {base})").collect()
+
+    call = f"CALL sail.system.publish_changes('{table}', 'audit')"
+    _, gate = commit_gate_proxy
+    with spark_session_factory(gated_remote) as sessions, ThreadPoolExecutor(max_workers=1) as executor:
+        slow = sessions.create()
+        gate.arm(NAMESPACE, name, update_action="set-snapshot-ref")
+        future = executor.submit(lambda: slow.sql(call).first())
+        try:
+            assert gate.arrived.wait(timeout=60)
+            if other_commit == "append":
+                spark.range(2, 3).writeTo(table).append()
+            else:
+                assert tuple(spark.sql(call).first()) == (source, source)
+            winner = _load_table(iceberg_rest_endpoint, name)
+        finally:
+            gate.release.set()
+        if other_commit == "publish":
+            with pytest.raises(Exception, match="published already"):
+                future.result(timeout=60)
+            assert _load_table(iceberg_rest_endpoint, name) == winner
+        else:
+            row = future.result(timeout=60)
+            current = _current_snapshot(_load_table(iceberg_rest_endpoint, name)["metadata"])
+            assert tuple(row) == (source, current["snapshot-id"])
+            assert current["parent-snapshot-id"] == winner["metadata"]["current-snapshot-id"]
+            assert current["summary"]["published-wap-id"] == "audit"
+    assert gate.response_status == HTTP_CONFLICT
+    assert [r.id for r in spark.table(table).orderBy("id").collect()] == (
+        [0, 1, 2] if other_commit == "append" else [0, 1]
+    )
 
 
 def test_rest_catalog_write_honors_absolute_data_path(
@@ -1766,3 +1872,260 @@ def test_show_table_properties_reads_external_rest_property_commits(
             previous = committed
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+
+
+@pytest.mark.parametrize(
+    ("procedure", "key"),
+    [("compute_table_stats", "statistics"), ("compute_partition_stats", "partition-statistics")],
+)
+def test_stats_retry_keeps_selected_snapshot(
+    spark, gated_remote, commit_gate_proxy, iceberg_rest_endpoint, seaweedfs_host_endpoint, procedure, key
+):
+    name = f"retry_{procedure}"
+    table = f"{NAMESPACE}.{name}"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT, p INT) USING iceberg PARTITIONED BY (p)")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1)")  # noqa: S608
+        before = _load_table(iceberg_rest_endpoint, name)["metadata"]
+        selected = before["current-snapshot-id"]
+        _, gate = commit_gate_proxy
+        gate.arm(NAMESPACE, name, snapshot_only=False, update_action=f"set-{key}")
+        gate.apply_commit = False
+        gate.response_fault = HTTP_CONFLICT
+        gate.response_payload = {"error": {"type": "CommitFailedException", "code": HTTP_CONFLICT, "message": "retry"}}
+        with spark_session_factory(gated_remote) as sessions, ThreadPoolExecutor(max_workers=1) as pool:
+            client = sessions.create()
+            future = pool.submit(lambda: client.sql(f"CALL system.{procedure}('{table}')").first()[0])
+            try:
+                assert gate.arrived.wait(timeout=30)
+                spark.sql(f"INSERT INTO {table} VALUES (2, 2)")  # noqa: S608
+            finally:
+                gate.release.set()
+            published = future.result(timeout=30)
+        assert gate.request_count == 2
+        metadata = _load_table(iceberg_rest_endpoint, name)["metadata"]
+        assert metadata["current-snapshot-id"] != selected
+        assert [(f["snapshot-id"], f["statistics-path"]) for f in metadata[key]] == [(selected, published)]
+        rejected = gate.request["updates"][0][key]["statistics-path"]
+        keys = _s3_object_keys(seaweedfs_host_endpoint, before["location"])
+        assert urllib.parse.urlparse(published).path.lstrip("/") in keys
+        assert urllib.parse.urlparse(rejected).path.lstrip("/") not in keys
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_stats_procedures(spark, iceberg_rest_endpoint):
+    from pysail.tests._dev.spark.catalog.stats_utils import check_iceberg_stats
+
+    check_iceberg_stats(
+        spark, f"{NAMESPACE}.procedure_stats", lambda: _load_table(iceberg_rest_endpoint, "procedure_stats")["metadata"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("procedure", "key"),
+    [("compute_table_stats", "statistics"), ("compute_partition_stats", "partition-statistics")],
+)
+def test_stats_reject_expired_snapshot(
+    spark, gated_remote, commit_gate_proxy, iceberg_rest_endpoint, seaweedfs_host_endpoint, procedure, key
+):
+    name = f"expired_{procedure}"
+    table = f"{NAMESPACE}.{name}"
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING iceberg PARTITIONED BY (p)")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1)")  # noqa: S608
+        before = _load_table(iceberg_rest_endpoint, name)["metadata"]
+        selected = before["current-snapshot-id"]
+        spark.sql(f"INSERT INTO {table} VALUES (2, 2)")  # noqa: S608
+        _, gate = commit_gate_proxy
+        gate.arm(NAMESPACE, name, snapshot_only=False, update_action=f"set-{key}")
+        with spark_session_factory(gated_remote) as sessions, ThreadPoolExecutor(max_workers=1) as pool:
+            client = sessions.create()
+            future = pool.submit(lambda: client.sql(f"CALL system.{procedure}('{table}', {selected})").collect())
+            try:
+                assert gate.arrived.wait(timeout=30)
+                spark.sql(
+                    f"CALL system.expire_snapshots('{table}', snapshot_ids => array(CAST({selected} AS BIGINT)))"
+                ).collect()
+            finally:
+                gate.release.set()
+            with pytest.raises(Exception, match=r"commit rejected|Snapshot not found"):
+                future.result(timeout=30)
+        metadata = _load_table(iceberg_rest_endpoint, name)["metadata"]
+        assert selected not in {s["snapshot-id"] for s in metadata["snapshots"]}
+        assert metadata.get(key, []) == []
+        assert set(metadata["refs"]) == {"main"}
+        rejected = next(update[key]["statistics-path"] for update in gate.request["updates"] if key in update)
+        assert urllib.parse.urlparse(rejected).path.lstrip("/") not in _s3_object_keys(
+            seaweedfs_host_endpoint, before["location"]
+        )
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("procedure", "key"),
+    [("compute_table_stats", "statistics"), ("compute_partition_stats", "partition-statistics")],
+)
+def test_stats_external_metadata_bucket(
+    spark, gated_remote, commit_gate_proxy, seaweedfs_host_endpoint, iceberg_rest_endpoint, procedure, key
+):
+    name = f"external_{procedure}"
+    table = f"{NAMESPACE}.{name}"
+    bucket = f"metadata-{key}"
+    location = f"s3://{bucket}/statistics"
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=seaweedfs_host_endpoint,
+        aws_access_key_id="admin",
+        aws_secret_access_key="password",  # noqa: S106
+        region_name="us-east-1",
+    )
+    s3.create_bucket(Bucket=bucket)
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING iceberg PARTITIONED BY (p)")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1)")  # noqa: S608
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('write.metadata.path'='{location}')")
+        path = spark.sql(f"CALL system.{procedure}('{table}')").first()[0]
+        assert path.startswith(f"{location}/")
+        assert urllib.parse.urlparse(path).path.lstrip("/") in _s3_object_keys(seaweedfs_host_endpoint, location)
+        spark.sql(f"INSERT INTO {table} VALUES (2, 2)")  # noqa: S608
+        _, gate = commit_gate_proxy
+        gate.arm(NAMESPACE, name, snapshot_only=False, update_action=f"set-{key}")
+        # Distributed task retries must see the same definitive catalog rejection.
+        gate.repeat = True
+        gate.apply_commit = False
+        gate.response_fault = HTTPStatus.BAD_REQUEST
+        gate.response_payload = {"error": {"type": "ValidationException", "code": 400, "message": "rejected"}}
+        before = _s3_object_keys(seaweedfs_host_endpoint, location)
+        with spark_session_factory(gated_remote) as sessions, ThreadPoolExecutor(max_workers=1) as pool:
+            client = sessions.create()
+            future = pool.submit(lambda: client.sql(f"CALL system.{procedure}('{table}')").collect())
+            try:
+                assert gate.arrived.wait(timeout=30)
+                assert len(_s3_object_keys(seaweedfs_host_endpoint, location) - before) == 1
+            finally:
+                gate.release.set()
+            with pytest.raises(Exception, match="commit rejected"):
+                future.result(timeout=30)
+        assert _s3_object_keys(seaweedfs_host_endpoint, location) == before
+        expired = _load_table(iceberg_rest_endpoint, name)["metadata"]["snapshots"][0]["snapshot-id"]
+        retained_path = spark.sql(f"CALL system.{procedure}('{table}')").first()[0]
+        expired_key = urllib.parse.urlparse(path).path.lstrip("/")
+        retained_key = urllib.parse.urlparse(retained_path).path.lstrip("/")
+        table_bucket = urllib.parse.urlparse(_load_table(iceberg_rest_endpoint, name)["metadata"]["location"]).netloc
+        s3.put_object(Bucket=table_bucket, Key=expired_key, Body=b"same key in table bucket")
+        try:
+            row = spark.sql(
+                f"CALL system.expire_snapshots('{table}', snapshot_ids => array(CAST({expired} AS BIGINT)))"
+            ).first()
+            assert row.deleted_statistics_files_count == 1
+            keys = _s3_object_keys(seaweedfs_host_endpoint, location)
+            assert expired_key not in keys
+            assert retained_key in keys
+            assert s3.get_object(Bucket=table_bucket, Key=expired_key)["Body"].read() == b"same key in table bucket"
+        finally:
+            s3.delete_object(Bucket=table_bucket, Key=expired_key)
+        metadata = _load_table(iceberg_rest_endpoint, name)["metadata"]
+        assert [f["statistics-path"] for f in metadata[key]] == [retained_path]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_snapshot_publication(spark, iceberg_rest_endpoint):
+    from pysail.testing._dev.spark.iceberg import exercise_snapshot_publication
+
+    table = f"{NAMESPACE}.publication"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg")
+
+    def load_table():
+        loaded = _load_table(iceberg_rest_endpoint, "publication")
+        return loaded["metadata-location"], loaded["metadata"]
+
+    exercise_snapshot_publication(spark, table, load_table)
+
+
+def test_publish_rejects_concurrently_expired_source(
+    spark, gated_remote, commit_gate_proxy, iceberg_rest_endpoint, seaweedfs_host_endpoint
+):
+    from pyiceberg.catalog.rest import RestCatalog
+
+    name = "expire_while_publishing"
+    table = f"{NAMESPACE}.{name}"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg TBLPROPERTIES ('format-version'='2')")
+    spark.range(1).writeTo(table).append()
+    base = _load_table(iceberg_rest_endpoint, name)["metadata"]["current-snapshot-id"]
+    spark.range(1, 2).writeTo(table).option("snapshot-property.wap.id", "audit").append()
+    source = _load_table(iceberg_rest_endpoint, name)["metadata"]["current-snapshot-id"]
+    spark.sql(f"CALL system.rollback_to_snapshot('{table}', {base})").collect()
+    spark.range(2, 3).writeTo(table).append()
+
+    location = _load_table(iceberg_rest_endpoint, name)["metadata"]["location"]
+    initial_keys = _s3_object_keys(seaweedfs_host_endpoint, location)
+    _, gate = commit_gate_proxy
+    gate.arm(NAMESPACE, name, update_action="add-snapshot")
+    with spark_session_factory(gated_remote) as sessions, ThreadPoolExecutor(max_workers=1) as executor:
+        slow = sessions.create()
+        future = executor.submit(lambda: slow.sql(f"CALL system.publish_changes('{table}', 'audit')").collect())
+        try:
+            assert gate.arrived.wait(timeout=60)
+            staged_keys = _s3_object_keys(seaweedfs_host_endpoint, location) - initial_keys
+            assert staged_keys
+            assert all(key.endswith(".avro") for key in staged_keys)
+            expired = spark.sql(f"CALL system.expire_snapshots('{table}', snapshot_ids => array({source}L))").first()
+            assert expired.deleted_data_files_count == 1
+            winner = _load_table(iceberg_rest_endpoint, name)
+        finally:
+            gate.release.set()
+        with pytest.raises(Exception, match="commit rejected"):
+            future.result(timeout=60)
+    assert gate.response_status == HTTPStatus.BAD_REQUEST
+    assert staged_keys.isdisjoint(_s3_object_keys(seaweedfs_host_endpoint, location))
+    assert _load_table(iceberg_rest_endpoint, name) == winner
+    catalog = RestCatalog(
+        "reference",
+        uri=iceberg_rest_endpoint,
+        **{
+            "s3.endpoint": seaweedfs_host_endpoint,
+            "s3.access-key-id": "admin",
+            "s3.secret-access-key": "password",
+            "s3.region": "us-east-1",
+        },
+    )
+    assert sorted(catalog.load_table(table).scan().to_arrow()["id"].to_pylist()) == [0, 2]
+
+
+def test_remove_orphan_files_uses_rest_pointer(spark, iceberg_rest_endpoint, seaweedfs_host_endpoint):
+    table_name = "orphan_files"
+    table = f"{NAMESPACE}.{table_name}"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1)")  # noqa: S608
+        state = _load_table(iceberg_rest_endpoint, table_name)
+        location = state["metadata"]["location"]
+        existing = _s3_object_keys(seaweedfs_host_endpoint, location)
+        # An unpublished metadata file with a higher version must not win over the REST pointer.
+        orphan = f"{location}/metadata/99999-abandoned.metadata.json"
+        io = PyArrowFileIO(
+            {
+                "s3.endpoint": seaweedfs_host_endpoint,
+                "s3.access-key-id": "admin",
+                "s3.secret-access-key": "password",
+                "s3.region": "us-east-1",
+            }
+        )
+        with io.new_output(orphan).create() as out:
+            out.write(b"unpublished")
+        bucket = urllib.parse.urlparse(location).netloc
+        uris = [f"s3://{bucket}/{key}" for key in _s3_object_keys(seaweedfs_host_endpoint, location)]
+        spark.createDataFrame([(uri,) for uri in uris], ["file_path"]).selectExpr(
+            "file_path", "TIMESTAMP '2000-01-01' AS last_modified"
+        ).createOrReplaceTempView("rest_inventory")
+        result = spark.sql(f"CALL system.remove_orphan_files('{table}', file_list_view => 'rest_inventory')")
+        assert [row.orphan_file_location for row in result.collect()] == [orphan]
+        assert _s3_object_keys(seaweedfs_host_endpoint, location) == existing
+        assert _load_table(iceberg_rest_endpoint, table_name)["metadata-location"] == state["metadata-location"]
+        assert spark.table(table).first().id == 1
+    finally:
+        spark.catalog.dropTempView("rest_inventory")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
