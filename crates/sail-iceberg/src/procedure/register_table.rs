@@ -21,6 +21,7 @@ use super::arguments::{required_string, table_name};
 use crate::datasource::type_converter::iceberg_schema_to_arrow;
 use crate::lake_source::partition_columns_from_table_metadata;
 use crate::spec::TableMetadata;
+use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::snapshots::summary::{TOTAL_DATA_FILES, TOTAL_RECORDS};
 use crate::table::metadata_loader::load_metadata_file_bytes;
 use crate::utils::{
@@ -61,18 +62,29 @@ pub(super) async fn execute(
             DataFusionError::Plan("metadata_file must be an absolute path or URL".into())
         })?;
     let store = get_object_store_from_context(ctx, &url)?;
-    let bytes = load_metadata_file_bytes(&store, &metadata_file).await?;
+    let bytes = load_metadata_file_bytes(&store, url.as_str()).await?;
     let metadata = TableMetadata::from_json(&bytes)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let snapshot = metadata
-        .current_snapshot()
-        .map(|s| (s.snapshot_id(), &s.summary().additional_properties));
+    let current_snapshot_id = metadata
+        .refs
+        .get(MAIN_BRANCH)
+        .map(|reference| reference.snapshot_id)
+        .or(metadata.current_snapshot_id)
+        .filter(|id| *id != -1);
+    let snapshot = match current_snapshot_id {
+        Some(id) => {
+            let snapshot = metadata
+                .snapshots
+                .iter()
+                .find(|s| s.snapshot_id() == id)
+                .ok_or_else(|| DataFusionError::Plan(format!("Missing Iceberg snapshot {id}")))?;
+            Some((id, &snapshot.summary().additional_properties))
+        }
+        None => None,
+    };
     let output = registration_output(schema, snapshot)?;
     manager
-        .create_table(
-            &destination,
-            registration_options(&metadata, metadata_file)?,
-        )
+        .create_table(&destination, registration_options(&metadata, url.into())?)
         .await
         .map_err(catalog_error)?;
     Ok(output)
@@ -104,8 +116,14 @@ fn registration_output(
 
 fn registration_options(
     metadata: &TableMetadata,
-    metadata_file: String,
+    metadata_location: String,
 ) -> Result<CreateTableOptions> {
+    sail_data_source::parse_absolute_directory_url(&metadata.location).ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "Iceberg table location must be an absolute path or URL: {}",
+            metadata.location
+        ))
+    })?;
     let schema = metadata
         .current_schema()
         .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
@@ -131,7 +149,7 @@ fn registration_options(
             ),
             (
                 ICEBERG_METADATA_LOCATION_UNDERSCORE_KEY.into(),
-                metadata_file,
+                metadata_location,
             ),
         ],
         is_external: true,

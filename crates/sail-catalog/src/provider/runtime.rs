@@ -41,6 +41,10 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.inner.get_name()
     }
 
+    fn default_namespace(&self) -> Namespace {
+        self.inner.default_namespace()
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,

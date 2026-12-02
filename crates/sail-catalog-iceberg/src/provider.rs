@@ -1463,7 +1463,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .register_metadata_file(database, table, metadata_file)
             .await?;
         let metadata = result.metadata;
-        let Some(id) = metadata.current_snapshot_id.filter(|id| *id != -1) else {
+        let current_snapshot_id = metadata
+            .refs
+            .as_ref()
+            .and_then(|refs| refs.0.get("main"))
+            .map(|reference| reference.snapshot_id)
+            .or(metadata.current_snapshot_id)
+            .filter(|id| *id != -1);
+        let Some(id) = current_snapshot_id else {
             return Ok(None);
         };
         let snapshot = metadata

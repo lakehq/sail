@@ -232,6 +232,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         &self.name
     }
 
+    fn default_namespace(&self) -> Namespace {
+        self.inner.default_namespace()
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,

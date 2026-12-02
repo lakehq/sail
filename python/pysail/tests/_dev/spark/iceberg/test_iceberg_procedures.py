@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import gzip
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -687,14 +688,14 @@ def test_register_table_at_metadata_file(spark, sql_catalog, tmp_path, populated
 
 
 @pytest.mark.parametrize(
-    ("summary", "totals"),
+    ("summary", "totals", "compressed"),
     [
-        ({"operation": "append"}, (None, None)),
-        ({"operation": "append", "total-records": "2"}, (2, None)),
-        ({"operation": "append", "total-data-files": "1"}, (None, 1)),
+        ({"operation": "append"}, (None, None), False),
+        ({"operation": "append", "total-records": "2"}, (2, None), False),
+        ({"operation": "append", "total-data-files": "1"}, (None, 1), True),
     ],
 )
-def test_register_table_with_optional_snapshot_totals(spark, sql_catalog, tmp_path, summary, totals):
+def test_register_table_with_optional_snapshot_totals(spark, sql_catalog, tmp_path, summary, totals, compressed):
     location = tmp_path / "source"
     source = sql_catalog.create_table(
         "default.source", Schema(NestedField(1, "id", LongType(), required=False)), location=location.as_uri()
@@ -703,14 +704,18 @@ def test_register_table_with_optional_snapshot_totals(spark, sql_catalog, tmp_pa
     metadata = json.loads(_latest_metadata_file(location).read_text(encoding="utf-8"))
     snapshot_id = source.current_snapshot().snapshot_id
     metadata["snapshots"][0]["summary"] = summary
-    pointer = tmp_path / "sparse.metadata.json"
-    pointer.write_text(json.dumps(metadata), encoding="utf-8")
+    pointer = tmp_path / ("sparse.gz.metadata.json" if compressed else "sparse.metadata.json")
+    payload = json.dumps(metadata).encode("utf-8")
+    pointer.write_bytes(gzip.compress(payload) if compressed else payload)
     try:
         result = spark.sql(
             f"CALL system.register_table('registered_sparse', '{escape_sql_string_literal(str(pointer))}')"
         )
         assert tuple(result.first()) == (snapshot_id, *totals)
         assert spark.table("registered_sparse").orderBy("id").collect() == [(1,), (2,)]
+        assert [row.snapshot_id for row in spark.table("registered_sparse.snapshots").collect()] == [snapshot_id]
+        assert spark.table("registered_sparse.files").count() == 1
+        assert spark.table("registered_sparse.metadata_log_entries").collect()[-1].file == pointer.as_uri()
     finally:
         spark.sql("DROP TABLE IF EXISTS registered_sparse")
 
@@ -726,10 +731,29 @@ def test_register_table_preserves_existing_view(spark, sql_catalog):
         spark.sql("DROP VIEW registered_view")
 
 
-def test_register_table_rejects_invalid_metadata(spark, tmp_path):
-    path = tmp_path / "bad.metadata.json"
-    path.write_text("{}", encoding="utf-8")
-    for metadata_file in ["", str(path), str(tmp_path / "missing.metadata.json")]:
+def test_register_table_rejects_invalid_metadata(spark, sql_catalog, tmp_path):
+    location = tmp_path / "source"
+    sql_catalog.create_table(
+        "default.source", Schema(NestedField(1, "id", LongType(), required=False)), location=location.as_uri()
+    )
+    valid = json.loads(_latest_metadata_file(location).read_text(encoding="utf-8"))
+
+    bad = tmp_path / "bad.metadata.json"
+    bad.write_text("{}", encoding="utf-8")
+
+    missing_snapshot = tmp_path / "missing-snapshot.metadata.json"
+    missing_snapshot.write_text(json.dumps({**valid, "current-snapshot-id": 999, "snapshots": []}), encoding="utf-8")
+
+    relative_location = tmp_path / "relative-location.metadata.json"
+    relative_location.write_text(json.dumps({**valid, "location": "relative/table"}), encoding="utf-8")
+
+    for metadata_file in [
+        "",
+        str(bad),
+        str(missing_snapshot),
+        str(relative_location),
+        str(tmp_path / "missing.metadata.json"),
+    ]:
         with pytest.raises(PySparkException):
             spark.sql(
                 f"CALL system.register_table('invalid_registration', '{escape_sql_string_literal(metadata_file)}')"
