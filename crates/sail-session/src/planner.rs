@@ -56,6 +56,7 @@ use sail_delta_lake::physical::DeltaPhysicalPlanner;
 use sail_iceberg::IcebergPhysicalPlanner;
 use sail_logical_optimizer::rewrite_nested_nullability_casts;
 use sail_logical_plan::barrier::BarrierNode;
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::map_partitions::MapPartitionsNode;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::range::RangeNode;
@@ -77,6 +78,7 @@ use sail_logical_plan::tail::TailNode;
 use sail_physical_optimizer::SharedCteRestrictions;
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
+use sail_physical_plan::join_hint::JoinHintExec;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
@@ -657,6 +659,14 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 node.names().to_vec(),
                 node.schema().inner().clone(),
             ))
+        } else if let Some(node) = node.as_any().downcast_ref::<JoinHintNode>() {
+            let [input] = physical_inputs else {
+                return internal_err!("JoinHint requires exactly one physical input");
+            };
+            Arc::new(JoinHintExec {
+                input: Arc::clone(input),
+                strategy: node.strategy,
+            })
         } else if let Some(node) = node.as_any().downcast_ref::<ExplicitRepartitionNode>() {
             let [input] = physical_inputs else {
                 return internal_err!(

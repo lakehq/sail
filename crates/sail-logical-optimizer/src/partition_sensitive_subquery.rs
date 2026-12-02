@@ -8,6 +8,7 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result};
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion_expr::{Expr, Filter, LogicalPlan, Projection};
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::seeded_random::SeededRandomNode;
 use sail_logical_plan::spark_partition_id::SparkPartitionIdNode;
@@ -58,10 +59,10 @@ fn is_correlated(plan: &LogicalPlan) -> bool {
         .unwrap_or(true)
 }
 
-/// Returns whether the plan is an operator that depends on the rows of each partition over
-/// an input with outer references, which prevents the decorrelation of the subquery.
+/// A partition-sensitive operator or a join hint over outer references blocks decorrelation.
 fn is_blocked(plan: &LogicalPlan) -> bool {
-    is_partition_sensitive(plan) && plan.inputs().into_iter().any(is_correlated)
+    (is_partition_sensitive(plan) || JoinHintNode::from_plan(plan).is_some())
+        && plan.inputs().into_iter().any(is_correlated)
 }
 
 fn rewrite_subqueries(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
@@ -139,6 +140,9 @@ fn unblock(plan: LogicalPlan, aggregated: bool) -> Result<Transformed<LogicalPla
         .transform_data(|plan| {
             if !is_blocked(&plan) {
                 return Ok(Transformed::no(plan));
+            }
+            if JoinHintNode::from_plan(&plan).is_some() {
+                return JoinHintNode::unblock_correlation(plan);
             }
             if let Some(plan) = pull_up(&plan, aggregated)? {
                 return Ok(Transformed::yes(plan));
