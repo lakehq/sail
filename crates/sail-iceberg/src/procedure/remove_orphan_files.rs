@@ -773,6 +773,52 @@ mod tests {
                 .is_err(),
             "expire_snapshots must preserve strict scheme checks"
         );
+
+        // Multiple v1 inline snapshots sharing manifests must read each physical manifest once.
+        let counted = Arc::new(crate::io::test_store::TestStore::new(store.base.clone()));
+        let counted_store = StoreContext::new(counted.clone(), &url).expect("counted store");
+        let mut inline_metadata = metadata.clone();
+        inline_metadata.format_version = FormatVersion::V1;
+        inline_metadata.current_snapshot_id = Some(20);
+        inline_metadata.snapshots = serde_json::from_value(serde_json::json!([
+            {
+                "snapshot-id": 10,
+                "timestamp-ms": 100,
+                "manifests": ["s3a://bucket/table/metadata/input-0.avro"],
+                "summary": {"operation": "append"}
+            },
+            {
+                "snapshot-id": 20,
+                "parent-snapshot-id": 10,
+                "timestamp-ms": 200,
+                "manifests": ["s3n://bucket/table/metadata/input-0.avro"],
+                "summary": {"operation": "append"}
+            }
+        ]))
+        .expect("inline snapshots");
+        let (inline_reachable, inline_conflicts) = referenced_table_paths(
+            &counted_store,
+            &url,
+            &inline_metadata,
+            OrphanPrefixes {
+                same_store: &same_store,
+                matches: &leaf_matches,
+            },
+        )
+        .await
+        .expect("inline v1 orphan inventory");
+        assert!(inline_conflicts.is_empty());
+        assert_eq!(
+            inline_reachable,
+            HashSet::from([
+                Path::from("table/metadata/input-0.avro"),
+                Path::from("table/data/1.parquet"),
+            ]),
+        );
+        assert_eq!(
+            *counted.gets.lock().expect("gets"),
+            std::collections::HashMap::from([("table/metadata/input-0.avro".to_string(), 1)]),
+        );
     }
 
     #[derive(Debug)]

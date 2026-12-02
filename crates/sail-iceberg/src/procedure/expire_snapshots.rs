@@ -643,50 +643,62 @@ async fn scan_inventory(
             if snapshot.key_id.is_some() {
                 return plan_err!("Iceberg garbage collection requires unencrypted manifest lists");
             }
-            let (list_path, list) = match (&snapshot.manifests, snapshot.manifest_list.is_empty()) {
-                (Some(paths), true) if matches!(&scope, InventoryScope::Orphans(_)) => {
-                    for path in paths {
-                        scope.metadata_path(store, url, path)?;
-                    }
-                    (
-                        None,
-                        crate::io::load_snapshot_manifest_list(store, snapshot).await?,
-                    )
-                }
-                (None, false) => {
-                    let path = result.insert(
-                        &scope,
-                        store,
-                        url,
-                        &snapshot.manifest_list,
-                        InventoryEntry { kind: 4, selected },
-                        max_paths,
-                    )?;
-                    if let Some(specs) = lists.get(&path) {
-                        if !selected {
-                            result.specs.extend(specs);
+            let (list_path, manifest_list) =
+                match (&snapshot.manifests, snapshot.manifest_list.is_empty()) {
+                    (Some(_), true) if matches!(&scope, InventoryScope::Orphans(_)) => (None, None),
+                    (None, false) => {
+                        let path = result.insert(
+                            &scope,
+                            store,
+                            url,
+                            &snapshot.manifest_list,
+                            InventoryEntry { kind: 4, selected },
+                            max_paths,
+                        )?;
+                        if let Some(specs) = lists.get(&path) {
+                            if !selected {
+                                result.specs.extend(specs);
+                            }
+                            continue;
                         }
-                        continue;
+                        let bytes = store.base.get(&path).await?.bytes().await?;
+                        let list =
+                            ManifestList::parse_with_version(&bytes, metadata.format_version)
+                                .map_err(DataFusionError::Execution)?;
+                        (Some(path), Some(list))
                     }
-                    let bytes = store.base.get(&path).await?.bytes().await?;
-                    let list = ManifestList::parse_with_version(&bytes, metadata.format_version)
-                        .map_err(DataFusionError::Execution)?;
-                    (Some(path), list)
-                }
-                _ => return plan_err!("Invalid or unsupported inline Iceberg manifests"),
-            };
-            for descriptor in list.entries() {
-                if descriptor.key_metadata.is_some() {
+                    _ => return plan_err!("Invalid or unsupported inline Iceberg manifests"),
+                };
+            let descriptors = manifest_list
+                .iter()
+                .flat_map(|list| list.entries())
+                .map(|d| {
+                    (
+                        d.manifest_path.as_str(),
+                        Some(d.partition_spec_id),
+                        d.key_metadata.is_some(),
+                    )
+                })
+                .chain(
+                    snapshot
+                        .manifests
+                        .iter()
+                        .take(usize::from(manifest_list.is_none()))
+                        .flatten()
+                        .map(|path| (path.as_str(), None, false)),
+                );
+            for (manifest_path, spec_id, encrypted) in descriptors {
+                if encrypted {
                     return plan_err!(
                         "Iceberg garbage collection does not support encrypted manifests"
                     );
                 }
-                specs.insert(descriptor.partition_spec_id);
+                specs.extend(spec_id);
                 let path = result.insert(
                     &scope,
                     store,
                     url,
-                    &descriptor.manifest_path,
+                    manifest_path,
                     InventoryEntry { kind: 3, selected },
                     max_paths,
                 )?;
