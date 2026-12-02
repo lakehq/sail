@@ -28,6 +28,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use object_store::ObjectMeta;
 use sail_cache::scope::scoped_file_metadata_cache;
+use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
     StructFieldMatching,
@@ -93,7 +94,7 @@ pub struct IcebergScan {
     /// Optional file-local row-index metadata column for row-level write planning.
     row_index_column_name: Option<String>,
     /// Candidate-file selection only; never a row filter on the rewrite input.
-    copy_on_write_predicate: Option<Expr>,
+    candidate_file_predicate: Option<Expr>,
     /// Whether to use the metadata-as-data read path (lazy manifest scanning)
     metadata_as_data_read: bool,
     /// Preserve physical file reads when expressions require input-file provenance.
@@ -114,7 +115,7 @@ impl IcebergScan {
         !self.metadata_as_data_read
             && self.file_column_name.is_none()
             && self.row_index_column_name.is_none()
-            && self.copy_on_write_predicate.is_none()
+            && self.candidate_file_predicate.is_none()
     }
 
     pub(crate) fn exact_statistics(&self, planned: &IcebergScanPlan) -> Option<Statistics> {
@@ -197,7 +198,7 @@ impl IcebergScan {
             arrow_schema,
             file_column_name: None,
             row_index_column_name: None,
-            copy_on_write_predicate: None,
+            candidate_file_predicate: None,
             metadata_as_data_read: false,
         })
     }
@@ -234,7 +235,7 @@ impl IcebergScan {
             arrow_schema,
             file_column_name: None,
             row_index_column_name: None,
-            copy_on_write_predicate: None,
+            candidate_file_predicate: None,
             metadata_as_data_read: false,
         })
     }
@@ -330,8 +331,8 @@ impl IcebergScan {
         self.snapshot.as_ref()
     }
 
-    pub(crate) fn select_copy_on_write_candidates(mut self, predicate: Expr) -> Self {
-        self.copy_on_write_predicate = Some(predicate);
+    pub(crate) fn select_candidate_files(mut self, predicate: Expr) -> Self {
+        self.candidate_file_predicate = Some(predicate);
         self
     }
 
@@ -675,7 +676,9 @@ impl IcebergScan {
             .map(|field| {
                 let index = schema.index_of(field.name())?;
                 let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-                let column = if schema.field(index).data_type() == field.data_type() {
+                let column = if schema.field(index).data_type() == field.data_type()
+                    && schema.field(index).is_nullable() == field.is_nullable()
+                {
                     column
                 } else {
                     Arc::new(SchemaEvolutionCastColumnExpr::new_with_matching(
@@ -715,7 +718,7 @@ impl IcebergScan {
         let parquet_options = crate::datasource::parquet::parquet_options(
             &self.arrow_schema,
             nan_free,
-            session.config().options().execution.parquet.clone(),
+            session.config_options().execution.parquet.clone(),
         );
         let schema = TableSchema::builder(self.arrow_schema.clone());
         let schema = if self.file_column_name.is_some() {
@@ -724,8 +727,7 @@ impl IcebergScan {
             schema
         };
         Arc::new(
-            ParquetSource::new(schema.build())
-                .with_table_parquet_options(parquet_options)
+            with_parquet_options(ParquetSource::new(schema.build()), parquet_options)
                 .with_parquet_file_reader_factory(reader_factory),
         )
     }
@@ -739,7 +741,7 @@ impl IcebergScan {
         let parquet_options = crate::datasource::parquet::parquet_options(
             &self.arrow_schema,
             false,
-            session.config().options().execution.parquet.clone(),
+            session.config_options().execution.parquet.clone(),
         );
         let table_schema = TableSchema::builder(self.arrow_schema.clone())
             .with_table_partition_cols(vec![
@@ -758,8 +760,7 @@ impl IcebergScan {
             .with_virtual_columns(vec![parquet_row_position_field(&self.output_schema)])
             .build();
         Arc::new(
-            ParquetSource::new(table_schema)
-                .with_table_parquet_options(parquet_options)
+            with_parquet_options(ParquetSource::new(table_schema), parquet_options)
                 .with_parquet_file_reader_factory(reader_factory),
         )
     }
@@ -2483,7 +2484,7 @@ mod tests {
             ),
             (
                 "copy-on-write candidates",
-                read_scan.select_copy_on_write_candidates(col("id").gt(lit(1))),
+                read_scan.select_candidate_files(col("id").gt(lit(1))),
             ),
         ] {
             let source = Arc::new(IcebergTableSource::new(Arc::new(scan)));

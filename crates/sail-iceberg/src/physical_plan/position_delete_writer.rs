@@ -210,6 +210,7 @@ impl PositionDeleteAccumulator {
         table_store: &StoreContext,
         data_store: &StoreContext,
         data_url: &Url,
+        metadata_size_hint: Option<usize>,
     ) -> Result<Vec<DataFile>> {
         if self.rows_by_group.is_empty() {
             return Ok(vec![]);
@@ -227,6 +228,7 @@ impl PositionDeleteAccumulator {
                     table_store,
                     &target.positional_deletes,
                     &path,
+                    metadata_size_hint,
                 )
                 .await?;
                 if combined
@@ -403,16 +405,24 @@ fn position_delete_arrow_schema() -> Schema {
 #[cfg(test)]
 #[expect(clippy::expect_used)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+    use parquet::arrow::ArrowWriter;
+
     use super::*;
+    use crate::io::test_store::TestStore;
+    use crate::physical_plan::delete_apply_exec::load_deleted_positions;
     use crate::spec::delete_index::PositionDeleteFile;
-    use crate::spec::{PartitionSpec, PrimitiveLiteral, Transform};
+    use crate::spec::{DataFileFormat, PartitionSpec, PrimitiveLiteral, Transform};
 
     #[test]
     fn dv_writer_needs_only_pinned_file_metadata_and_existing_delete_blobs() {
         futures::executor::block_on(async {
             let url = Url::parse("file:///table/data/").expect("URL");
-            let store = StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url)
-                .expect("store");
+            let store = StoreContext::new(Arc::new(InMemory::new()), &url).expect("store");
             let partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Double(
                 0.1.into(),
             )))];
@@ -477,15 +487,16 @@ mod tests {
                 .add_batch(&base, &batch, "file", "pos")
                 .expect("positions");
             let files = accumulator
-                .finish_deletion_vectors(&store, &store, &url)
+                .finish_deletion_vectors(&store, &store, &url, None)
                 .await
                 .expect("DV without manifests");
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].partition, partition);
-            let positions = super::super::delete_apply_exec::load_deleted_positions(
+            let positions = load_deleted_positions(
                 &store,
                 &[PositionDeleteFile::try_from(&files[0]).expect("descriptor")],
                 path,
+                None,
             )
             .await
             .expect("read DV");
@@ -501,5 +512,101 @@ mod tests {
                     .is_err()
             );
         });
+    }
+
+    #[tokio::test]
+    async fn finish_deletion_vectors_uses_metadata_size_hint()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let url = Url::parse("memory://iceberg/table/")?;
+        let path = "memory://iceberg/table/source.parquet";
+        let delete_schema = Arc::new(position_delete_arrow_schema());
+        let existing_deletes = ArrowRecordBatch::try_new(
+            Arc::clone(&delete_schema),
+            vec![
+                Arc::new(StringArray::from(vec![path])),
+                Arc::new(Int64Array::from(vec![0])),
+            ],
+        )?;
+        let mut writer = ArrowWriter::try_new(Vec::new(), delete_schema, None)?;
+        writer.write(&existing_deletes)?;
+        let bytes = writer.into_inner()?;
+        let size = bytes.len() as u64;
+
+        let base = IcebergBaseWriteContext {
+            format_version: FormatVersion::V3,
+            partition_specs: vec![
+                PartitionSpec::builder()
+                    .add_field(1, "p", Transform::Identity)
+                    .build(),
+            ],
+            default_spec_id: 0,
+            properties: Default::default(),
+            last_column_id: 1,
+            current_schema_id: 0,
+            last_partition_id: 1000,
+            current_snapshot_id: Some(99),
+        };
+        let metadata = RowLevelFileMetadata {
+            partition: vec![Some(Literal::Primitive(PrimitiveLiteral::Int(7)))],
+            deletion_vector: Some(DeletionVectorTarget {
+                snapshot_id: 99,
+                record_count: 5,
+                positional_deletes: vec![PositionDeleteFile::File {
+                    path: "memory://iceberg/table/existing-deletes.parquet".to_string(),
+                    size,
+                    file_format: DataFileFormat::Parquet,
+                }],
+            }),
+        };
+        let encoded = serde_json::to_string(&metadata)?;
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("file", DataType::Utf8, false),
+            Field::new("pos", DataType::Int64, false),
+            Field::new(MERGE_PARTITION_SPEC_ID_COLUMN, DataType::Int32, false),
+            Field::new(MERGE_FILE_METADATA_COLUMN, DataType::Utf8, false),
+        ]));
+        let batch = ArrowRecordBatch::try_new(
+            input_schema,
+            vec![
+                Arc::new(StringArray::from(vec![path, path])),
+                Arc::new(Int64Array::from(vec![1, 3])),
+                Arc::new(Int32Array::from(vec![0, 0])),
+                Arc::new(StringArray::from(vec![encoded.as_str(), encoded.as_str()])),
+            ],
+        )?;
+
+        for hint in [size as usize, 16] {
+            let test_store = Arc::new(TestStore::new(Arc::new(InMemory::new())));
+            test_store
+                .put(
+                    &ObjectPath::from("table/existing-deletes.parquet"),
+                    bytes.clone().into(),
+                )
+                .await?;
+            let table_store = StoreContext::new(test_store.clone(), &url)?;
+            let data_store = StoreContext::new(Arc::new(InMemory::new()), &url)?;
+
+            let mut accumulator = PositionDeleteAccumulator::try_new(&base)?;
+            accumulator.add_batch(&base, &batch, "file", "pos")?;
+            let files = accumulator
+                .finish_deletion_vectors(&table_store, &data_store, &url, Some(hint))
+                .await?;
+            assert_eq!(files.len(), 1);
+            let positions = load_deleted_positions(
+                &data_store,
+                &[PositionDeleteFile::try_from(&files[0])?],
+                path,
+                None,
+            )
+            .await?;
+            assert_eq!(positions, RoaringTreemap::from_iter([0, 1, 3]));
+            let largest_read = test_store.largest_read.load(Ordering::Relaxed);
+            if hint == size as usize {
+                assert_eq!(largest_read, hint);
+            } else {
+                assert!(largest_read < size as usize, "largest read {largest_read}");
+            }
+        }
+        Ok(())
     }
 }

@@ -66,12 +66,37 @@ impl Table {
             }
         };
         log::trace!("Found Iceberg metadata file at {}", metadata_location);
-        let metadata_data =
-            metadata_loader::load_metadata_file_bytes(&object_store, &metadata_file).await?;
+        let metadata_data = metadata_loader::load_registered_metadata(
+            runtime,
+            &object_store,
+            Some(&metadata_location),
+            &metadata_file,
+        )
+        .await?;
         let metadata = TableMetadata::from_json(&metadata_data).map_err(|e| {
             log::trace!("Failed to parse table metadata: {:?}", e);
             DataFusionError::External(Box::new(e))
         })?;
+
+        let (table_url, store_ctx) = match metadata_root_on_other_authority(
+            &table_url,
+            &metadata.location,
+        ) {
+            Some(metadata_url) => {
+                log::debug!(
+                    "Iceberg table location {} is on a different authority than {}; reading the table from its metadata location",
+                    metadata_url,
+                    table_url,
+                );
+                let store = runtime
+                    .object_store_registry
+                    .get_store(&metadata_url)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let store_ctx = StoreContext::new(store, &metadata_url)?;
+                (metadata_url, store_ctx)
+            }
+            None => (table_url, store_ctx),
+        };
 
         Ok(Self {
             table_url,
@@ -338,4 +363,68 @@ fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Option<&Snapshot> {
                     .then_with(|| a.snapshot_id().cmp(&b.snapshot_id()))
             })
     })
+}
+
+/// Return the metadata's own table location when it names the same scheme as `table_url` but a
+/// different authority (bucket, container, or account).
+///
+/// Every path in Iceberg metadata is an absolute URI under the table's metadata `location`.
+/// `StoreContext` reads those paths through the store of `table_url`, keeping only their path
+/// component, so a catalog that reports the table under another authority than the one the files
+/// were written under would make Sail read paths of one authority from another. Microsoft
+/// OneLake does this: a table written through the GUID address
+/// (`abfss://<workspace-id>@onelake.../<item-id>/Tables/...`) is reported by the catalog under
+/// its friendly name (`abfss://<workspace>@onelake.../<item>.Lakehouse/Tables/...`).
+fn metadata_root_on_other_authority(table_url: &Url, metadata_location: &str) -> Option<Url> {
+    let metadata_url = sail_data_source::parse_absolute_directory_url(metadata_location)?;
+    (metadata_url.scheme() == table_url.scheme()
+        && metadata_url.authority() != table_url.authority())
+    .then_some(metadata_url)
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::common::{DataFusionError, Result};
+    use url::Url;
+
+    use super::metadata_root_on_other_authority;
+
+    fn url(raw: &str) -> Result<Url> {
+        Url::parse(raw).map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+
+    #[test]
+    fn metadata_location_on_another_authority_becomes_the_table_root() -> Result<()> {
+        let table_url =
+            url("abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/raw/t/")?;
+        let root = metadata_root_on_other_authority(
+            &table_url,
+            "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t",
+        );
+        assert_eq!(
+            root,
+            Some(url(
+                "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t/"
+            )?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_location_on_the_same_authority_keeps_the_table_url() -> Result<()> {
+        let table_url = url("s3://bucket/warehouse/db/t/")?;
+        for location in ["s3://bucket/old/db/t", "s3://bucket/warehouse/db/t"] {
+            assert_eq!(metadata_root_on_other_authority(&table_url, location), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_location_with_another_scheme_keeps_the_table_url() -> Result<()> {
+        let table_url = url("s3://bucket/db/t/")?;
+        for location in ["s3a://other/db/t", "db/t"] {
+            assert_eq!(metadata_root_on_other_authority(&table_url, location), None);
+        }
+        Ok(())
+    }
 }

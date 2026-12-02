@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::Schema;
@@ -9,7 +10,9 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use log::{error, warn};
 use prost::Message;
 use sail_common::actor::{ActorAction, ActorContext};
+use sail_common::config::GRPC_MAX_MESSAGE_LENGTH_DEFAULT;
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::extension::{TaskCommitMessages, task_context_with_extension};
 use tokio::sync::oneshot;
 
 use crate::driver::{DriverMessage, TaskStatus};
@@ -20,8 +23,18 @@ use crate::stream::writer::{TaskStreamChannelSink, TaskStreamSink};
 use crate::task::definition::TaskDefinition;
 use crate::task_runner::monitor::TaskMonitor;
 use crate::task_runner::preparation::TaskPreparation;
-use crate::task_runner::{TaskRunnerActor, TaskRunnerPlacement};
-use crate::worker::{WorkerLocation, WorkerMessage};
+use crate::task_runner::{TaskBatchContext, TaskRunnerActor, TaskRunnerPlacement};
+use crate::worker::r#gen::JobSession;
+use crate::worker::{WorkerLocation, WorkerMessage, create_job_context};
+
+/// The bytes of a task status report that are kept for everything but
+/// the commit messages of the task, such as the message of an error.
+const TASK_STATUS_REPORT_RESERVE: usize = 1024 * 1024;
+
+/// The byte limit for the commit messages of one task status report. Larger
+/// sets of messages are sent in several reports, each well within the message
+/// size limit of the transport.
+const TASK_STATUS_REPORT_COMMIT_MESSAGES: usize = 16 * 1024 * 1024;
 
 impl TaskRunnerActor {
     pub(super) fn handle_run_task_batch(
@@ -31,7 +44,7 @@ impl TaskRunnerActor {
         stage: usize,
         tasks: Vec<TaskAttempt>,
         definition: Arc<TaskDefinition>,
-        context: Arc<TaskContext>,
+        context: TaskBatchContext,
         peers: Vec<WorkerLocation>,
     ) -> ExecutionResult<()> {
         // Peer tracking is independent of task admission, including canceled or replayed batches.
@@ -64,9 +77,25 @@ impl TaskRunnerActor {
         let proto = Arc::new(PhysicalPlanNode::decode(definition.plan.as_ref()).map_err(
             |error| ExecutionError::InvalidArgument(format!("invalid physical plan: {error}")),
         )?);
+        // Build the job context so task preparation converts the plan with the job's options.
+        let context = match context {
+            TaskBatchContext::Driver(context) => context,
+            TaskBatchContext::Worker(session) => {
+                let TaskRunnerPlacement::Worker { context, .. } = &self.placement else {
+                    return Err(ExecutionError::InternalError(
+                        "worker task batch sent to driver task runner".to_string(),
+                    ));
+                };
+                Self::resolve_job_context(&mut self.job_contexts, job_id, context, &session)?
+            }
+        };
         self.tasks.record_batch(job_id, stage, &tasks);
         for task in tasks {
             let key = task.task_key(job_id, stage);
+            // Each message must fit in one status report of the task.
+            let commit_messages = Arc::new(TaskCommitMessages::with_limit(
+                GRPC_MAX_MESSAGE_LENGTH_DEFAULT - TASK_STATUS_REPORT_RESERVE,
+            ));
             let stream = TaskPreparation {
                 session_id: self.session_id.clone(),
                 handle: ctx.handle().clone(),
@@ -76,11 +105,14 @@ impl TaskRunnerActor {
                 key.clone(),
                 definition.clone(),
                 proto.clone(),
-                context.clone(),
+                task_context_with_extension(&context, Arc::clone(&commit_messages)),
             );
             let (tx, rx) = oneshot::channel();
             self.signals.insert(key.clone(), tx);
-            ctx.spawn(TaskMonitor::new(ctx.handle().clone(), key, stream, rx).supervise());
+            ctx.spawn(
+                TaskMonitor::new(ctx.handle().clone(), key, stream, rx, commit_messages)
+                    .supervise(),
+            );
         }
         Ok(())
     }
@@ -93,8 +125,26 @@ impl TaskRunnerActor {
         ActorAction::Continue
     }
 
+    /// Returns the task context of a job on a worker, which is created on the first task batch
+    /// of the job and dropped when the job is closed (a lost `CleanUpJob` keeps it until the
+    /// worker stops, like the other per-job state).
+    pub(super) fn resolve_job_context(
+        job_contexts: &mut HashMap<JobId, Arc<TaskContext>>,
+        job_id: JobId,
+        worker: &TaskContext,
+        session: &JobSession,
+    ) -> ExecutionResult<Arc<TaskContext>> {
+        if let Some(context) = job_contexts.get(&job_id) {
+            return Ok(context.clone());
+        }
+        let context = Arc::new(create_job_context(worker, session.config_options()?));
+        job_contexts.insert(job_id, context.clone());
+        Ok(context)
+    }
+
     pub(super) fn handle_close_job(&mut self, job_id: JobId) -> ActorAction {
         self.tasks.close_job(job_id);
+        self.job_contexts.remove(&job_id);
         self.extensions.local_streams.remove_streams(job_id, None);
         self.signals.retain(|key, _| key.job_id != job_id);
         ActorAction::Continue
@@ -107,20 +157,41 @@ impl TaskRunnerActor {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        commit_messages: Vec<Vec<u8>>,
     ) -> ActorAction {
         if !matches!(status, TaskStatus::Running) {
             self.signals.remove(&key);
         }
+        let mut reports =
+            commit_message_reports(commit_messages, TASK_STATUS_REPORT_COMMIT_MESSAGES);
+        let last = reports.pop().unwrap_or_default();
         match &mut self.placement {
             TaskRunnerPlacement::Driver { driver } => {
                 let driver = driver.clone();
                 ctx.spawn(async move {
+                    for commit_messages in reports {
+                        if driver
+                            .send(DriverMessage::UpdateTask {
+                                key: key.clone(),
+                                status: TaskStatus::Running,
+                                message: None,
+                                cause: None,
+                                commit_messages,
+                                sequence: None,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     let _ = driver
                         .send(DriverMessage::UpdateTask {
                             key,
                             status,
                             message,
                             cause,
+                            commit_messages: last,
                             sequence: None,
                         })
                         .await;
@@ -134,7 +205,17 @@ impl TaskRunnerActor {
                 ..
             } => {
                 let seq = *sequence;
-                *sequence = match seq.checked_add(1) {
+                let count = match u64::try_from(reports.len())
+                    .ok()
+                    .and_then(|n| n.checked_add(1))
+                {
+                    Some(n) => n,
+                    None => {
+                        error!("sequence number overflow");
+                        return ActorAction::Stop;
+                    }
+                };
+                *sequence = match seq.checked_add(count) {
                     Some(s) => s,
                     None => {
                         error!("sequence number overflow");
@@ -145,15 +226,54 @@ impl TaskRunnerActor {
                 let worker = worker.clone();
                 let retry_strategy = retry_strategy.clone();
                 ctx.spawn(async move {
+                    // Send intermediate commit-message chunks sequentially with
+                    // `Running` status before the final status of the attempt,
+                    // so every message is recorded before the attempt ends.
+                    for (i, commit_messages) in reports.into_iter().enumerate() {
+                        let chunk_seq = seq + i as u64;
+                        let output = retry_strategy
+                            .run(|| {
+                                let driver = driver.clone();
+                                let key = key.clone();
+                                let commit_messages = commit_messages.clone();
+                                async move {
+                                    driver
+                                        .report_task_status(
+                                            key,
+                                            TaskStatus::Running,
+                                            None,
+                                            None,
+                                            commit_messages,
+                                            chunk_seq,
+                                        )
+                                        .await
+                                }
+                            })
+                            .await;
+                        if let Err(error) = output {
+                            error!("failed to report task status with retries: {error}");
+                            let _ = worker.send(WorkerMessage::Shutdown).await;
+                            return;
+                        }
+                    }
+                    let last_seq = seq + (count - 1);
                     let output = retry_strategy
                         .run(|| {
                             let driver = driver.clone();
                             let key = key.clone();
                             let message = message.clone();
                             let cause = cause.clone();
+                            let commit_messages = last.clone();
                             async move {
                                 driver
-                                    .report_task_status(key, status, message, cause, seq)
+                                    .report_task_status(
+                                        key,
+                                        status,
+                                        message,
+                                        cause,
+                                        commit_messages,
+                                        last_seq,
+                                    )
                                     .await
                             }
                         })
@@ -442,5 +562,56 @@ impl TaskRunnerActor {
 
     pub(super) fn handle_shutdown(&mut self) -> ActorAction {
         ActorAction::Stop
+    }
+}
+
+/// Groups the commit messages of a task into chunks of at most `limit` bytes,
+/// with at least one message per chunk.
+fn commit_message_reports(messages: Vec<Vec<u8>>, limit: usize) -> Vec<Vec<Vec<u8>>> {
+    let mut reports = vec![];
+    let mut report = vec![];
+    let mut size: usize = 0;
+    for message in messages {
+        if !report.is_empty() && size.saturating_add(message.len()) > limit {
+            reports.push(std::mem::take(&mut report));
+            size = 0;
+        }
+        size = size.saturating_add(message.len());
+        report.push(message);
+    }
+    if !report.is_empty() {
+        reports.push(report);
+    }
+    reports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::commit_message_reports;
+
+    #[test]
+    fn test_commit_message_reports() {
+        assert_eq!(
+            commit_message_reports(vec![], 4),
+            Vec::<Vec<Vec<u8>>>::new()
+        );
+        let messages = || vec![vec![1, 2], vec![3, 4], vec![5]];
+        assert_eq!(
+            commit_message_reports(messages(), 0),
+            vec![vec![vec![1, 2]], vec![vec![3, 4]], vec![vec![5]]]
+        );
+        assert_eq!(
+            commit_message_reports(messages(), 4),
+            vec![vec![vec![1, 2], vec![3, 4]], vec![vec![5]]]
+        );
+        assert_eq!(
+            commit_message_reports(messages(), 5),
+            vec![vec![vec![1, 2], vec![3, 4], vec![5]]]
+        );
+        // A message larger than the soft chunk target still forms a single report.
+        assert_eq!(
+            commit_message_reports(vec![vec![1, 2, 3, 4, 5], vec![6]], 3),
+            vec![vec![vec![1, 2, 3, 4, 5]], vec![vec![6]]]
+        );
     }
 }

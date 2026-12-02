@@ -12,10 +12,11 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{CastExpr, Column};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+use sail_common_datafusion::schema_evolution::SchemaEvolutionCastColumnExpr;
 use sail_data_source::options::ResolveOptions;
 
 use crate::datasource::pruning::{partition_filter_mask, select_files_for_limit};
@@ -28,7 +29,7 @@ use crate::datasource::{
     rewrite_predicate_for_column_mapping, simplify_expr,
 };
 use crate::delta_log::LogStoreRef;
-use crate::logical::table_source::DeltaMetadataAggregateSource;
+use crate::logical::table_source::{DeltaMetadataAggregateSource, DeltaTableSource};
 use crate::options::r#gen::DeltaWriteOptions;
 use crate::physical_plan::planner::metadata_predicate::{
     build_metadata_filter, predicate_requires_stats,
@@ -52,15 +53,15 @@ pub(crate) enum DeltaFileSource {
 
 pub(crate) async fn plan_delta_scan(
     session: &dyn Session,
-    snapshot: &DeltaSnapshot,
-    log_store: &LogStoreRef,
-    config: &DeltaScanConfig,
+    source: &DeltaTableSource,
     file_source: DeltaFileSource,
     projection: Option<&Vec<usize>>,
     filters: &[Expr],
     limit: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let config = config.clone();
+    let snapshot = source.snapshot();
+    let log_store = source.log_store();
+    let config = source.config().clone();
     snapshot
         .ensure_data_read_supported()
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
@@ -167,15 +168,18 @@ pub(crate) async fn plan_delta_scan(
 
     let stats_source_schema = Arc::new(snapshot.schema().clone());
 
-    let pruning_expr = conjunction(
-        partition_filters
-            .iter()
-            .chain(&parquet_pushdown_filters)
-            .cloned(),
-    );
+    let mut stats_filters = parquet_pushdown_filters.clone();
+    for predicate in &source.file_predicates {
+        if predicate_requires_stats(predicate, partition_cols) {
+            stats_filters.push(predicate.clone());
+        } else {
+            partition_filters.push(predicate.clone());
+        }
+    }
+    let pruning_expr = conjunction(partition_filters.iter().chain(&stats_filters).cloned());
     let partition_predicate = conjunction(partition_filters);
-    let pruning_predicate = if let Some(expr) = conjunction(parquet_pushdown_filters.clone()) {
-        let df_schema = logical_schema.clone().to_dfschema()?;
+    let pruning_predicate = if let Some(expr) = conjunction(stats_filters) {
+        let df_schema = full_logical_schema.clone().to_dfschema()?;
         Some(simplify_expr(session, &df_schema, expr).map_err(|e| {
             datafusion::common::DataFusionError::Plan(format!(
                 "failed to simplify scan pruning filter: {e}"
@@ -204,7 +208,7 @@ pub(crate) async fn plan_delta_scan(
             if let Some(predicate) = pruning_predicate.as_ref() {
                 let pruning_mask = crate::datasource::pruning::prune_adds_by_physical_predicate(
                     files.as_ref(),
-                    Arc::clone(&logical_schema),
+                    Arc::clone(&full_logical_schema),
                     Arc::clone(predicate),
                     kmode,
                 )?;
@@ -577,8 +581,9 @@ pub(crate) fn align_delta_scan_output(
                         target_field.data_type()
                     )));
                 }
-                Arc::new(CastExpr::new_with_target_field(
+                Arc::new(SchemaEvolutionCastColumnExpr::new(
                     column,
+                    Arc::clone(input_field),
                     Arc::clone(target_field),
                     None,
                 ))
@@ -601,7 +606,10 @@ pub(crate) fn align_delta_scan_output(
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use datafusion::arrow::array::{Int32Array, RecordBatch, StructArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+    use datafusion::execution::context::TaskContext;
+    use datafusion::physical_plan::collect;
     use datafusion::physical_plan::empty::EmptyExec;
 
     use super::*;
@@ -645,6 +653,58 @@ mod tests {
             error
                 .to_string()
                 .contains("did not restore timestamp field")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn align_delta_scan_output_handles_nullable_to_non_nullable_struct() -> Result<()> {
+        let input_struct_fields: Fields = vec![Field::new("a", DataType::Int32, true)].into();
+        let target_struct_fields: Fields = vec![Field::new("a", DataType::Int32, false)].into();
+        let input_schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(input_struct_fields.clone()),
+            true,
+        )]));
+        let target_schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(target_struct_fields),
+            false,
+        )]));
+
+        let clean_batch = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![Arc::new(StructArray::try_new(
+                input_struct_fields.clone(),
+                vec![Arc::new(Int32Array::from(vec![Some(42)]))],
+                None,
+            )?)],
+        )?;
+        let clean_input: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
+            &[vec![clean_batch]],
+            Arc::clone(&input_schema),
+            None,
+        )?;
+        let aligned = align_delta_scan_output(clean_input, Arc::clone(&target_schema))?;
+        let batches = collect(aligned, Arc::new(TaskContext::default())).await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), target_schema);
+
+        let dirty_batch = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![Arc::new(StructArray::try_new(
+                input_struct_fields,
+                vec![Arc::new(Int32Array::from(vec![None]))],
+                None,
+            )?)],
+        )?;
+        let dirty_input: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![dirty_batch]], input_schema, None)?;
+        let aligned = align_delta_scan_output(dirty_input, target_schema)?;
+        assert!(
+            collect(aligned, Arc::new(TaskContext::default()))
+                .await
+                .is_err()
         );
         Ok(())
     }

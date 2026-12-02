@@ -60,11 +60,11 @@ kube = { workspace = true }
 k8s-openapi = { workspace = true }
 rand = { workspace = true }
 url = { workspace = true }
+uuid = { workspace = true }
 readonly = { workspace = true }
 indexmap = { workspace = true }
 chrono = { workspace = true }
 bytes = { workspace = true }
-libc = { workspace = true }
 
 [build-dependencies]
 prost-build = { workspace = true }

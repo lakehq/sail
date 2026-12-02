@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: Apache-2.0
+
+import datetime
+import decimal
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from pysail.testing.spark.session import spark_session_factory
+
+pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail sends DataFusion session options to cluster workers")
+
+
+# Workers parse the options that the driver session sets, including values of enum and list types.
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("datafusion.explain.format", "tree"),
+        ("datafusion.explain.analyze_categories", "rows,bytes"),
+        ("datafusion.format.duration_format", "iso8601"),
+        ("datafusion.spark.map_key_dedup_policy", "LAST_WIN"),
+    ],
+)
+def test_cluster_job_runs_with_session_option(remote, key, value):
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.sql(f"SET {key} = '{value}'").collect()
+        rows = spark.range(0, 100, 1, 2).selectExpr("id % 3 AS k").groupBy("k").count().collect()
+    assert sorted((row.k, row["count"]) for row in rows) == [(0, 34), (1, 33), (2, 33)]
+
+
+def test_worker_observes_session_expressions_and_parquet_sink_options(remote, tmp_path):
+    out_dir = tmp_path / "written"
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+
+        # Worker-evaluated `elt` reads `enable_ansi_mode` directly from the job's ConfigOptions.
+        spark.sql("SET datafusion.execution.enable_ansi_mode = false").collect()
+        rows = spark.range(0, 4, 1, 2).repartition(2, "id").selectExpr("id", "elt(0, 'a', 'b') AS v").collect()
+        assert [(row.id, row.v) for row in sorted(rows, key=lambda r: r.id)] == [
+            (0, None),
+            (1, None),
+            (2, None),
+            (3, None),
+        ]
+        spark.sql("SET datafusion.execution.enable_ansi_mode = true").collect()
+        with pytest.raises(Exception, match=r"(?i)index.*out of bounds"):
+            spark.range(0, 4, 1, 2).repartition(2, "id").selectExpr("elt(0, 'a', 'b')").collect()
+        spark.sql("RESET datafusion.execution.enable_ansi_mode").collect()
+
+        # Worker-evaluated `map_from_arrays` honors `LAST_WIN` and reverts to `EXCEPTION` on RESET.
+        spark.sql("SET spark.sql.mapKeyDedupPolicy = LAST_WIN").collect()
+        dedup = (
+            spark.range(0, 4, 1, 2)
+            .repartition(2, "id")
+            .selectExpr(
+                "id", "map_from_arrays(array(1, 1), array('first', concat('last_', CAST(id AS STRING))))[1] AS v"
+            )
+            .collect()
+        )
+        assert sorted((row.id, row.v) for row in dedup) == [(i, f"last_{i}") for i in range(4)]
+        spark.sql("RESET").collect()
+        with pytest.raises(Exception, match=r"DUPLICATED_MAP_KEY|Duplicate map key"):
+            spark.range(0, 4, 1, 2).repartition(2, "id").selectExpr(
+                "map_from_arrays(array(1, 1), array('a', 'b'))"
+            ).collect()
+
+        # Worker Parquet writes honor session `max_row_group_size` and `compression`.
+        spark.sql("SET datafusion.execution.parquet.max_row_group_size = 25").collect()
+        spark.sql("SET datafusion.execution.parquet.compression = 'uncompressed'").collect()
+        spark.range(0, 100, 1, 2).repartition(2, "id").write.parquet(str(out_dir))
+        written = list(out_dir.glob("*.parquet"))
+        assert written
+        total_row_groups = 0
+        for file in written:
+            meta = pq.ParquetFile(file).metadata
+            total_row_groups += meta.num_row_groups
+            for rg in range(meta.num_row_groups):
+                assert meta.row_group(rg).num_rows <= 25
+                assert meta.row_group(rg).column(0).compression == "UNCOMPRESSED"
+        assert total_row_groups >= 4
+
+
+def test_cluster_dynamic_filter_and_nlj_constraints_prevent_join_deadlock(remote, tmp_path):
+    probe_dir = tmp_path / "probe"
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.range(0, 200, 1, 2).selectExpr("id", "id * 10 AS payload").write.parquet(str(probe_dir))
+
+        # Enabling dynamic filter pushdown and NLJ coordinated fallback in the session must not
+        # deadlock multi-partition HashJoinExec, NestedLoopJoinExec, or driver-placed range split
+        # stages (`ORDER BY`) in cluster mode.
+        spark.sql("SET datafusion.optimizer.enable_dynamic_filter_pushdown = true").collect()
+        spark.sql("SET datafusion.execution.enable_nlj_coordinated_fallback = true").collect()
+        spark.sql("SET datafusion.optimizer.hash_join_single_partition_threshold = 0").collect()
+        spark.sql("SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 0").collect()
+
+        build = spark.range(0, 50, 1, 2).selectExpr("id * 2 AS k")
+        probe = spark.read.parquet(str(probe_dir))
+        joined = build.join(probe, build.k == probe.id).orderBy("id")
+        plan = joined._explain_string()  # noqa: SLF001
+        assert "HashJoinExec: mode=Partitioned" in plan
+        assert "DynamicFilter" in plan
+        rows = joined.collect()
+        assert [(row.id, row.payload) for row in rows] == [(i * 2, i * 20) for i in range(50)]
+
+        # Non-equi LEFT join exercises multi-partition NestedLoopJoinExec on workers.
+        left = spark.range(0, 8, 1, 2).selectExpr("id AS lk")
+        right = spark.range(0, 8, 1, 2).selectExpr("id AS rk")
+        non_equi = left.join(right, left.lk + right.rk == 7, "left").orderBy("lk")
+        assert [(row.lk, row.rk) for row in non_equi.collect()] == [(i, 7 - i) for i in range(8)]
+
+        spark.sql("RESET").collect()
+
+
+def test_concurrent_cluster_queries_isolate_per_job_settings(remote, tmp_path):
+    # Within a single SparkSession, all jobs share the same DriverActor and WorkerActors.
+    # Pausing Job 1 mid-stream via `toLocalIterator()`, mutating session options on the same
+    # session, running Job 2 to completion, and then draining the rest of Job 1 verifies that
+    # concurrent JobIds keep isolated per-job contexts on workers.
+    int96_path = tmp_path / "int96.parquet"
+    ts = datetime.datetime(2024, 1, 2, 3, 4, 5, 678901, tzinfo=datetime.UTC)
+    row_count = 400
+    pq.write_table(
+        pa.table(
+            {"id": list(range(row_count)), "ts": [ts] * row_count},
+            schema=pa.schema([("id", pa.int64()), ("ts", pa.timestamp("us"))]),
+        ),
+        int96_path,
+        use_deprecated_int96_timestamps=True,
+        store_schema=False,
+    )
+
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.sql("SET datafusion.execution.batch_size = 2").collect()
+        spark.sql("SET datafusion.execution.enable_ansi_mode = false").collect()
+        spark.sql("SET datafusion.execution.parquet.coerce_int96 = 'ms'").collect()
+
+        job1 = (
+            spark.read.parquet(str(int96_path))
+            .repartition(2, "id")
+            .selectExpr("id", "unix_micros(ts) % 1000000 AS sub", "elt(0, 'x', 'y') AS e")
+        )
+        it = job1.toLocalIterator()
+        first = next(it)
+        assert first.sub == 678000
+        assert first.e is None
+
+        # Mutate the same session while Job 1 is still active and backpressured on workers.
+        spark.sql("SET datafusion.execution.batch_size = 64").collect()
+        spark.sql("SET datafusion.execution.enable_ansi_mode = true").collect()
+        spark.sql("SET datafusion.execution.parquet.coerce_int96 = 'us'").collect()
+
+        job2_rows = (
+            spark.read.parquet(str(int96_path))
+            .repartition(2, "id")
+            .selectExpr("unix_micros(ts) % 1000000 AS sub", "elt(1, 'x', 'y') AS e")
+            .collect()
+        )
+        assert len(job2_rows) == row_count
+        assert all(row.sub == 678901 and row.e == "x" for row in job2_rows)
+        with pytest.raises(Exception, match=r"(?i)index.*out of bounds"):
+            spark.range(0, 4, 1, 2).repartition(2, "id").selectExpr("elt(0, 'x', 'y')").collect()
+
+        # Resume and drain Job 1; remaining batches must still use Job 1's snapshot.
+        remaining = list(it)
+        job1_rows = [first, *remaining]
+        assert len(job1_rows) == row_count
+        assert all(row.sub == 678000 and row.e is None for row in job1_rows)
+
+
+def test_worker_session_options_preserve_non_spark_arrow_types(remote, tmp_path):
+    # Sail supports all Arrow types, including unsigned integers, Float16, Decimal256, Date64,
+    # Time64, Duration, LargeUtf8/LargeBinary, FixedSizeBinary, and FixedSizeList. Verify they
+    # scan, slice by `batch_size`, and shuffle cleanly on cluster workers under custom options.
+    for part in range(2):
+        base = part * 3
+        table = pa.table(
+            {
+                "k": pa.array([base, base + 1, base + 2], type=pa.int64()),
+                "u8": pa.array([1 + part, 200, None], type=pa.uint8()),
+                "u16": pa.array([10 + part, 60000, None], type=pa.uint16()),
+                "u32": pa.array([100 + part, 4000000000, None], type=pa.uint32()),
+                "u64": pa.array([1000 + part, 2**63 + 5, None], type=pa.uint64()),
+                "f16": pa.array([1.5, -2.0, None], type=pa.float16()),
+                "dec256": pa.array(
+                    [decimal.Decimal("12.345"), decimal.Decimal("-67.890"), None],
+                    type=pa.decimal256(40, 3),
+                ),
+                "large_str": pa.array([f"s{part}", "omega", None], type=pa.large_string()),
+                "large_bin": pa.array([b"ab", b"cd", None], type=pa.large_binary()),
+                "fixed_bin": pa.array([b"0123", b"4567", None], type=pa.binary(4)),
+                "date64": pa.array(
+                    [datetime.date(2024, 1, 2), datetime.date(2024, 1, 3), None],
+                    type=pa.date64(),
+                ),
+                "time64_ns": pa.array(
+                    [datetime.time(1, 2, 3), datetime.time(4, 5, 6), None],
+                    type=pa.time64("ns"),
+                ),
+                "dur_us": pa.array(
+                    [datetime.timedelta(seconds=5), datetime.timedelta(seconds=1), None],
+                    type=pa.duration("us"),
+                ),
+                "large_list": pa.array([[1, 2], [3], None], type=pa.large_list(pa.int32())),
+                "fixed_list": pa.array([[1, 2], [3, 4], None], type=pa.list_(pa.int32(), 2)),
+                "dict_str": pa.array(["x", "y", None], type=pa.dictionary(pa.int32(), pa.string())),
+            }
+        )
+        pq.write_table(table, tmp_path / f"part-{part}.parquet", store_schema=True)
+
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.sql("SET datafusion.execution.batch_size = 2").collect()
+        spark.sql("SET datafusion.execution.parquet.skip_metadata = false").collect()
+        spark.sql("SET datafusion.execution.parquet.metadata_size_hint = 128").collect()
+        shuffled = spark.read.parquet(str(tmp_path)).repartition(2, "k")
+        summary = shuffled.selectExpr(
+            "count(*) AS total",
+            "count(u8) AS n_u8",
+            "count(u16) AS n_u16",
+            "count(u32) AS n_u32",
+            "count(u64) AS n_u64",
+            "count(f16) AS n_f16",
+            "count(dec256) AS n_dec256",
+            "count(large_str) AS n_lstr",
+            "count(large_bin) AS n_lbin",
+            "count(fixed_bin) AS n_fbin",
+            "count(date64) AS n_d64",
+            "count(time64_ns) AS n_t64",
+            "count(dur_us) AS n_dur",
+            "count(large_list) AS n_llist",
+            "count(fixed_list) AS n_flist",
+            "count(dict_str) AS n_dict",
+            "max(u64) > min(u64) AS u64_ord",
+            "max(dur_us) > min(dur_us) AS dur_ord",
+        ).collect()[0]
+        assert tuple(summary) == (6, *(4,) * 15, True, True)

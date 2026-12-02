@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
 use datafusion::functions_aggregate::{
-    approx_distinct, average, bit_and_or_xor, bool_and_or, correlation, count, covariance,
-    grouping, median, stddev, sum, variance,
+    approx_distinct, average, correlation, count, covariance, grouping, median, stddev, sum,
+    variance,
 };
 use datafusion::functions_nested::string::array_to_string;
 use datafusion::functions_window::cume_dist::cume_dist_udwf;
@@ -44,6 +44,7 @@ use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAg
 use sail_function::aggregate::try_avg::TryAvg;
 use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
+use sail_function::aggregate::{bit_and_or_xor, bool_and_or};
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark_ntile_udwf};
 
@@ -744,6 +745,7 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
     use crate::function::common::WinFunctionBuilder as F;
     vec![
         // Window
+        ("counter_diff", F::unknown("counter_diff")),
         ("cume_dist", F::window(cume_dist_udwf)),
         ("dense_rank", F::window(dense_rank_udwf)),
         ("first", F::window(first_value_udwf)),
@@ -913,10 +915,15 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
 }
 
 pub(crate) fn get_built_in_window_function(name: &str) -> PlanResult<WinFunction> {
-    Ok(BUILT_IN_WINDOW_FUNCTIONS
-        .get(name)
-        .ok_or_else(|| PlanError::unsupported(format!("unknown window function: {name}")))?
-        .clone())
+    if let Some(function) = BUILT_IN_WINDOW_FUNCTIONS.get(name) {
+        return Ok(function.clone());
+    }
+    if super::aggregate::is_built_in_aggregate_function(name) {
+        return Err(PlanError::todo(format!("window function: {name}")));
+    }
+    Err(PlanError::unsupported(format!(
+        "unknown window function: {name}"
+    )))
 }
 
 pub(crate) fn list_built_in_window_function_names() -> impl Iterator<Item = &'static str> {

@@ -137,8 +137,6 @@ impl ExtensionPlanner for DeltaPhysicalPlanner {
         };
 
         let snapshot = source.snapshot();
-        let log_store = source.log_store();
-        let config = source.config();
         let filters = unnormalize_cols(scan.filters.clone());
         let projection = scan.projection.clone();
         let file_source = match (
@@ -168,9 +166,7 @@ impl ExtensionPlanner for DeltaPhysicalPlanner {
         };
         let plan = plan_delta_scan(
             session,
-            snapshot,
-            log_store,
-            config,
+            source,
             file_source,
             projection.as_ref(),
             &filters,
