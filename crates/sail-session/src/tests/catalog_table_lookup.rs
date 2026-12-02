@@ -1782,3 +1782,142 @@ async fn test_written_lookup_replace_table_uses_resolved_fqn_during_mid_statemen
 const NOT_FOUND: &str =
     "analysis error: Table not found: [TABLE_OR_VIEW_NOT_FOUND] Table or view not found";
 const ROW_LEVEL: &str = "not supported: row-level operations are only supported against tables";
+
+#[tokio::test]
+async fn test_csv_catalog_table_options_preserve_order_aliases_and_validation() -> TestResult {
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+
+    let fixture = Fixture::try_new(&[]).await?;
+    let store = Arc::new(InMemory::new());
+    fixture.session.runtime_env().register_object_store(
+        ObjectStoreUrl::parse("memory:///")?.as_ref(),
+        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+    );
+    fixture
+        .session
+        .extension::<DataSourceRegistry>()?
+        .register_data_source(Arc::new(
+            sail_data_source::formats::csv::CsvDataSource::default(),
+        ))?;
+    store
+        .put(&Path::from("csv_hdr/data.csv"), "a,b\n1,2\n3,4\n".into())
+        .await?;
+    store
+        .put(&Path::from("csv_sep/data.csv"), "1,2|3\n".into())
+        .await?;
+
+    let create_csv_table = |name: &str, location: &str| {
+        let string_col = |col: &str| CreateTableColumnOptions {
+            metadata: Default::default(),
+            name: col.to_string(),
+            data_type: DataType::Utf8,
+            nullable: true,
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+        };
+        let mut opts = create_table_options(&[]);
+        opts.columns = vec![string_col("c0"), string_col("c1")];
+        opts.format = "csv".to_string();
+        opts.location = Some(location.to_string());
+        let manager = fixture.session.extension::<CatalogManager>();
+        let name = name.to_string();
+        async move {
+            manager?.create_table(&[name.as_str()], opts).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        }
+    };
+    create_csv_table("csv_hdr", "memory:///csv_hdr/").await?;
+    create_csv_table("csv_sep", "memory:///csv_sep/").await?;
+
+    // Case 1: Case-variant duplicate header options must preserve last-option-wins order (5 rows).
+    let plan = union(
+        read_table(&["csv_hdr"], &[("header", "true"), ("HEADER", "false")]),
+        read_table(&["csv_hdr"], &[("HEADER", "false"), ("header", "true")]),
+    );
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(plan))
+        .await?
+        .plan;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    let batches = Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for r in 0..batch.num_rows() {
+            rows.push((
+                array_value_to_string(batch.column(0), r)?,
+                array_value_to_string(batch.column(1), r)?,
+            ));
+        }
+    }
+    assert_eq!(
+        rows.len(),
+        5,
+        "expected 3 + 2 rows without option collision, got: {rows:?}"
+    );
+
+    // Case 2: Alias delimiter options (`sep` vs `delimiter`) must not collide across orders.
+    let plan = union(
+        read_table(&["csv_sep"], &[("sep", ","), ("delimiter", "|")]),
+        read_table(&["csv_sep"], &[("delimiter", "|"), ("sep", ",")]),
+    );
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(plan))
+        .await?
+        .plan;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    let batches = Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for r in 0..batch.num_rows() {
+            rows.push((
+                array_value_to_string(batch.column(0), r)?,
+                array_value_to_string(batch.column(1), r)?,
+            ));
+        }
+    }
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            ("1".to_string(), "2|3".to_string()),
+            ("1,2".to_string(), "3".to_string()),
+        ]
+    );
+
+    // Case 3: Invalid earlier duplicate option after a valid read must still fail validation.
+    let plan = union(
+        read_table(&["csv_hdr"], &[("header", "true")]),
+        read_table(
+            &["csv_hdr"],
+            &[("header", "not-a-bool"), ("header", "true")],
+        ),
+    );
+    let result = Box::pin(fixture.resolver().resolve_named_plan(plan)).await;
+    assert!(
+        result.is_err(),
+        "invalid earlier duplicate option must fail validation rather than hitting cache"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_truncate_table_ignore_case_uses_single_catalog_lookup() -> TestResult {
+    let fixture = Fixture::try_new_with_names(TableNames::IgnoreCase, &[]).await?;
+    for sql in [
+        "TRUNCATE TABLE T",
+        "TRUNCATE TABLE default.T",
+        "TRUNCATE TABLE sail.default.T",
+    ] {
+        let resolution = fixture.resolve(sql).await?;
+        assert_eq!(resolution.error, None, "{sql}");
+        assert_eq!(resolution.loads, 1, "catalog loads of {sql}");
+        assert_eq!(resolution.requests, vec!["table T"], "requests of {sql}");
+        assert_eq!(resolution.sources.len(), 1, "sources of {sql}");
+        assert_eq!(resolution.writes.len(), 1, "writes of {sql}");
+    }
+    Ok(())
+}

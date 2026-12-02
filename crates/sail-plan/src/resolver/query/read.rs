@@ -49,7 +49,7 @@ use crate::resolver::PlanResolver;
 use crate::resolver::function::PythonUdtf;
 use crate::resolver::state::{
     CatalogTableLookup, LakePathSourceKey, PlanResolverState, TableSourceKey, WrittenLookupKey,
-    arc_id, normalize_options_for_key,
+    arc_id,
 };
 
 mod delta_cdf;
@@ -530,8 +530,8 @@ impl PlanResolver<'_> {
                 properties.sort_by(|a, b| a.0.cmp(&b.0));
                 properties
             },
-            options: normalize_options_for_key(options, is_lake_source),
-            temporal_options: normalize_options_for_key(temporal_options, is_lake_source),
+            options: options.to_vec(),
+            temporal_options: temporal_options.to_vec(),
             read_case_sensitive,
             session_catalog: session_catalog.map(arc_id),
         });
@@ -1033,7 +1033,7 @@ impl PlanResolver<'_> {
         let source_key = cache_path_source.then(|| LakePathSourceKey {
             format: origin.format.to_ascii_lowercase(),
             paths: origin.paths.clone(),
-            options: normalize_options_for_key(&origin.options, true),
+            options: origin.options.clone(),
             schema: origin.schema.clone(),
             read_case_sensitive: origin.read_case_sensitive,
         });

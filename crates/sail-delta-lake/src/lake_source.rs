@@ -907,18 +907,31 @@ pub(crate) async fn plan_delta_write(
                     LakehouseOperation::Create | LakehouseOperation::Register
                 )
         });
-    // A write that reads its own table writes on the snapshot that the statement read, as one
-    // Delta transaction does, so that it removes the files that it read and commits on the
+    // A committing write that reads its own table writes on the snapshot that the statement read,
+    // as one Delta transaction does, so that it removes the files that it read and commits on the
     // version that it read. Reads that travel in time do not record their snapshots.
-    let pinned = match snapshot_pins {
-        Some(pins) => {
-            let pin_key = DeltaPinKey {
-                table_url: table_url.clone(),
-                catalog_managed: lakehouse_planning_context.is_some(),
-            };
-            pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key)?
+    // Non-committing existence-check modes (`ErrorIfExists`, `IgnoreIfExists`) never commit
+    // against an existing table, so they inspect the current target directly.
+    let commits_existing_table = matches!(
+        mode,
+        PhysicalSinkMode::Append
+            | PhysicalSinkMode::Overwrite
+            | PhysicalSinkMode::OverwriteIf { .. }
+            | PhysicalSinkMode::OverwritePartitions
+    );
+    let pinned = if commits_existing_table {
+        match snapshot_pins {
+            Some(pins) => {
+                let pin_key = DeltaPinKey {
+                    table_url: table_url.clone(),
+                    catalog_managed: lakehouse_planning_context.is_some(),
+                };
+                pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key)?
+            }
+            None => None,
         }
-        None => None,
+    } else {
+        None
     };
     let table_snapshot = match pinned {
         Some(pinned) => Some(
@@ -1159,14 +1172,14 @@ async fn open_delta_write_base_snapshot(
     txn_app_id: Option<&str>,
     txn_version: Option<i64>,
 ) -> Result<Arc<DeltaSnapshot>> {
-    let is_append = matches!(mode, PhysicalSinkMode::Append);
-    let commits_write = match mode {
+    debug_assert!(matches!(
+        mode,
         PhysicalSinkMode::Append
-        | PhysicalSinkMode::Overwrite
-        | PhysicalSinkMode::OverwriteIf { .. }
-        | PhysicalSinkMode::OverwritePartitions => true,
-        PhysicalSinkMode::ErrorIfExists | PhysicalSinkMode::IgnoreIfExists => false,
-    };
+            | PhysicalSinkMode::Overwrite
+            | PhysicalSinkMode::OverwriteIf { .. }
+            | PhysicalSinkMode::OverwritePartitions
+    ));
+    let is_append = matches!(mode, PhysicalSinkMode::Append);
     let require_transactions = txn_app_id.is_some();
     let table_config = DeltaSnapshotConfig {
         require_files: false,
@@ -1194,10 +1207,7 @@ async fn open_delta_write_base_snapshot(
             // write orphan Parquet files before failing at commit time. Catalog-managed
             // tables do not use WinningCommitSummary (they refresh or compare against
             // catalog latest_table_version directly).
-            if commits_write
-                && !already_executed
-                && pinned.load_config().catalog_managed_commits.is_none()
-            {
+            if !already_executed && pinned.load_config().catalog_managed_commits.is_none() {
                 let contiguous =
                     has_contiguous_commit_entries_after(log_store.as_ref(), snapshot.version())
                         .await?;

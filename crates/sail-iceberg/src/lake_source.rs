@@ -301,8 +301,9 @@ impl LakeSource for IcebergLakeSource {
         ctx: &dyn Session,
         mut info: SourceInfo,
     ) -> Result<LakeSourceMetadata> {
-        // Iceberg writes always plan against the latest table metadata in `plan_iceberg_write`,
-        // so write metadata inference must also read the latest metadata rather than a read pin.
+        // Iceberg writes bypass read snapshot pins in `plan_iceberg_write` (using the cached
+        // catalog metadata pointer for catalog-pointer tables or the latest storage metadata for
+        // storage-discovered tables), so write metadata inference skips read pins as well.
         info.snapshot_pins = None;
         Ok(LakeSourceMetadata {
             schema: self.infer_schema(ctx, info).await?,

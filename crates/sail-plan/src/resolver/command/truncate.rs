@@ -34,6 +34,7 @@ impl PlanResolver<'_> {
         // Resolve views before format paths, including temporary views shadowing tables.
         let manager = self.ctx.extension::<CatalogManager>()?;
         let mut table = table;
+        let mut lookup_table = table.clone();
         let reference: Vec<String> = table.clone().into();
         let lookup = Self::lookup_catalog_table_or_view(&manager, &reference, state).await;
         let transactional = match lookup {
@@ -51,6 +52,12 @@ impl PlanResolver<'_> {
                             .chain(std::iter::once(status.name.clone()))
                             .collect::<Vec<_>>();
                         table = spec::ObjectName::from(name);
+                        lookup_table = match &lookup.1 {
+                            Some(resolved) => {
+                                spec::ObjectName::from(resolved.execution.catalog_table.clone())
+                            }
+                            None => table.clone(),
+                        };
                         registry
                             .get_lake_source(&format.to_ascii_lowercase())
                             .is_ok()
@@ -71,9 +78,12 @@ impl PlanResolver<'_> {
                 table: table.into(),
             });
         }
-        let target = self.resolve_row_level_target(&table, state).await?;
+        let target = self.resolve_row_level_target(&lookup_table, state).await?;
         let source = registry.get_lake_source(&target.format)?;
-        let target_plan = Arc::new(self.resolve_row_level_table_plan(table, state).await?);
+        let target_plan = Arc::new(
+            self.resolve_row_level_table_plan(lookup_table, state)
+                .await?,
+        );
         let truncate = source
             .plan_row_level_operation(
                 &self.ctx.state(),

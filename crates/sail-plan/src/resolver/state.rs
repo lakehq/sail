@@ -56,25 +56,6 @@ impl WrittenLookupKey {
     }
 }
 
-/// Normalizes option pairs into a deterministic sorted key preserving last-option-wins.
-/// When `case_insensitive` is true, duplicate keys are folded by ASCII lowercase while
-/// preserving the winning entry's original key spelling.
-pub(super) fn normalize_options_for_key(
-    options: &[(String, String)],
-    case_insensitive: bool,
-) -> Vec<(String, String)> {
-    let mut normalized = std::collections::BTreeMap::new();
-    for (key, value) in options {
-        let map_key = if case_insensitive {
-            key.to_ascii_lowercase()
-        } else {
-            key.clone()
-        };
-        normalized.insert(map_key, (key.clone(), value.clone()));
-    }
-    normalized.into_values().collect()
-}
-
 /// Identifies a read of a Delta Lake or Iceberg table by path within a statement.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct LakePathSourceKey {
@@ -1161,55 +1142,5 @@ impl<'a> WithRelationsScope<'a> {
 impl Drop for WithRelationsScope<'_> {
     fn drop(&mut self) {
         self.state.subquery_references = std::mem::take(&mut self.previous_subquery_references);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::normalize_options_for_key;
-
-    fn opts(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn normalize_options_for_key_is_order_independent_for_distinct_keys() {
-        let first = normalize_options_for_key(
-            &opts(&[("readChangeFeed", "true"), ("startingVersion", "0")]),
-            true,
-        );
-        let second = normalize_options_for_key(
-            &opts(&[("startingVersion", "0"), ("readChangeFeed", "true")]),
-            true,
-        );
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn normalize_options_for_key_preserves_last_option_wins_for_duplicates() {
-        let first = normalize_options_for_key(
-            &opts(&[("startingVersion", "1"), ("startingversion", "3")]),
-            true,
-        );
-        let second = normalize_options_for_key(
-            &opts(&[("startingversion", "3"), ("startingVersion", "1")]),
-            true,
-        );
-        assert_ne!(first, second);
-        assert_eq!(first, opts(&[("startingversion", "3")]));
-        assert_eq!(second, opts(&[("startingVersion", "1")]));
-    }
-
-    #[test]
-    fn normalize_options_for_key_respects_case_sensitivity() {
-        let opaque = normalize_options_for_key(&opts(&[("Foo", "1"), ("foo", "2")]), false);
-        assert_eq!(opaque, opts(&[("Foo", "1"), ("foo", "2")]));
-
-        let lake_a = normalize_options_for_key(&opts(&[("metadata.id", "1")]), true);
-        let lake_b = normalize_options_for_key(&opts(&[("METADATA.id", "1")]), true);
-        assert_ne!(lake_a, lake_b);
     }
 }

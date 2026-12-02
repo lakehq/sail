@@ -970,6 +970,7 @@ pub(crate) async fn load_delta_read_state(
                     }
                 };
             }
+            let will_pin = pin_access.insert_on_miss() && pins.is_some();
             let snapshot = match pinned {
                 // The read loads the files of the version that the statement read.
                 Some(pinned) => {
@@ -991,6 +992,13 @@ pub(crate) async fn load_delta_read_state(
                         }
                     }
                 }
+                // Any snapshot inserted into `LakeSnapshotPins` must be loaded authoritatively
+                // from the Delta log (never via `.crc` checksum fast paths) so subsequent
+                // `reload_pinned_snapshot` calls always compare authoritative metadata/protocol.
+                None if will_pin => Arc::new(
+                    DeltaSnapshot::try_new_authoritative(log_store.as_ref(), table_config, None)
+                        .await?,
+                ),
                 // Load the table state according to the provided time travel options.
                 None => {
                     let mut deltalake_table = DeltaTable::new(log_store.clone(), table_config);
@@ -998,9 +1006,7 @@ pub(crate) async fn load_delta_read_state(
                     Arc::clone(deltalake_table.snapshot()?)
                 }
             };
-            if pin_access.insert_on_miss()
-                && let (Some(pins), Some(pin_key)) = (pins, pin_key)
-            {
+            if will_pin && let (Some(pins), Some(pin_key)) = (pins, pin_key) {
                 pins.insert(pin_key, Arc::clone(&snapshot))?;
             }
             snapshot
