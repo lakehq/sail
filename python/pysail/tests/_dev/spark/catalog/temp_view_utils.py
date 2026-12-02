@@ -14,11 +14,6 @@ LAKE_FORMATS = ["delta", "iceberg"]
 FORMATS = [*LAKE_FORMATS, "parquet"]
 # The kinds of temporary views: SQL, SQL with a column list, global SQL, DataFrame, and global DataFrame.
 KINDS = ["sv", "svc", "gv", "dv", "dgv"]
-# The kinds whose stored plan refers to the table by its columns, as a Spark DataFrame view does.
-PLAN_KINDS = ["gv", "dv", "dgv"]
-# The query or the DataFrame that defines each view and its columns, by the name that reads the view. A view
-# resolves its definition again when its plan no longer fits its tables.
-DEFINITIONS = {}
 
 COLUMNS_CHANGED = "INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION"
 NOT_FOUND = "TABLE_OR_VIEW_NOT_FOUND"
@@ -42,9 +37,7 @@ def create_view(spark, kind, query, frame=None):
         definition.createOrReplaceGlobalTempView(view)
     else:
         raise ValueError(kind)
-    name = f"global_temp.{view}" if kind in ("gv", "dgv") else view
-    DEFINITIONS[name] = (definition, definition.columns)
-    return name
+    return f"global_temp.{view}" if kind in ("gv", "dgv") else view
 
 
 def drop_view(spark, view):
@@ -52,7 +45,6 @@ def drop_view(spark, view):
         spark.catalog.dropGlobalTempView(view.removeprefix("global_temp."))
     else:
         spark.catalog.dropTempView(view)
-    DEFINITIONS.pop(view, None)
 
 
 class Table:
@@ -103,7 +95,8 @@ def rows(spark, sql):
     """Returns the sorted rows of the query, or of the DataFrame."""
     frame = spark.sql(sql) if isinstance(sql, str) else sql
     return sorted(
-        (tuple(row) for row in frame.collect()), key=lambda row: [(x is None, x if x is not None else 0) for x in row]
+        (tuple(row) for row in frame.collect()),
+        key=lambda row: [(x is None, x if x is not None else 0) for x in row],
     )
 
 
