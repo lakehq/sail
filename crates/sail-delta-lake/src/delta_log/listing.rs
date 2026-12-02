@@ -267,17 +267,28 @@ pub(crate) async fn has_contiguous_commit_entries_after(
     log_store: &dyn LogStore,
     base_version: i64,
 ) -> DeltaResult<bool> {
-    let Some(start_version) = base_version.checked_add(1) else {
-        return Ok(true);
-    };
     let store = log_store.object_store(None);
-    let entries = list_delta_log_entries_from(store, start_version).await?;
-    let Some(latest_version) = latest_version_from_entries(&entries) else {
+    let Some(latest_version) = latest_version_from_listing(store.clone()).await? else {
         return Ok(true);
     };
     if latest_version <= base_version {
         return Ok(true);
     }
+    let Some(start_version) = base_version.checked_add(1) else {
+        return Ok(true);
+    };
+    if start_version < 0 {
+        return Ok(false);
+    }
+    let entries = list_delta_log_entries_from(store, start_version).await?;
+    let latest_version =
+        latest_version.max(latest_version_from_entries(&entries).unwrap_or(latest_version));
+    let Some(expected) = latest_version
+        .checked_sub(base_version)
+        .and_then(|diff| usize::try_from(diff).ok())
+    else {
+        return Ok(false);
+    };
     let mut commit_versions = BTreeSet::new();
     for meta in &entries {
         if let Some(v) = parse_commit_version_from_location(&meta.location)
@@ -287,7 +298,6 @@ pub(crate) async fn has_contiguous_commit_entries_after(
             commit_versions.insert(v);
         }
     }
-    let expected = usize::try_from(latest_version - base_version).unwrap_or(usize::MAX);
     Ok(commit_versions.len() == expected)
 }
 
@@ -637,6 +647,100 @@ mod tests {
         let log_store = make_log_store(store);
         assert!(
             !has_contiguous_commit_entries_after(log_store.as_ref(), 0)
+                .await
+                .unwrap()
+        );
+
+        // 7. Compaction file starting at base_version (`0000.0002.compacted.json`) without
+        // individual `.json` commit files must not be missed by the offset listing.
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        store
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                b"{}".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &Path::from("_delta_log/00000000000000000000.00000000000000000002.compacted.json"),
+                b"{}".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        let log_store = make_log_store(store.clone());
+        assert!(
+            !has_contiguous_commit_entries_after(log_store.as_ref(), 0)
+                .await
+                .unwrap()
+        );
+
+        // 8. Same compaction file with `0001.json` present and `0002.json` absent.
+        store
+            .put(
+                &Path::from("_delta_log/00000000000000000001.json"),
+                b"{}".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !has_contiguous_commit_entries_after(log_store.as_ref(), 0)
+                .await
+                .unwrap()
+        );
+
+        // 9. Negative and extreme `base_version` values must not overflow or panic.
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = make_log_store(store.clone());
+        assert!(
+            has_contiguous_commit_entries_after(log_store.as_ref(), -1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            has_contiguous_commit_entries_after(log_store.as_ref(), i64::MIN)
+                .await
+                .unwrap()
+        );
+        store
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                b"{}".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            has_contiguous_commit_entries_after(log_store.as_ref(), -1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !has_contiguous_commit_entries_after(log_store.as_ref(), -2)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !has_contiguous_commit_entries_after(log_store.as_ref(), i64::MIN)
+                .await
+                .unwrap()
+        );
+        assert!(
+            has_contiguous_commit_entries_after(log_store.as_ref(), i64::MAX)
+                .await
+                .unwrap()
+        );
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        store
+            .put(
+                &Path::from("_delta_log/00000000000000000001.json"),
+                b"{}".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        let log_store = make_log_store(store);
+        assert!(
+            !has_contiguous_commit_entries_after(log_store.as_ref(), -1)
                 .await
                 .unwrap()
         );

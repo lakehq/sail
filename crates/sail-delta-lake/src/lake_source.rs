@@ -928,7 +928,7 @@ pub(crate) async fn plan_delta_write(
                 object_store,
                 lakehouse_planning_context,
                 pinned,
-                matches!(mode, PhysicalSinkMode::Append),
+                &mode,
                 delta_options.txn_app_id.as_deref(),
                 delta_options.txn_version,
             )
@@ -1147,17 +1147,26 @@ async fn open_delta_write_planning_snapshot(
 /// that the catalog ratified for the read. For blind appends when transaction actions are not
 /// required, if checkpoint log cleanup has already removed that version or an intervening commit
 /// on the same table with unchanged metadata and protocol, advances to the latest authoritative
-/// snapshot instead of failing.
+/// snapshot instead of failing. For other committing storage-managed write modes, fails cleanly
+/// at planning time if an intervening commit is missing so no orphan Parquet files are written.
 async fn open_delta_write_base_snapshot(
     ctx: &dyn Session,
     table_url: Url,
     object_store: Arc<dyn object_store::ObjectStore>,
     lakehouse_table: Option<&LakehouseExecutionContext>,
     pinned: Arc<DeltaSnapshot>,
-    is_append: bool,
+    mode: &PhysicalSinkMode,
     txn_app_id: Option<&str>,
     txn_version: Option<i64>,
 ) -> Result<Arc<DeltaSnapshot>> {
+    let is_append = matches!(mode, PhysicalSinkMode::Append);
+    let commits_write = match mode {
+        PhysicalSinkMode::Append
+        | PhysicalSinkMode::Overwrite
+        | PhysicalSinkMode::OverwriteIf { .. }
+        | PhysicalSinkMode::OverwritePartitions => true,
+        PhysicalSinkMode::ErrorIfExists | PhysicalSinkMode::IgnoreIfExists => false,
+    };
     let require_transactions = txn_app_id.is_some();
     let table_config = DeltaSnapshotConfig {
         require_files: false,
@@ -1179,12 +1188,13 @@ async fn open_delta_write_base_snapshot(
                     .is_some_and(|recorded| recorded >= version),
                 _ => false,
             };
-            // Storage-managed appends run WinningCommitSummary over (base_version + 1)..=latest.
-            // If non-atomic checkpoint cleanup deleted an intervening commit while keeping
-            // base_version, staying on base_version would write orphan Parquet files before
-            // failing at commit time. Catalog-managed tables do not use WinningCommitSummary
-            // (they refresh or compare against catalog latest_table_version directly).
-            if is_append
+            // Storage-managed committing writes run WinningCommitSummary over
+            // (base_version + 1)..=latest. If non-atomic checkpoint cleanup deleted an
+            // intervening commit while keeping base_version, staying on base_version would
+            // write orphan Parquet files before failing at commit time. Catalog-managed
+            // tables do not use WinningCommitSummary (they refresh or compare against
+            // catalog latest_table_version directly).
+            if commits_write
                 && !already_executed
                 && pinned.load_config().catalog_managed_commits.is_none()
             {
@@ -1192,7 +1202,7 @@ async fn open_delta_write_base_snapshot(
                     has_contiguous_commit_entries_after(log_store.as_ref(), snapshot.version())
                         .await?;
                 if !contiguous {
-                    if !require_transactions {
+                    if is_append && !require_transactions {
                         return advance_append_base_to_latest(
                             ctx,
                             table_url,

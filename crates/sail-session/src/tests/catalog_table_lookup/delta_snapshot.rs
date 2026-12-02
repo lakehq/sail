@@ -1870,3 +1870,181 @@ async fn test_delta_self_reading_insert_handles_intervening_commit_gap_before_ch
     assert_eq!(list_data_parquet_paths(&store, "d").await?, pq_before);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_delta_self_reading_overwrites_reject_intervening_commit_gap_before_checkpoint()
+-> TestResult {
+    async fn setup_gap(create_sql: &str) -> TestResult<(Fixture, Arc<InMemory>, Arc<AtomicBool>)> {
+        let (fixture, store) = try_new_sql_delta_table(create_sql).await?;
+        let session = fixture.session.clone();
+        let log = Arc::clone(&store);
+        let hook_ok = Arc::new(AtomicBool::new(false));
+        let hook_ok_clone = Arc::clone(&hook_ok);
+        fixture.on_request("t", async move {
+            let inserts_ok = tokio::spawn(async move {
+                run_sql_collect(&session, "INSERT INTO d VALUES (10, 100)")
+                    .await
+                    .is_ok()
+                    && run_sql_collect(&session, "INSERT INTO d VALUES (20, 200)")
+                        .await
+                        .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if inserts_ok {
+                let has_cp = log
+                    .get(&Path::from(
+                        "d/_delta_log/00000000000000000002.checkpoint.parquet",
+                    ))
+                    .await
+                    .is_ok();
+                let has_v2 = log
+                    .get(&Path::from("d/_delta_log/00000000000000000002.json"))
+                    .await
+                    .is_ok();
+                let del_v1 = log
+                    .delete(&Path::from("d/_delta_log/00000000000000000001.json"))
+                    .await
+                    .is_ok();
+                let keep_v0 = log
+                    .get(&Path::from("d/_delta_log/00000000000000000000.json"))
+                    .await
+                    .is_ok();
+                hook_ok_clone.store(has_cp && has_v2 && del_v1 && keep_v0, Ordering::SeqCst);
+            }
+        })?;
+        Ok((fixture, store, hook_ok))
+    }
+
+    let unpartitioned_ddl = "CREATE TABLE d (k BIGINT, v BIGINT) USING delta LOCATION 'memory:///d/' TBLPROPERTIES ('delta.checkpointInterval' = '2')";
+    let partitioned_ddl = "CREATE TABLE d (v BIGINT, k BIGINT) USING delta PARTITIONED BY (k) LOCATION 'memory:///d/' TBLPROPERTIES ('delta.checkpointInterval' = '2')";
+
+    // Subcase A: Self-reading INSERT OVERWRITE with v0.json intact, v1.json deleted, and
+    // v2.checkpoint.parquet + v2.json present must fail cleanly at planning time with 0 orphans.
+    let (fixture, store, hook_ok) = setup_gap(unpartitioned_ddl).await?;
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(from_ast_statement(
+        parse_one_statement(
+            "INSERT OVERWRITE d SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 2 AS k, 20 AS v",
+        )?,
+    )?))
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "self-reading INSERT OVERWRITE must fail cleanly on intervening commit gap",
+    )?;
+    assert!(
+        matches!(err, datafusion_common::DataFusionError::Plan(_))
+            && err.to_string().contains("was replaced by another table"),
+        "expected clean DataFusionError::Plan for INSERT OVERWRITE gap, got: {err:?}"
+    );
+    assert_eq!(list_data_parquet_paths(&store, "d").await?, pq_before);
+
+    // Subcase B: Self-reading replaceWhere overwrite (`PhysicalSinkMode::OverwriteIf`).
+    let (fixture, store, hook_ok) = setup_gap(unpartitioned_ddl).await?;
+    let replace_where_plan = make_delta_table_write_plan(
+        "SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 2 AS k, 20 AS v",
+        spec::SaveMode::Overwrite,
+        vec![("replaceWhere".to_string(), "k = 2".to_string())],
+    )?;
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(replace_where_plan))
+        .await?
+        .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "self-reading replaceWhere overwrite must fail cleanly on intervening commit gap",
+    )?;
+    assert!(
+        matches!(err, datafusion_common::DataFusionError::Plan(_))
+            && err.to_string().contains("was replaced by another table"),
+        "expected clean DataFusionError::Plan for replaceWhere gap, got: {err:?}"
+    );
+    assert_eq!(list_data_parquet_paths(&store, "d").await?, pq_before);
+
+    // Subcase C: Self-reading dynamic partition overwrite (`PhysicalSinkMode::OverwritePartitions`).
+    let (fixture, store, hook_ok) = setup_gap(partitioned_ddl).await?;
+    let dpo_plan = make_delta_table_write_plan(
+        "SELECT v, k FROM d UNION ALL SELECT v, k FROM t UNION ALL SELECT 20 AS v, 2 AS k",
+        spec::SaveMode::Overwrite,
+        vec![("partitionOverwriteMode".to_string(), "dynamic".to_string())],
+    )?;
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(dpo_plan))
+        .await?
+        .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "self-reading dynamic partition overwrite must fail cleanly on intervening commit gap",
+    )?;
+    assert!(
+        matches!(err, datafusion_common::DataFusionError::Plan(_))
+            && err.to_string().contains("was replaced by another table"),
+        "expected clean DataFusionError::Plan for DPO gap, got: {err:?}"
+    );
+    assert_eq!(list_data_parquet_paths(&store, "d").await?, pq_before);
+
+    // Subcase D & E: ErrorIfExists and IgnoreIfExists path writes skip the contiguity check
+    // because they exit early without writing or committing.
+    let make_path_write = |mode: spec::SaveMode| -> TestResult<spec::Plan> {
+        let input_query = match from_ast_statement(parse_one_statement(
+            "SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 2 AS k, 20 AS v",
+        )?)? {
+            spec::Plan::Query(q) => q,
+            _ => unreachable!(),
+        };
+        Ok(spec::Plan::Command(spec::CommandPlan::new(
+            spec::CommandNode::Write(spec::Write {
+                input: Box::new(input_query),
+                source: Some("delta".to_string()),
+                save_type: spec::SaveType::Path(LOCATION.to_string()),
+                mode: Some(mode),
+                sort_columns: vec![],
+                partitioning_columns: vec![],
+                clustering_columns: vec![],
+                bucket_by: None,
+                options: vec![],
+            }),
+        )))
+    };
+
+    let (fixture, store, hook_ok) = setup_gap(unpartitioned_ddl).await?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(make_path_write(spec::SaveMode::ErrorIfExists)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "ErrorIfExists must fail with table-already-exists",
+    )?;
+    assert!(
+        matches!(err, datafusion_common::DataFusionError::Plan(_))
+            && err.to_string().contains("Delta table already exists"),
+        "expected table-already-exists Plan error for ErrorIfExists, got: {err:?}"
+    );
+    assert_eq!(list_data_parquet_paths(&store, "d").await?, pq_before);
+
+    let (fixture, store, hook_ok) = setup_gap(unpartitioned_ddl).await?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(make_path_write(spec::SaveMode::IgnoreIfExists)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(delta_commit_base_version(&physical)?, None);
+    assert_eq!(list_data_parquet_paths(&store, "d").await?, pq_before);
+    Ok(())
+}
