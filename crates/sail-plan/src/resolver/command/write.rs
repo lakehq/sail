@@ -314,7 +314,7 @@ impl PlanResolver<'_> {
                 .map(|items| OptionLayer::OptionList { items })
                 .collect(),
             lakehouse_table: None,
-            snapshot_pins: Some(state.lake_snapshot_pins()),
+            snapshot_pins: None,
         };
         let mut preconditions = vec![];
         let mut skip_preconditions_on_empty_exec = false;
@@ -777,6 +777,7 @@ impl PlanResolver<'_> {
             }
         }
         sink_info.input = input;
+        sink_info.snapshot_pins = state.existing_lake_snapshot_pins();
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let plan = registry
             .get_data_source(&write_format)?

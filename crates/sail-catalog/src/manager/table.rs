@@ -50,15 +50,17 @@ impl CatalogManager {
         Ok(provider.is_session_local().then_some(provider))
     }
 
-    /// Returns whether `provider` is the exact catalog instance registered in this session.
+    /// Returns whether `provider` is the exact catalog instance registered under `catalog` in
+    /// this session.
     pub fn is_same_catalog_provider(
         &self,
+        catalog: &str,
         provider: &Arc<dyn CatalogProvider>,
     ) -> CatalogResult<bool> {
         let state = self.state()?;
         Ok(state
             .catalogs
-            .get(provider.get_name())
+            .get(catalog)
             .is_some_and(|current| Arc::ptr_eq(current, provider)))
     }
 
@@ -494,5 +496,146 @@ impl CatalogManager {
             )),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+
+    use crate::error::CatalogResult;
+    use crate::manager::{CatalogManager, CatalogManagerOptions};
+    use crate::provider::{
+        AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions,
+        CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+    };
+
+    struct NamedDummyCatalog(&'static str);
+
+    #[async_trait::async_trait]
+    impl CatalogProvider for NamedDummyCatalog {
+        fn get_name(&self) -> &str {
+            self.0
+        }
+
+        fn is_session_local(&self) -> bool {
+            true
+        }
+
+        async fn create_database(
+            &self,
+            _database: &Namespace,
+            _options: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            unimplemented!()
+        }
+
+        async fn get_database(&self, _database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            unimplemented!()
+        }
+
+        async fn list_databases(
+            &self,
+            _prefix: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_database(
+            &self,
+            _database: &Namespace,
+            _options: DropDatabaseOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn create_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn get_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: DropTableOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn alter_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn create_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn get_view(&self, _database: &Namespace, _view: &str) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: DropViewOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn test_is_same_catalog_provider_uses_registered_catalog_name() -> CatalogResult<()> {
+        let primary: Arc<dyn CatalogProvider> = Arc::new(NamedDummyCatalog("sail"));
+        let aliased: Arc<dyn CatalogProvider> = Arc::new(NamedDummyCatalog("sail"));
+        let manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([
+                ("sail".to_string(), Arc::clone(&primary)),
+                ("other".to_string(), Arc::clone(&aliased)),
+            ]),
+            default_catalog: "sail".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+        assert!(manager.is_same_catalog_provider("sail", &primary)?);
+        assert!(manager.is_same_catalog_provider("other", &aliased)?);
+        assert!(!manager.is_same_catalog_provider("sail", &aliased)?);
+        assert!(!manager.is_same_catalog_provider("other", &primary)?);
+        assert!(!manager.is_same_catalog_provider("missing", &primary)?);
+        Ok(())
     }
 }

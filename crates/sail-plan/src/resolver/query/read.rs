@@ -49,6 +49,7 @@ use crate::resolver::PlanResolver;
 use crate::resolver::function::PythonUdtf;
 use crate::resolver::state::{
     CatalogTableLookup, LakePathSourceKey, PlanResolverState, TableSourceKey, WrittenLookupKey,
+    arc_id,
 };
 
 mod delta_cdf;
@@ -375,9 +376,11 @@ impl PlanResolver<'_> {
                                 .chain(status.database.iter().cloned())
                                 .chain(std::iter::once(status.name.clone()))
                                 .collect(),
-                            None => {
-                                manager.resolve_fully_qualified_object_name(&catalog_reference)?
-                            }
+                            None => match resolved {
+                                Some(resolved) => resolved.execution.catalog_table.clone(),
+                                None => manager
+                                    .resolve_fully_qualified_object_name(&catalog_reference)?,
+                            },
                         };
                         let session_catalog = if is_global {
                             fqn.first()
@@ -511,7 +514,7 @@ impl PlanResolver<'_> {
             options: options.to_vec(),
             temporal_options: temporal_options.to_vec(),
             read_case_sensitive: (!is_lake_source).then_some(read_case_sensitive),
-            session_catalog: session_catalog.map(|p| Arc::as_ptr(p) as *const () as usize),
+            session_catalog: session_catalog.map(arc_id),
         });
         if let Some(sources) = source_key
             .as_ref()
@@ -559,7 +562,8 @@ impl PlanResolver<'_> {
                 },
             ],
             read_case_sensitive,
-            snapshot_pins: lake_relation.is_none().then(|| state.lake_snapshot_pins()),
+            snapshot_pins: (is_lake_source && lake_relation.is_none())
+                .then(|| state.lake_snapshot_pins()),
         };
         let sources = match lake_relation {
             Some((relation_provider, relation)) => vec![
@@ -961,8 +965,10 @@ impl PlanResolver<'_> {
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let lake_source = registry.get_lake_source_if_supported(&format)?;
         let is_lake = lake_source.is_some();
-        let is_pinned_version = has_time_travel_option(&options)
-            || lake_source.is_some_and(|x| x.selects_table_version(&options));
+        let record_lake_origin = is_lake
+            && state.view_definition_mut().is_some()
+            && !has_time_travel_option(&options)
+            && !lake_source.is_some_and(|x| x.selects_table_version(&options));
         let origin = LakePathOrigin {
             format,
             schema,
@@ -971,8 +977,7 @@ impl PlanResolver<'_> {
             read_case_sensitive: self.config.case_sensitive,
         };
         let table_source = self.create_path_source(&origin, is_lake, state).await?;
-        let record_origin =
-            (is_lake && !is_pinned_version).then_some(TableOrigin::LakePath(origin));
+        let record_origin = record_lake_origin.then_some(TableOrigin::LakePath(origin));
         self.resolve_table_source_with_rename(
             table_source,
             UNNAMED_TABLE,
@@ -1107,7 +1112,7 @@ impl PlanResolver<'_> {
     }
 }
 
-/// Shared format-mismatch error helper using `#3152`'s `"a"`/`"an"` article rule.
+/// Returns an invalid-plan error when `name` does not have `required_format`.
 pub(super) fn not_format_table_error(name: &str, required_format: &str) -> PlanError {
     let article = if required_format
         .chars()

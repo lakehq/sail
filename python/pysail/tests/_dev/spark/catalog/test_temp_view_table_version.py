@@ -51,7 +51,7 @@ def table(tables, request):
 
 
 # ---------------------------------------------------------------------------
-# Pillar 3: Fresh snapshots, DML visibility & intra-statement consistency
+# Fresh snapshots, DML visibility & intra-statement consistency
 # ---------------------------------------------------------------------------
 
 
@@ -163,7 +163,7 @@ def test_sql_view_with_dataframe_parameter_refreshes_table(spark, tables, fmt):
 
 
 # ---------------------------------------------------------------------------
-# Option 2 (Spark V2Reference ALLOW_NEW_TOP_LEVEL_FIELDS) schema validation
+# Schema validation (ALLOW_NEW_TOP_LEVEL_FIELDS)
 # ---------------------------------------------------------------------------
 
 
@@ -227,13 +227,13 @@ def test_view_allows_format_swap_preserving_spark_string_schema(spark, tables):
 
 
 # ---------------------------------------------------------------------------
-# REG-4 (dropped table / schema / pivot), REG-5 (#3152 Delta CDF wording)
+# Dropped tables, nested struct renames, and format-mismatch enforcement
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("kind", ["sv", "dv", "gv", "dgv"])
-def test_reg4_dropped_table_fails_collect_schema_columns_and_pivot(spark, tables, fmt, kind):
+def test_dropped_table_fails_collect_schema_columns_and_pivot(spark, tables, fmt, kind):
     t = tables(fmt, "id INT")
     t.insert("(1)")
     view = t.create_view(kind, f"SELECT id FROM {t.name}")
@@ -253,7 +253,7 @@ def test_reg4_dropped_table_fails_collect_schema_columns_and_pivot(spark, tables
     assert rows(spark, f"SELECT * FROM {view}") == [(42,)]
 
 
-def test_reg5_delta_cdf_temp_view_refreshes_and_uses_correct_format_mismatch_wording(spark, tables):
+def test_delta_cdf_temp_view_refreshes_and_reports_format_mismatch(spark, tables):
     t = tables("delta", "id INT", properties=" TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
     t.insert("(1)")
     view = t.create_view("sv", f"SELECT id, _change_type FROM table_changes('{t.name}', 0)")
@@ -263,11 +263,45 @@ def test_reg5_delta_cdf_temp_view_refreshes_and_uses_correct_format_mismatch_wor
     # Join table_changes with the base table in the same statement.
     joined = f"SELECT a.id, b._change_type FROM {t.name} a JOIN {view} b ON a.id = b.id"
     assert rows(spark, joined) == [(1, "insert"), (2, "insert")]
-    # Replacing with a Parquet table must use #3152 wording ("is not a delta table").
+    # Replacing with a Parquet table reports "is not a delta table".
     t.recreate("id INT", fmt="parquet")
     msg = error(spark, f"SELECT * FROM {view}")
     assert "is not a delta table" in msg.lower(), msg
     assert "is not an delta table" not in msg.lower(), msg
+
+
+@pytest.mark.parametrize("fmt", LAKE_FORMATS)
+def test_view_handles_nested_struct_case_only_rename(spark, tables, fmt):
+    t = tables(
+        fmt,
+        "s STRUCT<x: INT>, s_nn STRUCT<x: INT> NOT NULL, arr ARRAY<STRUCT<x: INT>>, mp MAP<STRING, STRUCT<x: INT>>",
+    )
+    t.insert(
+        "(named_struct('x', 1), named_struct('x', 2), array(named_struct('x', 3)), map('k', named_struct('x', 4)))"
+    )
+    view = t.create_view("sv", f"SELECT s.x AS sx, s_nn.x AS snnx, arr[0].x AS ax, mp['k'].x AS mx FROM {t.name}")
+    assert rows(spark, f"SELECT * FROM {view}") == [(1, 2, 3, 4)]
+
+    t.recreate(
+        "s STRUCT<X: INT>, s_nn STRUCT<X: INT> NOT NULL, arr ARRAY<STRUCT<X: INT>>, mp MAP<STRING, STRUCT<X: INT>>",
+        values="(named_struct('X', 10), named_struct('X', 20), array(named_struct('X', 30)), map('k', named_struct('X', 40)))",
+    )
+    assert rows(spark, f"SELECT * FROM {view}") == [(10, 20, 30, 40)]
+
+
+@pytest.mark.parametrize("order", ["format_first", "plain_first"])
+def test_view_preserves_format_required_across_shared_scans(spark, tables, order):
+    t = tables("iceberg", "id INT")
+    t.insert("(1)")
+    df_req = spark.read.format("iceberg").load(t.name)
+    df_plain = spark.table(t.name)
+    combined = df_req.union(df_plain) if order == "format_first" else df_plain.union(df_req)
+    view = t.create_view("dv", frame=combined)
+    assert rows(spark, f"SELECT * FROM {view}") == [(1,), (1,)]
+
+    t.recreate("id INT", values="(2)", fmt="parquet")
+    msg = error(spark, f"SELECT * FROM {view}")
+    assert "is not an iceberg table" in msg.lower(), msg
 
 
 # ---------------------------------------------------------------------------
@@ -362,7 +396,7 @@ def test_global_view_reads_fresh_rows_from_creating_sessions_memory_catalog(spar
 
 
 # ---------------------------------------------------------------------------
-# Mid-statement planning concurrency hooks: Pillar 1, Pillar 2 & Part 4A writes
+# Mid-statement planning concurrency hooks
 # ---------------------------------------------------------------------------
 
 
@@ -520,8 +554,8 @@ def test_statement_reads_one_table_of_a_name_when_the_database_changes_while_it_
 def test_statement_that_persists_its_reads_reads_one_definition_of_a_view(
     spark, observer, tmp_path, run_while_planning, statement
 ):
-    # REG-3 fix: use USING delta for the INSERT target (Delta writes emit Empty output,
-    # avoiding PySpark 4.1.4 UInt64 Arrow error on FileWriteCommitExec count batch).
+    # Use USING delta for the INSERT target (Delta writes emit Empty output, avoiding
+    # PySpark UInt64 count batch issues).
     name = f"v_{uuid.uuid4().hex}"
     observer.sql(f"CREATE OR REPLACE GLOBAL TEMPORARY VIEW {name} AS SELECT 1 AS x")
     query = f"SELECT x FROM global_temp.{name} UNION ALL SELECT h FROM hook UNION ALL SELECT x FROM global_temp.{name}"

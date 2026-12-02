@@ -16,23 +16,34 @@ use super::*;
 /// The location of the Delta table `d (k BIGINT, v BIGINT)`.
 const LOCATION: &str = "memory:///d/";
 
+/// The initial v0 commit of the table `d` with the table ID `id`, optionally adding a data file.
+pub(super) fn initial_commit(id: &str, with_file: bool) -> (Path, String) {
+    let path = Path::from(format!("d/_delta_log/{:020}.json", 0));
+    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
+    let add = if with_file {
+        r#"{"add":{"path":"part-0.parquet","partitionValues":{},"size":4,"modificationTime":0,"dataChange":true}}
+"#
+    } else {
+        ""
+    };
+    let contents = format!(
+        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
+{{"metaData":{{"id":"{id}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true"}}}}}}
+{add}"#
+    );
+    (path, contents)
+}
+
 /// The commit of a version of the table `d` with the table ID `id`.
 fn commit(version: i64, id: &str) -> (Path, String) {
+    if version == 0 {
+        return initial_commit(id, true);
+    }
     let path = Path::from(format!("d/_delta_log/{version:020}.json"));
     let add = format!(
         r#"{{"add":{{"path":"part-{version}.parquet","partitionValues":{{}},"size":4,"modificationTime":{version},"dataChange":true}}}}"#
     );
-    if version > 0 {
-        return (path, format!("{add}\n"));
-    }
-    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
-    let contents = format!(
-        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
-{{"metaData":{{"id":"{id}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true"}}}}}}
-{add}
-"#
-    );
-    (path, contents)
+    (path, format!("{add}\n"))
 }
 
 async fn put(store: &InMemory, (path, contents): (Path, String)) -> TestResult {
@@ -41,9 +52,10 @@ async fn put(store: &InMemory, (path, contents): (Path, String)) -> TestResult {
 }
 
 impl Fixture {
-    /// Creates a session with the table `t`, which the tests request to commit to the
-    /// Delta table `d` in the middle of a statement, and the Delta table `d` at version 0.
-    async fn try_new_with_delta_table() -> TestResult<(Self, Arc<InMemory>)> {
+    /// Creates a session with the table `t` and the Delta table `d` initialized with `initial`.
+    pub(super) async fn try_new_with_delta_commit(
+        initial: (Path, String),
+    ) -> TestResult<(Self, Arc<InMemory>)> {
         let fixture = Self::try_new(&[]).await?;
         let store = Arc::new(InMemory::new());
         fixture.session.runtime_env().register_object_store(
@@ -54,7 +66,7 @@ impl Fixture {
             .session
             .extension::<DataSourceRegistry>()?
             .register_data_source(Arc::new(DeltaLakeSource))?;
-        put(&store, commit(0, "first")).await?;
+        put(&store, initial).await?;
         let mut options = create_table_options(&["k", "v"]);
         options.format = "delta".to_string();
         options.location = Some(LOCATION.to_string());
@@ -64,6 +76,12 @@ impl Fixture {
             .create_table(&["d"], options)
             .await?;
         Ok((fixture, store))
+    }
+
+    /// Creates a session with the table `t`, which the tests request to commit to the
+    /// Delta table `d` in the middle of a statement, and the Delta table `d` at version 0.
+    async fn try_new_with_delta_table() -> TestResult<(Self, Arc<InMemory>)> {
+        Self::try_new_with_delta_commit(commit(0, "first")).await
     }
 
     /// Writes the commits when the statement requests the table.
@@ -393,39 +411,10 @@ async fn test_delta_row_level_target_and_source_read_one_version() -> TestResult
     Ok(())
 }
 
-/// Commit v0 with zero data files (empty Delta table).
-fn empty_v0_commit(id: &str) -> (Path, String) {
-    let path = Path::from(format!("d/_delta_log/{:020}.json", 0));
-    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
-    let contents = format!(
-        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
-{{"metaData":{{"id":"{id}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true"}}}}}}
-"#
-    );
-    (path, contents)
-}
-
 #[tokio::test]
 async fn test_delta_self_reading_overwrite_empty_v0_bases_write_on_pinned_v0() -> TestResult {
-    let fixture = Fixture::try_new(&[]).await?;
-    let store = Arc::new(InMemory::new());
-    fixture.session.runtime_env().register_object_store(
-        ObjectStoreUrl::parse("memory:///")?.as_ref(),
-        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
-    );
-    fixture
-        .session
-        .extension::<DataSourceRegistry>()?
-        .register_data_source(Arc::new(DeltaLakeSource))?;
-    put(&store, empty_v0_commit("empty-first")).await?;
-    let mut options = create_table_options(&["k", "v"]);
-    options.format = "delta".to_string();
-    options.location = Some(LOCATION.to_string());
-    fixture
-        .session
-        .extension::<CatalogManager>()?
-        .create_table(&["d"], options)
-        .await?;
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(initial_commit("empty-first", false)).await?;
 
     // Commit v1 when `t` is touched after reading empty v0 of `d`.
     fixture.commit_on_request("t", &store, vec![commit(1, "empty-first")])?;

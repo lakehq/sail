@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion::datasource::source_as_provider;
-use datafusion::logical_expr::Expr;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use sail_catalog::provider::DropTableOptions;
 use sail_common_datafusion::catalog::TableKind;
 use sail_plan::shared_cte::visit_scans;
@@ -566,54 +564,26 @@ async fn test_temporary_view_rejects_dropped_retyped_and_nullability_changed_col
             );
         }
     }
-    Ok(())
-}
-
-/// Returns the arguments of the `count` aggregates of the plan.
-fn count_arguments(plan: &LogicalPlan) -> datafusion_common::Result<Vec<Expr>> {
-    let mut arguments = vec![];
-    plan.apply(|plan| {
-        plan.apply_expressions(|expr| {
-            expr.apply(|expr| {
-                if let Expr::AggregateFunction(function) = expr
-                    && function.func.name() == "count"
-                {
-                    arguments.extend(function.params.args.iter().cloned());
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-        })
-    })?;
-    Ok(arguments)
-}
-
-#[tokio::test]
-async fn test_temporary_view_counts_a_column_without_nulls_as_the_query_does() -> TestResult {
+    // A view with `count(v)` over a `NOT NULL` column also rejects `NOT NULL -> NULL`.
     let fixture = Fixture::try_new(&[]).await?;
-    let not_null = CreateTableColumnOptions {
-        nullable: false,
-        ..column("v")
-    };
     fixture
-        .replace_table(&["t"], vec![column("k"), not_null])
+        .replace_table(&["t"], vec![column("k"), not_null()])
         .await?;
-    // A query counts the rows, since the column has no nulls now.
-    let sql = "SELECT count(v) AS n FROM t";
-    let arguments = count_arguments(&fixture.plan(sql).await?)?;
-    assert!(
-        matches!(arguments.as_slice(), [Expr::Literal(..)]),
-        "{arguments:?}"
-    );
-    // A view counts the rows as well. It reads the column, so that it resolves its query
-    // again when the column can have nulls.
     fixture
-        .execute(&format!("CREATE TEMPORARY VIEW counted AS {sql}"))
+        .execute("CREATE TEMPORARY VIEW counted AS SELECT count(v) AS n FROM t")
         .await?;
-    let stored = fixture.stored_view_plan(&["counted"]).await?;
-    let arguments = count_arguments(&stored)?;
+    fixture
+        .replace_table(&["t"], vec![column("k"), column("v")])
+        .await?;
+    let error = fixture
+        .resolve("SELECT * FROM counted")
+        .await?
+        .error
+        .ok_or("missing nullability error")?;
     assert!(
-        matches!(arguments.as_slice(), [Expr::Literal(..)]),
-        "{arguments:?}"
+        error.contains("[INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION]")
+            && error.contains("v nullability has changed"),
+        "{error}"
     );
     Ok(())
 }
@@ -985,52 +955,76 @@ async fn test_temporary_view_reads_the_lake_table_path_again() -> TestResult {
 }
 
 #[tokio::test]
-async fn test_reg5_delta_cdf_temp_view_format_mismatch_wording() -> TestResult {
-    let fixture = Fixture::try_new(&[]).await?;
-    let store = Arc::new(object_store::memory::InMemory::new());
-    fixture.session.runtime_env().register_object_store(
-        datafusion::execution::object_store::ObjectStoreUrl::parse("memory:///")?.as_ref(),
-        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
-    );
+async fn test_delta_cdf_temp_view_format_mismatch_wording() -> TestResult {
+    let (fixture, _store) =
+        Fixture::try_new_with_delta_commit(delta_snapshot::initial_commit("cdf", false)).await?;
     fixture
-        .session
-        .extension::<DataSourceRegistry>()?
-        .register_data_source(Arc::new(sail_delta_lake::DeltaLakeSource))?;
-    let log_path = object_store::path::Path::from("d_reg5/_delta_log/00000000000000000000.json");
-    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
-    let contents = format!(
-        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
-{{"metaData":{{"id":"reg5","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true"}}}}}}
-"#
-    );
-    object_store::ObjectStoreExt::put(&*store, &log_path, contents.into()).await?;
-    let mut opts = create_table_options(&["k"]);
-    opts.format = "delta".to_string();
-    opts.location = Some("memory:///d_reg5/".to_string());
-    fixture
-        .session
-        .extension::<CatalogManager>()?
-        .create_table(&["d_reg5"], opts)
+        .execute("CREATE TEMPORARY VIEW v_cdf AS SELECT k, _change_type FROM table_changes('d', 0)")
         .await?;
-    fixture
-        .execute("CREATE TEMPORARY VIEW v_reg5 AS SELECT k, _change_type FROM table_changes('d_reg5', 0)")
-        .await?;
-    fixture.drop_table(&["d_reg5"]).await?;
-    let mut parquet_opts = create_table_options(&["k"]);
+    fixture.drop_table(&["d"]).await?;
+    let mut parquet_opts = create_table_options(&["k", "v"]);
     parquet_opts.format = "parquet".to_string();
-    parquet_opts.location = Some("memory:///d_reg5_parquet/".to_string());
+    parquet_opts.location = Some("memory:///d_parquet/".to_string());
     fixture
         .session
         .extension::<CatalogManager>()?
-        .create_table(&["d_reg5"], parquet_opts)
+        .create_table(&["d"], parquet_opts)
         .await?;
-    let resolution = fixture.resolve("SELECT * FROM v_reg5").await?;
+    let resolution = fixture.resolve("SELECT * FROM v_cdf").await?;
     let err = resolution
         .error
         .ok_or("expected format mismatch error for table_changes temp view")?;
     assert!(
         err.contains("is not a delta table") && !err.contains("is not an delta table"),
-        "expected #3152 wording, got: {err}"
+        "unexpected format mismatch error: {err}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_temporary_view_nested_struct_case_rename_executes() -> TestResult {
+    use datafusion::arrow::datatypes::Fields;
+
+    let fixture = Fixture::try_new(&[]).await?;
+    let struct_lower =
+        DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, false)]));
+    let struct_upper =
+        DataType::Struct(Fields::from(vec![Field::new("X", DataType::Int32, false)]));
+    let array_lower = DataType::List(Arc::new(Field::new("element", struct_lower.clone(), true)));
+    let array_upper = DataType::List(Arc::new(Field::new("element", struct_upper.clone(), true)));
+    let col_with = |name: &str, data_type: DataType, nullable: bool| CreateTableColumnOptions {
+        name: name.to_string(),
+        data_type,
+        nullable,
+        ..column(name)
+    };
+    fixture
+        .replace_table(
+            &["t"],
+            vec![
+                col_with("s", struct_lower.clone(), true),
+                col_with("s_nn", struct_lower, false),
+                col_with("arr", array_lower, true),
+            ],
+        )
+        .await?;
+    fixture
+        .execute("CREATE TEMPORARY VIEW v_nested AS SELECT s, s_nn, arr FROM t")
+        .await?;
+    fixture
+        .replace_table(
+            &["t"],
+            vec![
+                col_with("s", struct_upper.clone(), true),
+                col_with("s_nn", struct_upper, false),
+                col_with("arr", array_upper, true),
+            ],
+        )
+        .await?;
+    let plan = fixture
+        .plan("SELECT s.x, s_nn.x, arr FROM v_nested")
+        .await?;
+    assert!(!plan.schema().field(1).is_nullable());
+    fixture.execute_plan(plan).await?;
     Ok(())
 }

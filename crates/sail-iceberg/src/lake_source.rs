@@ -1281,8 +1281,8 @@ pub(crate) async fn load_iceberg_read_table(
 ) -> Result<(Arc<Table>, IcebergReadOptions)> {
     // The reads of a table in one statement read one version of its metadata, whatever
     // their read options are, and each read selects its snapshot in that version. A read
-    // of a metadata file reads that file, which is at the path of the metadata location in
-    // the object store of the table.
+    // with an explicit metadata location pins by its resolved absolute URL (or relative
+    // path within the table store).
     let pins = info.snapshot_pins.take();
     let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1291,17 +1291,20 @@ pub(crate) async fn load_iceberg_read_table(
         MetadataFile(String),
     }
 
-    let pin_key = match &read.metadata_location {
-        Some(location) => {
-            IcebergPinKey::MetadataFile(match crate::utils::parse_absolute_url(location) {
-                Some(url) => url.to_string(),
-                None => table_metadata_location(&read.table_url, location)?,
-            })
-        }
-        None => IcebergPinKey::TableRoot(read.table_url.clone()),
+    let pin_key = match &pins {
+        Some(_) => Some(match &read.metadata_location {
+            Some(location) => {
+                IcebergPinKey::MetadataFile(match crate::utils::parse_absolute_url(location) {
+                    Some(url) => url.to_string(),
+                    None => table_metadata_location(&read.table_url, location)?,
+                })
+            }
+            None => IcebergPinKey::TableRoot(read.table_url.clone()),
+        }),
+        None => None,
     };
-    if let Some(pins) = &pins
-        && let Some(table) = pins.get::<IcebergPinKey, Table>(&pin_key)?
+    if let (Some(pins), Some(pin_key)) = (&pins, &pin_key)
+        && let Some(table) = pins.get::<IcebergPinKey, Table>(pin_key)?
     {
         return Ok((table, read.options));
     }
@@ -1313,7 +1316,7 @@ pub(crate) async fn load_iceberg_read_table(
         )
         .await?,
     );
-    if let Some(pins) = &pins {
+    if let (Some(pins), Some(pin_key)) = (&pins, pin_key) {
         pins.insert(pin_key, Arc::clone(&table))?;
     }
     Ok((table, read.options))

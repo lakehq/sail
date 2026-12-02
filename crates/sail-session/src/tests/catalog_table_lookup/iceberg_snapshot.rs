@@ -52,15 +52,20 @@ async fn iceberg_columns(fixture: &Fixture, plan: spec::Plan) -> TestResult<Vec<
     Ok(columns)
 }
 
+fn register_memory_store(fixture: &Fixture, url: &str) -> TestResult<Arc<InMemory>> {
+    let store = Arc::new(InMemory::new());
+    fixture.session.runtime_env().register_object_store(
+        ObjectStoreUrl::parse(url)?.as_ref(),
+        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+    );
+    Ok(store)
+}
+
 /// Creates a session with the Iceberg table `i` at its first version, which is also the
 /// table `i` of the catalog.
 async fn try_new_with_iceberg_table() -> TestResult<(Fixture, Arc<InMemory>)> {
     let fixture = Fixture::try_new(&[]).await?;
-    let store = Arc::new(InMemory::new());
-    fixture.session.runtime_env().register_object_store(
-        ObjectStoreUrl::parse("memory:///")?.as_ref(),
-        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
-    );
+    let store = register_memory_store(&fixture, "memory:///")?;
     fixture
         .session
         .extension::<DataSourceRegistry>()?
@@ -127,11 +132,7 @@ async fn test_iceberg_relative_metadata_locations_read_the_store_of_their_table(
     let (fixture, _) = try_new_with_iceberg_table().await?;
     // The table `i` in another object store, whose metadata file at the same path has two
     // columns.
-    let other = Arc::new(InMemory::new());
-    fixture.session.runtime_env().register_object_store(
-        ObjectStoreUrl::parse("memory://other")?.as_ref(),
-        Arc::clone(&other) as Arc<dyn object_store::ObjectStore>,
-    );
+    let other = register_memory_store(&fixture, "memory://other")?;
     let (path, _) = metadata(1);
     let (_, contents) = metadata(2);
     other.put(&path, contents.into()).await?;
@@ -153,21 +154,13 @@ async fn test_iceberg_relative_metadata_locations_read_the_store_of_their_table(
 #[tokio::test]
 async fn test_iceberg_explicit_metadata_locations_across_authorities_do_not_collide() -> TestResult
 {
-    // REG-1 (#3150): Two Iceberg reads sharing the same `table_url` with explicit absolute
+    // Two Iceberg reads sharing the same `table_url` with explicit absolute
     // `metadata_location` on different buckets/authorities must not collide on one pin key
     // even when their object paths are identical.
     let (fixture, _) = try_new_with_iceberg_table().await?;
 
-    let store_a = Arc::new(InMemory::new());
-    let store_b = Arc::new(InMemory::new());
-    fixture.session.runtime_env().register_object_store(
-        ObjectStoreUrl::parse("memory://bucket-a")?.as_ref(),
-        Arc::clone(&store_a) as Arc<dyn object_store::ObjectStore>,
-    );
-    fixture.session.runtime_env().register_object_store(
-        ObjectStoreUrl::parse("memory://bucket-b")?.as_ref(),
-        Arc::clone(&store_b) as Arc<dyn object_store::ObjectStore>,
-    );
+    let store_a = register_memory_store(&fixture, "memory://bucket-a")?;
+    let store_b = register_memory_store(&fixture, "memory://bucket-b")?;
 
     let (path, contents_1) = metadata(1);
     let (_, contents_2) = metadata(2);
@@ -208,19 +201,11 @@ async fn test_iceberg_explicit_metadata_locations_across_authorities_do_not_coll
 #[tokio::test]
 async fn test_iceberg_onelake_different_authority_metadata_shares_pin_with_direct_read()
 -> TestResult {
-    // REG-1 (#3150): A friendly-authority read whose explicit `metadata_location` lives on
-    // a GUID authority shares the same pin key as a direct read of that GUID metadata URL.
+    // A friendly-authority read whose explicit `metadata_location` lives on a GUID
+    // authority shares the same pin key as a direct read of that GUID metadata URL.
     let (fixture, _) = try_new_with_iceberg_table().await?;
-    let friendly = Arc::new(InMemory::new());
-    let guid = Arc::new(InMemory::new());
-    fixture.session.runtime_env().register_object_store(
-        ObjectStoreUrl::parse("memory://friendly")?.as_ref(),
-        Arc::clone(&friendly) as Arc<dyn object_store::ObjectStore>,
-    );
-    fixture.session.runtime_env().register_object_store(
-        ObjectStoreUrl::parse("memory://guid")?.as_ref(),
-        Arc::clone(&guid) as Arc<dyn object_store::ObjectStore>,
-    );
+    let _friendly = register_memory_store(&fixture, "memory://friendly")?;
+    let guid = register_memory_store(&fixture, "memory://guid")?;
 
     let (path, contents_1) = metadata(1);
     let contents_1_guid = contents_1.replace(LOCATION, "memory://guid/i/");

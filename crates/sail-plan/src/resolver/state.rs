@@ -72,7 +72,11 @@ impl std::fmt::Debug for SharedTableSources {
     }
 }
 
-#[derive(Clone)]
+#[inline]
+pub(super) fn arc_id<T: ?Sized>(arc: &Arc<T>) -> usize {
+    Arc::as_ptr(arc) as *const () as usize
+}
+
 struct SharedTableSource(Arc<dyn TableSource>);
 
 impl std::fmt::Debug for SharedTableSource {
@@ -81,11 +85,28 @@ impl std::fmt::Debug for SharedTableSource {
     }
 }
 
+struct RecordedViewRead {
+    /// Holds the `TableSource` alive until `end_view_definition` so its address cannot be
+    /// reused by a later allocation before `store_view_plan` runs.
+    _source: Arc<dyn TableSource>,
+    origin: Arc<TableOrigin>,
+    group_id: Option<usize>,
+}
+
+impl std::fmt::Debug for RecordedViewRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordedViewRead")
+            .field("origin", &self.origin)
+            .field("group_id", &self.group_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Live table scan origins recorded while resolving a temporary view definition.
 #[derive(Debug, Default)]
 pub(super) struct ViewDefinitionReads {
     is_global: bool,
-    origins: HashMap<usize, (Arc<TableOrigin>, Option<usize>)>,
+    origins: HashMap<usize, RecordedViewRead>,
     next_group: usize,
 }
 
@@ -118,13 +139,39 @@ impl ViewDefinitionReads {
         origin: Arc<TableOrigin>,
         group_id: Option<usize>,
     ) {
-        let key = Arc::as_ptr(source) as *const () as usize;
-        self.origins.insert(key, (origin, group_id));
+        let key = arc_id(source);
+        match self.origins.get_mut(&key) {
+            Some(existing) => {
+                if let (TableOrigin::CatalogTable(prev), TableOrigin::CatalogTable(next)) =
+                    (existing.origin.as_ref(), origin.as_ref())
+                    && prev.format_required
+                    && !next.format_required
+                {
+                    // Keep the stricter `format_required: true` origin when multiple scans
+                    // in one view share the same cached `TableSource`.
+                    return;
+                }
+                existing.origin = origin;
+                existing.group_id = group_id;
+            }
+            None => {
+                self.origins.insert(
+                    key,
+                    RecordedViewRead {
+                        _source: Arc::clone(source),
+                        origin,
+                        group_id,
+                    },
+                );
+            }
+        }
     }
 
-    pub fn get(&self, source: &Arc<dyn TableSource>) -> Option<&(Arc<TableOrigin>, Option<usize>)> {
-        let key = Arc::as_ptr(source) as *const () as usize;
-        self.origins.get(&key)
+    pub fn get(&self, source: &Arc<dyn TableSource>) -> Option<(&Arc<TableOrigin>, Option<usize>)> {
+        let key = arc_id(source);
+        self.origins
+            .get(&key)
+            .map(|entry| (&entry.origin, entry.group_id))
     }
 }
 
@@ -638,6 +685,10 @@ impl PlanResolverState {
 
     pub fn lake_snapshot_pins(&mut self) -> Arc<LakeSnapshotPins> {
         Arc::clone(self.lake_snapshot_pins.get_or_insert_with(Arc::default))
+    }
+
+    pub fn existing_lake_snapshot_pins(&self) -> Option<Arc<LakeSnapshotPins>> {
+        self.lake_snapshot_pins.clone()
     }
 
     pub fn get_written_lookup(&self, key: &WrittenLookupKey) -> Option<CatalogTableLookup> {

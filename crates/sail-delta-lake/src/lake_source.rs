@@ -223,23 +223,17 @@ impl LakeSource for DeltaLakeSource {
         let mut read_change_feed = false;
         let mut bounded_cdf = false;
         for (key, value) in options {
-            if matches!(
-                key.to_ascii_lowercase().as_str(),
-                "versionasof" | "version_as_of" | "timestampasof" | "timestamp_as_of"
-            ) {
-                return true;
-            }
-            if matches!(
-                key.to_ascii_lowercase().as_str(),
-                "readchangefeed" | "read_change_feed"
-            ) {
-                read_change_feed = value.eq_ignore_ascii_case("true");
-            }
-            if matches!(
-                key.to_ascii_lowercase().as_str(),
-                "endingversion" | "ending_version" | "endingtimestamp" | "ending_timestamp"
-            ) {
-                bounded_cdf = true;
+            match key.to_ascii_lowercase().as_str() {
+                "versionasof" | "version_as_of" | "timestampasof" | "timestamp_as_of" => {
+                    return true;
+                }
+                "readchangefeed" | "read_change_feed" => {
+                    read_change_feed = value.eq_ignore_ascii_case("true");
+                }
+                "endingversion" | "ending_version" | "endingtimestamp" | "ending_timestamp" => {
+                    bounded_cdf = true;
+                }
+                _ => {}
             }
         }
         read_change_feed && bounded_cdf
@@ -897,14 +891,16 @@ pub(crate) async fn plan_delta_write(
     // A write that reads its own table writes on the snapshot that the statement read, as one
     // Delta transaction does, so that it removes the files that it read and commits on the
     // version that it read. Reads that travel in time do not record their snapshots.
-    let pin_key = DeltaPinKey {
-        table_url: table_url.clone(),
-        catalog_managed: lakehouse_planning_context.is_some(),
+    let pinned = match snapshot_pins {
+        Some(pins) => {
+            let pin_key = DeltaPinKey {
+                table_url: table_url.clone(),
+                catalog_managed: lakehouse_planning_context.is_some(),
+            };
+            pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key)?
+        }
+        None => None,
     };
-    let pinned = snapshot_pins
-        .map(|pins| pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key))
-        .transpose()?
-        .flatten();
     let table = match pinned {
         Some(pinned) => Some(
             open_delta_write_base_table(

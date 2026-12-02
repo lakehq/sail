@@ -106,7 +106,7 @@ def test_view_reads_the_table_of_the_database_current_when_it_was_created(spark,
             spark.sql("USE DATABASE view_namespace_two")
             created.result(60)
         assert spark.table(view).collect() == [(1,)]
-        # The view resolves its query again in the database that was current when it was created.
+        # The view reloads its table from the database that was current when it was created.
         spark.sql("ALTER TABLE view_namespace_one.t ADD COLUMNS (extra STRING)")
         assert spark.table(view).collect() == [(1,)]
     finally:

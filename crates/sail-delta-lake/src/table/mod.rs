@@ -811,14 +811,15 @@ where
     }
 }
 
-/// Loads the version of the table that the statement read earlier. A table that was created
-/// again at the location has another ID, and the statement would read two tables.
+/// Key for pinning one Delta Lake table snapshot per statement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DeltaPinKey {
     pub table_url: Url,
     pub catalog_managed: bool,
 }
 
+/// Loads the version of the table that the statement read earlier. A table that was created
+/// again at the location has another ID, and the statement would read two tables.
 pub(crate) async fn load_pinned_version(
     table: &mut DeltaTable,
     pinned: &DeltaSnapshot,
@@ -868,14 +869,14 @@ pub(crate) async fn load_delta_read_state(
             && options.timestamp_as_of.is_none()
             && !options.read_change_feed
     });
-    let pin_key = DeltaPinKey {
+    let pin_key = pins.map(|_| DeltaPinKey {
         table_url: table_url.clone(),
         catalog_managed,
+    });
+    let pinned = match (pins, &pin_key) {
+        (Some(pins), Some(pin_key)) => pins.get::<DeltaPinKey, DeltaSnapshot>(pin_key)?,
+        _ => None,
     };
-    let pinned = pins
-        .map(|pins| pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key))
-        .transpose()?
-        .flatten();
     let snapshot = match pinned {
         Some(pinned) if pinned.load_config().require_files || !require_files => pinned,
         pinned => {
@@ -907,7 +908,7 @@ pub(crate) async fn load_delta_read_state(
                 None => load_table_by_options(&mut deltalake_table, &options).await?,
             }
             let snapshot = Arc::clone(deltalake_table.snapshot()?);
-            if let Some(pins) = pins {
+            if let (Some(pins), Some(pin_key)) = (pins, pin_key) {
                 pins.insert(pin_key, Arc::clone(&snapshot))?;
             }
             snapshot

@@ -6,10 +6,11 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, FixedSizeListArray, OffsetSizeTrait, StructArray, UInt64Array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
-use datafusion::arrow::datatypes::{DataType, Fields};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion_common::{Result, ScalarValue, exec_err};
 use datafusion_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 
 /// Spark-compatible "rename struct fields by position".
@@ -58,6 +59,15 @@ impl ScalarUDFImpl for StructRename {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(self.target_type.clone())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let nullable = args.arg_fields.first().is_none_or(|f| f.is_nullable());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            self.target_type.clone(),
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -443,5 +453,25 @@ mod tests {
     fn test_rename_positionally_rejects_leaf_type_changes() {
         let source = Arc::new(Int32Array::from(vec![1])) as ArrayRef;
         assert!(rename_positionally(&source, &DataType::Int64, false).is_err());
+    }
+
+    #[test]
+    fn test_return_field_preserves_input_nullability() -> Result<()> {
+        let target = DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, false)]));
+        let udf = StructRename::new(target.clone());
+        for nullable in [false, true] {
+            let input_field = Arc::new(Field::new(
+                "s",
+                DataType::Struct(Fields::from(vec![Field::new("X", DataType::Int32, false)])),
+                nullable,
+            ));
+            let ret = udf.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &[input_field],
+                scalar_arguments: &[None],
+            })?;
+            assert_eq!(ret.data_type(), &target);
+            assert_eq!(ret.is_nullable(), nullable);
+        }
+        Ok(())
     }
 }
