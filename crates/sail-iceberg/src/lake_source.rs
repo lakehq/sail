@@ -1416,7 +1416,7 @@ impl IcebergLakeSource {
     }
 }
 
-fn partition_columns_from_table_metadata(
+pub(crate) fn partition_columns_from_table_metadata(
     metadata: &TableMetadata,
 ) -> Result<Vec<CatalogPartitionField>> {
     let spec = match metadata.default_partition_spec() {

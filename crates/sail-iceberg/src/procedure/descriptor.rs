@@ -182,6 +182,21 @@ impl IcebergProcedureType {
                     LakeProcedureAccess::MetadataCommit,
                 )
             }
+            Self::RegisterTable => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("metadata_file", string),
+                ],
+                [
+                    "current_snapshot_id",
+                    "total_records_count",
+                    "total_data_files_count",
+                ]
+                .into_iter()
+                .map(|name| LakeProcedureField::new(name, long, true))
+                .collect(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::AddFiles => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -359,7 +374,7 @@ impl IcebergProcedureType {
             parameters,
             output,
             access,
-            target: if matches!(self, Self::Migrate | Self::Snapshot) {
+            target: if matches!(self, Self::Migrate | Self::Snapshot | Self::RegisterTable) {
                 LakeProcedureTarget::Catalog
             } else {
                 LakeProcedureTarget::table("table")
