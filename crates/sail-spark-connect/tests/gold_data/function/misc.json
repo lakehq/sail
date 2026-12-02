@@ -569,7 +569,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: hmac"
+        "failure": "not implemented: function: hmac"
       }
     },
     {
@@ -591,7 +591,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: hmac"
+        "failure": "not implemented: function: hmac"
       }
     },
     {

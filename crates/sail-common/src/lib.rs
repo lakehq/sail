@@ -4,6 +4,7 @@ pub mod actor;
 pub mod config;
 pub mod error;
 pub mod geoarrow;
+pub mod process_memory;
 pub mod runtime;
 pub mod server;
 pub mod spec;

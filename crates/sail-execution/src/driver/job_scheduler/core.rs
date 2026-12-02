@@ -9,10 +9,13 @@ use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
+use futures::future::BoxFuture;
+use futures::{FutureExt, future};
 use indexmap::{IndexMap, IndexSet};
 use log::{debug, warn};
 use sail_common::actor::ActorContext;
-use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::error::{CommitStateUnknownError, CommonErrorCause};
+use sail_data_source::listing::commit::job_commit;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
@@ -21,7 +24,7 @@ use crate::driver::DriverActor;
 use crate::driver::job_scheduler::state::{
     JobDescriptor, RangeShuffleState, StageState, TaskAttemptDescriptor, TaskRegionState, TaskState,
 };
-use crate::driver::job_scheduler::topology::TaskRegionTopology;
+use crate::driver::job_scheduler::topology::{TaskRegionTopology, TaskTopology};
 use crate::driver::job_scheduler::{JobAction, JobScheduler, JobState};
 use crate::driver::output::{JobOutputOutcome, build_job_output};
 use crate::error::{ExecutionError, ExecutionResult};
@@ -40,6 +43,7 @@ use crate::task::definition::{
 use crate::task::scheduling::{
     TaskAssignment, TaskAssignmentGetter, TaskOutputKind, TaskRegion, TaskSet, TaskSetEntry,
 };
+use crate::worker::r#gen::JobSession;
 
 impl JobScheduler {
     fn next_job_id(&mut self) -> ExecutionResult<JobId> {
@@ -58,6 +62,9 @@ impl JobScheduler {
             "job {job_id} execution plan\n{}",
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
+        // The commit of the job is known before any of its tasks runs, so
+        // that the work of every task can be removed when the job fails.
+        let commit = job_commit(&plan, &context)?;
         let graph = JobGraph::try_new(
             plan,
             crate::job_graph::JobGraphOptions {
@@ -68,7 +75,8 @@ impl JobScheduler {
 
         let (output, stream) =
             build_job_output(ctx, job_id, graph.schema().clone(), self.shutdown.clone());
-        let descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
+        let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
+        descriptor.commits.commit = commit;
         self.jobs.insert(job_id, descriptor);
 
         if let Some(job) = self.jobs.get(&job_id) {
@@ -100,13 +108,124 @@ impl JobScheduler {
         Ok((job_id, stream))
     }
 
+    /// Records the commit messages of a task attempt.
+    /// Returns the work that aborts the messages when the job has ended.
+    pub fn add_commit_messages(
+        &mut self,
+        key: &TaskKey,
+        messages: Vec<Vec<u8>>,
+    ) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
+        if messages.is_empty() {
+            return None;
+        }
+        let Some(job) = self.jobs.get_mut(&key.job_id) else {
+            warn!("{} not found for its commit messages", TaskKeyDisplay(key));
+            return None;
+        };
+        if job.commits.ended {
+            return Some(job.commits.abort(messages, false));
+        }
+        job.commits
+            .messages
+            .entry((key.stage, key.partition, key.attempt))
+            .or_default()
+            .extend(messages);
+        None
+    }
+
+    /// Ends the commit of a job, and returns the work that runs it when
+    /// the job has succeeded, or that aborts it otherwise.
+    ///
+    /// The commit is run with the messages of the last attempt of each task.
+    /// A job has succeeded when the last attempt of each of its tasks has
+    /// succeeded, and each attempt has read the last attempts of its inputs.
+    /// The messages of all other attempts are aborted.
+    pub fn end_job_commits(
+        &mut self,
+        job_id: JobId,
+        outcome: JobOutputOutcome,
+    ) -> BoxFuture<'static, datafusion::common::Result<()>> {
+        let Some(job) = self.jobs.get_mut(&job_id) else {
+            return future::ready(Ok(())).boxed();
+        };
+        let ended = std::mem::replace(&mut job.commits.ended, true);
+        let Some(commit) = job.commits.commit.clone().filter(|_| !ended) else {
+            return future::ready(Ok(())).boxed();
+        };
+        let succeeded =
+            outcome == JobOutputOutcome::Completed && matches!(job.state, JobState::Draining);
+        let mut committed = vec![];
+        let mut aborted = vec![];
+        for ((stage, partition, attempt), messages) in job.commits.messages.drain() {
+            let last = job
+                .stages
+                .get(stage)
+                .and_then(|stage| stage.tasks.get(partition))
+                .is_some_and(|task| task.attempts.len() == attempt + 1);
+            if succeeded && last {
+                committed.extend(messages);
+            } else {
+                aborted.extend(messages);
+            }
+        }
+        if succeeded {
+            let abort = job.commits.abort(aborted, false);
+            // A task attempt that has not reported its messages, since its
+            // worker was lost, is followed by another attempt of the task.
+            // Only then can the job have work that no message tells of.
+            let retried = job
+                .stages
+                .iter()
+                .flat_map(|stage| &stage.tasks)
+                .any(|task| task.attempts.len() > 1);
+            // The commit runs in a task of its own from here on, so that
+            // it runs to its end when the driver stops in the meantime.
+            let work = tokio::spawn(async move {
+                abort.await;
+                let result = commit.commit(committed).await;
+                if retried {
+                    commit.abort(vec![], true).await;
+                }
+                result
+            });
+            async move {
+                work.await.unwrap_or_else(|e| {
+                    Err(datafusion::common::DataFusionError::External(Box::new(
+                        CommitStateUnknownError::with_source(
+                            "the commit of the job has not ended",
+                            e,
+                        ),
+                    )))
+                })
+            }
+            .boxed()
+        } else {
+            let abort = job.commits.abort(aborted, true);
+            let completed = outcome == JobOutputOutcome::Completed;
+            async move {
+                abort.await;
+                if completed {
+                    datafusion::common::exec_err!(
+                        "the job is not committed: its output has ended before the job has succeeded"
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+            .boxed()
+        }
+    }
+
+    /// Updates the status of a task attempt, and returns `true` when the task
+    /// attempt changed. Repeated `Running` status reports that only carry
+    /// intermediate commit messages leave an already-running attempt unchanged.
     pub fn update_task(
         &mut self,
         key: &TaskKey,
         state: TaskState,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
-    ) {
+    ) -> bool {
         let event_reporter = self.event_reporter.clone();
         let session_id = self.options.session_id.clone();
         let Some(attempt) = self
@@ -117,9 +236,17 @@ impl JobScheduler {
             .and_then(|task| task.attempts.get_mut(key.attempt))
         else {
             warn!("{} not found", TaskKeyDisplay(key));
-            return;
+            return false;
         };
-        attempt.state = attempt.state.consolidate(state);
+        let next = attempt.state.consolidate(state);
+        if matches!(state, TaskState::Running)
+            && next == attempt.state
+            && message.is_none()
+            && cause.is_none()
+        {
+            return false;
+        }
+        attempt.state = next;
         attempt.messages.extend(message);
         if let Some(cause) = cause {
             attempt.cause = Some(cause);
@@ -133,6 +260,7 @@ impl JobScheduler {
             status: attempt.state.status().to_string(),
             updated_at: Utc::now(),
         });
+        true
     }
 
     pub fn get_task_state(&self, key: &TaskKey) -> Option<TaskState> {
@@ -156,12 +284,12 @@ impl JobScheduler {
     ///   1. For each task region, if any task attempt fails, all existing task attempts
     ///      in the region are canceled if not already.
     ///   2. If any task in the final stages is running or has succeeded, all its channels are
-    ///      added as job output streams if not already.
-    ///   3. For each stage, if all the stages that consume it have succeeded, remove
-    ///      the output streams of the stage if not already.
-    ///   4. If any task fails without allowing a retry or exceeds the maximum allowed
+    ///      added as job output streams if not already (deferred until step 5 for commit jobs).
+    ///   3. If any task fails without allowing a retry or exceeds the maximum allowed
     ///      attempts, the task region and the job are marked as failed.
-    ///   5. If all the tasks in the final stages have succeeded, the job is marked as succeeded.
+    ///   4. For each stage, if the task regions of the stage and all the stages that consume
+    ///      it have succeeded, remove the output streams of the stage if not already.
+    ///   5. If all the task regions have succeeded, the job is marked as succeeded.
     ///   6. For each task region, schedule the tasks of the region if all the dependency
     ///      regions have succeeded.
     pub fn refresh_job(&mut self, job_id: JobId) -> Vec<JobAction> {
@@ -183,13 +311,12 @@ impl JobScheduler {
             &event_reporter,
             &session_id,
         ));
-        actions.extend(Self::extend_job_output(job_id, job));
-        actions.extend(Self::clean_up_job_by_stage(
-            job_id,
-            job,
-            &event_reporter,
-            &session_id,
-        ));
+        // A job with a commit produces a single postcondition output batch that
+        // is valid only once every task region has succeeded, whereas non-commit
+        // queries stream output incrementally while running.
+        if job.commits.commit.is_none() {
+            actions.extend(Self::extend_job_output(job_id, job));
+        }
 
         Self::update_task_regions(job, self.options.task_max_attempts);
 
@@ -215,11 +342,21 @@ impl JobScheduler {
             return actions;
         }
 
+        actions.extend(Self::clean_up_job_by_stage(
+            job_id,
+            job,
+            &event_reporter,
+            &session_id,
+        ));
+
         if job
             .regions
             .iter()
             .all(|x| matches!(x.state, TaskRegionState::Succeeded))
         {
+            if job.commits.commit.is_some() {
+                actions.extend(Self::extend_job_output(job_id, job));
+            }
             // This drops `JobOutputManager` in the job state,
             // so that `JobOutputStream` turns to the draining state as well.
             job.state = JobState::Draining;
@@ -439,20 +576,26 @@ impl JobScheduler {
             if matches!(job.stages[s].state, StageState::Inactive) {
                 continue;
             }
-            let all_consumers_succeeded = stage.consumers.iter().all(|&c| {
-                let partitions = job.graph.stages()[c]
-                    .plan
-                    .output_partitioning()
-                    .partition_count();
-                (0..partitions).all(|p| {
-                    job.stages[c].tasks[p]
-                        .attempts
-                        .last()
-                        .is_some_and(|a| matches!(a.state, TaskState::Succeeded))
-                })
-            });
+            let stage_regions_succeeded = |stage_idx: usize| {
+                !job.waits_for_range_shuffle(stage_idx)
+                    && (0..job.stages[stage_idx].tasks.len()).all(|p| {
+                        job.topology
+                            .task_regions
+                            .get(&TaskTopology {
+                                stage: stage_idx,
+                                partition: p,
+                            })
+                            .and_then(|&r| job.regions.get(r))
+                            .is_some_and(|region| {
+                                matches!(region.state, TaskRegionState::Succeeded)
+                            })
+                    })
+            };
+            let all_consumers_succeeded = !stage.consumers.is_empty()
+                && stage_regions_succeeded(s)
+                && stage.consumers.iter().copied().all(stage_regions_succeeded);
 
-            if all_consumers_succeeded && !stage.consumers.is_empty() {
+            if all_consumers_succeeded {
                 job.stages[s].state = StageState::Inactive;
                 event_reporter.report(SystemEvent::StageUpdated {
                     session_id: session_id.to_string(),
@@ -791,7 +934,7 @@ impl JobScheduler {
         &self,
         key: &TaskKey,
         assignments: &dyn TaskAssignmentGetter,
-    ) -> ExecutionResult<(TaskDefinition, Arc<TaskContext>)> {
+    ) -> ExecutionResult<(TaskDefinition, Arc<TaskContext>, Arc<JobSession>)> {
         let Some(job) = self.jobs.get(&key.job_id) else {
             return Err(ExecutionError::InvalidArgument(format!(
                 "job {} not found",
@@ -817,7 +960,7 @@ impl JobScheduler {
             inputs,
             output,
         };
-        Ok((definition, job.context.clone()))
+        Ok((definition, job.context.clone(), job.session.clone()))
     }
 
     pub fn stop(&mut self) {
@@ -827,6 +970,11 @@ impl JobScheduler {
         let session_id = self.options.session_id.clone();
         for (job_id, job) in self.jobs.iter_mut() {
             let job_id = u64::from(*job_id);
+            if !job.commits.ended {
+                job.commits.ended = true;
+                let messages = job.commits.messages.drain().flat_map(|(_, x)| x).collect();
+                drop(job.commits.abort(messages, true));
+            }
             if matches!(job.state, JobState::Running { .. } | JobState::Draining) {
                 job.state = JobState::Canceled;
                 event_reporter.report(SystemEvent::JobUpdated {
@@ -2135,7 +2283,7 @@ pub(super) mod tests {
                 })
                 .collect(),
         );
-        let (definition, _) = scheduler.get_task_definition(&key, &workers)?;
+        let (definition, _, _) = scheduler.get_task_definition(&key, &workers)?;
         let [input] = definition.inputs.as_slice() else {
             return Err("the task must have one input".into());
         };

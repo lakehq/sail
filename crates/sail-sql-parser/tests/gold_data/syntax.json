@@ -976,7 +976,7 @@
                         "nonTerminal": "Keyword(CurrentTimestamp)"
                       },
                       {
-                        "nonTerminal": "Option(Tuple(Operator(LeftParenthesis), Operator(RightParenthesis)))"
+                        "nonTerminal": "Option(Tuple(Operator(LeftParenthesis), Option(Sequence(Expression, Operator(Comma))), Operator(RightParenthesis)))"
                       }
                     ]
                   },
@@ -8658,6 +8658,14 @@
               }
             },
             {
+              "name": "Option(Tuple(Operator(LeftParenthesis), Option(Sequence(Expression, Operator(Comma))), Operator(RightParenthesis)))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Operator(LeftParenthesis), Option(Sequence(Expression, Operator(Comma))), Operator(RightParenthesis))"
+                }
+              }
+            },
+            {
               "name": "Option(Tuple(Operator(LeftParenthesis), PropertyKey, Operator(RightParenthesis)))",
               "node": {
                 "optional": {
@@ -12829,6 +12837,22 @@
                 "sequence": [
                   {
                     "nonTerminal": "Operator(LeftParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Operator(RightParenthesis)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Operator(LeftParenthesis), Option(Sequence(Expression, Operator(Comma))), Operator(RightParenthesis))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Operator(LeftParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Option(Sequence(Expression, Operator(Comma)))"
                   },
                   {
                     "nonTerminal": "Operator(RightParenthesis)"

@@ -14,7 +14,7 @@ use sail_catalog::lakehouse::{
 use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace,
+    Namespace, RegisteredIcebergSnapshot,
 };
 use sail_catalog_iceberg::{
     IcebergRestCatalogOptions, IcebergRestCatalogProvider, REST_CATALOG_PROP_URI,
@@ -232,6 +232,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         &self.name
     }
 
+    fn default_namespace(&self) -> Namespace {
+        self.inner.default_namespace()
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,
@@ -270,6 +274,17 @@ impl CatalogProvider for OneLakeCatalogProvider {
     ) -> CatalogResult<TableStatus> {
         let status = self.inner.create_table(database, table, options).await?;
         Ok(self.normalize_table_status(status))
+    }
+
+    async fn register_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        self.inner
+            .register_iceberg_table(database, table, metadata_file)
+            .await
     }
 
     fn create_table_metadata_requirement(

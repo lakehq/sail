@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_bigint"
+        "failure": "not implemented: function: kll_sketch_agg_bigint"
       }
     },
     {
@@ -41,7 +41,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_bigint"
+        "failure": "not implemented: function: kll_sketch_agg_bigint"
       }
     },
     {
@@ -63,7 +63,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_double"
+        "failure": "not implemented: function: kll_sketch_agg_double"
       }
     },
     {
@@ -85,7 +85,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_double"
+        "failure": "not implemented: function: kll_sketch_agg_double"
       }
     },
     {
@@ -107,7 +107,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_float"
+        "failure": "not implemented: function: kll_sketch_agg_float"
       }
     },
     {
@@ -129,7 +129,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_float"
+        "failure": "not implemented: function: kll_sketch_agg_float"
       }
     },
     {
@@ -171,7 +171,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: approx_top_k_accumulate"
+        "failure": "not implemented: function: approx_top_k_accumulate"
       }
     },
     {
@@ -213,7 +213,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: approx_top_k_accumulate"
+        "failure": "not implemented: function: approx_top_k_accumulate"
       }
     },
     {
@@ -279,7 +279,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_bigint"
+        "failure": "not implemented: function: kll_sketch_agg_bigint"
       }
     },
     {
@@ -301,7 +301,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_double"
+        "failure": "not implemented: function: kll_sketch_agg_double"
       }
     },
     {
@@ -323,7 +323,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_float"
+        "failure": "not implemented: function: kll_sketch_agg_float"
       }
     },
     {
@@ -345,7 +345,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_bigint"
+        "failure": "not implemented: function: kll_sketch_agg_bigint"
       }
     },
     {
@@ -367,7 +367,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_double"
+        "failure": "not implemented: function: kll_sketch_agg_double"
       }
     },
     {
@@ -389,7 +389,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_float"
+        "failure": "not implemented: function: kll_sketch_agg_float"
       }
     },
     {
@@ -411,7 +411,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_bigint"
+        "failure": "not implemented: function: kll_sketch_agg_bigint"
       }
     },
     {
@@ -433,7 +433,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_double"
+        "failure": "not implemented: function: kll_sketch_agg_double"
       }
     },
     {
@@ -455,7 +455,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: kll_sketch_agg_float"
+        "failure": "not implemented: function: kll_sketch_agg_float"
       }
     },
     {

@@ -42,6 +42,8 @@ message ReportTaskStatusRequest {
   optional string message = 7;
   // An optional JSON string that contains the cause of the task failure.
   optional string cause = 8;
+  // What the task attempt tells the commit of its job, in one or more reports.
+  repeated bytes commit_messages = 9;
   uint64 sequence = 101;
 }
 

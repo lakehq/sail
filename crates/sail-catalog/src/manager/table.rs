@@ -15,7 +15,7 @@ use crate::lakehouse::{
 use crate::manager::CatalogManager;
 use crate::provider::{
     AlterTableOptions, CreateTableMetadataRequirement, CreateTableOptions, DropTableOptions,
-    Namespace, StageTableOptions,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 use crate::utils::match_pattern;
 
@@ -27,6 +27,13 @@ pub struct ResolvedCatalogTableReference {
 }
 
 impl ResolvedCatalogTableReference {
+    pub fn into_parts(self) -> Vec<String> {
+        let mut parts = vec![self.catalog.to_string()];
+        parts.extend(Vec::<String>::from(self.database));
+        parts.push(self.table.to_string());
+        parts
+    }
+
     pub fn catalog(&self) -> &str {
         &self.catalog
     }
@@ -101,6 +108,17 @@ impl CatalogManager {
     ) -> CatalogResult<TableStatus> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider.create_table(&database, &table, options).await
+    }
+
+    pub async fn register_iceberg_table(
+        &self,
+        table: &[String],
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .register_iceberg_table(&database, &table, metadata_file)
+            .await
     }
 
     pub async fn stage_table_replacement<T: AsRef<str>>(

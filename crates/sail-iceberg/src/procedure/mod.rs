@@ -23,7 +23,8 @@ mod expire_snapshots;
 mod import_schema;
 mod logical;
 mod manifest;
-pub(crate) mod migration;
+mod migration;
+mod register_table;
 mod remove_orphan_files;
 mod rewrite_data_files;
 mod rewrite_manifests;
@@ -117,7 +118,9 @@ impl LakeProcedureProvider for IcebergLakeSource {
             LakeProcedurePlanningTarget::Catalog { .. }
                 if matches!(
                     procedure_type,
-                    IcebergProcedureType::Migrate | IcebergProcedureType::Snapshot
+                    IcebergProcedureType::Migrate
+                        | IcebergProcedureType::Snapshot
+                        | IcebergProcedureType::RegisterTable
                 ) =>
             {
                 None
@@ -133,6 +136,19 @@ impl LakeProcedureProvider for IcebergLakeSource {
             LakeProcedureAccess::MetadataRead => LakeProcedurePlan::distributed(implementation),
             LakeProcedureAccess::MetadataCommit => LakeProcedurePlan::coordinator(implementation),
         })
+    }
+}
+
+pub(crate) async fn execute_catalog_procedure(
+    ctx: &Arc<TaskContext>,
+    call: &LakeProcedureCall,
+) -> Result<RecordBatch> {
+    match IcebergProcedureType::parse(&call.invocation.procedure.name) {
+        Some(IcebergProcedureType::RegisterTable) => register_table::execute(ctx, call).await,
+        Some(IcebergProcedureType::Migrate | IcebergProcedureType::Snapshot) => {
+            migration::execute(ctx, call).await
+        }
+        _ => plan_err!("Expected a catalog-targeted Iceberg procedure"),
     }
 }
 
@@ -384,6 +400,7 @@ mod tests {
                 "snapshot",
                 "add_files",
                 "ancestors_of",
+                "register_table",
                 "publish_changes",
                 "fast_forward",
                 "compute_table_stats",
