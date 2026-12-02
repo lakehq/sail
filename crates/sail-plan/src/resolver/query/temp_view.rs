@@ -277,10 +277,10 @@ impl ViewTableReference {
                     != current.metadata().get(SPARK_METADATA_JSON_KEY);
                 if !needs_cast && stored.data_type() == current.data_type() {
                     if metadata_differs {
-                        Ok(col_expr.alias_qualified_with_metadata(
+                        Ok(replace_view_column_metadata(
+                            col_expr,
+                            stored,
                             qualifier.clone(),
-                            stored.name(),
-                            Some(stored.metadata().into()),
                         ))
                     } else {
                         Ok(col_expr.alias_qualified(qualifier.clone(), stored.name()))
@@ -300,6 +300,42 @@ impl ViewTableReference {
             Arc::new(base),
         )?))
     }
+}
+
+/// Replaces top-level field metadata on a column whose data type already matches `stored`.
+///
+/// Uses an explicit-field `Expr::Cast` (which is zero-copy when `from == to` and replaces
+/// target metadata verbatim—including clearing absent keys—across optimizer passes), falling
+/// back to [`StructRename`] for structs with duplicate field names where DataFusion's
+/// name-based struct cast validator would reject identical types.
+fn replace_view_column_metadata(
+    expr: Expr,
+    stored: &Field,
+    qualifier: Option<TableReference>,
+) -> Expr {
+    let to = stored.data_type();
+    if &unique_struct_field_names(to) != to {
+        return ScalarUDF::new_from_impl(StructRename::new(to.clone()))
+            .call(vec![expr])
+            .alias_qualified_with_metadata(
+                qualifier,
+                stored.name(),
+                Some(stored.metadata().into()),
+            );
+    }
+    let cast_field_name = if stored.name().is_empty() {
+        "__sail_view_cast"
+    } else {
+        stored.name()
+    };
+    Expr::Cast(Cast::new_from_field(
+        Box::new(expr),
+        Arc::new(
+            Field::new(cast_field_name, to.clone(), stored.is_nullable())
+                .with_metadata(stored.metadata().clone()),
+        ),
+    ))
+    .alias_qualified(qualifier, stored.name())
 }
 
 /// Casts/renames a reloaded column to `stored`, using [`StructRename`] when nested
@@ -334,10 +370,18 @@ fn cast_view_column(expr: Expr, from: &DataType, stored: &Field) -> Expr {
     let converted = if renamed_type == target {
         renamed
     } else {
+        // Avoid DataFusion's `is_type_only` cast shortcut (triggered when the target field has
+        // an empty name, is nullable, and has empty metadata), which would propagate source
+        // metadata instead of replacing it with `stored.metadata()`.
+        let cast_field_name = if stored.name().is_empty() {
+            "__sail_view_cast"
+        } else {
+            stored.name()
+        };
         Expr::Cast(Cast::new_from_field(
             Box::new(renamed),
             Arc::new(
-                Field::new(stored.name(), target.clone(), stored.is_nullable())
+                Field::new(cast_field_name, target.clone(), stored.is_nullable())
                     .with_metadata(stored.metadata().clone()),
             ),
         ))
@@ -1053,10 +1097,11 @@ fn validate_data_type(
                 ));
             }
             path.push("values".to_string());
-            let child_needs_cast =
-                validate_field(va, vb, case_sensitive, true, false, path, changes);
+            let _ = validate_field(va, vb, case_sensitive, true, false, path, changes);
             path.pop();
-            if child_needs_cast && changes.len() == before_changes {
+            // `stored != current` was checked above; Arrow cannot cast RunEndEncoded, so any
+            // remaining difference (including nested non-Spark metadata) must be rejected here.
+            if changes.len() == before_changes {
                 changes.push(format!(
                     "{} type has changed from {stored} to {current}",
                     quote_names(path.as_slice())
@@ -1066,7 +1111,6 @@ fn validate_data_type(
         }
         (DataType::Union(af, am), DataType::Union(bf, bm)) if am == bm && af.len() == bf.len() => {
             let before_changes = changes.len();
-            let mut any_cast = false;
             for ((ta, fa), (tb, fb)) in af.iter().zip(bf.iter()) {
                 if ta != tb || fa.name() != fb.name() {
                     changes.push(format!(
@@ -1077,11 +1121,13 @@ fn validate_data_type(
                     ));
                 } else {
                     path.push(fa.name().clone());
-                    any_cast |= validate_field(fa, fb, case_sensitive, true, false, path, changes);
+                    let _ = validate_field(fa, fb, case_sensitive, true, false, path, changes);
                     path.pop();
                 }
             }
-            if any_cast && changes.len() == before_changes {
+            // `stored != current` was checked above; Arrow cannot cast Union, so any
+            // remaining difference (including nested non-Spark metadata) must be rejected here.
+            if changes.len() == before_changes {
                 changes.push(format!(
                     "{} type has changed from {stored} to {current}",
                     quote_names(path.as_slice())
@@ -1953,6 +1999,177 @@ mod tests {
             validate_table_schema(&lv_lower, &lv_upper, false, &dummy_view(), &dummy_origin())
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_spark_nested_metadata_changes_on_union_and_ree() -> PlanResult<()> {
+        let mut meta_a = HashMap::new();
+        meta_a.insert("PARQUET:field_id".to_string(), "1".to_string());
+        let mut meta_b = HashMap::new();
+        meta_b.insert("PARQUET:field_id".to_string(), "2".to_string());
+
+        let u_a = union_type(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, true).with_metadata(meta_a.clone()),
+                Field::new("b", DataType::Utf8, true),
+            ],
+            UnionMode::Sparse,
+        )?;
+        let u_b = union_type(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, true).with_metadata(meta_b.clone()),
+                Field::new("b", DataType::Utf8, true),
+            ],
+            UnionMode::Sparse,
+        )?;
+        let stored_u = Schema::new(vec![Field::new("u", u_a, true)]);
+        let current_u = Schema::new(vec![Field::new("u", u_b, true)]);
+        assert!(
+            validate_table_schema(&stored_u, &current_u, false, &dummy_view(), &dummy_origin())
+                .is_err()
+        );
+
+        let ree_a = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Utf8, true).with_metadata(meta_a)),
+        );
+        let ree_b = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Utf8, true).with_metadata(meta_b)),
+        );
+        let stored_r = Schema::new(vec![Field::new("r", ree_a, true)]);
+        let current_r = Schema::new(vec![Field::new("r", ree_b, true)]);
+        assert!(
+            validate_table_schema(&stored_r, &current_r, false, &dummy_view(), &dummy_origin())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cast_view_column_with_empty_name_replaces_metadata() -> PlanResult<()> {
+        use datafusion_common::DFSchema;
+        use datafusion_expr::ExprSchemable;
+
+        let mut source_meta = HashMap::new();
+        source_meta.insert(
+            SPARK_METADATA_JSON_KEY.to_string(),
+            r#"{"comment":"leaked"}"#.to_string(),
+        );
+        let df_schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("c", DataType::Utf8View, true).with_metadata(source_meta),
+        ]))?;
+        let stored = Field::new("", DataType::Utf8, true);
+        let expr = cast_view_column(
+            Expr::Column(Column::new_unqualified("c")),
+            &DataType::Utf8View,
+            &stored,
+        );
+        let (_, out_field) = expr.to_field(&df_schema)?;
+        assert_eq!(out_field.data_type(), &DataType::Utf8);
+        assert!(out_field.metadata().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replace_view_column_metadata_survives_optimizer_and_execution() -> PlanResult<()> {
+        use datafusion::datasource::empty::EmptyTable;
+        use datafusion::datasource::{TableProvider, provider_as_source};
+        use datafusion::optimizer::Optimizer;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::SessionContext;
+
+        let updated_meta =
+            arrow_schema::Metadata::new().with(SPARK_METADATA_JSON_KEY, r#"{"comment":"updated"}"#);
+        let original_meta = arrow_schema::Metadata::new()
+            .with(SPARK_METADATA_JSON_KEY, r#"{"comment":"original"}"#);
+
+        let union_dt = union_type(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Utf8, true),
+            ],
+            UnionMode::Sparse,
+        )?;
+        let ree_dt = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Int32, true)),
+        );
+        let empty_struct_dt = DataType::Struct(Fields::empty());
+        let dup_struct_dt = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("a", DataType::Binary, true),
+        ]));
+
+        let current_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true).with_metadata(updated_meta.clone()),
+            Field::new("u", union_dt.clone(), true).with_metadata(updated_meta.clone()),
+            Field::new("r", ree_dt.clone(), true),
+            Field::new("e", empty_struct_dt.clone(), true).with_metadata(updated_meta.clone()),
+            Field::new("d_clear", dup_struct_dt.clone(), true).with_metadata(updated_meta.clone()),
+            Field::new("d_keep", dup_struct_dt.clone(), true),
+            Field::new("", DataType::Int32, true).with_metadata(updated_meta),
+        ]));
+        let stored_fields = [
+            Field::new("id", DataType::Int32, true),
+            Field::new("u", union_dt, true),
+            Field::new("r", ree_dt, true).with_metadata(original_meta.clone()),
+            Field::new("e", empty_struct_dt, true),
+            Field::new("d_clear", dup_struct_dt.clone(), true),
+            Field::new("d_keep", dup_struct_dt, true).with_metadata(original_meta.clone()),
+            Field::new("", DataType::Int32, true),
+        ];
+
+        let table = TableReference::bare("t");
+        let inner: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(Arc::clone(&current_schema)));
+        let source = provider_as_source(inner);
+        let scan = LogicalPlan::TableScan(TableScanBuilder::new(table.clone(), source).build()?);
+        let exprs: Vec<Expr> = stored_fields
+            .iter()
+            .zip(current_schema.fields().iter())
+            .map(|(stored, current)| {
+                replace_view_column_metadata(
+                    Expr::Column(Column::new(Some(table.clone()), current.name().clone())),
+                    stored,
+                    Some(table.clone()),
+                )
+            })
+            .collect();
+        let view_proj = LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(scan))?);
+        // Wrap in an outer Projection (like `SELECT * FROM view`) so OptimizeProjections merges.
+        let outer_exprs: Vec<Expr> = stored_fields
+            .iter()
+            .map(|f| Expr::Column(Column::new(Some(table.clone()), f.name().clone())))
+            .collect();
+        let outer_proj =
+            LogicalPlan::Projection(Projection::try_new(outer_exprs, Arc::new(view_proj))?);
+
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let optimized = Optimizer::new().optimize(outer_proj, &state, |_, _| {})?;
+        assert!(optimized.schema().field(0).metadata().is_empty());
+        assert!(optimized.schema().field(1).metadata().is_empty());
+        assert_eq!(optimized.schema().field(2).metadata(), &original_meta);
+        assert!(optimized.schema().field(3).metadata().is_empty());
+        assert!(optimized.schema().field(4).metadata().is_empty());
+        assert_eq!(optimized.schema().field(5).metadata(), &original_meta);
+        assert!(optimized.schema().field(6).metadata().is_empty());
+
+        let physical = state.create_physical_plan(&optimized).await?;
+        assert!(physical.schema().field(0).metadata().is_empty());
+        assert!(physical.schema().field(1).metadata().is_empty());
+        assert_eq!(physical.schema().field(2).metadata(), &original_meta);
+        assert!(physical.schema().field(3).metadata().is_empty());
+        assert!(physical.schema().field(4).metadata().is_empty());
+        assert_eq!(physical.schema().field(5).metadata(), &original_meta);
+        assert!(physical.schema().field(6).metadata().is_empty());
+
+        let batches = collect(physical, state.task_ctx()).await?;
+        assert!(batches.is_empty());
         Ok(())
     }
 }

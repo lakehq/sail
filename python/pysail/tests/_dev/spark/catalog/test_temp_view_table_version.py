@@ -12,6 +12,7 @@ from functools import partial
 
 import pytest
 from pyspark.sql.functions import col, udf
+from pyspark.sql.types import IntegerType, StructField, StructType
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.common import is_jvm_spark
@@ -287,6 +288,108 @@ def test_view_handles_nested_struct_case_only_rename(spark, tables, fmt):
         values="(named_struct('X', 10), named_struct('X', 20), array(named_struct('X', 30)), map('k', named_struct('X', 40)))",
     )
     assert rows(spark, f"SELECT * FROM {view}") == [(10, 20, 30, 40)]
+
+
+@pytest.mark.parametrize("fmt", ["delta", "parquet", "arrow"])
+def test_view_preserves_and_clears_top_level_column_metadata(spark, tmp_path, fmt):
+    t_clear = f"t_meta_clear_{uuid.uuid4().hex}"
+    vs_clear = f"vs_meta_clear_{uuid.uuid4().hex}"
+    vd_clear = f"vd_meta_clear_{uuid.uuid4().hex}"
+    v2_clear = f"v2_meta_clear_{uuid.uuid4().hex}"
+    t_keep = f"t_meta_keep_{uuid.uuid4().hex}"
+    vs_keep = f"vs_meta_keep_{uuid.uuid4().hex}"
+    vd_keep = f"vd_meta_keep_{uuid.uuid4().hex}"
+    try:
+        # Direction 1: SQL DDL table without metadata -> recreate with comment metadata ->
+        # views must keep `{}` (no metadata leak).
+        spark.sql(f"CREATE TABLE {t_clear} (id INT) USING {fmt} LOCATION '{tmp_path / t_clear}'")
+        spark.sql(f"INSERT INTO {t_clear} VALUES (1)")
+        spark.sql(f"CREATE TEMPORARY VIEW {vs_clear} AS SELECT id FROM {t_clear}")
+        spark.table(t_clear).createOrReplaceTempView(vd_clear)
+
+        spark.sql(f"DROP TABLE {t_clear}")
+        (
+            spark.createDataFrame(
+                [(2,)],
+                StructType([StructField("id", IntegerType(), True, {"comment": "updated"})]),
+            )
+            .write.format(fmt)
+            .option("path", str(tmp_path / f"{t_clear}_v2"))
+            .saveAsTable(t_clear)
+        )
+
+        assert spark.table(t_clear).schema["id"].metadata == {"comment": "updated"}
+        assert spark.table(vs_clear).schema["id"].metadata == {}
+        assert spark.table(vd_clear).schema["id"].metadata == {}
+        assert rows(spark, f"SELECT * FROM {vs_clear}") == [(2,)]
+        assert rows(spark, f"SELECT * FROM {vd_clear}") == [(2,)]
+        assert rows(spark, f"SELECT COUNT(*) FROM {vs_clear}") == [(1,)]
+        assert rows(spark, f"SELECT id FROM {vs_clear} WHERE id > 0") == [(2,)]
+
+        # Nested view created over `vs_clear` after `t_clear` gained comment must also stay `{}`.
+        spark.sql(f"CREATE TEMPORARY VIEW {v2_clear} AS SELECT id FROM {vs_clear}")
+        assert spark.table(v2_clear).schema["id"].metadata == {}
+        assert rows(spark, f"SELECT * FROM {v2_clear}") == [(2,)]
+
+        # Direction 2: table with comment metadata -> recreate via SQL DDL without metadata ->
+        # views must preserve the original comment metadata.
+        (
+            spark.createDataFrame(
+                [(10,)],
+                StructType([StructField("id", IntegerType(), True, {"comment": "original"})]),
+            )
+            .write.format(fmt)
+            .option("path", str(tmp_path / t_keep))
+            .saveAsTable(t_keep)
+        )
+        spark.sql(f"CREATE TEMPORARY VIEW {vs_keep} AS SELECT id FROM {t_keep}")
+        spark.table(t_keep).createOrReplaceTempView(vd_keep)
+
+        spark.sql(f"DROP TABLE {t_keep}")
+        keep_v2_path = tmp_path / f"{t_keep}_v2"
+        spark.sql(f"CREATE TABLE {t_keep} (id INT) USING {fmt} LOCATION '{keep_v2_path}'")
+        spark.sql(f"INSERT INTO {t_keep} VALUES (20)")
+
+        assert spark.table(t_keep).schema["id"].metadata == {}
+        assert spark.table(vs_keep).schema["id"].metadata == {"comment": "original"}
+        assert spark.table(vd_keep).schema["id"].metadata == {"comment": "original"}
+        assert rows(spark, f"SELECT * FROM {vs_keep}") == [(20,)]
+        assert rows(spark, f"SELECT * FROM {vd_keep}") == [(20,)]
+    finally:
+        for view in (v2_clear, vs_clear, vd_clear, vs_keep, vd_keep):
+            spark.sql(f"DROP VIEW IF EXISTS {view}")
+        for tbl in (t_clear, t_keep):
+            spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+def test_view_handles_nested_empty_struct_rename(spark, tmp_path):
+    tbl = f"t_empty_struct_{uuid.uuid4().hex}"
+    view = f"v_empty_struct_{uuid.uuid4().hex}"
+    try:
+        (
+            spark.sql("SELECT named_struct('a', struct()) AS s")
+            .write.format("arrow")
+            .option("path", str(tmp_path / f"{tbl}_v1"))
+            .saveAsTable(tbl)
+        )
+        spark.sql(f"CREATE TEMPORARY VIEW {view} AS SELECT s FROM {tbl}")
+        before = spark.table(view).collect()
+        assert len(before) == 1
+        assert before[0].s.asDict() == {"a": before[0].s.a}
+
+        spark.sql(f"DROP TABLE {tbl}")
+        (
+            spark.sql("SELECT named_struct('A', struct()) AS s")
+            .write.format("arrow")
+            .option("path", str(tmp_path / f"{tbl}_v2"))
+            .saveAsTable(tbl)
+        )
+        after = spark.table(view).collect()
+        assert len(after) == 1
+        assert list(after[0].s.asDict().keys()) == ["a"]
+    finally:
+        spark.sql(f"DROP VIEW IF EXISTS {view}")
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
 
 
 @pytest.mark.parametrize("order", ["format_first", "plain_first"])

@@ -141,7 +141,12 @@ fn rename_positionally(
                     )
                 })
                 .collect();
-            let renamed = StructArray::try_new(new_fields, new_columns, src.nulls().cloned())?;
+            let renamed = StructArray::try_new_with_length(
+                new_fields,
+                new_columns,
+                src.nulls().cloned(),
+                src.len(),
+            )?;
             Ok(Arc::new(renamed))
         }
         (DataType::List(_), DataType::List(tgt_field)) => {
@@ -453,6 +458,54 @@ mod tests {
     fn test_rename_positionally_rejects_leaf_type_changes() {
         let source = Arc::new(Int32Array::from(vec![1])) as ArrayRef;
         assert!(rename_positionally(&source, &DataType::Int64, false).is_err());
+    }
+
+    #[test]
+    fn test_rename_positionally_empty_struct() -> Result<()> {
+        use datafusion::arrow::array::ListArray;
+
+        let empty_type = DataType::Struct(Fields::empty());
+        let empty_inner = Arc::new(StructArray::try_new_with_length(
+            Fields::empty(),
+            vec![],
+            Some(vec![true, false].into()),
+            2,
+        )?) as ArrayRef;
+
+        // Direct 0-field struct (including null entries).
+        let direct = rename_positionally(&empty_inner, &empty_type, false)?;
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct.nulls(), empty_inner.nulls());
+
+        // 0-field struct nested inside a renamed outer struct.
+        let source = Arc::new(StructArray::try_new(
+            Fields::from(vec![Field::new("A", empty_type.clone(), true)]),
+            vec![Arc::clone(&empty_inner)],
+            None,
+        )?) as ArrayRef;
+        let target_type = DataType::Struct(Fields::from(vec![Field::new(
+            "a",
+            empty_type.clone(),
+            true,
+        )]));
+        let renamed = rename_positionally(&source, &target_type, false)?;
+        assert_eq!(renamed.data_type(), &target_type);
+        assert_eq!(renamed.len(), 2);
+        assert_eq!(renamed.as_struct().column(0).len(), 2);
+        assert_eq!(renamed.as_struct().column(0).nulls(), empty_inner.nulls());
+
+        // 0-field struct inside a renamed list.
+        let list_source = Arc::new(ListArray::try_new(
+            Arc::new(Field::new("item", empty_type.clone(), true)),
+            OffsetBuffer::from_lengths([1, 1]),
+            Arc::clone(&empty_inner),
+            None,
+        )?) as ArrayRef;
+        let list_target = DataType::List(Arc::new(Field::new("element", empty_type, true)));
+        let list_renamed = rename_positionally(&list_source, &list_target, false)?;
+        assert_eq!(list_renamed.data_type(), &list_target);
+        assert_eq!(list_renamed.as_list::<i32>().values().len(), 2);
+        Ok(())
     }
 
     #[test]
