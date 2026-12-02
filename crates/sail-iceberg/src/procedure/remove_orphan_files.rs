@@ -18,8 +18,8 @@ use url::Url;
 
 use super::arguments::{optional_bool, optional_i32, optional_string, optional_string_map};
 use super::expire_snapshots::{
-    MAX_DELETE_CONCURRENCY, MAX_PATHS, checked_metadata_path, checked_path, gc_enabled,
-    referenced_table_paths,
+    MAX_DELETE_CONCURRENCY, MAX_PATHS, OrphanPrefixes, checked_metadata_path, checked_path,
+    gc_enabled, referenced_table_paths,
 };
 use super::table::ProcedureTable;
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
@@ -39,7 +39,7 @@ pub(super) fn project_file_list(input: LogicalPlan) -> Result<LogicalPlan> {
     if !matches!(
         path.data_type(),
         DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
-    ) || !matches!(modified.data_type(), DataType::Timestamp(_, _))
+    ) || !matches!(modified.data_type(), DataType::Timestamp(_, Some(_)))
     {
         return plan_err!("file_list_view requires a string file_path and timestamp last_modified");
     }
@@ -48,7 +48,7 @@ pub(super) fn project_file_list(input: LogicalPlan) -> Result<LogicalPlan> {
             cast(col("file_path"), DataType::Utf8).alias("file_path"),
             cast(
                 col("last_modified"),
-                DataType::Timestamp(TimeUnit::Microsecond, None),
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             )
             .alias("last_modified"),
         ])?
@@ -65,11 +65,9 @@ impl Prefixes {
         fn aliases(map: BTreeMap<String, String>) -> BTreeMap<String, String> {
             let mut out = BTreeMap::new();
             for (names, target) in map {
+                let target = target.trim().to_ascii_lowercase();
                 for name in names.split(',') {
-                    out.insert(
-                        name.trim().to_ascii_lowercase(),
-                        target.to_ascii_lowercase(),
-                    );
+                    out.insert(name.trim().to_ascii_lowercase(), target.clone());
                 }
             }
             out
@@ -86,20 +84,43 @@ impl Prefixes {
         })
     }
 
-    fn matches(&self, table: &Url, raw: &str, location: &Url) -> bool {
-        fn equivalent(map: &BTreeMap<String, String>, left: &str, right: &str) -> bool {
-            let left = left.to_ascii_lowercase();
-            let right = right.to_ascii_lowercase();
-            map.get(&left).unwrap_or(&left) == map.get(&right).unwrap_or(&right)
-        }
+    fn raw_authority(raw: &str) -> &str {
         // URL canonicalization drops localhost from file URIs. Iceberg compares the
         // authority in the original spelling, including explicit equivalence mappings.
-        let authority = raw
-            .split_once("://")
+        raw.split_once("://")
             .map(|(_, tail)| tail.split('/').next().unwrap_or(""))
-            .unwrap_or("");
-        equivalent(&self.schemes, location.scheme(), table.scheme())
-            && (authority.is_empty() || equivalent(&self.authorities, authority, table.authority()))
+            .unwrap_or("")
+    }
+
+    fn equivalent(map: &BTreeMap<String, String>, left: &str, right: &str) -> bool {
+        let left = left.to_ascii_lowercase();
+        let right = right.to_ascii_lowercase();
+        map.get(&left).unwrap_or(&left) == map.get(&right).unwrap_or(&right)
+    }
+
+    fn same_store(&self, table: &Url, raw: &str, location: &Url) -> bool {
+        let authority = Self::raw_authority(raw);
+        Self::equivalent(&self.schemes, location.scheme(), table.scheme())
+            && Self::equivalent(&self.authorities, authority, table.authority())
+    }
+
+    fn matches(&self, table: &Url, raw: &str, location: &Url) -> bool {
+        let authority = Self::raw_authority(raw);
+        Self::equivalent(&self.schemes, location.scheme(), table.scheme())
+            && (authority.is_empty()
+                || Self::equivalent(&self.authorities, authority, table.authority()))
+    }
+
+    fn store_path(&self, store: &StoreContext, table: &Url, raw: &str) -> Result<Path> {
+        if let Some(location) = crate::utils::parse_absolute_url(raw) {
+            if !self.same_store(table, raw, &location) {
+                return plan_err!(
+                    "Iceberg garbage collection cannot access a path outside the table's object store: {raw}"
+                );
+            }
+            return checked_path(store, &location, raw);
+        }
+        checked_path(store, table, raw)
     }
 }
 
@@ -109,15 +130,19 @@ struct Candidate {
     listed: Option<ObjectMeta>,
 }
 
-fn listing_path(store: &StoreContext, url: &Url, raw: &str) -> Result<Path> {
-    if url.scheme() == "file" && std::path::Path::new(raw).is_absolute() {
+fn listing_path(prefixes: &Prefixes, store: &StoreContext, url: &Url, raw: &str) -> Result<Path> {
+    if url.scheme() == "file"
+        && crate::utils::parse_absolute_url(raw).is_none()
+        && std::path::Path::new(raw).is_absolute()
+    {
         return Ok(Path::from_absolute_path(raw)?);
     }
-    checked_path(store, url, raw)
+    prefixes.store_path(store, url, raw)
 }
 
 async fn view_candidates(
     mut input: SendableRecordBatchStream,
+    prefixes: &Prefixes,
     url: &Url,
     store: &StoreContext,
     prefix: &Path,
@@ -142,19 +167,16 @@ async fn view_candidates(
             if us.div_euclid(1000) >= cutoff {
                 continue;
             }
-            match crate::utils::parse_absolute_url(raw) {
-                Some(location)
-                    if location.scheme() != url.scheme()
-                        || location.authority() != url.authority() =>
-                {
-                    continue;
+            let path = match crate::utils::parse_absolute_url(raw) {
+                Some(location) if prefixes.same_store(url, raw, &location) => {
+                    checked_path(store, &location, raw)?
                 }
-                None if url.scheme() != "file" || !std::path::Path::new(raw).is_absolute() => {
-                    continue;
+                Some(_) => continue,
+                None if url.scheme() == "file" && std::path::Path::new(raw).is_absolute() => {
+                    Path::from_absolute_path(raw)?
                 }
-                _ => {}
-            }
-            let path = listing_path(store, url, raw)?;
+                None => continue,
+            };
             if path != *prefix && path.prefix_matches(prefix) && seen.insert(path.clone()) {
                 if files.len() >= MAX_PATHS {
                     return plan_err!("file_list_view exceeds {MAX_PATHS} candidate paths");
@@ -172,7 +194,8 @@ async fn view_candidates(
 
 #[derive(PartialEq)]
 struct MetadataPointer {
-    location: Option<String>,
+    raw: Option<String>,
+    external_location: Option<String>,
     path: Path,
 }
 
@@ -181,7 +204,7 @@ impl MetadataPointer {
         load_registered_metadata(
             &ctx.runtime_env(),
             &store.base,
-            self.location.as_deref(),
+            self.external_location.as_deref(),
             self.path.as_ref(),
         )
         .await
@@ -190,6 +213,7 @@ impl MetadataPointer {
 
 async fn current_pointer(
     ctx: &TaskContext,
+    prefixes: &Prefixes,
     table: &ProcedureTable,
     url: &Url,
     store: &StoreContext,
@@ -211,7 +235,8 @@ async fn current_pointer(
     if fresh.execution.commit == CommitAuthority::Filesystem {
         let path = crate::table::find_latest_metadata_file(&store.base, url).await?;
         Ok(MetadataPointer {
-            location: None,
+            raw: None,
+            external_location: None,
             path: Path::parse(path)?,
         })
     } else {
@@ -219,12 +244,45 @@ async fn current_pointer(
             .ok_or_else(|| {
                 DataFusionError::Plan("Missing authoritative Iceberg metadata pointer".into())
             })?;
-        let path = checked_metadata_path(store, url, &pointer)?;
+        let (external_location, path) = match crate::utils::parse_absolute_url(&pointer) {
+            Some(location) if prefixes.same_store(url, &pointer, &location) => {
+                (None, checked_path(store, &location, &pointer)?)
+            }
+            Some(_) => (
+                Some(pointer.clone()),
+                checked_metadata_path(store, url, &pointer)?,
+            ),
+            None => (None, checked_path(store, url, &pointer)?),
+        };
         Ok(MetadataPointer {
-            location: Some(pointer),
+            raw: Some(pointer),
+            external_location,
             path,
         })
     }
+}
+
+fn same_listed_object(listed: &ObjectMeta, current: &ObjectMeta) -> bool {
+    // HTTP HEAD parses RFC-2822 Last-Modified with second precision, while XML LIST on
+    // S3-compatible and GCS stores can carry sub-second timestamps; LIST also omits object
+    // versions across S3, GCS, and Azure, and Azure XML LIST omits ETag quotes.
+    let same_time = if current.last_modified.timestamp_subsec_nanos() == 0 {
+        current.last_modified.timestamp() == listed.last_modified.timestamp()
+    } else {
+        current.last_modified == listed.last_modified
+    };
+    let same_etag = match (&listed.e_tag, &current.e_tag) {
+        (Some(left), Some(right)) => left.trim_matches('"') == right.trim_matches('"'),
+        (left, right) => left == right,
+    };
+    current.location == listed.location
+        && current.size == listed.size
+        && same_time
+        && same_etag
+        && listed
+            .version
+            .as_ref()
+            .is_none_or(|version| current.version.as_ref() == Some(version))
 }
 
 // LocalFileSystem follows directory symlinks when listing. A listed alias must never
@@ -236,7 +294,16 @@ fn filter_local_aliases(
 ) -> Result<Vec<Candidate>> {
     let fs = LocalFileSystem::new();
     let directory = fs.path_to_filesystem(prefix)?;
-    let root = directory.canonicalize()?;
+    let root = match directory.canonicalize() {
+        Ok(root) => root,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(candidates
+                .into_iter()
+                .filter(|object| object.listed.is_none())
+                .collect());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let mut live = HashSet::new();
     for path in reachable {
         // URI-based local readers also resolve percent escapes in metadata paths.
@@ -256,11 +323,26 @@ fn filter_local_aliases(
         }
     }
     let mut files = Vec::new();
-    for object in candidates {
+    'candidates: for object in candidates {
         let path = fs.path_to_filesystem(&object.path)?;
         let relative = path
             .strip_prefix(&directory)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let mut cursor = directory.clone();
+        for component in relative.components() {
+            cursor.push(component);
+            match cursor.symlink_metadata() {
+                Ok(meta) if meta.file_type().is_symlink() => continue 'candidates,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if object.listed.is_none() {
+                        files.push(object);
+                    }
+                    continue 'candidates;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         match path.canonicalize() {
             Ok(actual) if actual == root.join(relative) && !live.contains(&actual) => {
                 files.push(object)
@@ -304,23 +386,25 @@ pub(super) async fn execute(
     if !matches!(mismatch.as_str(), "ERROR" | "IGNORE" | "DELETE") {
         return plan_err!("Invalid prefix_mismatch_mode: {mismatch}");
     }
+    // ObjectStore::list already performs flat prefix listing rather than hierarchical walks.
+    let _prefix_listing = optional_bool(invocation, "prefix_listing")?;
     let stream_results = optional_bool(invocation, "stream_results")?.unwrap_or(false);
     let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?;
     let prefix = match optional_string(invocation, "location")? {
-        Some(location) => listing_path(&store, url, &location)?,
+        Some(location) => listing_path(&prefixes, &store, url, &location)?,
         None => store.prefix_path.clone(),
     };
     if !prefix.prefix_matches(&store.prefix_path) || prefix.as_ref().is_empty() {
         return plan_err!("Orphan file scan location must be within the table directory");
     }
-    let pointer = current_pointer(ctx, table, url, &store).await?;
+    let pointer = current_pointer(ctx, &prefixes, table, url, &store).await?;
     let bytes = pointer.read(ctx, &store).await?;
     let metadata =
         TableMetadata::from_json(&bytes).map_err(|e| DataFusionError::External(Box::new(e)))?;
     if !gc_enabled(&metadata) {
         return plan_err!("Cannot delete orphan files: GC is disabled");
     }
-    if checked_path(&store, url, &metadata.location)? != store.prefix_path
+    if prefixes.store_path(&store, url, &metadata.location)? != store.prefix_path
         || table
             .lakehouse_table()
             .and_then(|t| t.table_identity.table_id.as_ref())
@@ -329,11 +413,18 @@ pub(super) async fn execute(
         return plan_err!("Iceberg metadata does not match the bound table identity");
     }
 
-    let (mut reachable, mut conflicts) =
-        referenced_table_paths(&store, url, &metadata, |raw, location| {
-            prefixes.matches(url, raw, location)
-        })
-        .await?;
+    let same_store = |raw: &str, location: &Url| prefixes.same_store(url, raw, location);
+    let leaf_matches = |raw: &str, location: &Url| prefixes.matches(url, raw, location);
+    let (mut reachable, mut conflicts) = referenced_table_paths(
+        &store,
+        url,
+        &metadata,
+        OrphanPrefixes {
+            same_store: &same_store,
+            matches: &leaf_matches,
+        },
+    )
+    .await?;
     reachable.insert(
         store
             .prefix_path
@@ -341,10 +432,10 @@ pub(super) async fn execute(
             .join("metadata")
             .join("version-hint.text"),
     );
-    if pointer.location.is_none() {
+    if pointer.raw.is_none() {
         reachable.insert(pointer.path.clone());
     }
-    for raw in pointer.location.iter().chain(
+    for raw in pointer.raw.iter().chain(
         metadata
             .metadata_log
             .iter()
@@ -365,7 +456,7 @@ pub(super) async fn execute(
         }
     }
     let mut candidates = match input {
-        Some(input) => view_candidates(input, url, &store, &prefix, cutoff).await?,
+        Some(input) => view_candidates(input, &prefixes, url, &store, &prefix, cutoff).await?,
         None => listed_candidates(url, &store, &metadata, &prefix, &reachable, cutoff).await?,
     };
     candidates.retain(|c| !reachable.contains(&c.path));
@@ -387,7 +478,7 @@ pub(super) async fn execute(
 
     if !candidates.is_empty() {
         // A filesystem table may be replaced at the same versioned metadata path.
-        if current_pointer(ctx, table, url, &store).await? != pointer
+        if current_pointer(ctx, &prefixes, table, url, &store).await? != pointer
             || pointer.read(ctx, &store).await? != bytes
         {
             return plan_err!(
@@ -395,14 +486,34 @@ pub(super) async fn execute(
             );
         }
     }
-    let base = &store.base;
+    let paths = delete_candidates(
+        &store.base,
+        candidates,
+        dry_run,
+        concurrency as usize,
+        stream_results,
+    )
+    .await?;
+    Ok(RecordBatch::try_new(
+        invocation.procedure.schema(),
+        vec![Arc::new(StringArray::from(paths))],
+    )?)
+}
+
+async fn delete_candidates(
+    base: &Arc<dyn object_store::ObjectStore>,
+    candidates: Vec<Candidate>,
+    dry_run: bool,
+    concurrency: usize,
+    stream_results: bool,
+) -> Result<Vec<String>> {
     let mut results = stream::iter(candidates)
         .map(|object| async move {
             if !dry_run {
                 // An upload may have replaced a listed object while the inventory was built.
                 if let Some(listed) = &object.listed {
                     match base.head(&object.path).await {
-                        Ok(current) if &current != listed => return Ok(None),
+                        Ok(current) if !same_listed_object(listed, &current) => return Ok(None),
                         Err(object_store::Error::NotFound { .. }) => return Ok(None),
                         Err(e) => return Err(DataFusionError::from(e)),
                         Ok(_) => {}
@@ -415,7 +526,7 @@ pub(super) async fn execute(
             }
             Ok(Some(object.location))
         })
-        .buffer_unordered((concurrency as usize).min(MAX_DELETE_CONCURRENCY))
+        .buffer_unordered(concurrency.min(MAX_DELETE_CONCURRENCY))
         .try_filter_map(futures::future::ok);
     let mut paths = vec![];
     while let Some(path) = results.try_next().await? {
@@ -423,10 +534,7 @@ pub(super) async fn execute(
             paths.push(path);
         }
     }
-    Ok(RecordBatch::try_new(
-        invocation.procedure.schema(),
-        vec![Arc::new(StringArray::from(paths))],
-    )?)
+    Ok(paths)
 }
 
 async fn listed_candidates(
@@ -481,4 +589,361 @@ async fn listed_candidates(
         }
     }
     Ok(candidates)
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod tests {
+    use chrono::TimeZone;
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::common::DFSchema;
+    use datafusion_expr::EmptyRelation;
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+
+    use super::*;
+    use crate::procedure::descriptor::IcebergProcedureType;
+    use crate::procedure::expire_snapshots::ExpireSnapshots;
+    use crate::procedure::rewrite_manifests::tests::entry;
+    use crate::spec::{
+        FormatVersion, ManifestContentType, ManifestListWriteContext, ManifestListWriter,
+        ManifestMetadata, ManifestWriter, PartitionSpec, Schema as IcebergSchema,
+    };
+
+    fn empty_plan(last_modified: DataType) -> LogicalPlan {
+        let schema = Schema::new(vec![
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("last_modified", last_modified, false),
+        ]);
+        LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::try_from(schema).expect("dfschema")),
+        })
+    }
+
+    #[test]
+    fn project_file_list_rejects_timezone_less_timestamps() {
+        assert!(
+            project_file_list(empty_plan(
+                DataType::Timestamp(TimeUnit::Microsecond, None,)
+            ))
+            .is_err()
+        );
+
+        let projected = project_file_list(empty_plan(DataType::Timestamp(
+            TimeUnit::Millisecond,
+            Some("America/Los_Angeles".into()),
+        )))
+        .expect("timezone-aware timestamp should succeed");
+        assert_eq!(
+            projected
+                .schema()
+                .field_with_unqualified_name("last_modified")
+                .expect("field")
+                .data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        );
+    }
+
+    #[tokio::test]
+    async fn s3a_metadata_dependencies_are_protected_in_orphan_scan_only() {
+        let url = Url::parse("s3://bucket/table/").expect("url");
+        let store = StoreContext::new(Arc::new(InMemory::new()), &url).expect("store");
+        let schema = IcebergSchema::builder().build().expect("schema");
+        let spec = PartitionSpec::unpartitioned_spec();
+        let mut writer = ManifestWriter::new(
+            Some(10),
+            None,
+            ManifestMetadata::new(
+                Arc::new(schema.clone()),
+                0,
+                spec.clone(),
+                FormatVersion::V2,
+                ManifestContentType::Data,
+            ),
+        );
+        let mut manifest_entry = entry(1, FormatVersion::V2);
+        manifest_entry.data_file.file_path = "s3a://bucket/table/data/1.parquet".into();
+        writer.add_entry(manifest_entry);
+        let manifest_bytes = writer.to_avro_bytes_v2().expect("manifest");
+        let manifest_uri = "s3n://bucket/table/metadata/input-0.avro".to_string();
+        let mut descriptor = writer
+            .into_manifest_file(manifest_uri, 0, 10)
+            .expect("descriptor");
+        descriptor.manifest_length = manifest_bytes.len() as i64;
+        store
+            .prefixed
+            .put(&Path::from("metadata/input-0.avro"), manifest_bytes.into())
+            .await
+            .expect("put manifest");
+
+        let mut list = ManifestListWriter::new();
+        list.append(descriptor);
+        let list_bytes = list
+            .to_bytes_with_context(ManifestListWriteContext {
+                version: FormatVersion::V2,
+                snapshot_id: 10,
+                parent_snapshot_id: None,
+                sequence_number: 1,
+                first_row_id: None,
+            })
+            .expect("list");
+        store
+            .prefixed
+            .put(&Path::from("metadata/list.avro"), list_bytes.into())
+            .await
+            .expect("put list");
+
+        let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "00000000-0000-0000-0000-000000000001",
+            "location": "s3://bucket/table",
+            "last-sequence-number": 1,
+            "last-updated-ms": 1000,
+            "last-column-id": 0,
+            "current-schema-id": 0,
+            "schemas": [schema],
+            "default-spec-id": 0,
+            "partition-specs": [spec],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "current-snapshot-id": 10,
+            "snapshots": [{
+                "snapshot-id": 10,
+                "sequence-number": 1,
+                "timestamp-ms": 100,
+                "manifest-list": "s3a://bucket/table/metadata/list.avro",
+                "summary": {"operation": "append"}
+            }]
+        }))
+        .expect("metadata");
+
+        let procedure = IcebergProcedureType::RemoveOrphanFiles
+            .descriptor()
+            .expect("descriptor");
+        let mut arguments = vec![LakeProcedureValue::Null; procedure.parameters.len()];
+        arguments[0] = LakeProcedureValue::Utf8("t".into());
+        let invocation = LakeProcedureInvocation {
+            procedure,
+            arguments,
+        };
+        let prefixes = Prefixes::new(&invocation).expect("prefixes");
+        let same_store = |raw: &str, loc: &Url| prefixes.same_store(&url, raw, loc);
+        let leaf_matches = |raw: &str, loc: &Url| prefixes.matches(&url, raw, loc);
+        let (reachable, conflicts) = referenced_table_paths(
+            &store,
+            &url,
+            &metadata,
+            OrphanPrefixes {
+                same_store: &same_store,
+                matches: &leaf_matches,
+            },
+        )
+        .await
+        .expect("orphan inventory with equivalent s3a/s3n schemes");
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            reachable,
+            HashSet::from([
+                Path::from("table/metadata/list.avro"),
+                Path::from("table/metadata/input-0.avro"),
+                Path::from("table/data/1.parquet"),
+            ]),
+        );
+
+        let exp_procedure = IcebergProcedureType::ExpireSnapshots
+            .descriptor()
+            .expect("descriptor");
+        let mut exp_arguments = vec![LakeProcedureValue::Null; exp_procedure.parameters.len()];
+        exp_arguments[0] = LakeProcedureValue::Utf8("t".into());
+        let exp_invocation = LakeProcedureInvocation {
+            procedure: exp_procedure,
+            arguments: exp_arguments,
+        };
+        let expire = ExpireSnapshots::from_invocation(&exp_invocation).expect("expire");
+        assert!(
+            expire
+                .prepare(&TaskContext::default(), &store, &url, &metadata)
+                .await
+                .is_err(),
+            "expire_snapshots must preserve strict scheme checks"
+        );
+    }
+
+    #[derive(Debug)]
+    struct VersionedCloudStore {
+        inner: InMemory,
+    }
+
+    impl std::fmt::Display for VersionedCloudStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "VersionedCloudStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for VersionedCloudStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let mut res = self.inner.get_opts(location, options).await?;
+            // Simulate HTTP RFC-2822 HEAD precision, quoted ETag, and version header.
+            res.meta.last_modified = chrono::Utc
+                .timestamp_opt(res.meta.last_modified.timestamp(), 0)
+                .single()
+                .expect("sec");
+            res.meta.version = Some("ver-1".into());
+            Ok(res)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner
+                .list(prefix)
+                .map(|item| {
+                    let mut meta = item?;
+                    // Simulate XML LIST: unquoted ETag, sub-second timestamp, and unset version.
+                    meta.last_modified = chrono::Utc
+                        .timestamp_millis_opt(946_684_800_512)
+                        .single()
+                        .expect("ms");
+                    if let Some(etag) = &mut meta.e_tag {
+                        *etag = etag.trim_matches('"').to_string();
+                    }
+                    meta.version = None;
+                    Ok(meta)
+                })
+                .boxed()
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn versioned_cloud_orphans_are_deleted_unless_replaced() {
+        let raw_store = Arc::new(VersionedCloudStore {
+            inner: InMemory::new(),
+        });
+        let base: Arc<dyn ObjectStore> = raw_store.clone();
+        let url = Url::parse("s3://bucket/table/").expect("url");
+        let store = StoreContext::new(base.clone(), &url).expect("store");
+        let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "00000000-0000-0000-0000-000000000001",
+            "location": "s3://bucket/table",
+            "last-sequence-number": 0,
+            "last-updated-ms": 1000,
+            "last-column-id": 0,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}]
+        }))
+        .expect("metadata");
+
+        let orphan = Path::from("table/data/orphan.parquet");
+        let replaced = Path::from("table/data/replaced.parquet");
+        let wrong_version = Path::from("table/data/wrong-version.parquet");
+        base.put(&orphan, "old".into()).await.expect("put orphan");
+        base.put(&replaced, "old".into())
+            .await
+            .expect("put replaced");
+        base.put(&wrong_version, "old".into())
+            .await
+            .expect("put wrong version");
+
+        // Align underlying timestamps with the simulated 2000-01-01 LIST second for unchanged orphan,
+        // then overwrite `replaced` after listing so its ETag and timestamp advance.
+        let mut candidates = listed_candidates(
+            &url,
+            &store,
+            &metadata,
+            &store.prefix_path,
+            &HashSet::new(),
+            1_000_000_000_000,
+        )
+        .await
+        .expect("listed");
+        assert_eq!(candidates.len(), 3);
+        let orphan_head = raw_store.inner.head(&orphan).await.expect("head");
+        let wrong_head = raw_store
+            .inner
+            .head(&wrong_version)
+            .await
+            .expect("wrong head");
+        for candidate in &mut candidates {
+            if candidate.path == orphan
+                && let Some(listed) = &mut candidate.listed
+            {
+                listed.last_modified = orphan_head.last_modified;
+            }
+            if candidate.path == wrong_version
+                && let Some(listed) = &mut candidate.listed
+            {
+                listed.last_modified = wrong_head.last_modified;
+                listed.version = Some("ver-0".into());
+            }
+        }
+        base.put(&replaced, "new-upload".into())
+            .await
+            .expect("overwrite replaced");
+
+        let deleted = delete_candidates(&base, candidates, false, 2, false)
+            .await
+            .expect("delete");
+        assert_eq!(deleted, vec!["s3://bucket/table/data/orphan.parquet"]);
+        assert!(base.head(&orphan).await.is_err());
+        assert!(base.head(&replaced).await.is_ok());
+        assert!(base.head(&wrong_version).await.is_ok());
+    }
 }

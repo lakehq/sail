@@ -145,6 +145,12 @@ def test_remove_orphan_files_from_view(spark, table):
         spark.sql("CREATE OR REPLACE TEMP VIEW orphan_inventory AS SELECT 'bad' AS file_path, 1 AS last_modified")
         with pytest.raises(PySparkException, match="timestamp last_modified"):
             remove(spark, name, args)
+        spark.sql(
+            "CREATE OR REPLACE TEMP VIEW orphan_inventory AS "
+            "SELECT 'bad' AS file_path, TIMESTAMP_NTZ '2000-01-01 00:00:00' AS last_modified"
+        )
+        with pytest.raises(PySparkException, match="timestamp last_modified"):
+            remove(spark, name, args)
     finally:
         spark.catalog.dropTempView("orphan_inventory")
 
@@ -250,6 +256,40 @@ def test_remove_orphan_files_v1_inline_manifests(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+@pytest.mark.parametrize(
+    ("prefix", "equivalence"),
+    [
+        ("file1://", "equal_schemes => map('file1,file2', 'file')"),
+        ("file://localhost", "equal_authorities => map('localhost', '')"),
+    ],
+)
+def test_remove_orphan_files_metadata_prefix_equivalence(spark, table, prefix, equivalence):
+    from pysail.tests._dev.spark.iceberg.test_iceberg_procedures import _edit_latest_metadata
+
+    name, path = table
+    spark.sql(f"INSERT INTO {name} VALUES (1)")
+    manifest_list = _local_file_path(spark.table(f"{name}.snapshots").first().manifest_list)
+
+    def rewrite_manifest_list_prefix(metadata):
+        snapshot = metadata["snapshots"][0]
+        snapshot["manifest-list"] = prefix + manifest_list.as_uri().removeprefix("file://")
+
+    _edit_latest_metadata(path, rewrite_manifest_list_prefix)
+    orphan = path / "unreferenced"
+    orphan.touch()
+    for p in path.rglob("*"):
+        if p.is_file():
+            os.utime(p, (OLD, OLD))
+
+    with pytest.raises(PySparkException, match="Conflicting authorities/schemes"):
+        remove(spark, name)
+    assert orphan.is_file()
+    assert remove(spark, name, f", {equivalence}") == [orphan]
+    assert not orphan.exists()
+    assert manifest_list.is_file()
+    assert spark.read.format("iceberg").load(str(path)).first().id == 1
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Creating symlinks requires Windows developer mode or elevation")
 def test_remove_orphan_files_skips_symlinked_directories(spark, table):
     name, path = table
@@ -258,6 +298,21 @@ def test_remove_orphan_files_skips_symlinked_directories(spark, table):
     foreign = outside / "foreign"
     foreign.touch()
     os.utime(foreign, (OLD, OLD))
-    (path / "alias").symlink_to(outside, target_is_directory=True)
+    alias = path / "alias"
+    alias.symlink_to(outside, target_is_directory=True)
+    dangling = path / "dangling"
+    dangling.symlink_to(outside / "missing")
     assert remove(spark, name) == []
     assert foreign.is_file()
+
+    view = "symlink_candidates"
+    spark.createDataFrame(
+        [(str(alias / "foreign"),), (str(alias / "missing"),), (str(dangling),)],
+        ["file_path"],
+    ).selectExpr("file_path", "TIMESTAMP '2000-01-01' AS last_modified").createOrReplaceTempView(view)
+    try:
+        assert remove(spark, name, f", file_list_view => '{view}'") == []
+        assert foreign.is_file()
+        assert dangling.is_symlink()
+    finally:
+        spark.catalog.dropTempView(view)

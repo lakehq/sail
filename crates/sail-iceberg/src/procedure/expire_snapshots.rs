@@ -472,13 +472,14 @@ pub(super) fn checked_metadata_path(store: &StoreContext, table: &Url, raw: &str
 impl Inventory {
     fn insert(
         &mut self,
+        scope: &InventoryScope<'_>,
         store: &StoreContext,
         url: &Url,
         raw: &str,
         entry: InventoryEntry,
         max_paths: usize,
     ) -> Result<Path> {
-        let path = checked_path(store, url, raw)?;
+        let path = scope.metadata_path(store, url, raw)?;
         self.record(path.clone().into(), entry, max_paths)?;
         Ok(path)
     }
@@ -502,18 +503,23 @@ impl Inventory {
     }
 }
 
-/// For orphan cleanup a content file's URI prefix is compared to the listing prefix.
+pub(super) struct OrphanPrefixes<'a> {
+    pub(super) same_store: &'a (dyn Fn(&str, &Url) -> bool + Send + Sync),
+    pub(super) matches: &'a (dyn Fn(&str, &Url) -> bool + Send + Sync),
+}
+
+/// For orphan cleanup a referenced file's URI prefix is compared to the listing prefix.
 pub(super) async fn referenced_table_paths(
     store: &StoreContext,
     url: &Url,
     metadata: &TableMetadata,
-    prefix_matches: impl Fn(&str, &Url) -> bool + Send + Sync,
+    prefixes: OrphanPrefixes<'_>,
 ) -> Result<(HashSet<Path>, HashSet<Path>)> {
     let inventory = scan_inventory(
         store,
         url,
         metadata,
-        InventoryScope::Orphans(&prefix_matches),
+        InventoryScope::Orphans(prefixes),
         MAX_PATHS,
     )
     .await?;
@@ -557,10 +563,25 @@ async fn inventory_with_limit(
 
 enum InventoryScope<'a> {
     Expiration(Option<&'a HashSet<i64>>),
-    Orphans(&'a (dyn Fn(&str, &Url) -> bool + Send + Sync)),
+    Orphans(OrphanPrefixes<'a>),
 }
 
 impl InventoryScope<'_> {
+    fn metadata_path(&self, store: &StoreContext, table: &Url, raw: &str) -> Result<Path> {
+        match self {
+            Self::Expiration(_) => checked_path(store, table, raw),
+            Self::Orphans(prefixes) => {
+                let Some(url) = crate::utils::parse_absolute_url(raw) else {
+                    return checked_path(store, table, raw);
+                };
+                if !(prefixes.same_store)(raw, &url) {
+                    return plan_err!("Conflicting authorities/schemes for {raw}");
+                }
+                checked_path(store, &url, raw)
+            }
+        }
+    }
+
     fn location(
         &self,
         store: &StoreContext,
@@ -572,7 +593,9 @@ impl InventoryScope<'_> {
             return Ok(checked_path(store, table, raw)?.into());
         };
         let external_store = match self {
-            Self::Orphans(matches) => (!matches(raw, &url)).then(|| Box::new(url.clone())),
+            Self::Orphans(prefixes) => {
+                (!(prefixes.matches)(raw, &url)).then(|| Box::new(url.clone()))
+            }
             Self::Expiration(_) if statistics => {
                 external_metadata_store(table, &url)?.map(Box::new)
             }
@@ -623,7 +646,7 @@ async fn scan_inventory(
             let (list_path, list) = match (&snapshot.manifests, snapshot.manifest_list.is_empty()) {
                 (Some(paths), true) if matches!(&scope, InventoryScope::Orphans(_)) => {
                     for path in paths {
-                        checked_path(store, url, path)?;
+                        scope.metadata_path(store, url, path)?;
                     }
                     (
                         None,
@@ -632,6 +655,7 @@ async fn scan_inventory(
                 }
                 (None, false) => {
                     let path = result.insert(
+                        &scope,
                         store,
                         url,
                         &snapshot.manifest_list,
@@ -659,6 +683,7 @@ async fn scan_inventory(
                 }
                 specs.insert(descriptor.partition_spec_id);
                 let path = result.insert(
+                    &scope,
                     store,
                     url,
                     &descriptor.manifest_path,

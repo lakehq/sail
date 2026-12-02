@@ -180,7 +180,12 @@ impl IcebergProcedureExec {
                 );
             }
             (LakeProcedureAccess::MetadataCommit, None, input, None) => {
-                let needs_input = self.call.invocation.procedure.name == "remove_orphan_files"
+                let needs_input = self
+                    .call
+                    .invocation
+                    .procedure
+                    .name
+                    .eq_ignore_ascii_case("remove_orphan_files")
                     && matches!(
                         self.call.invocation.argument("file_list_view"),
                         Some(sail_common_datafusion::lakeprocedure::LakeProcedureValue::Utf8(_))

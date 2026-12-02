@@ -572,7 +572,10 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LakeProcedureValue> {
         if matches!(
             data_type,
-            LakeProcedureDataType::Boolean | LakeProcedureDataType::Utf8
+            LakeProcedureDataType::Boolean
+                | LakeProcedureDataType::Utf8
+                | LakeProcedureDataType::SqlPredicate
+                | LakeProcedureDataType::RelationName
         ) {
             let expression = self
                 .resolve_expression(argument.clone(), schema, state)
