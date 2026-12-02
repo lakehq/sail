@@ -62,6 +62,42 @@ impl CatalogPartitionField {
             Cow::Borrowed(&self.column_path)
         }
     }
+
+    pub fn iceberg_field_name(&self) -> String {
+        match self.transform.unwrap_or(PartitionTransform::Identity) {
+            PartitionTransform::Identity => self.column.clone(),
+            PartitionTransform::Year => format!("{}_year", self.column),
+            PartitionTransform::Month => format!("{}_month", self.column),
+            PartitionTransform::Day => format!("{}_day", self.column),
+            PartitionTransform::Hour => format!("{}_hour", self.column),
+            PartitionTransform::Bucket(_) => format!("{}_bucket", self.column),
+            PartitionTransform::Truncate(_) => format!("{}_trunc", self.column),
+        }
+    }
+}
+
+pub fn validate_iceberg_partition_field_names(
+    partition_by: &[CatalogPartitionField],
+    bucket_by: Option<&CatalogTableBucketBy>,
+) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::with_capacity(
+        partition_by.len() + bucket_by.map_or(0, |b| b.columns.len()),
+    );
+    for field in partition_by {
+        let name = field.iceberg_field_name();
+        if !seen.insert(name.clone()) {
+            return Err(format!("Duplicate partition field: {name}"));
+        }
+    }
+    if let Some(bucket_by) = bucket_by {
+        for column in &bucket_by.columns {
+            let name = format!("{column}_bucket");
+            if !seen.insert(name.clone()) {
+                return Err(format!("Duplicate partition field: {name}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl PartialEq for CatalogPartitionField {

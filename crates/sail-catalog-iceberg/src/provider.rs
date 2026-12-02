@@ -2804,7 +2804,12 @@ fn build_sort_order(
     let mut sort_fields = Vec::with_capacity(sort_by.len());
     let mut seen_sorts: Vec<(i32, sail_iceberg::Transform)> = Vec::with_capacity(sort_by.len());
     for sort in sort_by {
-        let (column, transform) = parse_sort_column(&sort.column)?;
+        let (column, transform) =
+            if !sort.column_path.is_empty() && sort.column == sort.column_path.join(".") {
+                (sort.column.clone(), sail_iceberg::Transform::Identity)
+            } else {
+                parse_sort_column(&sort.column)?
+            };
         let source_id = schema
             .resolve_field_id(&sort.column_path, &column)
             .ok_or_else(|| {
@@ -6993,5 +6998,46 @@ mod tests {
         assert_eq!(sort_order.fields.len(), 2);
         assert_eq!(sort_order.fields[0].source_id, 1);
         assert_eq!(sort_order.fields[1].source_id, 3);
+
+        let expr_named_schema = sail_iceberg::spec::Schema::builder()
+            .with_fields(vec![
+                Arc::new(NestedField::optional(
+                    10,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::optional(
+                    11,
+                    "years(ts)",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+            ])
+            .build()
+            .unwrap();
+
+        // Structured path `["years(ts)"]` refers to the literal column with identity transform,
+        // while legacy empty `column_path` parses `"years(ts)"` as `Year` on `"ts"`.
+        let mixed_sort = build_sort_order(
+            &[
+                CatalogTableSort {
+                    column: "years(ts)".to_string(),
+                    column_path: vec!["years(ts)".to_string()],
+                    ascending: true,
+                },
+                CatalogTableSort {
+                    column: "years(ts)".to_string(),
+                    column_path: vec![],
+                    ascending: false,
+                },
+            ],
+            &expr_named_schema,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(mixed_sort.fields.len(), 2);
+        assert_eq!(mixed_sort.fields[0].source_id, 11);
+        assert_eq!(mixed_sort.fields[0].transform.0, "identity");
+        assert_eq!(mixed_sort.fields[1].source_id, 10);
+        assert_eq!(mixed_sort.fields[1].transform.0, "year");
     }
 }

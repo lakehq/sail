@@ -422,5 +422,15 @@ def test_rest_create_table_dotted_vs_nested_and_nested_sort_write(spark, referen
             (1, 20),
             (2, 10),
         ]
+
+        spark.sql(
+            f"CREATE TABLE {ns}.literal_sort (id INT, `years(ts)` TIMESTAMP) USING iceberg "
+            "CLUSTERED BY (id) SORTED BY (`years(ts)` ASC) INTO 4 BUCKETS"
+        )
+        loaded_literal_sort = reference_catalog.load_table(f"{ns}.literal_sort")
+        literal_col_id = next(f.field_id for f in loaded_literal_sort.schema().fields if f.name == "years(ts)")
+        assert [(f.source_id, str(f.transform)) for f in loaded_literal_sort.sort_order().fields] == [
+            (literal_col_id, "identity")
+        ]
     finally:
         spark.sql(f"DROP NAMESPACE IF EXISTS {ns} CASCADE")

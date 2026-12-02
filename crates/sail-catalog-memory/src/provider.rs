@@ -380,9 +380,15 @@ impl MemoryCatalogProvider {
 fn validate_create_table_options(
     format: &str,
     partition_by: &[CatalogPartitionField],
+    bucket_by: Option<&sail_common_datafusion::catalog::CatalogTableBucketBy>,
 ) -> CatalogResult<()> {
-    if !format.eq_ignore_ascii_case("iceberg") && partition_by.iter().any(|f| f.transform.is_some())
-    {
+    if format.eq_ignore_ascii_case("iceberg") {
+        sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
+            partition_by,
+            bucket_by,
+        )
+        .map_err(CatalogError::InvalidArgument)?;
+    } else if partition_by.iter().any(|f| f.transform.is_some()) {
         return Err(CatalogError::NotSupported(
             "partition transforms are not supported by memory catalog".to_string(),
         ));
@@ -529,7 +535,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             is_external,
             is_write_precondition: _,
         } = options;
-        validate_create_table_options(&format, &partition_by)?;
+        validate_create_table_options(&format, &partition_by, bucket_by.as_ref())?;
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
             CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
         })?;
@@ -630,7 +636,11 @@ impl CatalogProvider for MemoryCatalogProvider {
         &self,
         options: &CreateTableOptions,
     ) -> CatalogResult<CreateTableMetadataRequirement> {
-        validate_create_table_options(&options.format, &options.partition_by)?;
+        validate_create_table_options(
+            &options.format,
+            &options.partition_by,
+            options.bucket_by.as_ref(),
+        )?;
         Ok(plain_lakehouse_create_table_metadata_requirement(options))
     }
 

@@ -36,7 +36,11 @@ impl MemoryCatalogProvider {
             }
             options => (options.resolve(existing)?, false, None),
         };
-        validate_create_table_options(&options.format, &options.partition_by)?;
+        validate_create_table_options(
+            &options.format,
+            &options.partition_by,
+            options.bucket_by.as_ref(),
+        )?;
         let is_delta = options.format.eq_ignore_ascii_case("delta");
         if !(is_delta || options.format.eq_ignore_ascii_case("iceberg"))
             || options.bucket_by.is_some()
@@ -142,7 +146,7 @@ impl MemoryCatalogProvider {
         publication: TablePublication,
     ) -> CatalogResult<()> {
         // Clone preparation fills in authoritative metadata after staging the target identity.
-        validate_create_table_options(&replacement.format, &replacement.partition_by)?;
+        validate_create_table_options(&replacement.format, &replacement.partition_by, None)?;
         if replacement.format.eq_ignore_ascii_case("delta") {
             validate_delta_replacement_properties(&replacement.properties)?;
         }

@@ -17,9 +17,6 @@ use crate::physical_plan::writer_options::IcebergWriterExecOptions;
 use crate::schema_evolution::{SchemaEvolver, SchemaMode};
 use crate::spec::partition::{PartitionSpec, UnboundPartitionSpec};
 use crate::spec::{FormatVersion, Schema as IcebergSchema, TableMetadata, TableRequirement};
-use crate::utils::partition_transform::{
-    format_partition_expr, iceberg_transform_from_partition_field, partition_field_name,
-};
 
 /// Metadata subset pinned for an existing Iceberg table write.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,24 +185,13 @@ pub fn prepare_iceberg_write_context(
         if matches!(schema_mode, Some(SchemaMode::Overwrite)) {
             if !partition_columns.is_empty() {
                 let current_schema = &schema_outcome.iceberg_schema;
-                let mut builder = PartitionSpec::builder();
-                for field in partition_columns {
-                    let field_id = current_schema
-                        .resolve_field_id(&field.column_path, &field.column)
-                        .ok_or_else(|| {
-                            DataFusionError::Plan(format!(
-                                "Partition column mismatch: column '{}' not found in schema",
-                                format_partition_expr(field)
-                            ))
-                        })?;
-                    let transform = iceberg_transform_from_partition_field(field);
-                    builder = builder.add_field(field_id, partition_field_name(field), transform);
-                }
                 partition_spec = Some(
-                    builder
-                        .build()
-                        .assign_ids(table_metadata)
-                        .map_err(DataFusionError::Plan)?,
+                    crate::lake_source::create_table_partition_spec(
+                        current_schema,
+                        partition_columns,
+                    )?
+                    .assign_ids(table_metadata)
+                    .map_err(DataFusionError::Plan)?,
                 );
             }
         } else {
@@ -261,23 +247,10 @@ pub fn prepare_iceberg_write_context(
                 "Invalid Iceberg schema: field id 0 detected after assignment".to_string(),
             ));
         }
-        let mut builder = PartitionSpec::builder();
-        for field in partition_columns {
-            let field_id = writer_schema
-                .resolve_field_id(&field.column_path, &field.column)
-                .ok_or_else(|| {
-                    DataFusionError::Plan(format!(
-                        "Partition column mismatch: column '{}' not found in schema",
-                        format_partition_expr(field)
-                    ))
-                })?;
-            builder = builder.add_field(
-                field_id,
-                partition_field_name(field),
-                iceberg_transform_from_partition_field(field),
-            );
-        }
-        let partition_spec = Some(builder.build());
+        let partition_spec = Some(crate::lake_source::create_table_partition_spec(
+            &writer_schema,
+            partition_columns,
+        )?);
         let data_location = write_location::resolve_data_location_from_options_and_properties(
             options.write_data_path.as_deref(),
             options.write_folder_storage_path.as_deref(),

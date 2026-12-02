@@ -364,6 +364,15 @@ impl PlanResolver<'_> {
                 sink_info.bucket_by = self
                     .resolve_catalog_table_bucket_by(bucket_by, writer_lookup)?
                     .map(Into::into);
+                if write_format.eq_ignore_ascii_case("iceberg")
+                    && !matches!(mode, WriteMode::IgnoreIfExists)
+                {
+                    sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
+                        &sink_info.partition_by,
+                        None,
+                    )
+                    .map_err(PlanError::analysis)?;
+                }
                 sink_info.sort_order = self
                     .resolve_catalog_table_sort(sort_by, writer_lookup)?
                     .into_iter()
@@ -595,6 +604,21 @@ impl PlanResolver<'_> {
                     let sort_by = self.resolve_catalog_table_sort(sort_by, create_lookup)?;
                     let bucket_by =
                         self.resolve_catalog_table_bucket_by(bucket_by, create_lookup)?;
+                    let effective_format = if write_format.is_empty() {
+                        info.as_ref()
+                            .map_or(self.config.default_table_file_format.as_str(), |x| {
+                                x.format.as_str()
+                            })
+                    } else {
+                        write_format.as_str()
+                    };
+                    if effective_format.eq_ignore_ascii_case("iceberg") {
+                        sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
+                            &partition_by,
+                            bucket_by.as_ref(),
+                        )
+                        .map_err(PlanError::analysis)?;
+                    }
 
                     sink_info.partition_by = partition_by.clone();
                     sink_info.sort_order = sort_by

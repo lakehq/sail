@@ -338,6 +338,13 @@ impl PlanResolver<'_> {
         let lookup = LayoutColumnLookup::from_optional(column_fields.as_deref());
         let sort_by = self.resolve_catalog_table_sort(sort_by, lookup)?;
         let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by, lookup)?;
+        if format.eq_ignore_ascii_case("iceberg") {
+            sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
+                &partition_by,
+                bucket_by.as_ref(),
+            )
+            .map_err(PlanError::analysis)?;
+        }
         let properties = properties
             .into_iter()
             .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))

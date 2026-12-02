@@ -1502,6 +1502,9 @@ pub(crate) fn create_table_partition_spec(
     partition_by: &[CatalogPartitionField],
 ) -> Result<PartitionSpec> {
     let mut partition_spec_builder = PartitionSpec::builder();
+    let mut seen_names = std::collections::HashSet::with_capacity(partition_by.len());
+    let mut seen_transforms: Vec<(i32, crate::spec::Transform)> =
+        Vec::with_capacity(partition_by.len());
     for field in partition_by {
         let source_id = iceberg_schema
             .resolve_field_id(&field.column_path, &field.column)
@@ -1511,11 +1514,13 @@ pub(crate) fn create_table_partition_spec(
                     format_partition_expr(field)
                 ))
             })?;
-        partition_spec_builder = partition_spec_builder.add_field(
-            source_id,
-            partition_field_name(field),
-            iceberg_transform_from_partition_field(field),
-        );
+        let name = partition_field_name(field);
+        let transform = iceberg_transform_from_partition_field(field);
+        if !seen_names.insert(name.clone()) || seen_transforms.contains(&(source_id, transform)) {
+            return plan_err!("Duplicate partition field: {name}");
+        }
+        seen_transforms.push((source_id, transform));
+        partition_spec_builder = partition_spec_builder.add_field(source_id, name, transform);
     }
     Ok(partition_spec_builder.build())
 }

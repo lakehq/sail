@@ -296,8 +296,25 @@ def test_iceberg_create_table_distinguishes_dotted_column_from_nested_struct_fie
         nested_meta = _find_latest_metadata(nested_dir)
         nested_spec = next(s for s in nested_meta["partition-specs"] if s["spec-id"] == nested_meta["default-spec-id"])
         assert [f["source-id"] for f in nested_spec["fields"]] == [nested_id]
+
+        dup_loc = escape_sql_string_literal(str(tmp_path / "iceberg_dup"))
+        with pytest.raises(Exception, match=r"(?i)duplicate partition field"):
+            spark.sql(
+                f"CREATE TABLE default.iceberg_dup (`p.x` INT, p STRUCT<x: INT>) USING iceberg "
+                f"PARTITIONED BY (`p.x`, p.x) LOCATION '{dup_loc}'"
+            )
+        with pytest.raises(Exception, match=r"(?i)duplicate partition field"):
+            spark.sql(
+                "CREATE TABLE IF NOT EXISTS default.iceberg_dot (`p.x` INT, p STRUCT<x: INT>) USING iceberg "
+                "PARTITIONED BY (`p.x`, p.x)"
+            )
+        with pytest.raises(Exception, match=r"(?i)duplicate partition field"):
+            spark.sql(
+                f"CREATE TABLE default.iceberg_dup_ctas USING iceberg PARTITIONED BY (`p.x`, p.x) "
+                f"LOCATION '{dup_loc}' AS SELECT 1 AS `p.x`, named_struct('x', 2) AS p"
+            )
     finally:
-        for name in ("iceberg_dot", "iceberg_nested"):
+        for name in ("iceberg_dot", "iceberg_nested", "iceberg_dup", "iceberg_dup_ctas"):
             spark.sql(f"DROP TABLE IF EXISTS default.{name}")
 
 

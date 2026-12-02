@@ -171,8 +171,8 @@ impl PyCatalogProvider {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(column, ascending)| CatalogTableSort {
-                    column_path: vec![column.clone()],
                     column,
+                    column_path: Vec::new(),
                     ascending,
                 })
                 .collect(),
@@ -409,8 +409,8 @@ fn partition_fields(fields: Vec<PyPartitionField>) -> PyResult<Vec<CatalogPartit
         .into_iter()
         .map(|(column, transform)| {
             Ok(CatalogPartitionField {
-                column_path: vec![column.clone()],
                 column,
+                column_path: Vec::new(),
                 transform: transform
                     .as_deref()
                     .map(parse_partition_transform)

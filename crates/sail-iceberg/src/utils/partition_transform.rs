@@ -5,15 +5,7 @@ use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform}
 use crate::spec::transform::Transform;
 
 pub fn partition_field_name(field: &CatalogPartitionField) -> String {
-    match field.transform.unwrap_or(PartitionTransform::Identity) {
-        PartitionTransform::Identity => field.column.clone(),
-        PartitionTransform::Year => format!("{}_year", field.column),
-        PartitionTransform::Month => format!("{}_month", field.column),
-        PartitionTransform::Day => format!("{}_day", field.column),
-        PartitionTransform::Hour => format!("{}_hour", field.column),
-        PartitionTransform::Bucket(_) => format!("{}_bucket", field.column),
-        PartitionTransform::Truncate(_) => format!("{}_trunc", field.column),
-    }
+    field.iceberg_field_name()
 }
 
 pub fn format_partition_expr(field: &CatalogPartitionField) -> String {
