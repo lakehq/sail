@@ -868,29 +868,48 @@ impl<'a> DeltaPinAccess<'a> {
     }
 }
 
-/// Loads the version of the table that the statement read earlier and verifies that
-/// its metadata and protocol still match the pinned snapshot.
-pub(crate) async fn load_pinned_version(
-    table: &mut DeltaTable,
+pub(crate) enum PinnedSnapshotReload {
+    /// `pinned.version()` was authoritatively reloaded and matches `pinned`'s metadata and protocol.
+    Matched(Arc<DeltaSnapshot>),
+    /// `pinned.version()` still exists in the log, but its metadata or protocol no longer matches.
+    Mismatched,
+    /// `pinned.version()` is no longer authoritatively replayable from the Delta log.
+    Unavailable(DeltaTableError),
+}
+
+/// Authoritatively reloads `pinned.version()` from the Delta log without consulting `.crc`
+/// checksum fast paths and classifies whether the table's metadata and protocol still match.
+pub(crate) async fn reload_pinned_snapshot(
+    log_store: &LogStoreRef,
+    config: DeltaSnapshotConfig,
     pinned: &DeltaSnapshot,
-    table_url: &Url,
-) -> Result<()> {
-    let version = pinned.version();
-    let loaded = table.load_version(version).await;
-    let matches_pinned = loaded.is_ok()
-        && table
-            .snapshot()
-            .is_ok_and(|s| s.metadata() == pinned.metadata() && s.protocol() == pinned.protocol());
-    if !matches_pinned {
-        let cause = loaded.err().map(|e| format!(" ({e})")).unwrap_or_default();
-        return Err(DataFusionError::Plan(format!(
-            "The Delta Lake table at {table_url} was replaced by another table, \
-            or no longer has the version {version} that the statement read \
-            earlier, while the statement was planned{cause}. Run the statement \
-            again."
-        )));
+) -> PinnedSnapshotReload {
+    match DeltaSnapshot::try_new_authoritative(log_store.as_ref(), config, Some(pinned.version()))
+        .await
+    {
+        Ok(snapshot)
+            if snapshot.metadata() == pinned.metadata()
+                && snapshot.protocol() == pinned.protocol() =>
+        {
+            PinnedSnapshotReload::Matched(Arc::new(snapshot))
+        }
+        Ok(_) => PinnedSnapshotReload::Mismatched,
+        Err(err) => PinnedSnapshotReload::Unavailable(err),
     }
-    Ok(())
+}
+
+pub(crate) fn pinned_version_unavailable_error(
+    table_url: &Url,
+    version: i64,
+    cause: Option<&DeltaTableError>,
+) -> DataFusionError {
+    let cause = cause.map(|e| format!(" ({e})")).unwrap_or_default();
+    DataFusionError::Plan(format!(
+        "The Delta Lake table at {table_url} was replaced by another table, \
+        or no longer has the version {version} that the statement read \
+        earlier, while the statement was planned{cause}. Run the statement \
+        again."
+    ))
 }
 
 pub(crate) async fn load_delta_read_state(
@@ -951,16 +970,34 @@ pub(crate) async fn load_delta_read_state(
                     }
                 };
             }
-            let mut deltalake_table = DeltaTable::new(log_store.clone(), table_config);
-            match pinned {
+            let snapshot = match pinned {
                 // The read loads the files of the version that the statement read.
                 Some(pinned) => {
-                    load_pinned_version(&mut deltalake_table, &pinned, &table_url).await?
+                    match reload_pinned_snapshot(&log_store, table_config, &pinned).await {
+                        PinnedSnapshotReload::Matched(snapshot) => snapshot,
+                        PinnedSnapshotReload::Mismatched => {
+                            return Err(pinned_version_unavailable_error(
+                                &table_url,
+                                pinned.version(),
+                                None,
+                            ));
+                        }
+                        PinnedSnapshotReload::Unavailable(err) => {
+                            return Err(pinned_version_unavailable_error(
+                                &table_url,
+                                pinned.version(),
+                                Some(&err),
+                            ));
+                        }
+                    }
                 }
                 // Load the table state according to the provided time travel options.
-                None => load_table_by_options(&mut deltalake_table, &options).await?,
-            }
-            let snapshot = Arc::clone(deltalake_table.snapshot()?);
+                None => {
+                    let mut deltalake_table = DeltaTable::new(log_store.clone(), table_config);
+                    load_table_by_options(&mut deltalake_table, &options).await?;
+                    Arc::clone(deltalake_table.snapshot()?)
+                }
+            };
             if pin_access.insert_on_miss()
                 && let (Some(pins), Some(pin_key)) = (pins, pin_key)
             {

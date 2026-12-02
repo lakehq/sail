@@ -4,9 +4,10 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::expr::InSubquery;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use object_store::ObjectStoreExt;
+use futures::TryStreamExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
 use sail_delta_lake::{DeltaLakeSource, DeltaTableSource};
 use sail_iceberg::IcebergLakeSource;
 use sail_logical_plan::row_level::RowLevelWriteNode;
@@ -1321,5 +1322,551 @@ async fn test_delta_load_pinned_version_rejects_same_id_metadata_and_protocol_ch
         msg.contains("was replaced by another table") && !msg.contains('('),
         "expected metadata/protocol mismatch without load error, got: {msg}"
     );
+    Ok(())
+}
+
+async fn try_new_sql_delta_table(create_sql: &str) -> TestResult<(Fixture, Arc<InMemory>)> {
+    let fixture = Fixture::try_new(&[]).await?;
+    let store = Arc::new(InMemory::new());
+    fixture.session.runtime_env().register_object_store(
+        ObjectStoreUrl::parse("memory:///")?.as_ref(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+    );
+    fixture
+        .session
+        .extension::<DataSourceRegistry>()?
+        .register_data_source(Arc::new(DeltaLakeSource))?;
+    run_sql_collect(&fixture.session, create_sql)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    Ok((fixture, store))
+}
+
+async fn list_data_parquet_paths(store: &InMemory, prefix: &str) -> TestResult<Vec<String>> {
+    let entries = store
+        .list(Some(&Path::from(prefix)))
+        .try_collect::<Vec<_>>()
+        .await?;
+    let mut paths = entries
+        .into_iter()
+        .map(|meta| meta.location.to_string())
+        .filter(|path| path.ends_with(".parquet") && !path.contains("_delta_log/"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    Ok(paths)
+}
+
+fn make_delta_table_write_plan(
+    query: &str,
+    mode: spec::SaveMode,
+    options: Vec<(String, String)>,
+) -> TestResult<spec::Plan> {
+    let input_query = match from_ast_statement(parse_one_statement(query)?)? {
+        spec::Plan::Query(q) => q,
+        _ => unreachable!(),
+    };
+    Ok(spec::Plan::Command(spec::CommandPlan::new(
+        spec::CommandNode::Write(spec::Write {
+            input: Box::new(input_query),
+            source: Some("delta".to_string()),
+            save_type: spec::SaveType::Table {
+                table: object_name(&["d"]),
+                save_method: spec::TableSaveMethod::SaveAsTable,
+            },
+            mode: Some(mode),
+            sort_columns: vec![],
+            partitioning_columns: vec![],
+            clustering_columns: vec![],
+            bucket_by: None,
+            options,
+        }),
+    )))
+}
+
+#[tokio::test]
+async fn test_delta_self_reading_writes_ignore_surviving_crc_after_log_cleanup() -> TestResult {
+    let v0_json = Path::from("d/_delta_log/00000000000000000000.json");
+    let v0_crc = Path::from("d/_delta_log/00000000000000000000.crc");
+    let v1_json = Path::from("d/_delta_log/00000000000000000001.json");
+    let v1_crc = Path::from("d/_delta_log/00000000000000000001.crc");
+
+    // Subcase A: Self-reading INSERT INTO when 0000.json + 0001.json are deleted after v2
+    // checkpoint while 0000.crc and 0001.crc survive.
+    let (fixture, store) = try_new_sql_delta_table(
+        "CREATE TABLE d (k BIGINT, v BIGINT) USING delta LOCATION 'memory:///d/' TBLPROPERTIES ('delta.checkpointInterval' = '2')",
+    )
+    .await?;
+    assert!(
+        store.get(&v0_crc).await.is_ok(),
+        "expected CREATE TABLE to materialize v0 .crc"
+    );
+    let session = fixture.session.clone();
+    let log = Arc::clone(&store);
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    let v0_json_a = v0_json.clone();
+    let v1_json_a = v1_json.clone();
+    let v0_crc_a = v0_crc.clone();
+    let v1_crc_a = v1_crc.clone();
+    fixture.on_request("t", async move {
+        let inserts_ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO d VALUES (10, 100)")
+                .await
+                .is_ok()
+                && run_sql_collect(&session, "INSERT INTO d VALUES (20, 200)")
+                    .await
+                    .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if inserts_ok {
+            let has_cp = log
+                .get(&Path::from(
+                    "d/_delta_log/00000000000000000002.checkpoint.parquet",
+                ))
+                .await
+                .is_ok();
+            let del_v0 = log.delete(&v0_json_a).await.is_ok();
+            let del_v1 = log.delete(&v1_json_a).await.is_ok();
+            let keep_crc = log.get(&v0_crc_a).await.is_ok() && log.get(&v1_crc_a).await.is_ok();
+            hook_ok_clone.store(has_cp && del_v0 && del_v1 && keep_crc, Ordering::SeqCst);
+        }
+    })?;
+    let sql = "INSERT INTO d SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 2 AS k, 20 AS v";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(delta_commit_base_version(&physical)?, Some(2));
+    Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    assert!(
+        store
+            .get(&Path::from("d/_delta_log/00000000000000000003.json"))
+            .await
+            .is_ok(),
+        "expected clean v3 commit after advancing past surviving .crc"
+    );
+    let rows = collect_kv_rows(
+        &run_sql_collect(&fixture.session, "SELECT k, v FROM d")
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+    )?;
+    assert_eq!(rows, vec![(2, 20), (10, 100), (20, 200)]);
+    let pq_after = list_data_parquet_paths(&store, "d").await?;
+    assert_eq!(
+        pq_after.len(),
+        pq_before.len() + 1,
+        "expected exactly one committed Parquet file and zero orphans"
+    );
+
+    // Subcase B: Self-reading DPO (partitionOverwriteMode=dynamic) on partitioned table when
+    // 0000.json is deleted after v1 checkpoint while 0000.crc survives.
+    let (fixture, store) = try_new_sql_delta_table(
+        "CREATE TABLE d (k BIGINT, v BIGINT) USING delta PARTITIONED BY (v) LOCATION 'memory:///d/' TBLPROPERTIES ('delta.checkpointInterval' = '1')",
+    )
+    .await?;
+    let session = fixture.session.clone();
+    let log = Arc::clone(&store);
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    let v0_json_b = v0_json.clone();
+    let v0_crc_b = v0_crc.clone();
+    fixture.on_request("t", async move {
+        let insert_ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO d VALUES (10, 1)")
+                .await
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if insert_ok {
+            let has_cp = log
+                .get(&Path::from(
+                    "d/_delta_log/00000000000000000001.checkpoint.parquet",
+                ))
+                .await
+                .is_ok();
+            let del_v0 = log.delete(&v0_json_b).await.is_ok();
+            let keep_crc = log.get(&v0_crc_b).await.is_ok();
+            hook_ok_clone.store(has_cp && del_v0 && keep_crc, Ordering::SeqCst);
+        }
+    })?;
+    let dpo_plan = make_delta_table_write_plan(
+        "SELECT k, v FROM d UNION ALL SELECT k, 1 AS v FROM t UNION ALL SELECT 2 AS k, 1 AS v",
+        spec::SaveMode::Overwrite,
+        vec![("partitionOverwriteMode".to_string(), "dynamic".to_string())],
+    )?;
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(dpo_plan))
+        .await?
+        .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "self-reading DPO must reject surviving .crc after v0.json cleanup at planning time",
+    )?;
+    assert!(
+        err.to_string().contains("was replaced by another table"),
+        "expected clean planning error for DPO, got: {err}"
+    );
+    assert_eq!(
+        list_data_parquet_paths(&store, "d").await?,
+        pq_before,
+        "DPO planning rejection must leave zero orphan Parquet files"
+    );
+
+    // Subcase C: Self-reading INSERT OVERWRITE and replaceWhere when 0000.json is deleted
+    // after v1 checkpoint while 0000.crc survives.
+    for overwrite_sql in [
+        "INSERT OVERWRITE d SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 2 AS k, 20 AS v",
+        "INSERT INTO d REPLACE WHERE k = 1 SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 1 AS k, 20 AS v",
+    ] {
+        let (fixture, store) = try_new_sql_delta_table(
+            "CREATE TABLE d (k BIGINT, v BIGINT) USING delta LOCATION 'memory:///d/' TBLPROPERTIES ('delta.checkpointInterval' = '1')",
+        )
+        .await?;
+        let session = fixture.session.clone();
+        let log = Arc::clone(&store);
+        let hook_ok = Arc::new(AtomicBool::new(false));
+        let hook_ok_clone = Arc::clone(&hook_ok);
+        let v0_json_c = v0_json.clone();
+        let v0_crc_c = v0_crc.clone();
+        fixture.on_request("t", async move {
+            let insert_ok = tokio::spawn(async move {
+                run_sql_collect(&session, "INSERT INTO d VALUES (1, 10)")
+                    .await
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if insert_ok {
+                let has_cp = log
+                    .get(&Path::from(
+                        "d/_delta_log/00000000000000000001.checkpoint.parquet",
+                    ))
+                    .await
+                    .is_ok();
+                let del_v0 = log.delete(&v0_json_c).await.is_ok();
+                let keep_crc = log.get(&v0_crc_c).await.is_ok();
+                hook_ok_clone.store(has_cp && del_v0 && keep_crc, Ordering::SeqCst);
+            }
+        })?;
+        let logical = Box::pin(
+            fixture
+                .resolver()
+                .resolve_named_plan(from_ast_statement(parse_one_statement(overwrite_sql)?)?),
+        )
+        .await?
+        .plan;
+        assert!(hook_ok.load(Ordering::SeqCst));
+        let pq_before = list_data_parquet_paths(&store, "d").await?;
+        let err = require_err(
+            Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+            "self-reading overwrite must reject surviving .crc after v0.json cleanup",
+        )?;
+        assert!(
+            matches!(err, datafusion_common::DataFusionError::Plan(_))
+                && err.to_string().contains("was replaced by another table"),
+            "expected DataFusionError::Plan with clean message for `{overwrite_sql}`, got: {err}"
+        );
+        assert_eq!(
+            list_data_parquet_paths(&store, "d").await?,
+            pq_before,
+            "overwrite planning rejection must leave zero orphan Parquet files"
+        );
+    }
+
+    // Subcase D: Empty log with only stray 0000.crc surviving (no newer checkpoint).
+    let (fixture, store) = try_new_sql_delta_table(
+        "CREATE TABLE d (k BIGINT, v BIGINT) USING delta LOCATION 'memory:///d/'",
+    )
+    .await?;
+    let log = Arc::clone(&store);
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    let v0_json_d = v0_json.clone();
+    let v0_crc_d = v0_crc.clone();
+    fixture.on_request("t", async move {
+        let del_v0 = log.delete(&v0_json_d).await.is_ok();
+        let keep_crc = log.get(&v0_crc_d).await.is_ok();
+        hook_ok_clone.store(del_v0 && keep_crc, Ordering::SeqCst);
+    })?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "empty log with stray 0000.crc must fail at planning time",
+    )?;
+    assert!(
+        err.to_string().contains("was replaced by another table"),
+        "expected clean planning error for stray .crc, got: {err}"
+    );
+    assert_eq!(list_data_parquet_paths(&store, "d").await?, pq_before);
+
+    // Subcase E: Stale 0000.crc matching pinned table while 0000.json is replaced in place.
+    let (fixture, store) = try_new_sql_delta_table(
+        "CREATE TABLE d (k BIGINT, v BIGINT) USING delta LOCATION 'memory:///d/'",
+    )
+    .await?;
+    assert!(store.get(&v0_crc).await.is_ok());
+    fixture.commit_on_request("t", &store, vec![initial_commit("replaced-id", false)])?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "stale 0000.crc must not mask in-place replacement of 0000.json",
+    )?;
+    let msg = err.to_string();
+    assert!(
+        msg.contains("was replaced by another table") && !msg.contains('('),
+        "expected clean Mismatched error without load cause, got: {msg}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delta_self_reading_insert_handles_intervening_commit_gap_before_checkpoint()
+-> TestResult {
+    let v0_json = Path::from("d/_delta_log/00000000000000000000.json");
+    let v1_json = Path::from("d/_delta_log/00000000000000000001.json");
+    let v2_cp = Path::from("d/_delta_log/00000000000000000002.checkpoint.parquet");
+    let sql = "INSERT INTO d SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 2 AS k, 20 AS v";
+
+    // Subcase A: Plain self-reading INSERT INTO with v0.json intact, v1.json deleted, and
+    // v2.checkpoint.parquet present (unchanged metadata/protocol). Must advance to v2 and commit v3.
+    let (fixture, store) = try_new_sql_delta_table(
+        "CREATE TABLE d (k BIGINT, v BIGINT) USING delta LOCATION 'memory:///d/' TBLPROPERTIES ('delta.checkpointInterval' = '2')",
+    )
+    .await?;
+    let session = fixture.session.clone();
+    let log = Arc::clone(&store);
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    let v0_a = v0_json.clone();
+    let v1_a = v1_json.clone();
+    let v2_cp_a = v2_cp.clone();
+    fixture.on_request("t", async move {
+        let inserts_ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO d VALUES (10, 100)")
+                .await
+                .is_ok()
+                && run_sql_collect(&session, "INSERT INTO d VALUES (20, 200)")
+                    .await
+                    .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if inserts_ok {
+            let has_cp = log.get(&v2_cp_a).await.is_ok();
+            let del_v1 = log.delete(&v1_a).await.is_ok();
+            let keep_v0 = log.get(&v0_a).await.is_ok();
+            hook_ok_clone.store(has_cp && del_v1 && keep_v0, Ordering::SeqCst);
+        }
+    })?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(delta_commit_base_version(&physical)?, Some(2));
+    Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    assert!(
+        store
+            .get(&Path::from("d/_delta_log/00000000000000000003.json"))
+            .await
+            .is_ok()
+    );
+    let rows = collect_kv_rows(
+        &run_sql_collect(&fixture.session, "SELECT k, v FROM d")
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+    )?;
+    assert_eq!(rows, vec![(2, 20), (10, 100), (20, 200)]);
+    let pq_after = list_data_parquet_paths(&store, "d").await?;
+    assert_eq!(pq_after.len(), pq_before.len() + 1);
+
+    // Subcase B: Self-reading INSERT INTO with txnAppId/txnVersion (not yet executed) when
+    // v1.json is deleted while v0.json remains intact. Must fail cleanly at planning time.
+    let (fixture, store) = try_new_sql_delta_table(
+        "CREATE TABLE d (k BIGINT, v BIGINT) USING delta LOCATION 'memory:///d/' TBLPROPERTIES ('delta.checkpointInterval' = '2')",
+    )
+    .await?;
+    let session = fixture.session.clone();
+    let log = Arc::clone(&store);
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    let v0_b = v0_json.clone();
+    let v1_b = v1_json.clone();
+    let v2_cp_b = v2_cp.clone();
+    fixture.on_request("t", async move {
+        let inserts_ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO d VALUES (10, 100)")
+                .await
+                .is_ok()
+                && run_sql_collect(&session, "INSERT INTO d VALUES (20, 200)")
+                    .await
+                    .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if inserts_ok {
+            let has_cp = log.get(&v2_cp_b).await.is_ok();
+            let del_v1 = log.delete(&v1_b).await.is_ok();
+            let keep_v0 = log.get(&v0_b).await.is_ok();
+            hook_ok_clone.store(has_cp && del_v1 && keep_v0, Ordering::SeqCst);
+        }
+    })?;
+    let txn_plan = make_delta_table_write_plan(
+        "SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 2 AS k, 20 AS v",
+        spec::SaveMode::Append,
+        vec![
+            ("txnAppId".to_string(), "app1".to_string()),
+            ("txnVersion".to_string(), "1".to_string()),
+        ],
+    )?;
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(txn_plan))
+        .await?
+        .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "self-reading txn append must fail cleanly when intervening commit is missing",
+    )?;
+    assert!(
+        err.to_string().contains("was replaced by another table"),
+        "expected clean planning error for txn append gap, got: {err}"
+    );
+    assert_eq!(list_data_parquet_paths(&store, "d").await?, pq_before);
+
+    // Subcase C: Intervening gap where v1 changed metadata (added table property) before
+    // v2 checkpoint. Must fail cleanly at planning time with zero orphan Parquet files.
+    let (fixture, store) = try_new_sql_delta_table(
+        "CREATE TABLE d (k BIGINT, v BIGINT) USING delta LOCATION 'memory:///d/' TBLPROPERTIES ('delta.checkpointInterval' = '2')",
+    )
+    .await?;
+    let session = fixture.session.clone();
+    let log = Arc::clone(&store);
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    let v0_c = v0_json.clone();
+    let v1_c = v1_json.clone();
+    let v2_cp_c = v2_cp.clone();
+    fixture.on_request("t", async move {
+        let updates_ok = tokio::spawn(async move {
+            run_sql_collect(
+                &session,
+                "ALTER TABLE d SET TBLPROPERTIES ('custom.gap' = '1')",
+            )
+            .await
+            .is_ok()
+                && run_sql_collect(&session, "INSERT INTO d VALUES (20, 200)")
+                    .await
+                    .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if updates_ok {
+            let has_cp = log.get(&v2_cp_c).await.is_ok();
+            let del_v1 = log.delete(&v1_c).await.is_ok();
+            let keep_v0 = log.get(&v0_c).await.is_ok();
+            hook_ok_clone.store(has_cp && del_v1 && keep_v0, Ordering::SeqCst);
+        }
+    })?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "intervening metadata change before checkpoint must fail at planning time",
+    )?;
+    assert!(
+        err.to_string().contains("was replaced by another table"),
+        "expected clean planning error for metadata-changed gap, got: {err}"
+    );
+    assert_eq!(list_data_parquet_paths(&store, "d").await?, pq_before);
+
+    // Subcase D: Corrupted log with v0.json + v2.json + v2.crc, missing v1.json, and NO
+    // v2 checkpoint. Authoritative latest reload must ignore v2.crc and fail cleanly.
+    let (fixture, store) = try_new_sql_delta_table(
+        "CREATE TABLE d (k BIGINT, v BIGINT) USING delta LOCATION 'memory:///d/' TBLPROPERTIES ('delta.checkpointInterval' = '10')",
+    )
+    .await?;
+    let session = fixture.session.clone();
+    let log = Arc::clone(&store);
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    let v0_d = v0_json.clone();
+    let v1_d = v1_json.clone();
+    let v2_cp_d = v2_cp.clone();
+    fixture.on_request("t", async move {
+        let inserts_ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO d VALUES (10, 100)")
+                .await
+                .is_ok()
+                && run_sql_collect(&session, "INSERT INTO d VALUES (20, 200)")
+                    .await
+                    .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if inserts_ok {
+            let no_cp = log.get(&v2_cp_d).await.is_err();
+            let has_v2_crc = log
+                .get(&Path::from("d/_delta_log/00000000000000000002.crc"))
+                .await
+                .is_ok();
+            let del_v1 = log.delete(&v1_d).await.is_ok();
+            let keep_v0 = log.get(&v0_d).await.is_ok();
+            hook_ok_clone.store(no_cp && has_v2_crc && del_v1 && keep_v0, Ordering::SeqCst);
+        }
+    })?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let pq_before = list_data_parquet_paths(&store, "d").await?;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "corrupted log without v2 checkpoint must fail cleanly even when v2.crc exists",
+    )?;
+    assert!(
+        err.to_string().contains("was replaced by another table"),
+        "expected clean planning error for corrupted log, got: {err}"
+    );
+    assert_eq!(list_data_parquet_paths(&store, "d").await?, pq_before);
     Ok(())
 }
