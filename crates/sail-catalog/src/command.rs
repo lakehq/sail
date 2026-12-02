@@ -144,6 +144,7 @@ pub enum CatalogCommand {
     },
     GetFunction {
         function: Vec<String>,
+        system_functions: Vec<FunctionStatus>,
     },
     ListFunctions {
         database: Vec<String>,
@@ -815,8 +816,15 @@ impl CatalogCommand {
                 };
                 display.bools().to_record_batch(vec![value])?
             }
-            CatalogCommand::GetFunction { .. } => {
-                return Err(CatalogError::NotSupported("get function".to_string()));
+            CatalogCommand::GetFunction {
+                function,
+                system_functions,
+            } => {
+                // We are supposed to return an error if the function does not exist.
+                let status = manager
+                    .get_function_status(&function, &system_functions)
+                    .await?;
+                display.functions().to_record_batch(vec![status])?
             }
             CatalogCommand::ListFunctions {
                 database,
