@@ -55,7 +55,7 @@ impl WorkerActor {
         let port = listener.local_addr()?.port();
         let (tx, rx) = tokio::sync::oneshot::channel();
 
-        let server = WorkerServer::new(handle.clone(), task_runner.clone(), compute);
+        let server = WorkerServer::new(handle.clone(), task_runner.clone(), compute.clone());
         let service = WorkerServiceServer::new(server)
             .max_decoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)
             .accept_compressed(CompressionEncoding::Gzip)
@@ -68,6 +68,7 @@ impl WorkerActor {
                 handle: task_runner,
             }),
             compression,
+            compute,
         );
         let flight_service = FlightServiceServer::new(flight_server)
             .max_decoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)

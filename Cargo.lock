@@ -7045,6 +7045,7 @@ dependencies = [
  "datafusion",
  "futures",
  "libloading",
+ "log",
  "sail-catalog",
  "sail-common",
  "sail-common-datafusion",

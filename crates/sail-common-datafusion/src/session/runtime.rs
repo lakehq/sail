@@ -11,13 +11,14 @@ use tokio_util::task::AbortOnDropHandle;
 pub struct IoRuntime(pub Handle);
 
 impl IoRuntime {
+    /// Returns the configured I/O runtime handle, if present.
+    pub fn try_from_options(options: &ConfigOptions) -> Option<Self> {
+        options.extensions.get::<Self>().cloned()
+    }
+
     /// Standalone DataFusion contexts use the runtime of the caller.
     pub fn from_options(options: &ConfigOptions) -> Self {
-        options
-            .extensions
-            .get::<Self>()
-            .cloned()
-            .unwrap_or_else(|| Self(Handle::current()))
+        Self::try_from_options(options).unwrap_or_else(|| Self(Handle::current()))
     }
 
     pub fn spawn<F>(&self, future: F) -> AbortOnDropHandle<F::Output>

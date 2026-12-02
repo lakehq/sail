@@ -245,9 +245,9 @@ pub(crate) fn accept_job(
                 initial_connection_window_size: None,
             },
         },
-        &context,
+        context,
     )?;
-    let (job_id, output) = scheduler.accept_job(ctx, job, context)?;
+    let (job_id, output) = scheduler.accept_job(ctx, job)?;
     let job = scheduler.jobs.get_mut(&job_id).ok_or("missing job")?;
     job.commits.commit = Some(Arc::new(commit));
     Ok((job_id, output))
@@ -1055,9 +1055,9 @@ async fn storage_shuffle_commit_job_defers_stage_cleanup_until_consumer_region_s
     let job = crate::driver::job_scheduler::PlannedJob::try_new(
         plan,
         crate::job_graph::JobGraphOptions { shuffle_backend },
-        &context,
+        context,
     )?;
-    let (job_id, _output) = scheduler.accept_job(&mut ctx, job, context)?;
+    let (job_id, _output) = scheduler.accept_job(&mut ctx, job)?;
     {
         let graph = &scheduler.jobs[&job_id].graph;
         assert_eq!(graph.stages().len(), 4);

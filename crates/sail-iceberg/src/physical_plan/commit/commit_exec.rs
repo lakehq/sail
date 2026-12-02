@@ -779,7 +779,12 @@ impl ExecutionPlan for IcebergCommitExec {
         let schema = self.schema();
         let future = async move {
             let object_store = get_object_store_from_context(&context, &table_url)?;
-            let store_ctx = StoreContext::new(object_store.clone(), &table_url)?;
+            let store_ctx = StoreContext::new(object_store.clone(), &table_url)?.with_io_runtime(
+                sail_common_datafusion::session::runtime::IoRuntime::try_from_options(
+                    context.session_config().options(),
+                )
+                .map(|io| io.0),
+            );
 
             // Read writer result as Arrow-native action batches (may be empty for IgnoreIfExists).
             let mut data = input_stream;

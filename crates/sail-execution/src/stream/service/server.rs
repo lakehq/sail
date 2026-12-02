@@ -10,9 +10,11 @@ use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use log::debug;
 use prost::Message;
+use sail_common::runtime::spawn_stream_on;
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status, Streaming, async_trait};
 
@@ -99,13 +101,19 @@ pub trait TaskStreamFetcher<K>: Send + Sync {
 pub struct TaskStreamFlightServer<K> {
     fetcher: Box<dyn TaskStreamFetcher<K>>,
     compression: ShuffleCompression,
+    compute: Handle,
 }
 
 impl<K> TaskStreamFlightServer<K> {
-    pub fn new(fetcher: Box<dyn TaskStreamFetcher<K>>, compression: ShuffleCompression) -> Self {
+    pub fn new(
+        fetcher: Box<dyn TaskStreamFetcher<K>>,
+        compression: ShuffleCompression,
+        compute: Handle,
+    ) -> Self {
         Self {
             fetcher,
             compression,
+            compute,
         }
     }
 }
@@ -119,15 +127,19 @@ type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send 
 pub(super) fn encode_task_stream(
     stream: TaskStreamSource,
     compression: ShuffleCompression,
+    compute: Handle,
 ) -> Result<impl Stream<Item = Result<FlightData, Status>> + Send + 'static, Status> {
-    let stream = stream.map_err(|e| FlightError::Tonic(Box::new(e.into())));
     let options = compression
         .ipc_write_options()
         .map_err(|e| Status::internal(e.to_string()))?;
-    Ok(FlightDataEncoderBuilder::new()
-        .with_options(options)
-        .build(stream)
-        .map_err(Status::from))
+    Ok(spawn_stream_on(compute, (), move |_| {
+        let stream = stream.map_err(|e| FlightError::Tonic(Box::new(e.into())));
+        FlightDataEncoderBuilder::new()
+            .with_options(options)
+            .build(stream)
+            .map_err(Status::from)
+            .boxed()
+    }))
 }
 
 #[async_trait]
@@ -188,7 +200,7 @@ where
         let stream = rx
             .await
             .map_err(|_| Status::internal("failed to receive task stream"))??;
-        let stream = encode_task_stream(stream, self.compression)?;
+        let stream = encode_task_stream(stream, self.compression, self.compute.clone())?;
         Ok(Response::new(Box::pin(stream) as Self::DoGetStream))
     }
 

@@ -46,7 +46,6 @@ impl JobScheduler {
         &mut self,
         ctx: &mut ActorContext<DriverActor>,
         plan: PlannedJob,
-        context: Arc<TaskContext>,
     ) -> ExecutionResult<(JobId, SendableRecordBatchStream)> {
         let job_id = self.next_job_id()?;
 
@@ -56,7 +55,7 @@ impl JobScheduler {
             plan.graph.schema().clone(),
             self.shutdown.clone(),
         );
-        let descriptor = JobDescriptor::try_new(plan, JobState::Running { output }, context)?;
+        let descriptor = JobDescriptor::new(plan, JobState::Running { output });
         self.jobs.insert(job_id, descriptor);
 
         if let Some(job) = self.jobs.get(&job_id) {
@@ -1311,7 +1310,7 @@ impl StageGroup {
 pub(super) mod tests {
     use std::collections::HashSet;
 
-    use super::StageGroup;
+    use super::{PlannedJob, StageGroup};
     use crate::id::{JobId, TaskKey};
     use crate::task::scheduling::{TaskOutputKind, TaskSetEntry};
 
@@ -1428,8 +1427,7 @@ pub(super) mod tests {
         ));
         let (job_id, _output) = scheduler.accept_job(
             &mut ctx,
-            crate::job_graph::JobGraph::try_new(plan, graph_options)?.try_into()?,
-            Arc::new(TaskContext::default()),
+            PlannedJob::try_new(plan, graph_options, Arc::new(TaskContext::default()))?,
         )?;
         scheduler.refresh_job(job_id);
         let original = TaskKey {
@@ -1565,8 +1563,7 @@ pub(super) mod tests {
         )?);
         let (job_id, _output) = scheduler.accept_job(
             &mut ctx,
-            crate::job_graph::JobGraph::try_new(plan, graph_options)?.try_into()?,
-            Arc::new(TaskContext::default()),
+            PlannedJob::try_new(plan, graph_options, Arc::new(TaskContext::default()))?,
         )?;
         scheduler.refresh_job(job_id);
         let key = |stage, partition, attempt| TaskKey {
@@ -1700,8 +1697,11 @@ pub(super) mod tests {
         let plan = Arc::new(RangeRepartitionExec::try_new(input()?, sample, ordering)?);
         let (job_id, _output) = scheduler.accept_job(
             &mut ctx,
-            crate::job_graph::JobGraph::try_new(plan, graph_options.clone())?.try_into()?,
-            Arc::new(TaskContext::default()),
+            PlannedJob::try_new(
+                plan,
+                graph_options.clone(),
+                Arc::new(TaskContext::default()),
+            )?,
         )?;
         let (split_points, writer) = {
             let graph = &scheduler.jobs[&job_id].graph;
@@ -1796,8 +1796,7 @@ pub(super) mod tests {
         let plan = range(range(input()?)?)?;
         let (job_id, _output) = scheduler.accept_job(
             &mut ctx,
-            crate::job_graph::JobGraph::try_new(plan, graph_options)?.try_into()?,
-            Arc::new(TaskContext::default()),
+            PlannedJob::try_new(plan, graph_options, Arc::new(TaskContext::default()))?,
         )?;
         let shuffles = scheduler.jobs[&job_id].graph.range_shuffles().len();
         let mut resolved = 0;
@@ -1858,11 +1857,10 @@ pub(super) mod tests {
                 },
             },
         )?;
-        let mut job = JobDescriptor::try_new(
-            graph.try_into()?,
+        let mut job = JobDescriptor::new(
+            PlannedJob::try_from_graph(graph, Arc::new(TaskContext::default()))?,
             JobState::Draining,
-            Arc::new(TaskContext::default()),
-        )?;
+        );
         let attempt = |state, cause| TaskAttemptDescriptor {
             state,
             messages: vec![],
@@ -1943,11 +1941,10 @@ pub(super) mod tests {
                 },
             },
         )?;
-        let job = JobDescriptor::try_new(
-            graph.try_into()?,
+        let job = JobDescriptor::new(
+            PlannedJob::try_from_graph(graph, Arc::new(TaskContext::default()))?,
             JobState::Draining,
-            Arc::new(TaskContext::default()),
-        )?;
+        );
         assert_eq!(job.topology.stages.len(), 2);
         for (s, stage) in job.topology.stages.iter().enumerate() {
             // The first stage is read by the second stage, which is read by the driver.
@@ -2001,11 +1998,10 @@ pub(super) mod tests {
                 },
             },
         )?;
-        let mut job = JobDescriptor::try_new(
-            graph.try_into()?,
+        let mut job = JobDescriptor::new(
+            PlannedJob::try_from_graph(graph, Arc::new(TaskContext::default()))?,
             JobState::Draining,
-            Arc::new(TaskContext::default()),
-        )?;
+        );
         let attempt = || TaskAttemptDescriptor {
             state: TaskState::Created,
             messages: vec![],
@@ -2221,8 +2217,7 @@ pub(super) mod tests {
         let plan = Arc::new(SortPreservingMergeExec::new(ordering, Arc::new(sort)));
         let (job_id, _output) = scheduler.accept_job(
             &mut ctx,
-            crate::job_graph::JobGraph::try_new(plan, graph_options)?.try_into()?,
-            Arc::new(TaskContext::default()),
+            PlannedJob::try_new(plan, graph_options, Arc::new(TaskContext::default()))?,
         )?;
         scheduler.refresh_job(job_id);
         let key = TaskKey {

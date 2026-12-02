@@ -165,11 +165,9 @@ impl Actor for DriverActor {
             DriverMessage::ProbeLostWorker { worker_id, instant } => {
                 self.handle_probe_lost_worker(ctx, worker_id, instant)
             }
-            DriverMessage::ExecuteJob {
-                graph,
-                context,
-                result,
-            } => self.handle_execute_job(ctx, graph, context, result),
+            DriverMessage::ExecuteJob { graph, result } => {
+                self.handle_execute_job(ctx, graph, result)
+            }
             DriverMessage::CommitJob { job_id, result } => {
                 self.handle_commit_job(ctx, job_id, result)
             }

@@ -519,7 +519,13 @@ impl Drop for CreatedPathCleanup {
         let store_ctx = self.store_ctx.clone();
         let paths = std::mem::take(&mut self.created_paths);
         let external = std::mem::take(&mut self.external_paths);
-        match tokio::runtime::Handle::try_current() {
+        let runtime = self
+            .store_ctx
+            .io
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(tokio::runtime::Handle::try_current);
+        match runtime {
             Ok(handle) => {
                 handle.spawn(async move {
                     cleanup_created_paths(&store_ctx, &paths, external).await;

@@ -410,12 +410,13 @@ impl Executor {
             }
         };
         let _ = task.notifier.send(());
-        let state = match task.handle.await? {
-            ExecutorTaskResult::Paused(context) => ExecutorState::Pending { context, span },
-            ExecutorTaskResult::Completed => ExecutorState::Completed {
+        let state = match task.handle.await {
+            Ok(ExecutorTaskResult::Paused(context)) => ExecutorState::Pending { context, span },
+            Ok(ExecutorTaskResult::Completed) => ExecutorState::Completed {
                 buffer: task.buffer,
             },
-            ExecutorTaskResult::Failed(e) => ExecutorState::Failed(e),
+            Ok(ExecutorTaskResult::Failed(e)) => ExecutorState::Failed(e),
+            Err(e) => ExecutorState::Failed(SparkError::from(e)),
         };
         *(self.state.lock()?) = state;
         Ok(())
@@ -506,6 +507,44 @@ mod tests {
             assert!(matches!(next_batch().await?, ExecutorBatch::Heartbeat));
             release.send(())?;
             busy.await??;
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[expect(clippy::panic)]
+    fn pause_after_compute_panic_transitions_to_failed() -> Result<(), Box<dyn std::error::Error>> {
+        let primary = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let compute = Builder::new_multi_thread().worker_threads(1).build()?;
+        let input = RecordBatchStreamAdapter::new(
+            Arc::new(Schema::empty()),
+            stream::once(async move {
+                panic!("compute stream panic");
+            }),
+        );
+        let executor = {
+            let _guard = compute.enter();
+            Executor::new(
+                ExecutorMetadata {
+                    operation_id: "test-panic".into(),
+                    tags: vec![],
+                    reattachable: true,
+                },
+                Box::pin(input),
+                Duration::from_secs(5),
+                ExecutorMode::Query,
+                primary.handle().clone(),
+            )
+        };
+        let mut responses = executor.start()?;
+        primary.block_on(async {
+            // Drain initial schema and wait until the panicked run drops the sender.
+            while responses.next().await.is_some() {}
+            executor.pause_if_running().await?;
+            assert!(executor.start().is_err());
             Ok(())
         })
     }

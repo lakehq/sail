@@ -372,7 +372,7 @@ impl WorkerPool {
         let compute = self.options.compute.clone();
         ctx.spawn(async move {
             let dispatch = async {
-                let definition = AbortOnDropHandle::new(compute.spawn(async move {
+                let definition = AbortOnDropHandle::new(compute.spawn_blocking(move || {
                     crate::task::r#gen::TaskDefinition::from(Arc::unwrap_or_clone(definition))
                         .encode_to_vec()
                 }))

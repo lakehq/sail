@@ -102,6 +102,10 @@ impl SessionManager {
         &self.shutdown
     }
 
+    pub fn compute(&self) -> &Handle {
+        &self.compute
+    }
+
     /// Shut down sessions as the server starts draining active requests.
     pub async fn serve(
         self,
@@ -160,11 +164,12 @@ pub async fn create_session_manager(
         None
     } else {
         Some(
-            DriverGateway::try_new(DriverGatewayOptions::new(&config))
-                .await
-                .map_err(|e| {
-                    SessionError::internal(format!("failed to create driver gateway: {e}"))
-                })?,
+            DriverGateway::try_new(DriverGatewayOptions::new(
+                &config,
+                runtime.compute().clone(),
+            ))
+            .await
+            .map_err(|e| SessionError::internal(format!("failed to create driver gateway: {e}")))?,
         )
     };
     let options = SessionManagerOptions::new(runtime)

@@ -71,32 +71,52 @@ impl RuntimeAwareObjectStore {
 /// the store returned its metadata.
 fn file_stream(
     handle: Handle,
-    file: std::fs::File,
+    mut file: std::fs::File,
     path: std::path::PathBuf,
     range: Range<u64>,
 ) -> BoxStream<'static, Result<Bytes>> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    use std::io::{Read, Seek, SeekFrom};
 
-    const CHUNK_SIZE: usize = 64 * 1024;
-    spawn_stream_on(handle, (), move |_| {
-        async_stream::try_stream! {
-            let read_error = |source: std::io::Error| object_store::Error::Generic {
+    const CHUNK_SIZE: usize = 1024 * 1024;
+    async_stream::try_stream! {
+        let read_error = |source: std::io::Error| object_store::Error::Generic {
+            store: "LocalFileSystem",
+            source: format!("failed to read {}: {source}", path.display()).into(),
+        };
+        let Some(mut remaining) = range.end.checked_sub(range.start) else {
+            Err(object_store::Error::Generic {
                 store: "LocalFileSystem",
-                source: format!("failed to read {}: {source}", path.display()).into(),
-            };
-            let mut file = tokio::fs::File::from_std(file);
-            file.seek(std::io::SeekFrom::Start(range.start)).await.map_err(read_error)?;
-            let mut remaining = range.end - range.start;
-            while remaining > 0 {
-                let len = remaining.min(CHUNK_SIZE as u64) as usize;
+                source: format!(
+                    "invalid byte range {}..{} for {}",
+                    range.start,
+                    range.end,
+                    path.display()
+                )
+                .into(),
+            })?;
+            unreachable!();
+        };
+        let mut seek_to = Some(range.start);
+        while remaining > 0 {
+            let len = remaining.min(CHUNK_SIZE as u64) as usize;
+            let start = seek_to.take();
+            let (next_file, buffer) = AbortOnDropHandle::new(handle.spawn_blocking(move || {
+                if let Some(offset) = start {
+                    file.seek(SeekFrom::Start(offset))?;
+                }
                 let mut buffer = vec![0; len];
-                file.read_exact(&mut buffer).await.map_err(read_error)?;
-                remaining -= len as u64;
-                yield Bytes::from(buffer);
-            }
+                file.read_exact(&mut buffer)?;
+                std::io::Result::Ok((file, buffer))
+            }))
+            .await
+            .map_err(|source| object_store::Error::JoinError { source })?
+            .map_err(&read_error)?;
+            file = next_file;
+            remaining -= len as u64;
+            yield Bytes::from(buffer);
         }
-        .boxed()
-    })
+    }
+    .boxed()
 }
 
 #[derive(Clone)]
@@ -173,10 +193,11 @@ impl ObjectStore for RuntimeAwareObjectStore {
         let inner = self.inner.clone();
         let location = location.clone();
         let ranged = options.range.is_some();
-        let result = self
-            .handle
-            .spawn(async move { inner.get_opts(&location, options).await })
-            .await??;
+        let result = AbortOnDropHandle::new(
+            self.handle
+                .spawn(async move { inner.get_opts(&location, options).await }),
+        )
+        .await??;
         Ok(self.wrap_get_result(result, ranged))
     }
 
@@ -184,9 +205,11 @@ impl ObjectStore for RuntimeAwareObjectStore {
         let inner = self.inner.clone();
         let location = location.clone();
         let ranges = ranges.to_vec();
-        self.handle
-            .spawn(async move { inner.get_ranges(&location, &ranges).await })
-            .await?
+        AbortOnDropHandle::new(
+            self.handle
+                .spawn(async move { inner.get_ranges(&location, &ranges).await }),
+        )
+        .await?
     }
 
     fn delete_stream(
@@ -220,9 +243,11 @@ impl ObjectStore for RuntimeAwareObjectStore {
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         let inner = self.inner.clone();
         let prefix = prefix.cloned();
-        self.handle
-            .spawn(async move { inner.list_with_delimiter(prefix.as_ref()).await })
-            .await?
+        AbortOnDropHandle::new(
+            self.handle
+                .spawn(async move { inner.list_with_delimiter(prefix.as_ref()).await }),
+        )
+        .await?
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
@@ -504,7 +529,7 @@ mod tests {
     #[tokio::test]
     async fn local_range_is_delivered_in_chunks() -> Result<(), Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
-        let data = vec![42; 1024 * 1024];
+        let data = vec![42; 2 * 1024 * 1024];
         std::fs::write(directory.path().join("body"), &data)?;
         let store = object_store::local::LocalFileSystem::new_with_prefix(directory.path())?;
         let store = RuntimeAwareObjectStore::new(Arc::new(store), Handle::current());
@@ -691,6 +716,126 @@ mod tests {
             let task = tokio::spawn(part);
             timeout(Duration::from_secs(5), started.notified()).await?;
             task.abort();
+            timeout(Duration::from_secs(5), dropped.notified()).await?;
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_read_only_requests_cancels_runtime_tasks() -> Result<(), Box<dyn Error>> {
+        #[derive(Debug)]
+        struct PendingReadStore {
+            started: Arc<Notify>,
+            dropped: Arc<Notify>,
+        }
+
+        impl fmt::Display for PendingReadStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "PendingReadStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for PendingReadStore {
+            async fn put_opts(
+                &self,
+                _location: &Path,
+                _payload: PutPayload,
+                _opts: PutOptions,
+            ) -> Result<PutResult> {
+                unimplemented!()
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                _location: &Path,
+                _opts: PutMultipartOptions,
+            ) -> Result<Box<dyn MultipartUpload>> {
+                unimplemented!()
+            }
+
+            async fn get_opts(&self, _location: &Path, _options: GetOptions) -> Result<GetResult> {
+                let _guard = NotifyOnDrop(self.dropped.clone());
+                self.started.notify_one();
+                std::future::pending().await
+            }
+
+            async fn get_ranges(
+                &self,
+                _location: &Path,
+                _ranges: &[Range<u64>],
+            ) -> Result<Vec<Bytes>> {
+                let _guard = NotifyOnDrop(self.dropped.clone());
+                self.started.notify_one();
+                std::future::pending().await
+            }
+
+            fn delete_stream(
+                &self,
+                _locations: BoxStream<'static, Result<Path>>,
+            ) -> BoxStream<'static, Result<Path>> {
+                unimplemented!()
+            }
+
+            fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+                unimplemented!()
+            }
+
+            async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> Result<ListResult> {
+                let _guard = NotifyOnDrop(self.dropped.clone());
+                self.started.notify_one();
+                std::future::pending().await
+            }
+
+            async fn copy_opts(
+                &self,
+                _from: &Path,
+                _to: &Path,
+                _options: CopyOptions,
+            ) -> Result<()> {
+                unimplemented!()
+            }
+        }
+
+        let compute = Runtime::new()?;
+        let primary = Runtime::new()?;
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        let store = Arc::new(RuntimeAwareObjectStore::new(
+            Arc::new(PendingReadStore {
+                started: started.clone(),
+                dropped: dropped.clone(),
+            }),
+            primary.handle().clone(),
+        ));
+
+        compute.block_on(async move {
+            let store_get = store.clone();
+            let get_task = tokio::spawn(async move {
+                let _ = store_get
+                    .get_opts(&Path::from("a"), GetOptions::default())
+                    .await;
+            });
+            timeout(Duration::from_secs(5), started.notified()).await?;
+            get_task.abort();
+            timeout(Duration::from_secs(5), dropped.notified()).await?;
+
+            let store_ranges = store.clone();
+            let ranges_task = tokio::spawn(async move {
+                let _ = store_ranges
+                    .get_ranges(&Path::from("a"), &[0..4, 4..8])
+                    .await;
+            });
+            timeout(Duration::from_secs(5), started.notified()).await?;
+            ranges_task.abort();
+            timeout(Duration::from_secs(5), dropped.notified()).await?;
+
+            let list_task = tokio::spawn(async move {
+                let _ = store.list_with_delimiter(None).await;
+            });
+            timeout(Duration::from_secs(5), started.notified()).await?;
+            list_task.abort();
             timeout(Duration::from_secs(5), dropped.notified()).await?;
             Ok::<_, Box<dyn Error>>(())
         })?;

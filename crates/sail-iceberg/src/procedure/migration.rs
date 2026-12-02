@@ -406,7 +406,13 @@ async fn prepare_import(
     ignore_missing: bool,
     output_schema: datafusion::arrow::datatypes::SchemaRef,
 ) -> Result<(StoreContext, PreparedSnapshotOperation)> {
-    let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?;
+    let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?
+        .with_io_runtime(
+            sail_common_datafusion::session::runtime::IoRuntime::try_from_options(
+                ctx.session_config().options(),
+            )
+            .map(|io| io.0),
+        );
     let prepared = AddFiles::for_migration(source.to_vec(), parallelism as usize, ignore_missing)
         .prepare(
             ctx,

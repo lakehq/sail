@@ -61,7 +61,7 @@ impl WorkerService for WorkerServer {
             .into_iter()
             .map(|x| x.try_into())
             .collect::<ExecutionResult<Vec<_>>>()?;
-        let definition = AbortOnDropHandle::new(self.compute.spawn(async move {
+        let definition = AbortOnDropHandle::new(self.compute.spawn_blocking(move || {
             let definition = crate::task::r#gen::TaskDefinition::decode(definition.as_slice())
                 .map_err(|e| Status::invalid_argument(format!("invalid task definition: {e}")))?;
             let definition = TaskDefinition::try_from(definition)?.decode_plan()?;

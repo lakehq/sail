@@ -82,6 +82,8 @@ impl EncodedStage {
 /// A graph and its task dependencies, built together on the compute runtime.
 #[derive(Debug)]
 pub struct PlannedJob {
+    pub context: Arc<TaskContext>,
+    pub session: Arc<JobSession>,
     pub graph: Arc<JobGraph>,
     pub topology: JobTopology,
     stages: Vec<EncodedStage>,
@@ -92,22 +94,24 @@ impl PlannedJob {
     pub fn try_new(
         plan: Arc<dyn ExecutionPlan>,
         options: JobGraphOptions,
-        context: &TaskContext,
+        context: Arc<TaskContext>,
     ) -> ExecutionResult<Self> {
+        let context = constrain_job_context(context);
+        let session = Arc::new(JobSession::capture(context.session_config().options())?);
         // The commit of the job is known before any of its tasks runs, so
         // that the work of every task can be removed when the job fails.
-        let commit = job_commit(&plan, context)?;
+        let commit = job_commit(&plan, &context)?;
         let graph = JobGraph::try_new(plan, options)?;
-        let mut job = Self::try_from(graph)?;
+        let mut job = Self::from_graph(graph, context, session)?;
         job.commit = commit;
         Ok(job)
     }
-}
 
-impl TryFrom<JobGraph> for PlannedJob {
-    type Error = ExecutionError;
-
-    fn try_from(graph: JobGraph) -> ExecutionResult<Self> {
+    fn from_graph(
+        graph: JobGraph,
+        context: Arc<TaskContext>,
+        session: Arc<JobSession>,
+    ) -> ExecutionResult<Self> {
         let topology = JobTopology::try_new(&graph)?;
         let stages = graph
             .stages()
@@ -115,11 +119,23 @@ impl TryFrom<JobGraph> for PlannedJob {
             .map(EncodedStage::try_new)
             .collect::<ExecutionResult<_>>()?;
         Ok(Self {
+            context,
+            session,
             graph: Arc::new(graph),
             topology,
             stages,
             commit: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_from_graph(
+        graph: JobGraph,
+        context: Arc<TaskContext>,
+    ) -> ExecutionResult<Self> {
+        let context = constrain_job_context(context);
+        let session = Arc::new(JobSession::capture(context.session_config().options())?);
+        Self::from_graph(graph, context, session)
     }
 }
 
@@ -247,12 +263,10 @@ impl JobState {
 }
 
 impl JobDescriptor {
-    pub fn try_new(
-        plan: PlannedJob,
-        state: JobState,
-        context: Arc<TaskContext>,
-    ) -> ExecutionResult<Self> {
+    pub fn new(plan: PlannedJob, state: JobState) -> Self {
         let PlannedJob {
+            context,
+            session,
             graph,
             topology,
             stages: stage_definitions,
@@ -270,9 +284,7 @@ impl JobDescriptor {
             .collect();
         let regions = TaskRegionDescriptor::new_regions(&topology);
         let range_shuffles = vec![RangeShuffleState::Sampling; graph.range_shuffles().len()];
-        let context = constrain_job_context(context);
-        let session = Arc::new(JobSession::capture(context.session_config().options())?);
-        Ok(Self {
+        Self {
             context,
             session,
             graph,
@@ -286,7 +298,7 @@ impl JobDescriptor {
                 commit,
                 ..JobCommits::default()
             },
-        })
+        }
     }
 
     /// Gives the range shuffle its number of partitions, and the stages that read it
@@ -564,8 +576,10 @@ mod tests {
                 },
             },
         )?;
-        let descriptor =
-            JobDescriptor::try_new(graph.try_into()?, JobState::Draining, ctx.task_ctx())?;
+        let descriptor = JobDescriptor::new(
+            PlannedJob::try_from_graph(graph, ctx.task_ctx())?,
+            JobState::Draining,
+        );
         assert!(
             !descriptor
                 .context

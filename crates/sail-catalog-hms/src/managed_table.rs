@@ -110,6 +110,13 @@ pub(crate) async fn alter_table_with_lock(
                 Err(error) => Err(error),
             };
             let unlock = release_table_lock(&client, &db_name, &table_name, lock_id).await;
+            if let Err(ref error) = unlock
+                && reply.is_closed()
+            {
+                log::warn!(
+                    "Failed to release HMS lock {lock_id} for '{db_name}.{table_name}' after caller cancellation: {error}"
+                );
+            }
             result.and(unlock)
         }
         .await;
@@ -192,7 +199,14 @@ async fn acquire_table_lock(
                 let checked = tokio::select! {
                     biased;
                     () = reply.closed() => {
-                        release_table_lock(client, db_name, table_name, response.lockid).await?;
+                        if let Err(error) =
+                            release_table_lock(client, db_name, table_name, response.lockid).await
+                        {
+                            log::warn!(
+                                "Failed to release HMS lock {} for '{db_name}.{table_name}' after caller cancellation: {error}",
+                                response.lockid
+                            );
+                        }
                         return Ok(None);
                     }
                     checked = check => checked,

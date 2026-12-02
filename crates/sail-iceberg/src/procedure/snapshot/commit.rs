@@ -92,7 +92,12 @@ pub(crate) async fn commit_snapshot_operation(
         .object_store_registry
         .get_store(table_url)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let store_context = StoreContext::new(object_store.clone(), table_url)?;
+    let store_context = StoreContext::new(object_store.clone(), table_url)?.with_io_runtime(
+        sail_common_datafusion::session::runtime::IoRuntime::try_from_options(
+            ctx.session_config().options(),
+        )
+        .map(|io| io.0),
+    );
     let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
 
     let mut initial_catalog = None;

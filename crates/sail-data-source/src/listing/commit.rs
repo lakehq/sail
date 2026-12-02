@@ -29,6 +29,7 @@ use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::{
     JobCommit, TaskCommitMessages, task_context_with_extension,
 };
+use sail_common_datafusion::session::runtime::IoRuntime;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -249,8 +250,15 @@ async fn delete_files(store: &Arc<dyn ObjectStore>, files: Vec<Path>) -> Result<
 /// Runs the work that makes a write visible in a task of its own, which is
 /// not canceled when the caller is. The state of the write is unknown if
 /// the task does not end.
-async fn run_to_end(work: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
-    match tokio::spawn(work).await {
+async fn run_to_end(
+    io: Option<IoRuntime>,
+    work: impl Future<Output = Result<()>> + Send + 'static,
+) -> Result<()> {
+    let task = match io {
+        Some(io) => io.0.spawn(work),
+        None => tokio::spawn(work),
+    };
+    match task.await {
         Ok(result) => result,
         Err(e) => Err(commit_state_unknown(
             "the task that publishes the files of the write has not ended",
@@ -272,9 +280,21 @@ struct WriteCommit {
     write_success_file: bool,
     /// Whether the store is the root local file system (`file:///`).
     local_fs_root: bool,
+    io: Option<IoRuntime>,
 }
 
 impl WriteCommit {
+    fn spawn_detached<F>(&self, work: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        match &self.io {
+            Some(io) => io.0.spawn(work),
+            None => tokio::spawn(work),
+        }
+    }
+
     /// Removes staged files that are not published. The files are removed
     /// by a separate task, which is not canceled when the commit is.
     async fn remove(&self, files: Vec<StagedFile>) {
@@ -291,9 +311,11 @@ impl WriteCommit {
         let table_path = self.table_path.clone();
         let write_id = self.write_id;
         // The files are removed whether or not the task is awaited.
-        let _ =
-            tokio::spawn(async move { publisher.abort_all(&table_path, &write_id, &files).await })
-                .await;
+        let _ = self
+            .spawn_detached(
+                async move { publisher.abort_all(&table_path, &write_id, &files).await },
+            )
+            .await;
     }
 
     /// Lists the content of the table directory that an overwrite replaces.
@@ -387,13 +409,26 @@ impl WriteCommit {
         }
         dirs.sort_by_key(|d| (std::cmp::Reverse(d.len()), *d));
         dirs.dedup();
-        for dir in dirs {
-            if let Ok(obj_path) = Path::parse(dir)
-                && let Ok(fs_path) = local.path_to_filesystem(&obj_path)
-            {
-                let _ = tokio::fs::remove_dir(fs_path).await;
-            }
+        let fs_paths: Vec<_> = dirs
+            .into_iter()
+            .filter_map(|dir| {
+                Path::parse(dir)
+                    .ok()
+                    .and_then(|obj_path| local.path_to_filesystem(&obj_path).ok())
+            })
+            .collect();
+        if fs_paths.is_empty() {
+            return;
         }
+        let work = move || {
+            for fs_path in fs_paths {
+                let _ = std::fs::remove_dir(fs_path);
+            }
+        };
+        let _ = match &self.io {
+            Some(io) => io.0.spawn_blocking(work).await,
+            None => tokio::task::spawn_blocking(work).await,
+        };
     }
 
     /// Restores old files that were moved aside before `publish_files`.
@@ -710,7 +745,7 @@ impl WriteCommit {
 impl JobCommit for WriteCommit {
     fn commit(&self, messages: Vec<Vec<u8>>) -> BoxFuture<'static, Result<()>> {
         let commit = self.clone();
-        run_to_end(async move {
+        run_to_end(commit.io.clone(), async move {
             let (files, valid) = staged_files(&commit.table_path, messages);
             match valid {
                 Ok(()) => commit.clone().publish(files).await,
@@ -727,21 +762,23 @@ impl JobCommit for WriteCommit {
         let commit = self.clone();
         async move {
             // The files are removed whether or not the task is awaited.
-            let _ = tokio::spawn(async move {
-                let (files, valid) = staged_files(&commit.table_path, messages);
-                if let Err(e) = valid {
-                    log::warn!(
-                        "staged files of the write {} to {} are not removed: {e}",
-                        commit.write_id,
-                        commit.table_path
-                    );
-                }
-                commit.remove(files).await;
-                if ended {
-                    commit.remove_leftover().await;
-                }
-            })
-            .await;
+            let _ = commit
+                .clone()
+                .spawn_detached(async move {
+                    let (files, valid) = staged_files(&commit.table_path, messages);
+                    if let Err(e) = valid {
+                        log::warn!(
+                            "staged files of the write {} to {} are not removed: {e}",
+                            commit.write_id,
+                            commit.table_path
+                        );
+                    }
+                    commit.remove(files).await;
+                    if ended {
+                        commit.remove_leftover().await;
+                    }
+                })
+                .await;
         }
         .boxed()
     }
@@ -869,6 +906,7 @@ impl FileWriteCommitExec {
             overwrite: self.overwrite,
             write_success_file: self.write_success_file,
             local_fs_root: self.object_store_url.as_str() == "file:///",
+            io: IoRuntime::try_from_options(context.session_config().options()),
         })
     }
 }
@@ -906,7 +944,13 @@ impl Drop for LocalCommit {
         if messages.is_empty() {
             return;
         }
-        match tokio::runtime::Handle::try_current() {
+        let runtime = self
+            .commit
+            .io
+            .as_ref()
+            .map(|io| Ok(io.0.clone()))
+            .unwrap_or_else(tokio::runtime::Handle::try_current);
+        match runtime {
             Ok(runtime) => {
                 runtime.spawn(self.commit.abort(messages, false));
             }
@@ -1199,6 +1243,7 @@ mod tests {
                 overwrite,
                 write_success_file: self.success_file,
                 local_fs_root: false,
+                io: None,
             }
         }
 
@@ -2108,6 +2153,7 @@ mod tests {
                     overwrite,
                     write_success_file: true,
                     local_fs_root: true,
+                    io: None,
                 };
                 let assert_intact = || {
                     assert!(dir.path().join("_SUCCESS").is_file());
@@ -2236,6 +2282,7 @@ mod tests {
             overwrite,
             write_success_file: true,
             local_fs_root: true,
+            io: None,
         };
 
         // 1. Append fails cleanly, deletes published siblings, and keeps `k=1` and `_SUCCESS`.

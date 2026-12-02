@@ -3,10 +3,9 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Formatter;
-use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::execution::SendableRecordBatchStream;
 use sail_celeborn::lifecycle::LifecycleManagerActor;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
@@ -59,7 +58,6 @@ pub enum DriverMessage {
     },
     ExecuteJob {
         graph: PlannedJob,
-        context: Arc<TaskContext>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     },
     /// Runs the commit of a job whose output has completed. The job has
@@ -220,7 +218,6 @@ impl SpanAssociation for DriverMessage {
             }
             DriverMessage::ExecuteJob {
                 graph: _,
-                context: _,
                 result: _,
             } => {}
             DriverMessage::CommitJob { job_id, .. } | DriverMessage::CleanUpJob { job_id, .. } => {

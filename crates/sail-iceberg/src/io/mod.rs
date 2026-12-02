@@ -24,6 +24,7 @@ pub struct StoreContext {
     pub base: Arc<dyn object_store::ObjectStore>,
     pub prefixed: Arc<dyn object_store::ObjectStore>,
     pub prefix_path: ObjectPath,
+    pub io: Option<tokio::runtime::Handle>,
 }
 
 impl StoreContext {
@@ -39,7 +40,13 @@ impl StoreContext {
             base,
             prefixed,
             prefix_path: base_path,
+            io: None,
         })
+    }
+
+    pub fn with_io_runtime(mut self, io: Option<tokio::runtime::Handle>) -> Self {
+        self.io = io;
+        self
     }
 
     pub fn resolve<'a>(

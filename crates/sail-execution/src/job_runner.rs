@@ -198,17 +198,16 @@ impl JobRunner for ClusterJobRunner {
             "execution plan\n{}",
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
-        let context = ctx.task_ctx();
         let job = PlannedJob::try_new(
             plan,
             JobGraphOptions {
                 shuffle_backend: self.shuffle_backend.clone(),
             },
-            &context,
+            ctx.task_ctx(),
         )
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
         log::debug!("job graph\n{}", job.graph);
-        let stream = execute_job(&self.driver, job, context).await?;
+        let stream = execute_job(&self.driver, job).await?;
         Ok(QueryCancellation::cancel_stream_on_shutdown(ctx, stream))
     }
 
@@ -220,15 +219,10 @@ impl JobRunner for ClusterJobRunner {
 async fn execute_job(
     driver: &DriverHandle,
     graph: PlannedJob,
-    context: Arc<TaskContext>,
 ) -> Result<SendableRecordBatchStream> {
     let (tx, rx) = oneshot::channel();
     driver
-        .send(DriverMessage::ExecuteJob {
-            graph,
-            context,
-            result: tx,
-        })
+        .send(DriverMessage::ExecuteJob { graph, result: tx })
         .await
         .map_err(|e| internal_datafusion_err!("{e}"))?;
     rx.await

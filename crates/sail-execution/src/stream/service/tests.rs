@@ -202,7 +202,8 @@ async fn batches_of_several_tasks_are_encoded_in_one_stream() -> Result<(), Test
             Box::pin(futures::stream::iter(batches)) as TaskStreamSource
         });
         let source = Box::pin(futures::stream::select_all(sources)) as TaskStreamSource;
-        let data = encode_task_stream(source, compression).map_err(|e| e.to_string())?;
+        let data = encode_task_stream(source, compression, tokio::runtime::Handle::current())
+            .map_err(|e| e.to_string())?;
         let batches: Vec<RecordBatch> = decode_task_stream(data, dictionary_schema())
             .try_collect()
             .await?;
@@ -252,7 +253,12 @@ async fn batches_of_tasks_with_different_nullability_are_encoded_in_one_stream()
     }
     // The batch of the task without nulls is the first one that is encoded.
     let source = Box::pin(futures::stream::iter(sources).flatten()) as TaskStreamSource;
-    let data = encode_task_stream(source, ShuffleCompression::None).map_err(|e| e.to_string())?;
+    let data = encode_task_stream(
+        source,
+        ShuffleCompression::None,
+        tokio::runtime::Handle::current(),
+    )
+    .map_err(|e| e.to_string())?;
     let batches: Vec<RecordBatch> = decode_task_stream(data, schema.clone())
         .try_collect()
         .await?;
@@ -283,6 +289,29 @@ fn flight_body_is_polled_on_the_request_runtime() -> Result<(), TestError> {
     };
     let result = compute.block_on(batches.try_collect::<Vec<_>>());
     assert!(matches!(result, Err(error) if error.to_string().contains("connection closed")));
+    Ok(())
+}
+
+#[test]
+fn flight_encoding_runs_on_compute_runtime() -> Result<(), TestError> {
+    use tokio::runtime::{Handle, Runtime};
+
+    let primary = Runtime::new()?;
+    let compute = Runtime::new()?;
+    let compute_id = compute.handle().id();
+    let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+    let source = Box::pin(futures::stream::once(async move {
+        assert_eq!(Handle::current().id(), compute_id);
+        Ok(batch)
+    })) as TaskStreamSource;
+    let encoded = primary.block_on(async {
+        let data = encode_task_stream(source, ShuffleCompression::None, compute.handle().clone())
+            .map_err(|e| e.to_string())?;
+        data.try_collect::<Vec<_>>()
+            .await
+            .map_err(|e| e.to_string())
+    })?;
+    assert!(!encoded.is_empty());
     Ok(())
 }
 
@@ -341,6 +370,7 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
     let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
         Box::new(fetcher),
         ShuffleCompression::None,
+        tokio::runtime::Handle::current(),
     );
     let service = LateService(FlightServiceServer::new(server));
     let _server = AbortOnDropHandle::new(tokio::spawn(async move {

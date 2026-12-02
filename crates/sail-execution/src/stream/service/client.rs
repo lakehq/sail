@@ -92,6 +92,9 @@ pub(super) fn decode_task_stream(
     stream: impl Stream<Item = Result<FlightData, tonic::Status>> + Send + 'static,
     schema: SchemaRef,
 ) -> TaskStreamSource {
+    // Poll the gRPC body on the runtime that opened the request. Decoding,
+    // decompression, and schema casting run on the consumer runtime.
+    let stream = spawn_stream_on(Handle::current(), (), move |_| Box::pin(stream));
     let stream = stream.map_err(|e| e.into());
     let stream = FlightRecordBatchStream::new_from_flight_data(stream).map_err(|e| e.into());
     // The Flight data encoder may have issue with the `LargeList` data type, causing
@@ -106,7 +109,5 @@ pub(super) fn decode_task_stream(
         };
         futures::future::ready(result)
     });
-    // The task that reads the batches may run on compute. Poll the gRPC body
-    // and its Flight decoder on the runtime that opened the request.
-    spawn_stream_on(Handle::current(), (), move |_| Box::pin(stream))
+    Box::pin(stream)
 }

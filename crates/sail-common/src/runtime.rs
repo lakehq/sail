@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use fastrace::Span;
+use fastrace::collector::SpanContext;
+use fastrace::future::FutureExt;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::runtime::{Handle, Runtime};
@@ -78,16 +81,27 @@ where
     A: Send + 'static,
     F: FnOnce(&A) -> BoxStream<'_, T> + Send + 'static,
 {
+    let creation_parent = SpanContext::current_local_parent();
     async_stream::stream! {
+        let span = match Span::enter_with_local_parent("spawn_stream_on") {
+            span if SpanContext::from_span(&span).is_some() => span,
+            _ => match creation_parent {
+                Some(parent) => Span::root("spawn_stream_on", parent),
+                None => Span::noop(),
+            },
+        };
         let (tx, mut rx) = mpsc::channel(1);
-        let task = AbortOnDropHandle::new(handle.spawn(async move {
-            let mut stream = open(&args);
-            while let Some(item) = stream.next().await {
-                if tx.send(item).await.is_err() {
-                    break;
+        let task = AbortOnDropHandle::new(handle.spawn(
+            async move {
+                let mut stream = open(&args);
+                while let Some(item) = stream.next().await {
+                    if tx.send(item).await.is_err() {
+                        break;
+                    }
                 }
             }
-        }));
+            .in_span(span),
+        ));
         while let Some(item) = rx.recv().await {
             yield item;
         }

@@ -325,7 +325,7 @@ impl LakeSource for IcebergLakeSource {
     async fn create_table_metadata(
         &self,
         runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
-        _config: &datafusion::prelude::SessionConfig,
+        config: &datafusion::prelude::SessionConfig,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
         let LakeSourceCreateTableInfo {
@@ -405,7 +405,10 @@ impl LakeSource for IcebergLakeSource {
                 .map_err(DataFusionError::Plan)?;
         }
         let table_properties = iceberg_table_properties_from_catalog_create(properties)?;
-        let store_ctx = StoreContext::new(object_store, &table_url)?;
+        let store_ctx = StoreContext::new(object_store, &table_url)?.with_io_runtime(
+            sail_common_datafusion::session::runtime::IoRuntime::try_from_options(config.options())
+                .map(|io| io.0),
+        );
         let metadata_style = if catalog_table.is_some() {
             NewTableMetadataStyle::Uuid
         } else {
