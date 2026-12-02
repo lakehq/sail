@@ -12,8 +12,8 @@ use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, plan_err,
 };
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, UserDefinedLogicalNodeCore, cast, col, lit,
-    when,
+    Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource, UserDefinedLogicalNodeCore,
+    cast, col, lit, when,
 };
 use educe::Educe;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
@@ -28,6 +28,23 @@ use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::check_constraints::apply_delta_check_constraint_filter;
+
+/// Reconfigure a row-level target scan without changing its schema or row filters.
+pub fn map_target_table_source<T: TableSource>(
+    plan: LogicalPlan,
+    configure: impl Fn(&T) -> Arc<dyn TableSource>,
+) -> Result<LogicalPlan> {
+    plan.transform_up(|mut plan| {
+        if let LogicalPlan::TableScan(scan) = &mut plan
+            && let Some(source) = scan.source.downcast_ref::<T>()
+        {
+            scan.source = configure(source);
+            return Ok(Transformed::yes(plan));
+        }
+        Ok(Transformed::no(plan))
+    })
+    .map(|result| result.data)
+}
 
 /// Format-selected auxiliary effects for a row-level expansion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

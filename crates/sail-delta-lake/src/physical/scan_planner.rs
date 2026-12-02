@@ -29,7 +29,7 @@ use crate::datasource::{
     rewrite_predicate_for_column_mapping, simplify_expr,
 };
 use crate::delta_log::LogStoreRef;
-use crate::logical::table_source::DeltaMetadataAggregateSource;
+use crate::logical::table_source::{DeltaMetadataAggregateSource, DeltaTableSource};
 use crate::options::r#gen::DeltaWriteOptions;
 use crate::physical_plan::planner::metadata_predicate::{
     build_metadata_filter, predicate_requires_stats,
@@ -53,15 +53,15 @@ pub(crate) enum DeltaFileSource {
 
 pub(crate) async fn plan_delta_scan(
     session: &dyn Session,
-    snapshot: &DeltaSnapshot,
-    log_store: &LogStoreRef,
-    config: &DeltaScanConfig,
+    source: &DeltaTableSource,
     file_source: DeltaFileSource,
     projection: Option<&Vec<usize>>,
     filters: &[Expr],
     limit: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let config = config.clone();
+    let snapshot = source.snapshot();
+    let log_store = source.log_store();
+    let config = source.config().clone();
     snapshot
         .ensure_data_read_supported()
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
@@ -168,15 +168,18 @@ pub(crate) async fn plan_delta_scan(
 
     let stats_source_schema = Arc::new(snapshot.schema().clone());
 
-    let pruning_expr = conjunction(
-        partition_filters
-            .iter()
-            .chain(&parquet_pushdown_filters)
-            .cloned(),
-    );
+    let mut stats_filters = parquet_pushdown_filters.clone();
+    for predicate in &source.file_predicates {
+        if predicate_requires_stats(predicate, partition_cols) {
+            stats_filters.push(predicate.clone());
+        } else {
+            partition_filters.push(predicate.clone());
+        }
+    }
+    let pruning_expr = conjunction(partition_filters.iter().chain(&stats_filters).cloned());
     let partition_predicate = conjunction(partition_filters);
-    let pruning_predicate = if let Some(expr) = conjunction(parquet_pushdown_filters.clone()) {
-        let df_schema = logical_schema.clone().to_dfschema()?;
+    let pruning_predicate = if let Some(expr) = conjunction(stats_filters) {
+        let df_schema = full_logical_schema.clone().to_dfschema()?;
         Some(simplify_expr(session, &df_schema, expr).map_err(|e| {
             datafusion::common::DataFusionError::Plan(format!(
                 "failed to simplify scan pruning filter: {e}"
@@ -205,7 +208,7 @@ pub(crate) async fn plan_delta_scan(
             if let Some(predicate) = pruning_predicate.as_ref() {
                 let pruning_mask = crate::datasource::pruning::prune_adds_by_physical_predicate(
                     files.as_ref(),
-                    Arc::clone(&logical_schema),
+                    Arc::clone(&full_logical_schema),
                     Arc::clone(predicate),
                     kmode,
                 )?;
