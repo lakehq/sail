@@ -3,12 +3,15 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Operator;
+use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::physical_expr::expressions::BinaryExpr;
 use log::trace;
 
-use crate::join_reorder::graph::{JoinEdge, QueryGraph, StableColumn};
+use crate::join_reorder::graph::{JoinEdge, QueryGraph, RelationNode, StableColumn};
 use crate::join_reorder::join_set::JoinSet;
 
 /// Heuristic selectivity for non-equi filter conditions
@@ -28,7 +31,8 @@ pub struct EquivalenceSet {
     pub columns: HashSet<StableColumn>,
     /// Estimated unique value count for this domain (Total Domain).
     pub t_dom_count: f64,
-    // TODO: Different statistic quality levels?
+    /// Whether `t_dom_count` is backed by explicit distinct-count statistics on at least one column.
+    pub has_known_stats: bool,
 }
 
 impl EquivalenceSet {
@@ -111,9 +115,9 @@ impl CardinalityEstimator {
                 };
                 // DataFusion's distinct_count is a Precision enum
                 let count_val = match distinct_count {
-                    datafusion::common::stats::Precision::Exact(c) => c as f64,
-                    datafusion::common::stats::Precision::Inexact(c) => c as f64,
-                    datafusion::common::stats::Precision::Absent => continue, // Skip if absent
+                    Precision::Exact(c) => c as f64,
+                    Precision::Inexact(c) => c as f64,
+                    Precision::Absent => continue, // Skip if absent
                 };
                 self.initial_distinct_counts.insert(stable_col, count_val);
             }
@@ -205,11 +209,51 @@ impl CardinalityEstimator {
         }
     }
 
+    /// Compute an upper bound on a single column's non-null value domain from its type or min/max
+    /// statistics when available.
+    fn column_domain_upper_bound(relation: &RelationNode, column_index: usize) -> Option<f64> {
+        let schema = relation.plan.schema();
+        let field = schema.fields().get(column_index)?;
+        let data_type = field.data_type();
+        if data_type == &DataType::Boolean {
+            return Some(2.0);
+        }
+
+        // Restrict `Interval::cardinality()` to unit-step discrete types (integers, Date32, and
+        // scale-0 decimals); DataFusion's `Interval::cardinality()` counts IEEE-754 ULPs for
+        // floating-point values, scaled ticks for fractional decimals, and sub-second ticks for
+        // timestamps.
+        let is_unit_discrete = data_type.is_integer()
+            || matches!(
+                data_type,
+                DataType::Date32
+                    | DataType::Decimal32(_, 0)
+                    | DataType::Decimal64(_, 0)
+                    | DataType::Decimal128(_, 0)
+                    | DataType::Decimal256(_, 0)
+            );
+        if !is_unit_discrete {
+            return None;
+        }
+
+        let stats = relation.statistics.column_statistics.get(column_index)?;
+        let (Some(min), Some(max)) = (stats.min_value.get_value(), stats.max_value.get_value())
+        else {
+            return None;
+        };
+        let card = Interval::try_new(min.clone(), max.clone())
+            .ok()
+            .and_then(|interval| interval.cardinality())?;
+        Some((card as f64).max(1.0))
+    }
+
     /// Estimate TDom (Total Domain) for an equivalence set.
     fn estimate_tdom_for_set(&self, set: &mut EquivalenceSet) {
         let mut max_known_distinct: f64 = 0.0;
         let mut min_base_card: f64 = f64::INFINITY;
         let mut has_known_stats = false;
+        let mut all_have_domain_bound = !set.columns.is_empty();
+        let mut max_domain_bound: f64 = 0.0;
 
         for stable_col in &set.columns {
             if let Some(distinct_count) = self.initial_distinct_counts.get(stable_col) {
@@ -219,6 +263,15 @@ impl CardinalityEstimator {
 
             if let Some(relation) = self.graph.get_relation(stable_col.relation_id) {
                 min_base_card = min_base_card.min(relation.base_cardinality);
+                if let Some(bound) =
+                    Self::column_domain_upper_bound(relation, stable_col.column_index)
+                {
+                    max_domain_bound = max_domain_bound.max(bound);
+                } else {
+                    all_have_domain_bound = false;
+                }
+            } else {
+                all_have_domain_bound = false;
             }
         }
 
@@ -238,11 +291,20 @@ impl CardinalityEstimator {
             1.0
         };
 
+        // When every column in the equivalence set has a finite value-range or type domain bound
+        // (e.g. `d_year` in `[1900, 2100]`, `d_week_seq` in `[1, 10436]`, or `Boolean`), use the
+        // superset domain (`max` across participating columns, following Selinger's `max(NDV_L, NDV_R)`)
+        // to prevent inflating low-cardinality bounded columns to full table row counts.
+        if !has_known_stats && all_have_domain_bound && max_domain_bound > 0.0 {
+            tdom = tdom.min(max_domain_bound).max(1.0);
+        }
+
         // Enforce the obvious upper bound when relation cardinalities are available.
         if min_base_card.is_finite() {
             tdom = tdom.min(min_base_card).max(1.0);
         }
 
+        set.has_known_stats = has_known_stats;
         set.set_t_dom_count(tdom);
     }
 
@@ -287,15 +349,78 @@ impl CardinalityEstimator {
             })
             .product::<f64>();
 
-        // Denominator: Find all JoinEdges completely contained in join_set
+        // Denominator: Find all JoinEdges completely contained in join_set.
+        // Process higher-TDom / stats-backed spanning edges first so cycle-closing chords
+        // without distinct-count stats do not divide by an extra full table cardinality.
+        let mut contained_edges = self.get_edges_contained_in_set(join_set);
+        contained_edges.sort_by(|left, right| {
+            self.edge_has_known_distinct_stats(right)
+                .cmp(&self.edge_has_known_distinct_stats(left))
+                .then_with(|| {
+                    self.get_tdom_for_edge(right)
+                        .total_cmp(&self.get_tdom_for_edge(left))
+                })
+        });
+
+        let mut components: Vec<JoinSet> = join_set
+            .iter()
+            .filter_map(|id| JoinSet::new_singleton(id).ok())
+            .collect();
+        let mut used_equiv_sets = BTreeSet::new();
         let mut denominator = 1.0;
-        let contained_edges = self.get_edges_contained_in_set(join_set);
 
         for edge in contained_edges {
-            // For each edge, find TDom of its join keys
-            let tdom = self.get_tdom_for_edge(edge);
-            if tdom > 1.0 {
-                denominator *= tdom;
+            if edge.equi_pairs.is_empty() {
+                continue;
+            }
+            let touches_multiple_components = components
+                .iter()
+                .filter(|comp| !comp.is_disjoint(&edge.join_set))
+                .count()
+                > 1;
+
+            let edge_sets = self.edge_equiv_sets(edge);
+            if touches_multiple_components {
+                let tdom = self.get_tdom_for_edge(edge);
+                if tdom > 1.0 {
+                    denominator *= tdom;
+                }
+                used_equiv_sets.extend(edge_sets);
+
+                let mut merged = JoinSet::new();
+                components.retain(|comp| {
+                    if !comp.is_disjoint(&edge.join_set) {
+                        merged |= *comp;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                components.push(merged);
+            } else {
+                // Cycle-closing edge: ignore equivalence sets already enforced by the spanning
+                // forest, and cap unstats'd residual cycle equalities so triangles without NDV
+                // stats cannot collapse intermediate row counts by an extra table cardinality.
+                let unseen: BTreeSet<usize> =
+                    edge_sets.difference(&used_equiv_sets).copied().collect();
+                if unseen.is_empty() {
+                    continue;
+                }
+                let tdom = self.get_tdom_for_equiv_sets(edge, &unseen);
+                let all_known = unseen.iter().all(|&idx| {
+                    self.equivalence_sets
+                        .get(idx)
+                        .is_some_and(|set| set.has_known_stats)
+                });
+                let effective_tdom = if all_known {
+                    tdom
+                } else {
+                    tdom.min(1.0 / HEURISTIC_FILTER_SELECTIVITY)
+                };
+                if effective_tdom > 1.0 {
+                    denominator *= effective_tdom;
+                }
+                used_equiv_sets.extend(unseen);
             }
         }
 
@@ -309,6 +434,60 @@ impl CardinalityEstimator {
             .iter()
             .filter(|edge| edge.join_set.is_subset(&join_set))
             .collect()
+    }
+
+    fn edge_equiv_sets(&self, edge: &JoinEdge) -> BTreeSet<usize> {
+        let mut used_equiv_sets = BTreeSet::new();
+        for (left_col, right_col) in &edge.equi_pairs {
+            if let Some(idx) = self.column_to_equiv_set.get(left_col) {
+                used_equiv_sets.insert(*idx);
+            }
+            if let Some(idx) = self.column_to_equiv_set.get(right_col) {
+                used_equiv_sets.insert(*idx);
+            }
+        }
+        used_equiv_sets
+    }
+
+    fn edge_has_known_distinct_stats(&self, edge: &JoinEdge) -> bool {
+        let sets = self.edge_equiv_sets(edge);
+        !sets.is_empty()
+            && sets.iter().all(|&idx| {
+                self.equivalence_sets
+                    .get(idx)
+                    .is_some_and(|set| set.has_known_stats)
+            })
+    }
+
+    fn get_tdom_for_equiv_sets(&self, edge: &JoinEdge, used_equiv_sets: &BTreeSet<usize>) -> f64 {
+        let min_base_card = edge
+            .join_set
+            .iter()
+            .map(|id| {
+                self.graph
+                    .get_relation(id)
+                    .map(|r| r.base_cardinality)
+                    .unwrap_or(1.0)
+            })
+            .fold(f64::INFINITY, f64::min)
+            .max(1.0);
+
+        if used_equiv_sets.is_empty() {
+            return min_base_card;
+        }
+
+        let mut tdom_product = 1.0;
+        for &idx in used_equiv_sets {
+            let tdom = self
+                .equivalence_sets
+                .get(idx)
+                .map(|s| s.t_dom_count)
+                .unwrap_or(1.0)
+                .max(1.0);
+            tdom_product *= tdom;
+        }
+
+        tdom_product.min(min_base_card).max(1.0)
     }
 
     /// Get a domain cardinality (TDom) for a join edge.
@@ -328,52 +507,8 @@ impl CardinalityEstimator {
         }
 
         // Gather the referenced equivalence sets in a stable order for floating-point multiplication.
-        let mut used_equiv_sets = BTreeSet::new();
-        for (left_col, right_col) in &edge.equi_pairs {
-            if let Some(idx) = self.column_to_equiv_set.get(left_col) {
-                used_equiv_sets.insert(*idx);
-            }
-            if let Some(idx) = self.column_to_equiv_set.get(right_col) {
-                used_equiv_sets.insert(*idx);
-            }
-        }
-
-        // Base fallback: smallest relation cardinality in the edge.
-        let min_base_card = edge
-            .join_set
-            .iter()
-            .map(|id| {
-                self.graph
-                    .get_relation(id)
-                    .map(|r| r.base_cardinality)
-                    .unwrap_or(1.0)
-            })
-            .fold(f64::INFINITY, f64::min)
-            .max(1.0);
-
-        // Defensive fallback: should not happen when equi_pairs is non-empty, but avoid returning
-        // an overly-large domain that would make the join appear unrealistically selective.
-        if used_equiv_sets.is_empty() {
-            return min_base_card;
-        }
-
-        // Multiply the domains of each distinct equivalence set used by this edge.
-        // This assumes key components are roughly independent; correlated multi-column keys can
-        // make this overestimate selectivity. The cap by `min_base_card` below keeps it bounded.
-        let mut tdom_product = 1.0;
-        for idx in used_equiv_sets {
-            let tdom = self
-                .equivalence_sets
-                .get(idx)
-                .map(|s| s.t_dom_count)
-                .unwrap_or(1.0)
-                .max(1.0);
-            tdom_product *= tdom;
-        }
-
-        // Cap by the smallest relation cardinality to avoid unrealistically tiny selectivity
-        // for multi-key joins (composite-key distinct count cannot exceed row count).
-        tdom_product.min(min_base_card).max(1.0)
+        let used_equiv_sets = self.edge_equiv_sets(edge);
+        self.get_tdom_for_equiv_sets(edge, &used_equiv_sets)
     }
 
     /// Estimate join cardinality for a specific split (used by PlanEnumerator).
@@ -384,30 +519,89 @@ impl CardinalityEstimator {
         connecting_edge_indices: &[usize],
     ) -> f64 {
         let mut selectivity = 1.0;
+        let mut equi_indices: Vec<usize> = Vec::new();
 
         for &index in connecting_edge_indices {
             let edge = &self.graph.edges[index];
-            // Equi-join selectivity (TDom-based).
-            if !edge.equi_pairs.is_empty() {
-                let tdom = self.get_tdom_for_edge(edge);
-                if tdom > 1.0 {
-                    selectivity *= 1.0 / tdom;
-                } else {
-                    // Unknown TDom for equi-joins: use a conservative heuristic (still selective).
-                    selectivity *= HEURISTIC_FILTER_SELECTIVITY;
-                }
-            } else {
+            if edge.equi_pairs.is_empty() {
                 // Theta join (no equi keys): assume *not selective* to avoid underestimating output.
                 selectivity *= HEURISTIC_THETA_JOIN_SELECTIVITY;
+            } else {
+                equi_indices.push(index);
+                // Non-equi residual predicates: do NOT apply an extra aggressive heuristic here.
+                // A fixed 0.1 factor can severely under-estimate output and cause greedy ordering
+                // to pick NLJ-like joins too early (`... filter=... != ...`).
+                if self.has_non_equi_filter(edge) {
+                    selectivity *= 0.8;
+                }
             }
+        }
 
-            // Non-equi residual predicates: do NOT apply an extra aggressive heuristic here.
-            // A fixed 0.1 factor can severely under-estimate output and cause greedy ordering
-            // to pick NLJ-like joins too early (`... filter=... != ...`).
-            if self.has_non_equi_filter(edge) && !edge.equi_pairs.is_empty() {
-                // Keep the original heuristic only when we already have equi-keys, and treat the
-                // residual as a mild additional filter.
-                selectivity *= 0.8;
+        if equi_indices.len() == 1 {
+            let edge = &self.graph.edges[equi_indices[0]];
+            let tdom = self.get_tdom_for_edge(edge);
+            if tdom > 1.0 {
+                selectivity *= 1.0 / tdom;
+            } else {
+                // Unknown TDom for equi-joins: use a conservative heuristic (still selective).
+                selectivity *= HEURISTIC_FILTER_SELECTIVITY;
+            }
+        } else if equi_indices.len() > 1 {
+            // Multiple equi-edges connecting two connected subplans simultaneously means this join
+            // closes one or more cycles (since `GraphBuilder` already merges conjuncts between the
+            // same endpoint pair into a single edge). Apply full `1 / TDom` to the primary spanning
+            // edge, deduplicate shared equivalence sets (transitive equalities), and cap extra
+            // cycle-closing edges that lack distinct-count stats so cyclic triangles do not divide
+            // intermediate cardinality by an extra full table size.
+            equi_indices.sort_by(|&a, &b| {
+                let edge_a = &self.graph.edges[a];
+                let edge_b = &self.graph.edges[b];
+                self.edge_has_known_distinct_stats(edge_b)
+                    .cmp(&self.edge_has_known_distinct_stats(edge_a))
+                    .then_with(|| {
+                        self.get_tdom_for_edge(edge_b)
+                            .total_cmp(&self.get_tdom_for_edge(edge_a))
+                    })
+                    .then_with(|| a.cmp(&b))
+            });
+
+            let mut seen_equiv_sets = BTreeSet::new();
+            for (pos, index) in equi_indices.into_iter().enumerate() {
+                let edge = &self.graph.edges[index];
+                let edge_sets = self.edge_equiv_sets(edge);
+                if pos == 0 {
+                    let tdom = self.get_tdom_for_edge(edge);
+                    if tdom > 1.0 {
+                        selectivity *= 1.0 / tdom;
+                    } else {
+                        selectivity *= HEURISTIC_FILTER_SELECTIVITY;
+                    }
+                    seen_equiv_sets.extend(edge_sets);
+                } else {
+                    let unseen: BTreeSet<usize> =
+                        edge_sets.difference(&seen_equiv_sets).copied().collect();
+                    if unseen.is_empty() {
+                        continue;
+                    }
+                    let tdom = self.get_tdom_for_equiv_sets(edge, &unseen);
+                    let all_known = unseen.iter().all(|&idx| {
+                        self.equivalence_sets
+                            .get(idx)
+                            .is_some_and(|set| set.has_known_stats)
+                    });
+                    let base_sel = if tdom > 1.0 {
+                        1.0 / tdom
+                    } else {
+                        HEURISTIC_FILTER_SELECTIVITY
+                    };
+                    let cycle_sel = if all_known {
+                        base_sel
+                    } else {
+                        base_sel.max(HEURISTIC_FILTER_SELECTIVITY)
+                    };
+                    selectivity *= cycle_sel;
+                    seen_equiv_sets.extend(unseen);
+                }
             }
         }
 
@@ -1076,6 +1270,279 @@ mod tests {
         // Uncapped product would be 100 * 200 = 20000, but composite-key domain cannot exceed
         // the smaller input (R0 has 1000 rows).
         assert!((estimator.get_tdom_for_edge(edges[0]) - 1000.0).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn test_tdom_uses_interval_and_boolean_domain_upper_bounds_when_ndv_absent() -> Result<()> {
+        let mut graph = QueryGraph::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("year", DataType::Int32, false),
+            Field::new("date_sk", DataType::Int32, false),
+            Field::new("flag", DataType::Boolean, false),
+        ]));
+
+        // R0 (`date_dim`-like): 73,049 rows, year in [1900, 2100] (201 values), date_sk in [1, 73049].
+        let mut stats0 = Statistics::new_unknown(&schema);
+        stats0.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int32(Some(1900)));
+        stats0.column_statistics[0].max_value = Precision::Exact(ScalarValue::Int32(Some(2100)));
+        stats0.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int32(Some(1)));
+        stats0.column_statistics[1].max_value = Precision::Exact(ScalarValue::Int32(Some(73_049)));
+        graph.add_relation(RelationNode::new(
+            Arc::new(EmptyExec::new(schema.clone())),
+            0,
+            73_049.0,
+            73_049.0,
+            stats0,
+        ));
+
+        // R1 (`web_sales`-like): 720M rows, year in [1998, 2002] (5 values), date_sk in [10001, 11827] (1,827 values).
+        let mut stats1 = Statistics::new_unknown(&schema);
+        stats1.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int32(Some(1998)));
+        stats1.column_statistics[0].max_value = Precision::Exact(ScalarValue::Int32(Some(2002)));
+        stats1.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int32(Some(10_001)));
+        stats1.column_statistics[1].max_value = Precision::Exact(ScalarValue::Int32(Some(11_827)));
+        graph.add_relation(RelationNode::new(
+            Arc::new(EmptyExec::new(schema.clone())),
+            1,
+            720_000_000.0,
+            720_000_000.0,
+            stats1,
+        ));
+
+        for col_idx in 0..3 {
+            let eq = Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("c", col_idx)),
+                Operator::Eq,
+                Arc::new(Column::new("c", col_idx)),
+            )) as Arc<dyn PhysicalExpr>;
+            graph.add_edge(JoinEdge::new(
+                JoinSet::new_singleton(0)?,
+                JoinSet::new_singleton(1)?,
+                eq,
+                JoinType::Inner,
+                vec![(
+                    StableColumn {
+                        relation_id: 0,
+                        column_index: col_idx,
+                        name: format!("R0.C{col_idx}"),
+                    },
+                    StableColumn {
+                        relation_id: 1,
+                        column_index: col_idx,
+                        name: format!("R1.C{col_idx}"),
+                    },
+                )],
+            ))?;
+        }
+
+        let estimator = CardinalityEstimator::new(graph);
+        // `year`: superset domain max(201, 5) = 201 (not inflated to 73,049).
+        assert!((estimator.get_tdom_for_edge(&estimator.graph.edges[0]) - 201.0).abs() < 1e-9);
+        // `date_sk`: superset domain max(73_049, 1_827) = 73_049 (preserves full dimension domain).
+        assert!((estimator.get_tdom_for_edge(&estimator.graph.edges[1]) - 73_049.0).abs() < 1e-9);
+        // `flag` (`Boolean`): bounded by 2.
+        assert!((estimator.get_tdom_for_edge(&estimator.graph.edges[2]) - 2.0).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cyclic_triangle_without_ndv_stats_does_not_collapse_cardinality() -> Result<()> {
+        // Model TPC-DS Q85's `{wr, cd1, cd2}` triangle without NDV stats:
+        // - R0 (`wr`): 216,000,000 rows
+        // - R1 (`cd1`): init 384,160, base 1,920,800
+        // - R2 (`cd2`): init 1,920,800, base 1,920,800
+        let mut graph = QueryGraph::new();
+        let wr_schema = Arc::new(Schema::new(vec![
+            Field::new("cd1_sk", DataType::Int32, true),
+            Field::new("cd2_sk", DataType::Int32, true),
+        ]));
+        let cd_schema = Arc::new(Schema::new(vec![
+            Field::new("cd_sk", DataType::Int32, false),
+            Field::new("ms", DataType::Utf8View, true),
+            Field::new("es", DataType::Utf8View, true),
+        ]));
+
+        graph.add_relation(RelationNode::new(
+            Arc::new(EmptyExec::new(wr_schema.clone())),
+            0,
+            216_000_000.0,
+            216_000_000.0,
+            Statistics::new_unknown(&wr_schema),
+        ));
+        graph.add_relation(RelationNode::new(
+            Arc::new(EmptyExec::new(cd_schema.clone())),
+            1,
+            384_160.0,
+            1_920_800.0,
+            Statistics::new_unknown(&cd_schema),
+        ));
+        graph.add_relation(RelationNode::new(
+            Arc::new(EmptyExec::new(cd_schema.clone())),
+            2,
+            1_920_800.0,
+            1_920_800.0,
+            Statistics::new_unknown(&cd_schema),
+        ));
+
+        let dummy_eq = || -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("a", 0)),
+                Operator::Eq,
+                Arc::new(Column::new("b", 0)),
+            ))
+        };
+
+        // Edge 0: wr.cd1_sk = cd1.cd_sk
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            dummy_eq(),
+            JoinType::Inner,
+            vec![(
+                StableColumn {
+                    relation_id: 0,
+                    column_index: 0,
+                    name: "R0.C0".into(),
+                },
+                StableColumn {
+                    relation_id: 1,
+                    column_index: 0,
+                    name: "R1.C0".into(),
+                },
+            )],
+        ))?;
+        // Edge 1: wr.cd2_sk = cd2.cd_sk
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(2)?,
+            dummy_eq(),
+            JoinType::Inner,
+            vec![(
+                StableColumn {
+                    relation_id: 0,
+                    column_index: 1,
+                    name: "R0.C1".into(),
+                },
+                StableColumn {
+                    relation_id: 2,
+                    column_index: 0,
+                    name: "R2.C0".into(),
+                },
+            )],
+        ))?;
+        // Edge 2: cd1.(ms, es) = cd2.(ms, es)
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(1)?,
+            JoinSet::new_singleton(2)?,
+            Arc::new(BinaryExpr::new(dummy_eq(), Operator::And, dummy_eq())),
+            JoinType::Inner,
+            vec![
+                (
+                    StableColumn {
+                        relation_id: 1,
+                        column_index: 1,
+                        name: "R1.C1".into(),
+                    },
+                    StableColumn {
+                        relation_id: 2,
+                        column_index: 1,
+                        name: "R2.C1".into(),
+                    },
+                ),
+                (
+                    StableColumn {
+                        relation_id: 1,
+                        column_index: 2,
+                        name: "R1.C2".into(),
+                    },
+                    StableColumn {
+                        relation_id: 2,
+                        column_index: 2,
+                        name: "R2.C2".into(),
+                    },
+                ),
+            ],
+        ))?;
+
+        let mut estimator = CardinalityEstimator::new(graph);
+        let all = JoinSet::from_iter([0, 1, 2])?;
+        let set_card = estimator.estimate_cardinality(all)?;
+
+        // Order A: (wr ⋈ cd1) ⋈ cd2
+        let wr_cd1 = estimator.estimate_join_cardinality(216_000_000.0, 384_160.0, &[0]);
+        let via_wr_cd1 = estimator.estimate_join_cardinality(wr_cd1, 1_920_800.0, &[1, 2]);
+
+        // Order B: (cd1 ⋈ cd2) ⋈ wr
+        let cd1_cd2 = estimator.estimate_join_cardinality(384_160.0, 1_920_800.0, &[2]);
+        let via_cd1_cd2 = estimator.estimate_join_cardinality(cd1_cd2, 216_000_000.0, &[0, 1]);
+
+        // Must NOT collapse to 22.5 rows; should be 4,320,000 across all paths.
+        assert!((set_card - 4_320_000.0).abs() < 1e-3, "set_card={set_card}");
+        assert!(
+            (via_wr_cd1 - 4_320_000.0).abs() < 1e-3,
+            "via_wr_cd1={via_wr_cd1}"
+        );
+        assert!(
+            (via_cd1_cd2 - 4_320_000.0).abs() < 1e-3,
+            "via_cd1_cd2={via_cd1_cd2}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_transitive_cycle_edges_on_same_equiv_set_do_not_double_count() -> Result<()> {
+        let mut graph = QueryGraph::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        for id in 0..3 {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.column_statistics[0].distinct_count = Precision::Exact(100);
+            graph.add_relation(RelationNode::new(
+                Arc::new(EmptyExec::new(schema.clone())),
+                id,
+                1_000.0,
+                1_000.0,
+                stats,
+            ));
+        }
+        let dummy_eq = || -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 0)),
+                Operator::Eq,
+                Arc::new(Column::new("k", 0)),
+            ))
+        };
+        for (l, r) in [(0, 1), (1, 2), (0, 2)] {
+            graph.add_edge(JoinEdge::new(
+                JoinSet::new_singleton(l)?,
+                JoinSet::new_singleton(r)?,
+                dummy_eq(),
+                JoinType::Inner,
+                vec![(
+                    StableColumn {
+                        relation_id: l,
+                        column_index: 0,
+                        name: format!("R{l}.C0"),
+                    },
+                    StableColumn {
+                        relation_id: r,
+                        column_index: 0,
+                        name: format!("R{r}.C0"),
+                    },
+                )],
+            ))?;
+        }
+
+        let mut estimator = CardinalityEstimator::new(graph);
+        let r01 = estimator.estimate_join_cardinality(1_000.0, 1_000.0, &[0]);
+        assert!((r01 - 10_000.0).abs() < 1e-6);
+
+        // Joining {0, 1} with {2} via both (1=2) and (0=2) should divide by 100 once (-> 100,000),
+        // not twice (-> 1,000).
+        let r012 = estimator.estimate_join_cardinality(r01, 1_000.0, &[1, 2]);
+        let set_012 = estimator.estimate_cardinality(JoinSet::from_iter([0, 1, 2])?)?;
+        assert!((r012 - 100_000.0).abs() < 1e-6, "r012={r012}");
+        assert!((set_012 - 100_000.0).abs() < 1e-6, "set_012={set_012}");
         Ok(())
     }
 }
