@@ -109,6 +109,16 @@ impl StoreContext {
                             })?;
                         return Ok(ObjectPath::from_absolute_path(path)?);
                     }
+                    // Local filesystems treat repeated separators as one. Preserve literal
+                    // percent escapes and let ObjectPath validate the remaining segments.
+                    if url.scheme() == "file" && path.contains("//") {
+                        let path = path
+                            .split('/')
+                            .filter(|segment| !segment.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        return Ok(ObjectPath::parse(path)?);
+                    }
                     return Ok(ObjectPath::parse(path)?);
                 }
             }
