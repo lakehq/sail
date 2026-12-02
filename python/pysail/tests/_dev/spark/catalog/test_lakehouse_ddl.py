@@ -299,3 +299,36 @@ def test_iceberg_create_table_distinguishes_dotted_column_from_nested_struct_fie
     finally:
         for name in ("iceberg_dot", "iceberg_nested"):
             spark.sql(f"DROP TABLE IF EXISTS default.{name}")
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_ignore_mode_skips_missing_layout_columns_only_when_target_exists(spark, tmp_path, fmt):
+    existing_dir = tmp_path / f"existing_{fmt}"
+    new_bad_dir = tmp_path / f"new_bad_{fmt}"
+    new_case_dir = tmp_path / f"new_case_{fmt}"
+    tbl_dir = tmp_path / f"existing_tbl_{fmt}"
+    try:
+        df1 = spark.createDataFrame([(1, "a")], schema="id INT, s STRING")
+        df1.write.format(fmt).mode("overwrite").save(str(existing_dir))
+        df1.write.format(fmt).mode("overwrite").option("path", str(tbl_dir)).saveAsTable(f"default.ign_{fmt}")
+
+        df2 = spark.createDataFrame([(2, "b")], schema="id INT, s STRING")
+        df2.write.format(fmt).mode("ignore").partitionBy("missing").save(str(existing_dir))
+        df2.write.format(fmt).mode("ignore").sortBy("missing").save(str(existing_dir))
+        df2.write.format(fmt).mode("ignore").partitionBy("missing").saveAsTable(f"default.ign_{fmt}")
+        assert [tuple(r) for r in spark.read.format(fmt).load(str(existing_dir)).select("id", "s").collect()] == [
+            (1, "a")
+        ]
+
+        with pytest.raises(Exception, match=r"(?i)partition|missing"):
+            df2.write.format(fmt).mode("ignore").partitionBy("missing").save(str(new_bad_dir))
+
+        df2.write.format(fmt).mode("ignore").partitionBy("ID").save(str(new_case_dir))
+        if fmt == "parquet":
+            assert (new_case_dir / "id=2").is_dir()
+        assert [
+            tuple(r)
+            for r in spark.read.format(fmt).load(str(new_case_dir)).selectExpr("CAST(id AS INT) AS id", "s").collect()
+        ] == [(2, "b")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS default.ign_{fmt}")

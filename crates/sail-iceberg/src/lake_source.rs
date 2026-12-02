@@ -861,16 +861,6 @@ pub(crate) async fn plan_iceberg_write(
         }
     }
 
-    let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
-    let physical_sort = sort_order.map(|req| {
-        req.into_iter()
-            .map(|r| datafusion::physical_expr::PhysicalSortExpr {
-                expr: r.expr,
-                options: r.options.unwrap_or_default(),
-            })
-            .collect::<Vec<_>>()
-    });
-
     let table_url = IcebergLakeSource::parse_table_url(vec![path]).await?;
 
     let store = ctx
@@ -924,6 +914,16 @@ pub(crate) async fn plan_iceberg_write(
         }
         _ => {}
     }
+
+    let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
+    let physical_sort = sort_order.map(|req| {
+        req.into_iter()
+            .map(|r| datafusion::physical_expr::PhysicalSortExpr {
+                expr: r.expr,
+                options: r.options.unwrap_or_default(),
+            })
+            .collect::<Vec<_>>()
+    });
 
     let table = if let Some(metadata_path) = &metadata_path {
         Some(

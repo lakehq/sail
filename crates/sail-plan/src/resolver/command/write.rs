@@ -41,7 +41,8 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
 
 use super::catalog::table::{
-    UnresolvedPartitionField, layout_names_match, layout_parts_match, normalize_partition_transform,
+    LayoutColumnLookup, UnresolvedPartitionField, layout_names_match, layout_parts_match,
+    normalize_partition_transform,
 };
 use super::delta::parse_delta_generation_expr;
 use crate::error::{PlanError, PlanResult};
@@ -353,13 +354,18 @@ impl PlanResolver<'_> {
                     .iter()
                     .map(|f| (f.name().as_str(), f.data_type()))
                     .collect::<Vec<_>>();
+                let writer_lookup = if matches!(mode, WriteMode::IgnoreIfExists) {
+                    LayoutColumnLookup::BestEffort(&writer_fields)
+                } else {
+                    LayoutColumnLookup::Strict(&writer_fields)
+                };
                 sink_info.partition_by =
-                    self.resolve_partition_fields(partition_by, Some(&writer_fields))?;
+                    self.resolve_partition_fields(partition_by, writer_lookup)?;
                 sink_info.bucket_by = self
-                    .resolve_catalog_table_bucket_by(bucket_by, Some(&writer_fields))?
+                    .resolve_catalog_table_bucket_by(bucket_by, writer_lookup)?
                     .map(Into::into);
                 sink_info.sort_order = self
-                    .resolve_catalog_table_sort(sort_by, Some(&writer_fields))?
+                    .resolve_catalog_table_sort(sort_by, writer_lookup)?
                     .into_iter()
                     .map(|s| {
                         let asc = s.ascending;
@@ -435,13 +441,13 @@ impl PlanResolver<'_> {
                         | WriteMode::TruncatePartitions
                 );
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
-                    sink_info.partition_by =
-                        self.resolve_partition_fields(partition_by.clone(), None)?;
+                    sink_info.partition_by = self
+                        .resolve_partition_fields(partition_by.clone(), LayoutColumnLookup::None)?;
                     sink_info.bucket_by = self
-                        .resolve_catalog_table_bucket_by(bucket_by, None)?
+                        .resolve_catalog_table_bucket_by(bucket_by, LayoutColumnLookup::None)?
                         .map(Into::into);
                     sink_info.sort_order = self
-                        .resolve_catalog_table_sort(sort_by, None)?
+                        .resolve_catalog_table_sort(sort_by, LayoutColumnLookup::None)?
                         .into_iter()
                         .map(|s| {
                             let asc = s.ascending;
@@ -550,8 +556,10 @@ impl PlanResolver<'_> {
                             .iter()
                             .map(|f| (f.name().as_str(), f.data_type()))
                             .collect::<Vec<_>>();
-                        sink_info.partition_by =
-                            self.resolve_partition_fields(partition_by, Some(&writer_fields))?;
+                        sink_info.partition_by = self.resolve_partition_fields(
+                            partition_by,
+                            LayoutColumnLookup::Strict(&writer_fields),
+                        )?;
                     }
                     sink_info.sort_order = info.sort_by.iter().cloned().map(|x| x.into()).collect();
                     sink_info.bucket_by = info.bucket_by.clone().map(|x| x.into());
@@ -569,6 +577,11 @@ impl PlanResolver<'_> {
                         },
                     );
                 } else {
+                    // Return early if the target exists and the mode says to skip
+                    if matches!(mode, WriteMode::IgnoreIfExists) && info.is_some() {
+                        return Ok(LogicalPlanBuilder::empty(false).build()?);
+                    }
+
                     let create_fields = input
                         .schema()
                         .inner()
@@ -576,16 +589,12 @@ impl PlanResolver<'_> {
                         .iter()
                         .map(|f| (f.name().as_str(), f.data_type()))
                         .collect::<Vec<_>>();
+                    let create_lookup = LayoutColumnLookup::Strict(&create_fields);
                     let partition_by =
-                        self.resolve_partition_fields(partition_by, Some(&create_fields))?;
-                    let sort_by = self.resolve_catalog_table_sort(sort_by, Some(&create_fields))?;
+                        self.resolve_partition_fields(partition_by, create_lookup)?;
+                    let sort_by = self.resolve_catalog_table_sort(sort_by, create_lookup)?;
                     let bucket_by =
-                        self.resolve_catalog_table_bucket_by(bucket_by, Some(&create_fields))?;
-
-                    // Return early if the target exists and the mode says to skip
-                    if matches!(mode, WriteMode::IgnoreIfExists) && info.is_some() {
-                        return Ok(LogicalPlanBuilder::empty(false).build()?);
-                    }
+                        self.resolve_catalog_table_bucket_by(bucket_by, create_lookup)?;
 
                     sink_info.partition_by = partition_by.clone();
                     sink_info.sort_order = sort_by
