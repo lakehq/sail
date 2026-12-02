@@ -266,3 +266,111 @@ def test_rest_partition_evolution(spark, reference_catalog):
         assert str(loaded.spec().fields[0].transform) == "truncate[2]"
     finally:
         spark.sql("DROP NAMESPACE rest_partitions CASCADE")
+
+
+def test_rest_create_table_layout_resolution_and_dynamic_overwrite(spark, reference_catalog):
+    from pyspark.sql.functions import col
+
+    ns = "rest_create_layout"
+    key_case = "spark.sql.caseSensitive"
+    key_overwrite = "spark.sql.sources.partitionOverwriteMode"
+    prev_case = spark.conf.get(key_case)
+    spark.sql(f"CREATE NAMESPACE {ns}")
+    try:
+        spark.conf.set(key_case, "false")
+        spark.sql(f"CREATE TABLE {ns}.p_case (id INT, s STRING) USING iceberg PARTITIONED BY (ID)")
+        loaded = reference_catalog.load_table(f"{ns}.p_case")
+        id_field = loaded.schema().find_field("id").field_id
+        assert [(f.source_id, f.name, str(f.transform)) for f in loaded.spec().fields] == [(id_field, "id", "identity")]
+        spark.sql(f"INSERT INTO {ns}.p_case VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        spark.conf.set(key_overwrite, "dynamic")
+        try:
+            spark.sql(f"INSERT OVERWRITE {ns}.p_case VALUES (1, 'new')")
+        finally:
+            spark.conf.unset(key_overwrite)
+        assert [tuple(r) for r in spark.table(f"{ns}.p_case").orderBy("id").collect()] == [
+            (1, "new"),
+            (2, "b"),
+            (3, "c"),
+        ]
+
+        spark.sql(f"CREATE TABLE {ns}.p_bucket (id INT, s STRING) USING iceberg PARTITIONED BY (bucket(4, ID))")
+        loaded = reference_catalog.load_table(f"{ns}.p_bucket")
+        assert [(f.source_id, str(f.transform)) for f in loaded.spec().fields] == [
+            (loaded.schema().find_field("id").field_id, "bucket[4]")
+        ]
+
+        spark.sql(
+            f"CREATE TABLE {ns}.p_cluster_sort (id INT, s STRING) USING iceberg "
+            "CLUSTERED BY (ID) SORTED BY (S DESC) INTO 4 BUCKETS"
+        )
+        loaded = reference_catalog.load_table(f"{ns}.p_cluster_sort")
+        assert [(f.source_id, str(f.transform)) for f in loaded.spec().fields] == [
+            (loaded.schema().find_field("id").field_id, "bucket[4]")
+        ]
+        assert [(f.source_id, str(f.transform), f.direction.value) for f in loaded.sort_order().fields] == [
+            (loaded.schema().find_field("s").field_id, "identity", "desc")
+        ]
+
+        frame = spark.sql("SELECT 1 AS id, 'a' AS s")
+        spark.sql(f"CREATE TABLE {ns}.ctas_case USING iceberg PARTITIONED BY (ID) AS SELECT 1 AS id, 'a' AS s")
+        frame.writeTo(f"{ns}.v2_case").using("iceberg").partitionedBy(col("ID")).create()
+        frame.write.format("iceberg").partitionBy("ID").saveAsTable(f"{ns}.v1_case")
+        for created in ("ctas_case", "v2_case", "v1_case"):
+            loaded = reference_catalog.load_table(f"{ns}.{created}")
+            assert [f.source_id for f in loaded.spec().fields] == [loaded.schema().find_field("id").field_id]
+
+        for idx, clause in enumerate(
+            [
+                "PARTITIONED BY (nope)",
+                "PARTITIONED BY (id, nope)",
+                "CLUSTERED BY (nope) INTO 4 BUCKETS",
+                "CLUSTERED BY (id) SORTED BY (nope) INTO 4 BUCKETS",
+                "PARTITIONED BY (id, ID)",
+                "PARTITIONED BY (bucket(4, id), bucket(4, ID))",
+                "CLUSTERED BY (id, ID) INTO 4 BUCKETS",
+                "CLUSTERED BY (id) SORTED BY (s ASC, S DESC) INTO 4 BUCKETS",
+            ]
+        ):
+            bad = f"{ns}.bad_{idx}"
+            with pytest.raises(Exception, match=r"(?i)not found|duplicate"):
+                spark.sql(f"CREATE TABLE {bad} (id INT, s STRING) USING iceberg {clause}")
+            assert not reference_catalog.table_exists(bad)
+
+        with pytest.raises(Exception, match=r"(?i)ambiguous"):
+            spark.sql(f"CREATE TABLE {ns}.ambig (id INT, ID INT) USING iceberg PARTITIONED BY (id)")
+        assert not reference_catalog.table_exists(f"{ns}.ambig")
+
+        with pytest.raises(Exception, match=r"(?i)not found"):
+            spark.sql(f"CREATE TABLE IF NOT EXISTS {ns}.p_case (id INT, s STRING) USING iceberg PARTITIONED BY (nope)")
+
+        spark.conf.set(key_case, "true")
+        for idx, sql in enumerate(
+            [
+                f"CREATE TABLE {ns}.cs_bad_{0} (id INT, s STRING) USING iceberg PARTITIONED BY (ID)",
+                f"CREATE TABLE {ns}.cs_bad_{1} (id INT, s STRING) USING iceberg CLUSTERED BY (ID) INTO 4 BUCKETS",
+                f"CREATE TABLE {ns}.cs_bad_{2} (id INT, s STRING) USING iceberg CLUSTERED BY (id) SORTED BY (S) INTO 4 BUCKETS",
+                f"CREATE TABLE {ns}.cs_bad_{3} USING iceberg PARTITIONED BY (ID) AS SELECT 1 AS id, 'a' AS s",
+            ]
+        ):
+            with pytest.raises(Exception, match=r"(?i)not found"):
+                spark.sql(sql)
+            assert not reference_catalog.table_exists(f"{ns}.cs_bad_{idx}")
+        spark.sql(f"CREATE TABLE {ns}.cs_exact (id INT, ID INT) USING iceberg PARTITIONED BY (ID)")
+        loaded = reference_catalog.load_table(f"{ns}.cs_exact")
+        assert [f.source_id for f in loaded.spec().fields] == [loaded.schema().find_field("ID").field_id]
+    finally:
+        spark.conf.set(key_case, prev_case)
+        spark.sql(f"DROP NAMESPACE {ns} CASCADE")
+
+
+@pytest.mark.parametrize("props", ["", "TBLPROPERTIES ('format-version'='1')", "TBLPROPERTIES ('format-version'='2')"])
+def test_rest_create_table_rejects_default_below_v3(spark, reference_catalog, props):
+    ns = "rest_default_v2"
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}")
+    try:
+        with pytest.raises(Exception, match="Iceberg column defaults require format-version=3"):
+            spark.sql(f"CREATE TABLE {ns}.bad_default (id INT, c INT DEFAULT 5) USING iceberg {props}")
+        assert not reference_catalog.table_exists(f"{ns}.bad_default")
+    finally:
+        spark.sql(f"DROP NAMESPACE IF EXISTS {ns} CASCADE")

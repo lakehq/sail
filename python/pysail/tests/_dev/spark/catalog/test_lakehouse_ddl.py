@@ -199,3 +199,51 @@ def test_iceberg_temporal_defaults(spark, tmp_path, data_type, expression, expec
         assert [tuple(r) for r in spark.table(table).orderBy("id").collect()] == [(1, expected), (2, expected)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_create_table_layout_column_validation_and_case_sensitivity(spark, tmp_path, fmt):
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    spark.conf.set("spark.sql.warehouse.dir", str(tmp_path / "warehouse"))
+    try:
+        spark.conf.set(key, "false")
+        ok_dir = tmp_path / f"ok_{fmt}"
+        ok_loc = escape_sql_string_literal(str(ok_dir))
+        spark.sql(
+            f"CREATE TABLE default.ok_{fmt} (s STRING, id INT) USING {fmt} PARTITIONED BY (ID) LOCATION '{ok_loc}'"
+        )
+        spark.sql(f"INSERT INTO default.ok_{fmt} VALUES ('a', 1)")
+        assert [tuple(r) for r in spark.sql(f"SELECT id, s FROM default.ok_{fmt}").collect()] == [(1, "a")]
+        if fmt == "parquet":
+            assert (ok_dir / "id=1").is_dir()
+
+        for clause in ["PARTITIONED BY (nope)", "PARTITIONED BY (id, ID)"]:
+            bad_loc = escape_sql_string_literal(str(tmp_path / f"bad_{fmt}"))
+            with pytest.raises(Exception, match=r"(?i)not found|duplicate"):
+                spark.sql(
+                    f"CREATE TABLE default.bad_{fmt} (id INT, s STRING) USING {fmt} {clause} LOCATION '{bad_loc}'"
+                )
+
+        with pytest.raises(Exception, match=r"(?i)not found"):
+            spark.sql(
+                f"CREATE TABLE IF NOT EXISTS default.ok_{fmt} (id INT, s STRING) USING {fmt} PARTITIONED BY (nope)"
+            )
+
+        if fmt == "parquet":
+            frame = spark.createDataFrame([(1, "a")], schema="id INT, s STRING")
+            with pytest.raises(Exception, match=r"(?i)duplicate"):
+                frame.write.format("parquet").bucketBy(4, "id", "ID").saveAsTable("default.dup_bucket")
+            with pytest.raises(Exception, match=r"(?i)duplicate"):
+                frame.write.format("parquet").bucketBy(4, "id").sortBy("s", "S").saveAsTable("default.dup_sort")
+
+        spark.conf.set(key, "true")
+        cs_loc = escape_sql_string_literal(str(tmp_path / f"cs_{fmt}"))
+        with pytest.raises(Exception, match=r"(?i)not found"):
+            spark.sql(
+                f"CREATE TABLE default.cs_{fmt} (id INT, s STRING) USING {fmt} PARTITIONED BY (ID) LOCATION '{cs_loc}'"
+            )
+    finally:
+        spark.conf.set(key, previous)
+        for name in (f"ok_{fmt}", f"bad_{fmt}", f"cs_{fmt}", "dup_bucket", "dup_sort"):
+            spark.sql(f"DROP TABLE IF EXISTS default.{name}")
