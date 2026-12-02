@@ -188,8 +188,14 @@ impl PlanResolver<'_> {
         let lookup = match manager.find_temporary_view(reference).await? {
             Some(view) => Arc::new((view, None)),
             None => {
-                let table = manager.resolve_fully_qualified_object_name(reference)?;
-                Self::lookup_catalog_object(manager, table, state).await?
+                if let Some(lookup) =
+                    state.get_written_lookup(&WrittenLookupKey::new(reference, true))
+                {
+                    lookup
+                } else {
+                    let table = manager.resolve_fully_qualified_object_name(reference)?;
+                    Self::lookup_catalog_object(manager, table, state).await?
+                }
             }
         };
         state.insert_written_lookup(key, Arc::clone(&lookup));
@@ -232,6 +238,12 @@ impl PlanResolver<'_> {
         if let Some(lookup) = state.get_written_lookup(&key)
             && lookup.1.is_some()
         {
+            return Ok(lookup);
+        }
+        if let Some(lookup) = state.get_written_lookup(&WrittenLookupKey::new(reference, false))
+            && lookup.1.is_some()
+        {
+            state.insert_written_lookup(key, Arc::clone(&lookup));
             return Ok(lookup);
         }
         let table = manager.resolve_fully_qualified_object_name(reference)?;
@@ -366,18 +378,20 @@ impl PlanResolver<'_> {
                     let is_global = reads.is_global();
                     let lake_source = data_source_registry.get_lake_source_if_supported(format)?;
                     let is_pinned_version = has_temporal
-                        || has_time_travel_option(&options)
-                        || lake_source.is_some_and(|x| x.selects_table_version(&options));
+                        || match lake_source {
+                            Some(source) => source.selects_table_version(&options),
+                            None => has_time_travel_option(&options),
+                        };
                     if is_pinned_version {
                         None
                     } else {
-                        let fqn = match &status.catalog {
-                            Some(catalog) => std::iter::once(catalog.clone())
-                                .chain(status.database.iter().cloned())
-                                .chain(std::iter::once(status.name.clone()))
-                                .collect(),
-                            None => match resolved {
-                                Some(resolved) => resolved.execution.catalog_table.clone(),
+                        let fqn = match resolved {
+                            Some(resolved) => resolved.execution.catalog_table.clone(),
+                            None => match &status.catalog {
+                                Some(catalog) => std::iter::once(catalog.clone())
+                                    .chain(status.database.iter().cloned())
+                                    .chain(std::iter::once(status.name.clone()))
+                                    .collect(),
                                 None => manager
                                     .resolve_fully_qualified_object_name(&catalog_reference)?,
                             },
@@ -513,7 +527,7 @@ impl PlanResolver<'_> {
             },
             options: options.to_vec(),
             temporal_options: temporal_options.to_vec(),
-            read_case_sensitive: (!is_lake_source).then_some(read_case_sensitive),
+            read_case_sensitive,
             session_catalog: session_catalog.map(arc_id),
         });
         if let Some(sources) = source_key
@@ -965,10 +979,9 @@ impl PlanResolver<'_> {
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let lake_source = registry.get_lake_source_if_supported(&format)?;
         let is_lake = lake_source.is_some();
-        let record_lake_origin = is_lake
-            && state.view_definition_mut().is_some()
-            && !has_time_travel_option(&options)
-            && !lake_source.is_some_and(|x| x.selects_table_version(&options));
+        let record_lake_origin = lake_source.as_ref().is_some_and(|source| {
+            state.view_definition_mut().is_some() && !source.selects_table_version(&options)
+        });
         let origin = LakePathOrigin {
             format,
             schema,
@@ -997,15 +1010,12 @@ impl PlanResolver<'_> {
         is_lake: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<Arc<dyn TableSource>> {
-        let source_key = is_lake.then(|| {
-            let mut options = origin.options.clone();
-            options.sort();
-            LakePathSourceKey {
-                format: origin.format.to_ascii_lowercase(),
-                paths: origin.paths.clone(),
-                options,
-                schema: origin.schema.clone(),
-            }
+        let source_key = is_lake.then(|| LakePathSourceKey {
+            format: origin.format.to_ascii_lowercase(),
+            paths: origin.paths.clone(),
+            options: origin.options.clone(),
+            schema: origin.schema.clone(),
+            read_case_sensitive: origin.read_case_sensitive,
         });
         if let Some(source) = source_key
             .as_ref()

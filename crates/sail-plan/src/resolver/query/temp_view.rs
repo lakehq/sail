@@ -18,25 +18,24 @@ use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::datasource::source_as_provider;
 use datafusion_common::tree_node::Transformed;
 use datafusion_common::{Column, TableReference};
-use datafusion_expr::expr::Cast;
 use datafusion_expr::{
     Expr, LogicalPlan, Projection, ScalarUDF, SubqueryAlias, TableScan, TableScanBuilder,
-    TableSource, Union, lit,
+    TableSource, Union,
 };
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
 use sail_catalog::utils::quote_name_if_needed;
-use sail_common::spec::{
-    SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY, SPARK_METADATA_JSON_KEY,
-};
+use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_common_datafusion::catalog::{TableKind, TableStatus};
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakerelation::LakeRelationResolution;
 use sail_common_datafusion::rename::table_provider::RenameTableProvider;
 use sail_common_datafusion::variant::VARIANT_METADATA_MARKER_KEY;
-use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_function::scalar::r#struct::struct_rename::{
+    StructRename, is_compatible_string_or_binary_storage,
+};
 
 use super::read::{CatalogTableRead, not_format_table_error, rename_source};
 use crate::error::{PlanError, PlanResult};
@@ -123,12 +122,16 @@ impl std::fmt::Debug for CatalogTableOrigin {
 
 /// Returns whether read options specify format-agnostic time travel.
 pub(super) fn has_time_travel_option(options: &[(String, String)]) -> bool {
-    options.iter().any(|(key, _)| {
-        key.eq_ignore_ascii_case("versionAsOf")
-            || key.eq_ignore_ascii_case("version_as_of")
-            || key.eq_ignore_ascii_case("timestampAsOf")
-            || key.eq_ignore_ascii_case("timestamp_as_of")
-    })
+    let mut version = false;
+    let mut timestamp = false;
+    for (key, value) in options {
+        match key.to_ascii_lowercase().as_str() {
+            "versionasof" | "version_as_of" => version = !value.trim().is_empty(),
+            "timestampasof" | "timestamp_as_of" => timestamp = !value.trim().is_empty(),
+            _ => {}
+        }
+    }
+    version || timestamp
 }
 
 /// Placeholder `TableSource` stored in a temporary view's `LogicalPlan` in place of a live
@@ -236,7 +239,7 @@ impl ViewTableReference {
         let scan_schema = scan_output_schema
             .ok_or_else(|| PlanError::internal("no table sources for temporary view"))?;
         // Fast path: the scan already produces the exact stored columns in order with matching
-        // names, types, nullability, and client-visible Spark metadata.
+        // names, types, nullability, and field metadata.
         let exact_match = self.columns.len() == scan_positions.len()
             && self
                 .columns
@@ -253,8 +256,7 @@ impl ViewTableReference {
                     stored.name() == current.name()
                         && stored.data_type() == current.data_type()
                         && stored.is_nullable() == current.is_nullable()
-                        && stored.metadata().get(SPARK_METADATA_JSON_KEY)
-                            == current.metadata().get(SPARK_METADATA_JSON_KEY)
+                        && stored.metadata() == current.metadata()
                 });
         if exact_match {
             return Ok(base);
@@ -273,26 +275,13 @@ impl ViewTableReference {
                 let stored = self.schema.field(idx);
                 let current = scan_schema.field(scan_idx);
                 let col_expr = Expr::Column(Column::new(qualifier.clone(), current.name().clone()));
-                let metadata_differs = stored.metadata().get(SPARK_METADATA_JSON_KEY)
-                    != current.metadata().get(SPARK_METADATA_JSON_KEY);
-                if !needs_cast && stored.data_type() == current.data_type() {
-                    if metadata_differs {
-                        Ok(replace_view_column_metadata(
-                            col_expr,
-                            stored,
-                            qualifier.clone(),
-                        ))
-                    } else {
-                        Ok(col_expr.alias_qualified(qualifier.clone(), stored.name()))
-                    }
-                } else {
-                    Ok(cast_view_column(col_expr, current.data_type(), stored)
-                        .alias_qualified_with_metadata(
-                            qualifier.clone(),
-                            stored.name(),
-                            Some(stored.metadata().into()),
-                        ))
-                }
+                Ok(adapt_view_column(
+                    col_expr,
+                    current,
+                    stored,
+                    needs_cast,
+                    qualifier.clone(),
+                ))
             })
             .collect::<PlanResult<Vec<_>>>()?;
         Ok(LogicalPlan::Projection(Projection::try_new(
@@ -302,174 +291,29 @@ impl ViewTableReference {
     }
 }
 
-/// Replaces top-level field metadata on a column whose data type already matches `stored`.
+/// Adapts a reloaded column to `stored`'s exact name, data type, and field metadata.
 ///
-/// Uses an explicit-field `Expr::Cast` (which is zero-copy when `from == to` and replaces
-/// target metadata verbatim—including clearing absent keys—across optimizer passes), falling
-/// back to [`StructRename`] for structs with duplicate field names where DataFusion's
-/// name-based struct cast validator would reject identical types.
-fn replace_view_column_metadata(
+/// [`StructRename`] resets top-level metadata to `{}` (so `alias_qualified_with_metadata`
+/// replaces metadata verbatim instead of extending `current.metadata()`), passes matching
+/// types through in O(1), rewrites nested container fields positionally, and normalizes
+/// compatible string/binary leaf storage.
+fn adapt_view_column(
     expr: Expr,
+    current: &Field,
     stored: &Field,
+    needs_cast: bool,
     qualifier: Option<TableReference>,
 ) -> Expr {
-    let to = stored.data_type();
-    if &unique_struct_field_names(to) != to {
-        return ScalarUDF::new_from_impl(StructRename::new(to.clone()))
-            .call(vec![expr])
-            .alias_qualified_with_metadata(
-                qualifier,
-                stored.name(),
-                Some(stored.metadata().into()),
-            );
+    if !needs_cast
+        && stored.data_type() == current.data_type()
+        && stored.metadata() == current.metadata()
+    {
+        return expr.alias_qualified(qualifier, stored.name());
     }
-    let cast_field_name = if stored.name().is_empty() {
-        "__sail_view_cast"
-    } else {
-        stored.name()
-    };
-    Expr::Cast(Cast::new_from_field(
-        Box::new(expr),
-        Arc::new(
-            Field::new(cast_field_name, to.clone(), stored.is_nullable())
-                .with_metadata(stored.metadata().clone()),
-        ),
-    ))
-    .alias_qualified(qualifier, stored.name())
-}
-
-/// Casts/renames a reloaded column to `stored`, using [`StructRename`] when nested
-/// struct/list/map field names or metadata changed (since DataFusion's `Expr::Cast`
-/// matches struct fields by exact case).
-fn cast_view_column(expr: Expr, from: &DataType, stored: &Field) -> Expr {
-    let to = stored.data_type();
-    if from == to {
-        return expr;
-    }
-    let renamed_direct = build_view_rename_target_type(from, to);
-    if &renamed_direct == to {
-        return ScalarUDF::new_from_impl(StructRename::new(to.clone())).call(vec![expr]);
-    }
-    let target = unique_struct_field_names(to);
-    let renamed_type = if &target == to {
-        renamed_direct
-    } else {
-        build_view_rename_target_type(from, &target)
-    };
-    let prepare_for_cast = &target != to && renamed_type != target;
-    let renamed = if &renamed_type != from || prepare_for_cast {
-        let arguments = if prepare_for_cast {
-            vec![expr, lit(true)]
-        } else {
-            vec![expr]
-        };
-        ScalarUDF::new_from_impl(StructRename::new(renamed_type.clone())).call(arguments)
-    } else {
-        expr
-    };
-    let converted = if renamed_type == target {
-        renamed
-    } else {
-        // Avoid DataFusion's `is_type_only` cast shortcut (triggered when the target field has
-        // an empty name, is nullable, and has empty metadata), which would propagate source
-        // metadata instead of replacing it with `stored.metadata()`.
-        let cast_field_name = if stored.name().is_empty() {
-            "__sail_view_cast"
-        } else {
-            stored.name()
-        };
-        Expr::Cast(Cast::new_from_field(
-            Box::new(renamed),
-            Arc::new(
-                Field::new(cast_field_name, target.clone(), stored.is_nullable())
-                    .with_metadata(stored.metadata().clone()),
-            ),
-        ))
-    };
-    if &target != to {
-        ScalarUDF::new_from_impl(StructRename::new(to.clone())).call(vec![converted])
-    } else {
-        converted
-    }
-}
-
-fn unique_struct_field_names(data_type: &DataType) -> DataType {
-    let nested = |field: &Arc<Field>| {
-        Arc::new(
-            field
-                .as_ref()
-                .clone()
-                .with_data_type(unique_struct_field_names(field.data_type())),
-        )
-    };
-    match data_type {
-        DataType::Struct(fields) => {
-            let mut names = HashSet::new();
-            let duplicate = fields.iter().any(|field| !names.insert(field.name()));
-            DataType::Struct(
-                fields
-                    .iter()
-                    .enumerate()
-                    .map(|(index, field)| {
-                        let field = nested(field);
-                        if duplicate {
-                            Arc::new(
-                                field
-                                    .as_ref()
-                                    .clone()
-                                    .with_name(format!("__sail_view_cast_{index}")),
-                            )
-                        } else {
-                            field
-                        }
-                    })
-                    .collect(),
-            )
-        }
-        DataType::List(field) => DataType::List(nested(field)),
-        DataType::LargeList(field) => DataType::LargeList(nested(field)),
-        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(nested(field), *size),
-        DataType::Map(field, sorted) => DataType::Map(nested(field), *sorted),
-        _ => data_type.clone(),
-    }
-}
-
-/// Builds a target type for [`StructRename`] with `to`'s nested field names/metadata
-/// and `from`'s leaf data types.
-fn build_view_rename_target_type(from: &DataType, to: &DataType) -> DataType {
-    let rename_field = |src: &Field, tgt: &Field| {
-        Arc::new(
-            Field::new(
-                tgt.name(),
-                build_view_rename_target_type(src.data_type(), tgt.data_type()),
-                tgt.is_nullable(),
-            )
-            .with_metadata(tgt.metadata().clone()),
-        )
-    };
-    match (from, to) {
-        (DataType::Struct(src_fields), DataType::Struct(tgt_fields))
-            if src_fields.len() == tgt_fields.len() =>
-        {
-            let fields: Fields = src_fields
-                .iter()
-                .zip(tgt_fields.iter())
-                .map(|(src, tgt)| rename_field(src, tgt))
-                .collect();
-            DataType::Struct(fields)
-        }
-        (DataType::List(src), DataType::List(tgt)) => DataType::List(rename_field(src, tgt)),
-        (DataType::LargeList(src), DataType::LargeList(tgt)) => {
-            DataType::LargeList(rename_field(src, tgt))
-        }
-        (DataType::FixedSizeList(src, sa), DataType::FixedSizeList(tgt, sb)) if sa == sb => {
-            DataType::FixedSizeList(rename_field(src, tgt), *sa)
-        }
-        (DataType::Map(src, sa), DataType::Map(tgt, sb)) if sa == sb => {
-            DataType::Map(rename_field(src, tgt), *sa)
-        }
-        _ => from.clone(),
-    }
+    let metadata = (!stored.metadata().is_empty()).then(|| stored.metadata().into());
+    ScalarUDF::new_from_impl(StructRename::new(stored.data_type().clone()))
+        .call(vec![expr])
+        .alias_qualified_with_metadata(qualifier, stored.name(), metadata)
 }
 
 fn transform_view_plan_up(
@@ -824,7 +668,6 @@ fn validate_table_schema(
                         current_field,
                         case_sensitive,
                         false,
-                        true,
                         &mut path,
                         &mut changes,
                     )
@@ -874,7 +717,6 @@ fn validate_field(
     current: &Field,
     case_sensitive: bool,
     is_nested: bool,
-    allow_struct_rename: bool,
     path: &mut Vec<String>,
     changes: &mut Vec<String>,
 ) -> bool {
@@ -892,14 +734,10 @@ fn validate_field(
         stored.data_type(),
         current.data_type(),
         case_sensitive,
-        allow_struct_rename,
         path,
         changes,
     );
-    needs_cast
-        || (is_nested
-            && stored.metadata().get(SPARK_METADATA_JSON_KEY)
-                != current.metadata().get(SPARK_METADATA_JSON_KEY))
+    needs_cast || (is_nested && stored.metadata() != current.metadata())
 }
 
 fn validate_logical_metadata(
@@ -918,24 +756,10 @@ fn validate_logical_metadata(
     }
 }
 
-fn is_compatible_string_storage(a: &DataType, b: &DataType) -> bool {
-    matches!(
-        (a, b),
-        (
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        ) | (
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-        )
-    )
-}
-
 fn validate_data_type(
     stored: &DataType,
     current: &DataType,
     case_sensitive: bool,
-    allow_struct_rename: bool,
     path: &mut Vec<String>,
     changes: &mut Vec<String>,
 ) -> bool {
@@ -943,7 +767,7 @@ fn validate_data_type(
         return false;
     }
     match (stored, current) {
-        (a, b) if is_compatible_string_storage(a, b) => true,
+        (a, b) if is_compatible_string_or_binary_storage(a, b) => true,
         (DataType::Struct(a), DataType::Struct(b)) => {
             let matches = match_fields(a, b, case_sensitive);
             let mut claimed = vec![false; b.len()];
@@ -960,26 +784,10 @@ fn validate_data_type(
                             ));
                         }
                         if field.name() != b[j].name() {
-                            if allow_struct_rename {
-                                needs_cast = true;
-                            } else {
-                                changes.push(format!(
-                                    "{} field name has changed from {} to {}",
-                                    quote_names(path.as_slice()),
-                                    field.name(),
-                                    b[j].name()
-                                ));
-                            }
+                            needs_cast = true;
                         }
-                        needs_cast |= validate_field(
-                            field,
-                            &b[j],
-                            case_sensitive,
-                            true,
-                            allow_struct_rename,
-                            path,
-                            changes,
-                        );
+                        needs_cast |=
+                            validate_field(field, &b[j], case_sensitive, true, path, changes);
                     }
                     FieldMatch::Missing => {
                         changes.push(format!("{} has been removed", quote_names(path.as_slice())));
@@ -1009,29 +817,13 @@ fn validate_data_type(
             needs_cast
         }
         (DataType::List(a), DataType::List(b))
-        | (DataType::LargeList(a), DataType::LargeList(b)) => validate_container_child(
-            a,
-            b,
-            "element",
-            case_sensitive,
-            allow_struct_rename,
-            path,
-            changes,
-        ),
-        (DataType::ListView(a), DataType::ListView(b))
+        | (DataType::LargeList(a), DataType::LargeList(b))
+        | (DataType::ListView(a), DataType::ListView(b))
         | (DataType::LargeListView(a), DataType::LargeListView(b)) => {
-            validate_container_child(a, b, "element", case_sensitive, false, path, changes)
+            validate_container_child(a, b, "element", case_sensitive, path, changes)
         }
         (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) if sa == sb => {
-            validate_container_child(
-                a,
-                b,
-                "element",
-                case_sensitive,
-                allow_struct_rename,
-                path,
-                changes,
-            )
+            validate_container_child(a, b, "element", case_sensitive, path, changes)
         }
         (DataType::Map(a, sa), DataType::Map(b, sb)) if sa == sb => {
             path.push("entries".to_string());
@@ -1043,35 +835,19 @@ fn validate_data_type(
             }
             validate_logical_metadata(a, b, path, changes);
             path.pop();
-            let mut needs_cast = a.name() != b.name()
-                || a.metadata().get(SPARK_METADATA_JSON_KEY)
-                    != b.metadata().get(SPARK_METADATA_JSON_KEY);
+            let mut needs_cast = a.name() != b.name() || a.metadata() != b.metadata();
             match (a.data_type(), b.data_type()) {
                 (DataType::Struct(af), DataType::Struct(bf)) if af.len() == 2 && bf.len() == 2 => {
                     if af[0].name() != bf[0].name() || af[1].name() != bf[1].name() {
                         needs_cast = true;
                     }
                     path.push("key".to_string());
-                    needs_cast |= validate_field(
-                        &af[0],
-                        &bf[0],
-                        case_sensitive,
-                        true,
-                        allow_struct_rename,
-                        path,
-                        changes,
-                    );
+                    needs_cast |=
+                        validate_field(&af[0], &bf[0], case_sensitive, true, path, changes);
                     path.pop();
                     path.push("value".to_string());
-                    needs_cast |= validate_field(
-                        &af[1],
-                        &bf[1],
-                        case_sensitive,
-                        true,
-                        allow_struct_rename,
-                        path,
-                        changes,
-                    );
+                    needs_cast |=
+                        validate_field(&af[1], &bf[1], case_sensitive, true, path, changes);
                     path.pop();
                 }
                 _ => {
@@ -1083,8 +859,10 @@ fn validate_data_type(
             }
             needs_cast
         }
-        (DataType::Dictionary(ka, va), DataType::Dictionary(kb, vb)) if ka == kb => {
-            validate_data_type(va, vb, case_sensitive, false, path, changes)
+        (DataType::Dictionary(ka, va), DataType::Dictionary(kb, vb))
+            if ka == kb && ka.is_integer() =>
+        {
+            validate_data_type(va, vb, case_sensitive, path, changes)
         }
         (DataType::RunEndEncoded(ra, va), DataType::RunEndEncoded(rb, vb)) if ra == rb => {
             let before_changes = changes.len();
@@ -1097,10 +875,9 @@ fn validate_data_type(
                 ));
             }
             path.push("values".to_string());
-            let _ = validate_field(va, vb, case_sensitive, true, false, path, changes);
+            let _ = validate_field(va, vb, case_sensitive, true, path, changes);
             path.pop();
-            // `stored != current` was checked above; Arrow cannot cast RunEndEncoded, so any
-            // remaining difference (including nested non-Spark metadata) must be rejected here.
+            // `stored != current` was checked above; nested RunEndEncoded changes are not adapted.
             if changes.len() == before_changes {
                 changes.push(format!(
                     "{} type has changed from {stored} to {current}",
@@ -1121,12 +898,11 @@ fn validate_data_type(
                     ));
                 } else {
                     path.push(fa.name().clone());
-                    let _ = validate_field(fa, fb, case_sensitive, true, false, path, changes);
+                    let _ = validate_field(fa, fb, case_sensitive, true, path, changes);
                     path.pop();
                 }
             }
-            // `stored != current` was checked above; Arrow cannot cast Union, so any
-            // remaining difference (including nested non-Spark metadata) must be rejected here.
+            // `stored != current` was checked above; nested Union changes are not adapted.
             if changes.len() == before_changes {
                 changes.push(format!(
                     "{} type has changed from {stored} to {current}",
@@ -1150,21 +926,12 @@ fn validate_container_child(
     current: &Field,
     label: &str,
     case_sensitive: bool,
-    allow_struct_rename: bool,
     path: &mut Vec<String>,
     changes: &mut Vec<String>,
 ) -> bool {
     path.push(label.to_string());
     let mut needs_cast = stored.name() != current.name();
-    needs_cast |= validate_field(
-        stored,
-        current,
-        case_sensitive,
-        true,
-        allow_struct_rename,
-        path,
-        changes,
-    );
+    needs_cast |= validate_field(stored, current, case_sensitive, true, path, changes);
     path.pop();
     needs_cast
 }
@@ -1177,71 +944,83 @@ enum FieldMatch {
 }
 
 fn match_fields(stored: &Fields, current: &Fields, case_sensitive: bool) -> Vec<FieldMatch> {
-    let mut stored_exact_counts: HashMap<&str, usize> = HashMap::with_capacity(stored.len());
-    for field in stored {
-        *stored_exact_counts
-            .entry(field.name().as_str())
-            .or_default() += 1;
-    }
-    let mut exact: HashMap<&str, VecDeque<usize>> = HashMap::with_capacity(current.len());
-    for (i, field) in current.iter().enumerate() {
-        exact.entry(field.name().as_str()).or_default().push_back(i);
-    }
-    let mut claimed = vec![false; current.len()];
-    let mut matches: Vec<FieldMatch> = stored
-        .iter()
-        .map(|field| {
-            let name = field.name().as_str();
-            let stored_count = stored_exact_counts[name];
-            match exact.get_mut(name) {
-                Some(positions) if positions.len() > stored_count => {
-                    FieldMatch::Several(positions.iter().copied().collect())
-                }
-                Some(positions) => match positions.pop_front() {
-                    Some(i) => {
-                        claimed[i] = true;
-                        FieldMatch::Found(i)
-                    }
-                    None => FieldMatch::Missing,
-                },
-                None => FieldMatch::Missing,
-            }
-        })
-        .collect();
     if case_sensitive {
-        return matches;
+        let mut stored_exact_counts: HashMap<&str, usize> = HashMap::with_capacity(stored.len());
+        for field in stored {
+            *stored_exact_counts
+                .entry(field.name().as_str())
+                .or_default() += 1;
+        }
+        let mut exact: HashMap<&str, VecDeque<usize>> = HashMap::with_capacity(current.len());
+        for (i, field) in current.iter().enumerate() {
+            exact.entry(field.name().as_str()).or_default().push_back(i);
+        }
+        return stored
+            .iter()
+            .map(|field| {
+                let name = field.name().as_str();
+                let stored_count = stored_exact_counts[name];
+                match exact.get_mut(name) {
+                    Some(positions) if positions.len() > stored_count => {
+                        FieldMatch::Several(positions.iter().copied().collect())
+                    }
+                    Some(positions) => match positions.pop_front() {
+                        Some(i) => FieldMatch::Found(i),
+                        None => FieldMatch::Missing,
+                    },
+                    None => FieldMatch::Missing,
+                }
+            })
+            .collect();
     }
-    let mut unmatched: HashMap<String, Vec<usize>> = HashMap::new();
+
+    let mut stored_groups: HashMap<String, Vec<usize>> = HashMap::with_capacity(stored.len());
     for (i, field) in stored.iter().enumerate() {
-        if matches[i] == FieldMatch::Missing {
-            unmatched
-                .entry(field.name().to_lowercase())
-                .or_default()
-                .push(i);
-        }
+        stored_groups
+            .entry(field.name().to_lowercase())
+            .or_default()
+            .push(i);
     }
-    if unmatched.is_empty() {
-        return matches;
-    }
-    let mut unclaimed: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut current_groups: HashMap<String, Vec<usize>> = HashMap::with_capacity(current.len());
     for (i, field) in current.iter().enumerate() {
-        if !claimed[i] {
-            unclaimed
-                .entry(field.name().to_lowercase())
-                .or_default()
-                .push(i);
-        }
+        current_groups
+            .entry(field.name().to_lowercase())
+            .or_default()
+            .push(i);
     }
-    for (name, fields) in unmatched {
-        let candidates = unclaimed.remove(&name).unwrap_or_default();
-        if candidates.len() > fields.len() {
-            for i in fields {
-                matches[i] = FieldMatch::Several(candidates.clone());
+    let mut matches = Vec::with_capacity(stored.len());
+    matches.resize_with(stored.len(), || FieldMatch::Missing);
+    for (lower_name, stored_indices) in stored_groups {
+        let Some(current_indices) = current_groups.remove(&lower_name) else {
+            continue;
+        };
+        if current_indices.len() > stored_indices.len() {
+            for s_idx in stored_indices {
+                matches[s_idx] = FieldMatch::Several(current_indices.clone());
             }
-        } else {
-            for (i, candidate) in fields.into_iter().zip(candidates) {
-                matches[i] = FieldMatch::Found(candidate);
+            continue;
+        }
+        let mut claimed = vec![false; current_indices.len()];
+        let mut remaining_stored = Vec::new();
+        for s_idx in stored_indices {
+            let s_name = stored[s_idx].name();
+            if let Some(pos) = current_indices
+                .iter()
+                .enumerate()
+                .position(|(k, &c_idx)| !claimed[k] && current[c_idx].name() == s_name)
+            {
+                claimed[pos] = true;
+                matches[s_idx] = FieldMatch::Found(current_indices[pos]);
+            } else {
+                remaining_stored.push(s_idx);
             }
+        }
+        let remaining_current = current_indices
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, c_idx)| (!claimed[k]).then_some(c_idx));
+        for (s_idx, c_idx) in remaining_stored.into_iter().zip(remaining_current) {
+            matches[s_idx] = FieldMatch::Found(c_idx);
         }
     }
     matches
@@ -1258,6 +1037,7 @@ fn quote_names<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
 #[cfg(test)]
 mod tests {
     use arrow_schema::{IntervalUnit, TimeUnit, UnionFields, UnionMode};
+    use sail_common::spec::SPARK_METADATA_JSON_KEY;
 
     use super::*;
 
@@ -1944,8 +1724,78 @@ mod tests {
     }
 
     #[test]
-    fn struct_case_rename_allowed_in_supported_containers_and_rejected_in_list_view()
-    -> PlanResult<()> {
+    fn match_fields_reports_case_insensitive_ambiguity_with_exact_match() {
+        let stored = Fields::from(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]);
+        let current = Fields::from(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+        ]);
+        assert_eq!(
+            match_fields(&stored, &current, false),
+            vec![FieldMatch::Found(0), FieldMatch::Several(vec![1, 2])]
+        );
+        assert_eq!(
+            match_fields(&stored, &current, true),
+            vec![FieldMatch::Found(0), FieldMatch::Found(1)]
+        );
+
+        let stored_single = Fields::from(vec![Field::new("a", DataType::Int32, true)]);
+        let current_rev = Fields::from(vec![
+            Field::new("A", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]);
+        assert_eq!(
+            match_fields(&stored_single, &current_rev, false),
+            vec![FieldMatch::Several(vec![0, 1])]
+        );
+
+        let stored_both = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+        ]);
+        assert_eq!(
+            match_fields(&stored_both, &current_rev, false),
+            vec![FieldMatch::Found(1), FieldMatch::Found(0)]
+        );
+        let current_three = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]);
+        assert_eq!(
+            match_fields(&stored_both, &current_three, false),
+            vec![
+                FieldMatch::Several(vec![0, 1, 2]),
+                FieldMatch::Several(vec![0, 1, 2]),
+            ]
+        );
+
+        let res = validate_table_schema(
+            &Schema::new(stored),
+            &Schema::new(current),
+            false,
+            &dummy_view(),
+            &dummy_origin(),
+        );
+        assert!(
+            matches!(
+                res,
+                Err(ref err)
+                    if err
+                        .to_string()
+                        .contains("[INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION]")
+                        && err.to_string().contains("matches more than one field")
+            ),
+            "unexpected result: {res:?}"
+        );
+    }
+
+    #[test]
+    fn struct_case_rename_allowed_in_all_adaptable_containers() -> PlanResult<()> {
         let s_lower = DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, false)]));
         let s_upper = DataType::Struct(Fields::from(vec![Field::new("X", DataType::Int32, false)]));
         for (a, b) in [
@@ -1953,6 +1803,22 @@ mod tests {
             (
                 DataType::List(Arc::new(Field::new("element", s_lower.clone(), true))),
                 DataType::List(Arc::new(Field::new("element", s_upper.clone(), true))),
+            ),
+            (
+                DataType::LargeList(Arc::new(Field::new("element", s_lower.clone(), true))),
+                DataType::LargeList(Arc::new(Field::new("element", s_upper.clone(), true))),
+            ),
+            (
+                DataType::FixedSizeList(Arc::new(Field::new("element", s_lower.clone(), true)), 2),
+                DataType::FixedSizeList(Arc::new(Field::new("element", s_upper.clone(), true)), 2),
+            ),
+            (
+                DataType::ListView(Arc::new(Field::new("element", s_lower.clone(), true))),
+                DataType::ListView(Arc::new(Field::new("element", s_upper.clone(), true))),
+            ),
+            (
+                DataType::LargeListView(Arc::new(Field::new("element", s_lower.clone(), true))),
+                DataType::LargeListView(Arc::new(Field::new("element", s_upper.clone(), true))),
             ),
             (
                 map_type(
@@ -1976,6 +1842,10 @@ mod tests {
                     false,
                 ),
             ),
+            (
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(s_lower.clone())),
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(s_upper.clone())),
+            ),
         ] {
             let stored = Schema::new(vec![Field::new("c", a, false)]);
             let current = Schema::new(vec![Field::new("c", b, false)]);
@@ -1983,22 +1853,6 @@ mod tests {
                 validate_table_schema(&stored, &current, false, &dummy_view(), &dummy_origin())?;
             assert_eq!(matched, vec![(0, true)]);
         }
-
-        // ListView<Struct<x>> -> ListView<Struct<X>> cannot be renamed by StructRename or arrow_cast.
-        let lv_lower = Schema::new(vec![Field::new(
-            "c",
-            DataType::ListView(Arc::new(Field::new("element", s_lower, true))),
-            true,
-        )]);
-        let lv_upper = Schema::new(vec![Field::new(
-            "c",
-            DataType::ListView(Arc::new(Field::new("element", s_upper, true))),
-            true,
-        )]);
-        assert!(
-            validate_table_schema(&lv_lower, &lv_upper, false, &dummy_view(), &dummy_origin())
-                .is_err()
-        );
         Ok(())
     }
 
@@ -2050,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn cast_view_column_with_empty_name_replaces_metadata() -> PlanResult<()> {
+    fn adapt_view_column_with_empty_name_replaces_metadata() -> PlanResult<()> {
         use datafusion_common::DFSchema;
         use datafusion_expr::ExprSchemable;
 
@@ -2059,89 +1913,297 @@ mod tests {
             SPARK_METADATA_JSON_KEY.to_string(),
             r#"{"comment":"leaked"}"#.to_string(),
         );
-        let df_schema = DFSchema::try_from(Schema::new(vec![
-            Field::new("c", DataType::Utf8View, true).with_metadata(source_meta),
-        ]))?;
+        source_meta.insert("custom".to_string(), "v2".to_string());
+        let current = Field::new("c", DataType::Utf8View, true).with_metadata(source_meta);
+        let df_schema = DFSchema::try_from(Schema::new(vec![current.clone()]))?;
         let stored = Field::new("", DataType::Utf8, true);
-        let expr = cast_view_column(
+        let expr = adapt_view_column(
             Expr::Column(Column::new_unqualified("c")),
-            &DataType::Utf8View,
+            &current,
             &stored,
+            true,
+            None,
         );
         let (_, out_field) = expr.to_field(&df_schema)?;
+        assert_eq!(out_field.name(), "");
         assert_eq!(out_field.data_type(), &DataType::Utf8);
         assert!(out_field.metadata().is_empty());
         Ok(())
     }
 
     #[tokio::test]
-    async fn replace_view_column_metadata_survives_optimizer_and_execution() -> PlanResult<()> {
-        use datafusion::datasource::empty::EmptyTable;
-        use datafusion::datasource::{TableProvider, provider_as_source};
+    async fn adapt_view_column_metadata_and_containers_execute_end_to_end() -> PlanResult<()> {
+        use datafusion::arrow::array::{
+            Array, ArrayRef, AsArray, DictionaryArray, Int32Array, LargeListViewArray, ListArray,
+            ListViewArray, MapArray, RecordBatch, RunArray, StringArray, StringViewArray,
+            StructArray, UnionArray,
+        };
+        use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+        use datafusion::arrow::datatypes::Int32Type;
+        use datafusion::datasource::{MemTable, TableProvider, provider_as_source};
         use datafusion::optimizer::Optimizer;
         use datafusion::physical_plan::collect;
         use datafusion::prelude::SessionContext;
 
-        let updated_meta =
-            arrow_schema::Metadata::new().with(SPARK_METADATA_JSON_KEY, r#"{"comment":"updated"}"#);
+        let updated_meta = arrow_schema::Metadata::new()
+            .with(SPARK_METADATA_JSON_KEY, r#"{"comment":"updated"}"#)
+            .with("custom", "v2");
         let original_meta = arrow_schema::Metadata::new()
-            .with(SPARK_METADATA_JSON_KEY, r#"{"comment":"original"}"#);
+            .with(SPARK_METADATA_JSON_KEY, r#"{"comment":"original"}"#)
+            .with("custom", "v1");
 
-        let union_dt = union_type(
+        let union_fields = UnionFields::try_new(
             vec![0, 1],
             vec![
                 Field::new("a", DataType::Int32, true),
                 Field::new("b", DataType::Utf8, true),
             ],
-            UnionMode::Sparse,
         )?;
-        let ree_dt = DataType::RunEndEncoded(
-            Arc::new(Field::new("run_ends", DataType::Int32, false)),
-            Arc::new(Field::new("values", DataType::Int32, true)),
-        );
+        let union_dt = DataType::Union(union_fields.clone(), UnionMode::Sparse);
+        let union_arr: ArrayRef = Arc::new(UnionArray::try_new(
+            union_fields,
+            ScalarBuffer::from(vec![0i8]),
+            None,
+            vec![
+                Arc::new(Int32Array::from(vec![Some(42)])) as ArrayRef,
+                Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+            ],
+        )?);
+
+        let ree_arr: ArrayRef = Arc::new(RunArray::try_new(
+            &Int32Array::from(vec![1]),
+            &Int32Array::from(vec![7]),
+        )?);
+        let ree_dt = ree_arr.data_type().clone();
+
         let empty_struct_dt = DataType::Struct(Fields::empty());
-        let dup_struct_dt = DataType::Struct(Fields::from(vec![
-            Field::new("a", DataType::Int32, true),
-            Field::new("a", DataType::Binary, true),
+        let empty_struct_arr: ArrayRef = Arc::new(StructArray::try_new_with_length(
+            Fields::empty(),
+            vec![],
+            None,
+            1,
+        )?);
+
+        // Duplicate-field struct with Utf8View -> Utf8 inside ListView, LargeListView, Dictionary.
+        let dup_cur_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("a", DataType::Utf8View, true),
+        ]);
+        let dup_stored_dt = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("a", DataType::Utf8, true),
         ]));
+        let dup_cur_arr: ArrayRef = Arc::new(StructArray::try_new(
+            dup_cur_fields,
+            vec![
+                Arc::new(Int32Array::from(vec![202])),
+                Arc::new(StringViewArray::from(vec![Some("world")])),
+            ],
+            None,
+        )?);
+        let lv_cur_arr: ArrayRef = Arc::new(ListViewArray::try_new(
+            Arc::new(Field::new("item", dup_cur_arr.data_type().clone(), true)),
+            ScalarBuffer::from(vec![0i32]),
+            ScalarBuffer::from(vec![1i32]),
+            Arc::clone(&dup_cur_arr),
+            None,
+        )?);
+        let llv_cur_arr: ArrayRef = Arc::new(LargeListViewArray::try_new(
+            Arc::new(Field::new("item", dup_cur_arr.data_type().clone(), true)),
+            ScalarBuffer::from(vec![0i64]),
+            ScalarBuffer::from(vec![1i64]),
+            Arc::clone(&dup_cur_arr),
+            None,
+        )?);
+        let dict_cur_arr: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0]),
+            Arc::clone(&dup_cur_arr),
+        )?);
+
+        // Sorted Map<Struct<K: Utf8View>, Int32> -> Sorted Map<Struct<k: Utf8>, Int32>
+        // and Map<Struct<ks: List<Utf8View>>, Int32> -> Map<Struct<ks: List<Utf8>>, Int32>.
+        let map_key_cur: ArrayRef = Arc::new(StructArray::try_new(
+            Fields::from(vec![Field::new("K", DataType::Utf8View, false)]),
+            vec![Arc::new(StringViewArray::from(vec!["k1"]))],
+            None,
+        )?);
+        let map_entries_cur = StructArray::try_new(
+            Fields::from(vec![
+                Field::new("key", map_key_cur.data_type().clone(), false),
+                Field::new("value", DataType::Int32, true),
+            ]),
+            vec![map_key_cur, Arc::new(Int32Array::from(vec![99]))],
+            None,
+        )?;
+        let sorted_map_cur_arr: ArrayRef = Arc::new(MapArray::try_new(
+            Arc::new(Field::new(
+                "entries",
+                map_entries_cur.data_type().clone(),
+                false,
+            )),
+            OffsetBuffer::from_lengths([1]),
+            map_entries_cur,
+            None,
+            true,
+        )?);
+        let list_key_cur: ArrayRef = Arc::new(StructArray::try_new(
+            Fields::from(vec![Field::new(
+                "ks",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8View, true))),
+                true,
+            )]),
+            vec![Arc::new(ListArray::try_new(
+                Arc::new(Field::new("item", DataType::Utf8View, true)),
+                OffsetBuffer::from_lengths([1]),
+                Arc::new(StringViewArray::from(vec!["elem"])),
+                None,
+            )?)],
+            None,
+        )?);
+        let list_map_entries = StructArray::try_new(
+            Fields::from(vec![
+                Field::new("key", list_key_cur.data_type().clone(), false),
+                Field::new("value", DataType::Int32, true),
+            ]),
+            vec![list_key_cur, Arc::new(Int32Array::from(vec![55]))],
+            None,
+        )?;
+        let list_map_cur_arr: ArrayRef = Arc::new(MapArray::try_new(
+            Arc::new(Field::new(
+                "entries",
+                list_map_entries.data_type().clone(),
+                false,
+            )),
+            OffsetBuffer::from_lengths([1]),
+            list_map_entries,
+            None,
+            false,
+        )?);
 
         let current_schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, true).with_metadata(updated_meta.clone()),
             Field::new("u", union_dt.clone(), true).with_metadata(updated_meta.clone()),
             Field::new("r", ree_dt.clone(), true),
             Field::new("e", empty_struct_dt.clone(), true).with_metadata(updated_meta.clone()),
-            Field::new("d_clear", dup_struct_dt.clone(), true).with_metadata(updated_meta.clone()),
-            Field::new("d_keep", dup_struct_dt.clone(), true),
-            Field::new("", DataType::Int32, true).with_metadata(updated_meta),
+            Field::new("", DataType::Utf8View, true).with_metadata(updated_meta.clone()),
+            Field::new("lv", lv_cur_arr.data_type().clone(), true)
+                .with_metadata(updated_meta.clone()),
+            Field::new("llv", llv_cur_arr.data_type().clone(), true),
+            Field::new("dict", dict_cur_arr.data_type().clone(), true),
+            Field::new("smap", sorted_map_cur_arr.data_type().clone(), true),
+            Field::new("lmap", list_map_cur_arr.data_type().clone(), true),
         ]));
-        let stored_fields = [
+        let stored_schema = Schema::new(vec![
             Field::new("id", DataType::Int32, true),
             Field::new("u", union_dt, true),
             Field::new("r", ree_dt, true).with_metadata(original_meta.clone()),
             Field::new("e", empty_struct_dt, true),
-            Field::new("d_clear", dup_struct_dt.clone(), true),
-            Field::new("d_keep", dup_struct_dt, true).with_metadata(original_meta.clone()),
-            Field::new("", DataType::Int32, true),
-        ];
+            Field::new("", DataType::Utf8, true),
+            Field::new(
+                "lv",
+                DataType::ListView(Arc::new(Field::new("element", dup_stored_dt.clone(), true))),
+                true,
+            )
+            .with_metadata(original_meta.clone()),
+            Field::new(
+                "llv",
+                DataType::LargeListView(Arc::new(Field::new(
+                    "element",
+                    dup_stored_dt.clone(),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new(
+                "dict",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(dup_stored_dt)),
+                true,
+            ),
+            Field::new(
+                "smap",
+                map_type(
+                    "entries",
+                    false,
+                    "key",
+                    DataType::Struct(Fields::from(vec![Field::new("k", DataType::Utf8, false)])),
+                    "value",
+                    DataType::Int32,
+                    true,
+                    true,
+                ),
+                true,
+            ),
+            Field::new(
+                "lmap",
+                map_type(
+                    "entries",
+                    false,
+                    "key",
+                    DataType::Struct(Fields::from(vec![Field::new(
+                        "ks",
+                        DataType::List(Arc::new(Field::new("element", DataType::Utf8, true))),
+                        true,
+                    )])),
+                    "value",
+                    DataType::Int32,
+                    true,
+                    false,
+                ),
+                true,
+            ),
+        ]);
+
+        let matched = validate_table_schema(
+            &stored_schema,
+            &current_schema,
+            false,
+            &dummy_view(),
+            &dummy_origin(),
+        )?;
+        assert_eq!(matched.len(), stored_schema.fields().len());
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&current_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                union_arr,
+                ree_arr,
+                empty_struct_arr,
+                Arc::new(StringViewArray::from(vec!["blank"])),
+                lv_cur_arr,
+                llv_cur_arr,
+                dict_cur_arr,
+                sorted_map_cur_arr,
+                list_map_cur_arr,
+            ],
+        )?;
 
         let table = TableReference::bare("t");
-        let inner: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(Arc::clone(&current_schema)));
+        let inner: Arc<dyn TableProvider> = Arc::new(MemTable::try_new(
+            Arc::clone(&current_schema),
+            vec![vec![batch]],
+        )?);
         let source = provider_as_source(inner);
         let scan = LogicalPlan::TableScan(TableScanBuilder::new(table.clone(), source).build()?);
-        let exprs: Vec<Expr> = stored_fields
+        let exprs: Vec<Expr> = stored_schema
+            .fields()
             .iter()
-            .zip(current_schema.fields().iter())
-            .map(|(stored, current)| {
-                replace_view_column_metadata(
+            .enumerate()
+            .map(|(idx, stored)| {
+                let (pos, needs_cast) = matched[idx];
+                let current = current_schema.field(pos);
+                adapt_view_column(
                     Expr::Column(Column::new(Some(table.clone()), current.name().clone())),
+                    current,
                     stored,
+                    needs_cast,
                     Some(table.clone()),
                 )
             })
             .collect();
         let view_proj = LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(scan))?);
-        // Wrap in an outer Projection (like `SELECT * FROM view`) so OptimizeProjections merges.
-        let outer_exprs: Vec<Expr> = stored_fields
+        let outer_exprs: Vec<Expr> = stored_schema
+            .fields()
             .iter()
             .map(|f| Expr::Column(Column::new(Some(table.clone()), f.name().clone())))
             .collect();
@@ -2151,25 +2213,60 @@ mod tests {
         let ctx = SessionContext::new();
         let state = ctx.state();
         let optimized = Optimizer::new().optimize(outer_proj, &state, |_, _| {})?;
-        assert!(optimized.schema().field(0).metadata().is_empty());
-        assert!(optimized.schema().field(1).metadata().is_empty());
-        assert_eq!(optimized.schema().field(2).metadata(), &original_meta);
-        assert!(optimized.schema().field(3).metadata().is_empty());
-        assert!(optimized.schema().field(4).metadata().is_empty());
-        assert_eq!(optimized.schema().field(5).metadata(), &original_meta);
-        assert!(optimized.schema().field(6).metadata().is_empty());
-
         let physical = state.create_physical_plan(&optimized).await?;
-        assert!(physical.schema().field(0).metadata().is_empty());
-        assert!(physical.schema().field(1).metadata().is_empty());
-        assert_eq!(physical.schema().field(2).metadata(), &original_meta);
-        assert!(physical.schema().field(3).metadata().is_empty());
-        assert!(physical.schema().field(4).metadata().is_empty());
-        assert_eq!(physical.schema().field(5).metadata(), &original_meta);
-        assert!(physical.schema().field(6).metadata().is_empty());
+        for (i, expected) in stored_schema.fields().iter().enumerate() {
+            assert_eq!(optimized.schema().field(i).metadata(), expected.metadata());
+            assert_eq!(physical.schema().field(i).metadata(), expected.metadata());
+            assert_eq!(physical.schema().field(i).data_type(), expected.data_type());
+        }
 
         let batches = collect(physical, state.task_ctx()).await?;
-        assert!(batches.is_empty());
+        assert_eq!(batches.len(), 1);
+        let out = &batches[0];
+        assert_eq!(out.num_rows(), 1);
+        assert_eq!(out.column(4).as_string::<i32>().value(0), "blank");
+
+        // Verify duplicate-field structs in ListView, LargeListView, Dictionary retain distinct field1="world".
+        let lv_vals = out.column(5).as_list_view::<i32>().values().as_struct();
+        assert_eq!(lv_vals.column(0).as_primitive::<Int32Type>().value(0), 202);
+        assert_eq!(lv_vals.column(1).as_string::<i32>().value(0), "world");
+
+        let llv_vals = out.column(6).as_list_view::<i64>().values().as_struct();
+        assert_eq!(llv_vals.column(0).as_primitive::<Int32Type>().value(0), 202);
+        assert_eq!(llv_vals.column(1).as_string::<i32>().value(0), "world");
+
+        let dict_vals = out
+            .column(7)
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .ok_or_else(|| PlanError::internal("expected DictionaryArray<Int32Type>"))?
+            .values()
+            .as_struct();
+        assert_eq!(
+            dict_vals.column(0).as_primitive::<Int32Type>().value(0),
+            202
+        );
+        assert_eq!(dict_vals.column(1).as_string::<i32>().value(0), "world");
+
+        // Verify Map<Struct<k: Utf8>, Int32> (sorted) and Map<Struct<ks: List<Utf8>>, Int32>.
+        let smap_k = out
+            .column(8)
+            .as_map()
+            .keys()
+            .as_struct()
+            .column(0)
+            .as_string::<i32>();
+        assert_eq!(smap_k.value(0), "k1");
+        let lmap_k = out
+            .column(9)
+            .as_map()
+            .keys()
+            .as_struct()
+            .column(0)
+            .as_list::<i32>()
+            .values()
+            .as_string::<i32>();
+        assert_eq!(lmap_k.value(0), "elem");
         Ok(())
     }
 }

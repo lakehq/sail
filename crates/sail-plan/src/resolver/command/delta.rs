@@ -205,7 +205,7 @@ impl PlanResolver<'_> {
             sort_order: vec![],
             options: vec![],
             read_case_sensitive: self.config.case_sensitive,
-            snapshot_pins: None,
+            snapshot_pins: state.existing_lake_snapshot_pins(),
         };
         let metadata = match lake_source
             .infer_metadata(&self.ctx.state(), source_info)
@@ -432,7 +432,7 @@ impl PlanResolver<'_> {
         if !is_delta_format(&info.format) {
             return Ok(input);
         }
-        let constraints = self.delta_constraints_from_table_info(info).await?;
+        let constraints = self.delta_constraints_from_table_info(info, state).await?;
         self.apply_delta_check_constraints(input, constraints, state)
             .await
     }
@@ -611,8 +611,9 @@ impl PlanResolver<'_> {
     async fn delta_constraints_from_table_info(
         &self,
         info: &TableInfo,
+        state: &PlanResolverState,
     ) -> PlanResult<Vec<DeltaCheckConstraint>> {
-        if let Some(metadata) = self.infer_existing_delta_metadata(info).await? {
+        if let Some(metadata) = self.infer_existing_delta_metadata(info, state).await? {
             return Ok(delta_constraints_from_schema_and_properties(
                 metadata.schema.fields().iter().map(|field| field.as_ref()),
                 &metadata.properties,
@@ -632,6 +633,7 @@ impl PlanResolver<'_> {
     async fn infer_existing_delta_metadata(
         &self,
         info: &TableInfo,
+        state: &PlanResolverState,
     ) -> PlanResult<Option<sail_common_datafusion::lakesource::LakeSourceMetadata>> {
         let Some(location) = info.location.as_ref() else {
             return Ok(None);
@@ -659,7 +661,7 @@ impl PlanResolver<'_> {
                 items: info.properties.clone(),
             }],
             read_case_sensitive: self.config.case_sensitive,
-            snapshot_pins: None,
+            snapshot_pins: state.existing_lake_snapshot_pins(),
         };
         match lake_source.infer_metadata(&self.ctx.state(), source).await {
             Ok(metadata) => Ok(Some(metadata)),

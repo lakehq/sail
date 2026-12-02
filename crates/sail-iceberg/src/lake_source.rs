@@ -55,7 +55,6 @@ use crate::operations::metadata_commit::{
     PreviousMetadataFile, previous_metadata_log_entry,
 };
 use crate::options::r#gen::{IcebergReadOptions, IcebergWriteOptions};
-use crate::options::snapshot_selector;
 use crate::physical_plan::IcebergWriterExecOptions;
 use crate::physical_plan::action_schema::iceberg_action_schema;
 use crate::physical_plan::plan_builder::{IcebergPlanBuilder, IcebergTableConfig};
@@ -209,9 +208,10 @@ impl LakeSource for IcebergLakeSource {
 
     /// A branch read follows the branch. A ref can name a tag, which is a version.
     fn selects_table_version(&self, options: &[(String, String)]) -> bool {
-        options
-            .iter()
-            .any(|(key, _)| snapshot_selector(key).is_some_and(|x| x != "branch"))
+        IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }])
+        .is_ok_and(|resolved| iceberg_options_select_table_version(&resolved))
     }
 
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
@@ -1274,17 +1274,27 @@ pub(crate) enum IcebergReadPurpose {
     MetadataRelation,
 }
 
+fn iceberg_options_select_table_version(options: &IcebergReadOptions) -> bool {
+    options.version_as_of.is_some()
+        || options.timestamp_as_of.is_some()
+        || options.snapshot_id.is_some()
+        || options.tag.is_some()
+        || options.use_ref.is_some()
+}
+
 pub(crate) async fn load_iceberg_read_table(
     ctx: &dyn Session,
     mut info: SourceInfo,
     read_purpose: IcebergReadPurpose,
 ) -> Result<(Arc<Table>, IcebergReadOptions)> {
-    // The reads of a table in one statement read one version of its metadata, whatever
-    // their read options are, and each read selects its snapshot in that version. A read
-    // with an explicit metadata location pins by its resolved absolute URL (or relative
-    // path within the table store).
+    // Live reads (plain reads and mutable branch reads) of a table in one statement share one
+    // metadata version, while explicit time-travel, tag, ref, and snapshot-id reads stay unpinned
+    // so they neither hijack plain reads nor miss newly created tags/snapshots. A read with an
+    // explicit metadata location pins by its resolved absolute URL (or relative path within the
+    // table store).
     let pins = info.snapshot_pins.take();
     let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
+    let pins = pins.filter(|_| !iceberg_options_select_table_version(&read.options));
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum IcebergPinKey {
         TableRoot(Url),

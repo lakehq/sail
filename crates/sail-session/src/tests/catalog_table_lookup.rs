@@ -1247,43 +1247,49 @@ async fn test_table_spellings_in_a_nested_database_share_one_catalog_load() -> T
 #[tokio::test]
 async fn test_names_that_the_catalog_returns_one_table_for_share_the_first_load() -> TestResult {
     let fixture = Fixture::try_new_with_names(TableNames::IgnoreCase, &[]).await?;
-    // The catalog is asked for each name, and both references use the first answer.
+    // When the first lookup resolves a non-canonical spelling (`T`), caching the returned
+    // canonical FQN (`t`) lets subsequent canonical references reuse it with a single load.
     for (sql, requests) in [
         (
             "SELECT * FROM t a JOIN T b ON a.k = b.k",
-            ["table t", "table T"],
+            vec!["table t", "table T"],
         ),
         (
             "SELECT * FROM T a JOIN default.t b ON a.k = b.k",
-            ["table T", "table t"],
+            vec!["table T"],
         ),
         (
             "SELECT (SELECT max(v) FROM t), (SELECT max(v) FROM sail.default.T), \
                 (SELECT max(v) FROM default.T)",
-            ["table t", "table T"],
+            vec!["table t", "table T"],
         ),
     ] {
         let resolution = fixture.resolve(sql).await?;
-        assert_eq!(resolution.requests, requests.map(str::to_string), "{sql}");
-        resolution.assert_loads(2, 1, sql);
+        assert_eq!(
+            resolution.requests,
+            requests.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "{sql}"
+        );
+        resolution.assert_loads(requests.len(), 1, sql);
     }
     // The names keep their own read options and time travel on the shared load.
     let sql = "SELECT * FROM t a JOIN T VERSION AS OF 1 b ON a.k = b.k";
     let sources = fixture.resolve(sql).await?.assert_loads(2, 2, sql);
     assert_eq!(sources[0].snapshot, sources[1].snapshot, "{sql}");
     // A write is planned on the first load, and carries the name of that load.
-    for (sql, name) in [
-        ("INSERT INTO T SELECT * FROM t", "t"),
-        ("INSERT INTO t SELECT * FROM T", "T"),
-        ("DELETE FROM T WHERE k IN (SELECT k FROM t)", "T"),
+    for (sql, name, expected_loads) in [
+        ("INSERT INTO T SELECT * FROM t", "t", 2),
+        ("INSERT INTO t SELECT * FROM T", "T", 1),
+        ("DELETE FROM T WHERE k IN (SELECT k FROM t)", "T", 1),
         (
             "MERGE INTO t a USING T b ON a.k = b.k WHEN MATCHED THEN DELETE",
             "t",
+            2,
         ),
     ] {
         let resolution = fixture.resolve(sql).await?;
         let writes = resolution.writes.clone();
-        let sources = resolution.assert_loads(2, 1, sql);
+        let sources = resolution.assert_loads(expected_loads, 1, sql);
         assert_eq!(writes.len(), 1, "{sql}");
         assert_eq!(
             writes[0].snapshot,
@@ -1308,14 +1314,26 @@ async fn test_table_with_and_without_the_default_database_part_share_the_first_l
     fixture
         .create_table(&["main", "schema", "t"], &["k", "w"])
         .await?;
-    for sql in [
-        "SELECT * FROM schema.t a JOIN main.schema.t b ON a.k = b.k",
-        "SELECT * FROM main.schema.t a JOIN sail.schema.t b ON a.k = b.k",
-        "INSERT INTO main.schema.t SELECT * FROM schema.t",
+    fixture
+        .execute("CREATE TEMPORARY VIEW v AS SELECT * FROM schema.t")
+        .await?;
+    for (sql, expected_loads) in [
+        (
+            "SELECT * FROM schema.t a JOIN main.schema.t b ON a.k = b.k",
+            1,
+        ),
+        (
+            "SELECT * FROM main.schema.t a JOIN sail.schema.t b ON a.k = b.k",
+            2,
+        ),
+        ("INSERT INTO main.schema.t SELECT * FROM schema.t", 1),
+        ("SELECT * FROM schema.t a JOIN v b ON a.k = b.k", 1),
+        ("SELECT * FROM v a JOIN schema.t b ON a.k = b.k", 1),
+        ("INSERT INTO schema.t SELECT * FROM v", 1),
     ] {
         let resolution = fixture.resolve(sql).await?;
         let writes = resolution.writes.clone();
-        let sources = resolution.assert_loads(2, 1, sql);
+        let sources = resolution.assert_loads(expected_loads, 1, sql);
         for write in writes {
             assert_eq!(write.snapshot, Some(sources[0].snapshot.clone()), "{sql}");
         }
@@ -1359,7 +1377,7 @@ async fn test_names_that_the_catalog_returns_different_tables_for_are_not_merged
     let sql = "SELECT (SELECT max(v) FROM T), (SELECT max(w) FROM second.default.t), \
         (SELECT max(w) FROM second.default.T), (SELECT max(v) FROM t)";
     let second = fixture.second.loads.load(Ordering::SeqCst);
-    fixture.resolve(sql).await?.assert_loads(2, 2, sql);
+    fixture.resolve(sql).await?.assert_loads(1, 2, sql);
     assert_eq!(fixture.second.loads.load(Ordering::SeqCst) - second, 2);
     Ok(())
 }
@@ -1609,6 +1627,36 @@ async fn test_writes_to_missing_tables_and_views_are_rejected() -> TestResult {
         assert_eq!(resolution.error, Some(error), "{sql}");
         assert_eq!(resolution.writes, vec![], "{sql}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_written_lookup_shares_table_across_read_and_write_during_mid_statement_use()
+-> TestResult {
+    let fixture = Fixture::try_new(&[
+        "CREATE DATABASE db2",
+        "CREATE TABLE db2.t (k BIGINT, v BIGINT)",
+    ])
+    .await?;
+    let manager = fixture.session.extension::<CatalogManager>()?;
+    fixture.on_request("t", async move {
+        let _ = manager.set_default_database(vec!["db2"]).await;
+    })?;
+    let sql = "INSERT INTO t SELECT k, v FROM t";
+    let resolution = fixture.resolve(sql).await?;
+    let writes = resolution.writes.clone();
+    assert_eq!(resolution.requests, vec!["table t".to_string()]);
+    let sources = resolution.assert_loads(1, 1, sql);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].snapshot, Some(sources[0].snapshot.clone()));
+    assert_eq!(
+        writes[0].catalog_table,
+        Some(vec![
+            "sail".to_string(),
+            "default".to_string(),
+            "t".to_string()
+        ])
+    );
     Ok(())
 }
 

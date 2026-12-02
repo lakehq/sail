@@ -304,9 +304,11 @@ pub async fn infer_delta_logical_schema(
     schema: Option<Schema>,
     options: DeltaReadOptions,
     lakehouse_table: Option<LakehouseExecutionContext>,
+    pins: Option<&LakeSnapshotPins>,
 ) -> Result<SchemaRef> {
     let metadata =
-        infer_delta_logical_metadata(ctx, table_url, schema, options, lakehouse_table).await?;
+        infer_delta_logical_metadata(ctx, table_url, schema, options, lakehouse_table, pins)
+            .await?;
     Ok(metadata.schema)
 }
 
@@ -317,10 +319,11 @@ pub async fn infer_delta_logical_metadata(
     schema: Option<Schema>,
     options: DeltaReadOptions,
     lakehouse_table: Option<LakehouseExecutionContext>,
+    pins: Option<&LakeSnapshotPins>,
 ) -> Result<LakeSourceMetadata> {
     let read_options = options.clone();
     let (snapshot, log_store, scan_config) =
-        load_delta_read_state(ctx, table_url, schema, options, true, lakehouse_table, None).await?;
+        load_delta_read_state(ctx, table_url, schema, options, true, lakehouse_table, pins).await?;
 
     let schema = if read_options.read_change_feed {
         use datafusion::logical_expr::TableSource;

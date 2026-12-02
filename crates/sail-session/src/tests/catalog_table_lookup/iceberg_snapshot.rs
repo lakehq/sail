@@ -240,3 +240,56 @@ async fn test_iceberg_onelake_different_authority_metadata_shares_pin_with_direc
     assert_eq!(cols[2], 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_iceberg_time_travel_does_not_hijack_or_block_pins() -> TestResult {
+    let (fixture, store) = try_new_with_iceberg_table().await?;
+    let meta_v1 = format!(
+        r#"{{"format-version":2,"table-uuid":"9c12d441-03fe-4693-9a96-a0705ddf69c1","location":"{LOCATION}","last-sequence-number":1,"last-updated-ms":1000,"last-column-id":1,"schemas":[{{"type":"struct","schema-id":0,"fields":[{{"id":1,"name":"k","required":false,"type":"long"}}]}}],"current-schema-id":0,"partition-specs":[{{"spec-id":0,"fields":[]}}],"default-spec-id":0,"last-partition-id":999,"sort-orders":[{{"order-id":0,"fields":[]}}],"default-sort-order-id":0,"properties":{{}},"current-snapshot-id":101,"refs":{{"main":{{"snapshot-id":101,"type":"branch"}}}},"snapshots":[{{"snapshot-id":101,"sequence-number":1,"timestamp-ms":1000,"manifest-list":"memory:///i/metadata/snap-101.avro","summary":{{"operation":"append"}},"schema-id":0}}],"snapshot-log":[{{"timestamp-ms":1000,"snapshot-id":101}}],"metadata-log":[]}}"#
+    );
+    let meta_v2 = format!(
+        r#"{{"format-version":2,"table-uuid":"9c12d441-03fe-4693-9a96-a0705ddf69c1","location":"{LOCATION}","last-sequence-number":2,"last-updated-ms":2000,"last-column-id":2,"schemas":[{{"type":"struct","schema-id":0,"fields":[{{"id":1,"name":"k","required":false,"type":"long"}}]}},{{"type":"struct","schema-id":1,"fields":[{{"id":1,"name":"k","required":false,"type":"long"}},{{"id":2,"name":"v","required":false,"type":"long"}}]}}],"current-schema-id":1,"partition-specs":[{{"spec-id":0,"fields":[]}}],"default-spec-id":0,"last-partition-id":999,"sort-orders":[{{"order-id":0,"fields":[]}}],"default-sort-order-id":0,"properties":{{}},"current-snapshot-id":202,"refs":{{"main":{{"snapshot-id":202,"type":"branch"}},"t2":{{"snapshot-id":202,"type":"tag"}}}},"snapshots":[{{"snapshot-id":101,"sequence-number":1,"timestamp-ms":1000,"manifest-list":"memory:///i/metadata/snap-101.avro","summary":{{"operation":"append"}},"schema-id":0}},{{"snapshot-id":202,"sequence-number":2,"timestamp-ms":2000,"manifest-list":"memory:///i/metadata/snap-202.avro","summary":{{"operation":"append"}},"schema-id":1}}],"snapshot-log":[{{"timestamp-ms":1000,"snapshot-id":101}},{{"timestamp-ms":2000,"snapshot-id":202}}],"metadata-log":[]}}"#
+    );
+    store
+        .put(&Path::from("i/metadata/v1.metadata.json"), meta_v1.into())
+        .await?;
+
+    // Case 1: snapshot-id read first must NOT pin v1 and hijack a subsequent plain read after v2 commits.
+    let log1 = Arc::clone(&store);
+    let meta_v2_clone = meta_v2.clone();
+    fixture.on_request("i", async move {
+        let _ = log1
+            .put(
+                &Path::from("i/metadata/v2.metadata.json"),
+                meta_v2_clone.into(),
+            )
+            .await;
+    })?;
+    let plan1 = union_all([
+        select(
+            read_path("iceberg", LOCATION, &[("snapshot-id", "101")]),
+            &["k"],
+        ),
+        select(read_table(&["i"], &[]), &["k"]),
+        select(read_path("iceberg", LOCATION, &[]), &["k"]),
+    ])?;
+    assert_eq!(iceberg_columns(&fixture, plan1).await?, vec![1, 2, 2]);
+
+    // Case 2: plain read pins v1; v2 adds tag `t2`; explicit tag read skips pins and resolves `t2`.
+    store
+        .delete(&Path::from("i/metadata/v2.metadata.json"))
+        .await?;
+    let log2 = Arc::clone(&store);
+    fixture.on_request("i", async move {
+        let _ = log2
+            .put(&Path::from("i/metadata/v2.metadata.json"), meta_v2.into())
+            .await;
+    })?;
+    let plan2 = union_all([
+        select(read_path("iceberg", LOCATION, &[]), &["k"]),
+        select(read_table(&["i"], &[]), &["k"]),
+        select(read_path("iceberg", LOCATION, &[("tag", "t2")]), &["k"]),
+    ])?;
+    assert_eq!(iceberg_columns(&fixture, plan2).await?, vec![1, 1, 2]);
+    Ok(())
+}

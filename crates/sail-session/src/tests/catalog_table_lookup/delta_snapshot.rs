@@ -462,3 +462,81 @@ async fn test_delta_cdf_shares_catalog_lookup_and_does_not_hijack_snapshot_pin()
     assert_eq!(d_requests, 1, "requests: {:?}", resolution.requests);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_delta_self_reading_write_infer_metadata_uses_pinned_snapshot() -> TestResult {
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+
+    // Concurrent ALTER TABLE ADD COLUMNS (extra BIGINT) committed as v1 while planning.
+    let v1_path = Path::from(format!("d/_delta_log/{:020}.json", 1));
+    let v1_schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"extra\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
+    let v1_contents = format!(
+        r#"{{"metaData":{{"id":"first","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{v1_schema}","partitionColumns":[],"configuration":{{}}}}}}
+"#
+    );
+    fixture.commit_on_request("t", &store, vec![(v1_path, v1_contents)])?;
+
+    let sql = "INSERT INTO d (k, v) SELECT k, v FROM d UNION ALL SELECT k, v FROM t";
+    let ast = parse_one_statement(sql)?;
+    let spec_plan = from_ast_statement(ast)?;
+    let logical = fixture.resolver().resolve_named_plan(spec_plan).await?.plan;
+    let physical = fixture
+        .session
+        .state()
+        .create_physical_plan(&logical)
+        .await?;
+    let mut base_version = None;
+    physical.apply(|plan| {
+        if let Some(commit) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<sail_delta_lake::physical_plan::DeltaCommitExec>()
+        {
+            base_version = commit
+                .commit_context()
+                .base_snapshot
+                .as_ref()
+                .map(|s| s.version);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(base_version, Some(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delta_self_reading_insert_succeeds_after_checkpoint_log_cleanup() -> TestResult {
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+
+    // Simulate checkpoint log cleanup deleting expired commit v0 after the statement's read
+    // already pinned v0 in memory.
+    let log = Arc::clone(&store);
+    fixture.on_request("t", async move {
+        let _ = log.delete(&commit(0, "first").0).await;
+    })?;
+
+    let sql = "INSERT INTO d SELECT k, v FROM d UNION ALL SELECT k, v FROM t";
+    let ast = parse_one_statement(sql)?;
+    let spec_plan = from_ast_statement(ast)?;
+    let logical = fixture.resolver().resolve_named_plan(spec_plan).await?.plan;
+    let physical = fixture
+        .session
+        .state()
+        .create_physical_plan(&logical)
+        .await?;
+    let mut base_version = None;
+    physical.apply(|plan| {
+        if let Some(commit) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<sail_delta_lake::physical_plan::DeltaCommitExec>()
+        {
+            base_version = commit
+                .commit_context()
+                .base_snapshot
+                .as_ref()
+                .map(|s| s.version);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(base_version, Some(0));
+    Ok(())
+}

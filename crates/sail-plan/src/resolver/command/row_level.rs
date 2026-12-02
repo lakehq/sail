@@ -84,7 +84,7 @@ impl PlanResolver<'_> {
                             sort_order: vec![],
                             options: vec![],
                             read_case_sensitive: self.config.case_sensitive,
-                            snapshot_pins: None,
+                            snapshot_pins: state.existing_lake_snapshot_pins(),
                         },
                     )
                     .await?;

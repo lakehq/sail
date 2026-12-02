@@ -740,3 +740,178 @@ def test_iceberg_write_that_reads_its_table_commits_after_another_statement_appe
         assert rows(spark, "SELECT * FROM t") == [(x,) for x in expected]
     finally:
         spark.sql("DROP TABLE IF EXISTS t")
+
+
+def test_temp_view_preserves_case_sensitivity_across_join_orders(spark, tmp_path):
+    delta_loc = tmp_path / "delta_cs"
+    iceberg_loc = tmp_path / "iceberg_cs"
+    prev_cs = spark.conf.get("spark.sql.caseSensitive", "false")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        spark.sql(f"CREATE TABLE t_d (a INT) USING delta LOCATION '{delta_loc}'")
+        spark.sql("INSERT INTO t_d VALUES (1)")
+        spark.table("t_d").select("a").createOrReplaceTempView("v_d_ci")
+        spark.read.format("delta").load(str(delta_loc)).select("a").createOrReplaceTempView("v_dp_ci")
+
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        spark.sql("SELECT t.a AS a1, v.a AS a2 FROM t_d t JOIN v_d_ci v ON t.a = v.a").createOrReplaceTempView(
+            "v_d_t_first"
+        )
+        spark.sql("SELECT v.a AS a1, t.a AS a2 FROM v_d_ci v JOIN t_d t ON v.a = t.a").createOrReplaceTempView(
+            "v_d_v_first"
+        )
+        spark.read.format("delta").load(str(delta_loc)).select("a").unionAll(
+            spark.table("v_dp_ci")
+        ).createOrReplaceTempView("v_dp_p_first")
+        spark.table("v_dp_ci").unionAll(
+            spark.read.format("delta").load(str(delta_loc)).select("a")
+        ).createOrReplaceTempView("v_dp_v_first")
+
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        spark.sql("DROP TABLE t_d")
+        delta_loc2 = tmp_path / "delta_cs2"
+        spark.sql(f"CREATE TABLE t_d (A INT) USING delta LOCATION '{delta_loc2}'")
+        spark.sql("INSERT INTO t_d VALUES (2)")
+        spark.createDataFrame([(2,)], "A INT").write.format("delta").mode("overwrite").option(
+            "overwriteSchema", "true"
+        ).save(str(delta_loc))
+
+        assert rows(spark, "SELECT * FROM v_d_ci") == [(2,)]
+        for view in ("v_d_t_first", "v_d_v_first", "v_dp_p_first", "v_dp_v_first"):
+            with pytest.raises(Exception, match="INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION"):
+                spark.table(view).collect()
+
+        # Iceberg mixing format("iceberg").load("t_i") (cs=false) with direct read (cs=true) in both orders.
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        spark.sql(f"CREATE TABLE t_i (a INT) USING iceberg LOCATION '{iceberg_loc}'")
+        spark.sql("INSERT INTO t_i VALUES (1)")
+        spark.read.format("iceberg").load("t_i").select("a").createOrReplaceTempView("v_i_req")
+
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        spark.table("v_i_req").unionAll(spark.table("t_i").select("a")).createOrReplaceTempView("v_i_req_first")
+        spark.table("t_i").select("a").unionAll(spark.table("v_i_req")).createOrReplaceTempView("v_i_direct_first")
+
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        spark.sql("DROP TABLE t_i")
+        iceberg_loc2 = tmp_path / "iceberg_cs2"
+        spark.sql(f"CREATE TABLE t_i (A INT) USING iceberg LOCATION '{iceberg_loc2}'")
+        spark.sql("INSERT INTO t_i VALUES (2)")
+
+        assert rows(spark, "SELECT * FROM v_i_req") == [(2,)]
+        for view in ("v_i_req_first", "v_i_direct_first"):
+            with pytest.raises(Exception, match="INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION"):
+                spark.table(view).collect()
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", prev_cs)
+        for view in (
+            "v_d_ci",
+            "v_d_t_first",
+            "v_d_v_first",
+            "v_dp_ci",
+            "v_dp_p_first",
+            "v_dp_v_first",
+            "v_i_req",
+            "v_i_req_first",
+            "v_i_direct_first",
+        ):
+            spark.sql(f"DROP VIEW IF EXISTS {view}")
+        spark.sql("DROP TABLE IF EXISTS t_d")
+        spark.sql("DROP TABLE IF EXISTS t_i")
+
+
+def test_delta_lake_path_source_key_preserves_option_order(spark, tmp_path):
+    p = tmp_path / "cdf_opt_order"
+    try:
+        spark.sql(
+            f"CREATE TABLE t_cdf_ord (id INT) USING delta LOCATION '{p}' "
+            "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+        )
+        spark.sql("INSERT INTO t_cdf_ord VALUES (1)")
+        spark.sql("INSERT INTO t_cdf_ord VALUES (2)")
+        spark.sql("INSERT INTO t_cdf_ord VALUES (3)")
+
+        spark.sql(
+            f"CREATE OR REPLACE TEMP VIEW v_ord1 USING delta "
+            f"OPTIONS (path '{p}', readChangeFeed 'true', startingVersion '1', startingversion '3')"
+        )
+        spark.sql(
+            f"CREATE OR REPLACE TEMP VIEW v_ord2 USING delta "
+            f"OPTIONS (path '{p}', readChangeFeed 'true', startingversion '3', startingVersion '1')"
+        )
+        result = rows(
+            spark,
+            "SELECT 'v1', id FROM v_ord1 UNION ALL SELECT 'v2', id FROM v_ord2",
+        )
+        assert sorted(result) == [("v1", 3), ("v2", 1), ("v2", 2), ("v2", 3)]
+    finally:
+        spark.sql("DROP VIEW IF EXISTS v_ord1")
+        spark.sql("DROP VIEW IF EXISTS v_ord2")
+        spark.sql("DROP TABLE IF EXISTS t_cdf_ord")
+
+
+def test_delta_cdf_bool_one_pinned_and_empty_options_refresh(spark, tmp_path):
+    p = tmp_path / "cdf_pin_opts"
+    try:
+        spark.sql(
+            f"CREATE TABLE t_cdf_pin (id INT) USING delta LOCATION '{p}' "
+            "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+        )
+        spark.sql("INSERT INTO t_cdf_pin VALUES (1)")
+        spark.sql("INSERT INTO t_cdf_pin VALUES (2)")
+
+        (
+            spark.read.option("readChangeFeed", "1")
+            .option("startingVersion", "1")
+            .option("endingVersion", "2")
+            .table("t_cdf_pin")
+            .select("id", "_commit_version")
+            .createOrReplaceTempView("v_cdf_one")
+        )
+        (spark.read.option("versionAsOf", "").table("t_cdf_pin").select("id").createOrReplaceTempView("v_empty_ver"))
+        (
+            spark.read.option("readChangeFeed", "true")
+            .option("startingVersion", "1")
+            .option("endingVersion", "1")
+            .option("ending_version", "")
+            .table("t_cdf_pin")
+            .select("id", "_commit_version")
+            .createOrReplaceTempView("v_empty_end")
+        )
+
+        spark.sql("INSERT INTO t_cdf_pin VALUES (3)")
+        assert rows(spark, "SELECT * FROM v_empty_ver") == [(1,), (2,), (3,)]
+        assert rows(spark, "SELECT * FROM v_empty_end") == [(1, 1), (2, 2), (3, 3)]
+
+        spark.sql("DROP TABLE t_cdf_pin")
+        assert rows(spark, "SELECT * FROM v_cdf_one") == [(1, 1), (2, 2)]
+    finally:
+        for view in ("v_cdf_one", "v_empty_ver", "v_empty_end"):
+            spark.sql(f"DROP VIEW IF EXISTS {view}")
+        spark.sql("DROP TABLE IF EXISTS t_cdf_pin")
+
+
+def test_temp_view_rejects_case_insensitive_ambiguity_with_exact_match(spark, tmp_path):
+    p1 = tmp_path / "ci_ambig_1"
+    p2 = tmp_path / "ci_ambig_2"
+    prev_cs = spark.conf.get("spark.sql.caseSensitive", "false")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        spark.sql(f"CREATE TABLE t_ambig (id INT, a INT) USING parquet LOCATION '{p1}'")
+        spark.sql("INSERT INTO t_ambig VALUES (1, 10)")
+        spark.sql("CREATE OR REPLACE TEMP VIEW v_ambig_unproj AS SELECT id FROM t_ambig")
+        spark.sql("CREATE OR REPLACE TEMP VIEW v_ambig_proj AS SELECT a FROM t_ambig")
+
+        spark.sql("DROP TABLE t_ambig")
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        spark.sql(f"CREATE TABLE t_ambig (id INT, a INT, A INT) USING parquet LOCATION '{p2}'")
+        spark.sql("INSERT INTO t_ambig VALUES (2, 20, 30)")
+
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        for view in ("v_ambig_unproj", "v_ambig_proj"):
+            with pytest.raises(Exception, match="INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION"):
+                spark.table(view).collect()
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", prev_cs)
+        spark.sql("DROP VIEW IF EXISTS v_ambig_unproj")
+        spark.sql("DROP VIEW IF EXISTS v_ambig_proj")
+        spark.sql("DROP TABLE IF EXISTS t_ambig")

@@ -938,7 +938,20 @@ async fn test_temporary_view_reads_the_lake_table_path_again() -> TestResult {
         ] {
             assert_eq!(fixture.path_sources(sql).await?, 2, "{sql}");
         }
-        // The order of the options of a read does not matter.
+        // Reads with identical options in the same order share one source, while different
+        // option orders stay distinct so last-option-wins overrides are preserved.
+        let before = fixture.source.path_sources.load(Ordering::SeqCst);
+        let plan = union(
+            read_path("iceberg", "memory:///p", &[("b", "2"), ("a", "1")]),
+            read_table(&["p_opt"], &[]),
+        );
+        let resolution = fixture.resolve_plan(plan).await?;
+        assert_eq!(resolution.error, None);
+        assert_eq!(
+            fixture.source.path_sources.load(Ordering::SeqCst) - before,
+            1
+        );
+
         let before = fixture.source.path_sources.load(Ordering::SeqCst);
         let plan = union(
             read_path("iceberg", "memory:///p", &[("a", "1"), ("b", "2")]),
@@ -948,7 +961,7 @@ async fn test_temporary_view_reads_the_lake_table_path_again() -> TestResult {
         assert_eq!(resolution.error, None);
         assert_eq!(
             fixture.source.path_sources.load(Ordering::SeqCst) - before,
-            1
+            2
         );
     }
     Ok(())

@@ -132,11 +132,19 @@ impl DataSource for DeltaLakeSource {
             sort_order: _,
             options,
             read_case_sensitive: _,
-            snapshot_pins: _,
+            snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
         let options = DeltaReadOptions::resolve(ctx, options)?;
-        infer_delta_logical_schema(ctx, table_url, schema, options, lakehouse_table).await
+        infer_delta_logical_schema(
+            ctx,
+            table_url,
+            schema,
+            options,
+            lakehouse_table,
+            snapshot_pins.as_deref(),
+        )
+        .await
     }
 
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
@@ -220,23 +228,15 @@ fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstr
 #[async_trait]
 impl LakeSource for DeltaLakeSource {
     fn selects_table_version(&self, options: &[(String, String)]) -> bool {
-        let mut read_change_feed = false;
-        let mut bounded_cdf = false;
-        for (key, value) in options {
-            match key.to_ascii_lowercase().as_str() {
-                "versionasof" | "version_as_of" | "timestampasof" | "timestamp_as_of" => {
-                    return true;
-                }
-                "readchangefeed" | "read_change_feed" => {
-                    read_change_feed = value.eq_ignore_ascii_case("true");
-                }
-                "endingversion" | "ending_version" | "endingtimestamp" | "ending_timestamp" => {
-                    bounded_cdf = true;
-                }
-                _ => {}
-            }
-        }
-        read_change_feed && bounded_cdf
+        let Ok(resolved) = DeltaReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }]) else {
+            return false;
+        };
+        resolved.version_as_of.is_some()
+            || resolved.timestamp_as_of.is_some()
+            || (resolved.read_change_feed
+                && (resolved.ending_version.is_some() || resolved.ending_timestamp.is_some()))
     }
 
     async fn prepare_shallow_clone(
@@ -298,11 +298,19 @@ impl LakeSource for DeltaLakeSource {
             sort_order: _,
             options,
             read_case_sensitive: _,
-            snapshot_pins: _,
+            snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
         let options = DeltaReadOptions::resolve(ctx, options)?;
-        infer_delta_logical_metadata(ctx, table_url, schema, options, lakehouse_table).await
+        infer_delta_logical_metadata(
+            ctx,
+            table_url,
+            schema,
+            options,
+            lakehouse_table,
+            snapshot_pins.as_deref(),
+        )
+        .await
     }
 
     async fn create_table_metadata(
@@ -906,7 +914,7 @@ pub(crate) async fn plan_delta_write(
             open_delta_write_base_table(
                 table_url.clone(),
                 object_store,
-                &pinned,
+                pinned,
                 delta_options.txn_app_id.is_some(),
             )
             .await?,
@@ -1126,11 +1134,12 @@ async fn open_delta_write_planning_table(
 }
 
 /// Opens the version of the table that the statement read, with the commits that the catalog
-/// ratified for the read.
+/// ratified for the read. Reuses the in-memory pinned snapshot unless transaction actions must
+/// be loaded from the log.
 async fn open_delta_write_base_table(
     table_url: Url,
     object_store: Arc<dyn object_store::ObjectStore>,
-    pinned: &DeltaSnapshot,
+    pinned: Arc<DeltaSnapshot>,
     require_transactions: bool,
 ) -> Result<DeltaTable> {
     let table_config = DeltaSnapshotConfig {
@@ -1142,7 +1151,11 @@ async fn open_delta_write_base_table(
     let log_store =
         create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)?;
     let mut table = DeltaTable::new(log_store, table_config);
-    load_pinned_version(&mut table, pinned, &table_url).await?;
+    if require_transactions && !pinned.load_config().require_transactions {
+        load_pinned_version(&mut table, &pinned, &table_url).await?;
+    } else {
+        table.state = Some(pinned);
+    }
     Ok(table)
 }
 
@@ -2547,5 +2560,44 @@ mod tests {
 
         assert!(adjusted.has_reader_feature(&TableFeature::TypeWidening));
         assert!(adjusted.has_writer_feature(&TableFeature::TypeWidening));
+    }
+
+    #[test]
+    fn delta_selects_table_version_matches_read_options() {
+        let source = DeltaLakeSource;
+        let opts = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(source.selects_table_version(&opts(&[("versionAsOf", "0")])));
+        assert!(source.selects_table_version(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(source.selects_table_version(&opts(&[
+            ("readChangeFeed", "1"),
+            ("startingVersion", "0"),
+            ("endingVersion", "2"),
+        ])));
+        assert!(!source.selects_table_version(&opts(&[("versionAsOf", "")])));
+        assert!(!source.selects_table_version(&opts(&[("timestampAsOf", "")])));
+        assert!(
+            !source.selects_table_version(&opts(&[("versionAsOf", "0"), ("version_as_of", ""),]))
+        );
+        assert!(!source.selects_table_version(&opts(&[
+            ("readChangeFeed", "true"),
+            ("startingVersion", "0"),
+            ("endingVersion", ""),
+        ])));
+        assert!(!source.selects_table_version(&opts(&[
+            ("readChangeFeed", "true"),
+            ("startingVersion", "0"),
+            ("endingVersion", "2"),
+            ("ending_version", ""),
+        ])));
+        assert!(!source.selects_table_version(&opts(&[
+            ("readChangeFeed", "true"),
+            ("endingVersion", "2"),
+            ("readChangeFeed", "false"),
+        ])));
     }
 }

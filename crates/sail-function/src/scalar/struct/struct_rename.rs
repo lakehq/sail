@@ -3,15 +3,33 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, FixedSizeListArray, OffsetSizeTrait, StructArray, UInt64Array,
+    Array, ArrayRef, AsArray, DictionaryArray, FixedSizeListArray, GenericListViewArray,
+    OffsetSizeTrait, StructArray, UInt64Array, downcast_integer,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
+use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
+use datafusion::arrow::util::display::FormatOptions;
 use datafusion_common::{Result, ScalarValue, exec_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
+
+/// Returns whether two Arrow data types are compatible physical representations of
+/// UTF-8 string or binary data that can be converted without changing logical values.
+pub fn is_compatible_string_or_binary_storage(a: &DataType, b: &DataType) -> bool {
+    matches!(
+        (a, b),
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) | (
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        )
+    )
+}
 
 /// Spark-compatible "rename struct fields by position".
 ///
@@ -19,13 +37,17 @@ use datafusion_expr::{
 /// field name. Spark allows positional casts between structs of matching arity
 /// even when no names overlap (e.g. `CAST(struct(x, x) AS struct<f1:T, f2:T>)`).
 ///
-/// This UDF takes a single input column and a target type (struct or
-/// list-of-struct, possibly nested) and returns the same underlying values with
-/// the field names rewritten positionally to match the target. It is a
-/// metadata-only operation when the leaf types already match; if leaf types
-/// differ, callers should wrap the result in a regular CAST after the rename.
-/// An optional boolean literal prepares hidden nested storage for a subsequent
-/// strict cast. Ordinary rename callers do not request this extra work.
+/// This UDF takes a single input column and a target type (including nested
+/// `Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `LargeListView`,
+/// `Map`, and `Dictionary` containers) and returns the same underlying values
+/// with nested field definitions rewritten positionally to match the target,
+/// normalizing compatible string/binary leaf storage (`Utf8`/`LargeUtf8`/`Utf8View`
+/// and `Binary`/`LargeBinary`/`BinaryView`) when needed. When the input type
+/// already matches `target_type` and `prepare_for_cast` is false, it returns the
+/// input value directly without copying. If general leaf type casts are needed,
+/// callers wrap the result in a regular CAST after the rename. An optional boolean
+/// literal prepares hidden nested storage for a subsequent strict cast. Ordinary
+/// rename callers do not request this extra work.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StructRename {
     signature: Signature,
@@ -83,21 +105,17 @@ impl ScalarUDFImpl for StructRename {
                 );
             }
         };
-        let arr = ColumnarValue::values_to_arrays(std::slice::from_ref(input))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                datafusion_common::DataFusionError::Internal(
-                    "spark_struct_rename: missing input array".to_string(),
-                )
-            })?;
+        if !prepare_for_cast && input.data_type() == self.target_type {
+            return Ok(input.clone());
+        }
+        let arr = input.to_array(args.number_rows)?;
         let renamed = rename_positionally(&arr, &self.target_type, prepare_for_cast)?;
         Ok(ColumnarValue::Array(renamed))
     }
 }
 
-/// Recursively rebuild `arr` so that any `Struct` field names match those in
-/// `target_type` positionally. Leaf data types must already match.
+/// Recursively rebuild `arr` so that nested container fields match `target_type`
+/// positionally, converting compatible string/binary leaf storage when needed.
 fn rename_positionally(
     arr: &ArrayRef,
     target_type: &DataType,
@@ -114,6 +132,9 @@ fn rename_positionally(
         arr
     };
     match (arr.data_type(), target_type) {
+        (source_type, target_type) if !prepare_for_cast && source_type == target_type => {
+            Ok(Arc::clone(arr))
+        }
         (DataType::Struct(src_fields), DataType::Struct(tgt_fields)) => {
             if src_fields.len() != tgt_fields.len() {
                 return exec_err!(
@@ -256,11 +277,77 @@ fn rename_positionally(
             )?;
             Ok(Arc::new(renamed))
         }
+        (DataType::ListView(_), DataType::ListView(tgt_field)) => {
+            rename_list_view::<i32>(arr, tgt_field, prepare_for_cast)
+        }
+        (DataType::LargeListView(_), DataType::LargeListView(tgt_field)) => {
+            rename_list_view::<i64>(arr, tgt_field, prepare_for_cast)
+        }
+        (DataType::Dictionary(src_key, _), DataType::Dictionary(tgt_key, tgt_val)) => {
+            if src_key != tgt_key {
+                return exec_err!(
+                    "spark_struct_rename: dictionary key type mismatch: {src_key} vs {tgt_key}"
+                );
+            }
+            macro_rules! rename_dict {
+                ($k:ty) => {{
+                    let src = arr
+                        .as_any()
+                        .downcast_ref::<DictionaryArray<$k>>()
+                        .ok_or_else(|| {
+                            datafusion_common::DataFusionError::Internal(
+                                "spark_struct_rename: expected DictionaryArray".to_string(),
+                            )
+                        })?;
+                    let new_values = rename_positionally(src.values(), tgt_val, prepare_for_cast)?;
+                    Ok(Arc::new(DictionaryArray::<$k>::try_new(
+                        src.keys().clone(),
+                        new_values,
+                    )?) as ArrayRef)
+                }};
+            }
+            downcast_integer! {
+                src_key.as_ref() => (rename_dict),
+                other => exec_err!("spark_struct_rename: unsupported dictionary key type: {other}")
+            }
+        }
         (source_type, target_type) if source_type == target_type => Ok(Arc::clone(arr)),
+        (source_type, target_type)
+            if is_compatible_string_or_binary_storage(source_type, target_type) =>
+        {
+            const STRICT_CAST_OPTIONS: CastOptions<'static> = CastOptions {
+                safe: false,
+                format_options: FormatOptions::new(),
+            };
+            Ok(cast_with_options(arr, target_type, &STRICT_CAST_OPTIONS)?)
+        }
         (source_type, target_type) => {
             exec_err!("spark_struct_rename: leaf type mismatch: {source_type} vs {target_type}")
         }
     }
+}
+
+fn rename_list_view<O: OffsetSizeTrait>(
+    arr: &ArrayRef,
+    tgt_field: &FieldRef,
+    prepare_for_cast: bool,
+) -> Result<ArrayRef> {
+    let src = arr.as_list_view::<O>();
+    let new_values = rename_positionally(src.values(), tgt_field.data_type(), prepare_for_cast)?;
+    let new_field = Arc::new(
+        tgt_field
+            .as_ref()
+            .clone()
+            .with_data_type(new_values.data_type().clone()),
+    );
+    let renamed = GenericListViewArray::<O>::try_new(
+        new_field,
+        src.offsets().clone(),
+        src.sizes().clone(),
+        new_values,
+        src.nulls().cloned(),
+    )?;
+    Ok(Arc::new(renamed))
 }
 
 fn has_hidden_children(arr: &ArrayRef) -> bool {
@@ -524,6 +611,380 @@ mod tests {
             })?;
             assert_eq!(ret.data_type(), &target);
             assert_eq!(ret.is_nullable(), nullable);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_rename_positionally_list_view_and_large_list_view_with_dup_struct() -> Result<()> {
+        use datafusion::arrow::array::{
+            BinaryViewArray, LargeListViewArray, ListViewArray, StringViewArray,
+        };
+        use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
+
+        // ListView wrapping duplicate-field Struct<a: Int32, a: Utf8View> -> Struct<a: Int32, a: Utf8>
+        // with out-of-order / overlapping offsets and a null row.
+        let dup_src_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("a", DataType::Utf8View, true),
+        ]);
+        let dup_src = Arc::new(StructArray::try_new(
+            dup_src_fields,
+            vec![
+                Arc::new(Int32Array::from(vec![101, 202])),
+                Arc::new(StringViewArray::from(vec![Some("hello"), Some("world")])),
+            ],
+            None,
+        )?) as ArrayRef;
+        let lv_src = Arc::new(ListViewArray::try_new(
+            Arc::new(Field::new("item", dup_src.data_type().clone(), true)),
+            ScalarBuffer::from(vec![1i32, 0, 0]),
+            ScalarBuffer::from(vec![1i32, 0, 2]),
+            dup_src,
+            Some(NullBuffer::from(vec![true, false, true])),
+        )?) as ArrayRef;
+
+        let dup_tgt_type = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("a", DataType::Utf8, true),
+        ]));
+        let lv_tgt = DataType::ListView(Arc::new(Field::new("element", dup_tgt_type, true)));
+        let renamed = rename_positionally(&lv_src, &lv_tgt, false)?;
+        assert_eq!(renamed.data_type(), &lv_tgt);
+        let lv_out = renamed.as_list_view::<i32>();
+        assert_eq!(lv_out.len(), 3);
+        assert!(lv_out.is_valid(0));
+        assert!(lv_out.is_null(1));
+        assert!(lv_out.is_valid(2));
+        let vals = lv_out.values().as_struct();
+        assert_eq!(
+            vals.column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
+                .values()
+                .as_ref(),
+            &[101, 202]
+        );
+        assert_eq!(vals.column(1).as_string::<i32>().value(0), "hello");
+        assert_eq!(vals.column(1).as_string::<i32>().value(1), "world");
+
+        // LargeListView wrapping case-renamed Struct<A: Int32, B: BinaryView> -> Struct<a: Int32, b: Binary>.
+        let llv_values = Arc::new(StructArray::try_new(
+            Fields::from(vec![
+                Field::new("A", DataType::Int32, true),
+                Field::new("B", DataType::BinaryView, true),
+            ]),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(7)])),
+                Arc::new(BinaryViewArray::from_iter_values([b"xyz".as_slice()])),
+            ],
+            None,
+        )?) as ArrayRef;
+        let llv_src = Arc::new(LargeListViewArray::try_new(
+            Arc::new(Field::new("item", llv_values.data_type().clone(), true)),
+            ScalarBuffer::from(vec![0i64]),
+            ScalarBuffer::from(vec![1i64]),
+            llv_values,
+            None,
+        )?) as ArrayRef;
+        let llv_tgt = DataType::LargeListView(Arc::new(Field::new(
+            "element",
+            DataType::Struct(Fields::from(vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Binary, true),
+            ])),
+            true,
+        )));
+        let llv_out = rename_positionally(&llv_src, &llv_tgt, false)?;
+        assert_eq!(llv_out.data_type(), &llv_tgt);
+        let llv_struct = llv_out.as_list_view::<i64>().values().as_struct();
+        assert_eq!(llv_struct.column(1).as_binary::<i32>().value(0), b"xyz");
+        Ok(())
+    }
+
+    #[test]
+    fn test_rename_positionally_dictionary_with_dup_struct_and_storage_cast() -> Result<()> {
+        use datafusion::arrow::array::{StringViewArray, UInt16Array};
+        use datafusion::arrow::datatypes::{Int32Type, UInt16Type};
+
+        // Signed Int32 dictionary wrapping duplicate-field Struct<a: Int32, a: Utf8View> (sliced + null keys).
+        let dict_vals = Arc::new(StructArray::try_new(
+            Fields::from(vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("a", DataType::Utf8View, true),
+            ]),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])),
+                Arc::new(StringViewArray::from(vec![Some("alpha"), Some("beta")])),
+            ],
+            None,
+        )?) as ArrayRef;
+        let keys = Int32Array::from(vec![Some(0), None, Some(1)]);
+        let dict_src =
+            Arc::new(DictionaryArray::<Int32Type>::try_new(keys, dict_vals)?) as ArrayRef;
+        let dict_sliced = dict_src.slice(1, 2);
+        let dict_tgt = DataType::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(DataType::Struct(Fields::from(vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("a", DataType::Utf8, true),
+            ]))),
+        );
+        let renamed = rename_positionally(&dict_sliced, &dict_tgt, false)?;
+        assert_eq!(renamed.data_type(), &dict_tgt);
+        let out = renamed
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .ok_or_else(|| {
+                datafusion_common::DataFusionError::Internal(
+                    "expected DictionaryArray<Int32Type>".to_string(),
+                )
+            })?;
+        assert_eq!(out.len(), 2);
+        assert!(out.is_null(0));
+        assert_eq!(out.keys().value(1), 1);
+        let out_vals = out.values().as_struct();
+        assert_eq!(out_vals.column(1).as_string::<i32>().value(0), "alpha");
+        assert_eq!(out_vals.column(1).as_string::<i32>().value(1), "beta");
+
+        // Unsigned UInt16 dictionary wrapping case-renamed Struct<A: Utf8View> -> Struct<a: Utf8>.
+        let u_vals = Arc::new(StructArray::try_new(
+            Fields::from(vec![Field::new("A", DataType::Utf8View, false)]),
+            vec![Arc::new(StringViewArray::from(vec!["k1"]))],
+            None,
+        )?) as ArrayRef;
+        let u_src = Arc::new(DictionaryArray::<UInt16Type>::try_new(
+            UInt16Array::from(vec![0u16]),
+            u_vals,
+        )?) as ArrayRef;
+        let u_tgt = DataType::Dictionary(
+            Box::new(DataType::UInt16),
+            Box::new(DataType::Struct(Fields::from(vec![Field::new(
+                "a",
+                DataType::Utf8,
+                false,
+            )]))),
+        );
+        let u_out = rename_positionally(&u_src, &u_tgt, false)?;
+        assert_eq!(u_out.data_type(), &u_tgt);
+        Ok(())
+    }
+
+    #[test]
+    fn test_rename_positionally_map_struct_keys_and_sorted_map() -> Result<()> {
+        use datafusion::arrow::array::{
+            BinaryViewArray, LargeStringArray, ListArray, MapArray, StringViewArray,
+        };
+
+        // Both unsorted and keys_sorted=true Map<Struct<K: Utf8View>, Int32> -> Map<Struct<k: Utf8>, Int32>.
+        for keys_sorted in [false, true] {
+            let key_struct = Arc::new(StructArray::try_new(
+                Fields::from(vec![Field::new("K", DataType::Utf8View, false)]),
+                vec![Arc::new(StringViewArray::from(vec!["a", "b"]))],
+                None,
+            )?) as ArrayRef;
+            let entries = StructArray::try_new(
+                Fields::from(vec![
+                    Field::new("key", key_struct.data_type().clone(), false),
+                    Field::new("value", DataType::Int32, true),
+                ]),
+                vec![key_struct, Arc::new(Int32Array::from(vec![1, 2]))],
+                None,
+            )?;
+            let src = Arc::new(MapArray::try_new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::from_lengths([2]),
+                entries,
+                None,
+                keys_sorted,
+            )?) as ArrayRef;
+            let tgt = DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(Fields::from(vec![
+                        Field::new(
+                            "key",
+                            DataType::Struct(Fields::from(vec![Field::new(
+                                "k",
+                                DataType::Utf8,
+                                false,
+                            )])),
+                            false,
+                        ),
+                        Field::new("value", DataType::Int32, true),
+                    ])),
+                    false,
+                )),
+                keys_sorted,
+            );
+            let out = rename_positionally(&src, &tgt, false)?;
+            assert_eq!(out.data_type(), &tgt);
+            let k_col = out.as_map().keys().as_struct().column(0).as_string::<i32>();
+            assert_eq!(k_col.value(0), "a");
+            assert_eq!(k_col.value(1), "b");
+        }
+
+        // Map<Struct<ks: List<Utf8View>, b: BinaryView, s: LargeUtf8>, Int32> -> Utf8/Binary/Utf8.
+        let list_vals = Arc::new(StringViewArray::from(vec!["x", "y"])) as ArrayRef;
+        let ks_list = Arc::new(ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Utf8View, true)),
+            OffsetBuffer::from_lengths([2]),
+            list_vals,
+            None,
+        )?) as ArrayRef;
+        let complex_key = Arc::new(StructArray::try_new(
+            Fields::from(vec![
+                Field::new("ks", ks_list.data_type().clone(), true),
+                Field::new("b", DataType::BinaryView, false),
+                Field::new("s", DataType::LargeUtf8, false),
+            ]),
+            vec![
+                ks_list,
+                Arc::new(BinaryViewArray::from_iter_values([b"bin".as_slice()])),
+                Arc::new(LargeStringArray::from(vec!["large"])),
+            ],
+            None,
+        )?) as ArrayRef;
+        let entries = StructArray::try_new(
+            Fields::from(vec![
+                Field::new("key", complex_key.data_type().clone(), false),
+                Field::new("value", DataType::Int32, true),
+            ]),
+            vec![complex_key, Arc::new(Int32Array::from(vec![9]))],
+            None,
+        )?;
+        let src = Arc::new(MapArray::try_new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([1]),
+            entries,
+            None,
+            false,
+        )?) as ArrayRef;
+        let tgt = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(Fields::from(vec![
+                    Field::new(
+                        "key",
+                        DataType::Struct(Fields::from(vec![
+                            Field::new(
+                                "ks",
+                                DataType::List(Arc::new(Field::new(
+                                    "element",
+                                    DataType::Utf8,
+                                    true,
+                                ))),
+                                true,
+                            ),
+                            Field::new("b", DataType::Binary, false),
+                            Field::new("s", DataType::Utf8, false),
+                        ])),
+                        false,
+                    ),
+                    Field::new("value", DataType::Int32, true),
+                ])),
+                false,
+            )),
+            false,
+        );
+        let out = rename_positionally(&src, &tgt, false)?;
+        assert_eq!(out.data_type(), &tgt);
+        let out_keys = out.as_map().keys().as_struct();
+        assert_eq!(
+            out_keys
+                .column(0)
+                .as_list::<i32>()
+                .values()
+                .as_string::<i32>()
+                .value(1),
+            "y"
+        );
+        assert_eq!(out_keys.column(1).as_binary::<i32>().value(0), b"bin");
+        assert_eq!(out_keys.column(2).as_string::<i32>().value(0), "large");
+        Ok(())
+    }
+
+    #[test]
+    fn test_invoke_passthrough_for_union_ree_and_scalar_multi_row() -> Result<()> {
+        use datafusion::arrow::array::{RunArray, UnionArray};
+        use datafusion::arrow::buffer::ScalarBuffer;
+        use datafusion::arrow::datatypes::{UnionFields, UnionMode};
+
+        // Union same-type passthrough via invoke_with_args.
+        let union_fields = UnionFields::try_new(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Utf8, true),
+            ],
+        )?;
+        let union_dt = DataType::Union(union_fields.clone(), UnionMode::Sparse);
+        let union_arr = Arc::new(UnionArray::try_new(
+            union_fields,
+            ScalarBuffer::from(vec![0i8, 1]),
+            None,
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef,
+                Arc::new(datafusion::arrow::array::StringArray::from(vec![
+                    None,
+                    Some("hi"),
+                ])) as ArrayRef,
+            ],
+        )?) as ArrayRef;
+        let udf = StructRename::new(union_dt.clone());
+        let out = udf.invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(Arc::clone(&union_arr))],
+            arg_fields: vec![Arc::new(Field::new("u", union_dt.clone(), true))],
+            number_rows: 2,
+            return_field: Arc::new(Field::new("spark_struct_rename", union_dt, true)),
+            config_options: Arc::new(Default::default()),
+        })?;
+        match out {
+            ColumnarValue::Array(arr) => assert_eq!(arr.len(), 2),
+            ColumnarValue::Scalar(_) => return exec_err!("expected array"),
+        }
+
+        // RunEndEncoded same-type passthrough via invoke_with_args.
+        let ree_arr = Arc::new(RunArray::try_new(
+            &Int32Array::from(vec![2, 3]),
+            &Int32Array::from(vec![10, 20]),
+        )?) as ArrayRef;
+        let ree_dt = ree_arr.data_type().clone();
+        let ree_udf = StructRename::new(ree_dt.clone());
+        let ree_out = ree_udf.invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(Arc::clone(&ree_arr))],
+            arg_fields: vec![Arc::new(Field::new("r", ree_dt.clone(), true))],
+            number_rows: 3,
+            return_field: Arc::new(Field::new("spark_struct_rename", ree_dt, true)),
+            config_options: Arc::new(Default::default()),
+        })?;
+        match ree_out {
+            ColumnarValue::Array(arr) => assert_eq!(arr.len(), 3),
+            ColumnarValue::Scalar(_) => return exec_err!("expected array"),
+        }
+
+        // Multi-row scalar rename returns array of length number_rows.
+        let src_struct = Arc::new(StructArray::try_new(
+            Fields::from(vec![Field::new("A", DataType::Int32, false)]),
+            vec![Arc::new(Int32Array::from(vec![5]))],
+            None,
+        )?);
+        let tgt_struct =
+            DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int32, false)]));
+        let scalar_udf = StructRename::new(tgt_struct.clone());
+        let scalar_out = scalar_udf.invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Scalar(ScalarValue::Struct(src_struct))],
+            arg_fields: vec![Arc::new(Field::new(
+                "s",
+                DataType::Struct(Fields::from(vec![Field::new("A", DataType::Int32, false)])),
+                false,
+            ))],
+            number_rows: 4,
+            return_field: Arc::new(Field::new("spark_struct_rename", tgt_struct, false)),
+            config_options: Arc::new(Default::default()),
+        })?;
+        match scalar_out {
+            ColumnarValue::Array(arr) => assert_eq!(arr.len(), 4),
+            ColumnarValue::Scalar(_) => return exec_err!("expected expanded array"),
         }
         Ok(())
     }

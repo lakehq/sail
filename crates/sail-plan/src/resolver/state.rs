@@ -16,7 +16,8 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::query::{
-    CteInfo, CteKind, MissingInputBoundaries, MissingInputResolution, TableOrigin,
+    CatalogTableOrigin, CteInfo, CteKind, LakePathOrigin, MissingInputBoundaries,
+    MissingInputResolution, TableOrigin,
 };
 use crate::shared_cte::CteDefinition;
 
@@ -31,8 +32,8 @@ pub(super) struct TableSourceKey {
     pub properties: Vec<(String, String)>,
     pub options: Vec<(String, String)>,
     pub temporal_options: Vec<(String, String)>,
-    /// Case sensitivity of file-column matching (for non-lakehouse file tables).
-    pub read_case_sensitive: Option<bool>,
+    /// Case sensitivity of column matching when the scan was resolved.
+    pub read_case_sensitive: bool,
     /// Catalog provider instance identity for cross-session global temporary views over
     /// session-local catalogs.
     pub session_catalog: Option<usize>,
@@ -62,6 +63,7 @@ pub(super) struct LakePathSourceKey {
     pub paths: Vec<String>,
     pub options: Vec<(String, String)>,
     pub schema: Option<Schema>,
+    pub read_case_sensitive: bool,
 }
 
 struct SharedTableSources(Vec<Arc<dyn TableSource>>);
@@ -141,19 +143,55 @@ impl ViewDefinitionReads {
     ) {
         let key = arc_id(source);
         match self.origins.get_mut(&key) {
-            Some(existing) => {
-                if let (TableOrigin::CatalogTable(prev), TableOrigin::CatalogTable(next)) =
-                    (existing.origin.as_ref(), origin.as_ref())
-                    && prev.format_required
-                    && !next.format_required
-                {
-                    // Keep the stricter `format_required: true` origin when multiple scans
-                    // in one view share the same cached `TableSource`.
-                    return;
+            Some(existing) => match (existing.origin.as_ref(), origin.as_ref()) {
+                (TableOrigin::CatalogTable(prev), TableOrigin::CatalogTable(next)) => {
+                    let format_required = prev.format_required || next.format_required;
+                    let read_case_sensitive = prev.read_case_sensitive || next.read_case_sensitive;
+                    let session_catalog = prev
+                        .session_catalog
+                        .clone()
+                        .or_else(|| next.session_catalog.clone());
+                    if format_required == prev.format_required
+                        && read_case_sensitive == prev.read_case_sensitive
+                        && session_catalog.is_some() == prev.session_catalog.is_some()
+                    {
+                        return;
+                    }
+                    let base = if next.format_required && !prev.format_required {
+                        next
+                    } else {
+                        prev
+                    };
+                    existing.origin = Arc::new(TableOrigin::CatalogTable(CatalogTableOrigin {
+                        name: base.name.clone(),
+                        session_catalog,
+                        lake_relation: base.lake_relation.clone(),
+                        format: base.format.clone(),
+                        format_required,
+                        options: base.options.clone(),
+                        read_case_sensitive,
+                    }));
+                    existing.group_id = group_id;
                 }
-                existing.origin = origin;
-                existing.group_id = group_id;
-            }
+                (TableOrigin::LakePath(prev), TableOrigin::LakePath(next)) => {
+                    let read_case_sensitive = prev.read_case_sensitive || next.read_case_sensitive;
+                    if read_case_sensitive == prev.read_case_sensitive {
+                        return;
+                    }
+                    existing.origin = Arc::new(TableOrigin::LakePath(LakePathOrigin {
+                        format: prev.format.clone(),
+                        schema: prev.schema.clone(),
+                        options: prev.options.clone(),
+                        paths: prev.paths.clone(),
+                        read_case_sensitive,
+                    }));
+                    existing.group_id = group_id;
+                }
+                _ => {
+                    existing.origin = origin;
+                    existing.group_id = group_id;
+                }
+            },
             None => {
                 self.origins.insert(
                     key,
@@ -740,6 +778,16 @@ impl PlanResolverState {
                 .entry(key)
                 .or_insert_with(|| Arc::new((status, Some(resolved)))),
         );
+        if let Some(catalog) = lookup.0.catalog.as_ref() {
+            let canonical: Vec<String> = std::iter::once(catalog.clone())
+                .chain(lookup.0.database.iter().cloned())
+                .chain(std::iter::once(lookup.0.name.clone()))
+                .collect();
+            if canonical != name {
+                self.catalog_table_lookups
+                    .insert((session_catalog, canonical), Arc::clone(&lookup));
+            }
+        }
         self.catalog_table_lookups
             .insert((session_catalog, name), Arc::clone(&lookup));
         lookup
