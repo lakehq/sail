@@ -731,8 +731,12 @@ impl JobScheduler {
                 }
             }
         }
+        let unwrap_aborted = |cause: CommonErrorCause| match cause {
+            CommonErrorCause::StreamAborted(Some(inner)) => *inner,
+            other => other,
+        };
         if let Some(cause) = primary_terminal.or(aborted_terminal) {
-            return Some(cause.clone());
+            return Some(unwrap_aborted(cause.clone()));
         }
         let most_frequent = |causes: &HashMap<(usize, usize), Vec<&CommonErrorCause>>| {
             causes
@@ -755,6 +759,7 @@ impl JobScheduler {
                 .find(|c| matches!(c, CommonErrorCause::StreamAborted(Some(_))))
                 .cloned()
                 .or_else(|| most_frequent(&aborted_causes))
+                .map(unwrap_aborted)
         })
     }
 
@@ -827,8 +832,8 @@ impl JobScheduler {
         actions
     }
 
-    /// Returns aborted-write cleanups for a job that has already failed or been canceled,
-    /// so a late worker task completion can sweep any newly staged objects.
+    /// Returns aborted-write cleanups for a job whose initial post-`CloseJob` sweep has
+    /// started, so a late terminal worker task update can sweep any newly staged objects.
     pub fn late_abort_cleanups(&self, job_id: JobId) -> Vec<AbortedWriteCleanup> {
         let Some(job) = self.jobs.get(&job_id) else {
             return vec![];
@@ -838,7 +843,7 @@ impl JobScheduler {
         }
         job.abort_cleanups
             .iter()
-            .filter(|cleanup| cleanup.mark_aborted())
+            .filter(|cleanup| cleanup.initial_sweep_done() && cleanup.mark_aborted())
             .cloned()
             .collect()
     }
@@ -1360,6 +1365,45 @@ pub(super) mod tests {
             })
             .clone()?;
         Ok(global_system_event_reporter().ok_or("missing event reporter")?)
+    }
+
+    pub(crate) fn test_driver_args(
+        session_id: &str,
+    ) -> Result<
+        (
+            crate::driver::DriverOptions,
+            crate::driver::DriverComponents,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        use datafusion::prelude::SessionContext;
+        use sail_common::config::{AppConfig, SystemCatalogStore};
+        use sail_common::runtime::RuntimeHandle;
+
+        use crate::driver::{DriverComponents, DriverOptions};
+        use crate::id::DriverId;
+        use crate::worker_manager::LocalWorkerManager;
+
+        let mut config = AppConfig::load()?;
+        config.catalog.system.store = SystemCatalogStore::Memory;
+        config.telemetry.export_traces = false;
+        config.telemetry.export_metrics = false;
+        config.telemetry.export_logs = false;
+        let reporter = event_reporter(&config)?;
+        let handle = tokio::runtime::Handle::current();
+        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let options = DriverOptions::try_new(
+            &config,
+            runtime.clone(),
+            session_id.into(),
+            DriverId::from(1),
+            0,
+        )?;
+        let components = DriverComponents {
+            worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
+            event_reporter: reporter,
+        };
+        Ok((options, components))
     }
 
     #[tokio::test]
@@ -2283,7 +2327,14 @@ pub(super) mod tests {
         };
 
         // Stage 0 partitions (0, 0) and (0, 1) each fail twice while consumer Stage 1 (1, 0)
-        // observes 4 secondary `StreamAborted` failures. Primary Stage 0 cause must win.
+        // observes 4 secondary `TaskStreamError::Aborted` failures wrapped in `DataFusionError`.
+        // Primary Stage 0 cause must win.
+        let consumer_abort = |remote| {
+            let err = datafusion::common::DataFusionError::External(Box::new(
+                crate::stream::error::TaskStreamError::aborted(remote),
+            ));
+            CommonErrorCause::new::<sail_python_udf::error::PyErrExtractor>(&err)
+        };
         let mut job = make_job()?;
         for _ in 0..2 {
             job.stages[0].tasks[0].attempts.push(attempt(
@@ -2296,33 +2347,73 @@ pub(super) mod tests {
             ));
         }
         for _ in 0..4 {
-            job.stages[1].tasks[0].attempts.push(attempt(
-                TaskState::Failed,
-                Some(CommonErrorCause::StreamAborted(None)),
-            ));
+            job.stages[1].tasks[0]
+                .attempts
+                .push(attempt(TaskState::Failed, Some(consumer_abort(None))));
         }
         assert!(matches!(
             JobScheduler::infer_job_failure_cause(&job),
             CommonErrorCause::Io(message) if message == "primary disk 0"
         ));
 
-        // When only `StreamAborted` causes have arrived so far, a producer cause beats `None`,
-        // and a wrapped `CommitStateUnknown` unwraps to `CommitStateUnknown`.
-        let mut aborted_only = make_job()?;
-        aborted_only.stages[1].tasks[0].attempts.push(attempt(
-            TaskState::Failed,
-            Some(CommonErrorCause::StreamAborted(None)),
+        // Even when consumers observe `TaskStreamError::Aborted(Some(RemoteError))` from an
+        // earlier retryable failure, a later primary task cause still wins over those secondary
+        // stream-abort causes.
+        let mut retry_then_permanent = make_job()?;
+        for _ in 0..3 {
+            retry_then_permanent.stages[1].tasks[0]
+                .attempts
+                .push(attempt(
+                    TaskState::Failed,
+                    Some(consumer_abort(Some(
+                        sail_common_datafusion::error::RemoteError {
+                            cause: CommonErrorCause::Io("transient stage 0".into()),
+                        },
+                    ))),
+                ));
+        }
+        retry_then_permanent.stages[0].tasks[0]
+            .attempts
+            .push(attempt(
+                TaskState::Failed,
+                Some(CommonErrorCause::Execution("permanent stage 0".into())),
+            ));
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&retry_then_permanent),
+            CommonErrorCause::Execution(message) if message == "permanent stage 0"
         ));
+
+        // When only `StreamAborted` causes have arrived so far, a producer cause beats `None`
+        // and unwraps its inner `CommonErrorCause`, and `CommitStateUnknown` still wins first.
+        let mut aborted_only = make_job()?;
+        aborted_only.stages[1].tasks[0]
+            .attempts
+            .push(attempt(TaskState::Failed, Some(consumer_abort(None))));
         aborted_only.stages[1].tasks[0].attempts.push(attempt(
             TaskState::Failed,
+            Some(consumer_abort(Some(
+                sail_common_datafusion::error::RemoteError {
+                    cause: CommonErrorCause::Io("upstream io".into()),
+                },
+            ))),
+        ));
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&aborted_only),
+            CommonErrorCause::Io(message) if message == "upstream io"
+        ));
+
+        aborted_only.stages[1].tasks[0].attempts.push(attempt(
+            TaskState::Canceled,
             Some(CommonErrorCause::StreamAborted(Some(Box::new(
-                CommonErrorCause::Io("upstream io".into()),
+                CommonErrorCause::NonRetryable(Box::new(CommonErrorCause::Execution(
+                    "publish failed".into(),
+                ))),
             )))),
         ));
         assert!(matches!(
             JobScheduler::infer_job_failure_cause(&aborted_only),
-            CommonErrorCause::StreamAborted(Some(inner))
-                if matches!(inner.as_ref(), CommonErrorCause::Io(message) if message == "upstream io")
+            CommonErrorCause::NonRetryable(inner)
+                if matches!(inner.as_ref(), CommonErrorCause::Execution(msg) if msg == "publish failed")
         ));
 
         aborted_only.stages[1].tasks[0].attempts.push(attempt(
@@ -2352,44 +2443,22 @@ pub(super) mod tests {
         use object_store::path::Path as ObjectPath;
         use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
         use sail_common::actor::{ActorContext, ActorSystem};
-        use sail_common::config::{AppConfig, SystemCatalogStore};
-        use sail_common::runtime::RuntimeHandle;
         use sail_data_source::listing::commit::FileWriteCommitExec;
         use url::Url;
         use uuid::Uuid;
 
         use super::{JobAction, JobScheduler};
+        use crate::driver::DriverActor;
         use crate::driver::job_scheduler::JobSchedulerOptions;
         use crate::driver::output::JobOutputOutcome;
-        use crate::driver::{DriverActor, DriverComponents, DriverOptions};
-        use crate::id::DriverId;
-        use crate::worker_manager::LocalWorkerManager;
 
-        let mut config = AppConfig::load()?;
-        config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
-        let reporter = event_reporter(&config)?;
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        let options = DriverOptions::try_new(
-            &config,
-            runtime.clone(),
-            "aborted-write-cleanup".into(),
-            DriverId::from(1),
-            0,
-        )?;
-        let mut scheduler =
-            JobScheduler::new(JobSchedulerOptions::from(&options), reporter.clone());
+        let (options, components) = test_driver_args("aborted-write-cleanup")?;
+        let mut scheduler = JobScheduler::new(
+            JobSchedulerOptions::from(&options),
+            components.event_reporter.clone(),
+        );
         let mut system = ActorSystem::new();
-        let driver = system.spawn::<DriverActor>((
-            options,
-            DriverComponents {
-                worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
-                event_reporter: reporter,
-            },
-        ));
+        let driver = system.spawn::<DriverActor>((options, components));
         let mut ctx = ActorContext::new(&driver);
 
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

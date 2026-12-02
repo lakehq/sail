@@ -3,12 +3,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder, ListBuilder,
-    RecordBatch, StringBuilder, UInt64Array,
+    RecordBatch, StringBuilder, UInt64Array, new_null_array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -31,7 +31,7 @@ use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
-use sail_common_datafusion::extension::task_context_with_extension;
+use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
 use uuid::Uuid;
 
 use crate::listing::staging::{
@@ -69,6 +69,10 @@ fn relative_location<'a>(table_path: &Path, location: &'a Path) -> Result<&'a st
     }
 }
 
+fn invalid_writer_output(e: impl std::fmt::Display) -> DataFusionError {
+    internal_datafusion_err!("invalid output of a writer task: {e}")
+}
+
 fn resolve_location(table_path: &Path, relative: &str) -> Result<Path> {
     if relative.is_empty() || relative.starts_with('/') || relative.ends_with('/') {
         return internal_err!(
@@ -80,8 +84,7 @@ fn resolve_location(table_path: &Path, relative: &str) -> Result<Path> {
     } else {
         Cow::Owned(format!("{}/{relative}", table_path.as_ref()))
     };
-    Path::parse(full.as_ref())
-        .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))
+    Path::parse(full.as_ref()).map_err(invalid_writer_output)
 }
 
 /// The output schema of a writer task consumed by [`FileWriteCommitExec`].
@@ -123,29 +126,20 @@ pub(crate) fn writer_empty_batch(
     tasks: usize,
     retried: bool,
 ) -> Result<RecordBatch> {
-    let mut locations = StringBuilder::with_capacity(1, 0);
-    locations.append_null();
-    let mut rename_ids = FixedSizeBinaryBuilder::with_capacity(1, 16);
-    rename_ids.append_null();
-    let mut upload_ids = StringBuilder::with_capacity(1, 0);
-    upload_ids.append_null();
-    let mut parts = ListBuilder::with_capacity(StringBuilder::new(), 1)
-        .with_field(Arc::new(Field::new_list_field(DataType::Utf8, false)));
-    parts.append_null();
-
+    let schema = writer_output_schema();
     let columns: Vec<ArrayRef> = vec![
         Arc::new(UInt64Array::from_value(partition as u64, 1)),
         Arc::new(UInt64Array::from_value(tasks as u64, 1)),
         Arc::new(UInt64Array::from_value(0, 1)),
         Arc::new(BooleanArray::from(vec![retried])),
-        Arc::new(locations.finish()),
+        new_null_array(schema.field(4).data_type(), 1),
         Arc::new(UInt64Array::from_value(0, 1)),
         Arc::new(UInt64Array::from_value(0, 1)),
-        Arc::new(rename_ids.finish()),
-        Arc::new(upload_ids.finish()),
-        Arc::new(parts.finish()),
+        new_null_array(schema.field(7).data_type(), 1),
+        new_null_array(schema.field(8).data_type(), 1),
+        new_null_array(schema.field(9).data_type(), 1),
     ];
-    Ok(RecordBatch::try_new(writer_output_schema(), columns)?)
+    Ok(RecordBatch::try_new(schema, columns)?)
 }
 
 /// Builds an output batch for a non-empty slice of staged files of one writer partition.
@@ -248,20 +242,13 @@ impl WriterOutputs {
         else {
             return internal_err!("invalid output of a writer task: expected 10 columns");
         };
-        let partition = as_uint64_array(partition)
-            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
-        let tasks = as_uint64_array(tasks)
-            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
-        let files = as_uint64_array(files)
-            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
-        let retried = as_boolean_array(retried)
-            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
-        let location = as_string_array(location)
-            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
-        let size = as_uint64_array(size)
-            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
-        let num_rows = as_uint64_array(num_rows)
-            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+        let partition = as_uint64_array(partition).map_err(invalid_writer_output)?;
+        let tasks = as_uint64_array(tasks).map_err(invalid_writer_output)?;
+        let files = as_uint64_array(files).map_err(invalid_writer_output)?;
+        let retried = as_boolean_array(retried).map_err(invalid_writer_output)?;
+        let location = as_string_array(location).map_err(invalid_writer_output)?;
+        let size = as_uint64_array(size).map_err(invalid_writer_output)?;
+        let num_rows = as_uint64_array(num_rows).map_err(invalid_writer_output)?;
         let rename_id = rename_id
             .as_any()
             .downcast_ref::<FixedSizeBinaryArray>()
@@ -270,10 +257,8 @@ impl WriterOutputs {
                     "invalid output of a writer task: expected FixedSizeBinaryArray"
                 )
             })?;
-        let upload_id = as_string_array(upload_id)
-            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
-        let parts = as_list_array(parts)
-            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+        let upload_id = as_string_array(upload_id).map_err(invalid_writer_output)?;
+        let parts = as_list_array(parts).map_err(invalid_writer_output)?;
 
         if rename_id.value_length() != 16
             || partition.null_count() != 0
@@ -307,15 +292,11 @@ impl WriterOutputs {
                 let publish = if !rename_id.is_null(i) && upload_id.is_null(i) && parts.is_null(i) {
                     Uuid::from_slice(rename_id.value(i))
                         .map(Publish::Rename)
-                        .map_err(|e| {
-                            internal_datafusion_err!("invalid output of a writer task: {e}")
-                        })
+                        .map_err(invalid_writer_output)
                 } else if rename_id.is_null(i) && !upload_id.is_null(i) && !parts.is_null(i) {
                     let list = parts.value(i);
                     as_string_array(list.as_ref())
-                        .map_err(|e| {
-                            internal_datafusion_err!("invalid output of a writer task: {e}")
-                        })
+                        .map_err(invalid_writer_output)
                         .map(|arr| Publish::Multipart {
                             upload_id: upload_id.value(i).to_string(),
                             parts: (0..arr.len()).map(|j| arr.value(j).to_string()).collect(),
@@ -915,11 +896,7 @@ impl WriteCommit {
         remove_leftover_objects(store, &self.table_path, &self.write_id).await;
     }
 
-    fn commit_files(
-        &self,
-        files: Vec<StagedFile>,
-        any_retried: bool,
-    ) -> BoxFuture<'static, Result<()>> {
+    async fn commit_files(&self, files: Vec<StagedFile>, any_retried: bool) -> Result<()> {
         let commit = self.clone();
         run_to_end(async move {
             let result = commit.clone().publish(files).await;
@@ -928,8 +905,8 @@ impl WriteCommit {
             }
             result
         })
-        .map(|result| result.map_err(NonRetryableError::wrap))
-        .boxed()
+        .await
+        .map_err(NonRetryableError::wrap)
     }
 }
 
@@ -971,6 +948,40 @@ impl WriteCommitGates {
     }
 }
 
+/// Shared registry of staged files emitted by in-process writer tasks (`local` mode)
+/// so [`CommitAbandonGuard`] retains ownership across intermediate channel buffers
+/// (such as `CoalescePartitionsExec`) on both error and stream cancellation.
+#[derive(Debug)]
+pub(crate) struct InProcessStagedFiles(HashMap<Uuid, Arc<Mutex<Vec<StagedFile>>>>);
+
+impl InProcessStagedFiles {
+    pub(crate) fn for_write(
+        context: &TaskContext,
+        write_id: &Uuid,
+    ) -> Option<Arc<Mutex<Vec<StagedFile>>>> {
+        context
+            .session_config()
+            .get_extension::<Self>()
+            .and_then(|ext| ext.0.get(write_id).cloned())
+    }
+
+    fn attach(
+        context: &TaskContext,
+        write_id: Uuid,
+    ) -> (Arc<TaskContext>, Arc<Mutex<Vec<StagedFile>>>) {
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        let mut map = context
+            .session_config()
+            .get_extension::<Self>()
+            .map(|ext| ext.0.clone())
+            .unwrap_or_default();
+        map.insert(write_id, Arc::clone(&shared));
+        let context = task_context_with_extension(context, Arc::new(Self(map)));
+        let context = task_context_with_extension(&context, Arc::new(EagerShuffleRead));
+        (context, shared)
+    }
+}
+
 /// Removes leftover `_staged-<write_id>-*` objects on rename-based stores when
 /// a distributed write job fails or is canceled before [`FileWriteCommitExec`] publishes.
 #[derive(Debug, Clone)]
@@ -979,6 +990,7 @@ pub struct AbortedWriteCleanup {
     table_path: Path,
     write_id: Uuid,
     gate: Arc<AtomicU8>,
+    initial_sweep_done: Arc<AtomicBool>,
 }
 
 impl AbortedWriteCleanup {
@@ -1004,6 +1016,7 @@ impl AbortedWriteCleanup {
                     table_path: write.table_path.clone(),
                     write_id: write.write_id,
                     gate,
+                    initial_sweep_done: Arc::new(AtomicBool::new(false)),
                 });
             }
             Ok(TreeNodeRecursion::Continue)
@@ -1014,6 +1027,11 @@ impl AbortedWriteCleanup {
             task_context_with_extension(context, Arc::new(WriteCommitGates(gates)))
         };
         Ok((context, cleanups))
+    }
+
+    /// Returns whether the initial post-`CloseJob` directory sweep has started.
+    pub fn initial_sweep_done(&self) -> bool {
+        self.initial_sweep_done.load(Ordering::Acquire)
     }
 
     /// Atomically marks the write as aborted unless publication has already started.
@@ -1036,6 +1054,7 @@ impl AbortedWriteCleanup {
         if !self.mark_aborted() {
             return std::future::ready(()).boxed();
         }
+        self.initial_sweep_done.store(true, Ordering::Release);
         let store = Arc::clone(&self.store);
         let table_path = self.table_path.clone();
         let write_id = self.write_id;
@@ -1052,21 +1071,47 @@ impl AbortedWriteCleanup {
 struct CommitAbandonGuard {
     commit: WriteCommit,
     files: Vec<StagedFile>,
+    in_process: Arc<Mutex<Vec<StagedFile>>>,
     armed: bool,
 }
 
 impl CommitAbandonGuard {
-    fn new(commit: WriteCommit) -> Self {
+    fn new(commit: WriteCommit, in_process: Arc<Mutex<Vec<StagedFile>>>) -> Self {
         Self {
             commit,
             files: Vec::new(),
+            in_process,
             armed: true,
         }
     }
 
     fn disarm(&mut self) -> Vec<StagedFile> {
         self.armed = false;
+        self.in_process
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         std::mem::take(&mut self.files)
+    }
+
+    fn take_abandoned(&mut self) -> Vec<StagedFile> {
+        self.armed = false;
+        let mut files = std::mem::take(&mut self.files);
+        let shared = std::mem::take(
+            &mut *self
+                .in_process
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if !shared.is_empty() {
+            let mut seen: HashSet<Path> = files.iter().map(|f| f.location.clone()).collect();
+            for file in shared {
+                if seen.insert(file.location.clone()) {
+                    files.push(file);
+                }
+            }
+        }
+        files
     }
 }
 
@@ -1075,7 +1120,7 @@ impl Drop for CommitAbandonGuard {
         if !self.armed {
             return;
         }
-        let files = std::mem::take(&mut self.files);
+        let files = self.take_abandoned();
         if files.is_empty() {
             return;
         }
@@ -1293,13 +1338,14 @@ impl ExecutionPlan for FileWriteCommitExec {
             );
         }
         let commit = self.write_commit(&context)?;
-        let input = self.input.execute(0, Arc::clone(&context))?;
+        let (input_context, in_process) = InProcessStagedFiles::attach(&context, commit.write_id);
+        let input = self.input.execute(0, input_context)?;
         let schema = self.schema();
         let output = stream::once(async move {
             // Declare `guard` before `input` so `input` drops first on cancellation
             // or error, stopping any in-process writer tasks before `guard` aborts
             // already-received staged files.
-            let mut guard = CommitAbandonGuard::new(commit.clone());
+            let mut guard = CommitAbandonGuard::new(commit.clone(), in_process);
             let mut input = input;
             let mut outputs = WriterOutputs::default();
             let mut read_error = None;
@@ -1319,29 +1365,20 @@ impl ExecutionPlan for FileWriteCommitExec {
                     }
                 }
             }
+            drop(input);
             if let Some(e) = read_error {
-                // Drain any sibling writer batches already buffered in `input` (e.g., inside
-                // `CoalescePartitionsExec`'s channel) before dropping `input`, so files whose
-                // task guards already disarmed are collected and removed here.
-                while let Some(Some(item)) = input.next().now_or_never() {
-                    if let Ok(batch) = item {
-                        let _ = outputs.add_batch(&commit.table_path, &batch, &mut guard.files);
-                    }
-                }
-                drop(input);
-                let files = guard.disarm();
+                let files = guard.take_abandoned();
                 if !files.is_empty() {
                     commit.remove(files).await;
                 }
                 return Err(e);
             }
-            drop(input);
             let (count, any_retried) = match outputs.finish().and_then(|res| {
                 WriteCommitGates::begin_publish(&context, &commit.write_id).map(|()| res)
             }) {
                 Ok(res) => res,
                 Err(e) => {
-                    let files = guard.disarm();
+                    let files = guard.take_abandoned();
                     if !files.is_empty() {
                         commit.remove(files).await;
                     }
@@ -1459,7 +1496,8 @@ mod tests {
             overwrite: bool,
         ) -> BoxFuture<'static, Result<()>> {
             self.store.clear_requests();
-            self.write_commit(overwrite).commit_files(files, false)
+            let commit = self.write_commit(overwrite);
+            async move { commit.commit_files(files, false).await }.boxed()
         }
 
         async fn commit(&self, files: Vec<StagedFile>) -> Result<()> {

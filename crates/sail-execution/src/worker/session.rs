@@ -194,7 +194,7 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
     use object_store::memory::InMemory;
     use sail_common_datafusion::extension::{
-        SessionExtensionAccessor, TaskAttempt, task_context_with_extension,
+        SessionExtensionAccessor, TaskAttemptNumber, task_context_with_extension,
     };
     use sail_common_datafusion::session::multipart::MultipartStoreProvider;
     use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
@@ -642,12 +642,12 @@ mod tests {
             Publisher::try_new(&job, &memory_url)?,
             Publisher::Multipart { .. }
         ));
-        let attempt_ctx = task_context_with_extension(&job, Arc::new(TaskAttempt(1)));
+        let attempt_ctx = task_context_with_extension(&job, Arc::new(TaskAttemptNumber(1)));
         assert!(matches!(
             Publisher::try_new(&attempt_ctx, &memory_url)?,
             Publisher::Multipart { .. }
         ));
-        assert_eq!(TaskAttempt::of(&attempt_ctx), Some(1));
+        assert_eq!(TaskAttemptNumber::of(&attempt_ctx), Some(1));
         assert_eq!(
             job.scalar_functions().len(),
             worker.scalar_functions().len()

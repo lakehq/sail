@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,6 +13,7 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream::SelectAll;
 use futures::{Stream, StreamExt};
+use indexmap::IndexMap;
 use sail_common::actor::ActorContext;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::session::job::QueryCancellation;
@@ -86,7 +87,7 @@ struct JobOutputStream {
     emitted: HashSet<OutputPartition>,
     /// Aborted attempt errors observed while `Active`, cleared if a retry stream replaces
     /// that partition or surfaced when `receiver` closes into `Draining` without replacement.
-    aborted: HashMap<OutputPartition, TaskStreamError>,
+    aborted: IndexMap<OutputPartition, TaskStreamError>,
 }
 
 impl JobOutputStream {
@@ -97,7 +98,7 @@ impl JobOutputStream {
                 inner: Box::pin(SelectAll::new()),
             },
             emitted: HashSet::new(),
-            aborted: HashMap::new(),
+            aborted: IndexMap::new(),
         }
     }
 }
@@ -216,7 +217,7 @@ impl Stream for JobOutputStream {
                         };
                         return Poll::Ready(Some(Err(DataFusionError::External(Box::new(error)))));
                     }
-                    self.aborted.remove(&OutputPartition::from(&key));
+                    self.aborted.shift_remove(&OutputPartition::from(&key));
                     inner.iter_mut().for_each(|s| s.mute_if_needed(&key));
                     inner.push(TaskStreamWrapper::new(key, stream));
                     self.state = JobOutputState::Active { receiver, inner };
@@ -692,7 +693,7 @@ mod tests {
             sender
                 .try_send(JobOutputItem::Stream {
                     key: stream_key(),
-                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::Aborted(None))])),
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::aborted(None))])),
                     retry_cause: None,
                 })
                 .is_ok()
@@ -732,7 +733,7 @@ mod tests {
             sender
                 .try_send(JobOutputItem::Stream {
                     key: stream_key(),
-                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::Aborted(None))])),
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::aborted(None))])),
                     retry_cause: None,
                 })
                 .is_ok()
@@ -761,7 +762,7 @@ mod tests {
             sender
                 .try_send(JobOutputItem::Stream {
                     key: stream_key(),
-                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::Aborted(None))])),
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::aborted(None))])),
                     retry_cause: None,
                 })
                 .is_ok()

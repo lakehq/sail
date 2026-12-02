@@ -1004,15 +1004,7 @@ fn plan_job_graph_stages(
             create_rescale_input(child, coalesce.output_partitions(), graph, scalar_context)?
         };
         PlannedSubtree::without_pending_scalar_subquery_expr(plan)
-    } else if subtree.plan.is::<SystemTableExec>()
-        || subtree.plan.is::<CatalogCommandExec>()
-        || is_coordinator_lake_procedure(&subtree.plan)
-        || subtree.plan.is::<FileDeleteExec>()
-        || subtree.plan.is::<DeltaCommitExec>()
-        || subtree.plan.is::<IcebergCommitExec>()
-        || subtree.plan.is::<RemoteCheckpointCommitExec>()
-        || subtree.plan.is::<FileWriteCommitExec>()
-    {
+    } else if is_driver_stage_node(&subtree.plan) {
         if matches!(driver_stage_handling, DriverStageHandling::PreserveRoot) {
             subtree.into_planned_subtree()
         } else {
@@ -1303,23 +1295,18 @@ fn build_barrier_job_graph(
         .map(|precondition| precondition.plan)
         .collect::<Vec<_>>();
     let plan_is_driver_stage = is_root_driver_stage_plan(barrier.plan());
-    let plan = if plan_is_driver_stage {
-        plan_job_graph_stages(
-            barrier.plan().clone(),
-            usage,
-            graph,
-            DriverStageHandling::PreserveRoot,
-            scalar_context,
-        )?
+    let plan_driver_stage_handling = if plan_is_driver_stage {
+        DriverStageHandling::PreserveRoot
     } else {
-        plan_job_graph_stages(
-            barrier.plan().clone(),
-            usage,
-            graph,
-            DriverStageHandling::CreateStage,
-            scalar_context,
-        )?
+        DriverStageHandling::CreateStage
     };
+    let plan = plan_job_graph_stages(
+        barrier.plan().clone(),
+        usage,
+        graph,
+        plan_driver_stage_handling,
+        scalar_context,
+    )?;
     let barrier_has_pending_scalar_subquery_expr =
         preconditions_have_pending_scalar_subquery_expr || plan.has_pending_scalar_subquery_expr;
     let barrier = Arc::new(BarrierExec::new(preconditions, plan.plan)) as Arc<dyn ExecutionPlan>;
@@ -1336,34 +1323,23 @@ fn build_barrier_job_graph(
 fn is_root_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
     let mut current = plan;
     loop {
-        if is_driver_stage_plan(current) {
+        if is_driver_stage_node(current) {
             return true;
-        }
-        if let Some(cooperative) = current.downcast_ref::<CooperativeExec>() {
+        } else if let Some(cooperative) = current.downcast_ref::<CooperativeExec>() {
             current = cooperative.input();
-            continue;
-        }
-        if let Some(shared) = current.downcast_ref::<SharedCteExec>() {
+        } else if let Some(shared) = current.downcast_ref::<SharedCteExec>() {
             current = shared.input();
-            continue;
-        }
-        if let Some(scalar) = current.downcast_ref::<ScalarSubqueryExec>() {
+        } else if let Some(scalar) = current.downcast_ref::<ScalarSubqueryExec>() {
             current = scalar.input();
-            continue;
-        }
-        if let Some(barrier) = current.downcast_ref::<BarrierExec>() {
+        } else if let Some(barrier) = current.downcast_ref::<BarrierExec>() {
             current = barrier.plan();
-            continue;
+        } else {
+            return false;
         }
-        return false;
     }
 }
 
-fn is_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
-        return is_driver_stage_plan(cooperative.input());
-    }
-
+fn is_driver_stage_node(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<SystemTableExec>()
         || plan.is::<CatalogCommandExec>()
         || is_coordinator_lake_procedure(plan)
@@ -1778,6 +1754,8 @@ mod tests {
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
     use sail_catalog::command::CatalogCommand;
     use sail_celeborn::common::PartitionSplitMode;
+    use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
+    use sail_data_source::listing::commit::FileWriteCommitExec;
     use sail_physical_plan::barrier::BarrierExec;
     use sail_physical_plan::catalog_command::CatalogCommandExec;
     use sail_physical_plan::coalesce::CoalesceExec;
@@ -3692,8 +3670,6 @@ mod tests {
 
     fn parquet_write_plan(partitions: usize) -> Arc<dyn ExecutionPlan> {
         use datafusion::common::config::TableParquetOptions;
-        use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
-        use sail_data_source::listing::commit::FileWriteCommitExec;
 
         let write_id = uuid::Uuid::from_u128(1);
         let input = Arc::new(EmptyExec::new(schema()).with_partitions(partitions));
@@ -3727,8 +3703,6 @@ mod tests {
     /// Returns the index of the writer stage and the index of the commit stage.
     fn assert_parquet_write_stages(graph: &JobGraph, partitions: usize) -> (usize, usize) {
         use datafusion::common::tree_node::TreeNode;
-        use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
-        use sail_data_source::listing::commit::FileWriteCommitExec;
 
         let find = |predicate: fn(&Arc<dyn ExecutionPlan>) -> bool| {
             let stages = graph
@@ -3772,8 +3746,6 @@ mod tests {
 
     #[test]
     fn test_job_graph_places_file_write_commit_on_driver() {
-        use sail_data_source::listing::commit::FileWriteCommitExec;
-
         // A single writer partition also runs on a worker, and no trailing worker
         // pass-through stage is appended after the root `Driver` commit stage.
         for partitions in [1, 2, 8] {

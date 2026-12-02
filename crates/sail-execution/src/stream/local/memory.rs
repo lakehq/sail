@@ -99,7 +99,7 @@ impl MemoryStream {
             .map(|receiver| match receiver {
                 Ok(Ok(receiver)) => source(receiver),
                 Ok(Err(error)) => futures::stream::iter([Err(error)]).boxed(),
-                Err(_) => futures::stream::iter([Err(TaskStreamError::Aborted(None))]).boxed(),
+                Err(_) => futures::stream::iter([Err(TaskStreamError::aborted(None))]).boxed(),
             })
             .flatten_stream();
         (tx, Box::pin(output))
@@ -112,7 +112,7 @@ pub(crate) type MemoryStreamWaiter =
 
 fn source(receiver: QueueReader<RecordBatch, RemoteError>) -> TaskStreamSource {
     Box::pin(
-        receiver.map(|item| item.map_err(|QueueAborted(cause)| TaskStreamError::Aborted(cause))),
+        receiver.map(|item| item.map_err(|QueueAborted(cause)| TaskStreamError::aborted(cause))),
     )
 }
 
@@ -206,7 +206,13 @@ impl TaskStreamSink for MemoryStreamSink {
 
     async fn fail(self: Box<Self>, cause: CommonErrorCause) -> Result<()> {
         let Self { writer, .. } = *self;
-        writer.abort(Some(RemoteError { cause }));
+        let remote = match cause {
+            CommonErrorCause::StreamAborted(inner) => {
+                inner.map(|cause| RemoteError { cause: *cause })
+            }
+            cause => Some(RemoteError { cause }),
+        };
+        writer.abort(remote);
         Ok(())
     }
 }
@@ -218,6 +224,7 @@ mod tests {
     use datafusion::arrow::array::{AsArray, BinaryArray, Int32Array, RecordBatchOptions};
     use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use futures::TryStreamExt;
+    use sail_common_datafusion::error::StreamAbortedError;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -351,7 +358,7 @@ mod tests {
         assert!(matches!(sink.abort().now_or_never(), Some(Ok(()))));
         assert!(matches!(
             read(&mut reader).await,
-            Err(TaskStreamError::Aborted(None))
+            Err(TaskStreamError::Aborted(StreamAbortedError(None)))
         ));
         assert_eq!(read(&mut reader).await?, None);
         Ok(())
@@ -400,12 +407,12 @@ mod tests {
 
             for mut sub in [reader, streams[0].subscribe()?] {
                 match (mode, read(&mut sub).await) {
-                    (0 | 1, Err(TaskStreamError::Aborted(None))) => {}
+                    (0 | 1, Err(TaskStreamError::Aborted(StreamAbortedError(None)))) => {}
                     (
                         2,
-                        Err(TaskStreamError::Aborted(Some(RemoteError {
+                        Err(TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
                             cause: CommonErrorCause::Execution(msg),
-                        }))),
+                        })))),
                     ) if msg == "producer boom" => {}
                     other => return Err(format!("unexpected stream outcome: {other:?}").into()),
                 }
@@ -562,7 +569,7 @@ mod tests {
         drop(waiter);
         assert!(matches!(
             read(&mut reader).await,
-            Err(TaskStreamError::Aborted(None))
+            Err(TaskStreamError::Aborted(StreamAbortedError(None)))
         ));
         assert_eq!(read(&mut reader).await?, None);
         Ok(())

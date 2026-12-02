@@ -272,9 +272,6 @@ impl DriverActor {
                     .update_task(&key, TaskState::Succeeded, message, cause);
                 self.unassign_task(ctx, &key);
                 self.refresh_job(ctx, key.job_id);
-                for cleanup in self.job_scheduler.late_abort_cleanups(key.job_id) {
-                    tokio::spawn(cleanup.run());
-                }
                 self.run_tasks(ctx);
                 self.reconcile_worker_demands(ctx);
             }
@@ -295,6 +292,11 @@ impl DriverActor {
                     .update_task(&key, TaskState::Canceled, message, cause);
                 // Task cancellation must have been initiated by the driver itself,
                 // so it is a no-op to handle canceled tasks here.
+            }
+        }
+        if !matches!(status, TaskStatus::Running) {
+            for cleanup in self.job_scheduler.late_abort_cleanups(key.job_id) {
+                tokio::spawn(cleanup.run());
             }
         }
         ActorAction::Continue
@@ -906,52 +908,22 @@ mod tests {
     use object_store::path::Path as ObjectPath;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
     use sail_common::actor::{Actor, ActorContext, ActorSystem};
-    use sail_common::config::{AppConfig, SystemCatalogStore};
-    use sail_common::runtime::RuntimeHandle;
     use sail_data_source::listing::commit::FileWriteCommitExec;
     use url::Url;
     use uuid::Uuid;
 
-    use crate::driver::job_scheduler::event_reporter;
+    use crate::driver::job_scheduler::test_driver_args;
     use crate::driver::output::JobOutputOutcome;
-    use crate::driver::{DriverActor, DriverComponents, DriverOptions, TaskStatus};
-    use crate::id::{DriverId, TaskKey};
-    use crate::worker_manager::LocalWorkerManager;
+    use crate::driver::{DriverActor, TaskStatus};
+    use crate::id::TaskKey;
 
     #[tokio::test]
-    async fn clean_up_job_and_late_succeeded_task_sweep_staged_files_of_aborted_write()
+    async fn clean_up_job_and_late_terminal_tasks_sweep_staged_files_of_aborted_write()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut config = AppConfig::load()?;
-        config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
-        let reporter = event_reporter(&config)?;
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        let make_options = |name: &str| {
-            DriverOptions::try_new(&config, runtime.clone(), name.into(), DriverId::from(1), 0)
-        };
-
         let mut system = ActorSystem::new();
-        let other = system.spawn::<DriverActor>((
-            make_options("driver-abort-cleanup-sink")?,
-            DriverComponents {
-                worker_manager: Box::new(LocalWorkerManager::new(
-                    runtime.clone(),
-                    SessionContext::new(),
-                )),
-                event_reporter: reporter.clone(),
-            },
-        ));
+        let other = system.spawn::<DriverActor>(test_driver_args("driver-abort-cleanup-sink")?);
         let mut ctx = ActorContext::new(&other);
-        let mut actor = DriverActor::new((
-            make_options("driver-abort-cleanup")?,
-            DriverComponents {
-                worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
-                event_reporter: reporter,
-            },
-        ));
+        let mut actor = DriverActor::new(test_driver_args("driver-abort-cleanup")?);
 
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let session = SessionContext::new();
@@ -974,6 +946,7 @@ mod tests {
                 .job_scheduler
                 .accept_job(&mut ctx, plan, session.task_ctx())?;
         actor.refresh_job(&mut ctx, job_id);
+        assert!(actor.job_scheduler.late_abort_cleanups(job_id).is_empty());
 
         let stage_object = || {
             let store = Arc::clone(&store);
@@ -1017,23 +990,29 @@ mod tests {
         let _ = actor.handle_clean_up_job(&mut ctx, job_id, JobOutputOutcome::Canceled);
         wait_until_only_keep().await?;
 
-        // A worker task finishing right after `CleanUpJob` swept the directory still has its
-        // newly staged object removed when `UpdateTask(Succeeded)` lands.
-        let _staged_late = stage_object().await?;
-        let _ = actor.handle_update_task(
-            &mut ctx,
-            TaskKey {
-                job_id,
-                stage: 0,
-                partition: 0,
-                attempt: 0,
-            },
-            TaskStatus::Succeeded,
-            None,
-            None,
-            Some(1),
-        );
-        wait_until_only_keep().await?;
+        // Any slow worker task finishing after the initial `CleanUpJob` sweep — whether with
+        // `Succeeded`, `Failed`, or `Canceled` — triggers a re-sweep of newly staged objects.
+        for (seq, status) in [
+            (1, TaskStatus::Succeeded),
+            (2, TaskStatus::Failed),
+            (3, TaskStatus::Canceled),
+        ] {
+            let _staged_late = stage_object().await?;
+            let _ = actor.handle_update_task(
+                &mut ctx,
+                TaskKey {
+                    job_id,
+                    stage: 0,
+                    partition: 0,
+                    attempt: 0,
+                },
+                status,
+                None,
+                None,
+                Some(seq),
+            );
+            wait_until_only_keep().await?;
+        }
         Ok(())
     }
 }

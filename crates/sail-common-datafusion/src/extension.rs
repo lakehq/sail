@@ -107,9 +107,9 @@ pub fn task_context_with_extension<T: Send + Sync + 'static>(
 /// Distributed task runners attach this extension to each attempt's [`TaskContext`].
 /// Plans executed outside a distributed task runner run a single attempt and omit it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TaskAttempt(pub usize);
+pub struct TaskAttemptNumber(pub usize);
 
-impl TaskAttempt {
+impl TaskAttemptNumber {
     /// Returns the 0-based attempt number of the task, if running inside a distributed task.
     pub fn of(context: &TaskContext) -> Option<usize> {
         context
@@ -119,17 +119,22 @@ impl TaskAttempt {
     }
 }
 
+/// Disables batch coalescing in distributed shuffle readers so commit operators receive
+/// each producer batch immediately as it arrives rather than buffering across producers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EagerShuffleRead;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_task_attempt_of_task_context() {
-        assert_eq!(TaskAttempt::of(&TaskContext::default()), None);
+    fn test_task_attempt_number_of_task_context() {
+        assert_eq!(TaskAttemptNumber::of(&TaskContext::default()), None);
         let context =
-            task_context_with_extension(&TaskContext::default(), Arc::new(TaskAttempt(0)));
-        assert_eq!(TaskAttempt::of(&context), Some(0));
-        let retried = task_context_with_extension(&context, Arc::new(TaskAttempt(2)));
-        assert_eq!(TaskAttempt::of(&retried), Some(2));
+            task_context_with_extension(&TaskContext::default(), Arc::new(TaskAttemptNumber(0)));
+        assert_eq!(TaskAttemptNumber::of(&context), Some(0));
+        let retried = task_context_with_extension(&context, Arc::new(TaskAttemptNumber(2)));
+        assert_eq!(TaskAttemptNumber::of(&retried), Some(2));
     }
 }

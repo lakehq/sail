@@ -18,7 +18,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use object_store::path::Path;
 use sail_common_datafusion::data_type::coalesce_batch_size;
 use sail_common_datafusion::error::panic_message;
-use sail_common_datafusion::extension::TaskAttempt;
+use sail_common_datafusion::extension::TaskAttemptNumber;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -33,8 +33,8 @@ use crate::formats::parquet::writer::resources::{
 use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
 use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
 use crate::listing::commit::{
-    WRITER_OUTPUT_BATCH_BYTES, WRITER_OUTPUT_BATCH_ROWS, file_wire_bytes, writer_empty_batch,
-    writer_files_batch,
+    InProcessStagedFiles, WRITER_OUTPUT_BATCH_BYTES, WRITER_OUTPUT_BATCH_ROWS, file_wire_bytes,
+    writer_empty_batch, writer_files_batch,
 };
 use crate::listing::part_file::part_file_name;
 use crate::listing::staging::{Publisher, StagedFile};
@@ -118,6 +118,7 @@ struct TaskFiles {
     publisher: Publisher,
     table_path: Path,
     write_id: Uuid,
+    in_process: Option<Arc<Mutex<Vec<StagedFile>>>>,
     state: Mutex<TaskFilesState>,
     /// Canceled when the task has ended without emitting all staged files.
     abandoned: CancellationToken,
@@ -133,11 +134,17 @@ struct TaskFilesState {
 }
 
 impl TaskFiles {
-    fn new(publisher: Publisher, table_path: Path, write_id: Uuid) -> Self {
+    fn new(
+        publisher: Publisher,
+        table_path: Path,
+        write_id: Uuid,
+        in_process: Option<Arc<Mutex<Vec<StagedFile>>>>,
+    ) -> Self {
         Self {
             publisher,
             table_path,
             write_id,
+            in_process,
             state: Mutex::new(TaskFilesState::default()),
             abandoned: CancellationToken::new(),
         }
@@ -245,8 +252,14 @@ impl TaskFiles {
             retried,
             &state.staged[start..end],
         )?;
+        let mut in_process = self
+            .in_process
+            .as_ref()
+            .map(|shared| shared.lock().unwrap_or_else(PoisonError::into_inner));
         for slot in &mut state.staged[start..end] {
-            slot.take();
+            if let (Some(file), Some(shared)) = (slot.take(), in_process.as_deref_mut()) {
+                shared.push(file);
+            }
         }
         state.next = end;
         if state.next >= total_files {
@@ -679,6 +692,27 @@ pub(super) fn write_partition(
     reservation: MemoryReservation,
     metrics: ParquetWriteMetrics,
 ) -> impl Stream<Item = Result<RecordBatch>> + Send {
+    struct Emitter {
+        guard: AbandonGuard,
+        partition: usize,
+        partitions: usize,
+        retried: bool,
+    }
+
+    impl Emitter {
+        fn next(self) -> Option<(Result<RecordBatch>, State)> {
+            match self
+                .guard
+                .0
+                .next_batch(self.partition, self.partitions, self.retried)
+            {
+                Ok(Some(batch)) => Some((Ok(batch), State::Emit(self))),
+                Ok(None) => None,
+                Err(e) => Some((Err(e), State::Ended)),
+            }
+        }
+    }
+
     enum State {
         Write(
             Box<(
@@ -688,12 +722,7 @@ pub(super) fn write_partition(
                 ParquetWriteMetrics,
             )>,
         ),
-        Emit {
-            guard: AbandonGuard,
-            partition: usize,
-            partitions: usize,
-            retried: bool,
-        },
+        Emit(Emitter),
         Ended,
     }
 
@@ -706,61 +735,31 @@ pub(super) fn write_partition(
                     task.publisher.clone(),
                     task.table_path.clone(),
                     task.write_id,
+                    InProcessStagedFiles::for_write(&task.context, &task.write_id),
                 ));
-                let guard = AbandonGuard(Arc::clone(&files));
-                let partition = task.partition;
-                let partitions = task.partitions;
-                let retried = TaskAttempt::of(&task.context).is_some_and(|attempt| attempt > 0);
-                let written = AssertUnwindSafe(write_files(
-                    task,
-                    Arc::clone(&files),
-                    input,
-                    reservation,
-                    metrics,
-                ))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|panic| {
-                    internal_err!(
-                        "a writer task of the write has panicked: {}",
-                        panic_message(panic.as_ref())
-                    )
-                });
+                let emitter = Emitter {
+                    guard: AbandonGuard(Arc::clone(&files)),
+                    partition: task.partition,
+                    partitions: task.partitions,
+                    retried: TaskAttemptNumber::of(&task.context)
+                        .is_some_and(|attempt| attempt > 0),
+                };
+                let written =
+                    AssertUnwindSafe(write_files(task, files, input, reservation, metrics))
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|panic| {
+                            internal_err!(
+                                "a writer task of the write has panicked: {}",
+                                panic_message(panic.as_ref())
+                            )
+                        });
                 match written {
-                    Ok(()) => match guard.0.next_batch(partition, partitions, retried) {
-                        Ok(Some(batch)) => Some((
-                            Ok(batch),
-                            State::Emit {
-                                guard,
-                                partition,
-                                partitions,
-                                retried,
-                            },
-                        )),
-                        Ok(None) => None,
-                        Err(e) => Some((Err(e), State::Ended)),
-                    },
+                    Ok(()) => emitter.next(),
                     Err(e) => Some((Err(e), State::Ended)),
                 }
             }
-            State::Emit {
-                guard,
-                partition,
-                partitions,
-                retried,
-            } => match guard.0.next_batch(partition, partitions, retried) {
-                Ok(Some(batch)) => Some((
-                    Ok(batch),
-                    State::Emit {
-                        guard,
-                        partition,
-                        partitions,
-                        retried,
-                    },
-                )),
-                Ok(None) => None,
-                Err(e) => Some((Err(e), State::Ended)),
-            },
+            State::Emit(emitter) => emitter.next(),
             State::Ended => None,
         }
     })

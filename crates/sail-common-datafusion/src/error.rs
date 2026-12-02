@@ -16,6 +16,25 @@ pub struct RemoteError {
     pub cause: CommonErrorCause,
 }
 
+/// An error indicating that an upstream task stream ended without committing.
+#[derive(Debug, Clone)]
+pub struct StreamAbortedError(pub Option<RemoteError>);
+
+impl fmt::Display for StreamAbortedError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(e) => write!(f, "task stream aborted: {e}"),
+            None => write!(f, "task stream aborted"),
+        }
+    }
+}
+
+impl std::error::Error for StreamAbortedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.as_ref().map(|e| e as _)
+    }
+}
+
 /// A mutation may have committed and must not be retried automatically.
 #[derive(Debug, Error)]
 pub struct CommitStateUnknownError {
@@ -282,6 +301,16 @@ impl CommonErrorCause {
             return Self::Python(cause);
         }
 
+        if let Some(e) = error.downcast_ref::<StreamAbortedError>() {
+            return match &e.0 {
+                Some(RemoteError {
+                    cause: Self::StreamAborted(inner),
+                }) => Self::StreamAborted(inner.clone()),
+                Some(RemoteError { cause }) => Self::StreamAborted(Some(Box::new(cause.clone()))),
+                None => Self::StreamAborted(None),
+            };
+        }
+
         if let Some(e) = error.downcast_ref::<RemoteError>() {
             return e.cause.clone();
         }
@@ -481,5 +510,24 @@ mod tests {
                 Box::new(CommonErrorCause::Execution("permanent".into())),
             ))));
         assert!(!non_retryable.is_retryable());
+    }
+
+    #[test]
+    fn stream_aborted_error_preserves_stream_aborted_cause_through_wrappers() {
+        let bare = DataFusionError::External(Box::new(StreamAbortedError(None)));
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&bare),
+            CommonErrorCause::StreamAborted(None)
+        ));
+
+        let with_cause =
+            DataFusionError::External(Box::new(StreamAbortedError(Some(RemoteError {
+                cause: CommonErrorCause::Execution("upstream failed".into()),
+            }))));
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&with_cause),
+            CommonErrorCause::StreamAborted(Some(inner))
+                if matches!(inner.as_ref(), CommonErrorCause::Execution(msg) if msg == "upstream failed")
+        ));
     }
 }

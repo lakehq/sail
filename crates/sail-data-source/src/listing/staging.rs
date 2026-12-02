@@ -82,7 +82,6 @@ use object_store::{
     WriteMultipart,
 };
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
-use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -128,7 +127,7 @@ pub(crate) fn is_staged_name_of_write(name: &str, write_id: &Uuid) -> bool {
 pub(crate) const PUBLISH_CONCURRENCY: usize = 64;
 
 /// How a file that a writer task has uploaded becomes visible.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Publish {
     /// The file is an object at a hidden location in the table directory,
     /// identified by this UUID, which is renamed.

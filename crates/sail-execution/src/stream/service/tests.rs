@@ -16,6 +16,10 @@ use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
 use sail_common::server::ServerBuilder;
+use sail_common_datafusion::error::{
+    CommonErrorCause, PythonErrorCause, RemoteError, StreamAbortedError,
+};
+use sail_python_udf::error::PyErrExtractor;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -29,6 +33,7 @@ use crate::error::ExecutionResult;
 use crate::id::{JobId, TaskKey, TaskStreamKey, TaskStreamKeySet};
 use crate::rpc::{ClientOptions, server_options};
 use crate::shuffle::ShuffleCompression;
+use crate::stream::error::TaskStreamError;
 use crate::stream::r#gen::TaskStreamTicket;
 use crate::stream::local::memory::MemoryStream;
 use crate::stream::local::queue::StreamMemory;
@@ -374,10 +379,6 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
 #[tokio::test]
 async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
 -> Result<(), TestError> {
-    use sail_common_datafusion::error::{CommonErrorCause, PythonErrorCause, RemoteError};
-
-    use crate::stream::error::TaskStreamError;
-
     struct AbortedFetcher(Option<RemoteError>);
 
     #[tonic::async_trait]
@@ -387,7 +388,7 @@ async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
             _key: TaskStreamKeySet,
             sender: oneshot::Sender<ExecutionResult<TaskStreamSource>>,
         ) -> ExecutionResult<()> {
-            let err = TaskStreamError::Aborted(self.0.clone());
+            let err = TaskStreamError::aborted(self.0.clone());
             let _ = sender.send(Ok(Box::pin(futures::stream::iter([Err(err)]))));
             Ok(())
         }
@@ -438,13 +439,32 @@ async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
             .await?;
         let next = stream.next().await;
         match (&remote, next) {
-            (None, Some(Err(TaskStreamError::Aborted(None)))) => {}
+            (None, Some(Err(err @ TaskStreamError::Aborted(StreamAbortedError(None))))) => {
+                let df_err = datafusion::common::DataFusionError::External(Box::new(err));
+                assert!(matches!(
+                    CommonErrorCause::new::<PyErrExtractor>(&df_err),
+                    CommonErrorCause::StreamAborted(None)
+                ));
+            }
             (
                 Some(_),
-                Some(Err(TaskStreamError::Aborted(Some(RemoteError {
-                    cause: CommonErrorCause::Python(PythonErrorCause { summary, .. }),
-                })))),
-            ) if summary == "ValueError: bad row" => {}
+                Some(Err(
+                    err @ TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
+                        cause: CommonErrorCause::Python(PythonErrorCause { .. }),
+                    }))),
+                )),
+            ) => {
+                let df_err = datafusion::common::DataFusionError::External(Box::new(err));
+                assert!(matches!(
+                    CommonErrorCause::new::<PyErrExtractor>(&df_err),
+                    CommonErrorCause::StreamAborted(Some(inner))
+                        if matches!(
+                            inner.as_ref(),
+                            CommonErrorCause::Python(PythonErrorCause { summary, .. })
+                                if summary == "ValueError: bad row"
+                        )
+                ));
+            }
             other => return Err(format!("unexpected Flight abort item: {other:?}").into()),
         }
     }

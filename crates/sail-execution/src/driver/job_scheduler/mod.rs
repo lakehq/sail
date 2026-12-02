@@ -6,7 +6,7 @@ mod state;
 mod topology;
 
 #[cfg(test)]
-pub(crate) use core::tests::event_reporter;
+pub(crate) use core::tests::{event_reporter, test_driver_args};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
