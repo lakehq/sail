@@ -25,6 +25,7 @@ mod logical;
 mod manifest;
 mod migration;
 mod register_table;
+mod remove_orphan_files;
 mod rewrite_data_files;
 mod rewrite_manifests;
 pub(crate) mod snapshot;
@@ -84,10 +85,24 @@ impl LakeProcedureProvider for IcebergLakeSource {
             };
             let (worker_plan, rewrite_plan) = plan_rewrite_data_files(session, *info, call).await?;
             let implementation = LogicalPlan::Extension(Extension {
-                node: Arc::new(IcebergProcedureNode::try_new_rewrite_data_files(
+                node: Arc::new(IcebergProcedureNode::try_new_with_input(
                     call.clone(),
                     worker_plan,
-                    rewrite_plan,
+                    Some(rewrite_plan),
+                )?),
+            });
+            return Ok(LakeProcedurePlan::coordinator(implementation));
+        }
+        if let LakeProcedurePlanningTarget::Table {
+            input: Some(input), ..
+        } = target
+        {
+            let input = remove_orphan_files::project_file_list(*input)?;
+            let implementation = LogicalPlan::Extension(Extension {
+                node: Arc::new(IcebergProcedureNode::try_new_with_input(
+                    call.clone(),
+                    input,
+                    None,
                 )?),
             });
             return Ok(LakeProcedurePlan::coordinator(implementation));
@@ -141,6 +156,7 @@ pub(crate) async fn execute_iceberg_procedure(
     ctx: &TaskContext,
     table: ProcedureTable,
     invocation: LakeProcedureInvocation,
+    input: Option<datafusion::execution::SendableRecordBatchStream>,
 ) -> Result<RecordBatch> {
     let ProcedureTable {
         table_location: _,
@@ -200,6 +216,9 @@ pub(crate) async fn execute_iceberg_procedure(
                 invocation.procedure.schema(),
             )
             .await
+        }
+        IcebergProcedureType::RemoveOrphanFiles => {
+            remove_orphan_files::execute(ctx, &table, &table_url, &invocation, input).await
         }
         IcebergProcedureType::ExpireSnapshots => {
             let operation = expire_snapshots::ExpireSnapshots::from_invocation(&invocation)?;
@@ -375,6 +394,7 @@ mod tests {
                 "cherrypick_snapshot",
                 "rewrite_data_files",
                 "rewrite_manifests",
+                "remove_orphan_files",
                 "expire_snapshots",
                 "migrate",
                 "snapshot",

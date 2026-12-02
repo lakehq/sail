@@ -319,6 +319,39 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::RemoveOrphanFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("older_than", timestamp),
+                    LakeProcedureParameter::optional("location", string),
+                    LakeProcedureParameter::optional("dry_run", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional(
+                        "max_concurrent_deletes",
+                        LakeProcedureDataType::Int32,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "file_list_view",
+                        LakeProcedureDataType::RelationName,
+                    ),
+                    LakeProcedureParameter::optional("equal_schemes", string_map),
+                    LakeProcedureParameter::optional("equal_authorities", string_map),
+                    LakeProcedureParameter::optional("prefix_mismatch_mode", string),
+                    LakeProcedureParameter::optional(
+                        "prefix_listing",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "stream_results",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                ],
+                vec![LakeProcedureField::new(
+                    "orphan_file_location",
+                    string,
+                    false,
+                )],
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::ExpireSnapshots => (
                 vec![
                     LakeProcedureParameter::required("table", string),

@@ -101,7 +101,7 @@ pub(crate) async fn commit_snapshot_operation(
         let strict_catalog = if is_expiration {
             match catalog_table.as_ref() {
                 Some(table) => {
-                    Some(IcebergCatalogCommitCoordinator::load_expiration_table(ctx, table).await?)
+                    Some(IcebergCatalogCommitCoordinator::load_gc_table(ctx, table).await?)
                 }
                 None => None,
             }
@@ -530,7 +530,7 @@ async fn finish_expiration(
                     return plan_err!("Iceberg object-store access changed after expiration");
                 }
                 let pointer = if let Some(expected) = expected_catalog {
-                    let fresh = IcebergCatalogCommitCoordinator::load_expiration_table(
+                    let fresh = IcebergCatalogCommitCoordinator::load_gc_table(
                         ctx,
                         &expected.execution.catalog_table,
                     )
