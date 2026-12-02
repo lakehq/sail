@@ -374,3 +374,53 @@ def test_rest_create_table_rejects_default_below_v3(spark, reference_catalog, pr
         assert not reference_catalog.table_exists(f"{ns}.bad_default")
     finally:
         spark.sql(f"DROP NAMESPACE IF EXISTS {ns} CASCADE")
+
+
+def test_rest_create_table_dotted_vs_nested_and_nested_sort_write(spark, reference_catalog):
+    ns = "rest_dotted_nested"
+    spark.sql(f"CREATE NAMESPACE {ns}")
+    try:
+        spark.sql(
+            f"CREATE TABLE {ns}.p_dot (id INT, `p.x` INT) USING iceberg "
+            "PARTITIONED BY (`p.x`) CLUSTERED BY (id) SORTED BY (`p.x` ASC) INTO 4 BUCKETS"
+        )
+        loaded_dot = reference_catalog.load_table(f"{ns}.p_dot")
+        id_field_id = next(f.field_id for f in loaded_dot.schema().fields if f.name == "id")
+        top_field_id = next(f.field_id for f in loaded_dot.schema().fields if f.name == "p.x")
+        assert [(f.source_id, str(f.transform)) for f in loaded_dot.spec().fields] == [
+            (top_field_id, "identity"),
+            (id_field_id, "bucket[4]"),
+        ]
+        assert [f.source_id for f in loaded_dot.sort_order().fields] == [top_field_id]
+
+        with pytest.raises(Exception, match=r"(?i)not found"):
+            spark.sql(f"CREATE TABLE {ns}.bad_dot (`p.x` INT) USING iceberg PARTITIONED BY (p.x)")
+
+        spark.sql(
+            f"CREATE TABLE {ns}.p_nested (id INT, p STRUCT<x: INT>) USING iceberg "
+            "PARTITIONED BY (p.x) CLUSTERED BY (id) SORTED BY (p.x DESC) INTO 4 BUCKETS"
+        )
+        loaded_nested = reference_catalog.load_table(f"{ns}.p_nested")
+        nested_id_field = next(f.field_id for f in loaded_nested.schema().fields if f.name == "id")
+        struct_field = next(f for f in loaded_nested.schema().fields if f.name == "p")
+        nested_field_id = struct_field.field_type.fields[0].field_id
+        assert [(f.source_id, str(f.transform)) for f in loaded_nested.spec().fields] == [
+            (nested_field_id, "identity"),
+            (nested_id_field, "bucket[4]"),
+        ]
+        assert [f.source_id for f in loaded_nested.sort_order().fields] == [nested_field_id]
+
+        with pytest.raises(Exception, match=r"(?i)not found"):
+            spark.sql(f"CREATE TABLE {ns}.bad_nested (p STRUCT<x: INT>) USING iceberg PARTITIONED BY (`p.x`)")
+
+        spark.sql(
+            f"CREATE TABLE {ns}.nested_sorted (id INT, nested STRUCT<id: INT>) USING iceberg "
+            "CLUSTERED BY (id) SORTED BY (nested.id ASC) INTO 4 BUCKETS"
+        )
+        spark.sql(f"INSERT INTO {ns}.nested_sorted VALUES (1, named_struct('id', 20)), (2, named_struct('id', 10))")
+        assert [tuple(r) for r in spark.sql(f"SELECT id, nested.id FROM {ns}.nested_sorted ORDER BY id").collect()] == [
+            (1, 20),
+            (2, 10),
+        ]
+    finally:
+        spark.sql(f"DROP NAMESPACE IF EXISTS {ns} CASCADE")

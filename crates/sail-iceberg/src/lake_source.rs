@@ -72,8 +72,8 @@ use crate::table::metadata_loader::{
 use crate::table::{Table, find_latest_metadata_file};
 use crate::utils::metadata::metadata_files_for_version;
 use crate::utils::partition_transform::{
-    catalog_partition_field_from_iceberg, format_partition_expr, format_partition_exprs,
-    iceberg_transform_from_partition_field, partition_field_name,
+    format_partition_expr, format_partition_exprs, iceberg_transform_from_partition_field,
+    partition_field_name,
 };
 
 const MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES: usize = 5;
@@ -1436,18 +1436,26 @@ fn partition_columns_from_table_metadata(
         if field.transform == crate::spec::Transform::Void {
             continue;
         }
-        let col_name = schema
-            .name_by_field_id(field.source_id)
-            .map(str::to_string)
-            .ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "Partition field references unknown source column id {}",
-                    field.source_id
-                ))
-            })?;
+        let col_path = if let Some(path) = schema.field_path_by_id(field.source_id) {
+            path.into_iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+        } else {
+            let col_name = schema
+                .name_by_field_id(field.source_id)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    DataFusionError::Plan(format!(
+                        "Partition field references unknown source column id {}",
+                        field.source_id
+                    ))
+                })?;
+            vec![col_name]
+        };
         columns.push(
-            catalog_partition_field_from_iceberg(col_name, field.transform)
-                .map_err(DataFusionError::Plan)?,
+            crate::utils::partition_transform::catalog_partition_field_from_iceberg_path(
+                col_path,
+                field.transform,
+            )
+            .map_err(DataFusionError::Plan)?,
         );
     }
 
@@ -1496,7 +1504,7 @@ pub(crate) fn create_table_partition_spec(
     let mut partition_spec_builder = PartitionSpec::builder();
     for field in partition_by {
         let source_id = iceberg_schema
-            .field_id_by_name(&field.column)
+            .resolve_field_id(&field.column_path, &field.column)
             .ok_or_else(|| {
                 DataFusionError::Plan(format!(
                     "Partition column mismatch: column '{}' not found in schema",

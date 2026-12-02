@@ -532,6 +532,7 @@ pub fn identity_partition_fields(columns: &[String]) -> Vec<CatalogPartitionFiel
         .iter()
         .cloned()
         .map(|column| CatalogPartitionField {
+            column_path: vec![column.clone()],
             column,
             transform: None,
         })

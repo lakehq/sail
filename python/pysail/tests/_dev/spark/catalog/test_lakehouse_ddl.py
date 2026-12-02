@@ -247,3 +247,55 @@ def test_create_table_layout_column_validation_and_case_sensitivity(spark, tmp_p
         spark.conf.set(key, previous)
         for name in (f"ok_{fmt}", f"bad_{fmt}", f"cs_{fmt}", "dup_bucket", "dup_sort"):
             spark.sql(f"DROP TABLE IF EXISTS default.{name}")
+
+
+def test_writer_sort_by_preserves_ascending_nulls_first(spark, tmp_path):
+    import pyarrow.parquet as pq
+
+    spark.conf.set("spark.sql.warehouse.dir", str(tmp_path / "warehouse"))
+    out_dir = tmp_path / "sorted_parquet"
+    tbl_dir = tmp_path / "sorted_table"
+    try:
+        frame = spark.createDataFrame([(2,), (None,), (1,)], schema="v INT")
+        frame.coalesce(1).write.sortBy("v").parquet(str(out_dir))
+        parquet_files = sorted(out_dir.glob("*.parquet"))
+        assert len(parquet_files) == 1
+        assert pq.read_table(parquet_files[0]).column("v").to_pylist() == [None, 1, 2]
+
+        frame.coalesce(1).write.format("parquet").option("path", str(tbl_dir)).sortBy("v").saveAsTable(
+            "default.sorted_tbl"
+        )
+        tbl_files = sorted(tbl_dir.glob("*.parquet"))
+        assert len(tbl_files) == 1
+        assert pq.read_table(tbl_files[0]).column("v").to_pylist() == [None, 1, 2]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS default.sorted_tbl")
+
+
+def test_iceberg_create_table_distinguishes_dotted_column_from_nested_struct_field(spark, tmp_path):
+    dot_dir = tmp_path / "iceberg_dot"
+    nested_dir = tmp_path / "iceberg_nested"
+    dot_loc = escape_sql_string_literal(str(dot_dir))
+    nested_loc = escape_sql_string_literal(str(nested_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE default.iceberg_dot (`p.x` INT, p STRUCT<x: INT>) USING iceberg "
+            f"PARTITIONED BY (`p.x`) LOCATION '{dot_loc}'"
+        )
+        dot_meta = _find_latest_metadata(dot_dir)
+        dot_schema = next(s for s in dot_meta["schemas"] if s["schema-id"] == dot_meta["current-schema-id"])
+        top_id = next(f["id"] for f in dot_schema["fields"] if f["name"] == "p.x")
+        nested_id = next(f for f in dot_schema["fields"] if f["name"] == "p")["type"]["fields"][0]["id"]
+        dot_spec = next(s for s in dot_meta["partition-specs"] if s["spec-id"] == dot_meta["default-spec-id"])
+        assert [f["source-id"] for f in dot_spec["fields"]] == [top_id]
+
+        spark.sql(
+            f"CREATE TABLE default.iceberg_nested (`p.x` INT, p STRUCT<x: INT>) USING iceberg "
+            f"PARTITIONED BY (p.x) LOCATION '{nested_loc}'"
+        )
+        nested_meta = _find_latest_metadata(nested_dir)
+        nested_spec = next(s for s in nested_meta["partition-specs"] if s["spec-id"] == nested_meta["default-spec-id"])
+        assert [f["source-id"] for f in nested_spec["fields"]] == [nested_id]
+    finally:
+        for name in ("iceberg_dot", "iceberg_nested"):
+            spark.sql(f"DROP TABLE IF EXISTS default.{name}")

@@ -1233,6 +1233,7 @@ message CatalogPartitionFieldNode {
   string column = 1;
   PartitionTransformKind transform_kind = 2;
   uint32 transform_value = 3;
+  repeated string column_path = 4;
 }
 
 enum IcebergRowLevelWriteMode {

@@ -8,6 +8,11 @@ pub mod managed;
 mod replacement;
 mod status;
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+
+use datafusion::functions::core::expr_fn::get_field;
 use datafusion_common::Column;
 use datafusion_expr::expr;
 pub use lakehouse::*;
@@ -41,10 +46,55 @@ pub enum PartitionTransform {
     Truncate(u32),
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogPartitionField {
     pub column: String,
+    #[serde(default)]
+    pub column_path: Vec<String>,
     pub transform: Option<PartitionTransform>,
+}
+
+impl CatalogPartitionField {
+    pub fn effective_column_path(&self) -> Cow<'_, [String]> {
+        if self.column_path.is_empty() {
+            Cow::Owned(vec![self.column.clone()])
+        } else {
+            Cow::Borrowed(&self.column_path)
+        }
+    }
+}
+
+impl PartialEq for CatalogPartitionField {
+    fn eq(&self, other: &Self) -> bool {
+        self.column == other.column
+            && self.transform == other.transform
+            && self.effective_column_path().as_ref() == other.effective_column_path().as_ref()
+    }
+}
+
+impl Eq for CatalogPartitionField {}
+
+impl Hash for CatalogPartitionField {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.column.hash(state);
+        self.effective_column_path().as_ref().hash(state);
+        self.transform.hash(state);
+    }
+}
+
+impl PartialOrd for CatalogPartitionField {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (
+            &self.column,
+            self.effective_column_path().as_ref(),
+            &self.transform,
+        )
+            .partial_cmp(&(
+                &other.column,
+                other.effective_column_path().as_ref(),
+                &other.transform,
+            ))
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -73,10 +123,74 @@ pub struct CatalogSortField {
     pub nulls_first: bool,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogTableSort {
     pub column: String,
+    #[serde(default)]
+    pub column_path: Vec<String>,
     pub ascending: bool,
+}
+
+impl CatalogTableSort {
+    pub fn effective_column_path(&self) -> Cow<'_, [String]> {
+        if self.column_path.is_empty() {
+            Cow::Owned(vec![self.column.clone()])
+        } else {
+            Cow::Borrowed(&self.column_path)
+        }
+    }
+
+    pub fn into_sort_expr(self, nulls_first: bool) -> expr::Sort {
+        let path = if self.column_path.is_empty() {
+            vec![self.column]
+        } else {
+            self.column_path
+        };
+        let mut iter = path.into_iter();
+        let root = iter.next().unwrap_or_default();
+        let mut sort_expr = expr::Expr::Column(Column::from_name(root));
+        for field in iter {
+            sort_expr = get_field(sort_expr, field.as_str());
+        }
+        expr::Sort {
+            expr: sort_expr,
+            asc: self.ascending,
+            nulls_first,
+        }
+    }
+}
+
+impl PartialEq for CatalogTableSort {
+    fn eq(&self, other: &Self) -> bool {
+        self.column == other.column
+            && self.ascending == other.ascending
+            && self.effective_column_path().as_ref() == other.effective_column_path().as_ref()
+    }
+}
+
+impl Eq for CatalogTableSort {}
+
+impl Hash for CatalogTableSort {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.column.hash(state);
+        self.effective_column_path().as_ref().hash(state);
+        self.ascending.hash(state);
+    }
+}
+
+impl PartialOrd for CatalogTableSort {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (
+            &self.column,
+            self.effective_column_path().as_ref(),
+            &self.ascending,
+        )
+            .partial_cmp(&(
+                &other.column,
+                other.effective_column_path().as_ref(),
+                &other.ascending,
+            ))
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -89,15 +203,6 @@ pub struct CatalogTableColumnIdentity {
 
 impl From<CatalogTableSort> for expr::Sort {
     fn from(value: CatalogTableSort) -> Self {
-        let CatalogTableSort { column, ascending } = value;
-        expr::Sort {
-            expr: expr::Expr::Column(Column {
-                relation: None,
-                name: column,
-                spans: Default::default(),
-            }),
-            asc: ascending,
-            nulls_first: false,
-        }
+        value.into_sort_expr(false)
     }
 }

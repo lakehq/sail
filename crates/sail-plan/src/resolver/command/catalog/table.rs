@@ -31,6 +31,7 @@ impl UnresolvedPartitionField {
     pub(in super::super) fn into_catalog_field(self) -> CatalogPartitionField {
         CatalogPartitionField {
             column: self.column.join("."),
+            column_path: self.column,
             transform: self.transform,
         }
     }
@@ -65,7 +66,11 @@ pub(in super::super) fn layout_names_match(left: &str, right: &str, case_sensiti
     left == right || (!case_sensitive && spark_case_insensitive_name_eq(left, right))
 }
 
-fn layout_parts_match(left: &[String], right: &[String], case_sensitive: bool) -> bool {
+pub(in super::super) fn layout_parts_match(
+    left: &[String],
+    right: &[String],
+    case_sensitive: bool,
+) -> bool {
     left.len() == right.len()
         && left
             .iter()
@@ -87,7 +92,7 @@ pub(in super::super) fn resolve_layout_column_path<'a, I>(
     parts: &[String],
     case_sensitive: bool,
     clause: LayoutClause,
-) -> PlanResult<String>
+) -> PlanResult<Vec<String>>
 where
     I: IntoIterator<Item = (&'a str, &'a DataType)>,
 {
@@ -146,7 +151,7 @@ where
         resolved.push(field.name().clone());
         current_type = field.data_type();
     }
-    Ok(resolved.join("."))
+    Ok(resolved)
 }
 
 impl PlanResolver<'_> {
@@ -274,10 +279,11 @@ impl PlanResolver<'_> {
         let partition_by =
             self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
         for partition in &partition_by {
-            if columns
-                .iter()
-                .any(|column| column.identity.is_some() && column.name == partition.column)
-            {
+            if columns.iter().any(|column| {
+                column.identity.is_some()
+                    && partition.effective_column_path().as_ref()
+                        == std::slice::from_ref(&column.name)
+            }) {
                 return Err(PlanError::invalid(format!(
                     "PARTITIONED BY IDENTITY column `{}` is not supported",
                     partition.column
@@ -562,7 +568,7 @@ impl PlanResolver<'_> {
                     field.column.join(".")
                 )));
             }
-            let column = if let Some(columns) = columns {
+            let column_path = if let Some(columns) = columns {
                 resolve_layout_column_path(
                     columns.iter().copied(),
                     &field.column,
@@ -570,11 +576,12 @@ impl PlanResolver<'_> {
                     LayoutClause::Partition,
                 )?
             } else {
-                field.column.join(".")
+                field.column.clone()
             };
             seen.push((field.column, norm_transform));
             result.push(CatalogPartitionField {
-                column,
+                column: column_path.join("."),
+                column_path,
                 transform: field.transform,
             });
         }
@@ -752,7 +759,7 @@ impl PlanResolver<'_> {
                     parts.join(".")
                 )));
             }
-            let resolved_col = if let Some(columns) = columns {
+            let column_path = if let Some(columns) = columns {
                 resolve_layout_column_path(
                     columns.iter().copied(),
                     &parts,
@@ -760,8 +767,9 @@ impl PlanResolver<'_> {
                     LayoutClause::Sort,
                 )?
             } else {
-                parts.join(".")
+                parts.clone()
             };
+            let resolved_col = column_path.join(".");
             seen.push((parts, norm_transform));
             let column = match transform {
                 None | Some(PartitionTransform::Identity) => resolved_col,
@@ -781,7 +789,11 @@ impl PlanResolver<'_> {
                     format!("truncate({width}, {resolved_col})")
                 }
             };
-            result.push(CatalogTableSort { column, ascending });
+            result.push(CatalogTableSort {
+                column,
+                column_path,
+                ascending,
+            });
         }
         Ok(result)
     }
@@ -818,6 +830,7 @@ impl PlanResolver<'_> {
                     case_sensitive,
                     LayoutClause::Bucket,
                 )?
+                .one()?
             } else {
                 col.clone()
             };
@@ -1366,6 +1379,71 @@ mod tests {
             Some(&ambig_columns),
         )?;
         assert_eq!(exact[0].column, "ID");
+        Ok(())
+    }
+
+    #[test]
+    fn distinguishes_dotted_top_level_column_from_nested_struct_field_and_builds_sort_expr()
+    -> PlanResult<()> {
+        let ctx = SessionContext::new();
+        let struct_p = DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, true)]));
+        let int_type = DataType::Int32;
+        let columns = [("p.x", &int_type), ("p", &struct_p)];
+
+        let ci = resolver_with_case_sensitivity(&ctx, false)?;
+        let part = ci.resolve_partition_fields(
+            vec![
+                UnresolvedPartitionField {
+                    column: vec!["P.X".into()],
+                    transform: None,
+                },
+                UnresolvedPartitionField {
+                    column: vec!["P".into(), "X".into()],
+                    transform: None,
+                },
+            ],
+            Some(&columns),
+        )?;
+        assert_eq!(part[0].column, "p.x");
+        assert_eq!(part[0].column_path, vec!["p.x".to_string()]);
+        assert_eq!(part[1].column, "p.x");
+        assert_eq!(part[1].column_path, vec!["p".to_string(), "x".to_string()]);
+        assert_ne!(part[0], part[1]);
+
+        let sort = ci.resolve_catalog_table_sort(
+            vec![
+                spec::SortOrder {
+                    child: Box::new(attr_expr(&["P.X"])),
+                    direction: spec::SortDirection::Ascending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                },
+                spec::SortOrder {
+                    child: Box::new(attr_expr(&["P", "X"])),
+                    direction: spec::SortDirection::Descending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                },
+            ],
+            Some(&columns),
+        )?;
+        assert_eq!(sort[0].column_path, vec!["p.x".to_string()]);
+        assert_eq!(sort[1].column_path, vec!["p".to_string(), "x".to_string()]);
+        assert_ne!(sort[0], sort[1]);
+
+        let dotted_expr = sort[0].clone().into_sort_expr(true);
+        assert!(dotted_expr.asc);
+        assert!(dotted_expr.nulls_first);
+        assert!(matches!(
+            &dotted_expr.expr,
+            datafusion_expr::Expr::Column(col) if col.name == "p.x"
+        ));
+
+        let nested_expr = sort[1].clone().into_sort_expr(false);
+        assert!(!nested_expr.asc);
+        assert!(!nested_expr.nulls_first);
+        assert!(matches!(
+            &nested_expr.expr,
+            datafusion_expr::Expr::ScalarFunction(func) if func.name() == "get_field"
+        ));
         Ok(())
     }
 }

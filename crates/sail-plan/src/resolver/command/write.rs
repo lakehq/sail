@@ -41,7 +41,7 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
 
 use super::catalog::table::{
-    UnresolvedPartitionField, layout_names_match, normalize_partition_transform,
+    UnresolvedPartitionField, layout_names_match, layout_parts_match, normalize_partition_transform,
 };
 use super::delta::parse_delta_generation_expr;
 use crate::error::{PlanError, PlanResult};
@@ -361,7 +361,10 @@ impl PlanResolver<'_> {
                 sink_info.sort_order = self
                     .resolve_catalog_table_sort(sort_by, Some(&writer_fields))?
                     .into_iter()
-                    .map(Into::into)
+                    .map(|s| {
+                        let asc = s.ascending;
+                        s.into_sort_expr(asc)
+                    })
                     .collect();
                 let schema_for_cond =
                     matches!(mode, WriteMode::TruncateIf { .. }).then_some(input_schema.as_ref());
@@ -440,7 +443,10 @@ impl PlanResolver<'_> {
                     sink_info.sort_order = self
                         .resolve_catalog_table_sort(sort_by, None)?
                         .into_iter()
-                        .map(Into::into)
+                        .map(|s| {
+                            let asc = s.ascending;
+                            s.into_sort_expr(asc)
+                        })
                         .collect();
                     let static_values = self
                         .resolve_insert_partition(insert_partition, info, state)
@@ -582,7 +588,14 @@ impl PlanResolver<'_> {
                     }
 
                     sink_info.partition_by = partition_by.clone();
-                    sink_info.sort_order = sort_by.iter().cloned().map(Into::into).collect();
+                    sink_info.sort_order = sort_by
+                        .iter()
+                        .cloned()
+                        .map(|s| {
+                            let asc = s.ascending;
+                            s.into_sort_expr(asc)
+                        })
+                        .collect();
                     sink_info.bucket_by = bucket_by.clone().map(Into::into);
 
                     let write_options_had_location =
@@ -2263,9 +2276,12 @@ impl TableInfo {
         b: &CatalogPartitionField,
         case_sensitive: bool,
     ) -> bool {
-        layout_names_match(&a.column, &b.column, case_sensitive)
-            && normalize_partition_transform(a.transform)
-                == normalize_partition_transform(b.transform)
+        layout_parts_match(
+            &a.effective_column_path(),
+            &b.effective_column_path(),
+            case_sensitive,
+        ) && normalize_partition_transform(a.transform)
+            == normalize_partition_transform(b.transform)
     }
 
     fn is_empty_or_equivalent_bucketing(
@@ -2293,23 +2309,38 @@ impl TableInfo {
             (s1, s2) => {
                 s1.len() == s2.len()
                     && s1.iter().zip(s2.iter()).all(|(a, b)| {
-                        let Sort {
-                            expr:
-                                Expr::Column(Column {
-                                    relation: _,
-                                    name,
-                                    spans: _,
-                                }),
-                            asc,
-                            nulls_first: _,
-                        } = a
-                        else {
+                        let Some(path) = extract_sort_column_path(&a.expr) else {
                             return false;
                         };
-                        layout_names_match(name, &b.column, case_sensitive) && *asc == b.ascending
+                        layout_parts_match(&path, &b.effective_column_path(), case_sensitive)
+                            && a.asc == b.ascending
                     })
             }
         };
         bucket_by_match && sort_by_match
+    }
+}
+
+fn extract_sort_column_path(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Column(Column { name, .. }) => Some(vec![name.clone()]),
+        Expr::ScalarFunction(func) if func.name() == "get_field" => {
+            let [
+                parent,
+                Expr::Literal(
+                    ScalarValue::Utf8(Some(field))
+                    | ScalarValue::LargeUtf8(Some(field))
+                    | ScalarValue::Utf8View(Some(field)),
+                    _,
+                ),
+            ] = func.args.as_slice()
+            else {
+                return None;
+            };
+            let mut path = extract_sort_column_path(parent)?;
+            path.push(field.clone());
+            Some(path)
+        }
+        _ => None,
     }
 }

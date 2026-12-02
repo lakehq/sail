@@ -1393,6 +1393,7 @@ mod tests {
                     partition_by,
                     vec![sail_common_datafusion::catalog::CatalogPartitionField {
                         column: "day".to_string(),
+                        column_path: vec!["day".to_string()],
                         transform: None,
                     }]
                 );
