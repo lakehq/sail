@@ -6848,6 +6848,19 @@ fn nested_type_cases() -> Result<Vec<DataType>> {
         DataType::Decimal256(9, 2),
         DataType::Decimal256(18, 2),
         DataType::Decimal32(2, 2),
+        DataType::Decimal32(0, 0),
+        DataType::Decimal32(4, 6),
+        DataType::Decimal32(10, 2),
+        DataType::Decimal32(19, 2),
+        DataType::Decimal64(0, 0),
+        DataType::Decimal64(4, 6),
+        DataType::Decimal64(19, 2),
+        DataType::Decimal128(0, 0),
+        DataType::Decimal128(4, 6),
+        DataType::Decimal128(39, 2),
+        DataType::Decimal256(0, 0),
+        DataType::Decimal256(4, 6),
+        DataType::Decimal256(77, 2),
         DataType::Time32(TimeUnit::Millisecond),
         DataType::Time64(TimeUnit::Microsecond),
         DataType::Timestamp(TimeUnit::Millisecond, None),
@@ -6949,13 +6962,11 @@ async fn test_arrow_type_support() -> Result<()> {
     for data_type in types {
         let schema = Arc::new(Schema::new(vec![Field::new("c", data_type.clone(), true)]));
         let expected = {
-            let schema = Arc::clone(&schema);
             let batch =
                 RecordBatch::try_new(Arc::clone(&schema), vec![new_null_array(&data_type, 4)])?;
-            tokio::task::spawn_blocking(move || {
-                let mut writer = ArrowWriter::try_new(vec![], schema, None)?;
-                writer.write(&batch)?;
-                writer.into_inner()
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let bytes = reference_file(&TableParquetOptions::default(), &batch)?;
+                read_parquet(Bytes::from(bytes))
             })
             .await
         };
@@ -7040,30 +7051,149 @@ async fn test_arrow_type_support() -> Result<()> {
 fn test_write_plan_rejects_unsupported_column_types() -> Result<()> {
     let fields = UnionFields::try_new(vec![0], vec![Field::new("i", DataType::Int64, true)])?;
     let union = DataType::Union(fields, UnionMode::Sparse);
-    for (data_type, message) in [
-        (
-            union.clone(),
-            "Parquet write does not support the data type Union(Sparse, 0: (\"i\": Int64)) of column c",
-        ),
-        (
-            DataType::List(Arc::new(Field::new_list_field(union.clone(), true))),
-            "Parquet write does not support the data type Union(Sparse, 0: (\"i\": Int64)) in column c",
-        ),
+    let unsupported = [
+        (union, "Union(Sparse, 0: (\"i\": Int64))"),
         (
             DataType::Interval(IntervalUnit::MonthDayNano),
-            "Parquet write does not support the data type Interval(MonthDayNano) of column c",
+            "Interval(MonthDayNano)",
+        ),
+        (DataType::Decimal32(0, 0), "Decimal32(0, 0)"),
+        (DataType::Decimal32(4, 6), "Decimal32(4, 6)"),
+        (DataType::Decimal32(10, 2), "Decimal32(10, 2)"),
+        (DataType::Decimal64(19, 2), "Decimal64(19, 2)"),
+        (DataType::Decimal128(4, 6), "Decimal128(4, 6)"),
+        (DataType::Decimal128(39, 2), "Decimal128(39, 2)"),
+        (DataType::Decimal256(77, 2), "Decimal256(77, 2)"),
+        (
+            DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Int64, true)), -1),
+            "FixedSizeList(-1 x Int64)",
+        ),
+        (
+            DataType::Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Utf8)),
+            "Dictionary(Utf8, Utf8)",
+        ),
+        (
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Utf8, false)),
+                Arc::new(Field::new("values", DataType::Int64, true)),
+            ),
+            "RunEndEncoded(non-null Utf8, Int64)",
+        ),
+        (
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, true)),
+                Arc::new(Field::new("values", DataType::Int64, true)),
+            ),
+            "RunEndEncoded(Int32, Int64)",
+        ),
+        (
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new("value", DataType::Int64, true),
+                        ]
+                        .into(),
+                    ),
+                    true,
+                )),
+                false,
+            ),
+            "Map(\"entries\": Struct(\"key\": non-null Utf8, \"value\": Int64), unsorted)",
+        ),
+    ];
+    for (bad_type, display) in &unsupported {
+        for (data_type, prep) in [
+            (bad_type.clone(), "of"),
+            (
+                DataType::List(Arc::new(Field::new_list_field(bad_type.clone(), true))),
+                "in",
+            ),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("c", data_type, true),
+            ]));
+            let Err(e) = write_exec(&[vec![]], &schema, None, false) else {
+                return Err(internal_datafusion_err!(
+                    "expected an error for {display} ({prep})"
+                ));
+            };
+            assert_eq!(
+                e.strip_backtrace(),
+                format!(
+                    "This feature is not implemented: Parquet write does not support the data type {display} {prep} column c"
+                )
+            );
+        }
+    }
+
+    // Malformed Arrow IPC types are also rejected cleanly without panicking when used
+    // as partition columns (`partitionBy("c")`).
+    for (bad_type, display) in [
+        (DataType::FixedSizeBinary(-1), "FixedSizeBinary(-1)"),
+        (DataType::Time32(TimeUnit::Microsecond), "Time32(µs)"),
+        (DataType::Time64(TimeUnit::Second), "Time64(s)"),
+        (
+            DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Int64, true)), -1),
+            "FixedSizeList(-1 x Int64)",
+        ),
+        (
+            DataType::Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Utf8)),
+            "Dictionary(Utf8, Utf8)",
+        ),
+        (
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Utf8, false)),
+                Arc::new(Field::new("values", DataType::Int64, true)),
+            ),
+            "RunEndEncoded(non-null Utf8, Int64)",
+        ),
+        (
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, true)),
+                Arc::new(Field::new("values", DataType::Int64, true)),
+            ),
+            "RunEndEncoded(Int32, Int64)",
+        ),
+        (
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new("value", DataType::Int64, true),
+                        ]
+                        .into(),
+                    ),
+                    true,
+                )),
+                false,
+            ),
+            "Map(\"entries\": Struct(\"key\": non-null Utf8, \"value\": Int64), unsorted)",
         ),
     ] {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int64, true),
-            Field::new("c", data_type, true),
+            Field::new("c", bad_type, true),
         ]));
-        let Err(e) = write_exec(&[vec![]], &schema, None, false) else {
-            return Err(internal_datafusion_err!("expected an error"));
+        let input = MemorySourceConfig::try_new_exec(&[vec![]], schema, None)?;
+        let Err(e) = WriteExecBuilder::new(input)
+            .partition_columns(&["c"])
+            .build()
+        else {
+            return Err(internal_datafusion_err!(
+                "expected partition column error for {display}"
+            ));
         };
         assert_eq!(
             e.strip_backtrace(),
-            format!("This feature is not implemented: {message}")
+            format!(
+                "This feature is not implemented: Parquet write does not support the data type {display} of partition column c"
+            )
         );
     }
     Ok(())

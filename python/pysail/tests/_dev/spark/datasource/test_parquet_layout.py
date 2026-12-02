@@ -1041,3 +1041,143 @@ def test_parquet_session_encoding_propagates_and_validates_at_plan_time(spark, t
         spark.sql("RESET datafusion.execution.parquet.encoding")
         spark.sql("RESET datafusion.execution.parquet.dictionary_enabled")
         spark.sql("RESET datafusion.execution.parquet.writer_version")
+
+
+@pytest.mark.skipif(
+    is_jvm_spark() or os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="Checks Sail commit rollback on POSIX directory permissions",
+)
+def test_parquet_undo_inaccessible_partition_preserves_table_and_success_marker(spark, tmp_path):
+    tbl = tmp_path / "tbl"
+    spark.sql("SELECT 0 AS p, 10 AS v").write.mode("overwrite").partitionBy("p").parquet(str(tbl))
+    assert_success_marker(tbl)
+
+    p2 = tbl / "p=2"
+    p2.mkdir()
+    orig_mode = p2.stat().st_mode
+    try:
+        # 1. Zero files published on `append` (`chmod 0000` on target partition `p=2`).
+        p2.chmod(0)
+        with pytest.raises(Exception, match=r"(?i)permission denied|could not be published") as exc_info:
+            spark.sql("SELECT 2 AS p, 30 AS v").write.mode("append").partitionBy("p").parquet(str(tbl))
+        assert "commit state unknown" not in str(exc_info.value).lower()
+
+        # 2. Partial publish on `append` (`p=1` published & rolled back, `p=2` never published).
+        with pytest.raises(Exception, match=r"(?i)permission denied|could not be published") as exc_info:
+            (
+                spark.sql("SELECT 1 AS p, 20 AS v UNION ALL SELECT 2 AS p, 30 AS v")
+                .repartition(2, "p")
+                .write.mode("append")
+                .partitionBy("p")
+                .parquet(str(tbl))
+            )
+        assert "commit state unknown" not in str(exc_info.value).lower()
+
+        # 3. Partial publish on `overwrite` (`chmod 0444` allows listing empty `p=2` in step 1
+        #    while denying `rename` and `unlink` inside `p=2` in step 2 / `undo`).
+        p2.chmod(0o444)
+        with pytest.raises(Exception, match=r"(?i)permission denied|could not be published") as exc_info:
+            (
+                spark.sql("SELECT 1 AS p, 20 AS v UNION ALL SELECT 2 AS p, 30 AS v")
+                .repartition(2, "p")
+                .write.mode("overwrite")
+                .partitionBy("p")
+                .parquet(str(tbl))
+            )
+        assert "commit state unknown" not in str(exc_info.value).lower()
+    finally:
+        p2.chmod(orig_mode)
+    p2.rmdir()
+
+    assert_success_marker(tbl)
+    assert [f.parent.name for f in data_files(tbl)] == ["p=0"]
+    assert [p.name for p in tbl.iterdir() if p.name.startswith("_staged-")] == []
+    assert [(int(r.p), r.v) for r in spark.read.parquet(str(tbl)).select("p", "v").collect()] == [(0, 10)]
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Arrow IPC source with scale > precision decimal is specific to Sail")
+def test_parquet_write_rejects_invalid_arrow_decimal_at_plan_time(spark, tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    dec_gt = pa.Array.from_buffers(
+        pa.decimal128(4, 6),
+        2,
+        [None, pa.py_buffer((42).to_bytes(16, "little", signed=True) * 2)],
+    )
+    tbl = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "d": dec_gt,
+            "s": pa.StructArray.from_arrays([dec_gt], names=["inner_d"]),
+            "p": pa.array([0, 1], type=pa.int32()),
+        }
+    )
+    with pa.OSFile(str(src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, tbl.schema) as writer:
+        writer.write_table(tbl)
+
+    df = spark.read.format("arrow").load(str(src))
+
+    # Rejects at query planning time before evaluating `100 / (id - id)`.
+    out_poison = tmp_path / "out_poison"
+    with pytest.raises(Exception, match=r"Parquet write does not support the data type Decimal128\(4, 6\) of column d"):
+        df.select("id", "d").where("100 / (id - id) > 0").write.parquet(str(out_poison))
+    assert not out_poison.exists()
+
+    # Rejects 0-row partitioned write rather than silently writing `_SUCCESS`.
+    out_zero_part = tmp_path / "out_zero_part"
+    with pytest.raises(Exception, match=r"Parquet write does not support the data type Decimal128\(4, 6\) of column d"):
+        df.select("id", "d", "p").where("id < 0").write.partitionBy("p").parquet(str(out_zero_part))
+    assert not out_zero_part.exists()
+
+    # Rejects nested invalid decimal (`in column s`) at plan time.
+    out_nested = tmp_path / "out_nested"
+    with pytest.raises(Exception, match=r"Parquet write does not support the data type Decimal128\(4, 6\) in column s"):
+        df.select("id", "s").where("100 / (id - id) > 0").write.parquet(str(out_nested))
+    assert not out_nested.exists()
+
+    # Rejects 0-batch Arrow IPC with malformed RunEndEncoded(Utf8, Int64) cleanly at plan time
+    # on both file columns and `partitionBy` columns without panicking.
+    ree_src = tmp_path / "ree_src"
+    ree_src.mkdir()
+    valid_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=True),
+            pa.field(
+                "r",
+                pa.struct([pa.field("run_ends", pa.utf8(), nullable=False), pa.field("values", pa.int64())]),
+                nullable=True,
+            ),
+        ]
+    )
+    buf_sink = pa.BufferOutputStream()
+    with ipc.new_stream(buf_sink, valid_schema):
+        pass
+    raw_ipc = bytearray(buf_sink.getvalue().to_pybytes())
+    patched_ipc = None
+    for idx, b_val in enumerate(raw_ipc):
+        if b_val == 13:
+            cand = bytearray(raw_ipc)
+            cand[idx] = 22
+            try:
+                ipc.open_stream(bytes(cand))
+            except Exception as exc:  # noqa: BLE001
+                if "run end" in str(exc).lower() or "int16" in str(exc).lower():
+                    patched_ipc = bytes(cand)
+                    break
+    assert patched_ipc is not None
+    (ree_src / "bad_ree.arrow").write_bytes(patched_ipc)
+
+    df_ree = spark.read.format("arrow").load(str(ree_src))
+    ree_err_file = r"Parquet write does not support the data type RunEndEncoded\(non-null Utf8, Int64\) of column r"
+    out_ree_file = tmp_path / "out_ree_file"
+    with pytest.raises(Exception, match=ree_err_file):
+        df_ree.write.parquet(str(out_ree_file))
+    assert not out_ree_file.exists()
+
+    ree_err_part = (
+        r"Parquet write does not support the data type RunEndEncoded\(non-null Utf8, Int64\) of partition column r"
+    )
+    out_ree_part = tmp_path / "out_ree_part"
+    with pytest.raises(Exception, match=ree_err_part):
+        df_ree.write.partitionBy("r").parquet(str(out_ree_part))
+    assert not out_ree_part.exists()

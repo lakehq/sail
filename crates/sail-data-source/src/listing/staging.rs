@@ -72,8 +72,8 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::parquet::arrow::async_writer::AsyncFileWriter;
 use datafusion::parquet::errors::ParquetError;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err, internal_err};
-use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, StreamExt, stream};
 use object_store::buffered::BufWriter;
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
@@ -261,6 +261,13 @@ impl Publisher {
         )
     }
 
+    async fn is_published(&self, file: &StagedFile) -> bool {
+        matches!(
+            self.store().head(&file.location).await,
+            Ok(meta) if meta.size == file.size
+        )
+    }
+
     /// Makes the file visible at its location.
     ///
     /// The result of a request that fails is not known in general. For example,
@@ -304,9 +311,10 @@ impl Publisher {
         let Err(error) = result else {
             return Ok(());
         };
-        match self.store().head(&file.location).await {
-            Ok(meta) if meta.size == file.size => Ok(()),
-            _ => Err(error.into()),
+        if self.is_published(file).await {
+            Ok(())
+        } else {
+            Err(error.into())
         }
     }
 
@@ -322,7 +330,10 @@ impl Publisher {
                 }
             }
             (Self::Multipart { multipart, .. }, Publish::Multipart { upload_id, .. }) => {
-                multipart.abort_multipart(&file.location, upload_id).await
+                match multipart.abort_multipart(&file.location, upload_id).await {
+                    Err(object_store::Error::NotFound { .. }) => Ok(()),
+                    result => result,
+                }
             }
             (Self::Rename { .. }, Publish::Multipart { upload_id, .. }) => {
                 // The upload cannot be aborted without the multipart upload
@@ -354,6 +365,44 @@ impl Publisher {
             )
             .await;
         }
+    }
+
+    /// Aborts staged files whose publication failed, and returns the locations
+    /// of any files that became visible before they could be aborted.
+    pub(crate) async fn abort_unpublished(
+        &self,
+        table_path: &Path,
+        write_id: &Uuid,
+        files: &[StagedFile],
+    ) -> Vec<Path> {
+        stream::iter(0..files.len())
+            .map(|i| async move {
+                let file = files.get(i)?;
+                match (self, &file.publish) {
+                    (Self::Multipart { multipart, .. }, Publish::Multipart { upload_id, .. }) => {
+                        let abort_res = multipart.abort_multipart(&file.location, upload_id).await;
+                        let published = self.is_published(file).await;
+                        if !published
+                            && let Err(e) = abort_res
+                            && !matches!(e, object_store::Error::NotFound { .. })
+                        {
+                            log::warn!(
+                                "failed to remove the staged file for {}: {e}",
+                                file.location
+                            );
+                        }
+                        published.then(|| file.location.clone())
+                    }
+                    _ => {
+                        self.abort(table_path, write_id, file).await;
+                        self.is_published(file).await.then(|| file.location.clone())
+                    }
+                }
+            })
+            .buffer_unordered(PUBLISH_CONCURRENCY)
+            .filter_map(futures::future::ready)
+            .collect()
+            .await
     }
 }
 

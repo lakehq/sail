@@ -35,7 +35,7 @@ use crate::formats::parquet::writer::resources::MIN_DYNAMIC_ROW_GROUP_BYTES;
 use crate::formats::parquet::writer::task::{
     ClosingFile, DirectoryWriter, FileFactory, try_reserve,
 };
-use crate::listing::partition_write::partition_directory_values;
+use crate::listing::partition_write::{has_valid_array_layout, partition_directory_values};
 
 /// The values of the partition columns as they are written in the directory names.
 type PartitionKey = Vec<String>;
@@ -293,12 +293,15 @@ impl PartitionRouter {
 /// in the names of the partition directories.
 pub(super) fn check_partition_column(column: &Field) -> Result<()> {
     let data_type = column.data_type();
-    match partition_directory_values(data_type, &new_empty_array(data_type)) {
-        Ok(_) => Ok(()),
-        Err(_) => not_impl_err!(
+    if has_valid_array_layout(data_type)
+        && partition_directory_values(data_type, &new_empty_array(data_type)).is_ok()
+    {
+        Ok(())
+    } else {
+        not_impl_err!(
             "Parquet write does not support the data type {data_type} of partition column {}",
             column.name()
-        ),
+        )
     }
 }
 

@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{
+    DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION, DECIMAL128_MAX_PRECISION,
+    DECIMAL256_MAX_PRECISION, DataType, Field, IntervalUnit, Schema, SchemaRef, TimeUnit,
+};
 use datafusion_common::{Result, not_impl_err};
 use sail_common_datafusion::data_type::map_dictionaries;
 
@@ -74,20 +77,34 @@ pub(super) fn check_file_columns<'a>(columns: impl IntoIterator<Item = &'a Field
     Ok(())
 }
 
+/// Returns whether `(precision, scale)` is a valid Arrow decimal of at most
+/// `max_precision` digits that Parquet can represent (`1 <= precision <= max_precision`
+/// and `0 <= scale <= precision`).
+fn valid_parquet_decimal(precision: u8, scale: i8, max_precision: u8) -> bool {
+    (1..=max_precision).contains(&precision) && scale >= 0 && (scale as u8) <= precision
+}
+
 /// Returns the data type that cannot be written to a Parquet file,
 /// if the data type is or contains one.
 ///
-/// These are the data types that the Arrow writer of the `parquet` crate
-/// fails or panics for. The tests fail when the Arrow writer and this
-/// function disagree.
+/// These are invalid Arrow data types and valid Arrow data types that the
+/// Arrow writer or reader of the `parquet` crate fails or panics for.
+/// The tests fail when the Arrow writer and this function disagree.
 fn find_unsupported_type(data_type: &DataType) -> Option<&DataType> {
     let unsupported = match data_type {
         DataType::Union(_, _) | DataType::Interval(IntervalUnit::MonthDayNano) => true,
-        // The scale of a Parquet decimal is not negative.
-        DataType::Decimal32(_, scale)
-        | DataType::Decimal64(_, scale)
-        | DataType::Decimal128(_, scale)
-        | DataType::Decimal256(_, scale) => *scale < 0,
+        DataType::Decimal32(precision, scale) => {
+            !valid_parquet_decimal(*precision, *scale, DECIMAL32_MAX_PRECISION)
+        }
+        DataType::Decimal64(precision, scale) => {
+            !valid_parquet_decimal(*precision, *scale, DECIMAL64_MAX_PRECISION)
+        }
+        DataType::Decimal128(precision, scale) => {
+            !valid_parquet_decimal(*precision, *scale, DECIMAL128_MAX_PRECISION)
+        }
+        DataType::Decimal256(precision, scale) => {
+            !valid_parquet_decimal(*precision, *scale, DECIMAL256_MAX_PRECISION)
+        }
         DataType::FixedSizeBinary(length) => *length <= 0,
         DataType::Time32(unit) => !matches!(unit, TimeUnit::Second | TimeUnit::Millisecond),
         DataType::Time64(unit) => !matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond),
@@ -103,11 +120,23 @@ fn find_unsupported_type(data_type: &DataType) -> Option<&DataType> {
         DataType::List(field)
         | DataType::LargeList(field)
         | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::RunEndEncoded(_, field) => return find_unsupported_type(field.data_type()),
+        | DataType::LargeListView(field) => return find_unsupported_type(field.data_type()),
+        DataType::FixedSizeList(field, size) => {
+            if *size < 0 {
+                true
+            } else {
+                return find_unsupported_type(field.data_type());
+            }
+        }
+        DataType::RunEndEncoded(run_ends, field) => {
+            if run_ends.is_nullable() || !run_ends.data_type().is_run_ends_type() {
+                true
+            } else {
+                return find_unsupported_type(field.data_type());
+            }
+        }
         DataType::Map(field, _) => match field.data_type() {
-            DataType::Struct(fields) if fields.len() == 2 => {
+            DataType::Struct(fields) if !field.is_nullable() && fields.len() == 2 => {
                 if unencoded_nullable(&fields[0]) {
                     true
                 } else {
@@ -118,7 +147,13 @@ fn find_unsupported_type(data_type: &DataType) -> Option<&DataType> {
             }
             _ => true,
         },
-        DataType::Dictionary(_, value) => return find_unsupported_type(value),
+        DataType::Dictionary(key, value) => {
+            if !key.is_dictionary_key_type() {
+                true
+            } else {
+                return find_unsupported_type(value);
+            }
+        }
         _ => false,
     };
     unsupported.then_some(data_type)

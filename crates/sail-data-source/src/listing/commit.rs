@@ -584,7 +584,7 @@ impl WriteCommit {
         moved_aside: Vec<(Path, Path)>,
         restore_success_file: bool,
     ) -> DataFusionError {
-        let store = self.publisher.store();
+        let store = Arc::clone(self.publisher.store());
         let success_file = self.table_path.clone().join(SUCCESS_FILE_NAME);
         let unpublished: HashSet<usize> = failed.iter().map(|(i, _)| *i).collect();
         let error = match failed.into_iter().next() {
@@ -599,46 +599,57 @@ impl WriteCommit {
             self.write_id,
             self.table_path
         );
-        // A request that has failed can still take effect later, so the locations
-        // of all files are deleted, also of the files that are not published.
-        let locations: Vec<Path> = files.iter().map(|file| file.location.clone()).collect();
-        let staged: Vec<StagedFile> = files
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| unpublished.contains(i))
-            .map(|(_, file)| file.clone())
-            .collect();
-        self.publisher
-            .abort_all(&self.table_path, &self.write_id, &staged)
-            .await;
-        let undone = async {
-            let deleted = delete_files(store, locations).await;
-            let restored = self.restore_moved_aside(store, &files, moved_aside).await;
-            deleted.and(restored)?;
-            if restore_success_file {
-                store.put(&success_file, PutPayload::default()).await?;
+        // Only files that were published (including any multipart upload that
+        // completed before its abort arrived) are deleted; deleting an
+        // unpublished path can fail with a permission error on an inaccessible
+        // directory or prefix where no object was ever created.
+        let mut published = Vec::with_capacity(files.len() - unpublished.len());
+        let mut staged = Vec::with_capacity(unpublished.len());
+        for (i, file) in files.iter().enumerate() {
+            if unpublished.contains(&i) {
+                staged.push(file.clone());
+            } else {
+                published.push(file.location.clone());
             }
-            Ok::<_, DataFusionError>(())
+        }
+        published.extend(
+            self.publisher
+                .abort_unpublished(&self.table_path, &self.write_id, &staged)
+                .await,
+        );
+        let deleted = if published.is_empty() {
+            Ok(())
+        } else {
+            delete_files(&store, published).await
         };
-        match undone.await {
+        let restored = self.restore_moved_aside(&store, &files, moved_aside).await;
+        let undone = deleted
+            .map_err(|e| ("the files that were published could not be deleted", e))
+            .and_then(|()| restored.map_err(|e| ("the previous content could not be restored", e)));
+        let undone = match (undone, restore_success_file) {
+            (Ok(()), true) => store
+                .put(&success_file, PutPayload::default())
+                .await
+                .map(|_| ())
+                .map_err(|e| ("the previous content could not be restored", e.into())),
+            (other, _) => other,
+        };
+        match undone {
             Ok(()) => error.context(
                 "the files of the write could not be published, \
                 and the table directory is as it was before the write",
             ),
-            Err(e) => {
-                // The directory can have some of the files of the write,
-                // so it must not have a `_SUCCESS` file.
-                if let Err(e) = delete_files(store, vec![success_file]).await {
+            Err((what, e)) => {
+                // The directory can have some of the files of the write, or lack
+                // its previous content, so it must not have a `_SUCCESS` file.
+                if let Err(e) = delete_files(&store, vec![success_file]).await {
                     log::warn!(
                         "failed to delete the _SUCCESS file of {}: {e}",
                         self.table_path
                     );
                 }
                 commit_state_unknown(
-                    format!(
-                        "the files of the write could not be published ({error}), \
-                        and the files that were published could not be deleted"
-                    ),
+                    format!("the files of the write could not be published ({error}), and {what}"),
                     e,
                 )
             }
@@ -1763,12 +1774,399 @@ mod tests {
                 ] {
                     assert!(requests.contains(&request), "{request} {requests:?}");
                 }
+                assert!(
+                    !requests.contains(&"DELETE table/b.parquet".to_string()),
+                    "{requests:?}"
+                );
                 assert_eq!(
                     requests.contains(&"PUT table/_SUCCESS 0".to_string()),
                     overwrite
                 );
                 assert_eq!(write.store.objects().await?, old, "{mode:?} {overwrite}");
                 assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_commit_undo_does_not_delete_unpublished_locations() -> Result<()> {
+        /// Multipart wrapper whose `abort_multipart` returns `Ok(())` even after
+        /// `complete_multipart` has already committed the upload (as on Azure Blob
+        /// Storage and idempotent S3 `204 No Content`).
+        #[derive(Debug)]
+        struct OkAbortMultipart(Arc<FaultStore>);
+
+        #[async_trait::async_trait]
+        impl MultipartStore for OkAbortMultipart {
+            async fn create_multipart(
+                &self,
+                path: &Path,
+            ) -> object_store::Result<object_store::MultipartId> {
+                self.0.create_multipart(path).await
+            }
+
+            async fn put_part(
+                &self,
+                path: &Path,
+                id: &object_store::MultipartId,
+                part_idx: usize,
+                data: PutPayload,
+            ) -> object_store::Result<object_store::multipart::PartId> {
+                self.0.put_part(path, id, part_idx, data).await
+            }
+
+            async fn complete_multipart(
+                &self,
+                path: &Path,
+                id: &object_store::MultipartId,
+                parts: Vec<object_store::multipart::PartId>,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.0.complete_multipart(path, id, parts).await
+            }
+
+            async fn abort_multipart(
+                &self,
+                path: &Path,
+                id: &object_store::MultipartId,
+            ) -> object_store::Result<()> {
+                let _ = self.0.abort_multipart(path, id).await;
+                Ok(())
+            }
+        }
+
+        // 1. Zero files published (`p=2` denies publish, `HEAD`, and `DELETE`, plus `ABORT`).
+        for mode in Mode::ALL {
+            for overwrite in [false, true] {
+                for abort_denied in [false, true] {
+                    if abort_denied && mode != Mode::Multipart {
+                        continue;
+                    }
+                    let write = TestWrite::new(mode);
+                    let old = ["table/_SUCCESS", "table/old.parquet"];
+                    for path in old {
+                        write.put(path).await?;
+                    }
+                    let a = write.stage("table/p=2/a.parquet").await?;
+                    write.store.fail_at(mode.publish_request(), "p=2/");
+                    write.store.fail_at("HEAD", "p=2/");
+                    write.store.fail_at("DELETE", "p=2/");
+                    if abort_denied {
+                        write.store.fail_at("ABORT", "p=2/");
+                    }
+                    let err = match write.commit_future(vec![message(&[&a])?], overwrite).await {
+                        Err(e) => e,
+                        Ok(()) => return internal_err!("the commit must fail"),
+                    };
+                    assert!(!is_state_unknown(&err), "{mode:?} {overwrite}: {err}");
+                    assert!(err.to_string().contains("as it was before the write"));
+                    let requests = write.requests();
+                    assert!(
+                        !requests.contains(&"DELETE table/p=2/a.parquet".to_string()),
+                        "{requests:?}"
+                    );
+                    assert_eq!(write.store.count("HEAD"), 2, "{mode:?} {requests:?}");
+                    if !overwrite && mode == Mode::Multipart {
+                        assert_eq!(write.store.count("DELETE"), 0, "{requests:?}");
+                    }
+                    assert_eq!(write.store.objects().await?, old, "{mode:?} {overwrite}");
+                    assert_eq!(
+                        write.store.open_uploads().len(),
+                        usize::from(abort_denied),
+                        "{mode:?} {overwrite} {abort_denied}"
+                    );
+                }
+            }
+        }
+
+        // 2. Partial publish (`p=1` published, `p=2` fails publish and denies `DELETE`,
+        //    plus a moved-aside blocker `table/p=1` on `(Mode::Rename, overwrite = true)`).
+        for mode in Mode::ALL {
+            for overwrite in [false, true] {
+                let write = TestWrite::new(mode);
+                let has_blocker = mode == Mode::Rename && overwrite;
+                let expected = if has_blocker {
+                    ["table/_SUCCESS", "table/old.parquet", "table/p=1"]
+                } else {
+                    [
+                        "table/_SUCCESS",
+                        "table/old.parquet",
+                        "table/p=0/old.parquet",
+                    ]
+                };
+                for path in expected {
+                    write.put(path).await?;
+                }
+                let a = write.stage("table/p=1/a.parquet").await?;
+                let b = write.stage("table/p=2/b.parquet").await?;
+                write.store.fail_at(mode.publish_request(), "p=2/");
+                write.store.fail_at("DELETE", "p=2/");
+                let err = match write
+                    .commit_future(vec![message(&[&a, &b])?], overwrite)
+                    .await
+                {
+                    Err(e) => e,
+                    Ok(()) => return internal_err!("the commit must fail"),
+                };
+                assert!(!is_state_unknown(&err), "{mode:?} {overwrite}: {err}");
+                let requests = write.requests();
+                assert!(
+                    requests.contains(&"DELETE table/p=1/a.parquet".to_string()),
+                    "{requests:?}"
+                );
+                assert!(
+                    !requests.contains(&"DELETE table/p=2/b.parquet".to_string()),
+                    "{requests:?}"
+                );
+                if !overwrite {
+                    assert!(!requests.contains(&"DELETE table/_SUCCESS".to_string()));
+                    assert!(!requests.contains(&"PUT table/_SUCCESS 0".to_string()));
+                }
+                assert_eq!(
+                    write.store.objects().await?,
+                    expected,
+                    "{mode:?} {overwrite}"
+                );
+                assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+            }
+        }
+
+        // 3. Late-completing publish across `Mode::ALL` (unmodified `FaultStore` where
+        //    `InMemory::abort_multipart` returns `Error::Generic`, `ABORT` fault `403`,
+        //    and Azure/S3-204 `Ok(())` on `abort_multipart`).
+        for mode in Mode::ALL {
+            for overwrite in [false, true] {
+                for abort_denied in [false, true] {
+                    if abort_denied && mode != Mode::Multipart {
+                        continue;
+                    }
+                    let write = TestWrite::new(mode);
+                    let old = ["table/_SUCCESS", "table/old.parquet"];
+                    for path in old {
+                        write.put(path).await?;
+                    }
+                    let a = write.stage("table/a.parquet").await?;
+                    write.store.lose_response(mode.publish_request(), 0);
+                    write.store.fail("HEAD", 0);
+                    if abort_denied {
+                        write.store.fail_at("ABORT", "a.parquet");
+                    }
+                    let err = match write.commit_future(vec![message(&[&a])?], overwrite).await {
+                        Err(e) => e,
+                        Ok(()) => return internal_err!("the commit must fail"),
+                    };
+                    assert!(!is_state_unknown(&err), "{mode:?} {overwrite}: {err}");
+                    let requests = write.requests();
+                    assert_eq!(write.store.count("HEAD"), 2, "{requests:?}");
+                    assert!(requests.contains(&write.abort_request("table/a.parquet")));
+                    assert!(requests.contains(&"DELETE table/a.parquet".to_string()));
+                    assert_eq!(write.store.objects().await?, old, "{mode:?} {overwrite}");
+                    assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+                }
+
+                // Azure / idempotent S3 `204`: `abort_multipart` returns `Ok(())` even
+                // after `complete_multipart` has materialized `table/a.parquet`.
+                if mode == Mode::Multipart {
+                    let mut write = TestWrite::new(Mode::Multipart);
+                    write.publisher = Publisher::Multipart {
+                        store: Arc::clone(&write.store) as Arc<dyn ObjectStore>,
+                        multipart: Arc::new(OkAbortMultipart(Arc::clone(&write.store))),
+                    };
+                    let old = ["table/_SUCCESS", "table/old.parquet"];
+                    for path in old {
+                        write.put(path).await?;
+                    }
+                    let a = write.stage("table/a.parquet").await?;
+                    write.store.lose_response("COMPLETE", 0);
+                    write.store.fail("HEAD", 0);
+                    let err = match write.commit_future(vec![message(&[&a])?], overwrite).await {
+                        Err(e) => e,
+                        Ok(()) => return internal_err!("the commit must fail"),
+                    };
+                    assert!(!is_state_unknown(&err), "{overwrite}: {err}");
+                    assert!(
+                        write
+                            .requests()
+                            .contains(&"DELETE table/a.parquet".to_string())
+                    );
+                    assert_eq!(write.store.objects().await?, old, "{overwrite}");
+                }
+
+                // When deleting that late-completed object fails, `_SUCCESS` is not
+                // restored/kept and `CommitStateUnknownError` is reported.
+                let write = TestWrite::new(mode);
+                let old = ["table/_SUCCESS", "table/old.parquet"];
+                for path in old {
+                    write.put(path).await?;
+                }
+                let a = write.stage("table/a.parquet").await?;
+                write.store.lose_response(mode.publish_request(), 0);
+                write.store.fail("HEAD", 0);
+                write.store.fail_at("DELETE", "a.parquet");
+                let err = match write.commit_future(vec![message(&[&a])?], overwrite).await {
+                    Err(e) => e,
+                    Ok(()) => return internal_err!("the commit must fail"),
+                };
+                assert!(is_state_unknown(&err), "{mode:?} {overwrite}: {err}");
+                assert!(
+                    !write
+                        .requests()
+                        .contains(&"PUT table/_SUCCESS 0".to_string())
+                );
+                assert_eq!(
+                    write.store.objects().await?,
+                    vec!["table/a.parquet", "table/old.parquet"],
+                    "{mode:?} {overwrite}"
+                );
+
+                // A staged file that was already aborted (`NotFound` / `UploadNotFound`
+                // on abort and `NotFound` on `HEAD`) is not promoted to `delete_files`.
+                let write = TestWrite::new(mode);
+                for path in old {
+                    write.put(path).await?;
+                }
+                let a = write.stage("table/a.parquet").await?;
+                write
+                    .publisher
+                    .abort(&Path::from("table"), &WRITE_ID, &a)
+                    .await;
+                write.store.fail_at("DELETE", "a.parquet");
+                let err = match write.commit_future(vec![message(&[&a])?], overwrite).await {
+                    Err(e) => e,
+                    Ok(()) => return internal_err!("the commit must fail"),
+                };
+                assert!(!is_state_unknown(&err), "{mode:?} {overwrite}: {err}");
+                assert!(
+                    !write
+                        .requests()
+                        .contains(&"DELETE table/a.parquet".to_string())
+                );
+                assert_eq!(write.store.objects().await?, old, "{mode:?} {overwrite}");
+            }
+        }
+
+        // 4. Real `LocalFileSystem` inaccessible partition directory (`chmod 0000` / `0444`).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestoreMode(std::path::PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let dir = tempfile::tempdir()?;
+            let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+            let publisher = Publisher::Rename {
+                store: Arc::clone(&store),
+            };
+            let table = Path::from_filesystem_path(dir.path())
+                .map_err(|e| internal_datafusion_err!("invalid directory path: {e}"))?;
+            store
+                .put(
+                    &resolve_location(&table, "_SUCCESS")?,
+                    PutPayload::default(),
+                )
+                .await?;
+            store
+                .put(&resolve_location(&table, "p=0/old.parquet")?, "old".into())
+                .await?;
+
+            let p2_fs = dir.path().join("p=2");
+            std::fs::create_dir_all(&p2_fs)?;
+            let _guard = RestoreMode(p2_fs.clone());
+            std::fs::set_permissions(&p2_fs, std::fs::Permissions::from_mode(0o000))?;
+
+            let perm_enforced = std::fs::metadata(p2_fs.join("probe"))
+                .err()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+            if perm_enforced {
+                let stage = |rel: &'static str, data: &'static str| {
+                    let publisher = publisher.clone();
+                    let table = table.clone();
+                    async move {
+                        let location = resolve_location(&table, rel)?;
+                        let mut upload =
+                            publisher.upload(&table, &WRITE_ID, location.clone(), 4, 2);
+                        upload.put(Bytes::from_static(data.as_bytes())).await?;
+                        let publish = upload.finish().await?;
+                        Ok::<_, DataFusionError>(StagedFile {
+                            location,
+                            size: data.len() as u64,
+                            num_rows: 1,
+                            publish,
+                        })
+                    }
+                };
+                let make_commit = |overwrite: bool| WriteCommit {
+                    publisher: publisher.clone(),
+                    table_path: table.clone(),
+                    write_id: WRITE_ID,
+                    overwrite,
+                    write_success_file: true,
+                    local_fs_root: true,
+                };
+                let assert_intact = || {
+                    assert!(dir.path().join("_SUCCESS").is_file());
+                    assert!(dir.path().join("p=0/old.parquet").is_file());
+                    assert!(!dir.path().join("p=1/a.parquet").exists());
+                    let root_names: Vec<String> = match std::fs::read_dir(dir.path()) {
+                        Ok(entries) => entries
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect(),
+                        Err(_) => vec![],
+                    };
+                    assert!(
+                        root_names.iter().all(|name| !is_staged_name(name)),
+                        "{root_names:?}"
+                    );
+                };
+
+                // Zero files published on `append` (`chmod 0000`).
+                let a = stage("p=2/a.parquet", "new-a").await?;
+                let err = match make_commit(false)
+                    .commit(commit_messages(&table, &[a])?)
+                    .await
+                {
+                    Err(e) => e,
+                    Ok(()) => return internal_err!("append into 0000 directory must fail"),
+                };
+                assert!(!is_state_unknown(&err), "{err}");
+                assert_intact();
+
+                // Partial publish on `append` (`p=1` published & undone, `p=2` `chmod 0000`).
+                let a = stage("p=1/a.parquet", "new-a").await?;
+                let b = stage("p=2/b.parquet", "new-b").await?;
+                let err = match make_commit(false)
+                    .commit(commit_messages(&table, &[a, b])?)
+                    .await
+                {
+                    Err(e) => e,
+                    Ok(()) => return internal_err!("partial append into 0000 directory must fail"),
+                };
+                assert!(!is_state_unknown(&err), "{err}");
+                assert_intact();
+
+                // Partial publish on `overwrite` (`chmod 0444` allows `list_old_content` on
+                // empty `p=2` while denying `rename` and `remove_file` inside `p=2`).
+                std::fs::set_permissions(&p2_fs, std::fs::Permissions::from_mode(0o444))?;
+                let a = stage("p=1/a.parquet", "new-a").await?;
+                let b = stage("p=2/b.parquet", "new-b").await?;
+                let err = match make_commit(true)
+                    .commit(commit_messages(&table, &[a, b])?)
+                    .await
+                {
+                    Err(e) => e,
+                    Ok(()) => {
+                        return internal_err!("partial overwrite into 0444 directory must fail");
+                    }
+                };
+                assert!(!is_state_unknown(&err), "{err}");
+                assert_intact();
             }
         }
         Ok(())
@@ -1973,6 +2371,13 @@ mod tests {
                     matches!(&result, Err(e) if is_state_unknown(e)),
                     "{result:?}"
                 );
+                assert!(
+                    !write
+                        .requests()
+                        .contains(&"PUT table/_SUCCESS 0".to_string()),
+                    "{:?}",
+                    write.requests()
+                );
                 // The directory has a file of the write, and no `_SUCCESS` file.
                 assert_eq!(
                     write.store.objects().await?,
@@ -1981,6 +2386,40 @@ mod tests {
                 );
                 assert_eq!(write.store.open_uploads(), Vec::<String>::new());
             }
+
+            // Even when all `DELETE` requests fail after step 1 removed `_SUCCESS` on an
+            // overwrite, `undo` never recreates `table/_SUCCESS`.
+            let write = TestWrite::new(mode);
+            write.put("table/_SUCCESS").await?;
+            write.put("table/old.parquet").await?;
+            let a = write.stage("table/a.parquet").await?;
+            let b = write.stage("table/b.parquet").await?;
+            write.store.fail_at(mode.publish_request(), "b.parquet");
+            let gate = write.store.hold_at(mode.publish_request(), "a.parquet");
+            let mut commit = Box::pin(write.commit_future(vec![message(&[&a, &b])?], true));
+            tokio::select! {
+                _ = &mut commit => return internal_err!("the commit must wait"),
+                _ = gate.wait_for(1) => {}
+            }
+            write.store.fail_at("DELETE", "table/");
+            gate.open();
+            let result = commit.await;
+            assert!(
+                matches!(&result, Err(e) if is_state_unknown(e)),
+                "{result:?}"
+            );
+            assert!(
+                !write
+                    .requests()
+                    .contains(&"PUT table/_SUCCESS 0".to_string())
+            );
+            assert!(
+                !write
+                    .store
+                    .objects()
+                    .await?
+                    .contains(&"table/_SUCCESS".to_string())
+            );
         }
         Ok(())
     }

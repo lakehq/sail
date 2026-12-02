@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray, new_empty_array};
 use datafusion::arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Float16Type, Float32Type, Float64Type,
+    ArrowPrimitiveType, DataType, Float16Type, Float32Type, Float64Type, TimeUnit,
 };
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::functions::utils::make_scalar_function;
@@ -16,7 +16,45 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, internal_err};
+use datafusion_common::{Result, internal_err, plan_err};
+
+/// Returns whether `new_empty_array(data_type)` can construct an empty Arrow
+/// array without panicking on a malformed Arrow IPC schema.
+pub(crate) fn has_valid_array_layout(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::FixedSizeBinary(length) => *length >= 0,
+        DataType::Time32(unit) => matches!(unit, TimeUnit::Second | TimeUnit::Millisecond),
+        DataType::Time64(unit) => matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field) => has_valid_array_layout(field.data_type()),
+        DataType::FixedSizeList(field, size) => {
+            *size >= 0 && has_valid_array_layout(field.data_type())
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .all(|field| has_valid_array_layout(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .all(|(_, field)| has_valid_array_layout(field.data_type())),
+        DataType::Map(field, _) => match field.data_type() {
+            DataType::Struct(fields) if !field.is_nullable() && fields.len() == 2 => fields
+                .iter()
+                .all(|child| has_valid_array_layout(child.data_type())),
+            _ => false,
+        },
+        DataType::Dictionary(key, value) => {
+            key.is_dictionary_key_type() && has_valid_array_layout(value)
+        }
+        DataType::RunEndEncoded(run_ends, values) => {
+            !run_ends.is_nullable()
+                && run_ends.data_type().is_run_ends_type()
+                && has_valid_array_layout(values.data_type())
+        }
+        _ => true,
+    }
+}
 
 /// Returns the values of a partition column as they are written in the names
 /// of the partition directories, which are the same for every file format.
@@ -94,6 +132,12 @@ impl ScalarUDFImpl for HivePartitionValue {
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         // A data type whose values cannot be formatted is rejected when the write is planned.
         let [data_type] = take_function_args(self.name(), arg_types)?;
+        if !has_valid_array_layout(data_type) {
+            return plan_err!(
+                "{} does not support the invalid Arrow data type {data_type}",
+                self.name()
+            );
+        }
         partition_directory_values(data_type, &new_empty_array(data_type))?;
         Ok(DataType::Utf8)
     }
@@ -317,6 +361,40 @@ mod tests {
         );
         // A data type whose values have no cast to a string is rejected for the plan.
         assert!(value("s", 1).is_err());
+
+        // Malformed Arrow IPC types are rejected cleanly without panicking.
+        let udf = HivePartitionValue::default();
+        for invalid in [
+            DataType::FixedSizeBinary(-1),
+            DataType::Time32(TimeUnit::Microsecond),
+            DataType::Time64(TimeUnit::Second),
+            DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Int32, true)), -1),
+            DataType::Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Utf8)),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Utf8, false)),
+                Arc::new(Field::new("values", DataType::Int64, true)),
+            ),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, true)),
+                Arc::new(Field::new("values", DataType::Int64, true)),
+            ),
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new("value", DataType::Int32, true),
+                        ]
+                        .into(),
+                    ),
+                    true,
+                )),
+                false,
+            ),
+        ] {
+            assert!(udf.return_type(&[invalid]).is_err());
+        }
         Ok(())
     }
 }
