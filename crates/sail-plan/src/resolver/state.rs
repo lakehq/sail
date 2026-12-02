@@ -8,8 +8,9 @@ use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue,
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use sail_catalog::lakehouse::LakehouseResolvedTable;
 use sail_common::spec;
-use sail_common_datafusion::catalog::TableStatus;
+use sail_common_datafusion::catalog::delta::unity_table_id_value;
 use sail_common_datafusion::catalog::lakehouse::CatalogTableIdentity;
+use sail_common_datafusion::catalog::{TableKind, TableStatus};
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 
 use crate::error::{PlanError, PlanResult};
@@ -213,13 +214,16 @@ impl ViewDefinitionReads {
     }
 }
 
-type SharedCatalogTableKey = (
-    Option<usize>,
-    Option<String>,
-    Vec<String>,
-    String,
-    CatalogTableIdentity,
-);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SharedCatalogTableKey {
+    session_catalog: Option<usize>,
+    catalog: Option<String>,
+    database: Vec<String>,
+    name: String,
+    format: Option<String>,
+    unity_table_id: Option<String>,
+    table_identity: CatalogTableIdentity,
+}
 
 /// The field information for fields in the logical plan.
 #[derive(Debug, Clone)]
@@ -766,13 +770,25 @@ impl PlanResolverState {
         status: TableStatus,
         resolved: LakehouseResolvedTable,
     ) -> CatalogTableLookup {
-        let key = (
+        let (format, unity_table_id) = match &status.kind {
+            TableKind::Table {
+                format, properties, ..
+            } => (
+                Some(format.to_ascii_lowercase()),
+                unity_table_id_value(properties.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                    .map(ToString::to_string),
+            ),
+            _ => (None, None),
+        };
+        let key = SharedCatalogTableKey {
             session_catalog,
-            name.first().cloned(),
-            status.database.clone(),
-            status.name.clone(),
-            resolved.execution.table_identity.clone(),
-        );
+            catalog: name.first().cloned(),
+            database: status.database.clone(),
+            name: status.name.clone(),
+            format,
+            unity_table_id,
+            table_identity: resolved.execution.table_identity.clone(),
+        };
         let lookup = Arc::clone(
             self.shared_catalog_tables
                 .entry(key)

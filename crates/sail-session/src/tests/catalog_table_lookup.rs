@@ -27,7 +27,9 @@ use sail_catalog::provider::{
 use sail_catalog_memory::MemoryCatalogProvider;
 use sail_common::spec;
 use sail_common::spec::CreateTableMode;
-use sail_common_datafusion::catalog::delta::DELTA_UNITY_TABLE_ID_KEY;
+use sail_common_datafusion::catalog::delta::{
+    DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY,
+};
 use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseExecutionContext, LakehouseOperation, TableKind, TableStatus,
 };
@@ -1919,5 +1921,150 @@ async fn test_truncate_table_ignore_case_uses_single_catalog_lookup() -> TestRes
         assert_eq!(resolution.sources.len(), 1, "sources of {sql}");
         assert_eq!(resolution.writes.len(), 1, "writes of {sql}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_same_location_parquet_tables_with_different_unity_table_ids_do_not_coalesce()
+-> TestResult {
+    for (id_key, old_id, new_id) in [
+        (DELTA_UNITY_TABLE_ID_KEY, "uuid-old", "uuid-new"),
+        (
+            DELTA_UNITY_TABLE_ID_LEGACY_KEY,
+            "legacy-uuid-old",
+            "legacy-uuid-new",
+        ),
+    ] {
+        let fixture = Fixture::try_new_with_names(TableNames::IgnoreCase, &[]).await?;
+        let parquet_source = RecordingDataSource::new("parquet");
+        fixture
+            .session
+            .extension::<DataSourceRegistry>()?
+            .register_data_source(Arc::clone(&parquet_source) as Arc<dyn DataSource>)?;
+
+        let manager = fixture.session.extension::<CatalogManager>()?;
+        let mut initial = create_table_options(&["k", "v"]);
+        initial.format = "parquet".to_string();
+        initial.location = Some("memory:///shared_pq".to_string());
+        initial.properties = vec![(id_key.to_string(), old_id.to_string())];
+        manager.create_table(&["p"], initial).await?;
+
+        let manager_for_hook = Arc::clone(&manager);
+        let id_key_owned = id_key.to_string();
+        let new_id_owned = new_id.to_string();
+        fixture.on_request("P", async move {
+            let _ = manager_for_hook
+                .drop_table(
+                    &["p"],
+                    DropTableOptions {
+                        if_exists: false,
+                        purge: false,
+                    },
+                )
+                .await;
+            let mut recreated = create_table_options(&["k", "v", "extra"]);
+            recreated.format = "parquet".to_string();
+            recreated.location = Some("memory:///shared_pq".to_string());
+            recreated.properties = vec![(id_key_owned, new_id_owned)];
+            let _ = manager_for_hook.create_table(&["p"], recreated).await;
+        })?;
+
+        let sql = "SELECT a.k, a.v, b.extra FROM p a JOIN P b ON a.k = b.k";
+        let resolution = fixture.resolve(sql).await?;
+        assert_eq!(resolution.error, None, "{id_key}: {sql}");
+        assert_eq!(resolution.loads, 2, "{id_key}: catalog loads of {sql}");
+        let created = take(&parquet_source.created)?;
+        assert_eq!(created.len(), 2, "{id_key}: parquet sources of {sql}");
+        assert_ne!(
+            created[0].snapshot, created[1].snapshot,
+            "{id_key}: distinct Unity table IDs at same location must not coalesce"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_same_location_parquet_tables_with_same_unity_table_id_coalesce() -> TestResult {
+    for (id_key, table_id) in [
+        (DELTA_UNITY_TABLE_ID_KEY, "uuid-same"),
+        (DELTA_UNITY_TABLE_ID_LEGACY_KEY, "legacy-uuid-same"),
+    ] {
+        let fixture = Fixture::try_new_with_names(TableNames::IgnoreCase, &[]).await?;
+        let parquet_source = RecordingDataSource::new("parquet");
+        fixture
+            .session
+            .extension::<DataSourceRegistry>()?
+            .register_data_source(Arc::clone(&parquet_source) as Arc<dyn DataSource>)?;
+
+        let manager = fixture.session.extension::<CatalogManager>()?;
+        let mut options = create_table_options(&["k", "v"]);
+        options.format = "parquet".to_string();
+        options.location = Some("memory:///shared_pq".to_string());
+        options.properties = vec![(id_key.to_string(), table_id.to_string())];
+        manager.create_table(&["p"], options).await?;
+
+        let sql = "SELECT * FROM p a JOIN P b ON a.k = b.k";
+        let resolution = fixture.resolve(sql).await?;
+        assert_eq!(resolution.error, None, "{id_key}: {sql}");
+        assert_eq!(resolution.loads, 2, "{id_key}: catalog loads of {sql}");
+        assert_eq!(
+            resolution.requests,
+            vec!["table p".to_string(), "table P".to_string()],
+            "{id_key}: requests of {sql}"
+        );
+        let created = take(&parquet_source.created)?;
+        assert_eq!(
+            created.len(),
+            1,
+            "{id_key}: same Unity table ID at same location must coalesce onto first load"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_same_location_tables_with_changed_format_do_not_coalesce() -> TestResult {
+    let fixture = Fixture::try_new_with_names(TableNames::IgnoreCase, &[]).await?;
+    let parquet_source = RecordingDataSource::new("parquet");
+    let csv_source = RecordingDataSource::new("csv");
+    let registry = fixture.session.extension::<DataSourceRegistry>()?;
+    registry.register_data_source(Arc::clone(&parquet_source) as Arc<dyn DataSource>)?;
+    registry.register_data_source(Arc::clone(&csv_source) as Arc<dyn DataSource>)?;
+
+    let manager = fixture.session.extension::<CatalogManager>()?;
+    let mut initial = create_table_options(&["k", "v"]);
+    initial.format = "parquet".to_string();
+    initial.location = Some("memory:///shared_format".to_string());
+    manager.create_table(&["p"], initial).await?;
+
+    let manager_for_hook = Arc::clone(&manager);
+    fixture.on_request("P", async move {
+        let _ = manager_for_hook
+            .drop_table(
+                &["p"],
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+            )
+            .await;
+        let mut recreated = create_table_options(&["k", "v", "extra"]);
+        recreated.format = "csv".to_string();
+        recreated.location = Some("memory:///shared_format".to_string());
+        let _ = manager_for_hook.create_table(&["p"], recreated).await;
+    })?;
+
+    let sql = "SELECT a.k, a.v, b.extra FROM p a JOIN P b ON a.k = b.k";
+    let resolution = fixture.resolve(sql).await?;
+    assert_eq!(resolution.error, None, "{sql}");
+    assert_eq!(resolution.loads, 2, "catalog loads of {sql}");
+    let pq_created = take(&parquet_source.created)?;
+    let csv_created = take(&csv_source.created)?;
+    assert_eq!(pq_created.len(), 1, "parquet source count of {sql}");
+    assert_eq!(csv_created.len(), 1, "csv source count of {sql}");
+    assert_ne!(
+        pq_created[0].snapshot, csv_created[0].snapshot,
+        "format change at same location must not coalesce"
+    );
     Ok(())
 }
