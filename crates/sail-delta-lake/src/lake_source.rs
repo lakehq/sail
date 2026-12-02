@@ -239,6 +239,17 @@ impl LakeSource for DeltaLakeSource {
                 && (resolved.ending_version.is_some() || resolved.ending_timestamp.is_some()))
     }
 
+    fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
+        let Ok(resolved) = DeltaReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }]) else {
+            return false;
+        };
+        resolved.version_as_of.is_none()
+            && resolved.timestamp_as_of.is_none()
+            && !resolved.read_change_feed
+    }
+
     async fn prepare_shallow_clone(
         &self,
         ctx: &datafusion::execution::TaskContext,
@@ -2628,5 +2639,35 @@ mod tests {
             ("endingVersion", "2"),
             ("readChangeFeed", "false"),
         ])));
+    }
+
+    #[test]
+    fn delta_pins_snapshot_matches_read_options() {
+        let source = DeltaLakeSource;
+        let opts = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(source.pins_snapshot(&opts(&[])));
+        assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
+        assert!(source.pins_snapshot(&opts(&[("versionAsOf", "")])));
+        assert!(source.pins_snapshot(&opts(&[("timestampAsOf", "")])));
+        assert!(source.pins_snapshot(&opts(&[("readChangeFeed", "false")])));
+        assert!(source.pins_snapshot(&opts(&[
+            ("readChangeFeed", "true"),
+            ("read_change_feed", "false"),
+        ])));
+        assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "0")])));
+        assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(!source.pins_snapshot(&opts(&[
+            ("readChangeFeed", "true"),
+            ("startingVersion", "0"),
+        ])));
+        assert!(
+            !source.pins_snapshot(&opts(&[("readChangeFeed", "1"), ("startingVersion", "0"),]))
+        );
+        assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "not-an-int")])));
     }
 }

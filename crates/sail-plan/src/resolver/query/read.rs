@@ -49,7 +49,7 @@ use crate::resolver::PlanResolver;
 use crate::resolver::function::PythonUdtf;
 use crate::resolver::state::{
     CatalogTableLookup, LakePathSourceKey, PlanResolverState, TableSourceKey, WrittenLookupKey,
-    arc_id,
+    arc_id, normalize_options_for_key,
 };
 
 mod delta_cdf;
@@ -508,10 +508,17 @@ impl PlanResolver<'_> {
             return Err(PlanError::internal("catalog table read of a view"));
         };
         let data_source_registry = self.ctx.extension::<DataSourceRegistry>()?;
-        let is_lake_source = data_source_registry
-            .get_lake_source_if_supported(format)?
-            .is_some();
-        let source_key = lake_relation.is_none().then(|| TableSourceKey {
+        let lake_source = data_source_registry.get_lake_source_if_supported(format)?;
+        let is_lake_source = lake_source.is_some();
+        let lake_pins_snapshot = lake_source
+            .as_ref()
+            .is_some_and(|source| source.pins_snapshot(options));
+        let lake_selects_version = lake_source
+            .as_ref()
+            .is_some_and(|source| source.selects_table_version(options));
+        let cache_table_source = lake_relation.is_none()
+            && (!is_lake_source || lake_pins_snapshot || lake_selects_version);
+        let source_key = cache_table_source.then(|| TableSourceKey {
             catalog: status.catalog.clone(),
             database: status.database.clone(),
             name: status.name.clone(),
@@ -523,8 +530,8 @@ impl PlanResolver<'_> {
                 properties.sort_by(|a, b| a.0.cmp(&b.0));
                 properties
             },
-            options: options.to_vec(),
-            temporal_options: temporal_options.to_vec(),
+            options: normalize_options_for_key(options, is_lake_source),
+            temporal_options: normalize_options_for_key(temporal_options, is_lake_source),
             read_case_sensitive,
             session_catalog: session_catalog.map(arc_id),
         });
@@ -574,8 +581,10 @@ impl PlanResolver<'_> {
                 },
             ],
             read_case_sensitive,
-            snapshot_pins: (is_lake_source && lake_relation.is_none())
-                .then(|| state.lake_snapshot_pins()),
+            snapshot_pins: (lake_pins_snapshot
+                && lake_relation.is_none()
+                && temporal_options.is_empty())
+            .then(|| state.lake_snapshot_pins()),
         };
         let sources = match lake_relation {
             Some((relation_provider, relation)) => vec![
@@ -1008,10 +1017,23 @@ impl PlanResolver<'_> {
         is_lake: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<Arc<dyn TableSource>> {
-        let source_key = is_lake.then(|| LakePathSourceKey {
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        let lake_source = if is_lake {
+            registry.get_lake_source_if_supported(&origin.format)?
+        } else {
+            None
+        };
+        let pins_snapshot = lake_source
+            .as_ref()
+            .is_some_and(|source| source.pins_snapshot(&origin.options));
+        let cache_path_source = pins_snapshot
+            || lake_source
+                .as_ref()
+                .is_some_and(|source| source.selects_table_version(&origin.options));
+        let source_key = cache_path_source.then(|| LakePathSourceKey {
             format: origin.format.to_ascii_lowercase(),
             paths: origin.paths.clone(),
-            options: origin.options.clone(),
+            options: normalize_options_for_key(&origin.options, true),
             schema: origin.schema.clone(),
             read_case_sensitive: origin.read_case_sensitive,
         });
@@ -1034,9 +1056,8 @@ impl PlanResolver<'_> {
                 items: origin.options.clone(),
             }],
             read_case_sensitive: origin.read_case_sensitive,
-            snapshot_pins: is_lake.then(|| state.lake_snapshot_pins()),
+            snapshot_pins: pins_snapshot.then(|| state.lake_snapshot_pins()),
         };
-        let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let source = registry
             .get_data_source(&origin.format)?
             .create_source(&self.ctx.state(), info)

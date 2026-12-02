@@ -1170,3 +1170,180 @@ def test_save_as_table_overwrite_mid_statement_use_database_no_aliasing(
         spark.catalog.setCurrentDatabase(previous)
         spark.sql(f"DROP DATABASE IF EXISTS {db1} CASCADE")
         spark.sql(f"DROP DATABASE IF EXISTS {db2} CASCADE")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+def test_non_self_reading_delta_overwrite_does_not_pin_target(spark, observer, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
+
+    signals = tmp_path / "phys_signals"
+    signals.mkdir()
+    hook_name = f"phys_hook_{uuid.uuid4().hex}"
+    directory = str(signals)
+
+    class PhysReader(DataSourceReader):
+        def partitions(self):
+            import pathlib
+            import time as _time
+
+            path = pathlib.Path(directory)
+            if (path / "armed").exists():
+                (path / "armed").unlink()
+                (path / "fire").write_text("1")
+                deadline = _time.time() + 60
+                while not (path / "done").exists() and _time.time() < deadline:
+                    _time.sleep(0.02)
+            return [InputPartition(0)]
+
+        def read(self, partition):  # noqa: ARG002
+            yield (2, 20)
+
+    class PhysHook(DataSource):
+        @classmethod
+        def name(cls):
+            return hook_name
+
+        def schema(self):
+            return StructType([StructField("id", IntegerType()), StructField("v", IntegerType())])
+
+        def reader(self, schema):  # noqa: ARG002
+            return PhysReader()
+
+    spark.dataSource.register(PhysHook)
+    spark.sql(f"CREATE TABLE {hook_name} USING {hook_name}")
+
+    src = f"src_{uuid.uuid4().hex[:8]}"
+    dst = f"dst_{uuid.uuid4().hex[:8]}"
+    src_loc = tmp_path / src
+    dst_loc = tmp_path / dst
+    try:
+        spark.sql(f"CREATE TABLE {src} (id INT, v INT) USING delta LOCATION '{src_loc}'")
+        spark.sql(
+            f"CREATE TABLE {dst} (id INT, v INT) USING delta LOCATION '{dst_loc}' "
+            "TBLPROPERTIES ('delta.checkpointInterval' = '1')"
+        )
+        spark.sql(f"INSERT INTO {src} VALUES (77, 770)")
+        spark.sql(f"INSERT INTO {dst} VALUES (1, 10)")
+
+        def commit_and_clean_dst():
+            observer.createDataFrame([(99, 990)], "id INT, v INT").write.format("delta").mode("append").save(
+                str(dst_loc)
+            )
+            log_dir = dst_loc / "_delta_log"
+            assert (log_dir / "00000000000000000002.checkpoint.parquet").exists()
+            (log_dir / "00000000000000000000.json").unlink()
+            (log_dir / "00000000000000000001.json").unlink()
+
+        def watch():
+            deadline = time.time() + 60
+            while not (signals / "fire").exists():
+                if time.time() > deadline:
+                    pytest.fail("the statement did not reach the physical hook")
+                time.sleep(0.02)
+            (signals / "fire").unlink()
+            try:
+                commit_and_clean_dst()
+            finally:
+                (signals / "done").write_text("1")
+
+        (signals / "armed").write_text("1")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            watched = executor.submit(watch)
+            try:
+                spark.sql(f"INSERT OVERWRITE {dst} SELECT id, v FROM {src} UNION ALL SELECT id, v FROM {hook_name}")
+            finally:
+                watched.result(60)
+
+        assert rows(spark, f"SELECT id, v FROM {dst}") == [(2, 20), (77, 770)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {hook_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src}")
+        spark.sql(f"DROP TABLE IF EXISTS {dst}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API and DataFrame.scalar")
+def test_delta_cdf_path_reads_skip_source_cache_and_plain_path_options_normalize(
+    spark, observer, tmp_path, run_while_planning
+):
+    import re
+
+    tbl = f"cdf_path_{uuid.uuid4().hex[:8]}"
+    loc = tmp_path / tbl
+    p = str(loc)
+    try:
+        spark.sql(
+            f"CREATE TABLE {tbl} (id INT, v INT) USING delta LOCATION '{p}' "
+            "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+        )
+        spark.sql(f"INSERT INTO {tbl} VALUES (1, 10)")
+
+        # Repeated table_changes_by_path calls must not share a cached TableSource.
+        res = run_while_planning(
+            f"SELECT 'left' AS b, id FROM table_changes_by_path('{p}', 0) "
+            "UNION ALL SELECT 'hook' AS b, h AS id FROM hook "
+            f"UNION ALL SELECT 'right' AS b, id FROM table_changes_by_path('{p}', 0)",
+            lambda: observer.createDataFrame([(2, 20)], "id INT, v INT").write.format("delta").mode("append").save(p),
+        )
+        left_ids = sorted(r[1] for r in res if r[0] == "left")
+        right_ids = sorted(r[1] for r in res if r[0] == "right")
+        assert left_ids == [1]
+        assert right_ids == [1, 2]
+
+        # Repeated multi-option Spark Connect CDF path reads must deterministically skip
+        # TableSource caching regardless of option insertion order.
+        for trial in range(6):
+            next_id = 10 + trial
+
+            def run_cdf(reversed_right=bool(trial % 2)):
+                df_left = (
+                    spark.read.format("delta")
+                    .option("readChangeFeed", "true")
+                    .option("startingVersion", "0")
+                    .load(p)
+                    .selectExpr("'left' AS b", "id")
+                )
+                right_reader = spark.read.format("delta")
+                if reversed_right:
+                    right_reader = right_reader.option("startingVersion", "0").option("readChangeFeed", "true")
+                else:
+                    right_reader = right_reader.option("readChangeFeed", "true").option("startingVersion", "0")
+                df_right = right_reader.load(p).selectExpr("'right' AS b", "id")
+                df_hook = spark.table("hook").selectExpr("'hook' AS b", "h AS id")
+                return [tuple(r) for r in df_left.unionAll(df_hook).unionAll(df_right).collect()]
+
+            cdf_rows = run_while_planning(
+                run_cdf,
+                lambda val=next_id: (
+                    observer.createDataFrame([(val, val * 10)], "id INT, v INT")
+                    .write.format("delta")
+                    .mode("append")
+                    .save(p)
+                ),
+            )
+            left_count = sum(1 for r in cdf_rows if r[0] == "left")
+            right_count = sum(1 for r in cdf_rows if r[0] == "right")
+            assert right_count == left_count + 1
+
+        # Plain multi-option Delta path scalar subqueries must deterministically share one slot.
+        slots_re = re.compile(r"ScalarSubqueryExec: subqueries=(\d+)")
+        for trial in range(6):
+            left = (
+                spark.read.format("delta")
+                .option("metadataAsDataRead", "false")
+                .option("customOpt", "1")
+                .load(p)
+                .selectExpr("count(*)")
+            )
+            right_reader = spark.read.format("delta")
+            if trial % 2:
+                right_reader = right_reader.option("customOpt", "1").option("metadataAsDataRead", "false")
+            else:
+                right_reader = right_reader.option("metadataAsDataRead", "false").option("customOpt", "1")
+            right = right_reader.load(p).selectExpr("count(*)")
+            df = spark.range(1).select(left.scalar().alias("a"), right.scalar().alias("b"))
+            slots = [int(n) for n in slots_re.findall(df._explain_string())]  # noqa: SLF001
+            assert slots == [1]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")

@@ -195,6 +195,11 @@ pub trait LakeSource: DataSource {
         false
     }
 
+    /// Whether a read with the given options pins a table snapshot for the statement.
+    fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
+        !self.selects_table_version(options)
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         None
     }

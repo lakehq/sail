@@ -909,3 +909,417 @@ async fn test_delta_self_reading_insert_rejects_replaced_table_or_empty_log() ->
     );
     Ok(())
 }
+
+fn collect_kv_rows(
+    batches: &[datafusion::arrow::array::RecordBatch],
+) -> TestResult<Vec<(i64, i64)>> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let ks = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .ok_or("expected Int64Array for k")?;
+        let vs = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .ok_or("expected Int64Array for v")?;
+        for i in 0..batch.num_rows() {
+            rows.push((ks.value(i), vs.value(i)));
+        }
+    }
+    rows.sort();
+    Ok(rows)
+}
+
+fn delta_commit_base_version(
+    physical: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> TestResult<Option<i64>> {
+    let mut base_version = None;
+    physical.apply(|plan| {
+        if let Some(commit) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<sail_delta_lake::physical_plan::DeltaCommitExec>()
+        {
+            base_version = commit
+                .commit_context()
+                .base_snapshot
+                .as_ref()
+                .map(|s| s.version);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(base_version)
+}
+
+#[tokio::test]
+async fn test_delta_non_self_reading_writes_do_not_pin_write_target() -> TestResult {
+    // Setup: two unrelated Delta tables `src` and `d` (`checkpointInterval = 1` on `d`).
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(checkpointed_initial_commit("dst-id")).await?;
+    let src_schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
+    let src_v0 = (
+        Path::from(format!("src/_delta_log/{:020}.json", 0)),
+        format!(
+            r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
+{{"metaData":{{"id":"src-id","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{src_schema}","partitionColumns":[],"configuration":{{}}}}}}
+"#
+        ),
+    );
+    put(&store, src_v0).await?;
+    let mut src_options = create_table_options(&["k", "v"]);
+    src_options.format = "delta".to_string();
+    src_options.location = Some("memory:///src/".to_string());
+    fixture
+        .session
+        .extension::<CatalogManager>()?
+        .create_table(&["src"], src_options)
+        .await?;
+    run_sql_collect(&fixture.session, "INSERT INTO src VALUES (7, 70)")
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    // Case 1: Non-self-reading INSERT OVERWRITE d SELECT ... FROM src must not pin `d` during
+    // infer_metadata. A concurrent commit + checkpoint + v0 log cleanup between logical and
+    // physical planning must open `d` fresh at v1 instead of failing on deleted v0.
+    let sql = "INSERT OVERWRITE d SELECT k, v FROM src UNION ALL SELECT 2 AS k, 20 AS v";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    run_sql_collect(&fixture.session, "INSERT INTO d VALUES (9, 90)")
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let checkpoint = Path::from("d/_delta_log/00000000000000000001.checkpoint.parquet");
+    assert!(
+        store.get(&checkpoint).await.is_ok(),
+        "expected v1 checkpoint on d"
+    );
+    store.delete(&commit(0, "dst-id").0).await?;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(delta_commit_base_version(&physical)?, Some(1));
+
+    // Case 2: Non-self-reading append with txnAppId/txnVersion after reading unrelated `src`
+    // must open `d` fresh and idempotently skip when the same app/version commits between
+    // logical and physical planning.
+    let make_txn_write = |query: &str| -> TestResult<spec::Plan> {
+        let input_query = match from_ast_statement(parse_one_statement(query)?)? {
+            spec::Plan::Query(q) => q,
+            _ => unreachable!(),
+        };
+        Ok(spec::Plan::Command(spec::CommandPlan::new(
+            spec::CommandNode::Write(spec::Write {
+                input: Box::new(input_query),
+                source: Some("delta".to_string()),
+                save_type: spec::SaveType::Table {
+                    table: object_name(&["d"]),
+                    save_method: spec::TableSaveMethod::SaveAsTable,
+                },
+                mode: Some(spec::SaveMode::Append),
+                sort_columns: vec![],
+                partitioning_columns: vec![],
+                clustering_columns: vec![],
+                bucket_by: None,
+                options: vec![
+                    ("txnAppId".to_string(), "app1".to_string()),
+                    ("txnVersion".to_string(), "1".to_string()),
+                ],
+            }),
+        )))
+    };
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(make_txn_write("SELECT k, v FROM src")?),
+    )
+    .await?
+    .plan;
+    let concurrent_logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(make_txn_write("SELECT 88 AS k, 880 AS v")?),
+    )
+    .await?
+    .plan;
+    let concurrent_physical = Box::pin(
+        fixture
+            .session
+            .state()
+            .create_physical_plan(&concurrent_logical),
+    )
+    .await?;
+    Box::pin(collect(
+        concurrent_physical,
+        fixture.session.state().task_ctx(),
+    ))
+    .await?;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(
+        delta_commit_base_version(&physical)?,
+        None,
+        "idempotent txn write must skip commit at planning time"
+    );
+    Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    let rows = collect_kv_rows(
+        &run_sql_collect(&fixture.session, "SELECT k, v FROM d")
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+    )?;
+    assert_eq!(rows, vec![(9, 90), (88, 880)]);
+
+    // Case 3 & 4: Time-travel (`VERSION AS OF`) and CDF (`table_changes`) self-overwrites
+    // must not pin the write target `d`.
+    for sql in [
+        "INSERT OVERWRITE d SELECT k, v FROM d VERSION AS OF 1",
+        "INSERT OVERWRITE d SELECT k, v FROM table_changes('d', 1)",
+    ] {
+        let (fixture, _store) =
+            Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+        run_sql_collect(&fixture.session, "INSERT INTO d VALUES (1, 10)")
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let logical = Box::pin(
+            fixture
+                .resolver()
+                .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+        )
+        .await?
+        .plan;
+        run_sql_collect(&fixture.session, "INSERT INTO d VALUES (9, 90)")
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+        assert_eq!(
+            delta_commit_base_version(&physical)?,
+            Some(2),
+            "expected fresh base version 2 for `{sql}`"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delta_cdf_skips_source_cache_and_path_key_normalizes_options() -> TestResult {
+    // Case 1: Repeated `table_changes_by_path` calls must not reuse a cached TableSource
+    // across a mid-planning commit.
+    let (fixture, _store) =
+        Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+    run_sql_collect(&fixture.session, "INSERT INTO d VALUES (1, 10)")
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let session = fixture.session.clone();
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_ran_clone = Arc::clone(&hook_ran);
+    fixture.on_request("t", async move {
+        let ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO d VALUES (2, 20)")
+                .await
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        hook_ran_clone.store(ok, Ordering::SeqCst);
+    })?;
+
+    let sql = "SELECT 1 AS branch, k FROM table_changes_by_path('memory:///d/', 0) UNION ALL SELECT 0 AS branch, k FROM t UNION ALL SELECT 2 AS branch, k FROM table_changes_by_path('memory:///d/', 0)";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ran.load(Ordering::SeqCst));
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    let batches = Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    let mut left_ks = Vec::new();
+    let mut right_ks = Vec::new();
+    for batch in &batches {
+        let branches = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int32Array>()
+            .ok_or("expected Int32Array for branch")?;
+        let ks = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .ok_or("expected Int64Array for k")?;
+        for i in 0..batch.num_rows() {
+            match branches.value(i) {
+                1 => left_ks.push(ks.value(i)),
+                2 => right_ks.push(ks.value(i)),
+                _ => {}
+            }
+        }
+    }
+    left_ks.sort();
+    right_ks.sort();
+    assert_eq!(left_ks, vec![1]);
+    assert_eq!(right_ks, vec![1, 2]);
+
+    // Case 2: Repeated `readChangeFeed=true` path reads with reversed option order must
+    // deterministically skip TableSource caching and observe the mid-planning commit.
+    let (fixture, _store) =
+        Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+    run_sql_collect(&fixture.session, "INSERT INTO d VALUES (1, 10)")
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let session = fixture.session.clone();
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_ran_clone = Arc::clone(&hook_ran);
+    fixture.on_request("t", async move {
+        let ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO d VALUES (2, 20)")
+                .await
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        hook_ran_clone.store(ok, Ordering::SeqCst);
+    })?;
+    let plan = union_all(vec![
+        select(
+            read_path(
+                "delta",
+                LOCATION,
+                &[("readChangeFeed", "true"), ("startingVersion", "0")],
+            ),
+            &["k"],
+        ),
+        select(read_table(&["t"], &[]), &["k"]),
+        select(
+            read_path(
+                "delta",
+                LOCATION,
+                &[("startingVersion", "0"), ("readChangeFeed", "true")],
+            ),
+            &["k"],
+        ),
+    ])?;
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(plan))
+        .await?
+        .plan;
+    assert!(hook_ran.load(Ordering::SeqCst));
+    let mut cdf_sources = Vec::new();
+    logical.apply(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && !scan.table_name.table().eq_ignore_ascii_case("t")
+        {
+            cdf_sources.push(Arc::clone(&scan.source));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(cdf_sources.len(), 2);
+    assert!(
+        !Arc::ptr_eq(&cdf_sources[0], &cdf_sources[1]),
+        "CDF path reads must not share a cached TableSource"
+    );
+
+    // Case 3: Plain multi-option Delta path reads with reversed option order must
+    // deterministically share the same TableSource via normalized LakePathSourceKey.
+    let (fixture, _store) = Fixture::try_new_with_delta_table().await?;
+    let plan = union_all(vec![
+        select(
+            read_path(
+                "delta",
+                LOCATION,
+                &[("metadataAsDataRead", "false"), ("customOpt", "1")],
+            ),
+            &["k"],
+        ),
+        select(
+            read_path(
+                "delta",
+                LOCATION,
+                &[("customOpt", "1"), ("metadataAsDataRead", "false")],
+            ),
+            &["k"],
+        ),
+    ])?;
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(plan))
+        .await?
+        .plan;
+    let mut plain_sources = Vec::new();
+    logical.apply(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            plain_sources.push(Arc::clone(&scan.source));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(plain_sources.len(), 2);
+    assert!(
+        Arc::ptr_eq(&plain_sources[0], &plain_sources[1]),
+        "plain Delta path reads with permuted options must share one TableSource"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delta_load_pinned_version_rejects_same_id_metadata_and_protocol_change() -> TestResult
+{
+    let sql = "INSERT INTO d SELECT k, v FROM d UNION ALL SELECT k, v FROM t";
+    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
+
+    // Case 1: Same table ID at v0, but metadata changed (CHECK constraint added).
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+    let replaced_metadata = (
+        Path::from(format!("d/_delta_log/{:020}.json", 0)),
+        format!(
+            r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
+{{"metaData":{{"id":"first","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true","delta.constraints.pos":"v > 0"}}}}}}
+"#
+        ),
+    );
+    fixture.commit_on_request("t", &store, vec![replaced_metadata])?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "same-ID metadata change at pinned version must fail",
+    )?;
+    let msg = err.to_string();
+    assert!(
+        msg.contains("was replaced by another table") && !msg.contains('('),
+        "expected metadata/protocol mismatch without load error, got: {msg}"
+    );
+
+    // Case 2: Same table ID at v0, but protocol changed (minWriterVersion 4 -> 5).
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+    let replaced_protocol = (
+        Path::from(format!("d/_delta_log/{:020}.json", 0)),
+        format!(
+            r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":5}}}}
+{{"metaData":{{"id":"first","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true"}}}}}}
+"#
+        ),
+    );
+    fixture.commit_on_request("t", &store, vec![replaced_protocol])?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "same-ID protocol change at pinned version must fail",
+    )?;
+    let msg = err.to_string();
+    assert!(
+        msg.contains("was replaced by another table") && !msg.contains('('),
+        "expected metadata/protocol mismatch without load error, got: {msg}"
+    );
+    Ok(())
+}

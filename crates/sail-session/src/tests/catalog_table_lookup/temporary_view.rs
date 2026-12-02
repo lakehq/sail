@@ -938,24 +938,34 @@ async fn test_temporary_view_reads_the_lake_table_path_again() -> TestResult {
         ] {
             assert_eq!(fixture.path_sources(sql).await?, 2, "{sql}");
         }
-        // Reads with identical options in the same order share one source, while different
-        // option orders stay distinct so last-option-wins overrides are preserved.
-        let before = fixture.source.path_sources.load(Ordering::SeqCst);
-        let plan = union(
-            read_path("iceberg", "memory:///p", &[("b", "2"), ("a", "1")]),
-            read_table(&["p_opt"], &[]),
-        );
-        let resolution = fixture.resolve_plan(plan).await?;
-        assert_eq!(resolution.error, None);
-        assert_eq!(
-            fixture.source.path_sources.load(Ordering::SeqCst) - before,
-            1
-        );
+        // Reads with identical distinct options share one source regardless of order, while
+        // duplicate-key last-option-wins overrides stay distinct.
+        for options in [&[("b", "2"), ("a", "1")][..], &[("a", "1"), ("b", "2")][..]] {
+            let before = fixture.source.path_sources.load(Ordering::SeqCst);
+            let plan = union(
+                read_path("iceberg", "memory:///p", options),
+                read_table(&["p_opt"], &[]),
+            );
+            let resolution = fixture.resolve_plan(plan).await?;
+            assert_eq!(resolution.error, None);
+            assert_eq!(
+                fixture.source.path_sources.load(Ordering::SeqCst) - before,
+                1
+            );
+        }
 
         let before = fixture.source.path_sources.load(Ordering::SeqCst);
         let plan = union(
-            read_path("iceberg", "memory:///p", &[("a", "1"), ("b", "2")]),
-            read_table(&["p_opt"], &[]),
+            read_path(
+                "iceberg",
+                "memory:///p",
+                &[("b", "2"), ("a", "1"), ("A", "3")],
+            ),
+            read_path(
+                "iceberg",
+                "memory:///p",
+                &[("b", "2"), ("A", "3"), ("a", "1")],
+            ),
         );
         let resolution = fixture.resolve_plan(plan).await?;
         assert_eq!(resolution.error, None);

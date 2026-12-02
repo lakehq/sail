@@ -276,7 +276,7 @@ pub async fn create_delta_source(
         options,
         false,
         lakehouse_table,
-        pins,
+        DeltaPinAccess::read_write(pins),
     )
     .await?;
 
@@ -322,8 +322,16 @@ pub async fn infer_delta_logical_metadata(
     pins: Option<&LakeSnapshotPins>,
 ) -> Result<LakeSourceMetadata> {
     let read_options = options.clone();
-    let (snapshot, log_store, scan_config) =
-        load_delta_read_state(ctx, table_url, schema, options, true, lakehouse_table, pins).await?;
+    let (snapshot, log_store, scan_config) = load_delta_read_state(
+        ctx,
+        table_url,
+        schema,
+        options,
+        true,
+        lakehouse_table,
+        DeltaPinAccess::read_only(pins),
+    )
+    .await?;
 
     let schema = if read_options.read_change_feed {
         use datafusion::logical_expr::TableSource;
@@ -365,8 +373,16 @@ pub(crate) async fn delta_table_properties(
     options: DeltaReadOptions,
     lakehouse_table: Option<LakehouseExecutionContext>,
 ) -> Result<Vec<(String, String)>> {
-    let (snapshot, _, _) =
-        load_delta_read_state(ctx, table_url, None, options, true, lakehouse_table, None).await?;
+    let (snapshot, _, _) = load_delta_read_state(
+        ctx,
+        table_url,
+        None,
+        options,
+        true,
+        lakehouse_table,
+        DeltaPinAccess::None,
+    )
+    .await?;
     let mut properties = snapshot.metadata().configuration().clone();
     properties.remove("path");
     let protocol = snapshot.protocol();
@@ -821,17 +837,51 @@ pub(crate) struct DeltaPinKey {
     pub catalog_managed: bool,
 }
 
-/// Loads the version of the table that the statement read earlier. A table that was created
-/// again at the location has another ID, and the statement would read two tables.
+#[derive(Clone, Copy)]
+pub(crate) enum DeltaPinAccess<'a> {
+    None,
+    /// Uses an existing pin for a table already read earlier in the statement,
+    /// without inserting a write target into the pin map on a cache miss.
+    ReadOnly(&'a LakeSnapshotPins),
+    /// Reads an existing pin or records the loaded snapshot on a cache miss.
+    ReadWrite(&'a LakeSnapshotPins),
+}
+
+impl<'a> DeltaPinAccess<'a> {
+    fn read_only(pins: Option<&'a LakeSnapshotPins>) -> Self {
+        pins.map_or(Self::None, Self::ReadOnly)
+    }
+
+    fn read_write(pins: Option<&'a LakeSnapshotPins>) -> Self {
+        pins.map_or(Self::None, Self::ReadWrite)
+    }
+
+    fn pins(self) -> Option<&'a LakeSnapshotPins> {
+        match self {
+            Self::None => None,
+            Self::ReadOnly(pins) | Self::ReadWrite(pins) => Some(pins),
+        }
+    }
+
+    fn insert_on_miss(self) -> bool {
+        matches!(self, Self::ReadWrite(_))
+    }
+}
+
+/// Loads the version of the table that the statement read earlier and verifies that
+/// its metadata and protocol still match the pinned snapshot.
 pub(crate) async fn load_pinned_version(
     table: &mut DeltaTable,
     pinned: &DeltaSnapshot,
     table_url: &Url,
 ) -> Result<()> {
-    let id = pinned.metadata().id();
     let version = pinned.version();
     let loaded = table.load_version(version).await;
-    if loaded.is_err() || table.snapshot()?.metadata().id() != id {
+    let matches_pinned = loaded.is_ok()
+        && table
+            .snapshot()
+            .is_ok_and(|s| s.metadata() == pinned.metadata() && s.protocol() == pinned.protocol());
+    if !matches_pinned {
         let cause = loaded.err().map(|e| format!(" ({e})")).unwrap_or_default();
         return Err(DataFusionError::Plan(format!(
             "The Delta Lake table at {table_url} was replaced by another table, \
@@ -850,7 +900,7 @@ pub(crate) async fn load_delta_read_state(
     options: DeltaReadOptions,
     metadata_only: bool,
     lakehouse_table: Option<LakehouseExecutionContext>,
-    pins: Option<&LakeSnapshotPins>,
+    pin_access: DeltaPinAccess<'_>,
 ) -> Result<(Arc<DeltaSnapshot>, LogStoreRef, DeltaScanConfig)> {
     let reads_catalog_table = lakehouse_table.is_some();
     let url = ListingTableUrl::try_new(table_url.clone(), None)?;
@@ -867,7 +917,7 @@ pub(crate) async fn load_delta_read_state(
     // The reads of a table in a statement read the snapshot that the first of them read,
     // unless they travel in time or read changes. A read that needs the files of the
     // snapshot loads them for the version of a snapshot that was read without them.
-    let pins = pins.filter(|_| {
+    let pins = pin_access.pins().filter(|_| {
         options.version_as_of.is_none()
             && options.timestamp_as_of.is_none()
             && !options.read_change_feed
@@ -911,7 +961,9 @@ pub(crate) async fn load_delta_read_state(
                 None => load_table_by_options(&mut deltalake_table, &options).await?,
             }
             let snapshot = Arc::clone(deltalake_table.snapshot()?);
-            if let (Some(pins), Some(pin_key)) = (pins, pin_key) {
+            if pin_access.insert_on_miss()
+                && let (Some(pins), Some(pin_key)) = (pins, pin_key)
+            {
                 pins.insert(pin_key, Arc::clone(&snapshot))?;
             }
             snapshot

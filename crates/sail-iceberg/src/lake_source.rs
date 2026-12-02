@@ -214,6 +214,13 @@ impl LakeSource for IcebergLakeSource {
         .is_ok_and(|resolved| iceberg_options_select_table_version(&resolved))
     }
 
+    fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
+        IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }])
+        .is_ok_and(|resolved| !iceberg_options_select_table_version(&resolved))
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         Some(self)
     }
@@ -2052,5 +2059,25 @@ mod tests {
 
         let result = validate_iceberg_lakehouse_storage_access(Some(&context));
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn iceberg_pins_snapshot_matches_read_options() {
+        let source = IcebergLakeSource;
+        let opts = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(source.pins_snapshot(&opts(&[])));
+        assert!(source.pins_snapshot(&opts(&[("branch", "main")])));
+        assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
+        assert!(!source.pins_snapshot(&opts(&[("tag", "t1")])));
+        assert!(!source.pins_snapshot(&opts(&[("ref", "t1")])));
+        assert!(!source.pins_snapshot(&opts(&[("snapshot-id", "101")])));
+        assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
+        assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
     }
 }
