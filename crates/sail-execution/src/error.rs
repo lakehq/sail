@@ -81,15 +81,6 @@ impl From<UnknownEnumValue> for ExecutionError {
     }
 }
 
-impl From<ExecutionError> for DataFusionError {
-    fn from(error: ExecutionError) -> Self {
-        match error {
-            ExecutionError::DataFusionError(e) => e,
-            other => datafusion::common::internal_datafusion_err!("{other}"),
-        }
-    }
-}
-
 impl From<ExecutionError> for tonic::Status {
     fn from(e: ExecutionError) -> tonic::Status {
         match e {

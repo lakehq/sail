@@ -79,7 +79,19 @@ impl JobGraph {
             options,
             range_shuffles: vec![],
         };
-        let last = build_job_graph(plan, PartitionUsage::Once, &mut graph)?.plan;
+        let root_on_driver = is_root_driver_stage_plan(&plan);
+        let driver_stage_handling = if root_on_driver {
+            DriverStageHandling::PreserveRoot
+        } else {
+            DriverStageHandling::CreateStage
+        };
+        let last = build_job_graph(
+            plan,
+            PartitionUsage::Once,
+            driver_stage_handling,
+            &mut graph,
+        )?
+        .plan;
         let (last, inputs) = rewrite_inputs(last)?;
         graph.stages.push(Stage {
             inputs,
@@ -87,7 +99,11 @@ impl JobGraph {
             group: String::new(),
             mode: OutputMode::Pipelined,
             distribution: OutputDistribution::RoundRobinBatch { channels: 1 },
-            placement: TaskPlacement::Worker,
+            placement: if root_on_driver {
+                TaskPlacement::Driver
+            } else {
+                TaskPlacement::Worker
+            },
         });
         for shuffle in &mut graph.range_shuffles {
             shuffle.find_stages(&graph.stages);
@@ -561,9 +577,10 @@ impl RebuiltSubtree {
 fn build_job_graph(
     plan: Arc<dyn ExecutionPlan>,
     usage: PartitionUsage,
+    driver_stage_handling: DriverStageHandling,
     graph: &mut JobGraph,
 ) -> ExecutionResult<PlannedSubtree> {
-    plan_job_graph_stages(plan, usage, graph, DriverStageHandling::CreateStage, None)
+    plan_job_graph_stages(plan, usage, graph, driver_stage_handling, None)
 }
 
 // Plain exchanges finish at a reusable input that every reading task receives in full,
@@ -700,7 +717,13 @@ fn plan_job_graph_stages(
     }
 
     if let Some(barrier) = plan.downcast_ref::<BarrierExec>() {
-        return build_barrier_job_graph(barrier, usage, graph, scalar_context);
+        return build_barrier_job_graph(
+            barrier,
+            usage,
+            graph,
+            driver_stage_handling,
+            scalar_context,
+        );
     }
 
     // Recursively build the job graph for the children first
@@ -826,7 +849,7 @@ fn plan_job_graph_stages(
         )?]
     } else if matches!(driver_stage_handling, DriverStageHandling::PreserveRoot)
         && plan.is::<CooperativeExec>()
-        && is_driver_stage_plan(&plan)
+        && is_root_driver_stage_plan(&plan)
     {
         let child = plan.children().one()?;
         vec![plan_job_graph_stages(
@@ -1256,6 +1279,7 @@ fn build_barrier_job_graph(
     barrier: &BarrierExec,
     usage: PartitionUsage,
     graph: &mut JobGraph,
+    driver_stage_handling: DriverStageHandling,
     scalar_context: Option<ScalarSubqueryContext<'_>>,
 ) -> ExecutionResult<PlannedSubtree> {
     let preconditions = barrier
@@ -1278,7 +1302,7 @@ fn build_barrier_job_graph(
         .into_iter()
         .map(|precondition| precondition.plan)
         .collect::<Vec<_>>();
-    let plan_is_driver_stage = is_driver_stage_plan(barrier.plan());
+    let plan_is_driver_stage = is_root_driver_stage_plan(barrier.plan());
     let plan = if plan_is_driver_stage {
         plan_job_graph_stages(
             barrier.plan().clone(),
@@ -1300,12 +1324,38 @@ fn build_barrier_job_graph(
         preconditions_have_pending_scalar_subquery_expr || plan.has_pending_scalar_subquery_expr;
     let barrier = Arc::new(BarrierExec::new(preconditions, plan.plan)) as Arc<dyn ExecutionPlan>;
     let barrier = PlannedSubtree::new(barrier, barrier_has_pending_scalar_subquery_expr);
-    if plan_is_driver_stage {
+    if plan_is_driver_stage && !matches!(driver_stage_handling, DriverStageHandling::PreserveRoot) {
         Ok(PlannedSubtree::without_pending_scalar_subquery_expr(
             create_driver_stage(barrier, graph, scalar_context)?,
         ))
     } else {
         Ok(barrier)
+    }
+}
+
+fn is_root_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut current = plan;
+    loop {
+        if is_driver_stage_plan(current) {
+            return true;
+        }
+        if let Some(cooperative) = current.downcast_ref::<CooperativeExec>() {
+            current = cooperative.input();
+            continue;
+        }
+        if let Some(shared) = current.downcast_ref::<SharedCteExec>() {
+            current = shared.input();
+            continue;
+        }
+        if let Some(scalar) = current.downcast_ref::<ScalarSubqueryExec>() {
+            current = scalar.input();
+            continue;
+        }
+        if let Some(barrier) = current.downcast_ref::<BarrierExec>() {
+            current = barrier.plan();
+            continue;
+        }
+        return false;
     }
 }
 
@@ -3635,16 +3685,9 @@ mod tests {
 
         let graph = JobGraph::try_new(commit, flight_shuffle_options()).unwrap();
 
-        assert_eq!(graph.stages().len(), 2);
+        assert_eq!(graph.stages().len(), 1);
         assert_eq!(graph.stages()[0].placement, TaskPlacement::Driver);
         assert!(graph.stages()[0].plan.is::<RemoteCheckpointCommitExec>());
-        assert!(matches!(
-            graph.stages()[1].inputs.as_slice(),
-            [StageInput {
-                stage: 0,
-                mode: InputMode::Forward,
-            }]
-        ));
     }
 
     fn parquet_write_plan(partitions: usize) -> Arc<dyn ExecutionPlan> {
@@ -3731,21 +3774,28 @@ mod tests {
     fn test_job_graph_places_file_write_commit_on_driver() {
         use sail_data_source::listing::commit::FileWriteCommitExec;
 
-        // A single writer partition also runs on a worker.
+        // A single writer partition also runs on a worker, and no trailing worker
+        // pass-through stage is appended after the root `Driver` commit stage.
         for partitions in [1, 2, 8] {
             let graph = JobGraph::try_new(parquet_write_plan(partitions), flight_shuffle_options())
                 .unwrap();
             let (writer, commit) = assert_parquet_write_stages(&graph, partitions);
-            assert_eq!(graph.stages().len(), 3);
+            assert_eq!(graph.stages().len(), 2);
             assert_eq!((writer, commit), (0, 1));
             assert!(graph.stages()[commit].plan.is::<FileWriteCommitExec>());
+
+            let storage_graph =
+                JobGraph::try_new(parquet_write_plan(partitions), blocking_shuffle_options())
+                    .unwrap();
+            assert_eq!(storage_graph.stages().len(), 3);
+            assert_eq!(storage_graph.stages()[0].placement, TaskPlacement::Worker);
+            assert_eq!(storage_graph.stages()[1].placement, TaskPlacement::Worker);
             assert!(matches!(
-                graph.stages()[2].inputs.as_slice(),
-                [StageInput {
-                    stage: 1,
-                    mode: InputMode::Forward,
-                }]
+                storage_graph.stages()[1].mode,
+                OutputMode::Blocking
             ));
+            assert_eq!(storage_graph.stages()[2].placement, TaskPlacement::Driver);
+            assert!(storage_graph.stages()[2].plan.is::<FileWriteCommitExec>());
         }
     }
 
@@ -3765,7 +3815,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(graph.stages().len(), 3);
+        assert_eq!(graph.stages().len(), 2);
         assert_eq!(graph.stages()[1].placement, TaskPlacement::Driver);
         #[expect(clippy::expect_used)]
         let barrier = graph.stages()[1]
@@ -3783,13 +3833,6 @@ mod tests {
             [StageInput {
                 stage: 0,
                 mode: InputMode::Shuffle,
-            }]
-        ));
-        assert!(matches!(
-            graph.stages()[2].inputs.as_slice(),
-            [StageInput {
-                stage: 1,
-                mode: InputMode::Forward,
             }]
         ));
     }

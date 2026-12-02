@@ -1185,7 +1185,7 @@ def test_parquet_write_rejects_invalid_arrow_decimal_at_plan_time(spark, tmp_pat
 
 @pytest.mark.skipif(is_jvm_spark(), reason="Checks Sail Parquet row-group and slab sizing invariants")
 def test_parquet_row_group_sizing_with_large_rows_and_shifting_column_skew(spark, tmp_path):
-    # CR-01: 12 rows of ~2.5 MiB each on a 2-column schema (slab_bytes = 2 MiB, < 128 MiB cap)
+    # 12 rows of ~2.5 MiB each on a 2-column schema (slab_bytes = 2 MiB, < 128 MiB cap)
     # must pack into a single 12-row row group rather than sealing 12 separate 1-row row groups.
     large_rows_out = tmp_path / "large_rows"
     spark.sql(
@@ -1198,7 +1198,7 @@ def test_parquet_row_group_sizing_with_large_rows_and_shifting_column_skew(spark
     actual_len = spark.read.parquet(str(large_rows_out)).selectExpr("sum(length(payload)) AS n").collect()[0].n
     assert actual_len == 12 * 2_621_444
 
-    # FC-01: Shifting column skew across row groups (`c1..c3` heavy in rows 0..1400, then `c0` heavy
+    # Shifting column skew across row groups (`c1..c3` heavy in rows 0..1400, then `c0` heavy
     # in rows 1400..4200 at 100 KiB/row) must reset per-column byte tracking on row-group seal and cap
     # `c0` near 128 MiB (~1,310 rows/row group) instead of letting file-wide skew triple the cap.
     skew_out = tmp_path / "shifting_skew"

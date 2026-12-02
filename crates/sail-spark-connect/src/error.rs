@@ -488,6 +488,11 @@ impl From<CommonErrorCause> for SparkThrowable {
                 }
             }
             CommonErrorCause::DeltaTable(x) => SparkThrowable::QueryExecutionException(x),
+            CommonErrorCause::StreamAborted(Some(cause))
+            | CommonErrorCause::NonRetryable(cause) => Self::from(*cause),
+            CommonErrorCause::StreamAborted(None) => {
+                SparkThrowable::SparkRuntimeException("task stream aborted".to_string())
+            }
         }
     }
 }

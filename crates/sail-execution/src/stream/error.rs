@@ -15,6 +15,7 @@ pub type TaskStreamResult<T> = Result<T, TaskStreamError>;
 
 #[derive(Debug, Clone)]
 pub enum TaskStreamError {
+    Aborted(Option<RemoteError>),
     Unknown(String),
     External(Arc<dyn std::error::Error + Send + Sync + 'static>),
 }
@@ -22,6 +23,8 @@ pub enum TaskStreamError {
 impl fmt::Display for TaskStreamError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            TaskStreamError::Aborted(Some(e)) => write!(f, "task stream aborted: {e}"),
+            TaskStreamError::Aborted(None) => write!(f, "task stream aborted"),
             TaskStreamError::Unknown(x) => write!(f, "{x}"),
             TaskStreamError::External(e) => write!(f, "{e}"),
         }
@@ -31,7 +34,8 @@ impl fmt::Display for TaskStreamError {
 impl std::error::Error for TaskStreamError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            TaskStreamError::Unknown(_) => None,
+            TaskStreamError::Aborted(Some(e)) => Some(e),
+            TaskStreamError::Aborted(None) | TaskStreamError::Unknown(_) => None,
             TaskStreamError::External(e) => Some(e.as_ref()),
         }
     }
@@ -39,6 +43,20 @@ impl std::error::Error for TaskStreamError {
 
 impl From<Status> for TaskStreamError {
     fn from(status: Status) -> Self {
+        if status.code() == Code::Aborted {
+            let details = status.get_error_details();
+            if let Some(info) = details.error_info()
+                && (info.reason.as_str(), info.domain.as_str()) == ("task stream aborted", "sail")
+            {
+                let cause = info
+                    .metadata
+                    .get("cause")
+                    .and_then(|raw| serde_json::from_str::<CommonErrorCause>(raw).ok())
+                    .map(|cause| RemoteError { cause });
+                return Self::Aborted(cause);
+            }
+            return Self::Aborted(None);
+        }
         if status.code() == Code::Internal {
             let details = status.get_error_details();
             if let Some(info) = details.error_info()
@@ -58,6 +76,18 @@ impl From<Status> for TaskStreamError {
 
 impl From<TaskStreamError> for Status {
     fn from(error: TaskStreamError) -> Self {
+        if let TaskStreamError::Aborted(remote) = error {
+            let mut metadata = HashMap::new();
+            if let Some(remote) = remote
+                && let Ok(cause) = serde_json::to_string(&remote.cause)
+            {
+                metadata.insert("cause".into(), cause);
+            }
+            let mut details = ErrorDetails::new();
+            details.set_error_info("task stream aborted", "sail", metadata);
+            return Status::with_error_details(Code::Aborted, "task stream aborted", details);
+        }
+
         let mut metadata = HashMap::new();
         if let Ok(cause) = serde_json::to_string(&CommonErrorCause::from(error)) {
             metadata.insert("cause".into(), cause);
@@ -85,13 +115,21 @@ impl From<FlightError> for TaskStreamError {
 
 impl From<CommonErrorCause> for TaskStreamError {
     fn from(value: CommonErrorCause) -> Self {
-        Self::External(Arc::new(RemoteError { cause: value }))
+        match value {
+            CommonErrorCause::StreamAborted(cause) => {
+                Self::Aborted(cause.map(|cause| RemoteError { cause: *cause }))
+            }
+            other => Self::External(Arc::new(RemoteError { cause: other })),
+        }
     }
 }
 
 impl From<TaskStreamError> for CommonErrorCause {
     fn from(value: TaskStreamError) -> Self {
         match value {
+            TaskStreamError::Aborted(remote) => {
+                CommonErrorCause::StreamAborted(remote.map(|r| Box::new(r.cause)))
+            }
             TaskStreamError::Unknown(x) => CommonErrorCause::Unknown(x),
             TaskStreamError::External(e) => CommonErrorCause::new::<PyErrExtractor>(e.as_ref()),
         }

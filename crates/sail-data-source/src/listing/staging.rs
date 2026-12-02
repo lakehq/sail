@@ -4,8 +4,8 @@
 //! the commit of the write.
 //!
 //! A writer task never creates an object that a reader of the table can see.
-//! It uploads each file in one of two ways, and reports how the file is
-//! published in its commit message.
+//! It uploads each file in one of two ways, and emits how the file is
+//! published in its output batches to the commit operator.
 //!
 //!   1. **Rename.** The file is written to a hidden name in the table
 //!      directory, and the commit renames it to its location. This is used for
@@ -29,21 +29,21 @@
 //! a file takes the requests of a direct write and the rename.
 //!
 //! Each staged file has one owner that removes it when it is not published.
-//! A writer task owns what it has staged until it has given its commit
-//! message to whoever runs the task, and it removes that when it fails or is
-//! canceled before. From then on the files belong to the commit of the write,
-//! which publishes the files of the task attempts that count when the job of
-//! the write has succeeded, and which removes the files of all other commit
-//! messages. When the job has failed, is canceled, or has attempted a task
-//! more than once, the commit also lists the table directory
-//! and deletes the objects with the name `_staged-<write id>-<random id>`
-//! that are left, which are of the writer tasks whose process was killed.
+//! A writer task owns what it has staged until it emits the file in an output
+//! batch, and it removes its unemitted files when it fails or is canceled
+//! before that. Once emitted, the files belong to the commit operator, which
+//! publishes them when all writer partitions succeed and removes any files it
+//! received when the commit fails or is canceled before publication. When a
+//! distributed write retries a task or ends without completing on a rename
+//! store, the table directory is also listed to delete any leftover objects
+//! named `_staged-<write id>-<random id>`.
 //!
-//! Two cases leave something behind that no reader can see. If the process
-//! that runs the job is killed, the staged objects of the write stay in
-//! the table directory. If any process is killed while it uploads a file with
-//! a multipart upload, the upload is not completed, and nothing lists and
-//! removes it. An object store
+//! Two cases leave something behind that no reader can see. If the driver
+//! process is killed before cleanup runs, the staged objects of the write stay
+//! in the table directory. If a worker process is killed while uploading a file
+//! with a multipart upload, or if a distributed write using persisted shuffle
+//! fails in the write stage before the commit stage runs, unreceived multipart
+//! uploads are not completed and nothing lists and removes them. An object store
 //! keeps the parts of such an upload and charges for them until the upload
 //! is aborted, and it has no listing of them that is available here. The
 //! bucket therefore needs a lifecycle rule that aborts incomplete multipart

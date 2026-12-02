@@ -370,3 +370,83 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
     assert_eq!(count.load(Ordering::SeqCst), 1000);
     Ok(())
 }
+
+#[tokio::test]
+async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
+-> Result<(), TestError> {
+    use sail_common_datafusion::error::{CommonErrorCause, PythonErrorCause, RemoteError};
+
+    use crate::stream::error::TaskStreamError;
+
+    struct AbortedFetcher(Option<RemoteError>);
+
+    #[tonic::async_trait]
+    impl TaskStreamFetcher<TaskStreamKeySet> for AbortedFetcher {
+        async fn fetch(
+            &self,
+            _key: TaskStreamKeySet,
+            sender: oneshot::Sender<ExecutionResult<TaskStreamSource>>,
+        ) -> ExecutionResult<()> {
+            let err = TaskStreamError::Aborted(self.0.clone());
+            let _ = sender.send(Ok(Box::pin(futures::stream::iter([Err(err)]))));
+            Ok(())
+        }
+    }
+
+    for remote in [
+        None,
+        Some(RemoteError {
+            cause: CommonErrorCause::Python(PythonErrorCause {
+                summary: "ValueError: bad row".to_string(),
+                traceback: None,
+            }),
+        }),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
+            Box::new(AbortedFetcher(remote.clone())),
+            ShuffleCompression::None,
+        );
+        let service = FlightServiceServer::new(server);
+        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+            ServerBuilder::new("test", server_options())
+                .add_service(service, None)
+                .await
+                .serve(listener, std::future::pending())
+                .await
+                .map_err(|e| e.to_string())
+        }));
+        let options = ClientOptions {
+            enable_tls: false,
+            host: address.ip().to_string(),
+            port: address.port(),
+            flight_connection_count: NonZeroUsize::MIN,
+            flight_initial_stream_window_size: None,
+            flight_initial_connection_window_size: None,
+        };
+        let client = TaskStreamFlightClient::new(options, TaskStreamOwner::Worker);
+        let keys = TaskStreamKeySet::from(TaskStreamKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+            channel: 0,
+        });
+        let mut stream = client
+            .fetch_task_streams(keys, Arc::new(Schema::empty()))
+            .await?;
+        let next = stream.next().await;
+        match (&remote, next) {
+            (None, Some(Err(TaskStreamError::Aborted(None)))) => {}
+            (
+                Some(_),
+                Some(Err(TaskStreamError::Aborted(Some(RemoteError {
+                    cause: CommonErrorCause::Python(PythonErrorCause { summary, .. }),
+                })))),
+            ) if summary == "ValueError: bad row" => {}
+            other => return Err(format!("unexpected Flight abort item: {other:?}").into()),
+        }
+    }
+    Ok(())
+}

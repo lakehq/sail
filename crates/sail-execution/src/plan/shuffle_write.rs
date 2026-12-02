@@ -582,7 +582,10 @@ async fn shuffle_write(
             sink.abort().await
         }
         Err(error) => {
-            let _ = sink.abort().await;
+            let cause = sail_common_datafusion::error::CommonErrorCause::new::<
+                sail_python_udf::error::PyErrExtractor,
+            >(&error);
+            let _ = sink.fail(cause).await;
             Err(error)
         }
     }

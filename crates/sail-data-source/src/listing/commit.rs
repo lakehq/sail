@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
-use std::io::Read;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, UInt64Array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder, ListBuilder,
+    RecordBatch, StringBuilder, UInt64Array,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -19,17 +22,16 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
-use datafusion_common::cast::as_uint64_array;
-use datafusion_common::{DataFusionError, Result, exec_err, internal_datafusion_err, internal_err};
+use datafusion_common::cast::{as_boolean_array, as_list_array, as_string_array, as_uint64_array};
+use datafusion_common::{
+    DataFusionError, Result, exec_datafusion_err, exec_err, internal_datafusion_err, internal_err,
+};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
-use sail_common_datafusion::error::CommitStateUnknownError;
-use sail_common_datafusion::extension::{
-    JobCommit, TaskCommitMessages, task_context_with_extension,
-};
-use serde::{Deserialize, Serialize};
+use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
+use sail_common_datafusion::extension::task_context_with_extension;
 use uuid::Uuid;
 
 use crate::listing::staging::{
@@ -40,32 +42,16 @@ use crate::listing::staging::{
 /// The name of the empty file that marks a completed write.
 const SUCCESS_FILE_NAME: &str = "_SUCCESS";
 
-/// The uncompressed JSON byte size at which a writer task continues its file
-/// list in another zstd-compressed commit message.
-const COMMIT_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+/// Maximum number of rows in a single `RecordBatch` emitted by a writer task.
+pub(crate) const WRITER_OUTPUT_BATCH_ROWS: usize = 8_192;
 
-/// Fast zstd compression level for task commit payloads.
-const COMMIT_MESSAGE_ZSTD_LEVEL: i32 = 1;
+/// Maximum variable-length byte payload (`location` + `upload_id` + `parts`) in a single
+/// `RecordBatch` emitted by a writer task.
+pub(crate) const WRITER_OUTPUT_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
-/// Upper bound on the decompressed byte size of a single commit message.
-const MAX_COMMIT_MESSAGE_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
-
-#[derive(Serialize)]
-struct CommitFile<'a> {
-    location: &'a str,
-    size: u64,
-    num_rows: u64,
-    publish: &'a Publish,
-}
-
-#[derive(Deserialize)]
-struct DecodedCommitFile<'a> {
-    #[serde(borrow)]
-    location: Cow<'a, str>,
-    size: u64,
-    num_rows: u64,
-    publish: Publish,
-}
+const COMMIT_GATE_STAGING: u8 = 0;
+const COMMIT_GATE_PUBLISHING: u8 = 1;
+const COMMIT_GATE_ABORTED: u8 = 2;
 
 fn relative_location<'a>(table_path: &Path, location: &'a Path) -> Result<&'a str> {
     let raw = location.as_ref();
@@ -78,7 +64,7 @@ fn relative_location<'a>(table_path: &Path, location: &'a Path) -> Result<&'a st
     match relative.filter(|s| !s.is_empty()) {
         Some(relative) => Ok(relative),
         None => internal_err!(
-            "invalid commit message of a writer task: file {location} is outside table directory {table_path}"
+            "invalid output of a writer task: file {location} is outside table directory {table_path}"
         ),
     }
 }
@@ -86,7 +72,7 @@ fn relative_location<'a>(table_path: &Path, location: &'a Path) -> Result<&'a st
 fn resolve_location(table_path: &Path, relative: &str) -> Result<Path> {
     if relative.is_empty() || relative.starts_with('/') || relative.ends_with('/') {
         return internal_err!(
-            "invalid commit message of a writer task: invalid relative path {relative:?}"
+            "invalid output of a writer task: invalid relative path {relative:?}"
         );
     }
     let full: Cow<'_, str> = if table_path.as_ref().is_empty() {
@@ -95,125 +81,354 @@ fn resolve_location(table_path: &Path, relative: &str) -> Result<Path> {
         Cow::Owned(format!("{}/{relative}", table_path.as_ref()))
     };
     Path::parse(full.as_ref())
-        .map_err(|e| internal_datafusion_err!("invalid commit message of a writer task: {e}"))
+        .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))
 }
 
-fn compress_commit_message(raw: &[u8]) -> Result<Vec<u8>> {
-    zstd::stream::encode_all(raw, COMMIT_MESSAGE_ZSTD_LEVEL)
-        .map_err(|e| internal_datafusion_err!("invalid commit message of a writer task: {e}"))
+/// The output schema of a writer task consumed by [`FileWriteCommitExec`].
+pub(crate) fn writer_output_schema() -> SchemaRef {
+    static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+        Arc::new(Schema::new(vec![
+            Field::new("partition", DataType::UInt64, false),
+            Field::new("tasks", DataType::UInt64, false),
+            Field::new("files", DataType::UInt64, false),
+            Field::new("retried", DataType::Boolean, false),
+            Field::new("location", DataType::Utf8, true),
+            Field::new("size", DataType::UInt64, false),
+            Field::new("num_rows", DataType::UInt64, false),
+            Field::new("rename_id", DataType::FixedSizeBinary(16), true),
+            Field::new("upload_id", DataType::Utf8, true),
+            Field::new(
+                "parts",
+                DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, false))),
+                true,
+            ),
+        ]))
+    });
+    Arc::clone(&SCHEMA)
 }
 
-fn decompress_commit_message(
-    message: &[u8],
-    max_decompressed_size: usize,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    out.clear();
-    let decoder = zstd::stream::read::Decoder::with_buffer(message)
-        .map_err(|e| internal_datafusion_err!("invalid commit message of a writer task: {e}"))?;
-    decoder
-        .take((max_decompressed_size + 1) as u64)
-        .read_to_end(out)
-        .map_err(|e| internal_datafusion_err!("invalid commit message of a writer task: {e}"))?;
-    if out.len() > max_decompressed_size {
-        return internal_err!(
-            "invalid commit message of a writer task: decompressed message exceeds {max_decompressed_size} bytes"
-        );
-    }
-    Ok(())
+pub(crate) fn file_wire_bytes(file: &StagedFile) -> usize {
+    let publish_bytes = match &file.publish {
+        Publish::Rename(_) => 16,
+        Publish::Multipart { upload_id, parts } => {
+            upload_id.len() + parts.iter().map(|p| p.len() + 4).sum::<usize>()
+        }
+    };
+    file.location.as_ref().len() + publish_bytes
 }
 
-/// Builds the compressed commit messages of a writer task that has staged the
-/// files under `table_path`. There is at least one message, and each contains a
-/// zstd-compressed slice of the file list with `table_path`-relative locations.
-pub(crate) fn commit_messages<'a>(
+/// Builds the single-row output batch of a writer partition that staged zero files.
+pub(crate) fn writer_empty_batch(
+    partition: usize,
+    tasks: usize,
+    retried: bool,
+) -> Result<RecordBatch> {
+    let mut locations = StringBuilder::with_capacity(1, 0);
+    locations.append_null();
+    let mut rename_ids = FixedSizeBinaryBuilder::with_capacity(1, 16);
+    rename_ids.append_null();
+    let mut upload_ids = StringBuilder::with_capacity(1, 0);
+    upload_ids.append_null();
+    let mut parts = ListBuilder::with_capacity(StringBuilder::new(), 1)
+        .with_field(Arc::new(Field::new_list_field(DataType::Utf8, false)));
+    parts.append_null();
+
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from_value(partition as u64, 1)),
+        Arc::new(UInt64Array::from_value(tasks as u64, 1)),
+        Arc::new(UInt64Array::from_value(0, 1)),
+        Arc::new(BooleanArray::from(vec![retried])),
+        Arc::new(locations.finish()),
+        Arc::new(UInt64Array::from_value(0, 1)),
+        Arc::new(UInt64Array::from_value(0, 1)),
+        Arc::new(rename_ids.finish()),
+        Arc::new(upload_ids.finish()),
+        Arc::new(parts.finish()),
+    ];
+    Ok(RecordBatch::try_new(writer_output_schema(), columns)?)
+}
+
+/// Builds an output batch for a non-empty slice of staged files of one writer partition.
+pub(crate) fn writer_files_batch(
     table_path: &Path,
-    files: impl IntoIterator<Item = &'a StagedFile>,
-) -> Result<Vec<Vec<u8>>> {
-    commit_messages_of_size(table_path, files, COMMIT_MESSAGE_SIZE)
-}
+    partition: usize,
+    tasks: usize,
+    total_files: usize,
+    retried: bool,
+    chunk: &[Option<StagedFile>],
+) -> Result<RecordBatch> {
+    let rows = chunk.len();
+    let mut locations = StringBuilder::with_capacity(rows, rows * 48);
+    let mut sizes = Vec::with_capacity(rows);
+    let mut num_rows = Vec::with_capacity(rows);
+    let mut rename_ids = FixedSizeBinaryBuilder::with_capacity(rows, 16);
+    let mut upload_ids = StringBuilder::with_capacity(rows, 0);
+    let mut parts = ListBuilder::with_capacity(StringBuilder::new(), rows)
+        .with_field(Arc::new(Field::new_list_field(DataType::Utf8, false)));
 
-fn commit_messages_of_size<'a>(
-    table_path: &Path,
-    files: impl IntoIterator<Item = &'a StagedFile>,
-    size: usize,
-) -> Result<Vec<Vec<u8>>> {
-    let mut messages = vec![];
-    let mut raw = vec![b'['];
-    let mut entry = vec![];
-    for file in files {
-        entry.clear();
-        let item = CommitFile {
-            location: relative_location(table_path, &file.location)?,
-            size: file.size,
-            num_rows: file.num_rows,
-            publish: &file.publish,
-        };
-        serde_json::to_writer(&mut entry, &item).map_err(|e| {
-            internal_datafusion_err!("invalid commit message of a writer task: {e}")
-        })?;
-        if raw.len() > 1 {
-            if raw.len() + entry.len() + 2 > size {
-                raw.push(b']');
-                messages.push(compress_commit_message(&raw)?);
-                raw.clear();
-                raw.push(b'[');
-            } else {
-                raw.push(b',');
+    for slot in chunk {
+        let file = slot
+            .as_ref()
+            .ok_or_else(|| internal_datafusion_err!("missing staged file in writer task"))?;
+        locations.append_value(relative_location(table_path, &file.location)?);
+        sizes.push(file.size);
+        num_rows.push(file.num_rows);
+        match &file.publish {
+            Publish::Rename(id) => {
+                rename_ids.append_value(id.as_bytes())?;
+                upload_ids.append_null();
+                parts.append_null();
+            }
+            Publish::Multipart {
+                upload_id,
+                parts: part_ids,
+            } => {
+                rename_ids.append_null();
+                upload_ids.append_value(upload_id);
+                for part_id in part_ids {
+                    parts.values().append_value(part_id);
+                }
+                parts.append(true);
             }
         }
-        raw.extend_from_slice(&entry);
     }
-    raw.push(b']');
-    messages.push(compress_commit_message(&raw)?);
-    Ok(messages)
+
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from_value(partition as u64, rows)),
+        Arc::new(UInt64Array::from_value(tasks as u64, rows)),
+        Arc::new(UInt64Array::from_value(total_files as u64, rows)),
+        Arc::new(BooleanArray::from(vec![retried; rows])),
+        Arc::new(locations.finish()),
+        Arc::new(UInt64Array::from(sizes)),
+        Arc::new(UInt64Array::from(num_rows)),
+        Arc::new(rename_ids.finish()),
+        Arc::new(upload_ids.finish()),
+        Arc::new(parts.finish()),
+    ];
+    Ok(RecordBatch::try_new(writer_output_schema(), columns)?)
 }
 
-/// Returns the staged files of the commit messages of writer tasks, consuming
-/// each compressed message as it is decoded, and the error of the first message
-/// that is invalid. The files of all valid messages are returned in any case,
-/// so that they can be removed.
-pub(crate) fn staged_files(
-    table_path: &Path,
-    messages: Vec<Vec<u8>>,
-) -> (Vec<StagedFile>, Result<()>) {
-    staged_files_with_limit(table_path, messages, MAX_COMMIT_MESSAGE_DECOMPRESSED_SIZE)
+#[derive(Debug, Clone, Copy)]
+struct ReportedTask {
+    files: u64,
+    rows_seen: u64,
+    retried: bool,
 }
 
-fn staged_files_with_limit(
-    table_path: &Path,
-    messages: Vec<Vec<u8>>,
-    max_decompressed_size: usize,
-) -> (Vec<StagedFile>, Result<()>) {
-    let mut files = vec![];
-    let mut raw = vec![];
-    let mut result = Ok(());
-    for message in messages {
-        let decoded = decompress_commit_message(&message, max_decompressed_size, &mut raw)
-            .and_then(|()| {
-                drop(message);
-                let items: Vec<DecodedCommitFile<'_>> =
-                    serde_json::from_slice(&raw).map_err(|e| {
-                        internal_datafusion_err!("invalid commit message of a writer task: {e}")
-                    })?;
-                items
-                    .into_iter()
-                    .map(|item| {
-                        Ok(StagedFile {
-                            location: resolve_location(table_path, &item.location)?,
-                            size: item.size,
-                            num_rows: item.num_rows,
-                            publish: item.publish,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()
-            });
-        match decoded {
-            Ok(chunk) => files.extend(chunk),
-            Err(e) => result = result.and(Err(e)),
+#[derive(Debug, Default)]
+pub(crate) struct WriterOutputs {
+    expected_tasks: Option<u64>,
+    reported: HashMap<u64, ReportedTask>,
+    locations: HashSet<Path>,
+    total_rows: u64,
+    any_retried: bool,
+}
+
+impl WriterOutputs {
+    /// Decodes `batch`, appending every valid [`StagedFile`] to `staged` even if a later
+    /// row or invariant check fails so the caller's guard can abort all staged files.
+    pub(crate) fn add_batch(
+        &mut self,
+        table_path: &Path,
+        batch: &RecordBatch,
+        staged: &mut Vec<StagedFile>,
+    ) -> Result<()> {
+        let [
+            partition,
+            tasks,
+            files,
+            retried,
+            location,
+            size,
+            num_rows,
+            rename_id,
+            upload_id,
+            parts,
+        ] = batch.columns()
+        else {
+            return internal_err!("invalid output of a writer task: expected 10 columns");
+        };
+        let partition = as_uint64_array(partition)
+            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+        let tasks = as_uint64_array(tasks)
+            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+        let files = as_uint64_array(files)
+            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+        let retried = as_boolean_array(retried)
+            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+        let location = as_string_array(location)
+            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+        let size = as_uint64_array(size)
+            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+        let num_rows = as_uint64_array(num_rows)
+            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+        let rename_id = rename_id
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .ok_or_else(|| {
+                internal_datafusion_err!(
+                    "invalid output of a writer task: expected FixedSizeBinaryArray"
+                )
+            })?;
+        let upload_id = as_string_array(upload_id)
+            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+        let parts = as_list_array(parts)
+            .map_err(|e| internal_datafusion_err!("invalid output of a writer task: {e}"))?;
+
+        if rename_id.value_length() != 16
+            || partition.null_count() != 0
+            || tasks.null_count() != 0
+            || files.null_count() != 0
+            || retried.null_count() != 0
+            || size.null_count() != 0
+            || num_rows.null_count() != 0
+            || parts.values().null_count() != 0
+        {
+            return internal_err!("invalid output of a writer task: unexpected null or width");
         }
+
+        let mut result = Ok(());
+        for i in 0..batch.num_rows() {
+            let decoded_file = if location.is_null(i) {
+                if !rename_id.is_null(i)
+                    || !upload_id.is_null(i)
+                    || !parts.is_null(i)
+                    || size.value(i) != 0
+                    || num_rows.value(i) != 0
+                {
+                    Err(internal_datafusion_err!(
+                        "invalid output of a writer task: non-empty fields on empty partition row"
+                    ))
+                } else {
+                    Ok(None)
+                }
+            } else {
+                let loc = resolve_location(table_path, location.value(i));
+                let publish = if !rename_id.is_null(i) && upload_id.is_null(i) && parts.is_null(i) {
+                    Uuid::from_slice(rename_id.value(i))
+                        .map(Publish::Rename)
+                        .map_err(|e| {
+                            internal_datafusion_err!("invalid output of a writer task: {e}")
+                        })
+                } else if rename_id.is_null(i) && !upload_id.is_null(i) && !parts.is_null(i) {
+                    let list = parts.value(i);
+                    as_string_array(list.as_ref())
+                        .map_err(|e| {
+                            internal_datafusion_err!("invalid output of a writer task: {e}")
+                        })
+                        .map(|arr| Publish::Multipart {
+                            upload_id: upload_id.value(i).to_string(),
+                            parts: (0..arr.len()).map(|j| arr.value(j).to_string()).collect(),
+                        })
+                } else {
+                    internal_err!("invalid output of a writer task: invalid publish columns")
+                };
+                match (loc, publish) {
+                    (Ok(location), Ok(publish)) => Ok(Some(StagedFile {
+                        location,
+                        size: size.value(i),
+                        num_rows: num_rows.value(i),
+                        publish,
+                    })),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            };
+
+            match decoded_file {
+                Ok(file) => {
+                    let check = self.check_row(
+                        partition.value(i),
+                        tasks.value(i),
+                        files.value(i),
+                        retried.value(i),
+                        file.as_ref(),
+                    );
+                    if let Some(file) = file {
+                        staged.push(file);
+                    }
+                    result = result.and(check);
+                }
+                Err(e) => result = result.and(Err(e)),
+            }
+        }
+        result
     }
-    (files, result)
+
+    fn check_row(
+        &mut self,
+        partition: u64,
+        tasks: u64,
+        files: u64,
+        retried: bool,
+        file: Option<&StagedFile>,
+    ) -> Result<()> {
+        if tasks == 0 {
+            return internal_err!("invalid output of a writer task: zero writer tasks");
+        }
+        if *self.expected_tasks.get_or_insert(tasks) != tasks {
+            return internal_err!("the writer tasks disagree on their number");
+        }
+        if partition >= tasks {
+            return internal_err!(
+                "writer partition {partition} is not one of the {tasks} writer tasks"
+            );
+        }
+        if file.is_some() != (files > 0) {
+            return internal_err!("writer partition {partition} has an invalid file count");
+        }
+        let entry = self.reported.entry(partition).or_insert(ReportedTask {
+            files,
+            rows_seen: 0,
+            retried,
+        });
+        entry.rows_seen += 1;
+        if entry.files != files || entry.retried != retried || entry.rows_seen > files.max(1) {
+            return internal_err!(
+                "writer partition {partition} emitted inconsistent or duplicate rows"
+            );
+        }
+        if let Some(file) = file
+            && !self.locations.insert(file.location.clone())
+        {
+            return internal_err!("duplicate staged file location {}", file.location);
+        }
+        self.total_rows += file.map_or(0, |f| f.num_rows);
+        self.any_retried |= retried;
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) -> Result<(u64, bool)> {
+        let received = self
+            .reported
+            .values()
+            .filter(|task| task.rows_seen == task.files.max(1))
+            .count() as u64;
+        if self.expected_tasks != Some(received) {
+            return exec_err!(
+                "the write is incomplete: the output of {received} of {} writer tasks has arrived",
+                self.expected_tasks
+                    .map_or_else(|| "its".to_string(), |tasks| tasks.to_string())
+            );
+        }
+        Ok((self.total_rows, self.any_retried))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn single_partition_summary(&self) -> Result<(u64, bool)> {
+        if self.reported.len() != 1 {
+            return internal_err!("unexpected partition summary in single-task test");
+        }
+        let Some((&partition, task)) = self.reported.iter().next() else {
+            return internal_err!("missing partition summary in single-task test");
+        };
+        if !self.expected_tasks.is_some_and(|tasks| partition < tasks) {
+            return internal_err!("unexpected task count in single-task test");
+        }
+        if task.rows_seen != task.files.max(1) {
+            return exec_err!("incomplete single-partition output in test");
+        }
+        Ok((self.total_rows, self.any_retried))
+    }
 }
 
 fn has_io_error_kind(error: &object_store::Error, kind: std::io::ErrorKind) -> bool {
@@ -256,6 +471,38 @@ async fn run_to_end(work: impl Future<Output = Result<()>> + Send + 'static) -> 
             "the task that publishes the files of the write has not ended",
             DataFusionError::External(Box::new(e)),
         )),
+    }
+}
+
+async fn remove_leftover_objects(store: &Arc<dyn ObjectStore>, table_path: &Path, write_id: &Uuid) {
+    let objects = match store.list_with_delimiter(Some(table_path)).await {
+        Ok(list) => list.objects,
+        Err(object_store::Error::NotFound { .. }) => return,
+        Err(e) => {
+            log::warn!(
+                "failed to list the staged objects of the write {write_id} to {table_path}: {e}"
+            );
+            return;
+        }
+    };
+    let leftover: Vec<Path> = objects
+        .into_iter()
+        .map(|object| object.location)
+        .filter(|location| {
+            location
+                .filename()
+                .is_some_and(|name| is_staged_name_of_write(name, write_id))
+        })
+        .collect();
+    if leftover.is_empty() {
+        return;
+    }
+    log::warn!(
+        "removing {} staged objects of the write {write_id} to {table_path} that no writer task has reported",
+        leftover.len()
+    );
+    if let Err(e) = delete_files(store, leftover).await {
+        log::warn!("failed to remove staged objects of the write {write_id} to {table_path}: {e}");
     }
 }
 
@@ -658,91 +905,30 @@ impl WriteCommit {
 
     /// Removes the staged objects of the write that are in the table directory.
     ///
-    /// This runs when the job of the write has ended, unless the job has
-    /// succeeded with one attempt of each task. The objects that are left
-    /// then are of the writer tasks that have not reported their files, since
-    /// their process was stopped. The uploads of such a task to an object store
-    /// with multipart uploads are not objects, and they stay open.
+    /// This runs after publication when a distributed write has retried at least
+    /// one writer task, cleaning up objects from earlier attempts whose process
+    /// was stopped before removing its own files.
     async fn remove_leftover(&self) {
         let Publisher::Rename { store } = &self.publisher else {
             return;
         };
-        let objects = match store.list_with_delimiter(Some(&self.table_path)).await {
-            Ok(list) => list.objects,
-            Err(object_store::Error::NotFound { .. }) => return,
-            Err(e) => {
-                log::warn!(
-                    "failed to list the staged objects of the write {} to {}: {e}",
-                    self.write_id,
-                    self.table_path
-                );
-                return;
-            }
-        };
-        let leftover: Vec<Path> = objects
-            .into_iter()
-            .map(|object| object.location)
-            .filter(|location| {
-                location
-                    .filename()
-                    .is_some_and(|name| is_staged_name_of_write(name, &self.write_id))
-            })
-            .collect();
-        if leftover.is_empty() {
-            return;
-        }
-        log::warn!(
-            "removing {} staged objects of the write {} to {} that no writer task has reported",
-            leftover.len(),
-            self.write_id,
-            self.table_path
-        );
-        if let Err(e) = delete_files(store, leftover).await {
-            log::warn!(
-                "failed to remove staged objects of the write {} to {}: {e}",
-                self.write_id,
-                self.table_path
-            );
-        }
+        remove_leftover_objects(store, &self.table_path, &self.write_id).await;
     }
-}
 
-impl JobCommit for WriteCommit {
-    fn commit(&self, messages: Vec<Vec<u8>>) -> BoxFuture<'static, Result<()>> {
+    fn commit_files(
+        &self,
+        files: Vec<StagedFile>,
+        any_retried: bool,
+    ) -> BoxFuture<'static, Result<()>> {
         let commit = self.clone();
         run_to_end(async move {
-            let (files, valid) = staged_files(&commit.table_path, messages);
-            match valid {
-                Ok(()) => commit.clone().publish(files).await,
-                Err(e) => {
-                    commit.remove(files).await;
-                    Err(e)
-                }
+            let result = commit.clone().publish(files).await;
+            if any_retried {
+                commit.remove_leftover().await;
             }
+            result
         })
-        .boxed()
-    }
-
-    fn abort(&self, messages: Vec<Vec<u8>>, ended: bool) -> BoxFuture<'static, ()> {
-        let commit = self.clone();
-        async move {
-            // The files are removed whether or not the task is awaited.
-            let _ = tokio::spawn(async move {
-                let (files, valid) = staged_files(&commit.table_path, messages);
-                if let Err(e) = valid {
-                    log::warn!(
-                        "staged files of the write {} to {} are not removed: {e}",
-                        commit.write_id,
-                        commit.table_path
-                    );
-                }
-                commit.remove(files).await;
-                if ended {
-                    commit.remove_leftover().await;
-                }
-            })
-            .await;
-        }
+        .map(|result| result.map_err(NonRetryableError::wrap))
         .boxed()
     }
 }
@@ -757,33 +943,172 @@ fn commit_state_unknown(message: impl Into<String>, source: DataFusionError) -> 
     )))
 }
 
-/// Completes a listing table write after all writer tasks have finished.
+#[derive(Debug)]
+struct WriteCommitGates(HashMap<Uuid, Arc<AtomicU8>>);
+
+impl WriteCommitGates {
+    fn begin_publish(context: &TaskContext, write_id: &Uuid) -> Result<()> {
+        let Some(gates) = context.session_config().get_extension::<Self>() else {
+            return Ok(());
+        };
+        let Some(gate) = gates.0.get(write_id) else {
+            return Ok(());
+        };
+        match gate.compare_exchange(
+            COMMIT_GATE_STAGING,
+            COMMIT_GATE_PUBLISHING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(COMMIT_GATE_ABORTED) => Err(NonRetryableError::wrap(exec_datafusion_err!(
+                "the write is canceled"
+            ))),
+            Err(_) => Err(NonRetryableError::wrap(internal_datafusion_err!(
+                "write {write_id} has already started publishing"
+            ))),
+        }
+    }
+}
+
+/// Removes leftover `_staged-<write_id>-*` objects on rename-based stores when
+/// a distributed write job fails or is canceled before [`FileWriteCommitExec`] publishes.
+#[derive(Debug, Clone)]
+pub struct AbortedWriteCleanup {
+    store: Arc<dyn ObjectStore>,
+    table_path: Path,
+    write_id: Uuid,
+    gate: Arc<AtomicU8>,
+}
+
+impl AbortedWriteCleanup {
+    /// Extracts rename-store cleanup targets for any [`FileWriteCommitExec`] nodes in `plan`,
+    /// attaching shared publish gates to the returned [`TaskContext`] when non-empty.
+    pub fn from_plan(
+        plan: &Arc<dyn ExecutionPlan>,
+        context: &Arc<TaskContext>,
+    ) -> Result<(Arc<TaskContext>, Vec<Self>)> {
+        let mut cleanups = Vec::new();
+        let mut gates = HashMap::new();
+        plan.apply(|node| {
+            if let Some(write) = node.downcast_ref::<FileWriteCommitExec>()
+                && let Publisher::Rename { store } =
+                    Publisher::try_new(context, &write.object_store_url)?
+            {
+                let gate = gates
+                    .entry(write.write_id)
+                    .or_insert_with(|| Arc::new(AtomicU8::new(COMMIT_GATE_STAGING)))
+                    .clone();
+                cleanups.push(Self {
+                    store,
+                    table_path: write.table_path.clone(),
+                    write_id: write.write_id,
+                    gate,
+                });
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let context = if cleanups.is_empty() {
+            Arc::clone(context)
+        } else {
+            task_context_with_extension(context, Arc::new(WriteCommitGates(gates)))
+        };
+        Ok((context, cleanups))
+    }
+
+    /// Atomically marks the write as aborted unless publication has already started.
+    /// Returns `true` when leftover staged objects should be swept.
+    pub fn mark_aborted(&self) -> bool {
+        matches!(
+            self.gate.compare_exchange(
+                COMMIT_GATE_STAGING,
+                COMMIT_GATE_ABORTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Ok(_) | Err(COMMIT_GATE_ABORTED)
+        )
+    }
+
+    /// Spawns a detached task that removes leftover `_staged-<write_id>-*` objects
+    /// of this write from `table_path` unless publication has already started.
+    pub fn run(&self) -> BoxFuture<'static, ()> {
+        if !self.mark_aborted() {
+            return std::future::ready(()).boxed();
+        }
+        let store = Arc::clone(&self.store);
+        let table_path = self.table_path.clone();
+        let write_id = self.write_id;
+        async move {
+            let _ = tokio::spawn(async move {
+                remove_leftover_objects(&store, &table_path, &write_id).await;
+            })
+            .await;
+        }
+        .boxed()
+    }
+}
+
+struct CommitAbandonGuard {
+    commit: WriteCommit,
+    files: Vec<StagedFile>,
+    armed: bool,
+}
+
+impl CommitAbandonGuard {
+    fn new(commit: WriteCommit) -> Self {
+        Self {
+            commit,
+            files: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) -> Vec<StagedFile> {
+        self.armed = false;
+        std::mem::take(&mut self.files)
+    }
+}
+
+impl Drop for CommitAbandonGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let files = std::mem::take(&mut self.files);
+        if files.is_empty() {
+            return;
+        }
+        let commit = self.commit.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    commit.remove(files).await;
+                });
+            }
+            Err(e) => log::warn!(
+                "{} staged files of the write {} to {} are not removed: {e}",
+                files.len(),
+                commit.write_id,
+                commit.table_path
+            ),
+        }
+    }
+}
+
+/// Completes a listing table write after all writer partitions have finished.
 ///
-/// The writer tasks of the input stage the files of the write, and each gives
-/// the list of its files as a commit message to whoever runs the task, see
-/// [`TaskCommitMessages`]. Nothing of the write is visible to the readers of
-/// the table until the write is committed. The commit publishes the files, and
-/// writes an empty `_SUCCESS` file to the table directory, unless the write is
-/// not to have the file. A write that overwrites deletes the old content of
-/// the table directory when the files are published. A write that fails or is
-/// canceled before the files are published leaves the content of the table
-/// as it was. The output is a single row with the number of rows written.
+/// Each writer partition stages its files and emits batches of [`StagedFile`]
+/// metadata (or an empty-partition row) to this operator. Nothing of the write
+/// is visible to readers until all writer partitions complete. This operator
+/// then publishes the staged files, deletes old content when overwriting, and
+/// writes the `_SUCCESS` marker when configured, returning a single row with
+/// the total number of rows written.
 ///
-/// When the plan is executed for a job, the job runner has given the commit
-/// messages of each task a place in the task context, and it owns the commit:
-/// it takes the [`job_commit`] of the plan before the job starts, commits
-/// with the messages of the tasks when the job has succeeded, and aborts
-/// otherwise. This operator only returns the number of rows then.
-///
-/// When the plan is executed in another way, it is attempted once, in one
-/// process, where an input that has failed returns its error and does not
-/// end. This operator then collects the commit messages of its input itself,
-/// and it publishes the files when the input has ended.
-///
-/// The commit is not stopped once it has started to publish the files.
-/// A write that is canceled at that time is reported as canceled to its
-/// client, and it is committed nevertheless when the process keeps running.
-/// If the process stops then, the directory has a part of the files.
+/// If the input stream fails, ends with missing writer partitions, or is
+/// canceled before publication starts, all received staged files are removed
+/// and the table directory is left as it was. Once publication starts, it runs
+/// to completion in a detached task even if the caller cancels the stream.
 #[derive(Debug, Clone)]
 pub struct FileWriteCommitExec {
     input: Arc<dyn ExecutionPlan>,
@@ -873,89 +1198,6 @@ impl FileWriteCommitExec {
     }
 }
 
-/// Returns the commit of the write of the plan, if the plan has a write,
-/// for a job runner that runs the plan with the task context.
-pub fn job_commit(
-    plan: &Arc<dyn ExecutionPlan>,
-    context: &TaskContext,
-) -> Result<Option<Arc<dyn JobCommit>>> {
-    let mut commit: Option<Arc<dyn JobCommit>> = None;
-    plan.apply(|node| {
-        if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
-            if commit.is_some() {
-                return internal_err!("a plan must not have more than one write to commit");
-            }
-            commit = Some(Arc::new(write.write_commit(context)?));
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(commit)
-}
-
-/// The commit of a write that is executed without a job. The staged files
-/// of the commit messages are removed when this is dropped before the write
-/// is committed.
-struct LocalCommit {
-    commit: WriteCommit,
-    messages: Arc<TaskCommitMessages>,
-}
-
-impl Drop for LocalCommit {
-    fn drop(&mut self) {
-        let messages = self.messages.end();
-        if messages.is_empty() {
-            return;
-        }
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(self.commit.abort(messages, false));
-            }
-            Err(e) => log::warn!(
-                "the staged files of the write {} to {} are not removed: {e}",
-                self.commit.write_id,
-                self.commit.table_path
-            ),
-        }
-    }
-}
-
-/// An input stream that ended before every writer task returned its output.
-struct IncompleteWrite {
-    received: u64,
-    expected: Option<u64>,
-}
-
-/// Returns the sum of the numbers of rows that the writer tasks have returned,
-/// or [`IncompleteWrite`] when the output of any writer task is missing.
-async fn count_rows(
-    mut input: SendableRecordBatchStream,
-) -> Result<std::result::Result<u64, IncompleteWrite>> {
-    let mut count = 0;
-    let mut received = 0;
-    let mut expected = None;
-    while let Some(batch) = input.try_next().await? {
-        let [counts, tasks] = batch.columns() else {
-            return internal_err!("invalid output of a writer task");
-        };
-        let counts = as_uint64_array(counts)?;
-        let tasks = as_uint64_array(tasks)?;
-        if counts.null_count() != 0 || tasks.null_count() != 0 {
-            return internal_err!("invalid output of a writer task");
-        }
-        count += counts.values().iter().sum::<u64>();
-        for &tasks in tasks.values() {
-            if *expected.get_or_insert(tasks) != tasks {
-                return internal_err!("the writer tasks disagree on their number");
-            }
-            received += 1;
-        }
-    }
-    if expected != Some(received) {
-        return Ok(Err(IncompleteWrite { received, expected }));
-    }
-    Ok(Ok(count))
-}
-
 /// The output of the commit of a write, which is the same as the output
 /// schema of the DataFusion data sink.
 pub fn count_schema() -> SchemaRef {
@@ -970,26 +1212,6 @@ pub fn count_schema() -> SchemaRef {
 fn count_batch(count: u64) -> Result<RecordBatch> {
     let count: ArrayRef = Arc::new(UInt64Array::from(vec![count]));
     Ok(RecordBatch::try_new(count_schema(), vec![count])?)
-}
-
-/// The output of a writer task: the number of rows that the task has written,
-/// and the number of writer tasks of the write, by which the commit of
-/// the write knows whether it has the output of all of them.
-pub(crate) fn writer_output_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("count", DataType::UInt64, false),
-        Field::new("tasks", DataType::UInt64, false),
-    ]))
-}
-
-/// The output of one of the writer tasks of a write.
-pub(crate) fn writer_output_batch(count: u64, tasks: usize) -> Result<RecordBatch> {
-    let count: ArrayRef = Arc::new(UInt64Array::from(vec![count]));
-    let tasks: ArrayRef = Arc::new(UInt64Array::from(vec![tasks as u64]));
-    Ok(RecordBatch::try_new(
-        writer_output_schema(),
-        vec![count, tasks],
-    )?)
 }
 
 impl DisplayAs for FileWriteCommitExec {
@@ -1070,44 +1292,64 @@ impl ExecutionPlan for FileWriteCommitExec {
                 partition
             );
         }
+        let commit = self.write_commit(&context)?;
+        let input = self.input.execute(0, Arc::clone(&context))?;
         let schema = self.schema();
-        if TaskCommitMessages::of(&context).is_some() {
-            // The job runner commits the write and attaches the job output only
-            // once every task of the job has succeeded. When a writer task has
-            // failed, its stream can end without an error for a reader in
-            // another process; this task then produces no output without
-            // failing, so the error of the writer task stays the cause of a
-            // failed job.
-            let input = self.input.execute(0, context)?;
-            let output = stream::once(async move {
-                match count_rows(input).await? {
-                    Ok(count) => Ok(Some(count_batch(count)?)),
-                    Err(_) => Ok(None),
-                }
-            })
-            .filter_map(|item| async move { item.transpose() });
-            return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)));
-        }
-        let local = LocalCommit {
-            commit: self.write_commit(&context)?,
-            messages: Arc::new(TaskCommitMessages::default()),
-        };
-        let input_context = task_context_with_extension(&context, Arc::clone(&local.messages));
-        let input = self.input.execute(0, input_context)?;
         let output = stream::once(async move {
-            // The input is dropped at its end or at its first error, which
-            // stops the writer tasks. A writer task that stages its files
-            // after that keeps them, and removes them itself.
-            let count = match count_rows(input).await? {
-                Ok(count) => count,
-                Err(IncompleteWrite { received, expected }) => {
-                    return exec_err!(
-                        "the write is incomplete: the output of {received} of {} writer tasks has arrived",
-                        expected.map_or("its".to_string(), |tasks| tasks.to_string())
-                    );
+            // Declare `guard` before `input` so `input` drops first on cancellation
+            // or error, stopping any in-process writer tasks before `guard` aborts
+            // already-received staged files.
+            let mut guard = CommitAbandonGuard::new(commit.clone());
+            let mut input = input;
+            let mut outputs = WriterOutputs::default();
+            let mut read_error = None;
+            while let Some(item) = input.next().await {
+                match item {
+                    Ok(batch) => {
+                        if let Err(e) =
+                            outputs.add_batch(&commit.table_path, &batch, &mut guard.files)
+                        {
+                            read_error = Some(e);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        read_error = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = read_error {
+                // Drain any sibling writer batches already buffered in `input` (e.g., inside
+                // `CoalescePartitionsExec`'s channel) before dropping `input`, so files whose
+                // task guards already disarmed are collected and removed here.
+                while let Some(Some(item)) = input.next().now_or_never() {
+                    if let Ok(batch) = item {
+                        let _ = outputs.add_batch(&commit.table_path, &batch, &mut guard.files);
+                    }
+                }
+                drop(input);
+                let files = guard.disarm();
+                if !files.is_empty() {
+                    commit.remove(files).await;
+                }
+                return Err(e);
+            }
+            drop(input);
+            let (count, any_retried) = match outputs.finish().and_then(|res| {
+                WriteCommitGates::begin_publish(&context, &commit.write_id).map(|()| res)
+            }) {
+                Ok(res) => res,
+                Err(e) => {
+                    let files = guard.disarm();
+                    if !files.is_empty() {
+                        commit.remove(files).await;
+                    }
+                    return Err(e);
                 }
             };
-            local.commit.commit(local.messages.end()).await?;
+            let files = guard.disarm();
+            commit.commit_files(files, any_retried).await?;
             count_batch(count)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
@@ -1116,13 +1358,14 @@ impl ExecutionPlan for FileWriteCommitExec {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, PoisonError};
-
     use bytes::Bytes;
+    use datafusion::arrow::array::StringArray;
     use datafusion::prelude::SessionConfig;
     use futures::stream::BoxStream;
     use object_store::multipart::MultipartStore;
-    use sail_common_datafusion::extension::TaskCommitMessageRefusal;
+    use sail_common_datafusion::error::{
+        CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
+    };
     use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 
     use super::*;
@@ -1131,6 +1374,14 @@ mod tests {
 
     const WRITE_ID: Uuid = Uuid::from_u128(1);
     const OTHER_WRITE_ID: Uuid = Uuid::from_u128(2);
+
+    struct NoPythonError;
+
+    impl PythonErrorCauseExtractor for NoPythonError {
+        fn extract(_: &(dyn std::error::Error + 'static)) -> Option<PythonErrorCause> {
+            None
+        }
+    }
 
     struct TestWrite {
         store: Arc<FaultStore>,
@@ -1202,28 +1453,26 @@ mod tests {
             }
         }
 
-        /// Starts the commit of the messages. Only the requests of the commit
-        /// are of interest.
         fn commit_future(
             &self,
-            messages: Vec<Vec<u8>>,
+            files: Vec<StagedFile>,
             overwrite: bool,
         ) -> BoxFuture<'static, Result<()>> {
             self.store.clear_requests();
-            self.write_commit(overwrite).commit(messages)
+            self.write_commit(overwrite).commit_files(files, false)
         }
 
-        async fn commit(&self, messages: Vec<Vec<u8>>) -> Result<()> {
-            self.commit_future(messages, false).await
+        async fn commit(&self, files: Vec<StagedFile>) -> Result<()> {
+            self.commit_future(files, false).await
         }
 
-        async fn overwrite(&self, messages: Vec<Vec<u8>>) -> Result<()> {
-            self.commit_future(messages, true).await
+        async fn overwrite(&self, files: Vec<StagedFile>) -> Result<()> {
+            self.commit_future(files, true).await
         }
 
-        async fn abort(&self, messages: Vec<Vec<u8>>, ended: bool) {
+        async fn remove(&self, files: Vec<StagedFile>) {
             self.store.clear_requests();
-            self.write_commit(false).abort(messages, ended).await
+            self.write_commit(false).remove(files).await
         }
 
         /// A task context with the object store of the write, which has
@@ -1300,28 +1549,14 @@ mod tests {
         }
     }
 
-    /// The commit message of a writer task with a short list of files.
-    fn commit_message(files: &[StagedFile]) -> Result<Vec<u8>> {
-        match <[_; 1]>::try_from(commit_messages(&Path::from("table"), files)?) {
-            Ok([message]) => Ok(message),
-            Err(messages) => internal_err!("{} commit messages", messages.len()),
-        }
-    }
-
-    /// The payload of the commit message of a writer task with the files.
-    fn message(files: &[&StagedFile]) -> Result<Vec<u8>> {
-        let files: Vec<StagedFile> = files.iter().map(|x| (*x).clone()).collect();
-        commit_message(&files)
-    }
-
     fn is_state_unknown(error: &DataFusionError) -> bool {
         matches!(error, DataFusionError::External(e) if e.is::<CommitStateUnknownError>())
     }
 
     #[test]
-    fn test_commit_message_round_trip() -> Result<()> {
+    fn test_writer_output_batches_round_trip_and_validation() -> Result<()> {
         let table = Path::from("table");
-        let files = vec![
+        let files = [
             StagedFile {
                 location: Path::from("table/a.parquet"),
                 size: 3,
@@ -1347,111 +1582,102 @@ mod tests {
                 },
             },
         ];
-        let message = commit_message(&files)?;
-        assert_eq!(staged_files(&table, vec![message.clone()]).0, files);
-        // The files of the messages of all tasks, also of a task without files.
-        let empty = commit_message(&[])?;
-        let first = commit_message(&files[..1])?;
-        let second = commit_message(&files[1..])?;
-        assert_eq!(
-            staged_files(&table, vec![first, empty.clone(), second]).0,
-            files
-        );
-        assert_eq!(staged_files(&table, vec![empty]).0, vec![]);
-        assert_eq!(staged_files(&table, vec![]).0, vec![]);
 
-        // Root table directory (empty table_path) round-trips cleanly too.
+        // Interleaved multi-batch output across 3 partitions (including an empty partition
+        // and a retried partition split across two batches).
+        let slots: Vec<Option<StagedFile>> = files.iter().cloned().map(Some).collect();
+        let p0_b0 = writer_files_batch(&table, 0, 3, 2, false, &slots[..1])?;
+        let p1_empty = writer_empty_batch(1, 3, false)?;
+        let p2_only = writer_files_batch(&table, 2, 3, 1, true, &slots[2..3])?;
+        let p0_b1 = writer_files_batch(&table, 0, 3, 2, false, &slots[1..2])?;
+
+        let mut outputs = WriterOutputs::default();
+        let mut decoded = Vec::new();
+        for batch in [&p0_b0, &p1_empty, &p2_only, &p0_b1] {
+            outputs.add_batch(&table, batch, &mut decoded)?;
+        }
+        assert_eq!(outputs.finish()?, (10, true));
+        assert_eq!(
+            decoded,
+            vec![files[0].clone(), files[2].clone(), files[1].clone()]
+        );
+
+        // Root table directory (empty `table_path`) round-trips cleanly.
         let root = Path::default();
-        let root_files = vec![StagedFile {
+        let root_file = StagedFile {
             location: Path::from("p=1/b c%.parquet"),
             size: 7,
             num_rows: 8,
             publish: Publish::Rename(Uuid::from_u128(11)),
-        }];
-        let root_msgs = commit_messages(&root, &root_files)?;
-        assert_eq!(staged_files(&root, root_msgs).0, root_files);
-
-        // A list that is larger than the uncompressed chunk target continues
-        // in other compressed messages; each message has at least one file.
-        let raw_len = |slice: &[StagedFile]| -> Result<usize> {
-            let compressed = commit_message(slice)?;
-            let mut raw = vec![];
-            decompress_commit_message(&compressed, MAX_COMMIT_MESSAGE_DECOMPRESSED_SIZE, &mut raw)?;
-            Ok(raw.len())
         };
-        let entry0 = raw_len(&files[..1])? - 2;
-        let entry1 = raw_len(&files[1..2])? - 2;
-        let two = 2 + entry0 + 1 + entry1;
-        let total = raw_len(&files)?;
-        for (size, counts) in [
-            (0, vec![1, 1, 1]),
-            (two - 1, vec![1, 2]),
-            (two, vec![2, 1]),
-            (total - 1, vec![2, 1]),
-            (total, vec![3]),
-        ] {
-            let messages = commit_messages_of_size(&table, &files, size)?;
-            let lengths: Vec<usize> = messages
-                .iter()
-                .map(|m| staged_files(&table, vec![m.clone()]).0.len())
-                .collect();
-            assert_eq!(lengths, counts, "{size}");
-            assert_eq!(staged_files(&table, messages).0, files, "{size}");
-        }
+        let root_batch = writer_files_batch(&root, 0, 1, 1, false, &[Some(root_file.clone())])?;
+        let mut root_outputs = WriterOutputs::default();
+        let mut root_decoded = Vec::new();
+        root_outputs.add_batch(&root, &root_batch, &mut root_decoded)?;
+        assert_eq!(root_outputs.finish()?, (8, false));
+        assert_eq!(root_decoded, vec![root_file]);
 
-        // Bounded streaming decompression rejects payloads exceeding the limit.
-        let (_, over_limit) = staged_files_with_limit(&table, vec![message.clone()], 4);
+        // Outside-table path is rejected by `writer_files_batch`.
+        let outside = StagedFile {
+            location: Path::from("other/a.parquet"),
+            size: 1,
+            num_rows: 1,
+            publish: Publish::Rename(Uuid::from_u128(1)),
+        };
+        assert!(writer_files_batch(&table, 0, 1, 1, false, &[Some(outside)]).is_err());
+
+        // Wrong column count is rejected.
+        let wrong_cols =
+            RecordBatch::try_new(count_schema(), vec![Arc::new(UInt64Array::from(vec![1]))])?;
         assert!(
-            matches!(&over_limit, Err(DataFusionError::Internal(e)) if e.contains("exceeds 4 bytes")),
-            "{over_limit:?}"
+            WriterOutputs::default()
+                .add_batch(&table, &wrong_cols, &mut Vec::new())
+                .is_err()
         );
 
-        for payload in [
-            b"".to_vec(),
-            b"{}".to_vec(),
-            compress_commit_message(b"[{\"location\":\"a.parquet\"}]")?,
-            compress_commit_message(
-                b"[{\"location\":\"/a.parquet\",\"size\":1,\"num_rows\":1,\"publish\":{\"Rename\":\"00000000-0000-0000-0000-000000000001\"}}]",
-            )?,
-            message[..message.len() - 1].to_vec(),
-        ] {
-            let (files, result) = staged_files(&table, vec![payload]);
-            assert_eq!(files, vec![]);
-            assert!(
-                matches!(&result, Err(DataFusionError::Internal(e)) if e.contains("invalid commit message")),
-                "{result:?}"
-            );
-        }
+        // Valid files in a batch that also contains an invalid row are still appended to `staged`
+        // so the caller's `CommitAbandonGuard` can clean them up.
+        let mut bad_cols = writer_files_batch(
+            &table,
+            0,
+            1,
+            2,
+            false,
+            &[Some(files[0].clone()), Some(files[1].clone())],
+        )?
+        .columns()
+        .to_vec();
+        bad_cols[4] = Arc::new(StringArray::from(vec![
+            Some("a.parquet"),
+            Some("/bad.parquet"),
+        ]));
+        let mixed_batch = RecordBatch::try_new(writer_output_schema(), bad_cols)?;
+        let mut mixed_staged = Vec::new();
+        assert!(
+            WriterOutputs::default()
+                .add_batch(&table, &mixed_batch, &mut mixed_staged)
+                .is_err()
+        );
+        assert_eq!(mixed_staged, vec![files[0].clone()]);
+
+        // Disagreed task counts and duplicate locations are rejected while retaining decoded files.
+        let mut dup_outputs = WriterOutputs::default();
+        let mut dup_staged = Vec::new();
+        let b_first = writer_files_batch(&table, 0, 2, 1, false, &[Some(files[0].clone())])?;
+        let b_dup = writer_files_batch(&table, 1, 2, 1, false, &[Some(files[0].clone())])?;
+        dup_outputs.add_batch(&table, &b_first, &mut dup_staged)?;
+        assert!(
+            dup_outputs
+                .add_batch(&table, &b_dup, &mut dup_staged)
+                .is_err()
+        );
+        assert_eq!(dup_staged.len(), 2);
+
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_commit_of_a_malformed_message_publishes_nothing() -> Result<()> {
-        for mode in Mode::ALL {
-            let write = TestWrite::new(mode);
-            write.put("table/_SUCCESS").await?;
-            write.put("table/old.parquet").await?;
-            let a = write.stage("table/a.parquet").await?;
-            let messages = vec![message(&[&a])?, b"not a message".to_vec()];
-            let result = write.overwrite(messages).await;
-            assert!(
-                matches!(&result, Err(DataFusionError::Internal(e)) if e.contains("invalid commit message")),
-                "{result:?}"
-            );
-            // The files of the valid messages are removed.
-            assert_eq!(write.store.count(mode.publish_request()), 0, "{mode:?}");
-            assert_eq!(
-                write.store.objects().await?,
-                vec!["table/_SUCCESS", "table/old.parquet"],
-                "{mode:?}"
-            );
-            assert_eq!(write.store.open_uploads(), Vec::<String>::new(), "{mode:?}");
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_commit_publishes_the_files_of_the_messages() -> Result<()> {
+    async fn test_commit_publishes_the_staged_files() -> Result<()> {
         for mode in Mode::ALL {
             let write = TestWrite::new(mode);
             write.put("table/_SUCCESS").await?;
@@ -1466,8 +1692,7 @@ mod tests {
             expected.push("table/old.parquet");
             assert_eq!(write.store.objects().await?, expected, "{mode:?}");
 
-            let messages = vec![message(&[&b])?, message(&[&a, &c])?, message(&[])?];
-            write.commit(messages).await?;
+            write.commit(vec![b, a, c]).await?;
             // Each file takes one request, and the directory is not listed.
             assert_eq!(
                 write.requests(),
@@ -1500,17 +1725,15 @@ mod tests {
     #[tokio::test]
     async fn test_commit_of_write_without_files() -> Result<()> {
         for mode in Mode::ALL {
-            for messages in [vec![], vec![message(&[])?, message(&[])?]] {
-                let write = TestWrite::new(mode);
-                write.commit(messages).await?;
-                assert_eq!(write.requests(), vec!["PUT table/_SUCCESS 0"]);
-                assert_eq!(write.store.objects().await?, vec!["table/_SUCCESS"]);
-            }
+            let write = TestWrite::new(mode);
+            write.commit(vec![]).await?;
+            assert_eq!(write.requests(), vec!["PUT table/_SUCCESS 0"]);
+            assert_eq!(write.store.objects().await?, vec!["table/_SUCCESS"]);
 
             let mut write = TestWrite::new(mode);
             write.success_file = false;
             let a = write.stage("table/a.parquet").await?;
-            write.commit(vec![message(&[&a])?]).await?;
+            write.commit(vec![a]).await?;
             assert_eq!(
                 write.requests(),
                 vec![write.publish_request("table/a.parquet")]
@@ -1525,63 +1748,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_abort_removes_the_staged_files_of_the_messages() -> Result<()> {
-        for mode in Mode::ALL {
-            for ended in [false, true] {
-                let write = TestWrite::new(mode);
-                write.put("table/_SUCCESS").await?;
-                write.put("table/old.parquet").await?;
-                let a = write.stage("table/a.parquet").await?;
-                let b = write.stage("table/b.parquet").await?;
-                write
-                    .abort(vec![message(&[&a])?, message(&[])?, message(&[&b])?], ended)
-                    .await;
-                let mut requests = write.requests();
-                requests.sort();
-                assert_eq!(
-                    requests,
-                    vec![
-                        write.abort_request("table/a.parquet"),
-                        write.abort_request("table/b.parquet"),
-                    ],
-                    "{mode:?} {ended}"
-                );
-                assert_eq!(
-                    write.store.objects().await?,
-                    vec!["table/_SUCCESS", "table/old.parquet"]
-                );
-                assert_eq!(write.store.open_uploads(), Vec::<String>::new());
-
-                // A malformed message removes nothing, and it does not stop
-                // the removal of the staged objects that are left.
-                let c = write.stage("table/c.parquet").await?;
-                write.abort(vec![b"not a message".to_vec()], ended).await;
-                let mut expected = vec!["table/_SUCCESS"];
-                if !ended {
-                    expected.extend(write.staged_objects(1));
-                }
-                expected.push("table/old.parquet");
-                assert_eq!(write.store.objects().await?, expected, "{mode:?} {ended}");
-                write.abort(vec![message(&[&c])?], false).await;
-                write
-                    .store
-                    .wait_for(&["table/_SUCCESS", "table/old.parquet"])
-                    .await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The writer tasks whose process was stopped have not reported their
-    /// files, and their staged objects are removed when the job has ended.
-    #[tokio::test]
-    async fn test_abort_of_an_ended_job_removes_the_staged_objects_of_the_write() -> Result<()> {
+    async fn test_remove_and_aborted_write_cleanup() -> Result<()> {
         for mode in Mode::ALL {
             let write = TestWrite::new(mode);
             write.put("table/_SUCCESS").await?;
             write.put("table/old.parquet").await?;
-            // The objects that another write has staged are kept, with the names
-            // that the object stores give them while they are written.
+            let a = write.stage("table/a.parquet").await?;
+            let b = write.stage("table/b.parquet").await?;
+            write.remove(vec![a, b]).await;
+            let mut requests = write.requests();
+            requests.sort();
+            assert_eq!(
+                requests,
+                vec![
+                    write.abort_request("table/a.parquet"),
+                    write.abort_request("table/b.parquet"),
+                ],
+                "{mode:?}"
+            );
+            assert_eq!(
+                write.store.objects().await?,
+                vec!["table/_SUCCESS", "table/old.parquet"]
+            );
+            assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+
+            // Removing already-published files never deletes published locations.
+            let write = TestWrite::new(mode);
+            let a = write.stage("table/a.parquet").await?;
+            let b = write.stage("table/b.parquet").await?;
+            write.commit(vec![a.clone(), b.clone()]).await?;
+            let committed = vec!["table/_SUCCESS", "table/a.parquet", "table/b.parquet"];
+            write.remove(vec![a, b]).await;
+            assert_eq!(write.store.objects().await?, committed, "{mode:?}");
+            let requests = write.store.requests();
+            for path in ["table/a.parquet", "table/b.parquet"] {
+                assert!(
+                    !requests.contains(&format!("DELETE {path}")),
+                    "{requests:?}"
+                );
+            }
+            assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+        }
+
+        // `AbortedWriteCleanup` sweeps only own `write_id` `_staged-*` objects on `Rename` stores,
+        // is empty on `Multipart` stores, and coordinates atomically with `WriteCommitGates`.
+        for mode in Mode::ALL {
+            let write = TestWrite::new(mode);
+            write.put("table/_SUCCESS").await?;
+            write.put("table/old.parquet").await?;
             let other = [
                 format!("table/_staged-{OTHER_WRITE_ID}-{OTHER_WRITE_ID}"),
                 format!("table/._staged-{OTHER_WRITE_ID}-{OTHER_WRITE_ID}.tmp"),
@@ -1592,83 +1806,64 @@ mod tests {
             let other_write = write
                 .stage_with("table/x.parquet", "data", &write.publisher, &OTHER_WRITE_ID)
                 .await?;
-            let a = write.stage("table/a.parquet").await?;
-            // No message has these files.
             write.stage("table/b.parquet").await?;
             write
                 .put(&format!("table/._staged-{WRITE_ID}-{WRITE_ID}.tmp"))
                 .await?;
 
-            // A job that has not ended can have writer tasks that are running.
-            write.abort(vec![message(&[&a])?], false).await;
-            let mut expected = vec![
-                "table/._staged-*.tmp",
-                "table/._staged-*.tmp",
-                "table/_SUCCESS",
-            ];
-            expected.extend(vec!["table/_staged-*"; 1 + write.staged_objects(2).len()]);
-            expected.push("table/old.parquet");
-            assert_eq!(write.store.objects().await?, expected, "{mode:?}");
-
-            // The staged objects that are left are listed only when the files
-            // are published by renaming them.
-            write.abort(vec![], true).await;
-            let leftover = 1 + usize::from(mode == Mode::Multipart);
-            let mut expected = vec!["table/._staged-*.tmp"; leftover];
-            expected.push("table/_SUCCESS");
-            expected.extend(vec!["table/_staged-*"; 1 + write.staged_objects(1).len()]);
-            expected.push("table/old.parquet");
-            assert_eq!(write.store.objects().await?, expected, "{mode:?}");
-            // The file that the other write has staged is kept.
-            write
-                .publisher
-                .publish(&Path::from("table"), &OTHER_WRITE_ID, &other_write)
-                .await?;
-            let mut expected = vec!["table/._staged-*.tmp"; leftover];
-            expected.extend([
-                "table/_SUCCESS",
-                "table/_staged-*",
-                "table/old.parquet",
-                "table/x.parquet",
-            ]);
-            assert_eq!(write.store.objects().await?, expected, "{mode:?}");
-            // The uploads of the files that no message has are not objects,
-            // and they stay open.
-            let uploads = match mode {
-                Mode::Rename => vec![],
-                Mode::Multipart => vec!["table/b.parquet".to_string()],
-            };
-            assert_eq!(write.store.open_uploads(), uploads, "{mode:?}");
-        }
-        Ok(())
-    }
-
-    /// A message can be aborted after its files are published, for example
-    /// when the job runner receives the message of an attempt twice.
-    #[tokio::test]
-    async fn test_abort_does_not_remove_published_files() -> Result<()> {
-        for mode in Mode::ALL {
-            for ended in [false, true] {
-                let write = TestWrite::new(mode);
-                let a = write.stage("table/a.parquet").await?;
-                let b = write.stage("table/b.parquet").await?;
-                let messages = vec![message(&[&a])?, message(&[&b])?];
-                write.commit(messages.clone()).await?;
-                let committed = vec!["table/_SUCCESS", "table/a.parquet", "table/b.parquet"];
-                assert_eq!(write.store.objects().await?, committed);
-                write.abort(messages, ended).await;
-                assert_eq!(write.store.objects().await?, committed, "{mode:?} {ended}");
-                assert_eq!(write.read("table/a.parquet").await?.as_ref(), b"data");
-                let requests = write.store.requests();
-                for path in ["table/a.parquet", "table/b.parquet"] {
-                    assert!(
-                        !requests.contains(&format!("DELETE {path}")),
-                        "{requests:?}"
+            let input = TestInput::new(vec![], End::Ends);
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_exec(&input, false)?);
+            let base_ctx = write.context()?;
+            let (_ctx, cleanups) = AbortedWriteCleanup::from_plan(&plan, &base_ctx)?;
+            match mode {
+                Mode::Multipart => assert!(cleanups.is_empty()),
+                Mode::Rename => {
+                    assert_eq!(cleanups.len(), 1);
+                    cleanups[0].run().await;
+                    // Idempotent re-sweep on late task status also succeeds cleanly.
+                    cleanups[0].run().await;
+                    write
+                        .publisher
+                        .publish(&Path::from("table"), &OTHER_WRITE_ID, &other_write)
+                        .await?;
+                    assert_eq!(
+                        write.store.objects().await?,
+                        vec![
+                            "table/._staged-*.tmp",
+                            "table/_SUCCESS",
+                            "table/_staged-*",
+                            "table/old.parquet",
+                            "table/x.parquet",
+                        ]
                     );
                 }
-                assert_eq!(write.store.open_uploads(), Vec::<String>::new());
             }
         }
+
+        // Gate check 1: once `begin_publish` wins, `AbortedWriteCleanup::run()` is a no-op.
+        let write = TestWrite::new(Mode::Rename);
+        let staged = write.stage("table/a.parquet").await?;
+        let input = TestInput::new(vec![vec![staged]], End::Ends);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_exec(&input, false)?);
+        let (gated_ctx, cleanups) = AbortedWriteCleanup::from_plan(&plan, &write.context()?)?;
+        WriteCommitGates::begin_publish(&gated_ctx, &WRITE_ID)?;
+        cleanups[0].run().await;
+        assert_eq!(write.store.objects().await?, vec!["table/_staged-*"]);
+
+        // Gate check 2: once `AbortedWriteCleanup::run()` wins, `begin_publish` rejects publication
+        // and `FileWriteCommitExec` removes received staged files without publishing.
+        let write = TestWrite::new(Mode::Rename);
+        let staged = write.stage("table/a.parquet").await?;
+        let input = TestInput::new(vec![vec![staged]], End::Ends);
+        let exec = commit_exec(&input, false)?;
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(exec.clone());
+        let (gated_ctx, cleanups) = AbortedWriteCleanup::from_plan(&plan, &write.context()?)?;
+        cleanups[0].run().await;
+        let result = count(exec.execute(0, gated_ctx)?).await;
+        assert!(matches!(&result, Err(e) if e.to_string().contains("the write is canceled")));
+        write.store.wait_for(&[]).await?;
+        assert_eq!(write.store.count("RENAME"), 0);
+
         Ok(())
     }
 
@@ -1680,8 +1875,7 @@ mod tests {
             let a = write.stage("table/a.parquet").await?;
             let b = write.stage("table/b.parquet").await?;
             let gate = write.store.hold(mode.publish_request());
-            let messages = vec![message(&[&a])?, message(&[&b])?];
-            let mut commit = Box::pin(write.commit_future(messages, true));
+            let mut commit = Box::pin(write.commit_future(vec![a, b], true));
             tokio::select! {
                 _ = &mut commit => return internal_err!("the commit must wait"),
                 _ = gate.wait_for(2) => {}
@@ -1706,7 +1900,7 @@ mod tests {
             let a = write.stage("table/a.parquet").await?;
             let b = write.stage("table/b.parquet").await?;
             write.store.lose_response(mode.publish_request(), 0);
-            write.commit(vec![message(&[&a, &b])?]).await?;
+            write.commit(vec![a.clone(), b]).await?;
             assert_eq!(write.store.count(mode.publish_request()), 2);
             assert_eq!(write.store.count("HEAD"), 1);
             assert_eq!(
@@ -1752,14 +1946,13 @@ mod tests {
                 let b = write.stage("table/b.parquet").await?;
                 let c = write.stage("table/c.parquet").await?;
                 write.store.fail_at(mode.publish_request(), "b.parquet");
-                let messages = vec![message(&[&a, &b, &c])?];
-                let result = write.commit_future(messages, overwrite).await;
+                let result = write.commit_future(vec![a, b, c], overwrite).await;
                 let error = match result {
                     Err(e) => e,
                     Ok(()) => return internal_err!("the commit must fail"),
                 };
-                // The write can be attempted again.
                 assert!(!is_state_unknown(&error), "{error}");
+                assert!(!CommonErrorCause::new::<NoPythonError>(&error).is_retryable());
                 let message = error.to_string();
                 assert!(message.contains("as it was before the write"), "{message}");
                 assert!(message.contains("failure"), "{message}");
@@ -1854,7 +2047,7 @@ mod tests {
                     if abort_denied {
                         write.store.fail_at("ABORT", "p=2/");
                     }
-                    let err = match write.commit_future(vec![message(&[&a])?], overwrite).await {
+                    let err = match write.commit_future(vec![a], overwrite).await {
                         Err(e) => e,
                         Ok(()) => return internal_err!("the commit must fail"),
                     };
@@ -1901,10 +2094,7 @@ mod tests {
                 let b = write.stage("table/p=2/b.parquet").await?;
                 write.store.fail_at(mode.publish_request(), "p=2/");
                 write.store.fail_at("DELETE", "p=2/");
-                let err = match write
-                    .commit_future(vec![message(&[&a, &b])?], overwrite)
-                    .await
-                {
+                let err = match write.commit_future(vec![a, b], overwrite).await {
                     Err(e) => e,
                     Ok(()) => return internal_err!("the commit must fail"),
                 };
@@ -1951,7 +2141,7 @@ mod tests {
                     if abort_denied {
                         write.store.fail_at("ABORT", "a.parquet");
                     }
-                    let err = match write.commit_future(vec![message(&[&a])?], overwrite).await {
+                    let err = match write.commit_future(vec![a], overwrite).await {
                         Err(e) => e,
                         Ok(()) => return internal_err!("the commit must fail"),
                     };
@@ -1979,7 +2169,7 @@ mod tests {
                     let a = write.stage("table/a.parquet").await?;
                     write.store.lose_response("COMPLETE", 0);
                     write.store.fail("HEAD", 0);
-                    let err = match write.commit_future(vec![message(&[&a])?], overwrite).await {
+                    let err = match write.commit_future(vec![a], overwrite).await {
                         Err(e) => e,
                         Ok(()) => return internal_err!("the commit must fail"),
                     };
@@ -2003,7 +2193,7 @@ mod tests {
                 write.store.lose_response(mode.publish_request(), 0);
                 write.store.fail("HEAD", 0);
                 write.store.fail_at("DELETE", "a.parquet");
-                let err = match write.commit_future(vec![message(&[&a])?], overwrite).await {
+                let err = match write.commit_future(vec![a], overwrite).await {
                     Err(e) => e,
                     Ok(()) => return internal_err!("the commit must fail"),
                 };
@@ -2031,7 +2221,7 @@ mod tests {
                     .abort(&Path::from("table"), &WRITE_ID, &a)
                     .await;
                 write.store.fail_at("DELETE", "a.parquet");
-                let err = match write.commit_future(vec![message(&[&a])?], overwrite).await {
+                let err = match write.commit_future(vec![a], overwrite).await {
                     Err(e) => e,
                     Ok(()) => return internal_err!("the commit must fail"),
                 };
@@ -2128,10 +2318,7 @@ mod tests {
 
                 // Zero files published on `append` (`chmod 0000`).
                 let a = stage("p=2/a.parquet", "new-a").await?;
-                let err = match make_commit(false)
-                    .commit(commit_messages(&table, &[a])?)
-                    .await
-                {
+                let err = match make_commit(false).commit_files(vec![a], false).await {
                     Err(e) => e,
                     Ok(()) => return internal_err!("append into 0000 directory must fail"),
                 };
@@ -2141,10 +2328,7 @@ mod tests {
                 // Partial publish on `append` (`p=1` published & undone, `p=2` `chmod 0000`).
                 let a = stage("p=1/a.parquet", "new-a").await?;
                 let b = stage("p=2/b.parquet", "new-b").await?;
-                let err = match make_commit(false)
-                    .commit(commit_messages(&table, &[a, b])?)
-                    .await
-                {
+                let err = match make_commit(false).commit_files(vec![a, b], false).await {
                     Err(e) => e,
                     Ok(()) => return internal_err!("partial append into 0000 directory must fail"),
                 };
@@ -2156,10 +2340,7 @@ mod tests {
                 std::fs::set_permissions(&p2_fs, std::fs::Permissions::from_mode(0o444))?;
                 let a = stage("p=1/a.parquet", "new-a").await?;
                 let b = stage("p=2/b.parquet", "new-b").await?;
-                let err = match make_commit(true)
-                    .commit(commit_messages(&table, &[a, b])?)
-                    .await
-                {
+                let err = match make_commit(true).commit_files(vec![a, b], false).await {
                     Err(e) => e,
                     Ok(()) => {
                         return internal_err!("partial overwrite into 0444 directory must fail");
@@ -2241,10 +2422,7 @@ mod tests {
         // 1. Append fails cleanly, deletes published siblings, and keeps `k=1` and `_SUCCESS`.
         let a = stage("k=2/a.parquet", "new-a").await?;
         let b = stage("k=1/b.parquet", "new-b").await?;
-        let append_err = match make_commit(false)
-            .commit(commit_messages(&table, &[a, b])?)
-            .await
-        {
+        let append_err = match make_commit(false).commit_files(vec![a, b], false).await {
             Err(e) => e,
             Ok(()) => return internal_err!("append must fail when k=1 is a regular file"),
         };
@@ -2274,7 +2452,7 @@ mod tests {
                 .await?;
         }
         let partial_err = match make_commit(true)
-            .commit(commit_messages(&table, &[b_ok, missing])?)
+            .commit_files(vec![b_ok, missing], false)
             .await
         {
             Err(e) => e,
@@ -2293,9 +2471,7 @@ mod tests {
         // 3. Overwrite succeeds, replacing regular file `k=1` with `k=1/b.parquet`.
         let a = stage("k=2/a.parquet", "new-a").await?;
         let b = stage("k=1/b.parquet", "new-b").await?;
-        make_commit(true)
-            .commit(commit_messages(&table, &[a, b])?)
-            .await?;
+        make_commit(true).commit_files(vec![a, b], false).await?;
         assert_eq!(
             list_rel().await?,
             vec!["_SUCCESS", "k=1/b.parquet", "k=2/a.parquet"]
@@ -2323,7 +2499,7 @@ mod tests {
         let a = write.stage("table/p=1/a.parquet").await?;
         let b = write.stage("table/p=2/b.parquet").await?;
         write.store.fail("RENAME", 1);
-        let err = match write.overwrite(vec![message(&[&a, &b])?]).await {
+        let err = match write.overwrite(vec![a, b]).await {
             Err(e) => e,
             Ok(()) => return internal_err!("overwrite must fail on second stage-aside rename"),
         };
@@ -2341,7 +2517,7 @@ mod tests {
         let a = write.stage("table/p=1/a.parquet").await?;
         let b = write.stage("table/p=2/b.parquet").await?;
         write.store.fail_at("RENAME", "b.parquet");
-        let err = match write.overwrite(vec![message(&[&a, &b])?]).await {
+        let err = match write.overwrite(vec![a, b]).await {
             Err(e) => e,
             Ok(()) => return internal_err!("overwrite must fail on b.parquet rename"),
         };
@@ -2365,8 +2541,7 @@ mod tests {
                 let c = write.stage("table/c.parquet").await?;
                 write.store.fail_at(mode.publish_request(), "b.parquet");
                 write.store.fail_at("DELETE", "a.parquet");
-                let messages = vec![message(&[&a, &b, &c])?];
-                let result = write.commit_future(messages, overwrite).await;
+                let result = write.commit_future(vec![a, b, c], overwrite).await;
                 assert!(
                     matches!(&result, Err(e) if is_state_unknown(e)),
                     "{result:?}"
@@ -2396,7 +2571,7 @@ mod tests {
             let b = write.stage("table/b.parquet").await?;
             write.store.fail_at(mode.publish_request(), "b.parquet");
             let gate = write.store.hold_at(mode.publish_request(), "a.parquet");
-            let mut commit = Box::pin(write.commit_future(vec![message(&[&a, &b])?], true));
+            let mut commit = Box::pin(write.commit_future(vec![a, b], true));
             tokio::select! {
                 _ = &mut commit => return internal_err!("the commit must wait"),
                 _ = gate.wait_for(1) => {}
@@ -2447,7 +2622,7 @@ mod tests {
             }
             let a = write.stage("table/a.parquet").await?;
             let b = write.stage("table/p=1/b.parquet").await?;
-            write.overwrite(vec![message(&[&a, &b])?]).await?;
+            write.overwrite(vec![a, b]).await?;
             // The old content is deleted after the files are published.
             assert_eq!(
                 write.requests(),
@@ -2482,12 +2657,12 @@ mod tests {
             write.success_file = false;
             write.put("table/_SUCCESS").await?;
             write.put("table/old.parquet").await?;
-            write.overwrite(vec![message(&[])?]).await?;
+            write.overwrite(vec![]).await?;
             assert_eq!(write.store.objects().await?, Vec::<String>::new());
 
             // The directory does not exist.
             let write = TestWrite::new(mode);
-            write.overwrite(vec![message(&[])?]).await?;
+            write.overwrite(vec![]).await?;
             assert_eq!(write.requests(), vec!["LIST table", "PUT table/_SUCCESS 0"]);
         }
         Ok(())
@@ -2504,7 +2679,7 @@ mod tests {
                 }
                 let a = write.stage("table/a.parquet").await?;
                 write.store.fail(failure, 0);
-                let result = write.overwrite(vec![message(&[&a])?]).await;
+                let result = write.overwrite(vec![a]).await;
                 assert!(
                     matches!(&result, Err(e) if !is_state_unknown(e) && e.to_string().contains("failure")),
                     "{result:?}"
@@ -2527,7 +2702,7 @@ mod tests {
             write.put("table/old.parquet").await?;
             let a = write.stage("table/a.parquet").await?;
             write.store.fail_at("DELETE", "old.parquet");
-            let result = write.overwrite(vec![message(&[&a])?]).await;
+            let result = write.overwrite(vec![a]).await;
             assert!(
                 matches!(&result, Err(e) if is_state_unknown(e)),
                 "{result:?}"
@@ -2542,7 +2717,7 @@ mod tests {
                 let write = TestWrite::new(mode);
                 let a = write.stage("table/a.parquet").await?;
                 write.store.fail("PUT", 0);
-                let result = write.commit_future(vec![message(&[&a])?], overwrite).await;
+                let result = write.commit_future(vec![a], overwrite).await;
                 assert!(
                     matches!(&result, Err(e) if is_state_unknown(e)),
                     "{result:?}"
@@ -2569,7 +2744,7 @@ mod tests {
                 4,
             );
             zombie.put(Bytes::from_static(b"zom")).await?;
-            write.commit(vec![message(&[&a])?]).await?;
+            write.commit(vec![a]).await?;
             let committed = vec!["table/_SUCCESS", "table/a.parquet"];
             assert_eq!(write.store.objects().await?, committed);
 
@@ -2580,8 +2755,6 @@ mod tests {
             expected.push("table/a.parquet");
             assert_eq!(write.store.objects().await?, expected, "{mode:?}");
             assert_eq!(write.read("table/a.parquet").await?.as_ref(), b"data");
-            // What the attempt has staged stays until the job runner aborts
-            // its message or until the job has ended.
             assert_eq!(write.store.open_uploads().len(), write.staged_uploads(1));
         }
         Ok(())
@@ -2605,9 +2778,11 @@ mod tests {
                 )
                 .await?;
             let b = write.stage("table/b.parquet").await?;
-            let result = write.overwrite(vec![message(&[&a, &b])?]).await;
+            let result = write.overwrite(vec![a, b]).await;
             assert!(
-                matches!(&result, Err(DataFusionError::Internal(e)) if e.contains("staged in another way")),
+                matches!(&result, Err(e) if !is_state_unknown(e)
+                    && !CommonErrorCause::new::<NoPythonError>(e).is_retryable()
+                    && e.to_string().contains("staged in another way")),
                 "{result:?}"
             );
             // Nothing is published, and the directory is not changed.
@@ -2626,26 +2801,28 @@ mod tests {
     #[derive(Debug, Clone, Copy)]
     enum End {
         Ends,
-        /// The output ends without the output of one of the writer tasks.
+        /// The output ends without one of the writer partitions.
         EndsEarly,
+        /// A multi-batch partition ends after its first batch without emitting its remaining files.
+        EndsMidPartition,
         Fails,
         Waits,
     }
 
-    /// The writer tasks of a write as the input of its commit. Each task gives
-    /// the commit message of its files to the commit messages of the task
-    /// context, and it outputs its number of rows and the number of tasks.
     #[derive(Debug)]
     struct TestInput {
         tasks: Vec<Vec<StagedFile>>,
+        retried: bool,
         end: End,
-        /// The commit messages of the task context of the input.
-        messages: Mutex<Option<Arc<TaskCommitMessages>>>,
         properties: Arc<PlanProperties>,
     }
 
     impl TestInput {
         fn new(tasks: Vec<Vec<StagedFile>>, end: End) -> Arc<Self> {
+            Self::with_retried(tasks, false, end)
+        }
+
+        fn with_retried(tasks: Vec<Vec<StagedFile>>, retried: bool, end: End) -> Arc<Self> {
             let properties = Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(writer_output_schema()),
                 Partitioning::UnknownPartitioning(1),
@@ -2654,18 +2831,10 @@ mod tests {
             ));
             Arc::new(Self {
                 tasks,
+                retried,
                 end,
-                messages: Mutex::new(None),
                 properties,
             })
-        }
-
-        fn messages(&self) -> Result<Arc<TaskCommitMessages>> {
-            self.messages
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-                .ok_or_else(|| internal_datafusion_err!("the input is not executed"))
         }
     }
 
@@ -2714,28 +2883,39 @@ mod tests {
         fn execute(
             &self,
             _partition: usize,
-            context: Arc<TaskContext>,
+            _context: Arc<TaskContext>,
         ) -> Result<SendableRecordBatchStream> {
-            let messages = TaskCommitMessages::of(&context)
-                .ok_or_else(|| internal_datafusion_err!("missing commit messages"))?;
-            *self.messages.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(Arc::clone(&messages));
-            let tasks = self.tasks.len() + usize::from(matches!(self.end, End::EndsEarly));
-            let outputs = stream::iter(self.tasks.clone()).map(move |files| {
-                let count = files.iter().map(|file| file.num_rows).sum();
-                match messages.add(commit_message(&files)?) {
-                    Ok(()) => writer_output_batch(count, tasks),
-                    Err(_) => exec_err!("the write is canceled"),
+            let total_tasks = self.tasks.len() + usize::from(matches!(self.end, End::EndsEarly));
+            let retried = self.retried;
+            let end_mode = self.end;
+            let table = Path::from("table");
+            let mut batches = Vec::new();
+            for (partition, files) in self.tasks.iter().enumerate() {
+                if files.is_empty() {
+                    batches.push(Ok(writer_empty_batch(partition, total_tasks, retried)?));
+                } else {
+                    let total_files =
+                        files.len() + usize::from(matches!(end_mode, End::EndsMidPartition));
+                    for file in files {
+                        batches.push(Ok(writer_files_batch(
+                            &table,
+                            partition,
+                            total_tasks,
+                            total_files,
+                            retried,
+                            &[Some(file.clone())],
+                        )?));
+                    }
                 }
-            });
+            }
             let end: BoxStream<'static, Result<RecordBatch>> = match self.end {
-                End::Ends | End::EndsEarly => stream::empty().boxed(),
+                End::Ends | End::EndsEarly | End::EndsMidPartition => stream::empty().boxed(),
                 End::Fails => stream::once(async { exec_err!("writer failure") }).boxed(),
                 End::Waits => stream::pending().boxed(),
             };
             Ok(Box::pin(RecordBatchStreamAdapter::new(
                 writer_output_schema(),
-                outputs.chain(end),
+                stream::iter(batches).chain(end),
             )))
         }
     }
@@ -2759,9 +2939,8 @@ mod tests {
         Ok(counts)
     }
 
-    /// The plan of a write that is executed without a job commits the write itself.
     #[tokio::test]
-    async fn test_commit_plan_without_a_job_publishes_the_files() -> Result<()> {
+    async fn test_commit_exec_publishes_the_files() -> Result<()> {
         for mode in Mode::ALL {
             let write = TestWrite::new(mode);
             write.put("table/_SUCCESS").await?;
@@ -2786,22 +2965,21 @@ mod tests {
                 "{mode:?}"
             );
             assert_eq!(write.store.open_uploads(), Vec::<String>::new());
-            // The messages have ended with the input.
-            let d = write.stage("table/d.parquet").await?;
-            let late = commit_message(std::slice::from_ref(&d))?;
-            assert_eq!(
-                input.messages()?.add(late),
-                Err(TaskCommitMessageRefusal::TaskEnded)
-            );
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_commit_plan_without_a_job_aborts_when_its_input_fails() -> Result<()> {
-        // An input that ends without the output of a writer task has failed as well.
-        let incomplete = "the write is incomplete: the output of 2 of 3 writer tasks has arrived";
-        let ends = [(End::Fails, "writer failure"), (End::EndsEarly, incomplete)];
+    async fn test_commit_exec_aborts_when_its_input_fails_or_is_incomplete() -> Result<()> {
+        let incomplete_task =
+            "the write is incomplete: the output of 2 of 3 writer tasks has arrived";
+        let incomplete_batch =
+            "the write is incomplete: the output of 0 of 2 writer tasks has arrived";
+        let ends = [
+            (End::Fails, "writer failure"),
+            (End::EndsEarly, incomplete_task),
+            (End::EndsMidPartition, incomplete_batch),
+        ];
         for (mode, (end, error)) in Mode::ALL
             .into_iter()
             .flat_map(|mode| ends.iter().map(move |(end, error)| (mode, (*end, *error))))
@@ -2819,9 +2997,9 @@ mod tests {
             let result = count(output).await;
             assert!(
                 matches!(&result, Err(e) if e.to_string().contains(error)),
-                "{result:?}"
+                "{mode:?} {end:?}: {result:?}"
             );
-            // The staged files of the messages that were added are removed.
+            // Only the received staged files are aborted; zero `LIST` calls are issued.
             write.store.wait_for(&old).await?;
             let mut requests = write.requests();
             requests.sort();
@@ -2831,20 +3009,15 @@ mod tests {
                     write.abort_request("table/a.parquet"),
                     write.abort_request("table/b.parquet"),
                 ],
-                "{mode:?}"
+                "{mode:?} {end:?}"
             );
-            let c = write.stage("table/c.parquet").await?;
-            let late = commit_message(std::slice::from_ref(&c))?;
-            assert_eq!(
-                input.messages()?.add(late),
-                Err(TaskCommitMessageRefusal::TaskEnded)
-            );
+            assert_eq!(write.store.count("LIST"), 0, "{mode:?} {end:?}");
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_commit_plan_without_a_job_aborts_when_it_is_dropped() -> Result<()> {
+    async fn test_commit_exec_aborts_when_it_is_dropped() -> Result<()> {
         for mode in Mode::ALL {
             let write = TestWrite::new(mode);
             let old = ["table/_SUCCESS", "table/old.parquet"];
@@ -2852,7 +3025,6 @@ mod tests {
                 write.put(path).await?;
             }
             let a = write.stage("table/a.parquet").await?;
-            // The second writer task is running.
             let input = TestInput::new(vec![vec![a]], End::Waits);
             let mut output = commit_exec(&input, true)?.execute(0, write.context()?)?;
             let waiting = tokio::time::timeout(std::time::Duration::from_millis(50), output.next());
@@ -2860,108 +3032,36 @@ mod tests {
             drop(output);
             write.store.wait_for(&old).await?;
             assert_eq!(write.store.count(mode.publish_request()), 0);
+            assert_eq!(write.store.count("LIST"), 0);
         }
         Ok(())
     }
 
-    /// The writer task that is running gives its commit message after the
-    /// output of the commit is dropped.
     #[tokio::test]
-    async fn test_commit_plan_without_a_job_refuses_messages_after_it_is_dropped() -> Result<()> {
-        for mode in Mode::ALL {
-            let write = TestWrite::new(mode);
+    async fn test_commit_exec_sweeps_leftover_staged_objects_only_when_retried() -> Result<()> {
+        for retried in [false, true] {
+            let write = TestWrite::new(Mode::Rename);
+            // Simulate an unreported `_staged-<write_id>-*` file from a killed earlier attempt.
+            write.stage("table/orphan.parquet").await?;
             let a = write.stage("table/a.parquet").await?;
-            let input = TestInput::new(vec![vec![a]], End::Waits);
-            let mut output = commit_exec(&input, false)?.execute(0, write.context()?)?;
-            let waiting = tokio::time::timeout(std::time::Duration::from_millis(50), output.next());
-            assert!(waiting.await.is_err());
-            let messages = input.messages()?;
-            drop(output);
-            write.store.wait_for(&[]).await?;
-            let b = write.stage("table/b.parquet").await?;
-            let late = commit_message(std::slice::from_ref(&b))?;
-            assert_eq!(messages.add(late), Err(TaskCommitMessageRefusal::TaskEnded));
-            assert_eq!(write.store.count(mode.publish_request()), 0);
-        }
-        Ok(())
-    }
-
-    /// The job runner commits the write of a plan that it executes.
-    #[tokio::test]
-    async fn test_commit_plan_of_a_job_only_counts_the_rows() -> Result<()> {
-        for mode in Mode::ALL {
-            let write = TestWrite::new(mode);
-            let a = write.stage("table/a.parquet").await?;
-            let b = write.stage("table/b.parquet").await?;
-            let input = TestInput::new(vec![vec![a.clone()], vec![b.clone()]], End::Ends);
-            let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_exec(&input, true)?);
-            let messages = Arc::new(TaskCommitMessages::default());
-            let context =
-                task_context_with_extension(write.context()?.as_ref(), Arc::clone(&messages));
+            let input = TestInput::with_retried(vec![vec![a]], retried, End::Ends);
             write.store.clear_requests();
-            let job_commit = job_commit(&plan, &context)?
-                .ok_or_else(|| internal_datafusion_err!("missing commit"))?;
-            assert_eq!(
-                count(plan.execute(0, Arc::clone(&context))?).await?,
-                vec![20]
-            );
-            assert_eq!(write.requests(), Vec::<String>::new(), "{mode:?}");
-            assert_eq!(write.store.objects().await?, write.staged_objects(2));
-            assert_eq!(write.store.open_uploads().len(), write.staged_uploads(2));
-            // The messages of the input are the messages of the job.
-            let messages: Vec<_> = messages.end();
-            assert_eq!(messages, vec![commit_message(&[a])?, commit_message(&[b])?]);
-            job_commit.commit(messages).await?;
-            assert_eq!(
-                write.store.objects().await?,
-                vec!["table/_SUCCESS", "table/a.parquet", "table/b.parquet"]
-            );
+            let output = commit_exec(&input, false)?.execute(0, write.context()?)?;
+            assert_eq!(count(output).await?, vec![10]);
+            if retried {
+                assert_eq!(write.store.count("LIST"), 1);
+                assert_eq!(
+                    write.store.objects().await?,
+                    vec!["table/_SUCCESS", "table/a.parquet"]
+                );
+            } else {
+                assert_eq!(write.store.count("LIST"), 0);
+                assert_eq!(
+                    write.store.objects().await?,
+                    vec!["table/_SUCCESS", "table/_staged-*", "table/a.parquet"]
+                );
+            }
         }
-        Ok(())
-    }
-
-    /// In a job, the output of a writer task that has failed can end without
-    /// an error. The commit operator produces no output without failing, so
-    /// the error of the writer task stays the cause of a failed job.
-    #[tokio::test]
-    async fn test_commit_plan_of_a_job_produces_no_output_without_the_output_of_a_writer_task()
-    -> Result<()> {
-        let write = TestWrite::new(Mode::Rename);
-        let a = write.stage("table/a.parquet").await?;
-        for tasks in [vec![vec![a]], vec![]] {
-            let input = TestInput::new(tasks, End::EndsEarly);
-            let messages = Arc::new(TaskCommitMessages::default());
-            let context = task_context_with_extension(write.context()?.as_ref(), messages);
-            let counts = count(commit_exec(&input, false)?.execute(0, context)?).await?;
-            assert!(counts.is_empty());
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_job_commit_of_a_plan() -> Result<()> {
-        let write = TestWrite::new(Mode::Rename);
-        let context = write.context()?;
-        // A plan without a write has no commit.
-        let input: Arc<dyn ExecutionPlan> = TestInput::new(vec![], End::Ends);
-        assert!(job_commit(&input, &context)?.is_none());
-        let plan = |input: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
-            Ok(Arc::new(FileWriteCommitExec::new(
-                input,
-                ObjectStoreUrl::parse("memory://")?,
-                Path::from("table"),
-                WRITE_ID,
-            )))
-        };
-        let one = plan(input)?;
-        assert!(job_commit(&one, &context)?.is_some());
-        // A job has one commit, so a plan with two writes is not accepted.
-        let two = plan(one)?;
-        let result = job_commit(&two, &context);
-        assert!(
-            matches!(&result, Err(e) if e.to_string().contains("more than one write")),
-            "{result:?}"
-        );
         Ok(())
     }
 }
