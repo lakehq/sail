@@ -36,12 +36,17 @@ use url::Url;
 
 use super::sample::SAMPLE_ROUNDING_EPSILON;
 use crate::error::{PlanError, PlanResult};
-use crate::function::{get_built_in_table_function, is_built_in_generator_function};
+use crate::function::{
+    TABLE_CHANGES, TABLE_CHANGES_BY_PATH, get_built_in_table_function,
+    is_built_in_generator_function,
+};
 use crate::resolver::PlanResolver;
 use crate::resolver::function::PythonUdtf;
 use crate::resolver::state::{
     CatalogTableLookup, CatalogTableLookupKey, PlanResolverState, TableSourceKey,
 };
+
+mod delta_cdf;
 
 impl PlanResolver<'_> {
     // Box the read future so every level of a nested query can poll the resolver
@@ -260,8 +265,13 @@ impl PlanResolver<'_> {
                 TableKind::Table { format, .. } if format.eq_ignore_ascii_case(required_format)
             )
         {
+            let article = if required_format.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
             return Err(PlanError::invalid(format!(
-                "{} is not an {required_format} table",
+                "{} is not {article} {required_format} table",
                 reference.join(".")
             )));
         }
@@ -666,6 +676,17 @@ impl PlanResolver<'_> {
                         "user-defined function is not a table function: {function_name}"
                     )))
                 }
+            } else if matches!(
+                canonical_function_name.as_str(),
+                TABLE_CHANGES | TABLE_CHANGES_BY_PATH
+            ) {
+                if !named_arguments.is_empty() {
+                    return Err(PlanError::invalid(format!(
+                        "{function_name} requires positional arguments"
+                    )));
+                }
+                self.resolve_delta_cdf(&canonical_function_name, arguments, state)
+                    .await
             } else {
                 let schema = Arc::new(DFSchema::empty());
                 let arguments = self.resolve_expressions(arguments, &schema, state).await?;
