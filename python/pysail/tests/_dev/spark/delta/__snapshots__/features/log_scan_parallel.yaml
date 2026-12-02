@@ -20,7 +20,7 @@ data:
                               HashJoinExec: mode=CollectLeft, join_type=Full, on=[(id@0, __sail_src_id@0)]
                                 ProjectionExec: expr=[id@0 as id, value@1 as value, __sail_file_path@2 as __sail_file_path, __sail_merge_target_row_id@3 as __sail_merge_target_row_id, true as __sail_merge_target_row_present]
                                   MonotonicIdExec: col=__sail_merge_target_row_id
-                                    DataSourceExec: file_groups={1 group: [[<tmp>/logscan_parallel/part-<id>.snappy.parquet]]}, projection=[id, value, __sail_file_path], output_partitioning=UnknownPartitioning(1), file_type=parquet
+                                    DataSourceExec: file_groups={1 group: [[<tmp>/logscan_parallel/part-<id>.snappy.parquet]]}, projection=[id, value, __sail_file_path], file_type=parquet
                                 ProjectionExec: expr=[column1@0 as __sail_src_id, column2@1 as __sail_src_value, true as __sail_merge_source_row_present]
                                   DataSourceExec: partitions=1, partition_sizes=[1]
                 FilterExec: __sail_file_path@2 IS NULL, projection=[id@0, value@1, __sail_operation_type@3, __sail_merge_source_metric@4]
@@ -38,7 +38,7 @@ data:
                                 HashJoinExec: mode=CollectLeft, join_type=Full, on=[(id@0, __sail_src_id@0)]
                                   ProjectionExec: expr=[id@0 as id, value@1 as value, __sail_file_path@2 as __sail_file_path, __sail_merge_target_row_id@3 as __sail_merge_target_row_id, true as __sail_merge_target_row_present]
                                     MonotonicIdExec: col=__sail_merge_target_row_id
-                                      DataSourceExec: file_groups={1 group: [[<tmp>/logscan_parallel/part-<id>.snappy.parquet]]}, projection=[id, value, __sail_file_path], output_partitioning=UnknownPartitioning(1), file_type=parquet
+                                      DataSourceExec: file_groups={1 group: [[<tmp>/logscan_parallel/part-<id>.snappy.parquet]]}, projection=[id, value, __sail_file_path], file_type=parquet
                                   ProjectionExec: expr=[column1@0 as __sail_src_id, column2@1 as __sail_src_value, true as __sail_merge_source_row_present]
                                     DataSourceExec: partitions=1, partition_sizes=[1]
                 UnionExec
@@ -52,7 +52,7 @@ data:
                                 HashJoinExec: mode=CollectLeft, join_type=Full, on=[(id@0, __sail_src_id@0)]
                                   ProjectionExec: expr=[id@0 as id, value@1 as value, __sail_file_path@2 as __sail_file_path, __sail_merge_target_row_id@3 as __sail_merge_target_row_id, true as __sail_merge_target_row_present]
                                     MonotonicIdExec: col=__sail_merge_target_row_id
-                                      DataSourceExec: file_groups={1 group: [[<tmp>/logscan_parallel/part-<id>.snappy.parquet]]}, projection=[id, value, __sail_file_path], output_partitioning=UnknownPartitioning(1), file_type=parquet
+                                      DataSourceExec: file_groups={1 group: [[<tmp>/logscan_parallel/part-<id>.snappy.parquet]]}, projection=[id, value, __sail_file_path], file_type=parquet
                                   ProjectionExec: expr=[column1@0 as __sail_src_id, column2@1 as __sail_src_value, true as __sail_merge_source_row_present]
                                     DataSourceExec: partitions=1, partition_sizes=[1]
                   ProjectionExec: expr=[NULL as id, NULL as value, NULL as __sail_file_path, 9 as __sail_operation_type, CAST(2 AS Int64;N) as __sail_merge_source_metric]
@@ -72,7 +72,7 @@ data:
                                   HashJoinExec: mode=CollectLeft, join_type=Full, on=[(id@0, __sail_src_id@0)]
                                     ProjectionExec: expr=[id@0 as id, value@1 as value, __sail_file_path@2 as __sail_file_path, __sail_merge_target_row_id@3 as __sail_merge_target_row_id, true as __sail_merge_target_row_present]
                                       MonotonicIdExec: col=__sail_merge_target_row_id
-                                        DataSourceExec: file_groups={1 group: [[<tmp>/logscan_parallel/part-<id>.snappy.parquet]]}, projection=[id, value, __sail_file_path], output_partitioning=UnknownPartitioning(1), file_type=parquet
+                                        DataSourceExec: file_groups={1 group: [[<tmp>/logscan_parallel/part-<id>.snappy.parquet]]}, projection=[id, value, __sail_file_path], file_type=parquet
                                     ProjectionExec: expr=[column1@0 as __sail_src_id, column2@1 as __sail_src_value, true as __sail_merge_source_row_present]
                                       DataSourceExec: partitions=1, partition_sizes=[1]
                   DeltaLogReplayExec(table_path=file://<tmp>/logscan_parallel/, version=3, mode=sort)

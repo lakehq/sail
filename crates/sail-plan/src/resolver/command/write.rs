@@ -853,25 +853,35 @@ impl PlanResolver<'_> {
         let manager = self.ctx.extension::<CatalogManager>()?;
         // The table shares the catalog lookup of the reads in the query, so that the query
         // writes to the table metadata that it reads.
-        let (status, resolved) =
-            match Self::lookup_catalog_table(&manager, &catalog_table, state).await {
-                Ok(x) => x,
-                Err(CatalogError::NotFound(_, _)) => return Ok(None),
-                Err(e) => return Err(e.into()),
-            };
-        match status.kind {
+        let lookup = match Self::lookup_catalog_table(&manager, &catalog_table, state).await {
+            Ok(x) => x,
+            Err(CatalogError::NotFound(_, _)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let (status, resolved) = lookup.as_ref();
+        match &status.kind {
             TableKind::Table {
-                mut columns,
+                columns,
                 comment: _,
                 constraints: _,
                 location,
                 format,
-                mut partition_by,
+                partition_by,
                 sort_by,
                 bucket_by,
-                mut properties,
+                properties,
                 is_external: _,
             } => {
+                let mut columns = columns.clone();
+                let location = location.clone();
+                let format = format.clone();
+                let mut partition_by = partition_by.clone();
+                let sort_by = sort_by.clone();
+                let bucket_by = bucket_by.clone();
+                let mut properties = properties.clone();
+                let resolved = resolved.as_ref().ok_or_else(|| {
+                    PlanError::internal("catalog table without lakehouse resolution")
+                })?;
                 let lakehouse_table = self
                     .begin_resolved_table_access(&catalog_table, resolved, LakehouseOperation::Read)
                     .await?;

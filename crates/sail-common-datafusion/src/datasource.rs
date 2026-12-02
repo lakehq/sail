@@ -2,6 +2,7 @@
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -253,48 +254,49 @@ pub struct SourceInfo {
     pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
 }
 
-/// The key of the snapshot of a lake table: the type of the snapshot, which is the format of
-/// the table, the location of the table, and a flag that each format uses for its own second
-/// kind of snapshot: for Delta Lake, whether the snapshot was read with the commits that the
-/// catalog ratified, and for Iceberg, whether the read names a metadata file.
-type LakeSnapshotKey = (TypeId, String, bool);
-
-/// The snapshots of the lake tables that the reads of one statement read, so that all the
-/// reads of a table in the statement read one snapshot of it, whether they read it by name
-/// or by path and whatever their read options are.
+/// Per-statement table snapshot pins, keyed by format-specific key and snapshot types,
+/// so that all reads (and self-reading writes) of a table in one statement share one snapshot.
 #[derive(Debug, Default)]
 pub struct LakeSnapshotPins {
-    snapshots: Mutex<HashMap<LakeSnapshotKey, Arc<dyn Any + Send + Sync>>>,
+    snapshots: Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
 }
 
 impl LakeSnapshotPins {
-    /// Returns the snapshot of the type that the reads of the table read.
-    pub fn get<T: Any + Send + Sync>(
-        &self,
-        location: &str,
-        catalog_managed: bool,
-    ) -> Result<Option<Arc<T>>> {
+    /// Returns the pinned snapshot for `key`, if one was recorded in this statement.
+    pub fn get<K, V>(&self, key: &K) -> Result<Option<Arc<V>>>
+    where
+        K: Eq + Hash + Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
         let snapshots = self
             .snapshots
             .lock()
             .map_err(|_| plan_datafusion_err!("lake snapshot pins poisoned"))?;
-        let key = (TypeId::of::<T>(), location.to_string(), catalog_managed);
-        Ok(snapshots
-            .get(&key)
-            .and_then(|snapshot| Arc::clone(snapshot).downcast::<T>().ok()))
+        let Some(map) = snapshots.get(&TypeId::of::<(K, V)>()) else {
+            return Ok(None);
+        };
+        let Some(map) = map.downcast_ref::<HashMap<K, Arc<V>>>() else {
+            return Ok(None);
+        };
+        Ok(map.get(key).cloned())
     }
 
-    /// Records the snapshot that the reads of the table read.
-    pub fn insert<T: Any + Send + Sync>(
-        &self,
-        location: String,
-        catalog_managed: bool,
-        snapshot: Arc<T>,
-    ) -> Result<()> {
-        self.snapshots
+    /// Records the pinned snapshot for `key` in this statement.
+    pub fn insert<K, V>(&self, key: K, snapshot: Arc<V>) -> Result<()>
+    where
+        K: Eq + Hash + Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
+        let mut snapshots = self
+            .snapshots
             .lock()
-            .map_err(|_| plan_datafusion_err!("lake snapshot pins poisoned"))?
-            .insert((TypeId::of::<T>(), location, catalog_managed), snapshot);
+            .map_err(|_| plan_datafusion_err!("lake snapshot pins poisoned"))?;
+        let map = snapshots
+            .entry(TypeId::of::<(K, V)>())
+            .or_insert_with(|| Box::new(HashMap::<K, Arc<V>>::new()));
+        if let Some(map) = map.downcast_mut::<HashMap<K, Arc<V>>>() {
+            map.insert(key, snapshot);
+        }
         Ok(())
     }
 }
@@ -591,31 +593,6 @@ impl DataSourceRegistry {
         }
     }
 
-    /// Returns a registry of the data sources that are registered now, which later
-    /// registrations do not change.
-    pub fn snapshot(&self) -> Result<Self> {
-        let sources = self
-            .sources
-            .read()
-            .map_err(|_| plan_datafusion_err!("data source registry poisoned"))?;
-        Ok(Self {
-            sources: RwLock::new(sources.clone()),
-        })
-    }
-
-    /// Whether the two registries have the same data sources under the same names.
-    pub fn has_same_sources(&self, other: &Self) -> Result<bool> {
-        let error = || plan_datafusion_err!("data source registry poisoned");
-        let sources = self.sources.read().map_err(|_| error())?;
-        let others = other.sources.read().map_err(|_| error())?;
-        Ok(sources.len() == others.len()
-            && sources.iter().all(|(name, source)| {
-                others
-                    .get(name)
-                    .is_some_and(|other| Arc::ptr_eq(source, other))
-            }))
-    }
-
     pub fn register_data_source(&self, source: Arc<dyn DataSource>) -> Result<()> {
         let mut sources = self
             .sources
@@ -863,26 +840,34 @@ mod tests {
     impl LakeSource for TestLakeSource {}
 
     #[test]
-    fn lake_snapshot_pins_keep_a_snapshot_for_each_table_and_commit_kind() -> Result<()> {
+    fn lake_snapshot_pins_separate_keys_and_value_types() -> Result<()> {
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct TestKey(&'static str, bool);
+
         let pins = LakeSnapshotPins::default();
         let location = "memory:///d/";
-        let version = |pinned: Option<Arc<i64>>| pinned.map(|x| *x);
-        pins.insert(location.to_string(), false, Arc::new(1_i64))?;
-        // A snapshot of the same location with the commits that the catalog ratified is
-        // another snapshot.
-        pins.insert(location.to_string(), true, Arc::new(2_i64))?;
-        // A snapshot of another format of the same location is another snapshot as well.
-        pins.insert(location.to_string(), false, Arc::new("other".to_string()))?;
-        assert_eq!(version(pins.get(location, false)?), Some(1));
-        assert_eq!(version(pins.get(location, true)?), Some(2));
+        pins.insert(TestKey(location, false), Arc::new(1_i64))?;
+        pins.insert(TestKey(location, true), Arc::new(2_i64))?;
+        pins.insert(TestKey(location, false), Arc::new("other".to_string()))?;
         assert_eq!(
-            pins.get::<String>(location, false)?
+            pins.get::<_, i64>(&TestKey(location, false))?.as_deref(),
+            Some(&1)
+        );
+        assert_eq!(
+            pins.get::<_, i64>(&TestKey(location, true))?.as_deref(),
+            Some(&2)
+        );
+        assert_eq!(
+            pins.get::<_, String>(&TestKey(location, false))?
                 .as_deref()
                 .map(String::as_str),
             Some("other")
         );
-        assert!(pins.get::<String>(location, true)?.is_none());
-        assert!(pins.get::<i64>("memory:///e/", false)?.is_none());
+        assert!(pins.get::<_, String>(&TestKey(location, true))?.is_none());
+        assert!(
+            pins.get::<_, i64>(&TestKey("memory:///e/", false))?
+                .is_none()
+        );
         Ok(())
     }
 

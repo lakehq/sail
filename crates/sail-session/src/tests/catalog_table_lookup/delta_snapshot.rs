@@ -392,3 +392,84 @@ async fn test_delta_row_level_target_and_source_read_one_version() -> TestResult
     }
     Ok(())
 }
+
+/// Commit v0 with zero data files (empty Delta table).
+fn empty_v0_commit(id: &str) -> (Path, String) {
+    let path = Path::from(format!("d/_delta_log/{:020}.json", 0));
+    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
+    let contents = format!(
+        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
+{{"metaData":{{"id":"{id}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true"}}}}}}
+"#
+    );
+    (path, contents)
+}
+
+#[tokio::test]
+async fn test_delta_self_reading_overwrite_empty_v0_bases_write_on_pinned_v0() -> TestResult {
+    let fixture = Fixture::try_new(&[]).await?;
+    let store = Arc::new(InMemory::new());
+    fixture.session.runtime_env().register_object_store(
+        ObjectStoreUrl::parse("memory:///")?.as_ref(),
+        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+    );
+    fixture
+        .session
+        .extension::<DataSourceRegistry>()?
+        .register_data_source(Arc::new(DeltaLakeSource))?;
+    put(&store, empty_v0_commit("empty-first")).await?;
+    let mut options = create_table_options(&["k", "v"]);
+    options.format = "delta".to_string();
+    options.location = Some(LOCATION.to_string());
+    fixture
+        .session
+        .extension::<CatalogManager>()?
+        .create_table(&["d"], options)
+        .await?;
+
+    // Commit v1 when `t` is touched after reading empty v0 of `d`.
+    fixture.commit_on_request("t", &store, vec![commit(1, "empty-first")])?;
+    let sql = "INSERT OVERWRITE d SELECT k, v FROM d UNION ALL SELECT k, v FROM t";
+    let ast = parse_one_statement(sql)?;
+    let spec_plan = from_ast_statement(ast)?;
+    let logical = fixture.resolver().resolve_named_plan(spec_plan).await?.plan;
+    let physical = fixture
+        .session
+        .state()
+        .create_physical_plan(&logical)
+        .await?;
+    // Verify the physical DeltaCommitExec pins the empty v0 read snapshot as its write base
+    // rather than picking up the concurrent v1 commit.
+    let mut base_version = None;
+    physical.apply(|plan| {
+        if let Some(commit) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<sail_delta_lake::physical_plan::DeltaCommitExec>()
+        {
+            base_version = commit
+                .commit_context()
+                .base_snapshot
+                .as_ref()
+                .map(|s| s.version);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(base_version, Some(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delta_cdf_shares_catalog_lookup_and_does_not_hijack_snapshot_pin() -> TestResult {
+    let (fixture, store) = Fixture::try_new_with_delta_table().await?;
+    put(&store, commit(1, "first")).await?;
+    fixture.commit_on_request("t", &store, vec![commit(2, "first")])?;
+    let sql = "SELECT d.k, c._change_type FROM d JOIN t ON d.k = t.k JOIN table_changes('default.d', 0) c ON d.k = c.k";
+    let resolution = fixture.resolve(sql).await?;
+    assert_eq!(resolution.error, None, "{sql}");
+    let d_requests = resolution
+        .requests
+        .iter()
+        .filter(|r| r.as_str() == "table d")
+        .count();
+    assert_eq!(d_requests, 1, "requests: {:?}", resolution.requests);
+    Ok(())
+}

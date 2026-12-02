@@ -1285,20 +1285,23 @@ pub(crate) async fn load_iceberg_read_table(
     // the object store of the table.
     let pins = info.snapshot_pins.take();
     let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
-    let location = match &read.metadata_location {
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum IcebergPinKey {
+        TableRoot(Url),
+        MetadataFile(String),
+    }
+
+    let pin_key = match &read.metadata_location {
         Some(location) => {
-            let mut file = read.table_url.clone();
-            file.set_path(&format!(
-                "/{}",
-                metadata_location_to_object_path_string(location)?
-            ));
-            file.to_string()
+            IcebergPinKey::MetadataFile(match crate::utils::parse_absolute_url(location) {
+                Some(url) => url.to_string(),
+                None => table_metadata_location(&read.table_url, location)?,
+            })
         }
-        None => read.table_url.to_string(),
+        None => IcebergPinKey::TableRoot(read.table_url.clone()),
     };
-    let names_metadata_file = read.metadata_location.is_some();
     if let Some(pins) = &pins
-        && let Some(table) = pins.get::<Table>(&location, names_metadata_file)?
+        && let Some(table) = pins.get::<IcebergPinKey, Table>(&pin_key)?
     {
         return Ok((table, read.options));
     }
@@ -1311,7 +1314,7 @@ pub(crate) async fn load_iceberg_read_table(
         .await?,
     );
     if let Some(pins) = &pins {
-        pins.insert(location, names_metadata_file, Arc::clone(&table))?;
+        pins.insert(pin_key, Arc::clone(&table))?;
     }
     Ok((table, read.options))
 }

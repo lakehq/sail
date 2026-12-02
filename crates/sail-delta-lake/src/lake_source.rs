@@ -68,7 +68,7 @@ use crate::spec::{
     canonicalize_and_validate_table_properties, route_table_property_key,
 };
 use crate::table::{
-    DeltaSnapshot, DeltaTable, catalog_managed_commit_context,
+    DeltaPinKey, DeltaSnapshot, DeltaTable, catalog_managed_commit_context,
     create_delta_table_with_object_store, create_logstore_with_object_store,
     infer_delta_logical_metadata, infer_delta_logical_schema,
     load_catalog_managed_commits_for_snapshot, load_pinned_version,
@@ -219,17 +219,30 @@ fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstr
 
 #[async_trait]
 impl LakeSource for DeltaLakeSource {
-    fn reports_table_columns_for_versions(&self) -> bool {
-        true
-    }
-
     fn selects_table_version(&self, options: &[(String, String)]) -> bool {
-        options.iter().any(|(key, _)| {
-            matches!(
+        let mut read_change_feed = false;
+        let mut bounded_cdf = false;
+        for (key, value) in options {
+            if matches!(
                 key.to_ascii_lowercase().as_str(),
                 "versionasof" | "version_as_of" | "timestampasof" | "timestamp_as_of"
-            )
-        })
+            ) {
+                return true;
+            }
+            if matches!(
+                key.to_ascii_lowercase().as_str(),
+                "readchangefeed" | "read_change_feed"
+            ) {
+                read_change_feed = value.eq_ignore_ascii_case("true");
+            }
+            if matches!(
+                key.to_ascii_lowercase().as_str(),
+                "endingversion" | "ending_version" | "endingtimestamp" | "ending_timestamp"
+            ) {
+                bounded_cdf = true;
+            }
+        }
+        read_change_feed && bounded_cdf
     }
 
     async fn prepare_shallow_clone(
@@ -884,10 +897,12 @@ pub(crate) async fn plan_delta_write(
     // A write that reads its own table writes on the snapshot that the statement read, as one
     // Delta transaction does, so that it removes the files that it read and commits on the
     // version that it read. Reads that travel in time do not record their snapshots.
+    let pin_key = DeltaPinKey {
+        table_url: table_url.clone(),
+        catalog_managed: lakehouse_planning_context.is_some(),
+    };
     let pinned = snapshot_pins
-        .map(|pins| {
-            pins.get::<DeltaSnapshot>(table_url.as_str(), lakehouse_planning_context.is_some())
-        })
+        .map(|pins| pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key))
         .transpose()?
         .flatten();
     let table = match pinned {

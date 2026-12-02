@@ -813,6 +813,12 @@ where
 
 /// Loads the version of the table that the statement read earlier. A table that was created
 /// again at the location has another ID, and the statement would read two tables.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DeltaPinKey {
+    pub table_url: Url,
+    pub catalog_managed: bool,
+}
+
 pub(crate) async fn load_pinned_version(
     table: &mut DeltaTable,
     pinned: &DeltaSnapshot,
@@ -862,8 +868,12 @@ pub(crate) async fn load_delta_read_state(
             && options.timestamp_as_of.is_none()
             && !options.read_change_feed
     });
+    let pin_key = DeltaPinKey {
+        table_url: table_url.clone(),
+        catalog_managed,
+    };
     let pinned = pins
-        .map(|pins| pins.get::<DeltaSnapshot>(table_url.as_str(), catalog_managed))
+        .map(|pins| pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key))
         .transpose()?
         .flatten();
     let snapshot = match pinned {
@@ -898,11 +908,7 @@ pub(crate) async fn load_delta_read_state(
             }
             let snapshot = Arc::clone(deltalake_table.snapshot()?);
             if let Some(pins) = pins {
-                pins.insert(
-                    table_url.to_string(),
-                    catalog_managed,
-                    Arc::clone(&snapshot),
-                )?;
+                pins.insert(pin_key, Arc::clone(&snapshot))?;
             }
             snapshot
         }

@@ -362,17 +362,6 @@ mod tests {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect())
             }
-
-            fn snapshot(
-                &self,
-            ) -> datafusion_common::Result<std::sync::Arc<dyn SessionConfigProvider>> {
-                let map = self
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                Ok(std::sync::Arc::new(Self(Mutex::new(map))))
-            }
         }
 
         let provider = Arc::new(MapProvider::default());

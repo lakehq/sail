@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use datafusion_expr::{LogicalPlan, ScalarUDF};
-use sail_common_datafusion::catalog::TemporaryViewDefinition;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -20,11 +19,8 @@ struct CatalogObjectTrackerState {
     next_function_id: u64,
     next_logical_plan_id: u64,
     functions: HashMap<u64, ScalarUDF>,
-    logical_plans: HashMap<u64, TrackedLogicalPlan>,
+    logical_plans: HashMap<u64, Arc<LogicalPlan>>,
 }
-
-/// The plan of a temporary view, with the definition of a view that reads tables.
-pub type TrackedLogicalPlan = (Arc<LogicalPlan>, Option<Arc<TemporaryViewDefinition>>);
 
 /// Tracks in-memory objects (UDFs and logical plans) that cannot be serialized directly,
 /// assigning each a unique ID. The ID can then be stored in [`super::super::command::CatalogCommand`]
@@ -61,7 +57,7 @@ impl CatalogObjectTracker {
 
     pub fn track_logical_plan(
         &self,
-        plan: TrackedLogicalPlan,
+        plan: Arc<LogicalPlan>,
     ) -> CatalogResult<CatalogLogicalPlanId> {
         let mut state = self.state()?;
         let id = state.next_logical_plan_id;
@@ -73,7 +69,7 @@ impl CatalogObjectTracker {
     pub fn get_tracked_logical_plan(
         &self,
         id: CatalogLogicalPlanId,
-    ) -> CatalogResult<TrackedLogicalPlan> {
+    ) -> CatalogResult<Arc<LogicalPlan>> {
         let state = self.state()?;
         state
             .logical_plans

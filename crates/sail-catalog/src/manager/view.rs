@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
-use sail_common_datafusion::catalog::{TableKind, TableStatus, TemporaryViewDefinition};
+use sail_common_datafusion::catalog::{TableKind, TableStatus};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::manager::CatalogManager;
@@ -31,7 +29,6 @@ impl CatalogManager {
                     comment: view.comment().clone(),
                     properties: view.properties().to_vec(),
                     source: view.source().clone(),
-                    definition: view.definition().clone(),
                 },
             })
             .collect();
@@ -56,7 +53,6 @@ impl CatalogManager {
                     comment: view.comment().clone(),
                     properties: view.properties().to_vec(),
                     source: view.source().clone(),
-                    definition: view.definition().clone(),
                 },
             })
             .collect();
@@ -157,19 +153,16 @@ impl CatalogManager {
         &self,
         view: &str,
         options: CreateTemporaryViewOptions,
-        definition: Option<Arc<TemporaryViewDefinition>>,
     ) -> CatalogResult<()> {
-        GLOBAL_TEMPORARY_VIEW_MANAGER.create_view(view.to_string(), options, definition)
+        GLOBAL_TEMPORARY_VIEW_MANAGER.create_view(view.to_string(), options)
     }
 
     pub async fn create_temporary_view(
         &self,
         view: &str,
         options: CreateTemporaryViewOptions,
-        definition: Option<Arc<TemporaryViewDefinition>>,
     ) -> CatalogResult<()> {
-        self.temporary_views
-            .create_view(view.to_string(), options, definition)
+        self.temporary_views.create_view(view.to_string(), options)
     }
 
     pub async fn get_global_temporary_view(&self, name: &str) -> CatalogResult<TableStatus> {
@@ -185,7 +178,6 @@ impl CatalogManager {
                 comment: view.comment().clone(),
                 properties: view.properties().to_vec(),
                 source: view.source().clone(),
-                definition: view.definition().clone(),
             },
         })
     }
@@ -202,7 +194,6 @@ impl CatalogManager {
                 comment: view.comment().clone(),
                 properties: view.properties().to_vec(),
                 source: view.source().clone(),
-                definition: view.definition().clone(),
             },
         })
     }

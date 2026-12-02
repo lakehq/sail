@@ -105,9 +105,10 @@ impl PlanResolver<'_> {
         let table_name: Vec<String> = table.clone().into();
         // The target shares the catalog lookup of its scan and of the other reads in the
         // statement, so that the operation is planned on the table metadata that it reads.
-        let (status, resolved) =
+        let lookup =
             Self::lookup_catalog_table_or_view(&catalog_manager, &table_name, state).await?;
-        match status.kind {
+        let (status, resolved) = lookup.as_ref();
+        match &status.kind {
             TableKind::Table {
                 location,
                 format,
@@ -116,10 +117,10 @@ impl PlanResolver<'_> {
                 ..
             } => {
                 let normalized_format = format.to_ascii_lowercase();
-                let location = location.ok_or_else(|| {
+                let location = location.clone().ok_or_else(|| {
                     PlanError::invalid(format!("table does not have a location: {table:?}"))
                 })?;
-                let resolved = resolved.ok_or_else(|| {
+                let resolved = resolved.as_ref().ok_or_else(|| {
                     PlanError::internal("catalog table without lakehouse resolution")
                 })?;
                 let lakehouse_table = self
@@ -129,8 +130,13 @@ impl PlanResolver<'_> {
                     table_name,
                     format: normalized_format,
                     location,
-                    partition_by: partition_by.into_iter().map(|field| field.column).collect(),
-                    options: vec![OptionLayer::TablePropertyList { items: properties }],
+                    partition_by: partition_by
+                        .iter()
+                        .map(|field| field.column.clone())
+                        .collect(),
+                    options: vec![OptionLayer::TablePropertyList {
+                        items: properties.clone(),
+                    }],
                     lakehouse_table: Some(lakehouse_table),
                 })
             }

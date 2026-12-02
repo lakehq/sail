@@ -37,28 +37,32 @@ impl PlanResolver<'_> {
         let reference: Vec<String> = table.clone().into();
         let lookup = Self::lookup_catalog_table_or_view(&manager, &reference, state).await;
         let transactional = match lookup {
-            Ok((status, _)) => match status.kind {
-                TableKind::Table { format, .. } => {
-                    // A namespace named delta/iceberg is not a format path. Preserve
-                    // the catalog resolution for both target metadata and its read plan.
-                    let name = status
-                        .catalog
-                        .into_iter()
-                        .chain(status.database)
-                        .chain(std::iter::once(status.name))
-                        .collect::<Vec<_>>();
-                    table = spec::ObjectName::from(name);
-                    registry
-                        .get_lake_source(&format.to_ascii_lowercase())
-                        .is_ok()
+            Ok(lookup) => {
+                let status = &lookup.0;
+                match &status.kind {
+                    TableKind::Table { format, .. } => {
+                        // A namespace named delta/iceberg is not a format path. Preserve
+                        // the catalog resolution for both target metadata and its read plan.
+                        let name = status
+                            .catalog
+                            .clone()
+                            .into_iter()
+                            .chain(status.database.clone())
+                            .chain(std::iter::once(status.name.clone()))
+                            .collect::<Vec<_>>();
+                        table = spec::ObjectName::from(name);
+                        registry
+                            .get_lake_source(&format.to_ascii_lowercase())
+                            .is_ok()
+                    }
+                    _ => {
+                        return Err(PlanError::unsupported(format!(
+                            "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'TRUNCATE TABLE' expects a table but `{}` is a view.",
+                            status.name
+                        )));
+                    }
                 }
-                _ => {
-                    return Err(PlanError::unsupported(format!(
-                        "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'TRUNCATE TABLE' expects a table but `{}` is a view.",
-                        status.name
-                    )));
-                }
-            },
+            }
             Err(CatalogError::NotFound(_, _)) if path_format.is_some() => true,
             Err(error) => return Err(error.into()),
         };

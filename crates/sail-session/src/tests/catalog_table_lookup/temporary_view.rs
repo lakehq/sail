@@ -276,10 +276,10 @@ async fn stored_temporary_view_plan_holds_no_table_source() -> TestResult {
         let fixture = Fixture::try_new_with(TableNames::Exact, share_ctes, &setup).await?;
         // The volatile CTE of the view `c` is one definition when the session shares CTEs.
         let c = if share_ctes { 1 } else { 2 };
-        for (view, scans) in [("a", 1), ("b", 2), ("c", c), ("d", 4), ("e", 1), ("f", 2)] {
+        for (view, scans) in [("a", 1), ("b", 2), ("c", c), ("d", 4), ("f", 2)] {
             let stored = fixture.stored_view_plan(&[view]).await?;
             assert_eq!(count_scans(&stored)?, (0, scans), "stored plan of {view}");
-            // A stored plan cannot be planned as it is.
+            // A stored plan with ViewTableReference cannot be planned directly without rebinding.
             let planned = fixture
                 .session
                 .state()
@@ -291,6 +291,12 @@ async fn stored_temporary_view_plan_holds_no_table_source() -> TestResult {
             assert_eq!(count_scans(&plan)?, (scans, 0), "read of {view}");
             fixture.execute(&format!("SELECT * FROM {view}")).await?;
         }
+        // Explicit time-travel scans stay pinned as concrete table sources (matching Spark V2Reference).
+        let stored_e = fixture.stored_view_plan(&["e"]).await?;
+        assert_eq!(count_scans(&stored_e)?, (1, 0), "stored plan of e");
+        let plan_e = fixture.plan("SELECT * FROM e").await?;
+        assert_eq!(count_scans(&plan_e)?, (1, 0), "read of e");
+        fixture.execute("SELECT * FROM e").await?;
     }
     Ok(())
 }
@@ -419,27 +425,25 @@ async fn test_temporary_view_keeps_its_read_options_and_time_travel() -> TestRes
         .create_data_frame_view("opt", false, read_table(&["t"], &[("a", "1")]))
         .await?;
     for _ in 0..2 {
-        let snapshot = fixture.next_snapshot();
+        // Explicit time-travel view stays pinned to the version captured at creation (0 catalog loads).
         let sql = "SELECT * FROM old";
-        let sources = fixture.resolve(sql).await?.assert_loads(1, 1, sql);
-        assert_eq!(sources[0].snapshot, snapshot);
-        assert_eq!(sources[0].options.len(), 1);
-        assert_eq!(sources[0].options[0].1, "1");
+        fixture.resolve(sql).await?.assert_loads(0, 0, sql);
+        fixture.execute(sql).await?;
+
+        // Non-time-travel view with read options refreshes on every read and keeps its options.
+        let snapshot = fixture.next_snapshot();
         let sql = "SELECT * FROM opt";
         let sources = fixture.resolve(sql).await?.assert_loads(1, 1, sql);
+        assert_eq!(sources[0].snapshot, snapshot);
         assert_eq!(sources[0].options, owned(&[("a", "1")]));
     }
-    // The view and the table have their own sources over one catalog load.
+    // Live table and live optioned view share one catalog load with separate sources; pinned `old` adds 0.
     let sql = "SELECT * FROM old a JOIN t b ON a.k = b.k JOIN opt c ON a.k = c.k";
-    let mut sources = fixture.resolve(sql).await?.assert_loads(1, 3, sql);
+    let mut sources = fixture.resolve(sql).await?.assert_loads(1, 2, sql);
     sources.sort_by(|a, b| a.options.cmp(&b.options));
     assert_eq!(sources[0].options, vec![]);
     assert_eq!(sources[1].options, owned(&[("a", "1")]));
-    assert_eq!(sources[2].options[0].1, "1");
-    assert!(sources.iter().all(|x| x.snapshot == sources[0].snapshot));
-    // A direct read of the same version shares the source of the view.
-    let sql = "SELECT * FROM old a JOIN t VERSION AS OF 1 b ON a.k = b.k";
-    fixture.resolve(sql).await?.assert_loads(1, 1, sql);
+    assert_eq!(sources[0].snapshot, sources[1].snapshot);
     Ok(())
 }
 
@@ -476,35 +480,34 @@ async fn test_temporary_view_reads_the_columns_that_it_was_created_with() -> Tes
     let sql = "SELECT * FROM wide";
     fixture.resolve(sql).await?.assert_loads(1, 1, sql);
     fixture.execute(sql).await?;
-    // The new column is dropped again. The views that do not read it still read the table.
+    // The new column is dropped again. `cols_sv` (captured when `t` had `(k, v)`) still reads the table.
     fixture
         .replace_table(&["t"], vec![column("k"), column("v")])
         .await?;
-    for sql in ["SELECT * FROM cols_sv", "SELECT * FROM narrow"] {
-        fixture.resolve(sql).await?.assert_loads(1, 1, sql);
-        fixture.execute(sql).await?;
+    fixture
+        .resolve("SELECT * FROM cols_sv")
+        .await?
+        .assert_loads(1, 1, "SELECT * FROM cols_sv");
+    fixture.execute("SELECT * FROM cols_sv").await?;
+    // Views created when `t` had `(w, v, k)` reject the removal of `w` under Spark V2Reference
+    // whole-schema validation (`ALLOW_NEW_TOP_LEVEL_FIELDS`).
+    for view in ["wide", "narrow"] {
+        let resolution = fixture.resolve(&format!("SELECT * FROM {view}")).await?;
+        let error = resolution.error.ok_or("missing error")?;
+        assert!(
+            error.contains("[INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION]"),
+            "{view}: {error}"
+        );
+        assert!(error.contains("w has been removed"), "{view}: {error}");
     }
-    // The view is defined by a SQL query, which no longer resolves, so the view fails with the
-    // error of the column that it no longer has.
-    let resolution = fixture.resolve("SELECT * FROM wide").await?;
-    let error = resolution.error.ok_or("missing error")?;
-    assert!(
-        error.contains(
-            "[INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION] View `wide` plan \
-            references table `sail`.`default`.`t` whose data columns changed since the view \
-            plan was initially captured.\nColumn changes:\n- `w` BIGINT has been removed\n\
-            This indicates the table has evolved and the view based on the plan must be \
-            recreated."
-        ),
-        "{error}"
-    );
     Ok(())
 }
 
 #[tokio::test]
-async fn test_temporary_view_fails_for_a_dropped_column_and_resolves_a_retyped_one() -> TestResult {
+async fn test_temporary_view_rejects_dropped_retyped_and_nullability_changed_columns() -> TestResult
+{
     let changes: Vec<(Vec<CreateTableColumnOptions>, &str)> = vec![
-        (vec![column("k")], "- `v` BIGINT has been removed"),
+        (vec![column("k")], "v has been removed"),
         (
             vec![
                 column("k"),
@@ -513,36 +516,25 @@ async fn test_temporary_view_fails_for_a_dropped_column_and_resolves_a_retyped_o
                     ..column("v")
                 },
             ],
-            "- `v` type has changed from BIGINT to STRING",
+            "v type has changed",
         ),
     ];
-    for (index, (columns, change)) in changes.into_iter().enumerate() {
+    for (index, (columns, expected)) in changes.into_iter().enumerate() {
         let fixture = Fixture::try_new(&[]).await?;
         let views = create_views(&fixture, &format!("change{index}")).await?;
         fixture.replace_table(&["t"], columns).await?;
         for view in &views {
             let resolution = fixture.resolve(&format!("SELECT * FROM {view}")).await?;
             assert_eq!(resolution.loads, 1, "{view}");
-            // The view resolves its query again, with the one load of the table, and fails
-            // only if the query no longer has its columns.
-            if index != 0 {
-                assert_eq!(resolution.error, None, "{view}");
-                continue;
-            }
             let error = resolution.error.ok_or("missing error")?;
             assert!(
                 error.contains("[INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION]"),
-                "{error}"
+                "{view}: {error}"
             );
-            assert!(
-                error.contains("references table `sail`.`default`.`t` whose data columns changed"),
-                "{error}"
-            );
-            assert!(error.contains(change), "{error}");
+            assert!(error.contains(expected), "{view}: {error}");
         }
     }
-    // A column that the views read can have nulls now, or none, and the views resolve their
-    // queries again.
+    // Nullability flips in either direction are rejected under Spark ALLOW_NEW_TOP_LEVEL_FIELDS.
     let not_null = || CreateTableColumnOptions {
         nullable: false,
         ..column("v")
@@ -561,8 +553,17 @@ async fn test_temporary_view_fails_for_a_dropped_column_and_resolves_a_retyped_o
             .await?;
         for view in &views {
             let sql = format!("SELECT * FROM {view}");
-            fixture.resolve(&sql).await?.assert_loads(1, 1, &sql);
-            fixture.execute(&sql).await?;
+            let resolution = fixture.resolve(&sql).await?;
+            assert_eq!(resolution.loads, 1, "{view}");
+            let error = resolution.error.ok_or("missing error")?;
+            assert!(
+                error.contains("[INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION]"),
+                "{view}: {error}"
+            );
+            assert!(
+                error.contains("v nullability has changed"),
+                "{view}: {error}"
+            );
         }
     }
     Ok(())
@@ -676,10 +677,9 @@ async fn temporary_view_of_a_missing_table_is_not_found() -> TestResult {
         assert!(resolution.sources.is_empty(), "{view}");
         let error = resolution.error.ok_or("missing error")?;
         assert!(
-            error.contains(
-                "[TABLE_OR_VIEW_NOT_FOUND] Table or view not found: `sail`.`default`.`t` \
-                (read by the temporary view"
-            ),
+            error.contains("[TABLE_OR_VIEW_NOT_FOUND]")
+                && error.contains("sail.default.t")
+                && error.contains("referenced by temporary view"),
             "{error}"
         );
     }
@@ -689,15 +689,15 @@ async fn temporary_view_of_a_missing_table_is_not_found() -> TestResult {
         let sql = format!("SELECT * FROM {view}");
         fixture.resolve(&sql).await?.assert_loads(1, 1, &sql);
     }
-    // A catalog view takes the name of the table.
+    // A catalog view takes the name of the table: under V2Reference, it is no longer a table.
     fixture.drop_table(&["t"]).await?;
     fixture
         .execute("CREATE VIEW t AS SELECT 1L AS k, 2L AS v")
         .await?;
     for view in &views {
         let resolution = fixture.resolve(&format!("SELECT * FROM {view}")).await?;
-        // The view resolves its query again, which reads the view.
-        assert_eq!(resolution.error, None, "{view}");
+        let error = resolution.error.ok_or("missing error")?;
+        assert!(error.contains("is no longer a table"), "{view}: {error}");
     }
     Ok(())
 }
@@ -804,14 +804,15 @@ async fn test_global_temporary_view_does_not_keep_its_session_alive() -> TestRes
         .execute("CREATE GLOBAL TEMPORARY VIEW keeps_no_session AS SELECT * FROM mine")
         .await?;
     let manager = Arc::downgrade(&creator.session.extension::<CatalogManager>()?);
-    let source = Arc::clone(&creator.source);
+    let catalog = Arc::clone(&creator.catalog);
     drop(creator);
     assert!(manager.upgrade().is_none());
-    // The view still reads the table of the session that created it.
+    // The view still reads the table of the session-local catalog that created it,
+    // using the reading session's data source registry.
     let sql = "SELECT * FROM global_temp.keeps_no_session";
-    take(&source.created)?;
-    reader.resolve(sql).await?.assert_loads(0, 0, sql);
-    assert_eq!(take(&source.created)?.len(), 1, "{sql}");
+    let before = catalog.loads.load(Ordering::SeqCst);
+    reader.resolve(sql).await?.assert_loads(0, 1, sql);
+    assert_eq!(catalog.loads.load(Ordering::SeqCst), before + 1);
     Ok(())
 }
 
@@ -838,26 +839,17 @@ async fn test_global_temporary_view_in_another_session() -> TestResult {
             read_table(&["second", "default", "shared"], &[]),
         )
         .await?;
-    // A table in the catalog of the session that created the view is read in that
-    // catalog, once for each statement, whatever the session of the reader has. Each view
-    // builds the sources of its tables with the session that created it, as that session
-    // was when the view was created, so two views read one table version by two sources.
-    for (sql, count) in [
-        ("SELECT * FROM global_temp.xs_mine", 1),
-        ("SELECT * FROM global_temp.xs_mine_df", 1),
-        (
-            "SELECT * FROM global_temp.xs_mine a JOIN global_temp.xs_mine_df b ON a.k = b.k",
-            2,
-        ),
+    // A table in the session-local catalog of the creator is read in that catalog,
+    // once for each statement, using the reading session's data source registry (sharing
+    // a single TableSource across both views in one statement!).
+    for sql in [
+        "SELECT * FROM global_temp.xs_mine",
+        "SELECT * FROM global_temp.xs_mine_df",
+        "SELECT * FROM global_temp.xs_mine a JOIN global_temp.xs_mine_df b ON a.k = b.k",
     ] {
         let (before, snapshot) = (loads(&creator), loads(&reader));
-        take(&creator.source.created)?;
-        reader.resolve(sql).await?.assert_loads(0, 0, sql);
-        let sources = take(&creator.source.created)?;
-        assert_eq!(sources.len(), count, "{sql}");
-        for source in &sources {
-            assert_eq!(source.snapshot, before.0.to_string(), "{sql}");
-        }
+        let sources = reader.resolve(sql).await?.assert_loads(0, 1, sql);
+        assert_eq!(sources[0].snapshot, before.0.to_string(), "{sql}");
         assert_eq!(loads(&creator), (before.0 + 1, before.1), "{sql}");
         assert_eq!(loads(&reader), snapshot, "{sql}");
         reader.execute(sql).await?;
@@ -869,35 +861,23 @@ async fn test_global_temporary_view_in_another_session() -> TestResult {
         .await?;
     let sql = "SELECT a.v, b.w FROM global_temp.xs_mine a JOIN mine b ON a.k = b.k";
     let before = loads(&creator);
-    take(&creator.source.created)?;
-    reader.resolve(sql).await?.assert_loads(1, 1, sql);
-    assert_eq!(take(&creator.source.created)?.len(), 1, "{sql}");
+    reader.resolve(sql).await?.assert_loads(1, 2, sql);
     assert_eq!(loads(&creator), (before.0 + 1, before.1));
-    // A table in a catalog that is the same in every session is read in the catalog of
-    // the reader, with the other references to the table in the statement, which read the
-    // version of the table that the first read loaded.
-    for (sql, count, direct) in [
-        ("SELECT * FROM global_temp.xs_shared", 1, 0),
-        ("SELECT * FROM global_temp.xs_shared_df", 1, 0),
-        (
-            "SELECT * FROM global_temp.xs_shared a JOIN second.default.shared b ON a.k = b.k \
-                JOIN global_temp.xs_shared_df c ON a.k = c.k",
-            2,
-            1,
-        ),
+    // A table in a shared (non-session-local) catalog is read in the reader's catalog,
+    // sharing one catalog load and one TableSource with direct reads in the same statement.
+    for sql in [
+        "SELECT * FROM global_temp.xs_shared",
+        "SELECT * FROM global_temp.xs_shared_df",
+        "SELECT * FROM global_temp.xs_shared a JOIN second.default.shared b ON a.k = b.k \
+            JOIN global_temp.xs_shared_df c ON a.k = c.k",
     ] {
         let (before, snapshot) = (loads(&creator), loads(&reader));
-        take(&creator.source.created)?;
-        let direct_sources = reader.resolve(sql).await?.assert_loads(0, direct, sql);
-        let sources = take(&creator.source.created)?;
-        assert_eq!(sources.len(), count, "{sql}");
-        for source in sources.iter().chain(&direct_sources) {
-            assert_eq!(source.snapshot, snapshot.1.to_string(), "{sql}");
-        }
+        let sources = reader.resolve(sql).await?.assert_loads(0, 1, sql);
+        assert_eq!(sources[0].snapshot, snapshot.1.to_string(), "{sql}");
         assert_eq!(loads(&reader), (snapshot.0, snapshot.1 + 1), "{sql}");
         assert_eq!(loads(&creator), before, "{sql}");
     }
-    // The session that created the views reads them in its own catalogs.
+    // The session that created the views reads them in its own catalogs (sharing lookup & source!).
     for (sql, expected) in [
         (
             "SELECT * FROM global_temp.xs_mine a JOIN mine b ON a.k = b.k",
@@ -917,13 +897,10 @@ async fn test_global_temporary_view_in_another_session() -> TestResult {
     }
     // The views outlive the session that created them.
     let catalog = Arc::clone(&creator.catalog);
-    let source = Arc::clone(&creator.source);
     drop(creator);
     let before = catalog.loads.load(Ordering::SeqCst);
     let sql = "SELECT * FROM global_temp.xs_mine";
-    take(&source.created)?;
-    reader.resolve(sql).await?.assert_loads(0, 0, sql);
-    assert_eq!(take(&source.created)?.len(), 1, "{sql}");
+    reader.resolve(sql).await?.assert_loads(0, 1, sql);
     assert_eq!(catalog.loads.load(Ordering::SeqCst), before + 1);
     Ok(())
 }
@@ -1004,5 +981,56 @@ async fn test_temporary_view_reads_the_lake_table_path_again() -> TestResult {
             1
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_reg5_delta_cdf_temp_view_format_mismatch_wording() -> TestResult {
+    let fixture = Fixture::try_new(&[]).await?;
+    let store = Arc::new(object_store::memory::InMemory::new());
+    fixture.session.runtime_env().register_object_store(
+        datafusion::execution::object_store::ObjectStoreUrl::parse("memory:///")?.as_ref(),
+        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+    );
+    fixture
+        .session
+        .extension::<DataSourceRegistry>()?
+        .register_data_source(Arc::new(sail_delta_lake::DeltaLakeSource))?;
+    let log_path = object_store::path::Path::from("d_reg5/_delta_log/00000000000000000000.json");
+    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
+    let contents = format!(
+        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
+{{"metaData":{{"id":"reg5","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true"}}}}}}
+"#
+    );
+    object_store::ObjectStoreExt::put(&*store, &log_path, contents.into()).await?;
+    let mut opts = create_table_options(&["k"]);
+    opts.format = "delta".to_string();
+    opts.location = Some("memory:///d_reg5/".to_string());
+    fixture
+        .session
+        .extension::<CatalogManager>()?
+        .create_table(&["d_reg5"], opts)
+        .await?;
+    fixture
+        .execute("CREATE TEMPORARY VIEW v_reg5 AS SELECT k, _change_type FROM table_changes('d_reg5', 0)")
+        .await?;
+    fixture.drop_table(&["d_reg5"]).await?;
+    let mut parquet_opts = create_table_options(&["k"]);
+    parquet_opts.format = "parquet".to_string();
+    parquet_opts.location = Some("memory:///d_reg5_parquet/".to_string());
+    fixture
+        .session
+        .extension::<CatalogManager>()?
+        .create_table(&["d_reg5"], parquet_opts)
+        .await?;
+    let resolution = fixture.resolve("SELECT * FROM v_reg5").await?;
+    let err = resolution
+        .error
+        .ok_or("expected format mismatch error for table_changes temp view")?;
+    assert!(
+        err.contains("is not a delta table") && !err.contains("is not an delta table"),
+        "expected #3152 wording, got: {err}"
+    );
     Ok(())
 }

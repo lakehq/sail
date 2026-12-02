@@ -149,3 +149,109 @@ async fn test_iceberg_relative_metadata_locations_read_the_store_of_their_table(
     assert_eq!(iceberg_columns(&fixture, plan).await?, vec![1, 2]);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_iceberg_explicit_metadata_locations_across_authorities_do_not_collide() -> TestResult
+{
+    // REG-1 (#3150): Two Iceberg reads sharing the same `table_url` with explicit absolute
+    // `metadata_location` on different buckets/authorities must not collide on one pin key
+    // even when their object paths are identical.
+    let (fixture, _) = try_new_with_iceberg_table().await?;
+
+    let store_a = Arc::new(InMemory::new());
+    let store_b = Arc::new(InMemory::new());
+    fixture.session.runtime_env().register_object_store(
+        ObjectStoreUrl::parse("memory://bucket-a")?.as_ref(),
+        Arc::clone(&store_a) as Arc<dyn object_store::ObjectStore>,
+    );
+    fixture.session.runtime_env().register_object_store(
+        ObjectStoreUrl::parse("memory://bucket-b")?.as_ref(),
+        Arc::clone(&store_b) as Arc<dyn object_store::ObjectStore>,
+    );
+
+    let (path, contents_1) = metadata(1);
+    let (_, contents_2) = metadata(2);
+    store_a.put(&path, contents_1.into()).await?;
+    store_b.put(&path, contents_2.into()).await?;
+
+    let plan = union_all(
+        [
+            read_path(
+                "iceberg",
+                LOCATION,
+                &[
+                    ("table_type", "ICEBERG"),
+                    (
+                        "metadata_location",
+                        "memory://bucket-a/i/metadata/v1.metadata.json",
+                    ),
+                ],
+            ),
+            read_path(
+                "iceberg",
+                LOCATION,
+                &[
+                    ("table_type", "ICEBERG"),
+                    (
+                        "metadata_location",
+                        "memory://bucket-b/i/metadata/v1.metadata.json",
+                    ),
+                ],
+            ),
+        ]
+        .map(|x| select(x, &["k"])),
+    )?;
+    assert_eq!(iceberg_columns(&fixture, plan).await?, vec![1, 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_onelake_different_authority_metadata_shares_pin_with_direct_read()
+-> TestResult {
+    // REG-1 (#3150): A friendly-authority read whose explicit `metadata_location` lives on
+    // a GUID authority shares the same pin key as a direct read of that GUID metadata URL.
+    let (fixture, _) = try_new_with_iceberg_table().await?;
+    let friendly = Arc::new(InMemory::new());
+    let guid = Arc::new(InMemory::new());
+    fixture.session.runtime_env().register_object_store(
+        ObjectStoreUrl::parse("memory://friendly")?.as_ref(),
+        Arc::clone(&friendly) as Arc<dyn object_store::ObjectStore>,
+    );
+    fixture.session.runtime_env().register_object_store(
+        ObjectStoreUrl::parse("memory://guid")?.as_ref(),
+        Arc::clone(&guid) as Arc<dyn object_store::ObjectStore>,
+    );
+
+    let (path, contents_1) = metadata(1);
+    let contents_1_guid = contents_1.replace(LOCATION, "memory://guid/i/");
+    guid.put(&path, contents_1_guid.into()).await?;
+
+    let guid_log = Arc::clone(&guid);
+    fixture.on_request("i", async move {
+        let (p, contents_2) = metadata(2);
+        let contents_2_guid = contents_2.replace(LOCATION, "memory://guid/i/");
+        let _ = guid_log.put(&p, contents_2_guid.into()).await;
+    })?;
+
+    let meta_url = "memory://guid/i/metadata/v1.metadata.json";
+    let plan = union_all(
+        [
+            read_path(
+                "iceberg",
+                "memory://friendly/workspace/i/",
+                &[("table_type", "ICEBERG"), ("metadata_location", meta_url)],
+            ),
+            read_table(&["i"], &[]),
+            read_path(
+                "iceberg",
+                "memory://guid/i/",
+                &[("table_type", "ICEBERG"), ("metadata_location", meta_url)],
+            ),
+        ]
+        .map(|x| select(x, &["k"])),
+    )?;
+    let cols = iceberg_columns(&fixture, plan).await?;
+    assert_eq!(cols[0], 1);
+    assert_eq!(cols[2], 1);
+    Ok(())
+}

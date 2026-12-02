@@ -7,7 +7,6 @@ use async_recursion::async_recursion;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::catalog::TableFunctionArgs;
 use datafusion::datasource::{TableProvider, provider_as_source, source_as_provider};
-use datafusion::execution::SessionState;
 use datafusion_common::{DFSchema, ScalarValue, TableReference};
 use datafusion_expr::{
     Expr, LogicalPlan, SubqueryAlias, TableScanBuilder, TableSource, UNNAMED_TABLE,
@@ -18,8 +17,7 @@ use sail_catalog::lakehouse::{
     LakehouseResolvedTable, ResolveLakehouseTableRequest, TableAccessPurpose,
 };
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::manager::scope::ViewDefinitionScope;
-use sail_catalog::manager::table::SessionCatalogTable;
+use sail_catalog::provider::CatalogProvider;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
     LakehouseOperation, TableColumnStatus, TableKind, TableStatus,
@@ -41,10 +39,7 @@ use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 use url::Url;
 
 use super::sample::SAMPLE_ROUNDING_EPSILON;
-use super::temp_view::{
-    CatalogTableOrigin, LakePathOrigin, TableOrigin, ViewSourceSettings, has_time_travel_option,
-    view_definition_source,
-};
+use super::temp_view::{CatalogTableOrigin, LakePathOrigin, TableOrigin, has_time_travel_option};
 use crate::error::{PlanError, PlanResult};
 use crate::function::{
     TABLE_CHANGES, TABLE_CHANGES_BY_PATH, get_built_in_table_function,
@@ -100,7 +95,7 @@ impl PlanResolver<'_> {
         // registered data source. In that case, treat it as a direct data source read.
         if let [format, path] = name.parts() {
             let format = format.as_ref().to_ascii_lowercase();
-            let registry = self.data_source_registry()?;
+            let registry = self.ctx.extension::<DataSourceRegistry>()?;
             if registry.get_data_source(&format).is_ok() {
                 let temporal_options = self
                     .resolve_time_travel_options(&format, temporal, state)
@@ -167,13 +162,7 @@ impl PlanResolver<'_> {
         .await
     }
 
-    /// The request of every catalog table lookup in a query. Reads with different options,
-    /// time travel, or required formats share a lookup, so the request has none of these.
-    /// Writes share the lookup as well, and set their own operation on the execution
-    /// context of the lookup, which is all that the operation of a request decides.
-    /// The request names the table by its fully qualified name, which the execution
-    /// context carries, so that a commit looks up the same table whichever reference
-    /// of the query came first and whatever the current database is by then.
+    /// Canonical catalog table lookup request shared by reads and write targets in one statement.
     pub(super) fn catalog_table_lookup_request(table: &[String]) -> ResolveLakehouseTableRequest {
         ResolveLakehouseTableRequest {
             catalog_table: table.to_vec(),
@@ -183,11 +172,9 @@ impl PlanResolver<'_> {
         }
     }
 
-    /// Looks up a temporary view, a catalog table, or a catalog view, reusing earlier
-    /// successful lookups in the query. The catalog is asked once for each table, however
-    /// the name of the table is written, so that all the references to the table in the
-    /// query read the same table metadata. The targets of writes use the same lookups, so
-    /// that a statement writes to the table metadata that it reads.
+    /// Looks up a temporary view, catalog table, or catalog view, reusing earlier lookups in
+    /// the statement regardless of how the table name was qualified (`t`, `db.t`, `cat.db.t`,
+    /// or case variants in case-insensitive catalogs).
     pub(in crate::resolver) async fn lookup_catalog_table_or_view(
         manager: &CatalogManager,
         reference: &[String],
@@ -197,159 +184,69 @@ impl PlanResolver<'_> {
         if let Some(lookup) = state.get_written_lookup(&key) {
             return Ok(lookup);
         }
-        // A temporary view can have the name of a catalog table, so it is looked up by
-        // the name as written, before that name is qualified.
         let lookup = match manager.find_temporary_view(reference).await? {
-            Some(status) => (status, None),
+            Some(view) => Arc::new((view, None)),
             None => {
                 let table = manager.resolve_fully_qualified_object_name(reference)?;
                 Self::lookup_catalog_object(manager, table, state).await?
             }
         };
-        state.insert_written_lookup(key, lookup.clone());
+        state.insert_written_lookup(key, Arc::clone(&lookup));
         Ok(lookup)
     }
 
-    /// Returns the table of the fully qualified name `table` in the catalog instance of
-    /// another session, for a table that the query of a global temporary view reads in a
-    /// catalog of the session that created the view.
-    pub(super) fn other_session_catalog_table(
-        manager: &CatalogManager,
-        table: &[String],
-    ) -> Result<Option<SessionCatalogTable>, CatalogError> {
-        match manager.session_catalog_table(table)? {
-            Some(table) if !manager.has_session_catalog_table(&table)? => Ok(Some(table)),
-            _ => Ok(None),
-        }
-    }
-
-    /// Looks up the catalog table or the catalog view of the fully qualified name `table`,
-    /// reusing an earlier successful lookup in the query.
+    /// Looks up a fully qualified catalog table or view in the reading session's catalogs,
+    /// reusing earlier lookups in the statement.
     pub(super) async fn lookup_catalog_object(
         manager: &CatalogManager,
         table: Vec<String>,
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
-        let session_catalog =
-            Self::other_session_catalog_table(manager, &table)?.map(|x| x.catalog_id());
-        if let Some(lookup) = state.get_catalog_table_lookup(session_catalog, &table) {
+        if let Some(lookup) = state.get_catalog_table_lookup(None, &table) {
             return Ok(lookup);
         }
-        // The table is loaded by the qualified name that the lookup is stored under, so
-        // that the stored lookup is always the one of that table.
         let lookup = manager
             .get_catalog_lakehouse_table_or_view(&table, Self::catalog_table_lookup_request(&table))
             .await?;
         match lookup {
             (status, Some(resolved)) => {
-                let (status, resolved) =
-                    state.share_catalog_table(session_catalog, table, status, resolved);
-                Ok((status, Some(resolved)))
+                Ok(state.share_catalog_table(None, table, status, resolved))
             }
-            view => {
-                state.insert_catalog_table_lookup(session_catalog, table, view.clone());
-                Ok(view)
+            (status, None) => {
+                let lookup = Arc::new((status, None));
+                state.insert_catalog_table_lookup(None, table, Arc::clone(&lookup));
+                Ok(lookup)
             }
         }
     }
 
-    /// Looks up a catalog table like [`Self::lookup_catalog_table_or_view`], but without
-    /// temporary views and catalog views. Data-source identifier reads, the table targets of
-    /// writes (`INSERT` and DataFrame writes, see `resolve_table_info`), and the check of the
-    /// generated columns of a Delta Lake table that is replaced use this lookup.
+    /// Looks up a catalog table only (skipping temporary views and catalog views), sharing
+    /// the per-statement lookup cache with reads and write targets.
     pub(in crate::resolver) async fn lookup_catalog_table(
         manager: &CatalogManager,
         reference: &[String],
         state: &mut PlanResolverState,
-    ) -> Result<(TableStatus, LakehouseResolvedTable), CatalogError> {
+    ) -> Result<CatalogTableLookup, CatalogError> {
         let key = WrittenLookupKey::new(reference, true);
-        if let Some((status, Some(resolved))) = state.get_written_lookup(&key) {
-            return Ok((status, resolved));
+        if let Some(lookup) = state.get_written_lookup(&key)
+            && lookup.1.is_some()
+        {
+            return Ok(lookup);
         }
         let table = manager.resolve_fully_qualified_object_name(reference)?;
-        let session_catalog =
-            Self::other_session_catalog_table(manager, &table)?.map(|x| x.catalog_id());
-        // An earlier lookup that found a view is not reused: the catalog is asked for
-        // the table, and reports that there is none.
-        let (status, resolved) = match state.get_catalog_table_lookup(session_catalog, &table) {
-            Some((status, Some(resolved))) => (status, resolved),
+        let lookup = match state.get_catalog_table_lookup(None, &table) {
+            Some(lookup) if lookup.1.is_some() => lookup,
             _ => {
                 let (status, resolved) = manager
                     .get_lakehouse_table(&table, Self::catalog_table_lookup_request(&table))
                     .await?;
-                state.share_catalog_table(session_catalog, table, status, resolved)
+                state.share_catalog_table(None, table, status, resolved)
             }
         };
-        state.insert_written_lookup(key, (status.clone(), Some(resolved.clone())));
-        Ok((status, resolved))
+        state.insert_written_lookup(key, Arc::clone(&lookup));
+        Ok(lookup)
     }
 
-    /// Returns the settings of the session that created a temporary view, as they were when
-    /// the creation began, while the view is created or resolves its query again.
-    pub(super) fn view_settings() -> Option<Arc<ViewSourceSettings>> {
-        ViewDefinitionScope::pinned_settings().and_then(|x| x.downcast::<ViewSourceSettings>().ok())
-    }
-
-    /// Returns the data sources of the settings, or of this session.
-    pub(super) fn session_data_sources(
-        &self,
-        settings: Option<&ViewSourceSettings>,
-    ) -> PlanResult<Arc<DataSourceRegistry>> {
-        match settings {
-            Some(settings) => Ok(Arc::clone(&settings.data_sources)),
-            None => Ok(self.ctx.extension::<DataSourceRegistry>()?),
-        }
-    }
-
-    /// Returns the data sources that formats are resolved by: those of the session that
-    /// created a temporary view, as they were then, while the view is created or resolves its
-    /// query again, or else those of this session.
-    pub(super) fn data_source_registry(&self) -> PlanResult<Arc<DataSourceRegistry>> {
-        self.session_data_sources(Self::view_settings().as_deref())
-    }
-
-    /// Returns the settings that build the sources of a read that a temporary view stored with
-    /// `settings`, those of the session that created the view as they were then. A view builds
-    /// the sources of its tables with the configuration and the data sources that its session
-    /// had, as it reads its columns as its session matched them. Returns `None` for the
-    /// settings of this session, which builds the sources of a read of a view whose session had
-    /// the same settings, so that the view and the direct reads of a table share its sources.
-    pub(super) fn source_build_settings(
-        &self,
-        settings: Option<&Arc<ViewSourceSettings>>,
-        state: &mut PlanResolverState,
-    ) -> PlanResult<Option<Arc<ViewSourceSettings>>> {
-        let Some(settings) = settings else {
-            return Ok(None);
-        };
-        let address = Arc::as_ptr(settings) as usize;
-        let same = match state.get_same_source_session(address) {
-            Some(same) => same,
-            None => {
-                let same = settings.is_same_as(&self.ctx.session_config())?;
-                state.insert_same_source_session(address, same);
-                same
-            }
-        };
-        Ok((!same).then(|| Arc::clone(settings)))
-    }
-
-    /// Returns the session state that builds sources with the settings: the state of this
-    /// session with the configuration and the data sources of the settings.
-    pub(super) fn source_state(&self, settings: Option<&ViewSourceSettings>) -> SessionState {
-        let mut state = self.ctx.state();
-        if let Some(settings) = settings {
-            let config = state.config_mut();
-            *config.options_mut() = settings.options.as_ref().clone();
-            if let Some(spark) = &settings.spark {
-                config.set_extension(Arc::clone(spark));
-            }
-            config.set_extension(Arc::clone(&settings.data_sources));
-        }
-        state
-    }
-
-    /// Looks up what a read refers to. A read with a required format reads tables only.
     async fn lookup_catalog_read(
         manager: &CatalogManager,
         reference: &[String],
@@ -357,8 +254,7 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
         if required_format.is_some() {
-            let (status, resolved) = Self::lookup_catalog_table(manager, reference, state).await?;
-            Ok((status, Some(resolved)))
+            Self::lookup_catalog_table(manager, reference, state).await
         } else {
             Self::lookup_catalog_table_or_view(manager, reference, state).await
         }
@@ -379,9 +275,9 @@ impl PlanResolver<'_> {
         let table_reference = self.resolve_table_reference(&name);
         let reference: Vec<String> = name.clone().into();
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let data_source_registry = self.data_source_registry()?;
+        let data_source_registry = self.ctx.extension::<DataSourceRegistry>()?;
         let lookup = Self::lookup_catalog_read(&manager, &reference, required_format, state).await;
-        let ((status, resolved), catalog_reference, lake_relation) = match lookup {
+        let (lookup, catalog_reference, lake_relation) = match lookup {
             Ok(lookup) => (lookup, reference.clone(), None),
             Err(error @ CatalogError::NotFound(_, _))
             | Err(error @ CatalogError::NotSupported(_)) => {
@@ -394,7 +290,7 @@ impl PlanResolver<'_> {
                 let base_lookup =
                     Self::lookup_catalog_read(&manager, base_reference, required_format, state)
                         .await;
-                let (base_status, base_resolved) = match base_lookup {
+                let base_lookup = match base_lookup {
                     Ok(lookup) => lookup,
                     // A base that names no table, such as `catalog.database` left by
                     // `catalog.database.table`, is not a lake relation either: the
@@ -408,7 +304,7 @@ impl PlanResolver<'_> {
                     }
                     Err(base_error) => return Err(base_error.into()),
                 };
-                let TableKind::Table { format, .. } = &base_status.kind else {
+                let TableKind::Table { format, .. } = &base_lookup.0.kind else {
                     return Err(error.into());
                 };
                 let Some(lake_source) =
@@ -425,7 +321,7 @@ impl PlanResolver<'_> {
                         return Err(PlanError::unsupported(reason));
                     }
                     LakeRelationResolution::Supported(relation) => (
-                        (base_status, base_resolved),
+                        base_lookup,
                         base_reference.to_vec(),
                         Some((relation_provider, relation)),
                     ),
@@ -433,29 +329,25 @@ impl PlanResolver<'_> {
             }
             Err(error) => return Err(error.into()),
         };
+        let (status, resolved) = lookup.as_ref();
         if let Some(required_format) = required_format
             && !matches!(
                 &status.kind,
                 TableKind::Table { format, .. } if format.eq_ignore_ascii_case(required_format)
             )
         {
-            let article = if required_format.starts_with(['a', 'e', 'i', 'o', 'u']) {
-                "an"
-            } else {
-                "a"
-            };
-            return Err(PlanError::invalid(format!(
-                "{} is not {article} {required_format} table",
-                reference.join(".")
-            )));
+            return Err(not_format_table_error(
+                &reference.join("."),
+                required_format,
+            ));
         }
         let table_reference = match table_reference {
             Ok(table_reference) => table_reference,
             Err(_) if lake_relation.is_some() => state.register_relation_name(reference.clone()),
             Err(error) => return Err(error),
         };
-        let plan = match status.kind {
-            TableKind::Table { ref format, .. } => {
+        let plan = match &status.kind {
+            TableKind::Table { format, .. } => {
                 if let Some((_, relation)) = lake_relation.as_ref()
                     && relation.time_travel() == LakeRelationTimeTravel::Unsupported
                     && temporal.is_some()
@@ -465,61 +357,66 @@ impl PlanResolver<'_> {
                         relation.name()
                     )));
                 }
+                let has_temporal = temporal.is_some();
                 let temporal_options = self
                     .resolve_time_travel_options(format, temporal, state)
                     .await?;
-                let lake_source = data_source_registry.get_lake_source_if_supported(format)?;
-                let travels_in_time = !temporal_options.is_empty()
-                    || has_time_travel_option(&options)
-                    || lake_source
-                        .as_ref()
-                        .is_some_and(|x| x.selects_table_version(&options));
-                let skips_gained_columns = travels_in_time
-                    && lake_source.is_some_and(|x| x.reports_table_columns_for_versions());
-                let name = manager.resolve_fully_qualified_object_name(&catalog_reference)?;
-                let other_session_table = Self::other_session_catalog_table(&manager, &name)?;
-                let origin = CatalogTableOrigin {
-                    session_table: if state.view_definition_mut().is_some() {
-                        manager.session_catalog_table(&name)?
-                    } else {
+                let origin = if let Some(reads) = state.view_definition_mut() {
+                    let is_global = reads.is_global();
+                    let lake_source = data_source_registry.get_lake_source_if_supported(format)?;
+                    let is_pinned_version = has_temporal
+                        || has_time_travel_option(&options)
+                        || lake_source.is_some_and(|x| x.selects_table_version(&options));
+                    if is_pinned_version {
                         None
-                    },
-                    name,
-                    lake_relation: lake_relation
-                        .as_ref()
-                        .map(|(_, relation)| relation.name().to_string()),
-                    format: format.clone(),
-                    format_required: required_format.is_some(),
-                    options,
-                    temporal_options,
-                    travels_in_time,
-                    skips_gained_columns,
-                    read_case_sensitive: self.config.case_sensitive,
-                    partition_value_cast: (
-                        self.config.ansi_mode,
-                        Arc::clone(&self.config.session_timezone),
-                    ),
-                    settings: Self::view_settings(),
+                    } else {
+                        let fqn = match &status.catalog {
+                            Some(catalog) => std::iter::once(catalog.clone())
+                                .chain(status.database.iter().cloned())
+                                .chain(std::iter::once(status.name.clone()))
+                                .collect(),
+                            None => {
+                                manager.resolve_fully_qualified_object_name(&catalog_reference)?
+                            }
+                        };
+                        let session_catalog = if is_global {
+                            fqn.first()
+                                .map(|cat| manager.session_local_catalog_provider(cat))
+                                .transpose()?
+                                .flatten()
+                        } else {
+                            None
+                        };
+                        Some(TableOrigin::CatalogTable(CatalogTableOrigin {
+                            name: fqn,
+                            session_catalog,
+                            lake_relation: lake_relation
+                                .as_ref()
+                                .map(|(_, relation)| relation.name().to_string()),
+                            format: format.clone(),
+                            format_required: required_format.is_some(),
+                            options: options.clone(),
+                            read_case_sensitive: self.config.case_sensitive,
+                        }))
+                    }
+                } else {
+                    None
                 };
-                // The source has a large future, which the future of every read would
-                // otherwise hold, also in the recursion of the query resolver.
                 let sources = Box::pin(self.resolve_catalog_table_sources(
                     CatalogTableRead {
                         status,
-                        resolved,
-                        origin: &origin,
-                        session_table: other_session_table.as_ref(),
+                        resolved: resolved.as_ref(),
+                        table_reference: &catalog_reference,
+                        options: &options,
+                        temporal_options: &temporal_options,
+                        read_case_sensitive: self.config.case_sensitive,
+                        session_catalog: None,
                         lake_relation,
                     },
                     state,
                 ))
                 .await?;
-                self.resolve_catalog_table_scans(
-                    sources,
-                    table_reference,
-                    TableOrigin::CatalogTable(origin),
-                    state,
-                )?
+                self.resolve_catalog_table_scans(sources, table_reference, origin, state)?
             }
             TableKind::View {
                 definition,
@@ -532,18 +429,21 @@ impl PlanResolver<'_> {
                         "SQL time travel is not supported for views",
                     ));
                 }
-                self.resolve_table_view(definition, columns, table_reference.clone(), state)
-                    .await?
+                self.resolve_table_view(
+                    definition.clone(),
+                    columns.clone(),
+                    table_reference.clone(),
+                    state,
+                )
+                .await?
             }
-            TableKind::TemporaryView { ref plan, .. }
-            | TableKind::GlobalTemporaryView { ref plan, .. } => {
+            TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for temporary views",
                     ));
                 }
-                // The future is boxed to keep it out of the recursive resolver futures.
-                let plan = Box::pin(self.resolve_stored_view_plan(plan, &status, state)).await?;
+                let plan = Box::pin(self.resolve_stored_view_plan(plan, status, state)).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
                 let plan = rename_logical_plan(plan, &names)?;
                 // The stored plan's internal field IDs belong to another resolver
@@ -560,8 +460,8 @@ impl PlanResolver<'_> {
         }
     }
 
-    /// Returns the sources that a read of a catalog table scans: one source, or one source
-    /// for each group of the registered partitions of a file table that the catalog lists.
+    /// Resolves the `TableSource`(s) for a catalog table read, sharing sources and per-statement
+    /// `LakeSnapshotPins` across repeated references.
     pub(super) async fn resolve_catalog_table_sources(
         &self,
         read: CatalogTableRead<'_>,
@@ -570,8 +470,11 @@ impl PlanResolver<'_> {
         let CatalogTableRead {
             status,
             resolved,
-            origin,
-            session_table,
+            table_reference,
+            options,
+            temporal_options,
+            read_case_sensitive,
+            session_catalog,
             lake_relation,
         } = read;
         let TableKind::Table {
@@ -585,42 +488,30 @@ impl PlanResolver<'_> {
             bucket_by,
             properties,
             is_external: _,
-        } = status.kind
+        } = &status.kind
         else {
             return Err(PlanError::internal("catalog table read of a view"));
         };
-        let schema = Schema::new(columns.iter().map(|x| x.field()).collect::<Vec<_>>());
-        let constraints = self.resolve_catalog_table_constraints(constraints, &schema)?;
-        let settings = self.source_build_settings(origin.settings.as_ref(), state)?;
-        let data_source_registry = self.session_data_sources(settings.as_deref())?;
-        // Delta Lake and Iceberg sources read their columns by the metadata of the table,
-        // whatever the letter case of column names is matched by, and do not cast the
-        // partition values that the catalog lists.
+        let data_source_registry = self.ctx.extension::<DataSourceRegistry>()?;
         let is_lake_source = data_source_registry
-            .get_lake_source_if_supported(&format)?
+            .get_lake_source_if_supported(format)?
             .is_some();
-        // Repeated references to the same table within a query share its source,
-        // so that they can share scalar subqueries. Delta Lake and Iceberg sources
-        // also pin one table snapshot, while file tables still list files for each scan.
         let source_key = lake_relation.is_none().then(|| TableSourceKey {
-            catalog: status.catalog,
-            database: status.database,
-            name: status.name,
+            catalog: status.catalog.clone(),
+            database: status.database.clone(),
+            name: status.name.clone(),
             format: format.clone(),
             location: location.clone(),
-            // The properties of a table have unique keys, but some catalogs
-            // return them in an arbitrary order.
+            // Table properties have unique keys, but some catalogs return them in arbitrary order.
             properties: {
                 let mut properties = properties.clone();
                 properties.sort_by(|a, b| a.0.cmp(&b.0));
                 properties
             },
-            options: origin.options.clone(),
-            temporal_options: origin.temporal_options.clone(),
-            read_case_sensitive: (!is_lake_source).then_some(origin.read_case_sensitive),
-            partition_value_cast: (!is_lake_source).then(|| origin.partition_value_cast.clone()),
-            settings: settings.as_ref().map(|x| Arc::as_ptr(x) as usize),
-            session_catalog: session_table.map(|table| table.catalog_id()),
+            options: options.to_vec(),
+            temporal_options: temporal_options.to_vec(),
+            read_case_sensitive: (!is_lake_source).then_some(read_case_sensitive),
+            session_catalog: session_catalog.map(|p| Arc::as_ptr(p) as *const () as usize),
         });
         if let Some(sources) = source_key
             .as_ref()
@@ -628,6 +519,8 @@ impl PlanResolver<'_> {
         {
             return Ok(sources);
         }
+        let schema = Schema::new(columns.iter().map(|x| x.field()).collect::<Vec<_>>());
+        let constraints = self.resolve_catalog_table_constraints(constraints.clone(), &schema)?;
         let access_purpose = match lake_relation.as_ref() {
             Some((_, relation)) => lake_relation_access_purpose(relation.access()),
             None => TableAccessPurpose::DataRead,
@@ -636,49 +529,52 @@ impl PlanResolver<'_> {
             .ok_or_else(|| PlanError::internal("catalog table without lakehouse resolution"))?;
         let lakehouse_table = self
             .begin_lakehouse_table_access(
-                &origin.name,
-                session_table,
-                resolved.execution,
+                table_reference,
+                session_catalog,
+                resolved.execution.clone(),
                 access_purpose,
             )
             .await?;
         let info = SourceInfo {
-            paths: location.map(|x| vec![x]).unwrap_or_default(),
+            paths: location.clone().map(|x| vec![x]).unwrap_or_default(),
             lakehouse_table: Some(lakehouse_table),
             schema: Some(schema),
             constraints,
-            partition_by: partition_by.into_iter().map(|field| field.column).collect(),
-            bucket_by: bucket_by.map(|x| x.into()),
-            sort_order: sort_by.into_iter().map(|x| x.into()).collect(),
+            partition_by: partition_by
+                .iter()
+                .map(|field| field.column.clone())
+                .collect(),
+            bucket_by: bucket_by.clone().map(|x| x.into()),
+            sort_order: sort_by.iter().cloned().map(|x| x.into()).collect(),
             // TODO: detect duplicated keys in each set of options
             options: vec![
-                OptionLayer::TablePropertyList { items: properties },
-                OptionLayer::OptionList {
-                    items: origin.options.clone(),
+                OptionLayer::TablePropertyList {
+                    items: properties.clone(),
                 },
                 OptionLayer::OptionList {
-                    items: origin.temporal_options.clone(),
+                    items: options.to_vec(),
+                },
+                OptionLayer::OptionList {
+                    items: temporal_options.to_vec(),
                 },
             ],
-            read_case_sensitive: origin.read_case_sensitive,
+            read_case_sensitive,
             snapshot_pins: lake_relation.is_none().then(|| state.lake_snapshot_pins()),
         };
-        let session = self.source_state(settings.as_deref());
         let sources = match lake_relation {
             Some((relation_provider, relation)) => vec![
                 relation_provider
-                    .create_relation(&session, info, relation)
+                    .create_relation(&self.ctx.state(), info, relation)
                     .await?,
             ],
             None => {
                 let manager = self.ctx.extension::<CatalogManager>()?;
                 self.create_catalog_table_sources(
                     &manager,
-                    &session,
                     &data_source_registry,
-                    origin,
-                    &format,
-                    resolved.registered_file_table,
+                    table_reference,
+                    format,
+                    resolved.registered_file_table.clone(),
                     info,
                 )
                 .await?
@@ -728,9 +624,6 @@ impl PlanResolver<'_> {
         table_reference: TableReference,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        if let Some(reads) = state.view_definition_mut() {
-            reads.resolves_at_each_read = true;
-        }
         let ast = sail_sql_analyzer::parser::parse_one_statement(&definition)?;
         let spec_plan = sail_sql_analyzer::statement::from_ast_statement(ast)?;
         let plan = match spec_plan {
@@ -1065,79 +958,77 @@ impl PlanResolver<'_> {
             Some(schema) => Some(self.resolve_schema(schema, state)?),
             None => None,
         };
-        let lake_source = self
-            .data_source_registry()?
-            .get_lake_source_if_supported(&format)?;
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        let lake_source = registry.get_lake_source_if_supported(&format)?;
         let is_lake = lake_source.is_some();
+        let is_pinned_version = has_time_travel_option(&options)
+            || lake_source.is_some_and(|x| x.selects_table_version(&options));
         let origin = LakePathOrigin {
-            skips_gained_columns: lake_source.is_some_and(|x| {
-                x.reports_table_columns_for_versions()
-                    && (has_time_travel_option(&options) || x.selects_table_version(&options))
-            }),
             format,
             schema,
             options,
             paths,
             read_case_sensitive: self.config.case_sensitive,
-            settings: Self::view_settings(),
         };
         let table_source = self.create_path_source(&origin, is_lake, state).await?;
+        let record_origin =
+            (is_lake && !is_pinned_version).then_some(TableOrigin::LakePath(origin));
         self.resolve_table_source_with_rename(
             table_source,
             UNNAMED_TABLE,
             None,
             vec![],
             None,
-            is_lake.then_some(TableOrigin::LakePath(origin)),
+            record_origin,
             state,
         )
     }
 
-    /// Returns the source that a read of paths scans. The reads of a Delta Lake or Iceberg
-    /// table (`is_lake`) with the same paths, options, and schema share one source in a
-    /// query, so that they read one version of the table.
+    /// Creates a path-based `TableSource`, sharing sources and `LakeSnapshotPins` across
+    /// repeated Delta Lake / Iceberg path reads in the same statement.
     pub(super) async fn create_path_source(
         &self,
-        read: &LakePathOrigin,
+        origin: &LakePathOrigin,
         is_lake: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<Arc<dyn TableSource>> {
-        let settings = self.source_build_settings(read.settings.as_ref(), state)?;
-        let key = is_lake.then(|| {
-            let mut options = read.options.clone();
-            options.sort_by(|a, b| a.0.cmp(&b.0));
+        let source_key = is_lake.then(|| {
+            let mut options = origin.options.clone();
+            options.sort();
             LakePathSourceKey {
-                format: read.format.to_lowercase(),
-                paths: read.paths.clone(),
+                format: origin.format.to_ascii_lowercase(),
+                paths: origin.paths.clone(),
                 options,
-                schema: read.schema.clone(),
-                settings: settings.as_ref().map(|x| Arc::as_ptr(x) as usize),
+                schema: origin.schema.clone(),
             }
         });
-        if let Some(source) = key.as_ref().and_then(|x| state.get_lake_path_source(x)) {
+        if let Some(source) = source_key
+            .as_ref()
+            .and_then(|key| state.get_lake_path_source(key))
+        {
             return Ok(source);
         }
         let info = SourceInfo {
-            paths: read.paths.clone(),
+            paths: origin.paths.clone(),
             lakehouse_table: None,
-            schema: read.schema.clone(),
+            schema: origin.schema.clone(),
             constraints: Default::default(),
             partition_by: vec![],
             bucket_by: None,
             sort_order: vec![],
             // TODO: detect duplicated keys in the set of options
             options: vec![OptionLayer::OptionList {
-                items: read.options.clone(),
+                items: origin.options.clone(),
             }],
-            read_case_sensitive: read.read_case_sensitive,
-            snapshot_pins: Some(state.lake_snapshot_pins()),
+            read_case_sensitive: origin.read_case_sensitive,
+            snapshot_pins: is_lake.then(|| state.lake_snapshot_pins()),
         };
-        let registry = self.session_data_sources(settings.as_deref())?;
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let source = registry
-            .get_data_source(&read.format)?
-            .create_source(&self.source_state(settings.as_deref()), info)
+            .get_data_source(&origin.format)?
+            .create_source(&self.ctx.state(), info)
             .await?;
-        if let Some(key) = key
+        if let Some(key) = source_key
             && is_reusable_source(&source)
         {
             state.insert_lake_path_source(key, Arc::clone(&source));
@@ -1165,8 +1056,6 @@ impl PlanResolver<'_> {
         )
     }
 
-    /// Resolves a scan of the table source. `origin` is what the source reads, for a
-    /// source that a temporary view obtains again at each read.
     pub(super) fn resolve_table_source_with_rename(
         &self,
         table_source: Arc<dyn TableSource>,
@@ -1193,14 +1082,9 @@ impl PlanResolver<'_> {
         } else {
             table_source
         };
-        let table_source = match (origin, state.view_definition_mut()) {
-            (Some(origin), Some(reads)) => {
-                let table_source = view_definition_source(table_source);
-                reads.record_table_origin(&table_source, Arc::new(origin));
-                table_source
-            }
-            _ => table_source,
-        };
+        if let (Some(origin), Some(reads)) = (origin, state.view_definition_mut()) {
+            reads.record_table_origin(&table_source, Arc::new(origin), None);
+        }
 
         let table_scan = LogicalPlan::TableScan(
             TableScanBuilder::new(table_reference, table_source)
@@ -1223,8 +1107,21 @@ impl PlanResolver<'_> {
     }
 }
 
-/// Returns the source that reads the columns of a source under other names, for a source
-/// with duplicate column names.
+/// Shared format-mismatch error helper using `#3152`'s `"a"`/`"an"` article rule.
+pub(super) fn not_format_table_error(name: &str, required_format: &str) -> PlanError {
+    let article = if required_format
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u'))
+    {
+        "an"
+    } else {
+        "a"
+    };
+    PlanError::invalid(format!("{name} is not {article} {required_format} table"))
+}
+
+/// Wraps a `DefaultTableSource` in a `RenameTableProvider` to disambiguate duplicate columns.
 pub(super) fn rename_source(
     source: &Arc<dyn TableSource>,
     names: Vec<String>,
@@ -1239,14 +1136,14 @@ pub(super) fn rename_source(
     )?)))
 }
 
-/// A read of a catalog table: the lookup of the table, and what the read reads.
 pub(super) struct CatalogTableRead<'a> {
-    pub status: TableStatus,
-    pub resolved: Option<LakehouseResolvedTable>,
-    pub origin: &'a CatalogTableOrigin,
-    /// The table in the catalog of another session, for a table that a global temporary
-    /// view reads in the session that created the view.
-    pub session_table: Option<&'a SessionCatalogTable>,
+    pub status: &'a TableStatus,
+    pub resolved: Option<&'a LakehouseResolvedTable>,
+    pub table_reference: &'a [String],
+    pub options: &'a [(String, String)],
+    pub temporal_options: &'a [(String, String)],
+    pub read_case_sensitive: bool,
+    pub session_catalog: Option<&'a Arc<dyn CatalogProvider>>,
     pub lake_relation: Option<(Arc<dyn LakeRelationProvider>, LakeRelation)>,
 }
 
