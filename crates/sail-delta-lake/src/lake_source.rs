@@ -917,6 +917,7 @@ pub(crate) async fn plan_delta_write(
                 object_store,
                 lakehouse_planning_context,
                 pinned,
+                matches!(mode, PhysicalSinkMode::Append),
                 delta_options.txn_app_id.is_some(),
             )
             .await?,
@@ -1136,15 +1137,16 @@ async fn open_delta_write_planning_table(
 }
 
 /// Opens the version of the table that the statement read, with the commits that the catalog
-/// ratified for the read. If that version was already removed by checkpoint log cleanup and
-/// transaction actions are not required, reuses the in-memory pinned snapshot only after
-/// verifying that storage still holds the same table ID at a newer version.
+/// ratified for the read. For blind appends when transaction actions are not required, if
+/// checkpoint log cleanup has already removed that version on the same table with unchanged
+/// metadata and protocol, advances to the latest on-disk snapshot instead of failing.
 async fn open_delta_write_base_table(
     ctx: &dyn Session,
     table_url: Url,
     object_store: Arc<dyn object_store::ObjectStore>,
     lakehouse_table: Option<&LakehouseExecutionContext>,
     pinned: Arc<DeltaSnapshot>,
+    is_append: bool,
     require_transactions: bool,
 ) -> Result<DeltaTable> {
     let table_config = DeltaSnapshotConfig {
@@ -1161,7 +1163,7 @@ async fn open_delta_write_base_table(
     let mut table = DeltaTable::new(log_store, table_config);
     match load_pinned_version(&mut table, &pinned, &table_url).await {
         Ok(()) => Ok(table),
-        Err(err) if !require_transactions && table.state.is_none() => {
+        Err(err) if is_append && !require_transactions && table.state.is_none() => {
             let latest = open_delta_write_planning_table(
                 ctx,
                 table_url,
@@ -1171,12 +1173,13 @@ async fn open_delta_write_base_table(
             )
             .await
             .ok();
-            if let Some(latest_snapshot) = latest.as_ref().and_then(|table| table.snapshot().ok())
-                && latest_snapshot.metadata().id() == pinned.metadata().id()
+            if let Some(latest) = latest
+                && let Ok(latest_snapshot) = latest.snapshot()
                 && latest_snapshot.version() > pinned.version()
+                && latest_snapshot.metadata() == pinned.metadata()
+                && latest_snapshot.protocol() == pinned.protocol()
             {
-                table.state = Some(pinned);
-                Ok(table)
+                Ok(latest)
             } else {
                 Err(err)
             }

@@ -1722,6 +1722,63 @@ async fn test_written_lookup_shares_table_across_read_and_write_during_mid_state
     Ok(())
 }
 
+#[tokio::test]
+async fn test_written_lookup_replace_table_uses_resolved_fqn_during_mid_statement_use() -> TestResult
+{
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+
+    let fixture = Fixture::try_new(&[
+        "CREATE DATABASE db2",
+        "CREATE TABLE db2.t (k BIGINT, v BIGINT)",
+    ])
+    .await?;
+    let parquet_source = RecordingDataSource::new("parquet");
+    fixture
+        .session
+        .extension::<DataSourceRegistry>()?
+        .register_data_source(Arc::clone(&parquet_source) as Arc<dyn DataSource>)?;
+
+    let manager = fixture.session.extension::<CatalogManager>()?;
+    fixture.on_request("t", async move {
+        let _ = manager.set_default_database(vec!["db2"]).await;
+    })?;
+    let sql = "CREATE OR REPLACE TABLE t USING parquet AS SELECT k, v FROM t";
+    let spec_plan = from_ast_statement(parse_one_statement(sql)?)?;
+    let plan = fixture.resolver().resolve_named_plan(spec_plan).await?.plan;
+    let mut create_targets = Vec::new();
+    plan.apply(|node| {
+        if let LogicalPlan::Extension(ext) = node
+            && let Some(barrier) = ext
+                .node
+                .as_any()
+                .downcast_ref::<sail_logical_plan::barrier::BarrierNode>()
+        {
+            for pre in barrier.preconditions() {
+                let _ = pre.apply(|p| {
+                    if let LogicalPlan::Extension(pext) = p
+                        && let Some(cmd) = pext
+                            .node
+                            .as_any()
+                            .downcast_ref::<sail_plan::catalog::CatalogCommandNode>()
+                        && let sail_catalog::command::CatalogCommand::CreateTable { table, .. } =
+                            cmd.command()
+                    {
+                        create_targets.push(table.clone());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                });
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let expected = vec!["sail".to_string(), "default".to_string(), "t".to_string()];
+    assert_eq!(create_targets, vec![expected.clone()]);
+    let parquet_writes = take(&parquet_source.written)?;
+    assert_eq!(parquet_writes.len(), 1);
+    assert_eq!(parquet_writes[0].catalog_table, Some(expected));
+    Ok(())
+}
+
 const NOT_FOUND: &str =
     "analysis error: Table not found: [TABLE_OR_VIEW_NOT_FOUND] Table or view not found";
 const ROW_LEVEL: &str = "not supported: row-level operations are only supported against tables";

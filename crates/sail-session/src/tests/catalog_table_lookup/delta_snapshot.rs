@@ -504,15 +504,19 @@ async fn test_delta_self_reading_write_infer_metadata_uses_pinned_snapshot() -> 
 }
 
 /// Initial v0 commit for `d (k BIGINT, v BIGINT)` with `delta.checkpointInterval = 1`.
-fn checkpointed_initial_commit(id: &str) -> (Path, String) {
+fn checkpointed_initial_commit_with_interval(id: &str, interval: usize) -> (Path, String) {
     let path = Path::from(format!("d/_delta_log/{:020}.json", 0));
     let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
     let contents = format!(
         r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
-{{"metaData":{{"id":"{id}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true","delta.checkpointInterval":"1"}}}}}}
+{{"metaData":{{"id":"{id}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true","delta.checkpointInterval":"{interval}"}}}}}}
 "#
     );
     (path, contents)
+}
+
+fn checkpointed_initial_commit(id: &str) -> (Path, String) {
+    checkpointed_initial_commit_with_interval(id, 1)
 }
 
 async fn run_sql_collect(
@@ -596,7 +600,8 @@ async fn test_delta_self_reading_insert_succeeds_after_checkpoint_log_cleanup() 
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    assert_eq!(base_version, Some(0));
+    // Advancing to the latest on-disk snapshot avoids replaying deleted commits.
+    assert_eq!(base_version, Some(1));
 
     // Execute the commit end-to-end; v2 must commit cleanly on top of checkpointed v1.
     Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
@@ -631,6 +636,136 @@ async fn test_delta_self_reading_insert_succeeds_after_checkpoint_log_cleanup() 
         }
     }
     assert_eq!(rows, vec![(1, 10), (2, 20)]);
+
+    // Multi-commit log cleanup (`checkpointInterval = 2`, deleting both v0 and v1 after v2
+    // checkpoint) must also advance cleanly to v2 and commit v3.
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(checkpointed_initial_commit_with_interval("first", 2))
+            .await?;
+    let session = fixture.session.clone();
+    let log = Arc::clone(&store);
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    fixture.on_request("t", async move {
+        let inserts_ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO d VALUES (10, 100)")
+                .await
+                .is_ok()
+                && run_sql_collect(&session, "INSERT INTO d VALUES (20, 200)")
+                    .await
+                    .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if inserts_ok {
+            let checkpoint = Path::from("d/_delta_log/00000000000000000002.checkpoint.parquet");
+            let has_checkpoint = log.get(&checkpoint).await.is_ok();
+            let deleted_v0 = log.delete(&commit(0, "first").0).await.is_ok();
+            let deleted_v1 = log.delete(&commit(1, "first").0).await.is_ok();
+            hook_ok_clone.store(has_checkpoint && deleted_v0 && deleted_v1, Ordering::SeqCst);
+        }
+    })?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert!(
+        hook_ok.load(Ordering::SeqCst),
+        "hook must have written v2 checkpoint and deleted v0 and v1"
+    );
+    let mut base_version = None;
+    physical.apply(|plan| {
+        if let Some(commit) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<sail_delta_lake::physical_plan::DeltaCommitExec>()
+        {
+            base_version = commit
+                .commit_context()
+                .base_snapshot
+                .as_ref()
+                .map(|s| s.version);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(base_version, Some(2));
+    Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    let batches = Box::pin(run_sql_collect(
+        &fixture.session,
+        "SELECT k, v FROM d ORDER BY k",
+    ))
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let mut rows = Vec::new();
+    for batch in batches {
+        let ks = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .ok_or("expected Int64Array for k")?;
+        let vs = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .ok_or("expected Int64Array for v")?;
+        for i in 0..batch.num_rows() {
+            rows.push((ks.value(i), vs.value(i)));
+        }
+    }
+    assert_eq!(rows, vec![(2, 20), (10, 100), (20, 200)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delta_self_reading_overwrite_fails_cleanly_after_checkpoint_log_cleanup() -> TestResult
+{
+    for sql in [
+        "INSERT OVERWRITE d SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 2 AS k, 20 AS v",
+        "INSERT INTO d REPLACE WHERE k = 1 SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 1 AS k, 20 AS v",
+    ] {
+        let (fixture, store) =
+            Fixture::try_new_with_delta_commit(checkpointed_initial_commit("first")).await?;
+        let session = fixture.session.clone();
+        let log = Arc::clone(&store);
+        let hook_ok = Arc::new(AtomicBool::new(false));
+        let hook_ok_clone = Arc::clone(&hook_ok);
+        fixture.on_request("t", async move {
+            let insert_ok = tokio::spawn(async move {
+                run_sql_collect(&session, "INSERT INTO d VALUES (1, 10)")
+                    .await
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if insert_ok {
+                let checkpoint = Path::from("d/_delta_log/00000000000000000001.checkpoint.parquet");
+                let has_checkpoint = log.get(&checkpoint).await.is_ok();
+                let deleted_v0 = log.delete(&commit(0, "first").0).await.is_ok();
+                hook_ok_clone.store(has_checkpoint && deleted_v0, Ordering::SeqCst);
+            }
+        })?;
+        let logical = Box::pin(
+            fixture
+                .resolver()
+                .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+        )
+        .await?
+        .plan;
+        assert!(
+            hook_ok.load(Ordering::SeqCst),
+            "hook must have written v1 checkpoint and deleted v0 for `{sql}`"
+        );
+        let err = require_err(
+            Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+            "overwrite after checkpoint log cleanup must fail at planning time",
+        )?;
+        assert!(
+            err.to_string().contains("was replaced by another table"),
+            "expected clean planning error for `{sql}`, got: {err}"
+        );
+    }
     Ok(())
 }
 

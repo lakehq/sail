@@ -292,8 +292,11 @@ impl LakeSource for IcebergLakeSource {
     async fn infer_metadata(
         &self,
         ctx: &dyn Session,
-        info: SourceInfo,
+        mut info: SourceInfo,
     ) -> Result<LakeSourceMetadata> {
+        // Iceberg writes always plan against the latest table metadata in `plan_iceberg_write`,
+        // so write metadata inference must also read the latest metadata rather than a read pin.
+        info.snapshot_pins = None;
         Ok(LakeSourceMetadata {
             schema: self.infer_schema(ctx, info).await?,
             properties: vec![],
@@ -1290,24 +1293,33 @@ pub(crate) async fn load_iceberg_read_table(
     // Live reads (plain reads and mutable branch reads) of a table in one statement share one
     // metadata version, while explicit time-travel, tag, ref, and snapshot-id reads stay unpinned
     // so they neither hijack plain reads nor miss newly created tags/snapshots. A read with an
-    // explicit metadata location pins by its resolved absolute URL (or relative path within the
-    // table store).
+    // explicit metadata location pins by the exact store origin and object path that
+    // `Table::load_with_metadata_location` reads.
     let pins = info.snapshot_pins.take();
     let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
     let pins = pins.filter(|_| !iceberg_options_select_table_version(&read.options));
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum IcebergPinKey {
         TableRoot(Url),
-        MetadataFile(String),
+        MetadataFile {
+            table_url: Url,
+            store_scheme: String,
+            store_authority: String,
+            object_path: String,
+        },
     }
 
     let pin_key = match &pins {
         Some(_) => Some(match &read.metadata_location {
             Some(location) => {
-                IcebergPinKey::MetadataFile(match crate::utils::parse_absolute_url(location) {
-                    Some(url) => url.to_string(),
-                    None => table_metadata_location(&read.table_url, location)?,
-                })
+                let parsed_url = crate::utils::parse_absolute_url(location);
+                let store_url = parsed_url.as_ref().unwrap_or(&read.table_url);
+                IcebergPinKey::MetadataFile {
+                    table_url: read.table_url.clone(),
+                    store_scheme: store_url.scheme().to_string(),
+                    store_authority: store_url.authority().to_string(),
+                    object_path: metadata_location_to_object_path_string(location)?,
+                }
             }
             None => IcebergPinKey::TableRoot(read.table_url.clone()),
         }),

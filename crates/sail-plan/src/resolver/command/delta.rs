@@ -262,6 +262,7 @@ impl PlanResolver<'_> {
         }
 
         let table_info = TableInfo {
+            catalog_table: None,
             default_values: Default::default(),
             lakehouse_table: info.lakehouse_table.clone(),
             columns,

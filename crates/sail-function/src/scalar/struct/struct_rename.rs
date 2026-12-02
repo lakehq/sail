@@ -230,11 +230,12 @@ fn rename_positionally(
                     .clone()
                     .with_data_type(new_values.data_type().clone()),
             );
-            let renamed = FixedSizeListArray::try_new(
+            let renamed = FixedSizeListArray::try_new_with_length(
                 new_field,
                 *tgt_size,
                 new_values,
                 src.nulls().cloned(),
+                src.len(),
             )?;
             Ok(Arc::new(renamed))
         }
@@ -986,6 +987,189 @@ mod tests {
             ColumnarValue::Array(arr) => assert_eq!(arr.len(), 4),
             ColumnarValue::Scalar(_) => return exec_err!("expected expanded array"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_rename_fixed_size_list_zero_preserves_length_and_containers() -> Result<()> {
+        use datafusion::arrow::array::{GenericListArray, MapArray, StringArray};
+        use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
+        use datafusion::arrow::datatypes::Int32Type;
+
+        let empty_utf8 = Arc::new(StringArray::from(Vec::<&str>::new())) as ArrayRef;
+        let fsl_src_field = Arc::new(Field::new("element", DataType::Utf8, true));
+        let fsl_tgt_field = Arc::new(Field::new("item", DataType::Utf8View, true));
+        let fsl_tgt_type = DataType::FixedSizeList(Arc::clone(&fsl_tgt_field), 0);
+
+        // Top-level non-null FixedSizeList(Utf8, 0) with 3 rows.
+        let non_null_fsl = Arc::new(FixedSizeListArray::try_new_with_length(
+            Arc::clone(&fsl_src_field),
+            0,
+            Arc::clone(&empty_utf8),
+            None,
+            3,
+        )?) as ArrayRef;
+        let out = rename_positionally(&non_null_fsl, &fsl_tgt_type, false)?;
+        assert_eq!(out.len(), 3);
+        assert_eq!(out.null_count(), 0);
+        assert_eq!(out.data_type(), &fsl_tgt_type);
+
+        // Sliced non-null FixedSizeList(Utf8, 0).
+        let sliced_fsl = non_null_fsl.slice(1, 2);
+        let out_sliced = rename_positionally(&sliced_fsl, &fsl_tgt_type, false)?;
+        assert_eq!(out_sliced.len(), 2);
+        assert_eq!(out_sliced.null_count(), 0);
+
+        // 0-row FixedSizeList(Utf8, 0).
+        let empty_fsl = Arc::new(FixedSizeListArray::try_new_with_length(
+            Arc::clone(&fsl_src_field),
+            0,
+            Arc::clone(&empty_utf8),
+            None,
+            0,
+        )?) as ArrayRef;
+        let out_empty = rename_positionally(&empty_fsl, &fsl_tgt_type, false)?;
+        assert_eq!(out_empty.len(), 0);
+        assert_eq!(out_empty.data_type(), &fsl_tgt_type);
+
+        // Null-containing FixedSizeList(Utf8, 0).
+        let nullable_fsl = Arc::new(FixedSizeListArray::try_new_with_length(
+            Arc::clone(&fsl_src_field),
+            0,
+            Arc::clone(&empty_utf8),
+            Some(NullBuffer::from(vec![true, false, true])),
+            3,
+        )?) as ArrayRef;
+        let out_nullable = rename_positionally(&nullable_fsl, &fsl_tgt_type, false)?;
+        assert_eq!(out_nullable.len(), 3);
+        assert_eq!(out_nullable.null_count(), 1);
+        assert!(out_nullable.is_null(1));
+
+        // Non-null FixedSizeList(Struct<a: Int32>, 0) -> FixedSizeList(Struct<A: Int32>, 0).
+        let empty_src_struct = Arc::new(StructArray::try_new_with_length(
+            Fields::from(vec![Field::new("a", DataType::Int32, true)]),
+            vec![Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef],
+            None,
+            0,
+        )?) as ArrayRef;
+        let fsl_struct_src = Arc::new(FixedSizeListArray::try_new_with_length(
+            Arc::new(Field::new(
+                "item",
+                empty_src_struct.data_type().clone(),
+                true,
+            )),
+            0,
+            empty_src_struct,
+            None,
+            2,
+        )?) as ArrayRef;
+        let fsl_struct_tgt = DataType::FixedSizeList(
+            Arc::new(Field::new(
+                "item",
+                DataType::Struct(Fields::from(vec![Field::new("A", DataType::Int32, true)])),
+                true,
+            )),
+            0,
+        );
+        let out_fsl_struct = rename_positionally(&fsl_struct_src, &fsl_struct_tgt, false)?;
+        assert_eq!(out_fsl_struct.len(), 2);
+        assert_eq!(out_fsl_struct.data_type(), &fsl_struct_tgt);
+
+        // Nested inside Struct, List, ListView, Dictionary, and Map (2 non-null rows each).
+        let fsl_two = Arc::new(FixedSizeListArray::try_new_with_length(
+            Arc::clone(&fsl_src_field),
+            0,
+            Arc::clone(&empty_utf8),
+            None,
+            2,
+        )?) as ArrayRef;
+        let fsl_src_type = fsl_two.data_type().clone();
+
+        // Struct
+        let outer_struct = Arc::new(StructArray::try_new(
+            Fields::from(vec![Field::new("f", fsl_src_type.clone(), true)]),
+            vec![Arc::clone(&fsl_two)],
+            None,
+        )?) as ArrayRef;
+        let outer_struct_tgt = DataType::Struct(Fields::from(vec![Field::new(
+            "F",
+            fsl_tgt_type.clone(),
+            true,
+        )]));
+        let out_struct = rename_positionally(&outer_struct, &outer_struct_tgt, false)?;
+        assert_eq!(out_struct.len(), 2);
+        assert_eq!(out_struct.as_struct().column(0).len(), 2);
+
+        // List
+        let outer_list = Arc::new(GenericListArray::<i32>::try_new(
+            Arc::new(Field::new("item", fsl_src_type.clone(), true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 2])),
+            Arc::clone(&fsl_two),
+            None,
+        )?) as ArrayRef;
+        let outer_list_tgt =
+            DataType::List(Arc::new(Field::new("item", fsl_tgt_type.clone(), true)));
+        let out_list = rename_positionally(&outer_list, &outer_list_tgt, false)?;
+        assert_eq!(out_list.len(), 2);
+        assert_eq!(out_list.as_list::<i32>().values().len(), 2);
+
+        // ListView
+        let outer_lv = Arc::new(GenericListViewArray::<i32>::try_new(
+            Arc::new(Field::new("item", fsl_src_type.clone(), true)),
+            ScalarBuffer::from(vec![0i32, 1]),
+            ScalarBuffer::from(vec![1i32, 1]),
+            Arc::clone(&fsl_two),
+            None,
+        )?) as ArrayRef;
+        let outer_lv_tgt =
+            DataType::ListView(Arc::new(Field::new("item", fsl_tgt_type.clone(), true)));
+        let out_lv = rename_positionally(&outer_lv, &outer_lv_tgt, false)?;
+        assert_eq!(out_lv.len(), 2);
+        assert_eq!(out_lv.as_list_view::<i32>().values().len(), 2);
+
+        // Dictionary
+        let outer_dict = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1]),
+            Arc::clone(&fsl_two),
+        )?) as ArrayRef;
+        let outer_dict_tgt =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(fsl_tgt_type.clone()));
+        let out_dict = rename_positionally(&outer_dict, &outer_dict_tgt, false)?;
+        assert_eq!(out_dict.len(), 2);
+
+        // Map
+        let entries = StructArray::try_new(
+            Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", fsl_src_type, true),
+            ]),
+            vec![
+                Arc::new(StringArray::from(vec!["k1", "k2"])) as ArrayRef,
+                fsl_two,
+            ],
+            None,
+        )?;
+        let outer_map = Arc::new(MapArray::try_new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 2])),
+            entries,
+            None,
+            false,
+        )?) as ArrayRef;
+        let outer_map_tgt = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("key", DataType::Utf8View, false),
+                    Field::new("value", fsl_tgt_type, true),
+                ])),
+                false,
+            )),
+            false,
+        );
+        let out_map = rename_positionally(&outer_map, &outer_map_tgt, false)?;
+        assert_eq!(out_map.len(), 2);
+        assert_eq!(out_map.as_map().values().len(), 2);
         Ok(())
     }
 }

@@ -10,7 +10,8 @@
 //! table schema is validated against Spark's `ALLOW_NEW_TOP_LEVEL_FIELDS` rules across all
 //! Arrow data types.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
@@ -585,7 +586,6 @@ impl PlanResolver<'_> {
             CatalogTableRead {
                 status,
                 resolved: resolved.as_ref(),
-                table_reference: &origin.name,
                 options: &origin.options,
                 temporal_options: &[],
                 read_case_sensitive: origin.read_case_sensitive,
@@ -944,54 +944,35 @@ enum FieldMatch {
 }
 
 fn match_fields(stored: &Fields, current: &Fields, case_sensitive: bool) -> Vec<FieldMatch> {
-    if case_sensitive {
-        let mut stored_exact_counts: HashMap<&str, usize> = HashMap::with_capacity(stored.len());
-        for field in stored {
-            *stored_exact_counts
-                .entry(field.name().as_str())
-                .or_default() += 1;
+    fn group_key(field: &Field, case_sensitive: bool) -> Cow<'_, str> {
+        if case_sensitive {
+            Cow::Borrowed(field.name().as_str())
+        } else {
+            Cow::Owned(field.name().to_lowercase())
         }
-        let mut exact: HashMap<&str, VecDeque<usize>> = HashMap::with_capacity(current.len());
-        for (i, field) in current.iter().enumerate() {
-            exact.entry(field.name().as_str()).or_default().push_back(i);
-        }
-        return stored
-            .iter()
-            .map(|field| {
-                let name = field.name().as_str();
-                let stored_count = stored_exact_counts[name];
-                match exact.get_mut(name) {
-                    Some(positions) if positions.len() > stored_count => {
-                        FieldMatch::Several(positions.iter().copied().collect())
-                    }
-                    Some(positions) => match positions.pop_front() {
-                        Some(i) => FieldMatch::Found(i),
-                        None => FieldMatch::Missing,
-                    },
-                    None => FieldMatch::Missing,
-                }
-            })
-            .collect();
     }
 
-    let mut stored_groups: HashMap<String, Vec<usize>> = HashMap::with_capacity(stored.len());
+    let mut stored_groups: HashMap<Cow<'_, str>, Vec<usize>> = HashMap::with_capacity(stored.len());
     for (i, field) in stored.iter().enumerate() {
         stored_groups
-            .entry(field.name().to_lowercase())
+            .entry(group_key(field, case_sensitive))
             .or_default()
             .push(i);
     }
-    let mut current_groups: HashMap<String, Vec<usize>> = HashMap::with_capacity(current.len());
+    let mut current_groups: HashMap<Cow<'_, str>, Vec<usize>> =
+        HashMap::with_capacity(current.len());
     for (i, field) in current.iter().enumerate() {
         current_groups
-            .entry(field.name().to_lowercase())
+            .entry(group_key(field, case_sensitive))
             .or_default()
             .push(i);
     }
+
     let mut matches = Vec::with_capacity(stored.len());
     matches.resize_with(stored.len(), || FieldMatch::Missing);
-    for (lower_name, stored_indices) in stored_groups {
-        let Some(current_indices) = current_groups.remove(&lower_name) else {
+
+    for (key, stored_indices) in stored_groups {
+        let Some(current_indices) = current_groups.remove(&key) else {
             continue;
         };
         if current_indices.len() > stored_indices.len() {
@@ -1000,26 +981,49 @@ fn match_fields(stored: &Fields, current: &Fields, case_sensitive: bool) -> Vec<
             }
             continue;
         }
-        let mut claimed = vec![false; current_indices.len()];
-        let mut remaining_stored = Vec::new();
-        for s_idx in stored_indices {
-            let s_name = stored[s_idx].name();
-            if let Some(pos) = current_indices
-                .iter()
-                .enumerate()
-                .position(|(k, &c_idx)| !claimed[k] && current[c_idx].name() == s_name)
-            {
-                claimed[pos] = true;
-                matches[s_idx] = FieldMatch::Found(current_indices[pos]);
-            } else {
-                remaining_stored.push(s_idx);
+
+        let mut stored_matched = vec![false; stored_indices.len()];
+        let mut current_matched = vec![false; current_indices.len()];
+
+        // Pass 1: pair same-rank exact-name matches within the group so in-place case renames
+        // and prepended top-level columns preserve field order without swapping duplicates.
+        for k in 0..current_indices.len() {
+            let s_idx = stored_indices[k];
+            let c_idx = current_indices[k];
+            if stored[s_idx].name() == current[c_idx].name() {
+                stored_matched[k] = true;
+                current_matched[k] = true;
+                matches[s_idx] = FieldMatch::Found(c_idx);
             }
         }
+
+        // Pass 2: pair remaining cross-rank exact-name matches (e.g. reordered case variants).
+        for (s_k, &s_idx) in stored_indices.iter().enumerate() {
+            if stored_matched[s_k] {
+                continue;
+            }
+            let s_name = stored[s_idx].name();
+            if let Some(c_k) = current_indices
+                .iter()
+                .enumerate()
+                .position(|(k, &c_idx)| !current_matched[k] && current[c_idx].name() == s_name)
+            {
+                stored_matched[s_k] = true;
+                current_matched[c_k] = true;
+                matches[s_idx] = FieldMatch::Found(current_indices[c_k]);
+            }
+        }
+
+        // Pass 3: pair remaining unmatched fields in ascending order.
+        let remaining_stored = stored_indices
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, s_idx)| (!stored_matched[k]).then_some(s_idx));
         let remaining_current = current_indices
             .into_iter()
             .enumerate()
-            .filter_map(|(k, c_idx)| (!claimed[k]).then_some(c_idx));
-        for (s_idx, c_idx) in remaining_stored.into_iter().zip(remaining_current) {
+            .filter_map(|(k, c_idx)| (!current_matched[k]).then_some(c_idx));
+        for (s_idx, c_idx) in remaining_stored.zip(remaining_current) {
             matches[s_idx] = FieldMatch::Found(c_idx);
         }
     }
@@ -1792,6 +1796,140 @@ mod tests {
             ),
             "unexpected result: {res:?}"
         );
+    }
+
+    #[test]
+    fn match_fields_preserves_order_for_duplicate_and_case_variant_renames() -> PlanResult<()> {
+        let fields = |names: &[&str]| -> Fields {
+            Fields::from(
+                names
+                    .iter()
+                    .map(|n| Field::new(*n, DataType::Int32, true))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        for (stored, current, expected) in [
+            (
+                &["a", "a"][..],
+                &["A", "a"][..],
+                vec![FieldMatch::Found(0), FieldMatch::Found(1)],
+            ),
+            (
+                &["a", "a"],
+                &["a", "A"],
+                vec![FieldMatch::Found(0), FieldMatch::Found(1)],
+            ),
+            (
+                &["a", "a"],
+                &["A", "A"],
+                vec![FieldMatch::Found(0), FieldMatch::Found(1)],
+            ),
+            (
+                &["a", "A"],
+                &["A", "A"],
+                vec![FieldMatch::Found(0), FieldMatch::Found(1)],
+            ),
+            (
+                &["A", "a"],
+                &["a", "a"],
+                vec![FieldMatch::Found(0), FieldMatch::Found(1)],
+            ),
+            (
+                &["A", "a"],
+                &["A", "A"],
+                vec![FieldMatch::Found(0), FieldMatch::Found(1)],
+            ),
+            (
+                &["a", "A"],
+                &["A", "a"],
+                vec![FieldMatch::Found(1), FieldMatch::Found(0)],
+            ),
+            (
+                &["a", "a"],
+                &["x", "a", "a"],
+                vec![FieldMatch::Found(1), FieldMatch::Found(2)],
+            ),
+            (
+                &["a", "a"],
+                &["x", "A", "a"],
+                vec![FieldMatch::Found(1), FieldMatch::Found(2)],
+            ),
+            (
+                &["a", "A"],
+                &["x", "A", "a"],
+                vec![FieldMatch::Found(2), FieldMatch::Found(1)],
+            ),
+            (
+                &["a", "A"],
+                &["A"],
+                vec![FieldMatch::Missing, FieldMatch::Found(0)],
+            ),
+        ] {
+            assert_eq!(
+                match_fields(&fields(stored), &fields(current), false),
+                expected,
+                "stored={stored:?} current={current:?}"
+            );
+        }
+
+        assert_eq!(
+            match_fields(&fields(&["a", "a"]), &fields(&["x", "a", "a"]), true),
+            vec![FieldMatch::Found(1), FieldMatch::Found(2)]
+        );
+        assert_eq!(
+            match_fields(&fields(&["a", "a"]), &fields(&["a", "a", "a"]), true),
+            vec![
+                FieldMatch::Several(vec![0, 1, 2]),
+                FieldMatch::Several(vec![0, 1, 2]),
+            ]
+        );
+
+        let stored_schema = Schema::new(vec![
+            Field::new(
+                "s1",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("a", DataType::Utf8, true),
+                ])),
+                true,
+            ),
+            Field::new(
+                "s2",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("A", DataType::Utf8, true),
+                ])),
+                true,
+            ),
+        ]);
+        let current_schema = Schema::new(vec![
+            Field::new(
+                "s1",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("A", DataType::Int32, true),
+                    Field::new("a", DataType::Utf8, true),
+                ])),
+                true,
+            ),
+            Field::new(
+                "s2",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("A", DataType::Int32, true),
+                    Field::new("A", DataType::Utf8, true),
+                ])),
+                true,
+            ),
+        ]);
+        let matched = validate_table_schema(
+            &stored_schema,
+            &current_schema,
+            false,
+            &dummy_view(),
+            &dummy_origin(),
+        )?;
+        assert_eq!(matched, vec![(0, true), (1, true)]);
+        Ok(())
     }
 
     #[test]

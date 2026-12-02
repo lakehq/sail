@@ -124,7 +124,7 @@ impl PlanResolver<'_> {
                     PlanError::internal("catalog table without lakehouse resolution")
                 })?;
                 let lakehouse_table = self
-                    .begin_resolved_table_access(&table_name, resolved, LakehouseOperation::Write)
+                    .begin_resolved_table_access(resolved, LakehouseOperation::Write)
                     .await?;
                 Ok(RowLevelTarget {
                     table_name,

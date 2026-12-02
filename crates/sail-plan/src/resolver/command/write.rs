@@ -543,6 +543,16 @@ impl PlanResolver<'_> {
                             write_format = self.config.default_table_file_format.clone();
                         }
                     }
+                    let catalog_table = info
+                        .as_ref()
+                        .and_then(|info| info.catalog_table.clone())
+                        .unwrap_or_else(|| {
+                            table
+                                .parts()
+                                .iter()
+                                .map(|part| part.as_ref().to_string())
+                                .collect()
+                        });
                     if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
                         if write_format.eq_ignore_ascii_case("iceberg")
                             && matches!(mode, WriteMode::Replace { .. })
@@ -566,7 +576,9 @@ impl PlanResolver<'_> {
                             items: vec![("path".to_string(), location.clone())],
                         });
                     } else {
-                        let default_location = self.resolve_default_table_location(&table).await?;
+                        let default_target = spec::ObjectName::from(catalog_table.clone());
+                        let default_location =
+                            self.resolve_default_table_location(&default_target).await?;
                         sink_info.options.insert(
                             0,
                             OptionLayer::OptionList {
@@ -651,11 +663,6 @@ impl PlanResolver<'_> {
                         .collect();
                     let sort_by = self.resolve_catalog_table_sort(sort_by)?;
                     let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by)?;
-                    let catalog_table = table
-                        .parts()
-                        .iter()
-                        .map(|part| part.as_ref().to_string())
-                        .collect::<Vec<_>>();
                     if let Some(comment) = &table_comment
                         && (is_iceberg || write_format.eq_ignore_ascii_case("delta"))
                     {
@@ -730,7 +737,7 @@ impl PlanResolver<'_> {
                             && write_format.eq_ignore_ascii_case("delta")
                             && matches!(mode, WriteMode::Replace { .. });
                         let command = CatalogCommand::CreateTable {
-                            table: table.clone().into(),
+                            table: catalog_table,
                             options: create_options,
                         };
                         preconditions.push(Arc::new(self.resolve_catalog_command(command)?));
@@ -884,7 +891,7 @@ impl PlanResolver<'_> {
                     PlanError::internal("catalog table without lakehouse resolution")
                 })?;
                 let lakehouse_table = self
-                    .begin_resolved_table_access(&catalog_table, resolved, LakehouseOperation::Read)
+                    .begin_resolved_table_access(resolved, LakehouseOperation::Read)
                     .await?;
                 let write_precondition_lakehouse_table =
                     Some(lakehouse_table.for_operation(LakehouseOperation::WritePrecondition));
@@ -1012,6 +1019,7 @@ impl PlanResolver<'_> {
                     }
                 }
                 Ok(Some(TableInfo {
+                    catalog_table: Some(resolved.execution.catalog_table.clone()),
                     lakehouse_table: Some(lakehouse_table),
                     columns,
                     default_values,
@@ -2124,6 +2132,7 @@ fn extract_partition_int_arg(
 }
 
 pub(super) struct TableInfo {
+    pub(super) catalog_table: Option<Vec<String>>,
     pub(super) lakehouse_table: Option<LakehouseExecutionContext>,
     pub(super) columns: Vec<TableColumnStatus>,
     pub(super) default_values: HashMap<String, ScalarValue>,

@@ -293,3 +293,84 @@ async fn test_iceberg_time_travel_does_not_hijack_or_block_pins() -> TestResult 
     assert_eq!(iceberg_columns(&fixture, plan2).await?, vec![1, 1, 2]);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_iceberg_metadata_location_pin_key_matches_store_and_object_path() -> TestResult {
+    let (fixture, store) = try_new_with_iceberg_table().await?;
+    // Two distinct metadata files: `/i2/metadata/v2.metadata.json` (2 cols) and
+    // `memory:///i/i2/metadata/v2.metadata.json` (1 col). Reading both against
+    // `table_url = memory:///i/` must not collide in `IcebergPinKey::MetadataFile`.
+    store
+        .put(
+            &Path::from("i2/metadata/v2.metadata.json"),
+            metadata(2).1.into(),
+        )
+        .await?;
+    store
+        .put(
+            &Path::from("i/i2/metadata/v2.metadata.json"),
+            metadata(1).1.into(),
+        )
+        .await?;
+
+    let plan = union_all([
+        select(
+            read_path(
+                "iceberg",
+                LOCATION,
+                &[
+                    ("table_type", "ICEBERG"),
+                    ("metadata_location", "/i2/metadata/v2.metadata.json"),
+                ],
+            ),
+            &["k"],
+        ),
+        select(
+            read_path(
+                "iceberg",
+                LOCATION,
+                &[
+                    ("table_type", "ICEBERG"),
+                    (
+                        "metadata_location",
+                        "memory:///i/i2/metadata/v2.metadata.json",
+                    ),
+                ],
+            ),
+            &["k"],
+        ),
+    ])?;
+    assert_eq!(iceberg_columns(&fixture, plan).await?, vec![2, 1]);
+
+    // A non-existent relative `metadata/v1.metadata.json` must still fail rather than
+    // hitting the pin of `memory:///i/metadata/v1.metadata.json`.
+    let missing_plan = union_all([
+        select(
+            read_path(
+                "iceberg",
+                LOCATION,
+                &[
+                    ("table_type", "ICEBERG"),
+                    ("metadata_location", "memory:///i/metadata/v1.metadata.json"),
+                ],
+            ),
+            &["k"],
+        ),
+        select(
+            read_path(
+                "iceberg",
+                LOCATION,
+                &[
+                    ("table_type", "ICEBERG"),
+                    ("metadata_location", "metadata/v1.metadata.json"),
+                ],
+            ),
+            &["k"],
+        ),
+    ])?;
+    assert!(
+        iceberg_columns(&fixture, missing_plan).await.is_err(),
+        "non-existent relative metadata_location must not be masked by an absolute pin"
+    );
+    Ok(())
+}

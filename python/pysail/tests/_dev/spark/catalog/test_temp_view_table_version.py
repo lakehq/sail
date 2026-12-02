@@ -915,3 +915,258 @@ def test_temp_view_rejects_case_insensitive_ambiguity_with_exact_match(spark, tm
         spark.sql("DROP VIEW IF EXISTS v_ambig_unproj")
         spark.sql("DROP VIEW IF EXISTS v_ambig_proj")
         spark.sql("DROP TABLE IF EXISTS t_ambig")
+
+
+def test_temp_view_fixed_size_list_zero_non_null(spark, tmp_path):
+    import pyarrow as pa
+    from pyarrow import ipc
+
+    d1 = tmp_path / "fsl0_v1"
+    d2 = tmp_path / "fsl0_v2"
+    d1.mkdir()
+    d2.mkdir()
+
+    def write_arrow(path, table):
+        with ipc.new_file(path / "part-0.arrow", table.schema) as writer:
+            writer.write_table(table)
+
+    fsl_v1 = pa.list_(pa.field("element", pa.string(), True), 0)
+    fsl_v2 = pa.list_(pa.field("item", pa.string_view(), True), 0)
+    t1 = pa.table(
+        {
+            "fsl": pa.array([[], [], []], type=fsl_v1),
+            "s": pa.array([{"f": []}, {"f": []}, {"f": []}], type=pa.struct([pa.field("f", fsl_v1, True)])),
+            "l": pa.array([[[]], [[]], [[]]], type=pa.list_(fsl_v1)),
+            "m": pa.array([[("k", [])], [("k", [])], [("k", [])]], type=pa.map_(pa.string(), fsl_v1)),
+        }
+    )
+    t2 = pa.table(
+        {
+            "fsl": pa.array([[], [], []], type=fsl_v2),
+            "s": pa.array([{"F": []}, {"F": []}, {"F": []}], type=pa.struct([pa.field("F", fsl_v2, True)])),
+            "l": pa.array([[[]], [[]], [[]]], type=pa.list_(fsl_v2)),
+            "m": pa.array([[("k", [])], [("k", [])], [("k", [])]], type=pa.map_(pa.string_view(), fsl_v2)),
+        }
+    )
+    write_arrow(d1, t1)
+    write_arrow(d2, t2)
+
+    tbl = f"t_fsl0_{uuid.uuid4().hex}"
+    view = f"v_fsl0_{uuid.uuid4().hex}"
+    try:
+        spark.sql(f"CREATE TABLE {tbl} USING arrow LOCATION '{d1}'")
+        spark.sql(f"CREATE OR REPLACE TEMP VIEW {view} AS SELECT * FROM {tbl}")
+        assert spark.table(view).count() == 3
+
+        spark.sql(f"DROP TABLE {tbl}")
+        spark.sql(f"CREATE TABLE {tbl} USING arrow LOCATION '{d2}'")
+        res = spark.table(view).collect()
+        assert len(res) == 3
+        assert [r["fsl"] for r in res] == [[], [], []]
+        assert [r["s"]["f"] for r in res] == [[], [], []]
+        assert [r["l"] for r in res] == [[[]], [[]], [[]]]
+        assert [r["m"] for r in res] == [{"k": []}, {"k": []}, {"k": []}]
+    finally:
+        spark.sql(f"DROP VIEW IF EXISTS {view}")
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+@pytest.mark.parametrize(
+    ("stored_expr", "current_expr"),
+    [
+        ("named_struct('a', 10, 'a', 'hello')", "named_struct('A', 30, 'a', 'world')"),
+        ("named_struct('a', 10, 'a', 'hello')", "named_struct('a', 30, 'A', 'world')"),
+        ("named_struct('a', 10, 'a', 'hello')", "named_struct('A', 30, 'A', 'world')"),
+        ("named_struct('a', 10, 'A', 'hello')", "named_struct('A', 30, 'A', 'world')"),
+        ("named_struct('A', 10, 'a', 'hello')", "named_struct('a', 30, 'a', 'world')"),
+        ("named_struct('A', 10, 'a', 'hello')", "named_struct('A', 30, 'A', 'world')"),
+    ],
+)
+def test_temp_view_duplicate_and_case_variant_struct_renames(spark, tmp_path, stored_expr, current_expr):
+    p1 = tmp_path / f"dup_s1_{uuid.uuid4().hex}"
+    p2 = tmp_path / f"dup_s2_{uuid.uuid4().hex}"
+    tbl = f"t_dup_s_{uuid.uuid4().hex}"
+    view = f"v_dup_s_{uuid.uuid4().hex}"
+    prev_cs = spark.conf.get("spark.sql.caseSensitive", "false")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        spark.sql(f"CREATE TABLE {tbl} USING parquet LOCATION '{p1}' AS SELECT 1 AS id, {stored_expr} AS s")
+        spark.sql(f"CREATE OR REPLACE TEMP VIEW {view} AS SELECT * FROM {tbl}")
+
+        spark.sql(f"DROP TABLE {tbl}")
+        spark.sql(f"CREATE TABLE {tbl} USING parquet LOCATION '{p2}' AS SELECT 2 AS id, {current_expr} AS s")
+        res = rows(spark, f"SELECT id, CAST(s AS STRING) FROM {view}")
+        assert res == [(2, "{30, world}")]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", prev_cs)
+        spark.sql(f"DROP VIEW IF EXISTS {view}")
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+def test_iceberg_metadata_location_pin_key_isolation(spark, tmp_path):
+    import shutil
+
+    t1 = tmp_path / "ice_pin_t1"
+    t2 = tmp_path / "ice_pin_t2"
+    name1 = f"t_ice_pin1_{uuid.uuid4().hex}"
+    name2 = f"t_ice_pin2_{uuid.uuid4().hex}"
+    try:
+        spark.sql(f"CREATE TABLE {name1} (id INT) USING iceberg LOCATION '{t1}'")
+        spark.sql(f"INSERT INTO {name1} VALUES (111)")
+        spark.sql(f"CREATE TABLE {name2} (id INT) USING iceberg LOCATION '{t2}'")
+        spark.sql(f"INSERT INTO {name2} VALUES (222)")
+
+        meta1 = sorted((t1 / "metadata").glob("*.metadata.json"))[-1]
+        meta2 = sorted((t2 / "metadata").glob("*.metadata.json"))[-1]
+
+        # Place t1's metadata at `<t1>/<t2_without_leading_slash>/metadata/<meta2.name>` so
+        # `table_metadata_location(t1, str(meta2))` would collide with `file://<nested>` if
+        # `IcebergPinKey` conflated store-relative object paths with table-prefixed URLs.
+        nested = t1 / str(meta2).lstrip("/")
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(meta1, nested)
+
+        r1 = (
+            spark.read.format("iceberg")
+            .option("table_type", "ICEBERG")
+            .option("metadata_location", str(meta2))
+            .load(str(t1))
+            .selectExpr("'r1' AS src", "id")
+        )
+        r2 = (
+            spark.read.format("iceberg")
+            .option("table_type", "ICEBERG")
+            .option("metadata_location", nested.as_uri())
+            .load(str(t1))
+            .selectExpr("'r2' AS src", "id")
+        )
+        assert sorted(tuple(r) for r in r1.unionAll(r2).collect()) == [("r1", 222), ("r2", 111)]
+
+        # A non-existent relative `metadata_location` must not be masked by an earlier valid pin.
+        valid = (
+            spark.read.format("iceberg")
+            .option("table_type", "ICEBERG")
+            .option("metadata_location", meta1.as_uri())
+            .load(str(t1))
+        )
+        missing = (
+            spark.read.format("iceberg")
+            .option("table_type", "ICEBERG")
+            .option("metadata_location", f"metadata/{meta1.name}")
+            .load(str(t1))
+        )
+        with pytest.raises(Exception, match=r"No such file|not found|NotFound|os error 2"):
+            valid.unionAll(missing).collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name1}")
+        spark.sql(f"DROP TABLE IF EXISTS {name2}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+def test_iceberg_self_reading_write_consistent_with_concurrent_ddl(spark, observer, tmp_path, run_while_planning):
+    # Case 1: Concurrent ADD COLUMNS + INSERT during self-reading INSERT OVERWRITE must fail
+    # schema validation instead of wiping out the concurrent row.
+    p1 = tmp_path / f"ice_ddl_ow_{uuid.uuid4().hex}"
+    t1 = f"t_ice_ow_{uuid.uuid4().hex}"
+    tmp_obs1 = f"obs_ow_{uuid.uuid4().hex}"
+    # Case 2: Concurrent RENAME COLUMN during positional self-reading INSERT INTO must succeed.
+    p2 = tmp_path / f"ice_ddl_ren_{uuid.uuid4().hex}"
+    t2 = f"t_ice_ren_{uuid.uuid4().hex}"
+    tmp_obs2 = f"obs_ren_{uuid.uuid4().hex}"
+    try:
+        spark.sql(f"CREATE TABLE {t1} (id INT) USING iceberg LOCATION '{p1}'")
+        spark.sql(f"INSERT INTO {t1} VALUES (1)")
+
+        def add_col_and_insert():
+            observer.sql(f"CREATE TABLE {tmp_obs1} USING iceberg LOCATION '{p1}'")
+            observer.sql(f"ALTER TABLE {tmp_obs1} ADD COLUMNS (extra STRING)")
+            observer.sql(f"INSERT INTO {tmp_obs1} VALUES (999, 'keep_me')")
+
+        with pytest.raises(Exception, match=r"fields|schema"):
+            run_while_planning(
+                lambda: (
+                    spark.table(t1)
+                    .unionAll(spark.table("hook").selectExpr("h AS id"))
+                    .write.insertInto(t1, overwrite=True)
+                ),
+                add_col_and_insert,
+            )
+        assert sorted(tuple(r) for r in spark.read.format("iceberg").load(str(p1)).collect()) == [
+            (1, None),
+            (999, "keep_me"),
+        ]
+
+        spark.sql(f"CREATE TABLE {t2} (id INT) USING iceberg LOCATION '{p2}'")
+        spark.sql(f"INSERT INTO {t2} VALUES (1)")
+
+        def rename_col():
+            observer.sql(f"CREATE TABLE {tmp_obs2} USING iceberg LOCATION '{p2}'")
+            observer.sql(f"ALTER TABLE {tmp_obs2} RENAME COLUMN id TO id_renamed")
+
+        run_while_planning(
+            lambda: (
+                spark.table(t2)
+                .unionAll(spark.table("hook").selectExpr("h * 100 AS id"))
+                .write.insertInto(t2, overwrite=False)
+            ),
+            rename_col,
+        )
+        df2 = spark.read.format("iceberg").load(str(p2))
+        assert [f.name for f in df2.schema] == ["id_renamed"]
+        assert sorted(tuple(r) for r in df2.collect()) == [(1,), (1,), (100,)]
+    finally:
+        observer.sql(f"DROP TABLE IF EXISTS {tmp_obs1}")
+        observer.sql(f"DROP TABLE IF EXISTS {tmp_obs2}")
+        spark.sql(f"DROP TABLE IF EXISTS {t1}")
+        spark.sql(f"DROP TABLE IF EXISTS {t2}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize("fmt", ["delta", "parquet", "iceberg"])
+@pytest.mark.parametrize("db2_exists", [True, False])
+def test_save_as_table_overwrite_mid_statement_use_database_no_aliasing(
+    spark, tmp_path, run_while_planning, fmt, db2_exists
+):
+    db1 = f"db1_{uuid.uuid4().hex}"
+    db2 = f"db2_{uuid.uuid4().hex}"
+    tbl = f"t_{fmt}_{int(db2_exists)}_{uuid.uuid4().hex}"
+    loc1 = tmp_path / f"{tbl}_db1"
+    loc2 = tmp_path / f"{tbl}_db2"
+    previous = spark.catalog.currentDatabase()
+    try:
+        spark.sql(f"CREATE DATABASE {db1}")
+        spark.sql(f"CREATE DATABASE {db2}")
+        spark.sql(f"CREATE TABLE {db1}.{tbl} (id INT, v INT) USING {fmt} LOCATION '{loc1}'")
+        spark.sql(f"INSERT INTO {db1}.{tbl} VALUES (1, 10)")
+        if db2_exists:
+            spark.sql(f"CREATE TABLE {db2}.{tbl} (id INT, v INT) USING {fmt} LOCATION '{loc2}'")
+            spark.sql(f"INSERT INTO {db2}.{tbl} VALUES (100, 1000)")
+
+        spark.catalog.setCurrentDatabase(db1)
+
+        def write_overwrite():
+            df = (
+                spark.table(tbl)
+                .alias("a")
+                .crossJoin(spark.table(f"{previous}.hook").alias("b"))
+                .selectExpr("a.id + 5 AS id", "a.v AS v")
+            )
+            df.write.format(fmt).mode("overwrite").saveAsTable(tbl)
+
+        run_while_planning(write_overwrite, partial(spark.catalog.setCurrentDatabase, db2))
+
+        assert rows(spark, f"SELECT id, v FROM {db1}.{tbl}") == [(6, 10)]
+        loc1_now = [r[1] for r in spark.sql(f"DESCRIBE EXTENDED {db1}.{tbl}").collect() if r[0] == "Location"]
+        assert loc1_now == [str(loc1)]
+
+        if db2_exists:
+            assert rows(spark, f"SELECT id, v FROM {db2}.{tbl}") == [(100, 1000)]
+            loc2_now = [r[1] for r in spark.sql(f"DESCRIBE EXTENDED {db2}.{tbl}").collect() if r[0] == "Location"]
+            assert loc2_now == [str(loc2)]
+            assert loc1_now != loc2_now
+        else:
+            assert not spark.catalog.tableExists(f"{db2}.{tbl}")
+    finally:
+        spark.catalog.setCurrentDatabase(previous)
+        spark.sql(f"DROP DATABASE IF EXISTS {db1} CASCADE")
+        spark.sql(f"DROP DATABASE IF EXISTS {db2} CASCADE")

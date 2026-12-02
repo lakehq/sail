@@ -49,12 +49,11 @@ impl PlanResolver<'_> {
     /// Begins access for `operation` to a table from a catalog table lookup of the query.
     pub(super) async fn begin_resolved_table_access(
         &self,
-        table: &[String],
         resolved: &LakehouseResolvedTable,
         operation: LakehouseOperation,
     ) -> PlanResult<LakehouseExecutionContext> {
         self.begin_lakehouse_table_access(
-            table,
+            &resolved.execution.catalog_table,
             None,
             resolved.execution.for_operation(operation),
             table_access_purpose(operation),

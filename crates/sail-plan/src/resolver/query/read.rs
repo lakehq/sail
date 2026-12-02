@@ -423,7 +423,6 @@ impl PlanResolver<'_> {
                     CatalogTableRead {
                         status,
                         resolved: resolved.as_ref(),
-                        table_reference: &catalog_reference,
                         options: &options,
                         temporal_options: &temporal_options,
                         read_case_sensitive: self.config.case_sensitive,
@@ -487,7 +486,6 @@ impl PlanResolver<'_> {
         let CatalogTableRead {
             status,
             resolved,
-            table_reference,
             options,
             temporal_options,
             read_case_sensitive,
@@ -546,7 +544,7 @@ impl PlanResolver<'_> {
             .ok_or_else(|| PlanError::internal("catalog table without lakehouse resolution"))?;
         let lakehouse_table = self
             .begin_lakehouse_table_access(
-                table_reference,
+                &resolved.execution.catalog_table,
                 session_catalog,
                 resolved.execution.clone(),
                 access_purpose,
@@ -590,7 +588,7 @@ impl PlanResolver<'_> {
                 self.create_catalog_table_sources(
                     &manager,
                     &data_source_registry,
-                    table_reference,
+                    &resolved.execution.catalog_table,
                     format,
                     resolved.registered_file_table.clone(),
                     info,
@@ -1154,7 +1152,6 @@ pub(super) fn rename_source(
 pub(super) struct CatalogTableRead<'a> {
     pub status: &'a TableStatus,
     pub resolved: Option<&'a LakehouseResolvedTable>,
-    pub table_reference: &'a [String],
     pub options: &'a [(String, String)],
     pub temporal_options: &'a [(String, String)],
     pub read_case_sensitive: bool,
