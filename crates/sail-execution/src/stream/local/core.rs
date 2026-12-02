@@ -8,6 +8,7 @@ use std::time::Duration;
 use datafusion::arrow::datatypes::SchemaRef;
 use log::info;
 use sail_common::actor::ActorContext;
+use sail_common::process_memory::available_memory;
 use sail_common_datafusion::error::CommonErrorCause;
 
 use crate::error::{ExecutionError, ExecutionResult};
@@ -15,7 +16,6 @@ use crate::id::{JobId, TaskKey, TaskStreamKey, TaskStreamKeyDisplay, TaskStreamK
 use crate::stream::error::TaskStreamError;
 use crate::stream::local::memory::MemoryStream;
 use crate::stream::local::options::LocalStreamManagerOptions;
-use crate::stream::local::process_memory::available_memory;
 use crate::stream::local::queue::{QueueLimit, StreamMemory};
 use crate::stream::local::{LocalStreamManager, LocalStreamState};
 use crate::stream::reader::TaskStreamSource;

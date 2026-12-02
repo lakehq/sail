@@ -133,9 +133,10 @@ impl JobSession {
 /// A setting stays worker-local when it describes the worker process rather than the query:
 ///
 /// * The runtime environment (memory pool, spill and temporary files, object stores and file
-///   caches), the session extensions (shuffle and repartition buffers, Delta table cache), the
-///   functions, and the session ID, which scopes cache entries to the object stores of the
-///   worker. These are not options, so they come from the worker session as a whole.
+///   caches), the session extensions (multipart store provider, shuffle and repartition buffers,
+///   Delta table cache), the functions, and the session ID, which scopes cache entries to the
+///   object stores of the worker. These are not options, so they come from the worker session as a
+///   whole.
 ///   Extensions that only the driver session has (such as the Spark configuration and the
 ///   catalog manager) do not exist on workers, so operators that run on workers read query
 ///   settings from the options only. Built-in functions are not reconfigured with the options
@@ -189,12 +190,18 @@ mod tests {
         DFParquetCompression, DFParquetEncoding, DFParquetStatistics, DFParquetWriterVersion,
         DFTimeUnit, RowGroupRangeAssignment,
     };
+    use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::prelude::{SessionConfig, SessionContext};
-    use sail_common_datafusion::extension::SessionExtensionAccessor;
+    use object_store::memory::InMemory;
+    use sail_common_datafusion::extension::{
+        SessionExtensionAccessor, TaskCommitMessages, task_context_with_extension,
+    };
+    use sail_common_datafusion::session::multipart::MultipartStoreProvider;
     use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
     use sail_common_datafusion::session::time_zone::{
         session_time_zone, set_spark_session_time_zone,
     };
+    use sail_data_source::listing::staging::Publisher;
 
     use super::*;
     use crate::job_runner::constrain_job_context;
@@ -582,10 +589,21 @@ mod tests {
 
     #[test]
     fn job_context_follows_the_driver_except_worker_local_settings() -> Result<()> {
-        let mut config =
-            SessionConfig::new().with_extension(Arc::new(ShuffleWriteConfig::new(1024)));
+        let store = Arc::new(InMemory::new());
+        let multipart = {
+            let store = Arc::clone(&store);
+            Arc::new(MultipartStoreProvider::new(move |_| {
+                Ok(Some(Arc::clone(&store) as _))
+            }))
+        };
+        let mut config = SessionConfig::new()
+            .with_extension(Arc::new(ShuffleWriteConfig::new(1024)))
+            .with_extension(multipart);
         config.options_mut().execution.spill_compression = SpillCompression::Lz4Frame;
-        let worker = SessionContext::new_with_config(config).task_ctx();
+        let session = SessionContext::new_with_config(config);
+        let memory_url = ObjectStoreUrl::parse("memory://")?;
+        session.register_object_store(memory_url.as_ref(), store);
+        let worker = session.task_ctx();
 
         let mut driver = ConfigOptions::default();
         driver.execution.batch_size = ConfigNonZeroUsize::try_new(7)?;
@@ -620,6 +638,17 @@ mod tests {
         assert_eq!(job.session_id(), worker.session_id());
         assert!(Arc::ptr_eq(&job.runtime_env(), &worker.runtime_env()));
         assert_eq!(job.extension::<ShuffleWriteConfig>()?.buffer_size(), 1024);
+        assert!(matches!(
+            Publisher::try_new(&job, &memory_url)?,
+            Publisher::Multipart { .. }
+        ));
+        let commit_messages = Arc::new(TaskCommitMessages::default());
+        let attempt_ctx = task_context_with_extension(&job, Arc::clone(&commit_messages));
+        assert!(matches!(
+            Publisher::try_new(&attempt_ctx, &memory_url)?,
+            Publisher::Multipart { .. }
+        ));
+        assert!(TaskCommitMessages::of(&attempt_ctx).is_some());
         assert_eq!(
             job.scalar_functions().len(),
             worker.scalar_functions().len()

@@ -44,4 +44,5 @@ tower = { workspace = true }
 axum = { workspace = true }
 pin-project-lite = { workspace = true }
 icu_casemap = { workspace = true }
+libc = { workspace = true }
 regex = { workspace = true }
