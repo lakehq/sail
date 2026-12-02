@@ -517,12 +517,35 @@ def test_parquet_empty_partitioned_write(spark, tmp_path):
 )
 def test_parquet_write_compression_in_file_name(spark, tmp_path, compression, suffix, codec):
     path = tmp_path / "compression"
-    spark.range(0, 10, 1, 1).write.option("compression", compression).parquet(str(path))
+    # Pass `compression` to `parquet()` directly because PySpark 3.5's `DataFrameWriter.parquet`
+    # unconditionally calls `self.option("compression", compression)` and wipes any prior option (SPARK-50537).
+    spark.range(0, 10, 1, 1).write.parquet(str(path), compression=compression)
     (file,) = data_files(path)
     assert _PART_FILE_RE.match(file.name) is not None
     assert re.fullmatch(rf"part-00000-{_UUID}-c000{re.escape(suffix)}", file.name) is not None
     if codec is not None:
         assert pq.ParquetFile(path / file).metadata.row_group(0).column(0).compression == codec
+    assert sorted(r.id for r in spark.read.parquet(str(path)).collect()) == list(range(10))
+
+
+@pytest.mark.spark(
+    version=">=4",
+    reason="PySpark 3.5 DataFrameWriter.parquet overwrites the compression option with None (SPARK-50537)",
+)
+@pytest.mark.parametrize(
+    ("compression", "suffix", "codec"),
+    [
+        ("uncompressed", ".parquet", "UNCOMPRESSED"),
+        ("gzip", ".gz.parquet", "GZIP"),
+    ],
+)
+def test_parquet_write_compression_option(spark, tmp_path, compression, suffix, codec):
+    path = tmp_path / "compression"
+    spark.range(0, 10, 1, 1).write.option("compression", compression).parquet(str(path))
+    (file,) = data_files(path)
+    assert _PART_FILE_RE.match(file.name) is not None
+    assert re.fullmatch(rf"part-00000-{_UUID}-c000{re.escape(suffix)}", file.name) is not None
+    assert pq.ParquetFile(path / file).metadata.row_group(0).column(0).compression == codec
     assert sorted(r.id for r in spark.read.parquet(str(path)).collect()) == list(range(10))
 
 

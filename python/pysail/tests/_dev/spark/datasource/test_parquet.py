@@ -157,7 +157,7 @@ def test_parquet_write_modes_with_empty_existing_path(spark, tmp_path):
 def test_parquet_read_write_compressed(spark, sample_df, sample_pandas_df, tmp_path):
     # Test reading a compressed Parquet file written by Sail
     path = str(tmp_path / "parquet_compressed_zstd")
-    sample_df.write.option("compression", "zstd(4)").parquet(path, mode="overwrite")
+    sample_df.write.parquet(path, mode="overwrite", compression="zstd(4)")
     read_df = spark.read.parquet(path)
     assert sample_df.count() == read_df.count()
     assert sorted(sample_df.collect(), key=safe_sort_key) == sorted(read_df.collect(), key=safe_sort_key)
