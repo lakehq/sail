@@ -77,7 +77,7 @@ use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use uuid::Uuid;
 
 use crate::formats::parquet::write::plan_writer_input;
-use crate::formats::parquet::writer::encoder::{logical_size, row_group_byte_limit};
+use crate::formats::parquet::writer::encoder::{logical_size, row_group_fit};
 use crate::formats::parquet::writer::exec::ParquetWriteExec;
 use crate::formats::parquet::writer::file::{MAX_UPLOAD_CONCURRENCY, ParquetFileWriter};
 use crate::formats::parquet::writer::resources::{EncodeLimits, EncodeResources};
@@ -3273,13 +3273,17 @@ fn test_sorting_columns_use_leaf_indices_and_truncate_prefix() -> Result<()> {
     let input_schema = Schema::new(input_fields);
     let writer_schema = Arc::new(Schema::new(file_fields));
 
-    // Partition column `p` is skipped; `x` resolves to Parquet leaf 6 (not top-level index 4!).
+    // Partition column `p` is skipped when clustered; `x` resolves to Parquet leaf 6 (not top-level index 4!).
     let ordering = LexOrdering::new([
         PhysicalSortExpr::new_default(Arc::new(Column::new("p", 0))),
         PhysicalSortExpr::new(Arc::new(Column::new("x", 5)), SortOptions::new(true, false)),
     ])
     .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
-    let sorting = lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema)?;
+    assert_eq!(
+        lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema, false)?,
+        vec![]
+    );
+    let sorting = lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema, true)?;
     assert_eq!(
         sorting,
         vec![SortingColumn {
@@ -3325,12 +3329,12 @@ fn test_sorting_columns_use_leaf_indices_and_truncate_prefix() -> Result<()> {
         ])
         .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
         assert_eq!(
-            lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema)?,
+            lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema, true)?,
             vec![]
         );
     }
 
-    // Valid prefix before a nested column or computed expression is preserved.
+    // Valid prefix before a nested column, computed expression, or unclustered partition column is preserved.
     let expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
         Arc::new(Column::new("d", 4)),
         Operator::Plus,
@@ -3343,7 +3347,22 @@ fn test_sorting_columns_use_leaf_indices_and_truncate_prefix() -> Result<()> {
     ])
     .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
     assert_eq!(
-        lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema)?,
+        lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema, true)?,
+        vec![SortingColumn {
+            column_idx: 5,
+            descending: false,
+            nulls_first: true,
+        }]
+    );
+    let prefix = LexOrdering::new([
+        PhysicalSortExpr::new_default(Arc::new(Column::new("d", 4))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("p", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("x", 5))),
+    ])
+    .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+    let actual = lex_ordering_to_sorting_columns(&prefix, &input_schema, &writer_schema, false)?;
+    assert_eq!(
+        actual,
         vec![SortingColumn {
             column_idx: 5,
             descending: false,
@@ -6284,30 +6303,49 @@ fn test_logical_size_of_arrays() -> Result<()> {
 }
 
 #[test]
-fn test_row_group_byte_limit_follows_the_largest_column() {
+fn test_row_group_fit_enforces_row_group_and_per_column_limits() {
     const MB: usize = 1024 * 1024;
-    // The file has not received rows, so only the limit on a row group applies.
-    assert_eq!(row_group_byte_limit(usize::MAX, 128 * MB, 0, 0), usize::MAX);
-    assert_eq!(row_group_byte_limit(7, 128 * MB, 0, 0), 7);
-    // One column has all values: a row group has the limit on a column.
+    // Zero-byte batches fit completely without dividing by zero.
     assert_eq!(
-        row_group_byte_limit(usize::MAX, 128 * MB, 500, 500),
-        128 * MB
+        row_group_fit(100, &[0, 0], 0, usize::MAX, 128 * MB, [0, 0]),
+        100
     );
-    // The largest of many columns has a tenth of the values.
+    // Batch 0 on a brand-new row group enforces `max_column_chunk_bytes` immediately.
     assert_eq!(
-        row_group_byte_limit(usize::MAX, 128 * MB, 5000, 500),
-        1280 * MB
+        row_group_fit(100, &[256 * MB, 0], 256 * MB, usize::MAX, 128 * MB, [0, 0]),
+        50
     );
-    // The smaller of the two limits applies.
+    // Wide batch where each of 10 columns is 64 MiB (<= 128 MiB) fits all 100 rows (640 MiB total).
     assert_eq!(
-        row_group_byte_limit(256 * MB, 128 * MB, 5000, 500),
-        256 * MB
+        row_group_fit(100, &[64 * MB; 10], 640 * MB, usize::MAX, 128 * MB, [0; 10]),
+        100
     );
-    assert_eq!(row_group_byte_limit(64 * MB, usize::MAX, 500, 500), 64 * MB);
+    // Whole-row-group `byte_room` caps rows when tighter than per-column room.
     assert_eq!(
-        row_group_byte_limit(usize::MAX, usize::MAX, 5000, 500),
-        usize::MAX
+        row_group_fit(100, &[64 * MB; 10], 640 * MB, 256 * MB, 128 * MB, [0; 10]),
+        40
+    );
+    // Explicit `max_row_group_bytes` (`max_column_chunk_bytes == usize::MAX`) ignores per-column cap.
+    assert_eq!(
+        row_group_fit(100, &[256 * MB], 256 * MB, 64 * MB, usize::MAX, [0]),
+        25
+    );
+    // Partially filled open row group limits by the tightest remaining column room.
+    assert_eq!(
+        row_group_fit(
+            100,
+            &[56 * MB, 56 * MB],
+            112 * MB,
+            usize::MAX,
+            128 * MB,
+            [100 * MB, 10 * MB]
+        ),
+        50
+    );
+    // Full column returns 0 rows so the caller seals the open row group first.
+    assert_eq!(
+        row_group_fit(100, &[1, 0], 1, usize::MAX, 128 * MB, [128 * MB, 0]),
+        0
     );
 }
 
@@ -8681,6 +8719,278 @@ fn test_parquet_write_exec_validates_fallback_encoding_at_plan_time() -> Result<
     let mut part_opts = TableParquetOptions::default();
     part_opts.global.encoding = Some(DFParquetEncoding::DeltaBinaryPacked);
     assert!(build_with(part_schema, &["p"], part_opts).is_ok());
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_rows_larger_than_slab_pack_into_multi_row_row_groups() -> Result<()> {
+    const MB: usize = 1024 * 1024;
+
+    // 1. Default `EncodeLimits::new()` on a 2-column schema (`slab_bytes = 2 MiB`) with
+    //    12 rows of 2.5 MiB each (30 MiB < 128 MiB): all 12 rows must pack into 1 row group
+    //    via `submit(false)` slabs instead of sealing 12 separate 1-row row groups.
+    let two_col_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Binary, false),
+    ]));
+    let payloads: Vec<Vec<u8>> = (0..12_u8).map(|i| vec![i; 2 * MB + MB / 2]).collect();
+    let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+    let batch_2col = RecordBatch::try_new(
+        Arc::clone(&two_col_schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..12)),
+            Arc::new(BinaryArray::from_vec(refs)),
+        ],
+    )?;
+    let store_2col: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_2col = test_task(Arc::clone(&store_2col), 0);
+    task_2col.options.global.compression = Some(DFParquetCompression::Uncompressed);
+    task_2col.options.global.dictionary_enabled = Some(false);
+    run_task(task_2col, &two_col_schema, vec![batch_2col.clone()]).await?;
+    let (meta_2col, actual_2col) =
+        read_parquet(read_bytes(store_2col.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    assert_eq!(actual_2col, batch_2col);
+    assert_eq!(meta_2col.num_row_groups(), 1);
+    assert_eq!(meta_2col.row_group(0).num_rows(), 12);
+
+    // 2. 1-column `Utf8View` schema (`slab_bytes = 1 MiB`) with explicit `max_row_group_bytes = 6 MiB`
+    //    and 10 rows of `1.5 MiB + 16 B` view header each, sent both as one 10-row batch and as two
+    //    5-row batches: 4 rows exceed `6 MiB` by `64 B`, so each full row group packs 3 rows (`[3, 3, 3, 1]`)
+    //    rather than sealing 10 1-row row groups.
+    let one_col_schema = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        DataType::Utf8View,
+        false,
+    )]));
+    let strings: Vec<String> = (0..10)
+        .map(|i| char::from(b'a' + i).to_string().repeat(MB + MB / 2))
+        .collect();
+    let full_batch = RecordBatch::try_new(
+        Arc::clone(&one_col_schema),
+        vec![Arc::new(StringViewArray::from(strings))],
+    )?;
+    for input in [
+        vec![full_batch.clone()],
+        vec![full_batch.slice(0, 5), full_batch.slice(5, 5)],
+    ] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = test_task(Arc::clone(&store), 0);
+        task.options.global.compression = Some(DFParquetCompression::Uncompressed);
+        task.options.global.dictionary_enabled = Some(false);
+        task.options.global.max_row_group_bytes = Some((6 * MB).to_string().parse()?);
+        run_task(task, &one_col_schema, input).await?;
+        let (meta, actual) =
+            read_parquet(read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+        assert_eq!(actual, full_batch);
+        let rg_rows: Vec<i64> = meta.row_groups().iter().map(|rg| rg.num_rows()).collect();
+        assert_eq!(rg_rows, vec![3, 3, 3, 1]);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_per_column_chunk_limit_tracks_open_row_group_and_skew() -> Result<()> {
+    const KB: usize = 1024;
+    const MB: usize = 1024 * 1024;
+
+    // 1. Batch 0 single-column cap: a single 2,000-row batch (~195.3 MiB in `c0`) on a brand-new file
+    //    must split around 128 MiB (~1,310 rows) rather than putting all 2,000 rows in Row Group 0.
+    let one_schema = Arc::new(Schema::new(vec![Field::new("c0", DataType::Binary, false)]));
+    let row_100k = vec![0x5a_u8; 100 * KB];
+    let make_bin = |rows: usize, fill: &[u8]| -> ArrayRef {
+        Arc::new(BinaryArray::from_vec(vec![fill; rows]))
+    };
+    let batch0 = RecordBatch::try_new(Arc::clone(&one_schema), vec![make_bin(2_000, &row_100k)])?;
+    let store0: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task0 = test_task(Arc::clone(&store0), 0);
+    task0.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task0.options.global.dictionary_enabled = Some(false);
+    run_task(task0, &one_schema, vec![batch0]).await?;
+    let (meta0, _) =
+        read_parquet(read_bytes(store0.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    let rg0_rows: Vec<i64> = meta0.row_groups().iter().map(|rg| rg.num_rows()).collect();
+    assert_eq!(rg0_rows.len(), 2, "{rg0_rows:?}");
+    assert!(rg0_rows[0] >= 1_300 && rg0_rows[0] <= 1_320, "{rg0_rows:?}");
+    assert_eq!(rg0_rows.iter().sum::<i64>(), 2_000);
+
+    // 2. Shifting column skew across row groups (`FC-01`):
+    //    Phase 1 (1,400 rows): `c1..c3` each hold 100 KiB/row (~136.7 MiB/col), `c0` holds 0 B.
+    //    Phase 2 (2,800 rows): `c0` holds 100 KiB/row (~273.4 MiB), `c1..c3` hold 0 B.
+    //    `seal()` must reset `row_group_column_bytes` so `c0` in Phase 2 is capped near 128 MiB
+    //    (~1,310 rows per row group) instead of growing to ~384 MiB under file-wide skew ratios.
+    let four_schema = Arc::new(Schema::new(vec![
+        Field::new("c0", DataType::Binary, false),
+        Field::new("c1", DataType::Binary, false),
+        Field::new("c2", DataType::Binary, false),
+        Field::new("c3", DataType::Binary, false),
+    ]));
+    let phase1 = RecordBatch::try_new(
+        Arc::clone(&four_schema),
+        vec![
+            make_bin(1_400, &[]),
+            make_bin(1_400, &row_100k),
+            make_bin(1_400, &row_100k),
+            make_bin(1_400, &row_100k),
+        ],
+    )?;
+    let phase2 = RecordBatch::try_new(
+        Arc::clone(&four_schema),
+        vec![
+            make_bin(2_800, &row_100k),
+            make_bin(2_800, &[]),
+            make_bin(2_800, &[]),
+            make_bin(2_800, &[]),
+        ],
+    )?;
+    let store_skew: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_skew = test_task(Arc::clone(&store_skew), 0);
+    task_skew.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task_skew.options.global.dictionary_enabled = Some(false);
+    run_task(task_skew, &four_schema, vec![phase1, phase2]).await?;
+    let (meta_skew, _) =
+        read_parquet(read_bytes(store_skew.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    let skew_rows: Vec<i64> = meta_skew
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows())
+        .collect();
+    assert_eq!(skew_rows.len(), 4, "{skew_rows:?}");
+    assert!(skew_rows.iter().all(|&r| r <= 1_400), "{skew_rows:?}");
+    assert_eq!(skew_rows.iter().sum::<i64>(), 4_200);
+
+    // 3. Within-batch front-loaded skew: open row group has 3.5 MiB under a 4 MiB limit,
+    //    followed by a 2,000-row `Utf8View` batch where Row 0 is 2 MiB and Rows 1..2,000 are empty.
+    //    Row Group 0 must seal at 35 rows *before* Row 0 rather than letting Row 0 overshoot to 5.5 MiB.
+    let view_schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        DataType::Utf8View,
+        false,
+    )]));
+    let s_100k = "x".repeat(100 * KB);
+    let warm_batch = RecordBatch::try_new(
+        Arc::clone(&view_schema),
+        vec![Arc::new(StringViewArray::from(vec![s_100k.as_str(); 35]))],
+    )?;
+    let big_first = "y".repeat(2 * MB);
+    let mut front_vals = Vec::with_capacity(2_000);
+    front_vals.push(big_first.as_str());
+    front_vals.resize(2_000, "");
+    let front_batch = RecordBatch::try_new(
+        Arc::clone(&view_schema),
+        vec![Arc::new(StringViewArray::from(front_vals))],
+    )?;
+    let store_front: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_front = test_task(Arc::clone(&store_front), 0);
+    task_front.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task_front.options.global.dictionary_enabled = Some(false);
+    task_front.options.global.max_row_group_bytes = Some((4 * MB).to_string().parse()?);
+    run_task(task_front, &view_schema, vec![warm_batch, front_batch]).await?;
+    let (meta_front, _) =
+        read_parquet(read_bytes(store_front.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    let front_rg_rows: Vec<i64> = meta_front
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows())
+        .collect();
+    assert_eq!(front_rg_rows, vec![35, 2_000]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_partition_sorting_columns_guarded_by_clustering() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p0", DataType::Utf8, true),
+        Field::new("p1", DataType::Int32, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    // Sorted by `(p0 ASC NULLS FIRST, val ASC)` (and also `(p0 ASC NULLS FIRST, p1 ASC, val ASC)`):
+    // `None` and `Some("__HIVE_DEFAULT_PARTITION__")` collide on directory `p0=__HIVE_DEFAULT_PARTITION__/p1=1`.
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec![
+                None,
+                None,
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                Some("other"),
+            ])),
+            Arc::new(Int32Array::from(vec![1, 1, 1, 1, 2])),
+            Arc::new(Int64Array::from(vec![100, 200, 1, 2, 50])),
+        ],
+    )?;
+
+    // 1. Unclustered (`ordering = [p0 ASC, val ASC]`, missing `p1`): both colliding `p0` runs merge
+    //    into one file with `val = [100, 200, 1, 2]`, so `sorting_columns` MUST be `None`
+    //    (tested for both direct open files and `Overflow` with `max_open_files = 1`).
+    let unclustered_ordering = LexOrdering::new([
+        PhysicalSortExpr::new_default(Arc::new(Column::new("p0", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("val", 2))),
+    ])
+    .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+    for max_open_files in [100, 1] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = partition_task(Arc::clone(&store), 0, &["p0", "p1"]);
+        task.max_open_files = max_open_files;
+        task.ordering = Some(unclustered_ordering.clone());
+        task.write_sorting_columns = true;
+        // Put `"other"` first when testing `Overflow` (`max_open_files = 1`) so the colliding
+        // partition spills through `Overflow` and merges into one file.
+        let input_batch = if max_open_files == 1 {
+            concat_batches(&schema, &[batch.slice(4, 1), batch.slice(0, 4)])?
+        } else {
+            batch.clone()
+        };
+        run_task(task, &schema, vec![input_batch]).await?;
+        let files = list_files(store.as_ref()).await?;
+        let hive_files: Vec<_> = files
+            .iter()
+            .filter(|(name, _)| name.contains("p0=__HIVE_DEFAULT_PARTITION__/p1=1/"))
+            .collect();
+        assert_eq!(hive_files.len(), 1, "mof={max_open_files} {files:?}");
+        let (meta, data) = read_parquet(read_bytes(store.as_ref(), &hive_files[0].0).await?)?;
+        let vals: Vec<i64> = data.column(0).as_primitive::<Int64Type>().values().to_vec();
+        assert_eq!(vals, vec![100, 200, 1, 2]);
+        assert_eq!(meta.row_group(0).sorting_columns(), None);
+    }
+
+    // 2. Clustered (`ordering = [p0 ASC, p1 ASC, val ASC]`): separate raw keys split into
+    //    2 files (`[100, 200]` and `[1, 2]`), and both files record `SortingColumn(0)`.
+    let clustered_ordering = LexOrdering::new([
+        PhysicalSortExpr::new_default(Arc::new(Column::new("p0", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("p1", 1))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("val", 2))),
+    ])
+    .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+    let store_clustered: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_clustered = partition_task(Arc::clone(&store_clustered), 0, &["p0", "p1"]);
+    task_clustered.ordering = Some(clustered_ordering);
+    task_clustered.write_sorting_columns = true;
+    run_task(task_clustered, &schema, vec![batch]).await?;
+    let files_clustered = list_files(store_clustered.as_ref()).await?;
+    let hive_clustered: Vec<_> = files_clustered
+        .iter()
+        .filter(|(name, _)| name.contains("p0=__HIVE_DEFAULT_PARTITION__/p1=1/"))
+        .collect();
+    assert_eq!(hive_clustered.len(), 2, "{files_clustered:?}");
+    let mut per_file_vals = Vec::new();
+    for (path, _) in hive_clustered {
+        let (meta, data) = read_parquet(read_bytes(store_clustered.as_ref(), path).await?)?;
+        assert_eq!(
+            meta.row_group(0).sorting_columns(),
+            Some(&vec![SortingColumn {
+                column_idx: 0,
+                descending: false,
+                nulls_first: true,
+            }])
+        );
+        let vals: Vec<i64> = data.column(0).as_primitive::<Int64Type>().values().to_vec();
+        assert!(vals.is_sorted(), "{vals:?}");
+        per_file_vals.push(vals);
+    }
+    assert_eq!(per_file_vals, vec![vec![100, 200], vec![1, 2]]);
 
     Ok(())
 }

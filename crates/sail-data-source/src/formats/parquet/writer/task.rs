@@ -301,6 +301,7 @@ impl FileFactory {
         files: Arc<TaskFiles>,
         input_schema: &SchemaRef,
         schema: SchemaRef,
+        skip_partition_columns: bool,
         resources: Arc<EncodeResources>,
     ) -> Result<Self> {
         let schema = file_schema(&schema);
@@ -310,7 +311,9 @@ impl FileFactory {
             .ordering
             .as_ref()
             .filter(|_| task.write_sorting_columns)
-            .and_then(|ordering| sorting_columns(ordering, input_schema, &schema))
+            .and_then(|ordering| {
+                sorting_columns(ordering, input_schema, &schema, skip_partition_columns)
+            })
         {
             builder = builder.set_sorting_columns(Some(sorting));
         }
@@ -374,8 +377,9 @@ fn sorting_columns(
     ordering: &LexOrdering,
     input_schema: &SchemaRef,
     schema: &SchemaRef,
+    skip_partition_columns: bool,
 ) -> Option<Vec<SortingColumn>> {
-    lex_ordering_to_sorting_columns(ordering, input_schema, schema)
+    lex_ordering_to_sorting_columns(ordering, input_schema, schema, skip_partition_columns)
         .ok()
         .filter(|columns| !columns.is_empty())
 }
@@ -793,7 +797,18 @@ async fn write_files(
     };
     let batch_size = task.context.session_config().batch_size();
     let partitioned = !task.partition_columns.is_empty();
-    let factory = FileFactory::try_new(task, Arc::clone(&files), &input_schema, schema, resources)?;
+    let skip_partition_columns = match &output {
+        TaskOutput::Directory(_) => true,
+        TaskOutput::Partitioned(x) => x.is_clustered(),
+    };
+    let factory = FileFactory::try_new(
+        task,
+        Arc::clone(&files),
+        &input_schema,
+        schema,
+        skip_partition_columns,
+        resources,
+    )?;
     // The batches of a partitioned write are divided by their partition keys,
     // which has a cost for each batch and each key that does not depend on
     // the rows. So batches with fewer rows than half a batch of the session,

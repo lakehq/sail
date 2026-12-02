@@ -1181,3 +1181,38 @@ def test_parquet_write_rejects_invalid_arrow_decimal_at_plan_time(spark, tmp_pat
     with pytest.raises(Exception, match=ree_err_part):
         df_ree.write.partitionBy("r").parquet(str(out_ree_part))
     assert not out_ree_part.exists()
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Checks Sail Parquet row-group and slab sizing invariants")
+def test_parquet_row_group_sizing_with_large_rows_and_shifting_column_skew(spark, tmp_path):
+    # CR-01: 12 rows of ~2.5 MiB each on a 2-column schema (slab_bytes = 2 MiB, < 128 MiB cap)
+    # must pack into a single 12-row row group rather than sealing 12 separate 1-row row groups.
+    large_rows_out = tmp_path / "large_rows"
+    spark.sql(
+        "SELECT id, concat(lpad(CAST(id AS STRING), 4, '0'), repeat('x', 2621440)) AS payload FROM range(0, 12, 1, 1)"
+    ).coalesce(1).write.parquet(str(large_rows_out))
+    (large_file,) = data_files(large_rows_out)
+    large_meta = pq.read_metadata(large_rows_out / large_file)
+    assert large_meta.num_rows == 12
+    assert large_meta.num_row_groups == 1
+    actual_len = spark.read.parquet(str(large_rows_out)).selectExpr("sum(length(payload)) AS n").collect()[0].n
+    assert actual_len == 12 * 2_621_444
+
+    # FC-01: Shifting column skew across row groups (`c1..c3` heavy in rows 0..1400, then `c0` heavy
+    # in rows 1400..4200 at 100 KiB/row) must reset per-column byte tracking on row-group seal and cap
+    # `c0` near 128 MiB (~1,310 rows/row group) instead of letting file-wide skew triple the cap.
+    skew_out = tmp_path / "shifting_skew"
+    spark.sql(
+        "SELECT "
+        "CASE WHEN id < 1400 THEN '' ELSE repeat(chr(65 + CAST(id % 4 AS INT)), 102400) END AS c0, "
+        "CASE WHEN id < 1400 THEN repeat(chr(69 + CAST(id % 4 AS INT)), 102400) ELSE '' END AS c1, "
+        "CASE WHEN id < 1400 THEN repeat(chr(73 + CAST(id % 4 AS INT)), 102400) ELSE '' END AS c2, "
+        "CASE WHEN id < 1400 THEN repeat(chr(77 + CAST(id % 4 AS INT)), 102400) ELSE '' END AS c3 "
+        "FROM range(0, 4200, 1, 1)"
+    ).coalesce(1).write.parquet(str(skew_out))
+    (skew_file,) = data_files(skew_out)
+    skew_meta = pq.read_metadata(skew_out / skew_file)
+    rg_rows = [skew_meta.row_group(i).num_rows for i in range(skew_meta.num_row_groups)]
+    assert sum(rg_rows) == 4200
+    assert len(rg_rows) == 4, rg_rows
+    assert all(r <= 1400 for r in rg_rows), rg_rows
