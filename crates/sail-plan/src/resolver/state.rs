@@ -778,16 +778,6 @@ impl PlanResolverState {
                 .entry(key)
                 .or_insert_with(|| Arc::new((status, Some(resolved)))),
         );
-        if let Some(catalog) = lookup.0.catalog.as_ref() {
-            let canonical: Vec<String> = std::iter::once(catalog.clone())
-                .chain(lookup.0.database.iter().cloned())
-                .chain(std::iter::once(lookup.0.name.clone()))
-                .collect();
-            if canonical != name {
-                self.catalog_table_lookups
-                    .insert((session_catalog, canonical), Arc::clone(&lookup));
-            }
-        }
         self.catalog_table_lookups
             .insert((session_catalog, name), Arc::clone(&lookup));
         lookup

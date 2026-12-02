@@ -1247,49 +1247,44 @@ async fn test_table_spellings_in_a_nested_database_share_one_catalog_load() -> T
 #[tokio::test]
 async fn test_names_that_the_catalog_returns_one_table_for_share_the_first_load() -> TestResult {
     let fixture = Fixture::try_new_with_names(TableNames::IgnoreCase, &[]).await?;
-    // When the first lookup resolves a non-canonical spelling (`T`), caching the returned
-    // canonical FQN (`t`) lets subsequent canonical references reuse it with a single load.
+    // The catalog is asked for each distinct name spelling, and both references share the first
+    // load once the catalog confirms the same table identity.
     for (sql, requests) in [
         (
             "SELECT * FROM t a JOIN T b ON a.k = b.k",
-            vec!["table t", "table T"],
+            ["table t", "table T"],
         ),
         (
             "SELECT * FROM T a JOIN default.t b ON a.k = b.k",
-            vec!["table T"],
+            ["table T", "table t"],
         ),
         (
             "SELECT (SELECT max(v) FROM t), (SELECT max(v) FROM sail.default.T), \
                 (SELECT max(v) FROM default.T)",
-            vec!["table t", "table T"],
+            ["table t", "table T"],
         ),
     ] {
         let resolution = fixture.resolve(sql).await?;
-        assert_eq!(
-            resolution.requests,
-            requests.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            "{sql}"
-        );
-        resolution.assert_loads(requests.len(), 1, sql);
+        assert_eq!(resolution.requests, requests.map(str::to_string), "{sql}");
+        resolution.assert_loads(2, 1, sql);
     }
     // The names keep their own read options and time travel on the shared load.
     let sql = "SELECT * FROM t a JOIN T VERSION AS OF 1 b ON a.k = b.k";
     let sources = fixture.resolve(sql).await?.assert_loads(2, 2, sql);
     assert_eq!(sources[0].snapshot, sources[1].snapshot, "{sql}");
     // A write is planned on the first load, and carries the name of that load.
-    for (sql, name, expected_loads) in [
-        ("INSERT INTO T SELECT * FROM t", "t", 2),
-        ("INSERT INTO t SELECT * FROM T", "T", 1),
-        ("DELETE FROM T WHERE k IN (SELECT k FROM t)", "T", 1),
+    for (sql, name) in [
+        ("INSERT INTO T SELECT * FROM t", "t"),
+        ("INSERT INTO t SELECT * FROM T", "T"),
+        ("DELETE FROM T WHERE k IN (SELECT k FROM t)", "T"),
         (
             "MERGE INTO t a USING T b ON a.k = b.k WHEN MATCHED THEN DELETE",
             "t",
-            2,
         ),
     ] {
         let resolution = fixture.resolve(sql).await?;
         let writes = resolution.writes.clone();
-        let sources = resolution.assert_loads(expected_loads, 1, sql);
+        let sources = resolution.assert_loads(2, 1, sql);
         assert_eq!(writes.len(), 1, "{sql}");
         assert_eq!(
             writes[0].snapshot,
@@ -1320,13 +1315,13 @@ async fn test_table_with_and_without_the_default_database_part_share_the_first_l
     for (sql, expected_loads) in [
         (
             "SELECT * FROM schema.t a JOIN main.schema.t b ON a.k = b.k",
-            1,
+            2,
         ),
         (
             "SELECT * FROM main.schema.t a JOIN sail.schema.t b ON a.k = b.k",
             2,
         ),
-        ("INSERT INTO main.schema.t SELECT * FROM schema.t", 1),
+        ("INSERT INTO main.schema.t SELECT * FROM schema.t", 2),
         ("SELECT * FROM schema.t a JOIN v b ON a.k = b.k", 1),
         ("SELECT * FROM v a JOIN schema.t b ON a.k = b.k", 1),
         ("INSERT INTO schema.t SELECT * FROM v", 1),
@@ -1361,13 +1356,29 @@ async fn test_names_that_the_catalog_returns_different_tables_for_are_not_merged
     let sources = resolution.assert_loads(2, 1, sql);
     assert_ne!(writes[0].snapshot, Some(sources[0].snapshot.clone()));
 
-    // Two tables that the catalog returns one name for, at different locations.
+    // Two tables that the catalog returns one name for, at different locations (both orders
+    // and cross-table INSERT must keep `t` and `T` distinct).
     let fixture = Fixture::try_new_with_names(TableNames::ReturnLowercase, &[]).await?;
     fixture
         .create_table_at(&["T"], &["k", "w"], "memory:///other")
         .await?;
     let sql = "SELECT (SELECT max(v) FROM t), (SELECT max(w) FROM T)";
     fixture.resolve(sql).await?.assert_loads(2, 2, sql);
+    // Probe 2A-1: reading `T` first must not poison the lookup cache for `t`.
+    let sql = "SELECT (SELECT max(w) FROM T), (SELECT max(v) FROM t)";
+    fixture.resolve(sql).await?.assert_loads(2, 2, sql);
+    // Probe 2A-2: inserting into `t` from `T` must target `t`, not `T`.
+    let sql = "INSERT INTO t SELECT k, w FROM T";
+    let resolution = fixture.resolve(sql).await?;
+    let writes = resolution.writes.clone();
+    let sources = resolution.assert_loads(2, 1, sql);
+    assert_eq!(writes.len(), 1, "{sql}");
+    assert_eq!(
+        writes[0].catalog_table,
+        Some(full_name()),
+        "write must target `t`, not `T`"
+    );
+    assert_ne!(writes[0].snapshot, Some(sources[0].snapshot.clone()));
 
     // The same database and table name in two catalogs.
     let fixture = Fixture::try_new_with_names(TableNames::IgnoreCase, &[]).await?;
@@ -1377,7 +1388,7 @@ async fn test_names_that_the_catalog_returns_different_tables_for_are_not_merged
     let sql = "SELECT (SELECT max(v) FROM T), (SELECT max(w) FROM second.default.t), \
         (SELECT max(w) FROM second.default.T), (SELECT max(v) FROM t)";
     let second = fixture.second.loads.load(Ordering::SeqCst);
-    fixture.resolve(sql).await?.assert_loads(1, 2, sql);
+    fixture.resolve(sql).await?.assert_loads(2, 2, sql);
     assert_eq!(fixture.second.loads.load(Ordering::SeqCst) - second, 2);
     Ok(())
 }
@@ -1394,6 +1405,57 @@ async fn test_view_is_not_merged_with_the_table_that_the_catalog_returns_its_nam
     // The table `v`, and the view `V` over the table `t`.
     let sql = "SELECT (SELECT max(x) FROM v), (SELECT max(w) FROM V)";
     fixture.resolve(sql).await?.assert_loads(2, 2, sql);
+
+    // Probe 2B: table `V` read first must not shadow catalog view `v`.
+    let fixture = Fixture::try_new_with_names(
+        TableNames::ReturnLowercase,
+        &["CREATE VIEW v AS SELECT k, v AS w FROM t"],
+    )
+    .await?;
+    fixture.create_table(&["V"], &["k", "x"]).await?;
+    let sql = "SELECT (SELECT max(x) FROM V), (SELECT max(w) FROM v)";
+    fixture.resolve(sql).await?.assert_loads(2, 2, sql);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_non_canonical_lookup_does_not_overwrite_cached_canonical_lookup() -> TestResult {
+    // Probe 2C: under IgnoreCase, resolving `T` after `t` is concurrently replaced must not
+    // overwrite the already-cached canonical lookup for `t` (`default.t`).
+    let setup = || async {
+        let fixture = Fixture::try_new_with_names(TableNames::IgnoreCase, &[]).await?;
+        let manager = fixture.session.extension::<CatalogManager>()?;
+        fixture.on_request("T", async move {
+            let _ = manager
+                .drop_table(
+                    &["t"],
+                    DropTableOptions {
+                        if_exists: false,
+                        purge: false,
+                    },
+                )
+                .await;
+            let mut options = create_table_options(&["k", "w"]);
+            options.location = Some("memory:///replaced".to_string());
+            let _ = manager.create_table(&["t"], options).await;
+        })?;
+        Ok::<_, Box<dyn std::error::Error>>(fixture)
+    };
+
+    let fixture = setup().await?;
+    let sql =
+        "SELECT (SELECT max(v) FROM t), (SELECT max(w) FROM T), (SELECT max(v) FROM default.t)";
+    let sources = fixture.resolve(sql).await?.assert_loads(2, 2, sql);
+    assert_ne!(sources[0].snapshot, sources[1].snapshot, "{sql}");
+
+    let fixture = setup().await?;
+    let sql =
+        "SELECT (SELECT max(v) FROM t), (SELECT max(w) FROM T), (SELECT max(w) FROM default.t)";
+    let resolution = fixture.resolve(sql).await?;
+    assert!(
+        resolution.error.is_some(),
+        "default.t must keep original `t (k, v)` lookup and reject replaced column `w`"
+    );
     Ok(())
 }
 

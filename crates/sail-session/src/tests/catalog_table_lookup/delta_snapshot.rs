@@ -503,27 +503,86 @@ async fn test_delta_self_reading_write_infer_metadata_uses_pinned_snapshot() -> 
     Ok(())
 }
 
+/// Initial v0 commit for `d (k BIGINT, v BIGINT)` with `delta.checkpointInterval = 1`.
+fn checkpointed_initial_commit(id: &str) -> (Path, String) {
+    let path = Path::from(format!("d/_delta_log/{:020}.json", 0));
+    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
+    let contents = format!(
+        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
+{{"metaData":{{"id":"{id}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.enableChangeDataFeed":"true","delta.checkpointInterval":"1"}}}}}}
+"#
+    );
+    (path, contents)
+}
+
+async fn run_sql_collect(
+    session: &SessionContext,
+    sql: &str,
+) -> Result<Vec<datafusion::arrow::array::RecordBatch>, String> {
+    let ast = parse_one_statement(sql).map_err(|e| e.to_string())?;
+    let spec_plan = from_ast_statement(ast).map_err(|e| e.to_string())?;
+    let logical = Box::pin(
+        PlanResolver::new(session, Arc::new(PlanConfig::default()))
+            .with_shared_ctes()
+            .resolve_named_plan(spec_plan),
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .plan;
+    let physical = Box::pin(session.state().create_physical_plan(&logical))
+        .await
+        .map_err(|e| e.to_string())?;
+    let batches = Box::pin(collect(physical, session.state().task_ctx()))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(batches)
+}
+
+fn require_err<T, E>(result: Result<T, E>, message: &str) -> TestResult<E> {
+    match result {
+        Ok(_) => Err(message.into()),
+        Err(err) => Ok(err),
+    }
+}
+
 #[tokio::test]
 async fn test_delta_self_reading_insert_succeeds_after_checkpoint_log_cleanup() -> TestResult {
     let (fixture, store) =
-        Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+        Fixture::try_new_with_delta_commit(checkpointed_initial_commit("first")).await?;
 
-    // Simulate checkpoint log cleanup deleting expired commit v0 after the statement's read
-    // already pinned v0 in memory.
+    // Commit a real v1 + checkpoint on the same table ID `"first"`, then delete expired v0
+    // after the statement's read has already pinned v0 in memory.
+    let session = fixture.session.clone();
     let log = Arc::clone(&store);
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
     fixture.on_request("t", async move {
-        let _ = log.delete(&commit(0, "first").0).await;
+        let insert_ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO d VALUES (1, 10)")
+                .await
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if insert_ok {
+            let checkpoint = Path::from("d/_delta_log/00000000000000000001.checkpoint.parquet");
+            let has_checkpoint = log.get(&checkpoint).await.is_ok();
+            let deleted_v0 = log.delete(&commit(0, "first").0).await.is_ok();
+            hook_ok_clone.store(has_checkpoint && deleted_v0, Ordering::SeqCst);
+        }
     })?;
 
-    let sql = "INSERT INTO d SELECT k, v FROM d UNION ALL SELECT k, v FROM t";
+    let sql = "INSERT INTO d SELECT k, v FROM d UNION ALL SELECT k, v FROM t UNION ALL SELECT 2 AS k, 20 AS v";
     let ast = parse_one_statement(sql)?;
     let spec_plan = from_ast_statement(ast)?;
-    let logical = fixture.resolver().resolve_named_plan(spec_plan).await?.plan;
-    let physical = fixture
-        .session
-        .state()
-        .create_physical_plan(&logical)
-        .await?;
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(spec_plan))
+        .await?
+        .plan;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert!(
+        hook_ok.load(Ordering::SeqCst),
+        "hook must have written v1 checkpoint and deleted v0"
+    );
     let mut base_version = None;
     physical.apply(|plan| {
         if let Some(commit) = (plan.as_ref() as &dyn std::any::Any)
@@ -538,5 +597,180 @@ async fn test_delta_self_reading_insert_succeeds_after_checkpoint_log_cleanup() 
         Ok(TreeNodeRecursion::Continue)
     })?;
     assert_eq!(base_version, Some(0));
+
+    // Execute the commit end-to-end; v2 must commit cleanly on top of checkpointed v1.
+    Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    assert!(
+        store
+            .get(&Path::from("d/_delta_log/00000000000000000002.json"))
+            .await
+            .is_ok(),
+        "expected v2 commit after checkpoint log cleanup"
+    );
+
+    let batches = Box::pin(run_sql_collect(
+        &fixture.session,
+        "SELECT k, v FROM d ORDER BY k",
+    ))
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let mut rows = Vec::new();
+    for batch in batches {
+        let ks = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .ok_or("expected Int64Array for k")?;
+        let vs = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .ok_or("expected Int64Array for v")?;
+        for i in 0..batch.num_rows() {
+            rows.push((ks.value(i), vs.value(i)));
+        }
+    }
+    assert_eq!(rows, vec![(1, 10), (2, 20)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delta_self_reading_insert_rejects_replaced_table_or_empty_log() -> TestResult {
+    // Probe 1A: drop and recreate `d` at v0 with a new table ID and incompatible schema `(a STRING)`.
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+    let replaced_incompatible = (
+        Path::from(format!("d/_delta_log/{:020}.json", 0)),
+        format!(
+            r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":4}}}}
+{{"metaData":{{"id":"second","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{}","partitionColumns":[],"configuration":{{}}}}}}
+"#,
+            r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"a\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}"#
+        ),
+    );
+    fixture.commit_on_request("t", &store, vec![replaced_incompatible])?;
+
+    let sql = "INSERT INTO d SELECT k, v FROM d UNION ALL SELECT k, v FROM t";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "replaced table with incompatible schema must fail",
+    )?;
+    assert!(
+        err.to_string().contains("was replaced by another table"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        store
+            .get(&Path::from("d/_delta_log/00000000000000000001.json"))
+            .await
+            .is_err(),
+        "must not write commit v1 onto replaced table"
+    );
+
+    // Probe 1B: drop and recreate `d` at v0 with a new table ID and identical schema `(k, v)`.
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+    fixture.commit_on_request("t", &store, vec![initial_commit("second", false)])?;
+
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "replaced table with identical schema must fail",
+    )?;
+    assert!(
+        err.to_string().contains("was replaced by another table"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        store
+            .get(&Path::from("d/_delta_log/00000000000000000001.json"))
+            .await
+            .is_err(),
+        "must not write commit v1 onto replaced table"
+    );
+
+    // Drop and recreate `d` with a new table ID `"second"`, advance it to checkpointed v1,
+    // and delete v0 so `latest.version() > pinned.version()` holds while `id` differs.
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(checkpointed_initial_commit("first")).await?;
+    let session = fixture.session.clone();
+    let log = Arc::clone(&store);
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    fixture.on_request("t", async move {
+        if put(&log, checkpointed_initial_commit("second"))
+            .await
+            .is_ok()
+        {
+            let insert_ok = tokio::spawn(async move {
+                run_sql_collect(&session, "INSERT INTO d VALUES (9, 90)")
+                    .await
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if insert_ok {
+                let checkpoint = Path::from("d/_delta_log/00000000000000000001.checkpoint.parquet");
+                let has_checkpoint = log.get(&checkpoint).await.is_ok();
+                let deleted_v0 = log.delete(&commit(0, "second").0).await.is_ok();
+                hook_ok_clone.store(has_checkpoint && deleted_v0, Ordering::SeqCst);
+            }
+        }
+    })?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    assert!(
+        hook_ok.load(Ordering::SeqCst),
+        "hook must have replaced d with id `second`, written v1 checkpoint, and deleted v0"
+    );
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "replaced table with newer checkpoint must fail",
+    )?;
+    assert!(
+        err.to_string().contains("was replaced by another table"),
+        "unexpected error: {err}"
+    );
+
+    // Deleting v0 with no newer checkpoint (empty `_delta_log/`) must fail.
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(initial_commit("first", false)).await?;
+    let log = Arc::clone(&store);
+    fixture.on_request("t", async move {
+        let _ = log.delete(&commit(0, "first").0).await;
+    })?;
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "missing log without newer checkpoint must fail",
+    )?;
+    assert!(
+        err.to_string().contains("was replaced by another table"),
+        "unexpected error: {err}"
+    );
     Ok(())
 }

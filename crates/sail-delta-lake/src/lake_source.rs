@@ -912,8 +912,10 @@ pub(crate) async fn plan_delta_write(
     let table = match pinned {
         Some(pinned) => Some(
             open_delta_write_base_table(
+                ctx,
                 table_url.clone(),
                 object_store,
+                lakehouse_planning_context,
                 pinned,
                 delta_options.txn_app_id.is_some(),
             )
@@ -1134,11 +1136,14 @@ async fn open_delta_write_planning_table(
 }
 
 /// Opens the version of the table that the statement read, with the commits that the catalog
-/// ratified for the read. Reuses the in-memory pinned snapshot unless transaction actions must
-/// be loaded from the log.
+/// ratified for the read. If that version was already removed by checkpoint log cleanup and
+/// transaction actions are not required, reuses the in-memory pinned snapshot only after
+/// verifying that storage still holds the same table ID at a newer version.
 async fn open_delta_write_base_table(
+    ctx: &dyn Session,
     table_url: Url,
     object_store: Arc<dyn object_store::ObjectStore>,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
     pinned: Arc<DeltaSnapshot>,
     require_transactions: bool,
 ) -> Result<DeltaTable> {
@@ -1148,15 +1153,36 @@ async fn open_delta_write_base_table(
         catalog_managed_commits: pinned.load_config().catalog_managed_commits.clone(),
         ..Default::default()
     };
-    let log_store =
-        create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)?;
+    let log_store = create_logstore_with_object_store(
+        Arc::clone(&object_store),
+        table_url.clone(),
+        StorageConfig,
+    )?;
     let mut table = DeltaTable::new(log_store, table_config);
-    if require_transactions && !pinned.load_config().require_transactions {
-        load_pinned_version(&mut table, &pinned, &table_url).await?;
-    } else {
-        table.state = Some(pinned);
+    match load_pinned_version(&mut table, &pinned, &table_url).await {
+        Ok(()) => Ok(table),
+        Err(err) if !require_transactions && table.state.is_none() => {
+            let latest = open_delta_write_planning_table(
+                ctx,
+                table_url,
+                object_store,
+                lakehouse_table,
+                false,
+            )
+            .await
+            .ok();
+            if let Some(latest_snapshot) = latest.as_ref().and_then(|table| table.snapshot().ok())
+                && latest_snapshot.metadata().id() == pinned.metadata().id()
+                && latest_snapshot.version() > pinned.version()
+            {
+                table.state = Some(pinned);
+                Ok(table)
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
     }
-    Ok(table)
 }
 
 impl DeltaLakeSource {
