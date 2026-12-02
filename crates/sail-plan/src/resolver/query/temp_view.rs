@@ -820,10 +820,10 @@ fn validate_data_type(
         | (DataType::LargeList(a), DataType::LargeList(b))
         | (DataType::ListView(a), DataType::ListView(b))
         | (DataType::LargeListView(a), DataType::LargeListView(b)) => {
-            validate_container_child(a, b, "element", case_sensitive, path, changes)
+            validate_container_child(a, b, case_sensitive, path, changes)
         }
         (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) if sa == sb => {
-            validate_container_child(a, b, "element", case_sensitive, path, changes)
+            validate_container_child(a, b, case_sensitive, path, changes)
         }
         (DataType::Map(a, sa), DataType::Map(b, sb)) if sa == sb => {
             path.push("entries".to_string());
@@ -924,12 +924,11 @@ fn validate_data_type(
 fn validate_container_child(
     stored: &Field,
     current: &Field,
-    label: &str,
     case_sensitive: bool,
     path: &mut Vec<String>,
     changes: &mut Vec<String>,
 ) -> bool {
-    path.push(label.to_string());
+    path.push("element".to_string());
     let mut needs_cast = stored.name() != current.name();
     needs_cast |= validate_field(stored, current, case_sensitive, true, path, changes);
     path.pop();

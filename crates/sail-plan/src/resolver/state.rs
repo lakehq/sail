@@ -88,8 +88,8 @@ impl std::fmt::Debug for SharedTableSource {
 }
 
 struct RecordedViewRead {
-    /// Holds the `TableSource` alive until `end_view_definition` so its address cannot be
-    /// reused by a later allocation before `store_view_plan` runs.
+    /// Holds the `TableSource` alive until `store_view_plan` completes so its address cannot be
+    /// reused by a later allocation while view reads are being matched.
     _source: Arc<dyn TableSource>,
     origin: Arc<TableOrigin>,
     group_id: Option<usize>,

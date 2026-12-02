@@ -513,11 +513,12 @@ impl PlanResolver<'_> {
         let lake_pins_snapshot = lake_source
             .as_ref()
             .is_some_and(|source| source.pins_snapshot(options));
-        let lake_selects_version = lake_source
-            .as_ref()
-            .is_some_and(|source| source.selects_table_version(options));
         let cache_table_source = lake_relation.is_none()
-            && (!is_lake_source || lake_pins_snapshot || lake_selects_version);
+            && (!is_lake_source
+                || lake_pins_snapshot
+                || lake_source
+                    .as_ref()
+                    .is_some_and(|source| source.selects_table_version(options)));
         let source_key = cache_table_source.then(|| TableSourceKey {
             catalog: status.catalog.clone(),
             database: status.database.clone(),

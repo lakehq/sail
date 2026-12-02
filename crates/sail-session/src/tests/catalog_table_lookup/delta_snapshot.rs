@@ -1326,8 +1326,8 @@ async fn test_delta_cdf_skips_source_cache_and_path_key_preserves_option_order()
 }
 
 #[tokio::test]
-async fn test_delta_load_pinned_version_rejects_same_id_metadata_and_protocol_change() -> TestResult
-{
+async fn test_delta_reload_pinned_snapshot_rejects_same_id_metadata_and_protocol_change()
+-> TestResult {
     let sql = "INSERT INTO d SELECT k, v FROM d UNION ALL SELECT k, v FROM t";
     let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
 

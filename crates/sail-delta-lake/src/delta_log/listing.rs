@@ -235,7 +235,7 @@ pub(crate) async fn latest_version_from_listing(
     Ok(latest_version)
 }
 
-pub(crate) fn latest_version_from_entries(entries: &[ObjectMeta]) -> Option<i64> {
+fn latest_version_from_entries(entries: &[ObjectMeta]) -> Option<i64> {
     let mut max_version: Option<i64> = None;
     let mut checkpoint_files = Vec::new();
     for meta in entries {

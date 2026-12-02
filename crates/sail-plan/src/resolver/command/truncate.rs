@@ -33,34 +33,39 @@ impl PlanResolver<'_> {
         };
         // Resolve views before format paths, including temporary views shadowing tables.
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let mut table = table;
-        let mut lookup_table = table.clone();
         let reference: Vec<String> = table.clone().into();
-        let lookup = Self::lookup_catalog_table_or_view(&manager, &reference, state).await;
-        let transactional = match lookup {
+        let lookup_table = match Self::lookup_catalog_table_or_view(&manager, &reference, state)
+            .await
+        {
             Ok(lookup) => {
                 let status = &lookup.0;
                 match &status.kind {
                     TableKind::Table { format, .. } => {
+                        let canonical_name = || {
+                            status
+                                .catalog
+                                .clone()
+                                .into_iter()
+                                .chain(status.database.clone())
+                                .chain(std::iter::once(status.name.clone()))
+                                .collect::<Vec<_>>()
+                        };
+                        if registry
+                            .get_lake_source(&format.to_ascii_lowercase())
+                            .is_err()
+                        {
+                            return self.resolve_catalog_command(CatalogCommand::TruncateTable {
+                                table: canonical_name(),
+                            });
+                        }
                         // A namespace named delta/iceberg is not a format path. Preserve
                         // the catalog resolution for both target metadata and its read plan.
-                        let name = status
-                            .catalog
-                            .clone()
-                            .into_iter()
-                            .chain(status.database.clone())
-                            .chain(std::iter::once(status.name.clone()))
-                            .collect::<Vec<_>>();
-                        table = spec::ObjectName::from(name);
-                        lookup_table = match &lookup.1 {
+                        match &lookup.1 {
                             Some(resolved) => {
                                 spec::ObjectName::from(resolved.execution.catalog_table.clone())
                             }
-                            None => table.clone(),
-                        };
-                        registry
-                            .get_lake_source(&format.to_ascii_lowercase())
-                            .is_ok()
+                            None => spec::ObjectName::from(canonical_name()),
+                        }
                     }
                     _ => {
                         return Err(PlanError::unsupported(format!(
@@ -70,14 +75,9 @@ impl PlanResolver<'_> {
                     }
                 }
             }
-            Err(CatalogError::NotFound(_, _)) if path_format.is_some() => true,
+            Err(CatalogError::NotFound(_, _)) if path_format.is_some() => table,
             Err(error) => return Err(error.into()),
         };
-        if !transactional {
-            return self.resolve_catalog_command(CatalogCommand::TruncateTable {
-                table: table.into(),
-            });
-        }
         let target = self.resolve_row_level_target(&lookup_table, state).await?;
         let source = registry.get_lake_source(&target.format)?;
         let target_plan = Arc::new(
