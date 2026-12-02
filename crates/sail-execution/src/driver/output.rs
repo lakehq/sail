@@ -13,13 +13,13 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream::SelectAll;
 use futures::{Stream, StreamExt};
-use sail_common::actor::ActorContext;
+use sail_common::actor::{Actor, ActorContext};
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::session::job::QueryCancellation;
 use tokio::sync::{mpsc, oneshot};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 
-use crate::driver::{DriverActor, DriverMessage};
+use crate::driver::DriverMessage;
 use crate::id::{JobId, TaskStreamKey, TaskStreamKeyDisplay};
 use crate::stream::error::{TaskStreamError, TaskStreamResult};
 use crate::stream::reader::TaskStreamSource;
@@ -98,12 +98,15 @@ impl JobOutputStream {
     }
 }
 
-pub fn build_job_output(
-    ctx: &mut ActorContext<DriverActor>,
+pub fn build_job_output<T>(
+    ctx: &mut ActorContext<T>,
     job_id: JobId,
     schema: SchemaRef,
     shutdown: Arc<QueryCancellation>,
-) -> (JobOutputManager, SendableRecordBatchStream) {
+) -> (JobOutputManager, SendableRecordBatchStream)
+where
+    T: Actor<Message = DriverMessage>,
+{
     let (sender, receiver) = mpsc::channel(JobOutputItem::CHANNEL_SIZE);
     let (tx, rx) = mpsc::channel(1);
     let handle = ctx.handle().clone();
@@ -128,14 +131,13 @@ pub fn build_job_output(
                     result: sender,
                 })
                 .await;
-            failure = result
-                .await
-                .unwrap_or_else(|_| {
-                    datafusion::common::exec_err!(
-                        "the job is not committed: the driver has stopped before the job has ended"
-                    )
-                })
-                .err();
+            failure = match result.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(DataFusionError::from(e)),
+                Err(_) => Some(datafusion::common::exec_datafusion_err!(
+                    "the job is not committed: the driver has stopped before the job has ended"
+                )),
+            };
         }
         let outcome = match failure {
             Some(_) => JobOutputOutcome::Failed,
@@ -353,11 +355,15 @@ mod tests {
 
     use datafusion::arrow::array::{ArrayRef, Int32Array};
     use futures::task::{ArcWake, waker};
-    use sail_common::actor::ActorSystem;
+    use sail_common::actor::{ActorAction, ActorSystem};
+    use sail_common_datafusion::error::CommitStateUnknownError;
+    use sail_python_udf::error::PyErrExtractor;
 
     use super::*;
+    use crate::driver::DriverActor;
     use crate::driver::job_scheduler::JobState;
     use crate::driver::job_scheduler::commit_tests::driver_options;
+    use crate::error::{ExecutionError, ExecutionResult};
 
     #[derive(Default)]
     struct WakeCounter(AtomicUsize);
@@ -817,6 +823,152 @@ mod tests {
                 );
                 assert!(output.next().await.is_none());
             }
+            Ok(())
+        })
+        .await
+    }
+
+    struct CommitReplyDriver {
+        commit_result: Option<ExecutionResult<()>>,
+        cleaned_up: Option<oneshot::Sender<(JobId, JobOutputOutcome)>>,
+    }
+
+    impl Actor for CommitReplyDriver {
+        type Message = DriverMessage;
+        type Options = (
+            ExecutionResult<()>,
+            oneshot::Sender<(JobId, JobOutputOutcome)>,
+        );
+
+        fn name() -> &'static str {
+            "CommitReplyDriver"
+        }
+
+        fn new((commit_result, cleaned_up): Self::Options) -> Self {
+            Self {
+                commit_result: Some(commit_result),
+                cleaned_up: Some(cleaned_up),
+            }
+        }
+
+        async fn receive(
+            &mut self,
+            _ctx: &mut ActorContext<Self>,
+            message: Self::Message,
+        ) -> ActorAction {
+            match message {
+                DriverMessage::CommitJob { result, .. } => {
+                    if let Some(commit_result) = self.commit_result.take() {
+                        let _ = result.send(commit_result);
+                    }
+                }
+                DriverMessage::CleanUpJob { job_id, outcome } => {
+                    if let Some(cleaned_up) = self.cleaned_up.take() {
+                        let _ = cleaned_up.send((job_id, outcome));
+                    }
+                }
+                _ => {}
+            }
+            ActorAction::Continue
+        }
+    }
+
+    async fn output_after_commit_reply(
+        system: &mut ActorSystem,
+        commit_result: ExecutionResult<()>,
+    ) -> std::result::Result<
+        (
+            DataFusionError,
+            oneshot::Receiver<(JobId, JobOutputOutcome)>,
+            ActorContext<CommitReplyDriver>,
+        ),
+        TestError,
+    > {
+        let (cleanup_tx, cleanup_rx) = oneshot::channel();
+        let driver = system.spawn::<CommitReplyDriver>((commit_result, cleanup_tx));
+        let mut ctx = ActorContext::new(&driver);
+        let schema = batch()?.schema();
+        let shutdown = Arc::new(QueryCancellation::default());
+        let (manager, mut output) =
+            build_job_output(&mut ctx, stream_key().job_id, schema, shutdown);
+        manager
+            .handle()
+            .send(JobOutputItem::Stream {
+                key: stream_key(),
+                stream: Box::pin(futures::stream::iter([Ok(batch()?)])),
+                retry_cause: None,
+            })
+            .await;
+        drop(manager);
+
+        assert_eq!(output.next().await.transpose()?, Some(batch()?));
+        let Some(Err(error)) = output.next().await else {
+            return Err("expected commit error in job output stream".into());
+        };
+        assert!(output.next().await.is_none());
+        Ok((error, cleanup_rx, ctx))
+    }
+
+    #[tokio::test]
+    async fn commit_state_unknown_error_preserves_downcast_and_cleans_up_as_failed()
+    -> std::result::Result<(), TestError> {
+        with_timeout(async {
+            let mut system = ActorSystem::new();
+            let commit_error =
+                ExecutionError::DataFusionError(DataFusionError::External(Box::new(
+                    CommitStateUnknownError::from("catalog commit may have succeeded".to_string()),
+                )));
+            let (error, cleanup_rx, _ctx) =
+                output_after_commit_reply(&mut system, Err(commit_error)).await?;
+
+            assert!(
+                matches!(
+                    &error,
+                    DataFusionError::External(source)
+                        if source.downcast_ref::<CommitStateUnknownError>().is_some()
+                ),
+                "{error:?}"
+            );
+            let cause = CommonErrorCause::new::<PyErrExtractor>(&error);
+            assert!(
+                matches!(
+                    &cause,
+                    CommonErrorCause::CommitStateUnknown(message)
+                        if message == "commit state unknown: catalog commit may have succeeded"
+                ),
+                "{cause:?}"
+            );
+            assert!(!cause.is_retryable());
+            assert_eq!(
+                cleanup_rx.await?,
+                (stream_key().job_id, JobOutputOutcome::Failed)
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn non_datafusion_commit_error_becomes_internal_and_cleans_up_as_failed()
+    -> std::result::Result<(), TestError> {
+        with_timeout(async {
+            let mut system = ActorSystem::new();
+            let commit_error = ExecutionError::InternalError("coordinator unavailable".into());
+            let (error, cleanup_rx, _ctx) =
+                output_after_commit_reply(&mut system, Err(commit_error)).await?;
+
+            assert!(
+                matches!(
+                    &error,
+                    DataFusionError::Internal(message)
+                        if message == "internal error: coordinator unavailable"
+                ),
+                "{error:?}"
+            );
+            assert_eq!(
+                cleanup_rx.await?,
+                (stream_key().job_id, JobOutputOutcome::Failed)
+            );
             Ok(())
         })
         .await

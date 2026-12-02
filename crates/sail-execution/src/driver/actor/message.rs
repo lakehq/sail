@@ -66,7 +66,7 @@ pub enum DriverMessage {
     /// its final status only when it is cleaned up after that.
     CommitJob {
         job_id: JobId,
-        result: oneshot::Sender<datafusion::common::Result<()>>,
+        result: oneshot::Sender<ExecutionResult<()>>,
     },
     /// Ends a job with the outcome. The commit of a job that has not been
     /// run is aborted.

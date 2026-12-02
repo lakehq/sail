@@ -144,7 +144,7 @@ impl JobScheduler {
         &mut self,
         job_id: JobId,
         outcome: JobOutputOutcome,
-    ) -> BoxFuture<'static, datafusion::common::Result<()>> {
+    ) -> BoxFuture<'static, ExecutionResult<()>> {
         let Some(job) = self.jobs.get_mut(&job_id) else {
             return future::ready(Ok(())).boxed();
         };
@@ -182,7 +182,7 @@ impl JobScheduler {
             // it runs to its end when the driver stops in the meantime.
             let work = tokio::spawn(async move {
                 abort.await;
-                let result = commit.commit(committed).await;
+                let result = commit.commit(committed).await.map_err(ExecutionError::from);
                 if retried {
                     commit.abort(vec![], true).await;
                 }
@@ -190,12 +190,14 @@ impl JobScheduler {
             });
             async move {
                 work.await.unwrap_or_else(|e| {
-                    Err(datafusion::common::DataFusionError::External(Box::new(
-                        CommitStateUnknownError::with_source(
-                            "the commit of the job has not ended",
-                            e,
-                        ),
-                    )))
+                    Err(ExecutionError::DataFusionError(
+                        datafusion::common::DataFusionError::External(Box::new(
+                            CommitStateUnknownError::with_source(
+                                "the commit of the job has not ended",
+                                e,
+                            ),
+                        )),
+                    ))
                 })
             }
             .boxed()
@@ -205,9 +207,11 @@ impl JobScheduler {
             async move {
                 abort.await;
                 if completed {
-                    datafusion::common::exec_err!(
-                        "the job is not committed: its output has ended before the job has succeeded"
-                    )
+                    Err(ExecutionError::DataFusionError(
+                        datafusion::common::exec_datafusion_err!(
+                            "the job is not committed: its output has ended before the job has succeeded"
+                        ),
+                    ))
                 } else {
                     Ok(())
                 }

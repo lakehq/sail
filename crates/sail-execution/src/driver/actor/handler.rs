@@ -231,7 +231,7 @@ impl DriverActor {
         &mut self,
         ctx: &mut ActorContext<Self>,
         job_id: JobId,
-        result: oneshot::Sender<datafusion::common::Result<()>>,
+        result: oneshot::Sender<ExecutionResult<()>>,
     ) -> ActorAction {
         // The job has ended for its commit from here on, so the commit
         // messages that arrive later are aborted. The job keeps its status
@@ -916,6 +916,7 @@ mod tests {
     };
     use crate::driver::output::JobOutputOutcome;
     use crate::driver::{DriverActor, TaskStatus};
+    use crate::error::ExecutionResult;
     use crate::id::{JobId, TaskKey};
 
     /// A driver with a job of two stages with two partitions each, whose
@@ -1003,7 +1004,7 @@ mod tests {
 
         /// Handles the request of the output of the job, which has completed,
         /// for its commit. Returns the receiver of the result of the commit.
-        fn commit(&mut self) -> oneshot::Receiver<datafusion::common::Result<()>> {
+        fn commit(&mut self) -> oneshot::Receiver<ExecutionResult<()>> {
             let (sender, result) = oneshot::channel();
             let _ = self
                 .actor
@@ -1016,7 +1017,7 @@ mod tests {
         async fn end(
             &mut self,
             outcome: JobOutputOutcome,
-        ) -> Result<datafusion::common::Result<()>, TestError> {
+        ) -> Result<ExecutionResult<()>, TestError> {
             let result = match outcome {
                 JobOutputOutcome::Completed => self.commit().await?,
                 JobOutputOutcome::Failed | JobOutputOutcome::Canceled => Ok(()),

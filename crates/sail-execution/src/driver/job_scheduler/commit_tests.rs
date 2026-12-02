@@ -353,7 +353,7 @@ impl Job {
     }
 
     /// Ends the job as the driver does when the output of the job has ended.
-    async fn end(&mut self, outcome: JobOutputOutcome) -> Result<()> {
+    async fn end(&mut self, outcome: JobOutputOutcome) -> ExecutionResult<()> {
         let result = self.scheduler.end_job_commits(self.job_id, outcome).await;
         let outcome = match result {
             Ok(()) => outcome,
@@ -777,6 +777,8 @@ async fn scheduler_that_stops_does_not_abort_a_job_that_has_ended()
 
 #[tokio::test]
 async fn panicking_commit_reports_commit_state_unknown() -> std::result::Result<(), TestError> {
+    use sail_common_datafusion::error::CommitStateUnknownError;
+
     let calls = CommitCalls::default();
     let panicking = RecordingCommit::new(&calls).with_panic("commit panic");
     let mut job = Job::with_commit("commit-panic", 4, calls, panicking)?;
@@ -795,6 +797,15 @@ async fn panicking_commit_reports_commit_state_unknown() -> std::result::Result<
         "{cause:?}"
     );
     assert!(!cause.is_retryable());
+    let df_error = DataFusionError::from(error);
+    assert!(
+        matches!(
+            &df_error,
+            DataFusionError::External(source)
+                if source.downcast_ref::<CommitStateUnknownError>().is_some()
+        ),
+        "{df_error:?}"
+    );
     assert_eq!(job.status(), "FAILED");
     assert_eq!(
         job.calls.take(),
