@@ -9,9 +9,16 @@ use datafusion::execution::{SessionState, TaskContext};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::{Result, internal_datafusion_err};
 use futures::future::BoxFuture;
+use sail_common::runtime::RuntimeHandle;
 
 pub trait SessionExtension: Send + Sync + 'static {
     fn name() -> &'static str;
+}
+
+impl SessionExtension for RuntimeHandle {
+    fn name() -> &'static str {
+        "RuntimeHandle"
+    }
 }
 
 pub trait SessionExtensionAccessor {

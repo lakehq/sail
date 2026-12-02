@@ -21,7 +21,6 @@ use sail_common::config::{
 };
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
-use sail_common_datafusion::session::runtime::IoRuntime;
 use sail_object_store::DynamicObjectStoreRegistry;
 
 pub struct RuntimeEnvFactory {
@@ -43,8 +42,8 @@ impl RuntimeEnvFactory {
         }
     }
 
-    pub fn io_runtime(&self) -> IoRuntime {
-        IoRuntime(self.runtime.primary().clone())
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.runtime
     }
 
     /// Creates the runtime environment of a session, and the session extension

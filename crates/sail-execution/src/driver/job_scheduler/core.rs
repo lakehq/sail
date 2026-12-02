@@ -22,7 +22,7 @@ use crate::driver::job_scheduler::state::{
 };
 use crate::driver::job_scheduler::topology::{TaskRegionTopology, TaskTopology};
 use crate::driver::job_scheduler::{
-    JobAction, JobScheduler, JobState, PlannedJob, RangeShuffleUpdate,
+    EncodedStagePlan, JobAction, JobScheduler, JobState, PlannedJob, RangeShuffleUpdate,
 };
 use crate::driver::output::{JobOutputOutcome, build_job_output};
 use crate::error::{ExecutionError, ExecutionResult};
@@ -913,7 +913,11 @@ impl JobScheduler {
         &self,
         key: &TaskKey,
         assignments: &dyn TaskAssignmentGetter,
-    ) -> ExecutionResult<(TaskDefinition, Arc<TaskContext>, Arc<JobSession>)> {
+    ) -> ExecutionResult<(
+        TaskDefinition<EncodedStagePlan>,
+        Arc<TaskContext>,
+        Arc<JobSession>,
+    )> {
         let Some(job) = self.jobs.get(&key.job_id) else {
             return Err(ExecutionError::InvalidArgument(format!(
                 "job {} not found",
@@ -1310,7 +1314,7 @@ impl StageGroup {
 pub(super) mod tests {
     use std::collections::HashSet;
 
-    use super::{PlannedJob, StageGroup};
+    use super::{EncodedStagePlan, PlannedJob, StageGroup};
     use crate::id::{JobId, TaskKey};
     use crate::task::scheduling::{TaskOutputKind, TaskSetEntry};
 
@@ -1757,11 +1761,18 @@ pub(super) mod tests {
         // The worker must receive the resized plan and channel count as well.
         let job = &scheduler.jobs[&job_id];
         let stage = &job.stage_definitions[last];
-        let plan = crate::proto::decode_remote_physical_plan(
-            &job.context,
-            &crate::proto::RemoteExecutionCodec,
-            &stage.plan,
-        )?;
+        let plan = match &stage.plan {
+            EncodedStagePlan::Driver(proto) => crate::proto::proto_to_physical_plan(
+                &job.context,
+                &crate::proto::RemoteExecutionCodec,
+                proto,
+            )?,
+            EncodedStagePlan::Worker(bytes) => crate::proto::decode_remote_physical_plan(
+                &job.context,
+                &crate::proto::RemoteExecutionCodec,
+                bytes,
+            )?,
+        };
         assert_eq!(plan.properties().output_partitioning().partition_count(), 2);
         assert!(matches!(
             job.stage_definitions[writer].distribution,

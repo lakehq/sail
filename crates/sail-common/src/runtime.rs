@@ -3,10 +3,11 @@
 use fastrace::Span;
 use fastrace::collector::SpanContext;
 use fastrace::future::FutureExt;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{Stream, StreamExt};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::mpsc;
+use tokio::task::JoinError;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::config::RuntimeConfig;
@@ -73,9 +74,53 @@ impl RuntimeHandle {
     }
 }
 
+fn capture_span(name: &'static str, creation_parent: Option<SpanContext>) -> Span {
+    match Span::enter_with_local_parent(name) {
+        span if SpanContext::from_span(&span).is_some() => span,
+        _ => match creation_parent {
+            Some(parent) => Span::root(name, parent),
+            None => Span::noop(),
+        },
+    }
+}
+
+/// Run a future on `handle`, short-circuiting when already executing on that runtime.
+/// Dropping the returned future cancels the spawned task.
+pub async fn run_on<F>(handle: &Handle, future: F) -> Result<F::Output, JoinError>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    if Handle::try_current().is_ok_and(|current| current.id() == handle.id()) {
+        Ok(future.await)
+    } else {
+        let span = capture_span("run_on", None);
+        AbortOnDropHandle::new(handle.spawn(future.in_span(span))).await
+    }
+}
+
+/// Run a blocking closure on `handle` and cancel the task if the returned future is dropped.
+pub async fn run_blocking_on<F, R>(handle: &Handle, f: F) -> Result<R, JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    AbortOnDropHandle::new(handle.spawn_blocking(f)).await
+}
+
 /// Start polling a stream on its owning runtime at the first read. Dropping the
 /// receiver cancels the producer, including when it is waiting for I/O.
-pub fn spawn_stream_on<T, A, F>(handle: Handle, args: A, open: F) -> BoxStream<'static, T>
+pub fn spawn_stream_on<T, S>(handle: Handle, stream: S) -> BoxStream<'static, T>
+where
+    T: Send + 'static,
+    S: Stream<Item = T> + Send + 'static,
+{
+    spawn_stream_with(handle, (), move |_| Box::pin(stream))
+}
+
+/// Start polling a stream opened from owned `args` on its owning runtime at the first read.
+/// Dropping the receiver cancels the producer, including when it is waiting for I/O.
+pub fn spawn_stream_with<T, A, F>(handle: Handle, args: A, open: F) -> BoxStream<'static, T>
 where
     T: Send + 'static,
     A: Send + 'static,
@@ -83,13 +128,7 @@ where
 {
     let creation_parent = SpanContext::current_local_parent();
     async_stream::stream! {
-        let span = match Span::enter_with_local_parent("spawn_stream_on") {
-            span if SpanContext::from_span(&span).is_some() => span,
-            _ => match creation_parent {
-                Some(parent) => Span::root("spawn_stream_on", parent),
-                None => Span::noop(),
-            },
-        };
+        let span = capture_span("spawn_stream_on", creation_parent);
         let (tx, mut rx) = mpsc::channel(1);
         let task = AbortOnDropHandle::new(handle.spawn(
             async move {

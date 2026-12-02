@@ -41,7 +41,7 @@ impl TaskPreparation {
     pub fn stream(
         self,
         key: TaskKey,
-        definition: Arc<TaskDefinition<PhysicalPlanNode>>,
+        definition: Arc<TaskDefinition<Arc<PhysicalPlanNode>>>,
         context: Arc<TaskContext>,
     ) -> SendableRecordBatchStream {
         preparation_stream(key.clone(), move |canceled| {
@@ -52,7 +52,7 @@ impl TaskPreparation {
     fn execute_plan(
         &self,
         key: &TaskKey,
-        definition: &TaskDefinition<PhysicalPlanNode>,
+        definition: &TaskDefinition<Arc<PhysicalPlanNode>>,
         canceled: &CancellationToken,
         context: Arc<TaskContext>,
     ) -> ExecutionResult<SendableRecordBatchStream> {

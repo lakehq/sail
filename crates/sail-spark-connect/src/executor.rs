@@ -204,9 +204,7 @@ impl Executor {
         let initial_schema = matches!(mode, ExecutorMode::Query)
             .then(|| to_spark_schema(stream.schema()).map(Box::new));
         // Keep the batch stream and command completion on the query runtime across reattachments.
-        let outputs = spawn_stream_on(Handle::current(), (), move |_| {
-            Self::outputs(stream, mode, reattachable)
-        });
+        let outputs = spawn_stream_on(Handle::current(), Self::outputs(stream, mode, reattachable));
         let buffer = if metadata.reattachable {
             ExecutorBuffer::new(EXECUTOR_BUFFER_CAPACITY)
         } else {

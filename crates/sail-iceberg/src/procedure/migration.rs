@@ -408,10 +408,9 @@ async fn prepare_import(
 ) -> Result<(StoreContext, PreparedSnapshotOperation)> {
     let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?
         .with_io_runtime(
-            sail_common_datafusion::session::runtime::IoRuntime::try_from_options(
-                ctx.session_config().options(),
-            )
-            .map(|io| io.0),
+            ctx.session_config()
+                .get_extension::<sail_common::runtime::RuntimeHandle>()
+                .map(|runtime| runtime.primary().clone()),
         );
     let prepared = AddFiles::for_migration(source.to_vec(), parallelism as usize, ignore_missing)
         .prepare(

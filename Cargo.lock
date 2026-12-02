@@ -7045,7 +7045,6 @@ dependencies = [
  "datafusion",
  "futures",
  "libloading",
- "log",
  "sail-catalog",
  "sail-common",
  "sail-common-datafusion",
@@ -7053,7 +7052,6 @@ dependencies = [
  "sail-thrift",
  "serde_json",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -7338,7 +7336,6 @@ dependencies = [
  "sail-common-datafusion",
  "sail-common-spark",
  "sail-function",
- "sail-object-store",
  "sail-physical-plan",
  "sail-sql-analyzer",
  "serde",
@@ -7390,7 +7387,6 @@ dependencies = [
  "sail-data-source",
  "sail-function",
  "sail-logical-plan",
- "sail-object-store",
  "sail-physical-plan",
  "serde",
  "serde_arrow",
@@ -7604,7 +7600,6 @@ dependencies = [
  "sail-common-datafusion",
  "sail-data-source",
  "sail-logical-plan",
- "sail-object-store",
  "sail-physical-plan",
  "sail-sql-analyzer",
  "sail-telemetry",
@@ -7687,7 +7682,6 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "sail-common",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-stream",
@@ -8057,7 +8051,6 @@ dependencies = [
  "thiserror",
  "thrift",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]

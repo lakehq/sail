@@ -36,10 +36,10 @@ use crate::plan::r#gen;
 use crate::plan::r#gen::higher_order_udf::HigherOrderUdfKind;
 use crate::proto::converter::RemotePhysicalProtoConverter;
 
-pub fn encode_remote_physical_plan(
+pub fn remote_physical_plan_to_proto(
     codec: &dyn PhysicalExtensionCodec,
     plan: Arc<dyn ExecutionPlan>,
-) -> Result<Vec<u8>> {
+) -> Result<PhysicalPlanNode> {
     let plan = plan
         .transform(|node| {
             if let Some(data_source) = node.downcast_ref::<DataSourceExec>() {
@@ -56,7 +56,14 @@ pub fn encode_remote_physical_plan(
     // TODO(distributed-execution): Route dynamic-filter updates and completion from each producer
     // to every consumer with the same expression ID across stage boundaries, including
     // attempt-scoped recreation on retry and route cleanup on cancellation.
-    try_encode_physical_plan(codec, plan)
+    physical_plan_to_proto(codec, plan)
+}
+
+pub fn encode_remote_physical_plan(
+    codec: &dyn PhysicalExtensionCodec,
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Vec<u8>> {
+    try_encode_message(remote_physical_plan_to_proto(codec, plan)?)
 }
 
 pub fn encode_remote_physical_expr(
@@ -90,6 +97,7 @@ pub(super) fn try_encode_field_ref(field: &FieldRef) -> Result<Vec<u8>> {
     try_encode_message::<gen_datafusion_common::Field>(field.as_ref().try_into()?)
 }
 
+#[cfg(test)]
 pub(super) fn try_encode_physical_plan(
     codec: &dyn PhysicalExtensionCodec,
     plan: Arc<dyn ExecutionPlan>,

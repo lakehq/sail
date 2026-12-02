@@ -10,7 +10,7 @@ use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{Stream, TryStreamExt};
 use log::debug;
 use prost::Message;
 use sail_common::runtime::spawn_stream_on;
@@ -132,14 +132,12 @@ pub(super) fn encode_task_stream(
     let options = compression
         .ipc_write_options()
         .map_err(|e| Status::internal(e.to_string()))?;
-    Ok(spawn_stream_on(compute, (), move |_| {
-        let stream = stream.map_err(|e| FlightError::Tonic(Box::new(e.into())));
-        FlightDataEncoderBuilder::new()
-            .with_options(options)
-            .build(stream)
-            .map_err(Status::from)
-            .boxed()
-    }))
+    let stream = stream.map_err(|e| FlightError::Tonic(Box::new(e.into())));
+    let stream = FlightDataEncoderBuilder::new()
+        .with_options(options)
+        .build(stream)
+        .map_err(Status::from);
+    Ok(spawn_stream_on(compute, stream))
 }
 
 #[async_trait]

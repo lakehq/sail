@@ -25,11 +25,11 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::{
-    JobCommit, TaskCommitMessages, task_context_with_extension,
+    JobCommit, SessionExtensionAccessor, TaskCommitMessages, task_context_with_extension,
 };
-use sail_common_datafusion::session::runtime::IoRuntime;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -251,11 +251,11 @@ async fn delete_files(store: &Arc<dyn ObjectStore>, files: Vec<Path>) -> Result<
 /// not canceled when the caller is. The state of the write is unknown if
 /// the task does not end.
 async fn run_to_end(
-    io: Option<IoRuntime>,
+    io: Option<tokio::runtime::Handle>,
     work: impl Future<Output = Result<()>> + Send + 'static,
 ) -> Result<()> {
     let task = match io {
-        Some(io) => io.0.spawn(work),
+        Some(io) => io.spawn(work),
         None => tokio::spawn(work),
     };
     match task.await {
@@ -280,7 +280,7 @@ struct WriteCommit {
     write_success_file: bool,
     /// Whether the store is the root local file system (`file:///`).
     local_fs_root: bool,
-    io: Option<IoRuntime>,
+    io: Option<tokio::runtime::Handle>,
 }
 
 impl WriteCommit {
@@ -290,7 +290,7 @@ impl WriteCommit {
         F::Output: Send + 'static,
     {
         match &self.io {
-            Some(io) => io.0.spawn(work),
+            Some(io) => io.spawn(work),
             None => tokio::spawn(work),
         }
     }
@@ -426,7 +426,7 @@ impl WriteCommit {
             }
         };
         let _ = match &self.io {
-            Some(io) => io.0.spawn_blocking(work).await,
+            Some(io) => io.spawn_blocking(work).await,
             None => tokio::task::spawn_blocking(work).await,
         };
     }
@@ -906,7 +906,10 @@ impl FileWriteCommitExec {
             overwrite: self.overwrite,
             write_success_file: self.write_success_file,
             local_fs_root: self.object_store_url.as_str() == "file:///",
-            io: IoRuntime::try_from_options(context.session_config().options()),
+            io: context
+                .extension::<RuntimeHandle>()
+                .ok()
+                .map(|runtime| runtime.primary().clone()),
         })
     }
 }
@@ -947,8 +950,8 @@ impl Drop for LocalCommit {
         let runtime = self
             .commit
             .io
-            .as_ref()
-            .map(|io| Ok(io.0.clone()))
+            .clone()
+            .map(Ok)
             .unwrap_or_else(tokio::runtime::Handle::try_current);
         match runtime {
             Ok(runtime) => {

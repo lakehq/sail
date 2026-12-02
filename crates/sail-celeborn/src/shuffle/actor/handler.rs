@@ -434,7 +434,8 @@ impl ShuffleClientActor {
                 )
             })
             .collect::<Vec<_>>();
-        let stream = spawn_stream_on(Handle::current(), (), move |_| {
+        let stream = spawn_stream_on(
+            Handle::current(),
             stream::iter(clients)
                 .then(move |client| {
                     let shuffle_key = shuffle_key.clone();
@@ -444,9 +445,8 @@ impl ShuffleClientActor {
                             .await
                     }
                 })
-                .flatten()
-                .boxed()
-        });
+                .flatten(),
+        );
         let _ = reply.send(stream);
         ActorAction::Continue
     }

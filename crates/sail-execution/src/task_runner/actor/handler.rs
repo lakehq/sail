@@ -42,7 +42,7 @@ impl TaskRunnerActor {
         job_id: JobId,
         stage: usize,
         tasks: Vec<TaskAttempt>,
-        definition: Arc<TaskDefinition<PhysicalPlanNode>>,
+        definition: Arc<TaskDefinition<Arc<PhysicalPlanNode>>>,
         context: TaskBatchContext,
         peers: Vec<WorkerLocation>,
     ) -> ExecutionResult<()> {

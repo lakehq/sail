@@ -23,12 +23,12 @@ pub struct TaskDefinition<P = Arc<[u8]>> {
 }
 
 impl TaskDefinition {
-    pub fn decode_plan(self) -> ExecutionResult<TaskDefinition<PhysicalPlanNode>> {
+    pub fn decode_plan(self) -> ExecutionResult<TaskDefinition<Arc<PhysicalPlanNode>>> {
         let plan = PhysicalPlanNode::decode(self.plan.as_ref()).map_err(|error| {
             ExecutionError::InvalidArgument(format!("invalid physical plan: {error}"))
         })?;
         Ok(TaskDefinition {
-            plan,
+            plan: Arc::new(plan),
             inputs: self.inputs,
             output: self.output,
         })

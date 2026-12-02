@@ -11,10 +11,10 @@ use fastrace::collector::SpanContext;
 use fastrace::future::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
 use log::debug;
+use sail_common::runtime::RuntimeHandle;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{JobService, QueryCancellation};
-use sail_common_datafusion::session::runtime::IoRuntime;
 use sail_plan::resolve_and_execute_plan;
 use sail_session::shutdown;
 use tonic::Status;
@@ -151,12 +151,16 @@ async fn handle_execute_plan(
         service.runner().execute(ctx, plan).in_span(span).await?
     };
     let _guard = span.set_local_parent();
+    let primary = ctx
+        .extension::<RuntimeHandle>()
+        .map(|runtime| runtime.primary().clone())
+        .unwrap_or_else(|_| tokio::runtime::Handle::current());
     let executor = Executor::new(
         metadata,
         stream,
         spark.options().execution_heartbeat_interval,
         mode,
-        IoRuntime::from_options(ctx.state_ref().read().config_options()).0,
+        primary,
     );
     let rx = executor.start()?;
     spark.add_executor(executor)?;

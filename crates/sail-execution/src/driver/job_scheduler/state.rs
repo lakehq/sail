@@ -6,6 +6,7 @@ use std::sync::Arc;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion_proto::protobuf::PhysicalPlanNode;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::extension::JobCommit;
 use sail_data_source::listing::commit::job_commit;
@@ -14,25 +15,39 @@ use crate::driver::job_scheduler::topology::JobTopology;
 use crate::driver::output::{JobOutputManager, JobOutputOutcome};
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::JobId;
-use crate::job_graph::{JobGraph, JobGraphOptions, OutputDistribution, Stage};
+use crate::job_graph::{JobGraph, JobGraphOptions, OutputDistribution, Stage, TaskPlacement};
 use crate::job_runner::constrain_job_context;
 use crate::proto::{
     RemoteExecutionCodec, encode_remote_partitioning, encode_remote_physical_expr,
-    encode_remote_physical_plan,
+    encode_remote_physical_plan, remote_physical_plan_to_proto,
 };
 use crate::task::definition::TaskOutputDistribution;
 use crate::worker::r#gen::JobSession;
 
+/// The encoded plan of a stage, stored in the representation consumed by its placement.
+#[derive(Debug, Clone)]
+pub enum EncodedStagePlan {
+    Driver(Arc<PhysicalPlanNode>),
+    Worker(Arc<[u8]>),
+}
+
 /// The parts of a task definition that are independent of task assignments.
 #[derive(Debug)]
 pub struct EncodedStage {
-    pub plan: Arc<[u8]>,
+    pub plan: EncodedStagePlan,
     pub distribution: TaskOutputDistribution,
 }
 
 impl EncodedStage {
     fn try_new(stage: &Stage) -> ExecutionResult<Self> {
-        let plan = encode_remote_physical_plan(&RemoteExecutionCodec, stage.plan.clone())?.into();
+        let plan = match stage.placement {
+            TaskPlacement::Driver => EncodedStagePlan::Driver(Arc::new(
+                remote_physical_plan_to_proto(&RemoteExecutionCodec, stage.plan.clone())?,
+            )),
+            TaskPlacement::Worker => EncodedStagePlan::Worker(
+                encode_remote_physical_plan(&RemoteExecutionCodec, stage.plan.clone())?.into(),
+            ),
+        };
         let distribution = match &stage.distribution {
             OutputDistribution::Hash { keys, channels } => {
                 let keys = keys

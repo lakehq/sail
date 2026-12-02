@@ -16,8 +16,8 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::{DisplayAs, ExecutionPlan, PlanProperties};
 use datafusion_common::{Result, exec_datafusion_err, plan_err};
 use futures::stream::BoxStream;
-use sail_common::runtime::spawn_stream_on;
-use sail_common_datafusion::session::runtime::IoRuntime;
+use sail_common::runtime::{RuntimeHandle, spawn_stream_on};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::streaming::event::FlowEvent;
 use sail_common_datafusion::streaming::event::encoding::EncodedFlowEventStream;
 use sail_common_datafusion::streaming::event::schema::to_flow_event_schema;
@@ -208,8 +208,11 @@ impl ExecutionPlan for SocketSourceExec {
         }
         let options = self.options.clone();
         let chunks = futures::stream::once(async move {
-            let io = IoRuntime::from_options(context.session_config().options());
-            spawn_stream_on(io.0, options, read_socket_lines)
+            let io = context
+                .extension::<RuntimeHandle>()
+                .map(|runtime| runtime.primary().clone())
+                .unwrap_or_else(|_| tokio::runtime::Handle::current());
+            spawn_stream_on(io, read_socket_lines(options))
         });
         let projected_schema = self.projected_schema.clone();
         let output = futures::StreamExt::flatten(chunks).map(move |lines| {
@@ -236,7 +239,7 @@ impl ExecutionPlan for SocketSourceExec {
     }
 }
 
-fn read_socket_lines(options: &SocketReadOptions) -> BoxStream<'_, Result<Vec<String>>> {
+fn read_socket_lines(options: SocketReadOptions) -> BoxStream<'static, Result<Vec<String>>> {
     Box::pin(async_stream::try_stream! {
         // The socket source is for testing and opens one connection per scan.
         let socket = tokio::net::TcpStream::connect((options.host.as_str(), options.port))

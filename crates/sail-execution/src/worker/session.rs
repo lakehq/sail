@@ -16,7 +16,6 @@ use datafusion::execution::TaskContext;
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
 use prost::Message;
 use sail_common_datafusion::session::config::builtin_config_entries;
-use sail_common_datafusion::session::runtime::IoRuntime;
 use sail_common_datafusion::session::time_zone::{
     insert_spark_session_time_zone, spark_session_time_zone,
 };
@@ -148,7 +147,6 @@ impl JobSession {
 ///   `get_available_parallelism()`) must be kept here too, since the driver ships only the
 ///   options that differ from the defaults on its own host.
 /// * `datafusion.execution.spill_compression`, which encodes the worker's temporary files.
-/// * The [`IoRuntime`] option extension, which gives tasks the worker's primary runtime handle.
 /// * The settings that cluster execution requires (see [`apply_cluster_constraints`]), which are
 ///   reapplied so that the options read during execution keep their cluster values. The options
 ///   that the driver reads when it plans the job are not affected.
@@ -159,9 +157,6 @@ pub(crate) fn create_job_context(worker: &TaskContext, mut options: ConfigOption
     options.execution.target_partitions = local.execution.target_partitions;
     options.execution.planning_concurrency = local.execution.planning_concurrency;
     options.execution.spill_compression = local.execution.spill_compression;
-    if let Some(io) = local.extensions.get::<IoRuntime>().cloned() {
-        options.extensions.insert(io);
-    }
     apply_cluster_constraints(&mut options);
     let mut config = worker.session_config().clone();
     *config.options_mut() = options;
@@ -705,20 +700,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_job_context_preserves_worker_io_runtime() -> Result<()> {
-        let io = tokio::runtime::Handle::current();
-        let worker_config = SessionConfig::new().with_option_extension(IoRuntime(io.clone()));
+    async fn create_job_context_preserves_worker_runtime_handle() -> Result<()> {
+        let handle = tokio::runtime::Handle::current();
+        let runtime = sail_common::runtime::RuntimeHandle::new(handle.clone(), handle.clone());
+        let worker_config = SessionConfig::new().with_extension(Arc::new(runtime));
         let worker = SessionContext::new_with_config(worker_config).task_ctx();
         let (_, driver_options) = round_trip(&ConfigOptions::default())?;
 
         let job = create_job_context(&worker, driver_options);
-        let preserved = job
-            .session_config()
-            .options()
-            .extensions
-            .get::<IoRuntime>()
-            .ok_or_else(|| internal_datafusion_err!("missing worker IoRuntime"))?;
-        assert_eq!(preserved.0.id(), io.id());
+        let preserved = job.extension::<sail_common::runtime::RuntimeHandle>()?;
+        assert_eq!(preserved.primary().id(), handle.id());
         Ok(())
     }
 }

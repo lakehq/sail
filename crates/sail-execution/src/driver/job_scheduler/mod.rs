@@ -18,7 +18,7 @@ pub use options::JobSchedulerOptions;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::session::job::QueryCancellation;
 use sail_telemetry::events::SystemEventReporter;
-pub use state::{JobState, PlannedJob, RangeShuffleUpdate, TaskState};
+pub use state::{EncodedStagePlan, JobState, PlannedJob, RangeShuffleUpdate, TaskState};
 
 use crate::driver::job_scheduler::state::JobDescriptor;
 use crate::driver::output::JobOutputHandle;

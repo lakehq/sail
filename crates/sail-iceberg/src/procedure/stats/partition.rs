@@ -19,7 +19,6 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution,
 };
-use sail_object_store::GetResultExt;
 
 use crate::datasource::type_converter::iceberg_struct_to_arrow;
 use crate::io::StoreContext;
@@ -82,7 +81,7 @@ async fn read_input(result: object_store::GetResult, remaining: &mut u64) -> Res
             "Iceberg partition statistics input byte limit ({MAX_INPUT_BYTES}) exceeded"
         )
     })?;
-    Ok(result.read_bytes().await?)
+    Ok(result.bytes().await?)
 }
 
 #[derive(Default)]

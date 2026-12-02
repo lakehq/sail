@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use futures::{TryStreamExt, stream};
-use sail_common_datafusion::session::runtime::IoRuntime;
+use sail_common::runtime::run_on;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -400,8 +400,28 @@ struct AttemptFailure {
     message: String,
 }
 
+fn io_runtime() -> std::result::Result<&'static tokio::runtime::Handle, AttemptFailure> {
+    static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
+        OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("sail-jev-io")
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map(|runtime| runtime.handle())
+        .map_err(|error| AttemptFailure {
+            retry: false,
+            delay: None,
+            message: format!("Could not initialize Jev I/O runtime: {error}"),
+        })
+}
+
 async fn send(
-    io: &IoRuntime,
     runtime: &Runtime,
     models: bool,
     group: &Group,
@@ -435,24 +455,23 @@ async fn send(
         Ok((status, headers, bytes))
     };
     let timeout = group.options.timeout;
-    let (status, retry_headers, bytes) = io
-        .spawn(async move {
-            tokio::time::timeout(timeout, attempt)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(AttemptFailure {
-                        retry: true,
-                        delay: None,
-                        message: "Jev HTTP attempt timed out".to_owned(),
-                    })
+    let (status, retry_headers, bytes) = run_on(io_runtime()?, async move {
+        tokio::time::timeout(timeout, attempt)
+            .await
+            .unwrap_or_else(|_| {
+                Err(AttemptFailure {
+                    retry: true,
+                    delay: None,
+                    message: "Jev HTTP attempt timed out".to_owned(),
                 })
-        })
-        .await
-        .map_err(|error| AttemptFailure {
-            retry: false,
-            delay: None,
-            message: format!("Jev HTTP task failed: {error}"),
-        })??;
+            })
+    })
+    .await
+    .map_err(|error| AttemptFailure {
+        retry: false,
+        delay: None,
+        message: format!("Jev HTTP task failed: {error}"),
+    })??;
     let request_id = retry_headers
         .get("x-typesafe-request-id")
         .and_then(|v| v.to_str().ok())
@@ -503,7 +522,6 @@ async fn send(
 }
 
 async fn execute(
-    io: &IoRuntime,
     runtime: Arc<Runtime>,
     kind: JevKind,
     group: Group,
@@ -526,7 +544,7 @@ async fn execute(
             runtime: &runtime,
             _permit: permit,
         };
-        let result = send(io, &runtime, models, &group).await;
+        let result = send(&runtime, models, &group).await;
         drop(active);
         match result {
             Ok(value) => break value,
@@ -623,7 +641,6 @@ async fn execute(
 }
 
 pub(crate) async fn evaluate<F>(
-    io: &IoRuntime,
     kind: JevKind,
     number_rows: usize,
     row: F,
@@ -649,7 +666,7 @@ where
         }
     });
     let results = groups
-        .map_ok(|group| execute(io, Arc::clone(&runtime), kind, group))
+        .map_ok(|group| execute(Arc::clone(&runtime), kind, group))
         .try_buffer_unordered(runtime.limits.pending);
     futures::pin_mut!(results);
     let mut output = vec![None; number_rows];

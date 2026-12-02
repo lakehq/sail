@@ -81,19 +81,18 @@ pub struct DynamicObjectStoreRegistry {
 
 impl DynamicObjectStoreRegistry {
     pub fn new(runtime: RuntimeHandle) -> Self {
-        let registry = Self {
-            stores: DashMap::new(),
-            runtime,
-        };
-        registry.insert(
+        let stores: DashMap<ObjectStoreKey, StoreEntry> = DashMap::new();
+        stores.insert(
             ObjectStoreKey {
                 scheme: "file".to_string(),
                 authority: String::new(),
                 session_fingerprint: None,
             },
-            Arc::new(LoggingObjectStore::new(Arc::new(LocalFileSystem::new()))),
+            StoreEntry::new(Arc::new(LoggingObjectStore::new(Arc::new(
+                LocalFileSystem::new(),
+            )))),
         );
-        registry
+        Self { stores, runtime }
     }
 
     fn insert(

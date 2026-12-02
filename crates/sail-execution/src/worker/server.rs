@@ -5,8 +5,8 @@ use std::sync::Arc;
 use log::debug;
 use prost::Message;
 use sail_common::actor::ActorHandle;
+use sail_common::runtime::run_blocking_on;
 use tokio::runtime::Handle;
-use tokio_util::task::AbortOnDropHandle;
 use tonic::{Request, Response, Status};
 
 use crate::error::{ExecutionError, ExecutionResult};
@@ -61,12 +61,12 @@ impl WorkerService for WorkerServer {
             .into_iter()
             .map(|x| x.try_into())
             .collect::<ExecutionResult<Vec<_>>>()?;
-        let definition = AbortOnDropHandle::new(self.compute.spawn_blocking(move || {
+        let definition = run_blocking_on(&self.compute, move || {
             let definition = crate::task::r#gen::TaskDefinition::decode(definition.as_slice())
                 .map_err(|e| Status::invalid_argument(format!("invalid task definition: {e}")))?;
             let definition = TaskDefinition::try_from(definition)?.decode_plan()?;
             Ok::<_, Status>(Arc::new(definition))
-        }))
+        })
         .await
         .map_err(ExecutionError::from)??;
         let stage =

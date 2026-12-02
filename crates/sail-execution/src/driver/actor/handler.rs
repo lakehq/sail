@@ -16,7 +16,9 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::driver::actor::DriverActor;
-use crate::driver::job_scheduler::{JobAction, PlannedJob, RangeShuffleUpdate, TaskState};
+use crate::driver::job_scheduler::{
+    EncodedStagePlan, JobAction, PlannedJob, RangeShuffleUpdate, TaskState,
+};
 use crate::driver::output::{JobOutputItem, JobOutputOutcome};
 use crate::driver::worker_scaler::{WorkerLaunchRequest, WorkerRetryRequest};
 use crate::driver::{DriverMessage, TaskStatus};
@@ -27,6 +29,7 @@ use crate::id::{
 };
 use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
+use crate::task::definition::TaskDefinition;
 use crate::task::scheduling::{TaskAssignment, TaskAssignmentGetter, TaskStreamAssignment};
 use crate::task_runner::{TaskBatchContext, TaskRunnerMessage};
 
@@ -807,30 +810,69 @@ impl DriverActor {
                 })
                 .collect::<Vec<_>>();
             if let Some(worker_id) = worker_id {
+                let TaskDefinition {
+                    plan,
+                    inputs,
+                    output,
+                } = Arc::unwrap_or_clone(definition);
+                let EncodedStagePlan::Worker(plan) = plan else {
+                    for task in tasks {
+                        ctx.send(DriverMessage::UpdateTask {
+                            key: task.task_key(job_id, stage),
+                            status: TaskStatus::Failed,
+                            message: Some("driver stage assigned to worker".into()),
+                            cause: None,
+                            commit_messages: vec![],
+                            sequence: None,
+                        });
+                    }
+                    continue;
+                };
                 self.worker_pool.run_task_batch(
                     ctx,
                     worker_id,
                     job_id,
                     stage,
                     tasks,
-                    definition,
+                    Arc::new(TaskDefinition {
+                        plan,
+                        inputs,
+                        output,
+                    }),
                     session.clone(),
                 );
             } else {
+                let TaskDefinition {
+                    plan,
+                    inputs,
+                    output,
+                } = Arc::unwrap_or_clone(definition);
+                let EncodedStagePlan::Driver(plan) = plan else {
+                    for task in tasks {
+                        ctx.send(DriverMessage::UpdateTask {
+                            key: task.task_key(job_id, stage),
+                            status: TaskStatus::Failed,
+                            message: Some("worker stage assigned to driver".into()),
+                            cause: None,
+                            commit_messages: vec![],
+                            sequence: None,
+                        });
+                    }
+                    continue;
+                };
+                let definition = Arc::new(TaskDefinition {
+                    plan,
+                    inputs,
+                    output,
+                });
                 let context = context.clone();
                 let task_runner = self.task_runner.clone();
                 let driver = ctx.handle().clone();
-                let compute = self.options.runtime.compute().clone();
                 ctx.spawn(async move {
                     let output = async {
                         let task_runner = task_runner.ok_or_else(|| {
                             ExecutionError::InternalError("task runner is not started".into())
                         })?;
-                        let definition =
-                            tokio_util::task::AbortOnDropHandle::new(compute.spawn(async move {
-                                Arc::unwrap_or_clone(definition).decode_plan().map(Arc::new)
-                            }))
-                            .await??;
                         let (result, rx) = oneshot::channel();
                         task_runner
                             .send(TaskRunnerMessage::RunTaskBatch {

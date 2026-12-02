@@ -3,8 +3,8 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use datafusion::common::runtime::SpawnedTask;
 use futures::Stream;
+use sail_common::runtime::run_on;
 use sail_common_datafusion::session::job::QueryCancellation;
 use tokio::runtime::Handle;
 use tonic::Status;
@@ -20,11 +20,7 @@ pub(crate) async fn run<T: Send + 'static>(
     rpc: impl Future<Output = Result<T, Status>> + Send + 'static,
 ) -> Result<T, Status> {
     let run = async move {
-        let query = {
-            let _guard = compute.enter();
-            SpawnedTask::spawn(rpc)
-        };
-        query
+        run_on(compute, rpc)
             .await
             .map_err(|e| Status::internal(format!("query task failed: {e}")))?
     };

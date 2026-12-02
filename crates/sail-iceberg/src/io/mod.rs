@@ -5,7 +5,6 @@ use std::sync::Arc;
 use datafusion::common::DataFusionError;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
-use sail_object_store::GetResultExt;
 use url::Url;
 
 use crate::spec::delete_index::{DeleteFileIndex, DeleteFileRef};
@@ -175,7 +174,7 @@ impl ManifestReadBudget {
             .ok_or_else(|| {
                 DataFusionError::Execution("Manifest input byte limit exceeded".into())
             })?;
-        Ok(result.read_bytes().await?)
+        Ok(result.bytes().await?)
     }
 
     pub(crate) async fn read_manifest<T>(
@@ -277,7 +276,7 @@ pub async fn load_manifest_list_with_version(
         .get(&path)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .read_bytes()
+        .bytes()
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     ManifestList::parse_with_version(&bytes, format_version).map_err(DataFusionError::Execution)
@@ -292,7 +291,7 @@ pub async fn load_manifest(
         .get(&path)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .read_bytes()
+        .bytes()
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     Manifest::parse_avro(&bytes).map_err(DataFusionError::Execution)
