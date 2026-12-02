@@ -141,6 +141,7 @@ impl DataSource for DeltaLakeSource {
             sort_order,
             options,
             lakehouse_table,
+            deferred_layout_error,
         } = info;
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Delta format");
@@ -179,6 +180,7 @@ impl DataSource for DeltaLakeSource {
                     sort_order,
                     options,
                     lakehouse_table,
+                    deferred_layout_error,
                 },
             )),
         }))
@@ -723,6 +725,7 @@ pub struct DeltaWriteNodeOptions {
     #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub options: Vec<OptionLayer>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub deferred_layout_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -795,6 +798,7 @@ pub(crate) async fn plan_delta_write(
         sort_order,
         options,
         lakehouse_table,
+        deferred_layout_error,
     } = node.options().clone();
 
     if is_flow_event_schema(logical_input.schema().as_arrow()) {
@@ -910,6 +914,10 @@ pub(crate) async fn plan_delta_write(
             )));
         }
         _ => {}
+    }
+
+    if let Some(err) = deferred_layout_error {
+        return plan_err!("{err}");
     }
 
     let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;

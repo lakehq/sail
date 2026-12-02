@@ -124,6 +124,7 @@ impl DataSource for IcebergLakeSource {
             sort_order,
             options,
             lakehouse_table,
+            deferred_layout_error,
         } = info;
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Iceberg format");
@@ -145,6 +146,7 @@ impl DataSource for IcebergLakeSource {
                     sort_order,
                     options,
                     lakehouse_table,
+                    deferred_layout_error,
                     planned_metadata_location: None,
                     defer_commit: false,
                     target_file_size: None,
@@ -530,6 +532,7 @@ pub struct IcebergWriteNodeOptions {
     pub sort_order: Vec<Sort>,
     pub options: Vec<OptionLayer>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub deferred_layout_error: Option<String>,
     /// Base metadata already used to plan an operation's input files and schema.
     pub planned_metadata_location: Option<String>,
     /// Leaves the writer action stream uncommitted for a coordinator-owned operation.
@@ -814,6 +817,7 @@ pub(crate) async fn plan_iceberg_write(
         sort_order,
         options,
         lakehouse_table,
+        deferred_layout_error,
         planned_metadata_location,
         defer_commit,
         target_file_size,
@@ -913,6 +917,10 @@ pub(crate) async fn plan_iceberg_write(
             ))));
         }
         _ => {}
+    }
+
+    if let Some(err) = deferred_layout_error {
+        return plan_err!("{err}");
     }
 
     let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
@@ -1695,6 +1703,7 @@ mod tests {
                         sort_order: vec![],
                         options: vec![],
                         lakehouse_table: None,
+                        deferred_layout_error: None,
                         planned_metadata_location: None,
                         defer_commit,
                         target_file_size: None,

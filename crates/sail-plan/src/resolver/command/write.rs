@@ -316,6 +316,7 @@ impl PlanResolver<'_> {
                 .map(|items| OptionLayer::OptionList { items })
                 .collect(),
             lakehouse_table: None,
+            deferred_layout_error: None,
         };
         let mut preconditions = vec![];
         let mut skip_preconditions_on_empty_exec = false;
@@ -354,33 +355,63 @@ impl PlanResolver<'_> {
                     .iter()
                     .map(|f| (f.name().as_str(), f.data_type()))
                     .collect::<Vec<_>>();
-                let writer_lookup = if matches!(mode, WriteMode::IgnoreIfExists) {
-                    LayoutColumnLookup::BestEffort(&writer_fields)
+                if matches!(mode, WriteMode::IgnoreIfExists) {
+                    let best_effort = LayoutColumnLookup::BestEffort(&writer_fields);
+                    sink_info.partition_by =
+                        self.resolve_partition_fields(partition_by.clone(), best_effort)?;
+                    sink_info.bucket_by = self
+                        .resolve_catalog_table_bucket_by(bucket_by.clone(), best_effort)?
+                        .map(Into::into);
+                    sink_info.sort_order = self
+                        .resolve_catalog_table_sort(sort_by.clone(), best_effort)?
+                        .into_iter()
+                        .map(|s| {
+                            let asc = s.ascending;
+                            s.into_sort_expr(asc)
+                        })
+                        .collect();
+
+                    let strict = LayoutColumnLookup::Strict(&writer_fields);
+                    let strict_validation = (|| -> PlanResult<()> {
+                        let strict_partition_by =
+                            self.resolve_partition_fields(partition_by, strict)?;
+                        let strict_bucket_by =
+                            self.resolve_catalog_table_bucket_by(bucket_by, strict)?;
+                        self.resolve_catalog_table_sort(sort_by, strict)?;
+                        if write_format.eq_ignore_ascii_case("iceberg") {
+                            sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
+                                &strict_partition_by,
+                                strict_bucket_by.as_ref(),
+                            )
+                            .map_err(PlanError::analysis)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = strict_validation {
+                        sink_info.deferred_layout_error = Some(err.to_string());
+                    }
                 } else {
-                    LayoutColumnLookup::Strict(&writer_fields)
-                };
-                sink_info.partition_by =
-                    self.resolve_partition_fields(partition_by, writer_lookup)?;
-                sink_info.bucket_by = self
-                    .resolve_catalog_table_bucket_by(bucket_by, writer_lookup)?
-                    .map(Into::into);
-                if write_format.eq_ignore_ascii_case("iceberg")
-                    && !matches!(mode, WriteMode::IgnoreIfExists)
-                {
-                    sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
-                        &sink_info.partition_by,
-                        None,
-                    )
-                    .map_err(PlanError::analysis)?;
+                    let strict = LayoutColumnLookup::Strict(&writer_fields);
+                    sink_info.partition_by = self.resolve_partition_fields(partition_by, strict)?;
+                    sink_info.bucket_by = self
+                        .resolve_catalog_table_bucket_by(bucket_by, strict)?
+                        .map(Into::into);
+                    if write_format.eq_ignore_ascii_case("iceberg") {
+                        sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
+                            &sink_info.partition_by,
+                            None,
+                        )
+                        .map_err(PlanError::analysis)?;
+                    }
+                    sink_info.sort_order = self
+                        .resolve_catalog_table_sort(sort_by, strict)?
+                        .into_iter()
+                        .map(|s| {
+                            let asc = s.ascending;
+                            s.into_sort_expr(asc)
+                        })
+                        .collect();
                 }
-                sink_info.sort_order = self
-                    .resolve_catalog_table_sort(sort_by, writer_lookup)?
-                    .into_iter()
-                    .map(|s| {
-                        let asc = s.ascending;
-                        s.into_sort_expr(asc)
-                    })
-                    .collect();
                 let schema_for_cond =
                     matches!(mode, WriteMode::TruncateIf { .. }).then_some(input_schema.as_ref());
                 sink_info.mode = self
@@ -586,8 +617,12 @@ impl PlanResolver<'_> {
                         },
                     );
                 } else {
-                    // Return early if the target exists and the mode says to skip
+                    // Return early if the target exists and the mode says to skip, after
+                    // running schema-independent duplicate and syntax checks.
                     if matches!(mode, WriteMode::IgnoreIfExists) && info.is_some() {
+                        self.resolve_partition_fields(partition_by, LayoutColumnLookup::None)?;
+                        self.resolve_catalog_table_sort(sort_by, LayoutColumnLookup::None)?;
+                        self.resolve_catalog_table_bucket_by(bucket_by, LayoutColumnLookup::None)?;
                         return Ok(LogicalPlanBuilder::empty(false).build()?);
                     }
 

@@ -320,11 +320,15 @@ def test_iceberg_create_table_distinguishes_dotted_column_from_nested_struct_fie
 
 @pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
 def test_ignore_mode_skips_missing_layout_columns_only_when_target_exists(spark, tmp_path, fmt):
+    key = "spark.sql.caseSensitive"
+    prev_case = spark.conf.get(key)
     existing_dir = tmp_path / f"existing_{fmt}"
     new_bad_dir = tmp_path / f"new_bad_{fmt}"
     new_case_dir = tmp_path / f"new_case_{fmt}"
+    new_cs_bad_dir = tmp_path / f"new_cs_bad_{fmt}"
     tbl_dir = tmp_path / f"existing_tbl_{fmt}"
     try:
+        spark.conf.set(key, "false")
         df1 = spark.createDataFrame([(1, "a")], schema="id INT, s STRING")
         df1.write.format(fmt).mode("overwrite").save(str(existing_dir))
         df1.write.format(fmt).mode("overwrite").option("path", str(tbl_dir)).saveAsTable(f"default.ign_{fmt}")
@@ -337,7 +341,12 @@ def test_ignore_mode_skips_missing_layout_columns_only_when_target_exists(spark,
             (1, "a")
         ]
 
-        with pytest.raises(Exception, match=r"(?i)partition|missing"):
+        with pytest.raises(Exception, match=r"(?i)duplicate partition column"):
+            df2.write.format(fmt).mode("ignore").partitionBy("id", "ID").save(str(existing_dir))
+        with pytest.raises(Exception, match=r"(?i)duplicate partition column"):
+            df2.write.format(fmt).mode("ignore").partitionBy("id", "ID").saveAsTable(f"default.ign_{fmt}")
+
+        with pytest.raises(Exception, match=r"(?i)partition column not found"):
             df2.write.format(fmt).mode("ignore").partitionBy("missing").save(str(new_bad_dir))
 
         df2.write.format(fmt).mode("ignore").partitionBy("ID").save(str(new_case_dir))
@@ -347,5 +356,11 @@ def test_ignore_mode_skips_missing_layout_columns_only_when_target_exists(spark,
             tuple(r)
             for r in spark.read.format(fmt).load(str(new_case_dir)).selectExpr("CAST(id AS INT) AS id", "s").collect()
         ] == [(2, "b")]
+
+        spark.conf.set(key, "true")
+        df2.write.format(fmt).mode("ignore").partitionBy("ID").save(str(existing_dir))
+        with pytest.raises(Exception, match=r"(?i)partition column not found"):
+            df2.write.format(fmt).mode("ignore").partitionBy("ID").save(str(new_cs_bad_dir))
     finally:
+        spark.conf.set(key, prev_case)
         spark.sql(f"DROP TABLE IF EXISTS default.ign_{fmt}")
