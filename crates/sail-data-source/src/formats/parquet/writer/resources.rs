@@ -65,7 +65,7 @@ pub(super) struct EncodeLimits {
     /// Wakes files that wait to start jobs when waiting jobs drop below the queue limit.
     turn: Notify,
     /// Shared pool of oversized (`> 2 MiB`) Zstandard contexts retained only while
-    /// active tasks that produced oversized contexts are still running.
+    /// active tasks that produced or borrowed oversized contexts are still running.
     zstd_pool: Arc<ZstdContextPool>,
 }
 

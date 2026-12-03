@@ -257,10 +257,21 @@ fn compress_with_cache<R>(
         cctx.set_parameter(CParameter::CompressionLevel(level))
             .map_err(zstd_err)?;
         cached.scratch.clear();
-        cached
-            .scratch
-            .try_reserve(bound)
-            .map_err(|e| ParquetError::General(format!("failed to reserve Zstd buffer: {e}")))?;
+        if bound > cached.scratch.capacity() {
+            let target = if bound <= MAX_CACHED_ZSTD_BYTES {
+                cached
+                    .scratch
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(bound)
+                    .min(MAX_CACHED_ZSTD_BYTES)
+            } else {
+                bound
+            };
+            cached.scratch.try_reserve_exact(target).map_err(|e| {
+                ParquetError::General(format!("failed to reserve Zstd buffer: {e}"))
+            })?;
+        }
         let compress_res = cctx.compress2(&mut cached.scratch, src);
         if compress_res.is_err() {
             let _ = cctx.reset(ResetDirective::SessionOnly);
@@ -313,6 +324,16 @@ fn cached_zstd_context_bytes() -> usize {
         cell.try_borrow()
             .ok()
             .and_then(|cached| cached.cctx.as_ref().map(CCtx::sizeof))
+            .unwrap_or(0)
+    })
+}
+
+#[cfg(test)]
+fn cached_zstd_scratch_capacity() -> usize {
+    ZSTD_TLS.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .map(|cached| cached.scratch.capacity())
             .unwrap_or(0)
     })
 }
@@ -1835,6 +1856,67 @@ mod tests {
         let _ = compress_with_cache(None, &tiny_payload, 22, |c| Ok(c.len()))?;
         let tiny_tls_bytes = cached_zstd_context_bytes();
         assert!(tiny_tls_bytes > 0 && tiny_tls_bytes <= MAX_CACHED_ZSTD_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn test_zstd_scratch_growth_clamped_at_cached_limit_preserves_sibling_isolation() -> Result<()>
+    {
+        reset_thread_local_zstd_cctx();
+        let page1 = vec![b'a'; 1_050_000];
+        let page2 = vec![b'b'; 1_180_000];
+        let bound1 = zstd_safe::compress_bound(page1.len());
+        let bound2 = zstd_safe::compress_bound(page2.len());
+        assert!(bound1 <= MAX_CACHED_ZSTD_BYTES);
+        assert!(bound2 <= MAX_CACHED_ZSTD_BYTES);
+
+        let pool = Arc::new(ZstdContextPool::new(4));
+        let lease_low = ZstdOversizedLease::new(Arc::clone(&pool));
+
+        // Sequential >1 MiB zstd(3) pages must cap scratch growth at `MAX_CACHED_ZSTD_BYTES`
+        // rather than 2x-doubling past the limit and falsely activating `ZstdOversizedLease`.
+        let c1 = compress_with_cache(Some(&lease_low), &page1, 3, |c| Ok(c.len()))?;
+        assert!(c1 > 0);
+        assert!(cached_zstd_scratch_capacity() >= bound1);
+        assert!(cached_zstd_scratch_capacity() <= MAX_CACHED_ZSTD_BYTES);
+        let tls_bytes_1 = cached_zstd_context_bytes();
+        assert!(tls_bytes_1 > 0 && tls_bytes_1 <= MAX_CACHED_ZSTD_BYTES);
+        assert!(!lease_low.active.load(Ordering::Acquire));
+        assert_eq!(pool.cached_count(), 0);
+
+        let c2 = compress_with_cache(Some(&lease_low), &page2, 3, |c| Ok(c.len()))?;
+        assert!(c2 > 0);
+        assert!(cached_zstd_scratch_capacity() >= bound2);
+        assert!(cached_zstd_scratch_capacity() <= MAX_CACHED_ZSTD_BYTES);
+        let tls_bytes_2 = cached_zstd_context_bytes();
+        assert!(tls_bytes_2 > 0 && tls_bytes_2 <= MAX_CACHED_ZSTD_BYTES);
+        assert!(!lease_low.active.load(Ordering::Acquire));
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 0);
+        assert_eq!(pool.cached_count(), 0);
+
+        // Even while a concurrent sibling `zstd(15)` task has populated the shared pool,
+        // growing `zstd(3)`'s TLS scratch across 1.05 MiB -> 1.18 MiB never activates
+        // `lease_low`, so dropping `lease_high` drains the pool immediately.
+        let lease_high = ZstdOversizedLease::new(Arc::clone(&pool));
+        let _ = compress_with_cache(Some(&lease_high), &page2, 15, |c| Ok(c.len()))?;
+        assert_eq!(pool.cached_count(), 1);
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 1);
+
+        reset_thread_local_zstd_cctx();
+        let _ = compress_with_cache(Some(&lease_low), &page1, 3, |c| Ok(c.len()))?;
+        let _ = compress_with_cache(Some(&lease_low), &page2, 3, |c| Ok(c.len()))?;
+        assert!(cached_zstd_scratch_capacity() <= MAX_CACHED_ZSTD_BYTES);
+        let tls_bytes_3 = cached_zstd_context_bytes();
+        assert!(tls_bytes_3 > 0 && tls_bytes_3 <= MAX_CACHED_ZSTD_BYTES);
+        assert!(!lease_low.active.load(Ordering::Acquire));
+        assert_eq!(pool.cached_count(), 1);
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 1);
+
+        drop(lease_high);
+        assert_eq!(pool.cached_count(), 0);
+        assert_eq!(pool.cached_bytes(), 0);
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 0);
+        drop(lease_low);
         Ok(())
     }
 
