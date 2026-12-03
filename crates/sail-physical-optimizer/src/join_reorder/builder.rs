@@ -1447,10 +1447,15 @@ impl GraphBuilder {
 
     fn scalar_to_continuous_f64(val: &datafusion::common::ScalarValue) -> Option<f64> {
         use datafusion::common::ScalarValue;
+        // Reject unscaled decimal ticks whose magnitude exceeds `2^53`, where `i128 -> f64`
+        // rounding can collapse distinct bounds into an empty/zero-span interval.
+        const MAX_EXACT_F64_INT: i128 = 1_i128 << 53;
         match val {
             ScalarValue::Decimal128(Some(v), _, scale) if *scale != 0 => {
-                let f = *v as f64;
-                f.is_finite().then_some(f)
+                if v.abs() > MAX_EXACT_F64_INT {
+                    return None;
+                }
+                Some(*v as f64)
             }
             ScalarValue::Float32(Some(v)) => {
                 let f = f64::from(*v);
@@ -3652,6 +3657,33 @@ mod tests {
         assert!(
             huge_single_sel.is_finite() && huge_single_sel > 0.0,
             "huge_single_sel={huge_single_sel}"
+        );
+
+        // Lossy fractional Decimal128 (> 2^53 unscaled ticks) regression:
+        // Decimal128(18, 2) bounds 90071992547409.92..90071992547409.93 must not collapse to the
+        // same f64 and turn `x > 90071992547409.92` into selectivity 0.0.
+        let dec_big_schema = Arc::new(Schema::new(vec![Field::new(
+            "d",
+            DataType::Decimal128(18, 2),
+            false,
+        )]));
+        let mut dec_big_stats = datafusion::common::Statistics::new_unknown(&dec_big_schema);
+        let dec_lo: i128 = 1_i128 << 53;
+        let dec_hi: i128 = dec_lo + 1;
+        dec_big_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Decimal128(Some(dec_lo), 18, 2));
+        dec_big_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Decimal128(Some(dec_hi), 18, 2));
+        let dec_gt_lo: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("d", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Decimal128(Some(dec_lo), 18, 2))),
+        ));
+        let dec_big_sel =
+            builder.estimate_filter_selectivity(&dec_gt_lo, &dec_big_schema, &dec_big_stats, 20);
+        assert!(
+            dec_big_sel.is_finite() && dec_big_sel > 0.0,
+            "dec_big_sel={dec_big_sel}"
         );
 
         Ok(())

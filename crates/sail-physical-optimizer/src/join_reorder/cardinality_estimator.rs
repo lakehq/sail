@@ -33,6 +33,8 @@ pub struct EquivalenceSet {
     pub t_dom_count: f64,
     /// Whether `t_dom_count` is backed by explicit distinct-count statistics on at least one column.
     pub has_known_stats: bool,
+    /// Whether `t_dom_count` is bounded by an explicit column type or `[min, max]` value range.
+    pub has_domain_bound: bool,
 }
 
 impl EquivalenceSet {
@@ -329,9 +331,15 @@ impl CardinalityEstimator {
                         .get(idx)
                         .is_some_and(|set| set.has_known_stats)
                 });
+            let has_known_or_bounded = !independent_sets.is_empty()
+                && independent_sets.iter().all(|&idx| {
+                    self.equivalence_sets
+                        .get(idx)
+                        .is_some_and(|set| set.has_known_stats || set.has_domain_bound)
+                });
             let order_tdom = if is_equi {
                 let raw = self.tdom_for_equiv_sets(min_base_card, &independent_sets);
-                if raw > 1.0 {
+                if raw > 1.0 || has_known_or_bounded {
                     raw
                 } else {
                     1.0 / HEURISTIC_FILTER_SELECTIVITY
@@ -457,6 +465,7 @@ impl CardinalityEstimator {
         }
 
         set.has_known_stats = has_known_stats;
+        set.has_domain_bound = all_have_domain_bound && max_domain_bound > 0.0;
         set.set_t_dom_count(tdom);
     }
 
@@ -504,8 +513,8 @@ impl CardinalityEstimator {
     }
 
     /// Return the cached canonical join-reduction denominator for `join_set`, computing it once
-    /// from a two-stage spanning-forest + per-column-equality basis with supermultiplicative
-    /// closure if not yet cached.
+    /// in polynomial time from a two-stage spanning-forest + per-column-equality basis if not yet
+    /// cached (with no recursive subset enumeration).
     ///
     /// - Stage 1 identifies a maximum-`order_tdom` spanning forest over `join_set` so high-domain
     ///   unknown-stats bridges (even composite ones) are never demoted to the heuristic cycle cap
@@ -513,9 +522,6 @@ impl CardinalityEstimator {
     /// - Stage 2 builds the column union-find basis in descending order of marginal reduction per
     ///   newly enforced column equality (`contribution^(1 / new_unions)`), preventing
     ///   `min_base_card`-capped composite edges from preempting higher-value single-column edges.
-    /// - Stage 3 enforces the supermultiplicative envelope `D(S) >= D(L) * D(S \ L)` across subsets
-    ///   of `S`, guaranteeing `D(L | R) >= D(L) * D(R)` while keeping `D(S)` a pure function of `S`
-    ///   (strictly join-order invariant without clamping split ratios).
     fn get_or_compute_reduction_factor(&mut self, join_set: JoinSet) -> f64 {
         if join_set.cardinality() <= 1 {
             return 1.0;
@@ -524,59 +530,7 @@ impl CardinalityEstimator {
             return cached;
         }
 
-        let mut factor = self.compute_raw_reduction_factor(join_set);
-
-        const EXACT_SUPERMULTIPLICATIVE_MAX_RELATIONS: u32 = 12;
-        if join_set.cardinality() <= EXACT_SUPERMULTIPLICATIVE_MAX_RELATIONS {
-            let bits = join_set.bits();
-            let anchor = bits.isolate_lowest_one();
-            let rest = bits ^ anchor;
-            let mut sub = rest;
-            loop {
-                let left_bits = anchor | sub;
-                if left_bits != bits {
-                    let right_bits = bits ^ left_bits;
-                    let d_l = self.get_or_compute_reduction_factor(JoinSet::from_bits(left_bits));
-                    let d_r = self.get_or_compute_reduction_factor(JoinSet::from_bits(right_bits));
-                    let prod = d_l * d_r;
-                    if prod.is_finite() && prod > factor {
-                        factor = prod;
-                    }
-                }
-                if sub == 0 {
-                    break;
-                }
-                sub = sub.wrapping_sub(1) & rest;
-            }
-        } else {
-            let bits = join_set.bits();
-            let mut rem = bits;
-            while rem != 0 {
-                let single = rem.isolate_lowest_one();
-                rem ^= single;
-                let sub_set = JoinSet::from_bits(bits ^ single);
-                let d_sub = self.get_or_compute_reduction_factor(sub_set);
-                if d_sub.is_finite() && d_sub > factor {
-                    factor = d_sub;
-                }
-            }
-            let cached_subs: Vec<(JoinSet, f64)> = self
-                .reduction_cache
-                .iter()
-                .filter_map(|(&sub, &d_sub)| {
-                    (!sub.is_empty() && sub != join_set && sub.is_subset(&join_set))
-                        .then_some((sub, d_sub))
-                })
-                .collect();
-            for (sub, d_sub) in cached_subs {
-                let d_comp = self.get_or_compute_reduction_factor(join_set - sub);
-                let prod = d_sub * d_comp;
-                if prod.is_finite() && prod > factor {
-                    factor = prod;
-                }
-            }
-        }
-
+        let factor = self.compute_raw_reduction_factor(join_set);
         self.reduction_cache.insert(join_set, factor);
         factor
     }
@@ -673,9 +627,14 @@ impl CardinalityEstimator {
                         .get(idx)
                         .is_some_and(|set| set.has_known_stats)
                 });
+                let all_known_or_bounded = active_sets.iter().all(|&idx| {
+                    self.equivalence_sets
+                        .get(idx)
+                        .is_some_and(|set| set.has_known_stats || set.has_domain_bound)
+                });
 
                 let tdom = self.tdom_for_equiv_sets(edge.min_base_card, &active_sets);
-                let base_tdom = if tdom > 1.0 {
+                let base_tdom = if tdom > 1.0 || all_known_or_bounded {
                     tdom
                 } else {
                     1.0 / HEURISTIC_FILTER_SELECTIVITY
@@ -2441,6 +2400,117 @@ mod tests {
         assert!((set_abc - expected).abs() <= expected * 1e-12);
         assert!((via_ab - expected).abs() <= expected * 1e-12);
         assert!((via_ac - expected).abs() <= expected * 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_range_derived_domain_of_one_preserves_cross_product() -> Result<()> {
+        // Two 1,000,000-row relations whose join columns both have exact min = max = 7 and absent
+        // NDV stats: the join matches every pair of rows (10^12), not 10^11 from a heuristic 0.1
+        // selectivity fallback.
+        let mut graph = QueryGraph::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        for id in 0..2 {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int32(Some(7)));
+            stats.column_statistics[0].max_value = Precision::Exact(ScalarValue::Int32(Some(7)));
+            graph.add_relation(RelationNode::new(
+                Arc::new(EmptyExec::new(schema.clone())),
+                id,
+                1_000_000.0,
+                1_000_000.0,
+                stats,
+            ));
+        }
+        let eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::Eq,
+            Arc::new(Column::new("k", 0)),
+        ));
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            eq,
+            JoinType::Inner,
+            vec![(
+                StableColumn {
+                    relation_id: 0,
+                    column_index: 0,
+                    name: "R0.C0".into(),
+                },
+                StableColumn {
+                    relation_id: 1,
+                    column_index: 0,
+                    name: "R1.C0".into(),
+                },
+            )],
+        ))?;
+
+        let mut estimator = CardinalityEstimator::new(graph);
+        let set_01 = JoinSet::from_iter([0, 1])?;
+        let whole = estimator.estimate_cardinality(set_01)?;
+        let split = estimator.estimate_join_cardinality(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            1_000_000.0,
+            1_000_000.0,
+        );
+        assert!((whole - 1e12).abs() < 1e-3, "whole={whole}");
+        assert!((split - 1e12).abs() < 1e-3, "split={split}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_large_join_set_reduction_avoids_subset_recursion() -> Result<()> {
+        // A 20-relation chain must evaluate `get_or_compute_reduction_factor` in a single cached
+        // entry without recursively enumerating subsets.
+        let mut graph = QueryGraph::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        for id in 0..20 {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.column_statistics[0].distinct_count = Precision::Exact(100);
+            graph.add_relation(RelationNode::new(
+                Arc::new(EmptyExec::new(schema.clone())),
+                id,
+                1_000.0,
+                1_000.0,
+                stats,
+            ));
+        }
+        let eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::Eq,
+            Arc::new(Column::new("k", 0)),
+        ));
+        for id in 0..19 {
+            graph.add_edge(JoinEdge::new(
+                JoinSet::new_singleton(id)?,
+                JoinSet::new_singleton(id + 1)?,
+                Arc::clone(&eq),
+                JoinType::Inner,
+                vec![(
+                    StableColumn {
+                        relation_id: id,
+                        column_index: 0,
+                        name: format!("R{id}.C0"),
+                    },
+                    StableColumn {
+                        relation_id: id + 1,
+                        column_index: 0,
+                        name: format!("R{}.C0", id + 1),
+                    },
+                )],
+            ))?;
+        }
+
+        let mut estimator = CardinalityEstimator::new(graph);
+        let all = JoinSet::from_iter(0..20)?;
+        let d_all = estimator.get_or_compute_reduction_factor(all);
+        assert_eq!(estimator.reduction_cache.len(), 1);
+        assert!(
+            (d_all - 100.0_f64.powi(19)).abs() <= 100.0_f64.powi(19) * 1e-12,
+            "d_all={d_all}"
+        );
         Ok(())
     }
 }
