@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlanProperties;
 use sail_common_datafusion::error::CommonErrorCause;
-use sail_common_datafusion::extension::JobCommit;
+use sail_data_source::listing::commit::AbortedWriteCleanup;
 
 use crate::driver::job_scheduler::topology::JobTopology;
 use crate::driver::output::{JobOutputManager, JobOutputOutcome};
@@ -27,38 +26,8 @@ pub struct JobDescriptor {
     /// The state of each range shuffle of the job graph.
     pub range_shuffles: Vec<RangeShuffleState>,
     pub state: JobState,
-    pub commits: JobCommits,
-}
-
-/// The commit of a job, and the commit messages of its task attempts.
-#[derive(Default)]
-pub struct JobCommits {
-    pub commit: Option<Arc<dyn JobCommit>>,
-    /// The commit messages of the task attempts that have ended,
-    /// by stage, partition and attempt.
-    pub messages: HashMap<(usize, usize, usize), Vec<Vec<u8>>>,
-    /// Whether the commit is run or aborted. The messages that arrive
-    /// after that are aborted.
-    pub ended: bool,
-}
-
-impl JobCommits {
-    /// Aborts the messages. The work has started when this returns.
-    pub fn abort(
-        &self,
-        messages: Vec<Vec<u8>>,
-        ended: bool,
-    ) -> impl Future<Output = ()> + Send + 'static + use<> {
-        let work = self
-            .commit
-            .as_ref()
-            .map(|commit| tokio::spawn(commit.abort(messages, ended)));
-        async move {
-            if let Some(work) = work {
-                let _ = work.await;
-            }
-        }
-    }
+    pub abort_cleanups: Vec<AbortedWriteCleanup>,
+    pub aborted: bool,
 }
 
 /// How far the driver is in finding the partitions of a range shuffle.
@@ -135,7 +104,8 @@ impl JobDescriptor {
             regions,
             range_shuffles,
             state,
-            commits: JobCommits::default(),
+            abort_cleanups: vec![],
+            aborted: false,
         })
     }
 

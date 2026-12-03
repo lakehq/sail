@@ -71,7 +71,7 @@ use sail_common_datafusion::data_type::{
     contains_dictionary, map_dictionaries, without_dictionaries,
 };
 use sail_common_datafusion::error::panic_message;
-use sail_common_datafusion::extension::{TaskCommitMessages, task_context_with_extension};
+use sail_common_datafusion::extension::{TaskAttemptNumber, task_context_with_extension};
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use uuid::Uuid;
@@ -86,7 +86,7 @@ use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
 use crate::listing::commit::{
-    FileWriteCommitExec, job_commit, staged_files, writer_output_batch, writer_output_schema,
+    FileWriteCommitExec, WRITER_OUTPUT_BATCH_ROWS, WriterOutputs, writer_output_schema,
 };
 use crate::listing::staging::{Publisher, StagedFile, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
@@ -102,7 +102,7 @@ fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask 
         table_path: Path::from("table"),
         write_id: WRITE_ID,
         partition,
-        partitions: TASK_PARTITIONS,
+        partitions: TASK_PARTITIONS.max(partition + 1),
         file_suffix: ".parquet".to_string(),
         partition_columns: vec![],
         options: TableParquetOptions::default(),
@@ -260,38 +260,15 @@ async fn run_task_for_metric(
         .ok_or_else(|| internal_datafusion_err!("missing metric {metric}"))
 }
 
-/// The output of a writer task, and the commit messages that the task
-/// gives to whoever runs it.
-struct TaskStream {
-    stream: BoxStream<'static, Result<RecordBatch>>,
-    messages: Arc<TaskCommitMessages>,
-}
+type TaskStream = BoxStream<'static, Result<RecordBatch>>;
 
-impl Stream for TaskStream {
-    type Item = Result<RecordBatch>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.stream.poll_next_unpin(cx)
-    }
-}
-
-/// Executes a writer task as a job runner does, which gives the task
-/// a place for its commit message in its task context.
 fn task_stream(
-    mut task: ParquetWriteTask,
+    task: ParquetWriteTask,
     input: SendableRecordBatchStream,
     reservation: MemoryReservation,
     metrics: ParquetWriteMetrics,
 ) -> TaskStream {
-    let messages = Arc::new(TaskCommitMessages::default());
-    task.context = task_context_with_extension(&task.context, Arc::clone(&messages));
-    TaskStream {
-        stream: write_partition(task, input, reservation, metrics).boxed(),
-        messages,
-    }
+    write_partition(task, input, reservation, metrics).boxed()
 }
 
 fn task_stream_with_pool(
@@ -316,26 +293,18 @@ fn alive_tasks() -> usize {
         .num_alive_tasks()
 }
 
-/// The staged files of the commit messages that a writer task has given.
-fn message_files(messages: &TaskCommitMessages) -> Result<Vec<StagedFile>> {
-    let messages = messages.end();
-    if messages.is_empty() {
-        return Err(internal_datafusion_err!("missing commit messages"));
-    }
-    let (files, valid) = staged_files(&Path::from("table"), messages);
-    valid?;
-    Ok(files)
-}
-
-/// Reads the output of a writer task to its end, and returns the staged files
-/// of its commit message.
+/// Reads the output batches of a single writer task to completion and returns
+/// its decoded staged files.
 async fn read_files(output: TaskStream) -> Result<Vec<StagedFile>> {
-    let TaskStream { stream, messages } = output;
-    let batches: Vec<_> = stream.try_collect().await?;
-    let files = message_files(&messages)?;
-    // The output is one row with the number of rows of the files.
+    let batches: Vec<_> = output.try_collect().await?;
+    let mut outputs = WriterOutputs::default();
+    let mut files = Vec::new();
+    for batch in &batches {
+        outputs.add_batch(&Path::from("table"), batch, &mut files)?;
+    }
+    let (total_rows, any_retried) = outputs.single_partition_summary()?;
     let count = files.iter().map(|file| file.num_rows).sum();
-    assert_eq!(batches, vec![writer_output_batch(count, TASK_PARTITIONS)?]);
+    assert_eq!((total_rows, any_retried), (count, false));
     Ok(files)
 }
 
@@ -779,6 +748,7 @@ async fn test_tasks_that_share_a_small_memory_pool_write_their_files() -> Result
         .map(|partition| {
             let mut task = large_file_task(&store, Mode::Multipart);
             task.partition = partition;
+            task.partitions = 8;
             task.options.global.max_row_group_size = 1024 * 1024;
             let (schema, batches, pool) = (Arc::clone(&schema), batches.clone(), Arc::clone(&pool));
             tokio::spawn(tokio::time::timeout(
@@ -3670,77 +3640,157 @@ impl datafusion::physical_plan::streaming::PartitionStream for TestInput {
     }
 }
 
-#[expect(deprecated)]
-fn two_stream_commit_plan(
+fn multi_stream_commit_plan(
     schema: &SchemaRef,
-    second: Arc<dyn datafusion::physical_plan::streaming::PartitionStream>,
-    batch_size: usize,
+    completed: usize,
+    tail: Arc<dyn datafusion::physical_plan::streaming::PartitionStream>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
     use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 
-    let inputs: Vec<Arc<dyn PartitionStream>> = vec![
-        Arc::new(TestInput {
+    let mut inputs: Vec<Arc<dyn PartitionStream>> = Vec::with_capacity(completed + 1);
+    for i in 0..completed {
+        let start = (i * 5) as i64;
+        inputs.push(Arc::new(TestInput {
             schema: Arc::clone(schema),
-            batch: int_batch(schema, 0..5)?,
+            batch: int_batch(schema, start..start + 5)?,
             ends: true,
-        }),
-        second,
-    ];
+        }));
+    }
+    inputs.push(tail);
     let input = StreamingTableExec::try_new(Arc::clone(schema), inputs, None, [], false, None)?;
     let writer = WriteExecBuilder::new(Arc::new(input))
         .file_suffix(".zstd.parquet")
         .build()?;
-    let counts = CoalesceBatchesExec::new(
-        Arc::new(CoalescePartitionsExec::new(Arc::new(writer))),
-        batch_size,
-    );
     Ok(Arc::new(FileWriteCommitExec::new(
-        Arc::new(counts),
+        Arc::new(CoalescePartitionsExec::new(Arc::new(writer))),
         ObjectStoreUrl::parse("memory://")?,
         Path::from("table"),
         WRITE_ID,
     )))
 }
 
-/// The writer task that has ended has given its commit message to the commit
-/// of the write when the write is canceled, and its output waits in the input
-/// of the commit, as it does in the input that reads it from other workers,
-/// which collects the outputs into larger batches. The commit removes the files
-/// of the message, and the writer tasks that are running are stopped.
+/// When several writer partitions finish and emit their staged files across
+/// `CoalescePartitionsExec` (exceeding its internal channel buffer) while another
+/// writer partition is still running, canceling the write stops the running writer
+/// task and removes every staged file without leaking in-flight batches.
 #[tokio::test]
 async fn test_canceled_write_removes_the_files_of_all_writer_tasks() -> Result<()> {
     for mode in Mode::ALL {
         let (ctx, store) = fault_context(mode, RuntimeEnvBuilder::new())?;
         let schema = int_schema();
-        // The first writer task ends, and the second one waits for its input.
-        let second = Arc::new(TestInput {
+        // Five writer tasks finish and emit, while the sixth waits for its input.
+        let tail = Arc::new(TestInput {
             schema: Arc::clone(&schema),
-            batch: int_batch(&schema, 5..12)?,
+            batch: int_batch(&schema, 25..32)?,
             ends: false,
         });
-        let plan = two_stream_commit_plan(
-            &schema,
-            second,
-            ctx.task_ctx().session_config().batch_size(),
-        )?;
+        let plan = multi_stream_commit_plan(&schema, 5, tail)?;
         let commit = tokio::spawn(collect(plan, ctx.task_ctx()));
-        wait_for_staged(&store, mode, 1).await?;
+        wait_for_staged(&store, mode, 5).await?;
         assert!(!commit.is_finished());
         commit.abort();
         store.wait_for(&[]).await?;
+        assert_eq!(store.open_uploads(), Vec::<String>::new());
         assert_eq!(store.count(mode.publish_request()), 0);
     }
     Ok(())
 }
 
-/// An input partition that panics after another writer task has staged a file
-/// and has had the time to give its commit message.
+/// Reproduces the multi-thread race where `FileWriteCommitExec` drops/abandons
+/// `in_process` BEFORE a sibling `ParquetWriteExec` task runs `TaskFiles::next_batch`:
+/// the closed `InProcessWriteFiles` rejects `take_from_slots` without taking `state.staged`,
+/// so `AbandonGuard::drop` aborts the late writer task's staged file and multipart upload.
+#[tokio::test]
+async fn test_late_writer_next_batch_after_commit_abandon_cleans_up_staged_files() -> Result<()> {
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+
+    #[derive(Debug)]
+    struct CaptureCtxStream {
+        schema: SchemaRef,
+        tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Arc<TaskContext>>>>,
+    }
+
+    impl PartitionStream for CaptureCtxStream {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            if let Some(tx) = self
+                .tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(ctx);
+            }
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                futures::stream::pending(),
+            ))
+        }
+    }
+
+    for mode in Mode::ALL {
+        let (ctx, store) = fault_context(mode, RuntimeEnvBuilder::new())?;
+        let schema = int_schema();
+        let writer = Arc::new(write_exec(
+            &[vec![int_batch(&schema, 0..5)?]],
+            &schema,
+            None,
+            false,
+        )?);
+        let out_schema = crate::listing::commit::writer_output_schema();
+        let (ctx_tx, ctx_rx) = tokio::sync::oneshot::channel();
+        let child = StreamingTableExec::try_new(
+            Arc::clone(&out_schema),
+            vec![Arc::new(CaptureCtxStream {
+                schema: out_schema,
+                tx: std::sync::Mutex::new(Some(ctx_tx)),
+            })],
+            None,
+            [],
+            false,
+            None,
+        )?;
+        let commit_plan = FileWriteCommitExec::new(
+            Arc::new(child),
+            ObjectStoreUrl::parse("memory://")?,
+            Path::from("table"),
+            WRITE_ID,
+        );
+        let mut commit_stream = commit_plan.execute(0, ctx.task_ctx())?;
+        let shared_writer_ctx = ctx_rx
+            .await
+            .map_err(|e| datafusion_common::internal_datafusion_err!("{e}"))?;
+        assert!(futures::poll!(commit_stream.next()).is_pending());
+
+        // Drop `commit_stream` BEFORE the sibling writer task calls `TaskFiles::next_batch()`.
+        drop(commit_stream);
+
+        let mut writer_stream = writer.execute(0, shared_writer_ctx)?;
+        let item = writer_stream.next().await;
+        assert!(
+            matches!(item, Some(Err(ref e)) if e.to_string().contains("the write is canceled")),
+            "unexpected writer item after commit abandon: {item:?}"
+        );
+        drop(writer_stream);
+
+        store.wait_for(&[]).await?;
+        assert_eq!(store.open_uploads(), Vec::<String>::new());
+        assert_eq!(store.count(mode.publish_request()), 0);
+    }
+    Ok(())
+}
+
+/// An input partition that panics after sibling writer tasks have staged files
+/// and emitted their output batches.
 #[derive(Debug)]
 struct PanickingInput {
     schema: SchemaRef,
     store: Arc<FaultStore>,
     mode: Mode,
+    expected_staged: usize,
 }
 
 impl datafusion::physical_plan::streaming::PartitionStream for PanickingInput {
@@ -3752,8 +3802,9 @@ impl datafusion::physical_plan::streaming::PartitionStream for PanickingInput {
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let store = Arc::clone(&self.store);
         let mode = self.mode;
+        let expected_staged = self.expected_staged;
         let panic = futures::stream::once(async move {
-            let staged = wait_for_staged(&store, mode, 1).await;
+            let staged = wait_for_staged(&store, mode, expected_staged).await;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let result: Result<RecordBatch> = match staged {
                 Ok(()) => std::panic::panic_any("input panic".to_string()),
@@ -3768,24 +3819,21 @@ impl datafusion::physical_plan::streaming::PartitionStream for PanickingInput {
     }
 }
 
-/// A writer task that has ended has given its commit message when another
-/// writer task panics. The panic is an error of its task, so the commit
-/// fails and removes the files of the message.
+/// When several writer partitions finish and emit their staged files while another
+/// writer partition panics, the panic fails the commit and all staged files
+/// (including batches queued in `CoalescePartitionsExec`) are removed.
 #[tokio::test]
 async fn test_panic_of_a_writer_task_removes_the_files_of_all_writer_tasks() -> Result<()> {
     for mode in Mode::ALL {
         let (ctx, store) = fault_context(mode, RuntimeEnvBuilder::new())?;
         let schema = int_schema();
-        let second = Arc::new(PanickingInput {
+        let tail = Arc::new(PanickingInput {
             schema: Arc::clone(&schema),
             store: Arc::clone(&store),
             mode,
+            expected_staged: 5,
         });
-        let plan = two_stream_commit_plan(
-            &schema,
-            second,
-            ctx.task_ctx().session_config().batch_size(),
-        )?;
+        let plan = multi_stream_commit_plan(&schema, 5, tail)?;
         let result = collect(plan, ctx.task_ctx()).await;
         assert!(
             matches!(
@@ -3928,10 +3976,9 @@ async fn test_failed_or_canceled_write_stops_the_distribution_of_its_rows() -> R
     Ok(())
 }
 
-/// The tasks of a partition are attempted again when the write fails,
-/// and the files of all attempts have the same names. The job runner aborts
-/// the commit messages of the attempts that do not count, which can be after
-/// the files of another attempt are published at the same locations.
+/// When writer tasks are retried, all attempts target the same file locations,
+/// only the succeeding attempt is published, and on rename stores the retried
+/// commit sweeps any unreported staged objects left by earlier attempts.
 #[tokio::test]
 async fn test_write_that_is_attempted_again_publishes_one_attempt() -> Result<()> {
     for mode in Mode::ALL {
@@ -3949,51 +3996,48 @@ async fn test_write_that_is_attempted_again_publishes_one_attempt() -> Result<()
             WRITE_ID,
         );
 
-        // The first attempt stages its files, and it gives its commit messages
-        // to the job runner, which does not commit them.
-        let first = Arc::new(TaskCommitMessages::default());
-        let output = collect(
+        // Simulate an earlier attempt (`attempt == 0`) whose writer tasks staged
+        // their files before the attempt was abandoned without committing.
+        let first_batches = collect(
             Arc::new(CoalescePartitionsExec::new(Arc::clone(&writer) as _)),
-            task_context_with_extension(&ctx.task_ctx(), Arc::clone(&first)),
+            task_context_with_extension(&ctx.task_ctx(), Arc::new(TaskAttemptNumber(0))),
         )
         .await?;
-        let mut counts = count_value(&output)?;
-        counts.sort();
-        assert_eq!(counts, vec![5, 7]);
-        let first = first.end();
-        assert_eq!(first.len(), 2);
+        let mut first_outputs = WriterOutputs::default();
+        let mut first_files = Vec::new();
+        for batch in &first_batches {
+            first_outputs.add_batch(&Path::from("table"), batch, &mut first_files)?;
+        }
+        assert_eq!(first_outputs.finish()?, (12, false));
+        assert_eq!(first_files.len(), 2);
         let staged = match mode {
             Mode::Rename => vec!["table/_staged-*", "table/_staged-*"],
             Mode::Multipart => vec![],
         };
         assert_eq!(store.objects().await?, staged, "{mode:?}");
 
-        let output = collect(Arc::new(commit.clone()), ctx.task_ctx()).await?;
+        // Run the retried attempt (`attempt == 1`) through `FileWriteCommitExec`.
+        let retried_ctx =
+            task_context_with_extension(&ctx.task_ctx(), Arc::new(TaskAttemptNumber(1)));
+        let output = collect(Arc::new(commit), retried_ctx).await?;
         assert_eq!(count_value(&output)?, vec![12]);
-        // The files of the first attempt are not visible. Its staged objects
-        // and its uploads are left to whoever has its commit messages.
         let files = vec![
             "table/_SUCCESS".to_string(),
             file_name(0, 0, ".zstd.parquet"),
             file_name(1, 0, ".zstd.parquet"),
         ];
-        let mut objects = files.clone();
-        objects.splice(1..1, staged.iter().map(|x| x.to_string()));
-        assert_eq!(store.objects().await?, objects, "{mode:?}");
-        let uploads = match mode {
-            Mode::Rename => vec![],
-            Mode::Multipart => files[1..].to_vec(),
-        };
-        assert_eq!(store.open_uploads(), uploads);
+        // On rename stores, `any_retried == true` sweeps the first attempt's
+        // `_staged-*` objects while keeping the published files intact.
+        assert_eq!(store.objects().await?, files, "{mode:?}");
         assert_eq!(store.count(mode.publish_request()), 2);
-
-        // The commit messages of the first attempt are aborted, which does not
-        // remove the files that are published at their locations.
-        let commit: Arc<dyn ExecutionPlan> = Arc::new(commit);
-        job_commit(&commit, &ctx.task_ctx())?
-            .ok_or_else(|| internal_datafusion_err!("missing commit"))?
-            .abort(first, true)
-            .await;
+        if mode == Mode::Multipart {
+            // Abort the simulated orphan uploads from the first attempt and verify
+            // that aborting them does not touch the published files at the same paths.
+            store
+                .publisher(mode)
+                .abort_all(&Path::from("table"), &WRITE_ID, &first_files)
+                .await;
+        }
         assert_eq!(store.objects().await?, files, "{mode:?}");
         assert_eq!(store.open_uploads(), Vec::<String>::new());
         let (_, data) = read_parquet(read_bytes(store.inner().as_ref(), &files[2]).await?)?;
@@ -4600,25 +4644,31 @@ async fn test_canceled_task_removes_staged_files() -> Result<()> {
     Ok(())
 }
 
-/// A writer task owns what it has staged until it has given its commit message.
+/// A writer task owns what it has staged until it emits its output batch,
+/// and leaves emitted files staged for the commit operator when dropped afterward.
 #[tokio::test]
-async fn test_task_gives_its_staged_files_to_the_commit_with_its_message() -> Result<()> {
+async fn test_task_emits_its_staged_files_and_keeps_them_after_emission() -> Result<()> {
     for mode in Mode::ALL {
         let schema = int_schema();
         let files = [file_name(0, 0, ".parquet"), file_name(0, 1, ".parquet")];
         let store = FaultStore::new();
         let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
         let mut stream = write_stream(fault_task(&store, mode), input);
-        assert_eq!(
-            stream.next().await.transpose()?,
-            Some(writer_output_batch(21, TASK_PARTITIONS)?)
-        );
-        // The reader stops after the output, and the task leaves the files
-        // to the commit of the write.
-        drop(stream.stream);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let batch = stream
+            .next()
+            .await
+            .transpose()?
+            .ok_or_else(|| internal_datafusion_err!("missing writer output batch"))?;
+        assert_eq!(batch.num_rows(), 2);
+        // Dropping the stream after the batch is emitted leaves the emitted files
+        // staged for `FileWriteCommitExec`.
+        drop(stream);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         wait_for_staged(&store, mode, 2).await?;
-        let staged = message_files(&stream.messages)?;
+        let mut outputs = WriterOutputs::default();
+        let mut staged = Vec::new();
+        outputs.add_batch(&Path::from("table"), &batch, &mut staged)?;
+        assert_eq!(outputs.single_partition_summary()?, (21, false));
         assert_eq!(
             staged
                 .iter()
@@ -4634,97 +4684,91 @@ async fn test_task_gives_its_staged_files_to_the_commit_with_its_message() -> Re
     Ok(())
 }
 
-/// A writer task whose commit message is refused, since the task has ended
-/// for whoever runs it, fails and removes what it has staged.
+/// A writer task that stages more than `WRITER_OUTPUT_BATCH_ROWS` files streams
+/// them in bounded batches, and dropping the stream mid-emission aborts only
+/// the unemitted tail while leaving already-emitted batches staged for commit.
 #[tokio::test]
-async fn test_task_whose_commit_message_is_refused_removes_staged_files() -> Result<()> {
+async fn test_task_streams_multi_batch_staged_files_and_aborts_unemitted_tail_on_drop() -> Result<()>
+{
+    let total_files = WRITER_OUTPUT_BATCH_ROWS + 5;
+    let schema = int_schema();
+    let batch = int_batch(&schema, 0..total_files as i64)?;
+
+    // 1. Reading to completion yields two batches (`8,192` rows + `5` rows).
+    let store_full = FaultStore::new();
+    let mut task_full = test_task(Arc::clone(&store_full) as Arc<dyn ObjectStore>, 0);
+    task_full.publisher = store_full.publisher(Mode::Rename);
+    task_full.max_records_per_file = 1;
+    let batches: Vec<_> = write_stream(task_full, test_stream(&schema, vec![batch.clone()]))
+        .try_collect()
+        .await?;
+    assert_eq!(
+        batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .collect::<Vec<_>>(),
+        vec![WRITER_OUTPUT_BATCH_ROWS, 5]
+    );
+    let mut outputs = WriterOutputs::default();
+    let mut decoded = Vec::new();
+    for b in &batches {
+        outputs.add_batch(&Path::from("table"), b, &mut decoded)?;
+    }
+    assert_eq!(
+        outputs.single_partition_summary()?,
+        (total_files as u64, false)
+    );
+    assert_eq!(decoded.len(), total_files);
+
+    // 2. Dropping after Batch 0 aborts the 5 unemitted files on the worker
+    //    while keeping Batch 0's 8,192 files staged.
     for mode in Mode::ALL {
-        let schema = int_schema();
         let store = FaultStore::new();
-        let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
-        let mut stream = Box::pin(write_stream(fault_task(&store, mode), input));
-        assert!(stream.messages.end().is_empty());
-        let result = stream.next().await;
-        assert!(
-            matches!(&result, Some(Err(DataFusionError::Execution(e))) if e.contains("the write is canceled")),
-            "{mode:?} {result:?}"
-        );
-        assert!(stream.next().await.is_none());
-        store.wait_for(&[]).await?;
-        // The files were staged and are removed.
-        assert_eq!(store.count(mode.abort_request()), 2, "{mode:?}");
-        assert_eq!(store.count(mode.publish_request()), 0);
-        assert!(stream.messages.end().is_empty());
+        let mut task = test_task(Arc::clone(&store) as Arc<dyn ObjectStore>, 0);
+        task.publisher = store.publisher(mode);
+        task.max_records_per_file = 1;
+        let mut stream = write_stream(task, test_stream(&schema, vec![batch.clone()]));
+        let first = stream
+            .next()
+            .await
+            .transpose()?
+            .ok_or_else(|| internal_datafusion_err!("missing first batch"))?;
+        assert_eq!(first.num_rows(), WRITER_OUTPUT_BATCH_ROWS);
+        store.clear_requests();
+        drop(stream);
+        store.wait_for_requests(mode.abort_request(), 5).await?;
+        wait_for_staged(&store, mode, WRITER_OUTPUT_BATCH_ROWS).await?;
     }
     Ok(())
 }
 
-/// A writer task with a commit message that is larger than what its runner
-/// can report in one message fails with the number of its files, and removes
-/// what it has staged.
 #[tokio::test]
-async fn test_task_whose_commit_message_is_too_large_removes_staged_files() -> Result<()> {
-    for mode in Mode::ALL {
-        let schema = int_schema();
-        let store = FaultStore::new();
-        let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
-        let mut task = fault_task(&store, mode);
-        let messages = Arc::new(TaskCommitMessages::with_limit(16));
-        task.context = task_context_with_extension(&task.context, Arc::clone(&messages));
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let metrics = ExecutionPlanMetricsSet::new();
-        let mut stream = write_partition(
-            task,
-            input,
-            MemoryConsumer::new("test").register(&pool),
-            ParquetWriteMetrics::new(&metrics, 0),
-        )
-        .boxed();
-        let result = stream.next().await;
-        assert!(
-            matches!(
-                &result,
-                Some(Err(DataFusionError::Execution(e)))
-                    if e.contains("cannot report its 2 files")
-                        && e.contains("larger than the 16 bytes that a task can report")
-            ),
-            "{mode:?} {result:?}"
-        );
-        assert!(stream.next().await.is_none());
-        store.wait_for(&[]).await?;
-        assert_eq!(store.count(mode.abort_request()), 2, "{mode:?}");
-        assert_eq!(store.count(mode.publish_request()), 0);
-        assert!(messages.end().is_empty());
-    }
-    Ok(())
-}
-
-/// A writer task that is executed without a place for its commit message
-/// fails and removes what it has staged.
-#[tokio::test]
-async fn test_task_without_commit_messages_removes_staged_files() -> Result<()> {
-    for mode in Mode::ALL {
-        let schema = int_schema();
-        let store = FaultStore::new();
-        let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let metrics = ExecutionPlanMetricsSet::new();
-        let task = fault_task(&store, mode);
-        assert!(TaskCommitMessages::of(&task.context).is_none());
-        let stream = write_partition(
-            task,
-            input,
-            MemoryConsumer::new("test").register(&pool),
-            ParquetWriteMetrics::new(&metrics, 0),
-        );
-        let result: Result<Vec<_>> = stream.try_collect().await;
-        assert!(
-            matches!(&result, Err(DataFusionError::Internal(e)) if e.contains("a writer task is executed without the commit of its write")),
-            "{mode:?} {result:?}"
-        );
-        store.wait_for(&[]).await?;
-        assert_eq!(store.count(mode.abort_request()), 2, "{mode:?}");
-        assert_eq!(store.count(mode.publish_request()), 0);
+async fn test_task_sets_retried_from_task_attempt() -> Result<()> {
+    let schema = int_schema();
+    for (attempt, expected_retried) in [(None, false), (Some(0), false), (Some(2), true)] {
+        for rows in [0..0, 0..3] {
+            let store = FaultStore::new();
+            let mut task = fault_task(&store, Mode::Rename);
+            if let Some(a) = attempt {
+                task.context =
+                    task_context_with_extension(&task.context, Arc::new(TaskAttemptNumber(a)));
+            }
+            let input = if rows.is_empty() {
+                test_stream(&schema, vec![])
+            } else {
+                test_stream(&schema, vec![int_batch(&schema, rows.clone())?])
+            };
+            let batches: Vec<_> = write_stream(task, input).try_collect().await?;
+            let mut outputs = WriterOutputs::default();
+            let mut files = Vec::new();
+            for b in &batches {
+                outputs.add_batch(&Path::from("table"), b, &mut files)?;
+            }
+            assert_eq!(
+                outputs.single_partition_summary()?,
+                (rows.count() as u64, expected_retried)
+            );
+        }
     }
     Ok(())
 }
@@ -8814,7 +8858,7 @@ async fn test_per_column_chunk_limit_tracks_open_row_group_and_skew() -> Result<
     assert!(rg0_rows[0] >= 1_300 && rg0_rows[0] <= 1_320, "{rg0_rows:?}");
     assert_eq!(rg0_rows.iter().sum::<i64>(), 2_000);
 
-    // 2. Shifting column skew across row groups (`FC-01`):
+    // 2. Shifting column skew across row groups:
     //    Phase 1 (1,400 rows): `c1..c3` each hold 100 KiB/row (~136.7 MiB/col), `c0` holds 0 B.
     //    Phase 2 (2,800 rows): `c0` holds 100 KiB/row (~273.4 MiB), `c1..c3` hold 0 B.
     //    `seal()` must reset `row_group_column_bytes` so `c0` in Phase 2 is capped near 128 MiB
