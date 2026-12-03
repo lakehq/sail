@@ -77,7 +77,7 @@ use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use uuid::Uuid;
 
 use crate::formats::parquet::write::plan_writer_input;
-use crate::formats::parquet::writer::encoder::{has_shared_backing, logical_size, row_group_fit};
+use crate::formats::parquet::writer::encoder::{logical_size, logical_size_parts, row_group_fit};
 use crate::formats::parquet::writer::exec::ParquetWriteExec;
 use crate::formats::parquet::writer::file::{MAX_UPLOAD_CONCURRENCY, ParquetFileWriter};
 use crate::formats::parquet::writer::resources::{EncodeLimits, EncodeResources};
@@ -9039,67 +9039,7 @@ async fn test_sub_additive_shared_backing_slab_and_row_group_sizing() -> Result<
         Ok((metadata, total_rows))
     };
 
-    // 1. `has_shared_backing` classifies direct and nested shared-backing Arrow types.
-    assert!(has_shared_backing(&DataType::Dictionary(
-        Box::new(DataType::Int32),
-        Box::new(DataType::Utf8),
-    )));
-    assert!(has_shared_backing(&DataType::RunEndEncoded(
-        Arc::new(Field::new("run_ends", DataType::Int32, false)),
-        Arc::new(Field::new("values", DataType::Utf8, true)),
-    )));
-    assert!(has_shared_backing(&DataType::ListView(Arc::new(
-        Field::new("item", DataType::Utf8, true),
-    ))));
-    assert!(has_shared_backing(&DataType::LargeListView(Arc::new(
-        Field::new("item", DataType::Utf8, true),
-    ))));
-    assert!(has_shared_backing(&DataType::Union(
-        UnionFields::from_fields(vec![Field::new("a", DataType::Int32, true)]),
-        UnionMode::Dense,
-    )));
-    assert!(!has_shared_backing(&DataType::Union(
-        UnionFields::from_fields(vec![Field::new("a", DataType::Int32, true)]),
-        UnionMode::Sparse,
-    )));
-    assert!(has_shared_backing(&DataType::Struct(
-        vec![Field::new(
-            "d",
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
-            true,
-        )]
-        .into(),
-    )));
-    assert!(has_shared_backing(&DataType::List(Arc::new(Field::new(
-        "item",
-        DataType::RunEndEncoded(
-            Arc::new(Field::new("run_ends", DataType::Int32, false)),
-            Arc::new(Field::new("values", DataType::Utf8, true)),
-        ),
-        true,
-    )))));
-    assert!(has_shared_backing(&DataType::Map(
-        Arc::new(Field::new(
-            "entries",
-            DataType::Struct(
-                vec![
-                    Field::new("key", DataType::Utf8, false),
-                    Field::new(
-                        "value",
-                        DataType::ListView(Arc::new(Field::new("item", DataType::Utf8, true))),
-                        true,
-                    ),
-                ]
-                .into(),
-            ),
-            false,
-        )),
-        false,
-    )));
-    assert!(!has_shared_backing(&DataType::Utf8));
-    assert!(!has_shared_backing(&DataType::Utf8View));
-
-    // 2. `RunEndEncoded(Int32, Utf8)` (100 runs x 300 KiB = 30 MiB, 8,192 rows = 2.46 GiB > i32::MAX,
+    // 1. `RunEndEncoded(Int32, Utf8)` (100 runs x 300 KiB = 30 MiB, 8,192 rows = 2.46 GiB > i32::MAX,
     //    default RG limits): must slice uniformly without draining `rem_bytes` into a mega-slab
     //    that overflows Arrow `StringArray` i32 offsets.
     let ree_run_ends =
@@ -9284,6 +9224,710 @@ async fn test_sub_additive_shared_backing_slab_and_row_group_sizing() -> Result<
         .collect();
     assert_eq!(data_mixed.num_rows(), 50);
     assert_eq!(mixed_rg_rows, vec![1, 1, 20, 20, 8], "{mixed_rg_rows:?}");
+
+    Ok(())
+}
+
+#[test]
+fn test_logical_size_parts_decomposition() -> Result<()> {
+    use datafusion::arrow::array::{Decimal128Array, Int8Array, LargeStringArray};
+
+    let assert_additive = |name: &str, array: &dyn Array| {
+        let (additive, shared) = logical_size_parts(array);
+        assert_eq!(shared, 0, "{name}: expected shared == 0, got {shared}");
+        assert_eq!(
+            additive,
+            logical_size(array),
+            "{name}: expected additive == logical_size"
+        );
+    };
+    let assert_shared = |name: &str, array: &dyn Array| {
+        let (additive, shared) = logical_size_parts(array);
+        assert!(shared > 0, "{name}: expected shared > 0");
+        assert_eq!(
+            additive + shared,
+            logical_size(array),
+            "{name}: expected additive + shared == logical_size"
+        );
+    };
+
+    // 1. Pure additive Arrow types (`shared == 0`, `additive == logical_size`).
+    let null_arr = NullArray::new(10);
+    assert_additive("Null", &null_arr);
+    let bool_arr = BooleanArray::from(vec![true, false, true, false]);
+    assert_additive("Boolean", &bool_arr);
+    let i64_arr = Int64Array::from_iter_values(0..16);
+    assert_additive("Int64", &i64_arr);
+    let dec_arr = Decimal128Array::from_iter_values(0..8).with_precision_and_scale(18, 2)?;
+    assert_additive("Decimal128", &dec_arr);
+    let fsb_arr = FixedSizeBinaryArray::try_from_iter((0..8).map(|i| vec![i as u8; 16]))?;
+    assert_additive("FixedSizeBinary", &fsb_arr);
+    let utf8_arr = StringArray::from_iter_values((0..16).map(|i| format!("str-{i:04}")));
+    assert_additive("Utf8", &utf8_arr);
+    let large_utf8_arr =
+        LargeStringArray::from_iter_values((0..16).map(|i| format!("large-{i:04}")));
+    assert_additive("LargeUtf8", &large_utf8_arr);
+    let utf8_view_arr =
+        StringViewArray::from_iter_values((0..16).map(|i| format!("view-payload-{i:016}")));
+    assert_additive("Utf8View", &utf8_view_arr);
+    let bin_view_arr = BinaryViewArray::from_iter_values((0..8).map(|i| vec![i as u8; 32]));
+    assert_additive("BinaryView", &bin_view_arr);
+
+    let list_utf8 = ListArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, true)),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(2, 8)),
+        Arc::new(utf8_arr.clone()),
+        None,
+    )?;
+    assert_additive("List(Utf8)", &list_utf8);
+    let large_list_utf8 = LargeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, true)),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(2, 8)),
+        Arc::new(utf8_arr.clone()),
+        None,
+    )?;
+    assert_additive("LargeList(Utf8)", &large_list_utf8);
+    let fsl_i64 = FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Int64, false)),
+        4,
+        Arc::new(i64_arr.clone()),
+        None,
+    )?;
+    assert_additive("FixedSizeList(Int64, 4)", &fsl_i64);
+    let mut map_builder = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+    for i in 0..4 {
+        map_builder.keys().append_value(format!("k{i}"));
+        map_builder.values().append_value(i);
+        map_builder.append(true)?;
+    }
+    let map_utf8_i64 = map_builder.finish();
+    assert_additive("Map(Utf8, Int64)", &map_utf8_i64);
+    let struct_add = StructArray::try_new(
+        vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Utf8View, false),
+        ]
+        .into(),
+        vec![Arc::new(i64_arr.clone()), Arc::new(utf8_view_arr.clone())],
+        None,
+    )?;
+    assert_additive("Struct<Int64, Utf8View>", &struct_add);
+
+    let union_fields = UnionFields::try_new(
+        vec![0, 1],
+        vec![
+            Field::new("i", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, false),
+        ],
+    )?;
+    let sparse_union = UnionArray::try_new(
+        union_fields.clone(),
+        ScalarBuffer::from(vec![0_i8, 1, 0, 1, 0, 1, 0, 1]),
+        None,
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..8)),
+            Arc::new(StringArray::from_iter_values(
+                (0..8).map(|i| format!("u-{i:04}")),
+            )),
+        ],
+    )?;
+    assert_additive("Union(Sparse)", &sparse_union);
+    assert_additive("Union(Sparse) slice", &sparse_union.slice(2, 4));
+    assert!(logical_size(&sparse_union.slice(2, 4)) < logical_size(&sparse_union));
+
+    // 2. Shared-backing Arrow types (`shared > 0`, `additive + shared == logical_size`).
+    let keys_i32 = Int32Array::from_iter_values((0..32).map(|i| i % 4));
+    let small_vals_utf8: ArrayRef = Arc::new(StringArray::from(vec!["aa", "bb", "cc", "dd"]));
+    let dict_utf8 = DictionaryArray::try_new(keys_i32.clone(), Arc::clone(&small_vals_utf8))?;
+    assert_shared("Dictionary(Int32, Utf8)", &dict_utf8);
+
+    let struct_dict_vals: ArrayRef = Arc::new(StructArray::try_new(
+        vec![Field::new("s", DataType::Utf8, false)].into(),
+        vec![Arc::clone(&small_vals_utf8)],
+        None,
+    )?);
+    let dict_struct = DictionaryArray::try_new(keys_i32.clone(), Arc::clone(&struct_dict_vals))?;
+    assert_shared("Dictionary(Int32, Struct<s: Utf8>)", &dict_struct);
+
+    let list_dict_vals: ArrayRef = Arc::new(ListArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, false)),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(1, 4)),
+        Arc::clone(&small_vals_utf8),
+        None,
+    )?);
+    let dict_list = DictionaryArray::try_new(keys_i32.clone(), list_dict_vals)?;
+    assert_shared("Dictionary(Int32, List<Utf8>)", &dict_list);
+
+    let mut d_map_builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+    for i in 0..4 {
+        d_map_builder.keys().append_value(format!("k{i}"));
+        d_map_builder.values().append_value(format!("v{i}"));
+        d_map_builder.append(true)?;
+    }
+    let dict_map = DictionaryArray::try_new(keys_i32.clone(), Arc::new(d_map_builder.finish()))?;
+    assert_shared("Dictionary(Int32, Map<Utf8, Utf8>)", &dict_map);
+
+    let fsl_dict_vals: ArrayRef = Arc::new(FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, false)),
+        2,
+        Arc::new(StringArray::from_iter_values(
+            (0..8).map(|i| format!("f{i}")),
+        )),
+        None,
+    )?);
+    let dict_fsl = DictionaryArray::try_new(keys_i32.clone(), fsl_dict_vals)?;
+    assert_shared("Dictionary(Int32, FixedSizeList(Utf8, 2))", &dict_fsl);
+
+    let fsb1k_vals: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_iter(
+        (0..4).map(|i| vec![i as u8; 1024]),
+    )?);
+    let dict_fsb = DictionaryArray::try_new(keys_i32.clone(), Arc::clone(&fsb1k_vals))?;
+    assert_shared("Dictionary(Int32, FixedSizeBinary(1024))", &dict_fsb);
+
+    let dict_i8_i64 = DictionaryArray::try_new(
+        Int8Array::from_iter_values((0..32).map(|i| (i % 4) as i8)),
+        Arc::new(Int64Array::from_iter_values(0..4)),
+    )?;
+    assert_shared("Dictionary(Int8, Int64)", &dict_i8_i64);
+
+    let ree_utf8 = RunArray::try_new(
+        &Int32Array::from(vec![8, 16, 24, 32]),
+        small_vals_utf8.as_ref(),
+    )?;
+    assert_shared("RunEndEncoded(Int32, Utf8)", &ree_utf8);
+    let ree_struct = RunArray::try_new(
+        &Int32Array::from(vec![8, 16, 24, 32]),
+        struct_dict_vals.as_ref(),
+    )?;
+    assert_shared("RunEndEncoded(Int32, Struct<s: Utf8>)", &ree_struct);
+
+    let lv_utf8 = ListViewArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, false)),
+        ScalarBuffer::from(vec![0_i32, 1, 0, 2]),
+        ScalarBuffer::from(vec![2_i32, 2, 2, 2]),
+        Arc::clone(&small_vals_utf8),
+        None,
+    )?;
+    assert_shared("ListView(Utf8)", &lv_utf8);
+    let llv_utf8 = LargeListViewArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, false)),
+        ScalarBuffer::from(vec![0_i64, 1, 0, 2]),
+        ScalarBuffer::from(vec![2_i64, 2, 2, 2]),
+        Arc::clone(&small_vals_utf8),
+        None,
+    )?;
+    assert_shared("LargeListView(Utf8)", &llv_utf8);
+
+    let dense_union = UnionArray::try_new(
+        union_fields,
+        ScalarBuffer::from(vec![0_i8, 1, 0, 1]),
+        Some(ScalarBuffer::from(vec![0_i32, 0, 1, 1])),
+        vec![
+            Arc::new(Int32Array::from(vec![10, 20])),
+            Arc::new(StringArray::from(vec!["dense-a", "dense-b"])),
+        ],
+    )?;
+    assert_shared("Union(Dense)", &dense_union);
+    assert_shared("Union(Dense) slice", &dense_union.slice(1, 2));
+    assert_eq!(logical_size_parts(&dense_union.slice(0, 0)), (0, 0));
+
+    // 3. Nested containers holding stripped non-byte-array dictionaries split additive vs. shared.
+    let s32 = StringArray::from_iter_values((0..32).map(|i| format!("row-{i:04}")));
+    let struct_mixed = StructArray::try_new(
+        vec![
+            Field::new("d", dict_fsb.data_type().clone(), false),
+            Field::new("s", DataType::Utf8, false),
+        ]
+        .into(),
+        vec![Arc::new(dict_fsb.clone()), Arc::new(s32.clone())],
+        None,
+    )?;
+    let (st_add, st_shared) = logical_size_parts(&struct_mixed);
+    assert_eq!(st_add, logical_size(dict_fsb.keys()) + logical_size(&s32));
+    assert_eq!(st_shared, logical_size(fsb1k_vals.as_ref()));
+    assert_eq!(st_add + st_shared, logical_size(&struct_mixed));
+
+    let list_of_dict_struct = ListArray::try_new(
+        Arc::new(Field::new("item", dict_struct.data_type().clone(), false)),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(2, 16)),
+        Arc::new(dict_struct.clone()),
+        None,
+    )?;
+    assert_shared(
+        "List<Dictionary(Int32, Struct<s: Utf8>)>",
+        &list_of_dict_struct,
+    );
+
+    let map_entries = StructArray::try_new(
+        vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", dict_struct.data_type().clone(), false),
+        ]
+        .into(),
+        vec![Arc::new(s32), Arc::new(dict_struct)],
+        None,
+    )?;
+    let map_of_dict_struct = MapArray::try_new(
+        Arc::new(Field::new(
+            "entries",
+            map_entries.data_type().clone(),
+            false,
+        )),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(2, 16)),
+        map_entries,
+        None,
+        false,
+    )?;
+    assert_shared(
+        "Map<Utf8, Dictionary(Int32, Struct<s: Utf8>)>",
+        &map_of_dict_struct,
+    );
+
+    let fsl_of_dict_fsb = FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", dict_fsb.data_type().clone(), false)),
+        2,
+        Arc::new(dict_fsb),
+        None,
+    )?;
+    assert_shared(
+        "FixedSizeList<Dictionary(Int32, FixedSizeBinary(1024)), 2>",
+        &fsl_of_dict_fsb,
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_non_byte_array_dictionary_default_settings_no_offset_overflow() -> Result<()> {
+    const KB: usize = 1024;
+    // 4,800 rows x 500 KiB = 2.4 GiB > i32::MAX (2.147 GiB), so an unsplit mega-slab
+    // overflows Arrow's 32-bit `StringArray` offsets inside `parquet-rs`.
+    const ROWS: usize = 4_800;
+    const UNIQ: usize = 20;
+
+    let read_meta_and_spot_check = |bytes: Bytes| -> Result<Arc<ParquetMetaData>> {
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+        let metadata = Arc::clone(builder.metadata());
+        let mut first_rows = 0usize;
+        for batch in builder.with_limit(2).build()? {
+            first_rows += batch?.num_rows();
+        }
+        assert_eq!(first_rows, 2);
+        Ok(metadata)
+    };
+
+    let keys = Int32Array::from_iter_values((0..ROWS).map(|i| (i % UNIQ) as i32));
+    let u_vals: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..UNIQ).map(|i| format!("{i:04}-{}", "S".repeat(500 * KB - 5))),
+    ));
+
+    // 1. Dictionary(Int32, Struct<s: Utf8>)
+    let d_struct: ArrayRef = Arc::new(DictionaryArray::try_new(
+        keys.clone(),
+        Arc::new(StructArray::try_new(
+            vec![Field::new("s", DataType::Utf8, false)].into(),
+            vec![Arc::clone(&u_vals)],
+            None,
+        )?),
+    )?);
+
+    // 2. Dictionary(Int32, List<Utf8>)
+    let d_list: ArrayRef = Arc::new(DictionaryArray::try_new(
+        keys.clone(),
+        Arc::new(ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Utf8, false)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, UNIQ)),
+            Arc::clone(&u_vals),
+            None,
+        )?),
+    )?);
+
+    // 3. Dictionary(Int32, Map<Utf8, Utf8>)
+    let map_keys: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..UNIQ).map(|i| format!("k{i:02}")),
+    ));
+    let map_entries = StructArray::try_new(
+        vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Utf8, false),
+        ]
+        .into(),
+        vec![map_keys, Arc::clone(&u_vals)],
+        None,
+    )?;
+    let d_map: ArrayRef = Arc::new(DictionaryArray::try_new(
+        keys.clone(),
+        Arc::new(MapArray::try_new(
+            Arc::new(Field::new(
+                "entries",
+                map_entries.data_type().clone(),
+                false,
+            )),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, UNIQ)),
+            map_entries,
+            None,
+            false,
+        )?),
+    )?);
+
+    // 4. Dictionary(Int32, FixedSizeList(Utf8, 2))
+    let fsl_inner: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..UNIQ * 2).map(|i| format!("{i:04}-{}", "F".repeat(250 * KB - 5))),
+    ));
+    let d_fsl: ArrayRef = Arc::new(DictionaryArray::try_new(
+        keys,
+        Arc::new(FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Utf8, false)),
+            2,
+            fsl_inner,
+            None,
+        )?),
+    )?);
+
+    for (name, col) in [
+        ("dict_struct", d_struct),
+        ("dict_list", d_list),
+        ("dict_map", d_map),
+        ("dict_fsl", d_fsl),
+    ] {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "d",
+            col.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![col])?;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = test_task(Arc::clone(&store), 0);
+        task.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+        run_task(task, &schema, vec![batch]).await?;
+        let meta = read_meta_and_spot_check(
+            read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?,
+        )?;
+        assert_eq!(meta.file_metadata().num_rows(), ROWS as i64, "{name}");
+        assert!(
+            (1..=10).contains(&meta.num_row_groups()),
+            "{name}: unexpected RG count {}",
+            meta.num_row_groups()
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_non_byte_array_dictionary_explicit_max_row_group_bytes_no_shattering() -> Result<()> {
+    const KB: usize = 1024;
+    const ROWS: usize = 2_000;
+    const SLAB: usize = 64 * KB;
+
+    let read_meta_and_count = |bytes: Bytes| -> Result<(Arc<ParquetMetaData>, usize)> {
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?.with_batch_size(128);
+        let metadata = Arc::clone(builder.metadata());
+        let mut total_rows = 0usize;
+        for batch in builder.build()? {
+            total_rows += batch?.num_rows();
+        }
+        Ok((metadata, total_rows))
+    };
+
+    // 1. `Dictionary(Int32, FixedSizeBinary(64 KiB))` (10 x 64 KiB = 640 KiB dict, 2,000 rows,
+    //    `slab_bytes = 64 KiB`): tests `rg = 128 KiB`, `rg = 256 KiB`, and `rg = 32 KiB < slab`.
+    //    Without runtime decomposition these collapse to 2,000 / 600+ tiny row groups.
+    let fsb_vals: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_iter(
+        (0..10).map(|i| vec![65 + i as u8; 64 * KB]),
+    )?);
+    let fsb_keys = Int32Array::from_iter_values((0..ROWS).map(|i| (i % 10) as i32));
+    let d_fsb: ArrayRef = Arc::new(DictionaryArray::try_new(fsb_keys, fsb_vals)?);
+    let fsb_schema = Arc::new(Schema::new(vec![Field::new(
+        "d",
+        d_fsb.data_type().clone(),
+        false,
+    )]));
+    let fsb_batch = RecordBatch::try_new(Arc::clone(&fsb_schema), vec![d_fsb])?;
+    for (rg_bytes, max_rgs, min_first_rg) in [
+        (128 * KB, 70usize, 150i64),
+        (256 * KB, 70usize, 150i64),
+        (32 * KB, 160usize, 80i64),
+    ] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = test_task(Arc::clone(&store), 0);
+        task.limits = EncodeLimits::with_slab_bytes(SLAB);
+        task.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+        task.options.global.max_row_group_bytes = Some(rg_bytes.to_string().parse()?);
+        run_task(task, &fsb_schema, vec![fsb_batch.clone()]).await?;
+        let (meta, total_rows) =
+            read_meta_and_count(read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+        assert_eq!(meta.file_metadata().num_rows(), ROWS as i64);
+        assert_eq!(total_rows, ROWS);
+        assert!(
+            meta.num_row_groups() <= max_rgs,
+            "FSB rg={rg_bytes} shattered into {} RGs",
+            meta.num_row_groups()
+        );
+        assert!(
+            meta.row_group(0).num_rows() >= min_first_rg,
+            "FSB rg={rg_bytes} collapsed first RG to {} rows",
+            meta.row_group(0).num_rows()
+        );
+    }
+
+    // 2. `Dictionary(Int32, Struct/List/Map/FixedSizeList)` (20 x 32 KiB = 640 KiB dict,
+    //    2,000 rows, `rg = 128 KiB`, `slab_bytes = 64 KiB`).
+    let keys20 = Int32Array::from_iter_values((0..ROWS).map(|i| (i % 20) as i32));
+    let u20_vals: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..20).map(|i| format!("{i:04}-{}", "M".repeat(32 * KB - 5))),
+    ));
+    let d_struct: ArrayRef = Arc::new(DictionaryArray::try_new(
+        keys20.clone(),
+        Arc::new(StructArray::try_new(
+            vec![Field::new("s", DataType::Utf8, false)].into(),
+            vec![Arc::clone(&u20_vals)],
+            None,
+        )?),
+    )?);
+    let d_list: ArrayRef = Arc::new(DictionaryArray::try_new(
+        keys20.clone(),
+        Arc::new(ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Utf8, false)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, 20)),
+            Arc::clone(&u20_vals),
+            None,
+        )?),
+    )?);
+    let map_entries = StructArray::try_new(
+        vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Utf8, false),
+        ]
+        .into(),
+        vec![
+            Arc::new(StringArray::from_iter_values(
+                (0..20).map(|i| format!("k{i:02}")),
+            )),
+            Arc::clone(&u20_vals),
+        ],
+        None,
+    )?;
+    let d_map: ArrayRef = Arc::new(DictionaryArray::try_new(
+        keys20.clone(),
+        Arc::new(MapArray::try_new(
+            Arc::new(Field::new(
+                "entries",
+                map_entries.data_type().clone(),
+                false,
+            )),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, 20)),
+            map_entries,
+            None,
+            false,
+        )?),
+    )?);
+    let d_fsl: ArrayRef = Arc::new(DictionaryArray::try_new(
+        keys20,
+        Arc::new(FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Utf8, false)),
+            2,
+            Arc::new(StringArray::from_iter_values(
+                (0..40).map(|i| format!("{i:04}-{}", "G".repeat(16 * KB - 5))),
+            )),
+            None,
+        )?),
+    )?);
+
+    // 3. Nested `Struct<inner: Dictionary(Int32, FixedSizeBinary(12 KiB))>` and
+    //    `List<Dictionary(Int32, FixedSizeBinary(12 KiB))>` (50 x 12 KiB = 600 KiB dict,
+    //    2,000 rows, `rg = 128 KiB`, `slab_bytes = 64 KiB`).
+    let fsb12k_vals: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_iter(
+        (0..50).map(|i| vec![65 + (i % 26) as u8; 12 * KB]),
+    )?);
+    let fsb12k_keys = Int32Array::from_iter_values((0..ROWS).map(|i| (i % 50) as i32));
+    let d_fsb12k: ArrayRef = Arc::new(DictionaryArray::try_new(fsb12k_keys, fsb12k_vals)?);
+    let struct_of_dict: ArrayRef = Arc::new(StructArray::try_new(
+        vec![Field::new("inner", d_fsb12k.data_type().clone(), false)].into(),
+        vec![Arc::clone(&d_fsb12k)],
+        None,
+    )?);
+    let list_of_dict: ArrayRef = Arc::new(ListArray::try_new(
+        Arc::new(Field::new("item", d_fsb12k.data_type().clone(), false)),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(1, ROWS)),
+        d_fsb12k,
+        None,
+    )?);
+
+    for (name, col) in [
+        ("dict_struct", d_struct),
+        ("dict_list", d_list),
+        ("dict_map", d_map),
+        ("dict_fsl", d_fsl),
+        ("struct_of_dict_fsb", struct_of_dict),
+        ("list_of_dict_fsb", list_of_dict),
+    ] {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "c",
+            col.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![col])?;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = test_task(Arc::clone(&store), 0);
+        task.limits = EncodeLimits::with_slab_bytes(SLAB);
+        task.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+        task.options.global.max_row_group_bytes = Some((128 * KB).to_string().parse()?);
+        run_task(task, &schema, vec![batch]).await?;
+        let (meta, total_rows) =
+            read_meta_and_count(read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+        assert_eq!(meta.file_metadata().num_rows(), ROWS as i64, "{name}");
+        assert_eq!(total_rows, ROWS, "{name}");
+        assert!(
+            meta.num_row_groups() <= 70,
+            "{name} rg=128 KiB shattered into {} RGs",
+            meta.num_row_groups()
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_mixed_intra_column_skew_and_tiny_slab_reanchor() -> Result<()> {
+    const KB: usize = 1024;
+    const MB: usize = 1024 * KB;
+
+    let s100k = "a".repeat(100 * KB);
+    let s5m = "b".repeat(5 * MB);
+    let mut skewed_vals = Vec::with_capacity(50);
+    skewed_vals.push(s100k.as_str());
+    skewed_vals.push(s5m.as_str());
+    skewed_vals.resize(50, s100k.as_str());
+    let skewed_utf8: ArrayRef = Arc::new(StringArray::from(skewed_vals));
+
+    let small_dict_keys = Int32Array::from_iter_values((0..50).map(|i| i % 4));
+    let small_dict_utf8: ArrayRef = Arc::new(DictionaryArray::try_new(
+        small_dict_keys.clone(),
+        Arc::new(StringArray::from(vec!["alpha", "beta", "gamma", "delta"])),
+    )?);
+
+    // 1. Intra-column mixed `Struct<d: Dictionary(Int32, Utf8), s: Utf8>` refines `s` cleanly
+    //    into `[1, 1, 20, 20, 8]` without being blinded by the sibling dictionary field `d`.
+    let intra_struct: ArrayRef = Arc::new(StructArray::try_new(
+        vec![
+            Field::new("d", small_dict_utf8.data_type().clone(), false),
+            Field::new("s", DataType::Utf8, false),
+        ]
+        .into(),
+        vec![Arc::clone(&small_dict_utf8), Arc::clone(&skewed_utf8)],
+        None,
+    )?);
+    let intra_schema = Arc::new(Schema::new(vec![Field::new(
+        "st",
+        intra_struct.data_type().clone(),
+        false,
+    )]));
+    let intra_batch = RecordBatch::try_new(Arc::clone(&intra_schema), vec![intra_struct])?;
+    let store_intra: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_intra = test_task(Arc::clone(&store_intra), 0);
+    task_intra.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task_intra.options.global.dictionary_enabled = Some(false);
+    task_intra.options.global.max_row_group_bytes = Some((2 * MB).to_string().parse()?);
+    run_task(task_intra, &intra_schema, vec![intra_batch]).await?;
+    let (meta_intra, data_intra) =
+        read_parquet(read_bytes(store_intra.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    let intra_rgs: Vec<i64> = meta_intra
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows())
+        .collect();
+    assert_eq!(data_intra.num_rows(), 50);
+    assert_eq!(intra_rgs, vec![1, 1, 20, 20, 8], "{intra_rgs:?}");
+
+    // 2. Cross-column mixed stripped `Dictionary(Int32, Struct<s: Utf8>)` + skewed `Utf8`
+    //    refines cleanly into `[1, 1, 20, 20, 8]`.
+    let stripped_dict_struct: ArrayRef = Arc::new(DictionaryArray::try_new(
+        small_dict_keys,
+        Arc::new(StructArray::try_new(
+            vec![Field::new("s", DataType::Utf8, false)].into(),
+            vec![Arc::new(StringArray::from(vec!["a", "b", "c", "d"]))],
+            None,
+        )?),
+    )?);
+    let cross_schema = Arc::new(Schema::new(vec![
+        Field::new("d", stripped_dict_struct.data_type().clone(), false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let cross_batch = RecordBatch::try_new(
+        Arc::clone(&cross_schema),
+        vec![stripped_dict_struct, Arc::clone(&skewed_utf8)],
+    )?;
+    let store_cross: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_cross = test_task(Arc::clone(&store_cross), 0);
+    task_cross.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task_cross.options.global.dictionary_enabled = Some(false);
+    task_cross.options.global.max_row_group_bytes = Some((2 * MB).to_string().parse()?);
+    run_task(task_cross, &cross_schema, vec![cross_batch]).await?;
+    let (meta_cross, data_cross) =
+        read_parquet(read_bytes(store_cross.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    let cross_rgs: Vec<i64> = meta_cross
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows())
+        .collect();
+    assert_eq!(data_cross.num_rows(), 50);
+    assert_eq!(cross_rgs, vec![1, 1, 20, 20, 8], "{cross_rgs:?}");
+
+    // 3. Tiny 4-byte `Dictionary` + front-loaded skewed `Utf8` in `add_slabs` (default
+    //    `max_row_group_bytes` unset, tight `slab_bytes`) refines additive slabs cleanly.
+    let s2m = "x".repeat(2 * MB);
+    let s10k = "y".repeat(10 * KB);
+    let mut slab_skew_vals = Vec::with_capacity(50);
+    slab_skew_vals.push(s2m.as_str());
+    slab_skew_vals.resize(50, s10k.as_str());
+    let slab_skew_schema = Arc::new(Schema::new(vec![
+        Field::new("d", small_dict_utf8.data_type().clone(), false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let slab_skew_batch = RecordBatch::try_new(
+        Arc::clone(&slab_skew_schema),
+        vec![small_dict_utf8, Arc::new(StringArray::from(slab_skew_vals))],
+    )?;
+    let store_slab_skew: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_slab_skew = test_task(Arc::clone(&store_slab_skew), 0);
+    task_slab_skew.limits = EncodeLimits::with_slab_bytes(256 * KB);
+    task_slab_skew.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    run_task(task_slab_skew, &slab_skew_schema, vec![slab_skew_batch]).await?;
+    let (meta_slab_skew, data_slab_skew) =
+        read_parquet(read_bytes(store_slab_skew.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    assert_eq!(meta_slab_skew.file_metadata().num_rows(), 50);
+    assert_eq!(data_slab_skew.num_rows(), 50);
+    assert_eq!(
+        data_slab_skew.column(1).as_string::<i32>().value(0).len(),
+        2 * MB
+    );
+    assert_eq!(
+        data_slab_skew.column(1).as_string::<i32>().value(49).len(),
+        10 * KB
+    );
+
+    // 4. Re-anchor safeguard on tiny `slab_bytes = 16`: 1,000 empty strings `""` (4,004 B,
+    //    `+4 B` boundary offset overhead per slice causes `rem_add_bytes` to underflow early)
+    //    must re-anchor cleanly with zero mega-slab dump and exact readback.
+    let empty_strings: ArrayRef = Arc::new(StringArray::from(vec![""; 1_000]));
+    let empty_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let empty_batch = RecordBatch::try_new(Arc::clone(&empty_schema), vec![empty_strings])?;
+    let store_reanchor: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_reanchor = test_task(Arc::clone(&store_reanchor), 0);
+    task_reanchor.limits = EncodeLimits::with_slab_bytes(16);
+    run_task(task_reanchor, &empty_schema, vec![empty_batch]).await?;
+    let (meta_reanchor, data_reanchor) =
+        read_parquet(read_bytes(store_reanchor.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    assert_eq!(meta_reanchor.file_metadata().num_rows(), 1_000);
+    assert_eq!(data_reanchor.num_rows(), 1_000);
+    assert!(
+        data_reanchor
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .all(|v| v == Some(""))
+    );
 
     Ok(())
 }

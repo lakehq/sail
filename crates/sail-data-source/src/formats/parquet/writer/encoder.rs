@@ -100,12 +100,6 @@ pub(super) struct ColumnEncoder {
     row_group_bytes: usize,
     /// The number of leaf columns of each top-level column.
     leaf_counts: Vec<usize>,
-    /// Whether each top-level column contains an Arrow type whose [`logical_size`]
-    /// is sub-additive due to shared backing buffers (`Dictionary`, `RunEndEncoded`,
-    /// `ListView`, `LargeListView`, or dense `Union`).
-    shared_backing: Vec<bool>,
-    /// Whether any top-level column has [`Self::shared_backing`] set.
-    any_shared_backing: bool,
     /// Shared page-store factory for leaf columns compressed via thread-local Zstandard.
     zstd_factory: Option<Arc<ZstdPageStoreFactory>>,
     /// Counts this file among active files while it holds an unflushed row group.
@@ -310,12 +304,6 @@ impl ColumnEncoder {
         }
         let slab_bytes = resources.slab_bytes(schema.fields().len()).max(1);
         let row_group_column_bytes = vec![0; schema.fields().len()];
-        let shared_backing: Vec<bool> = schema
-            .fields()
-            .iter()
-            .map(|field| has_shared_backing(field.data_type()))
-            .collect();
-        let any_shared_backing = shared_backing.iter().any(|&x| x);
         Ok(Self {
             writer,
             buffer,
@@ -337,8 +325,6 @@ impl ColumnEncoder {
             row_group_column_bytes,
             row_group_bytes: 0,
             leaf_counts,
-            shared_backing,
-            any_shared_backing,
             zstd_factory,
             active: None,
             input_bytes: 0,
@@ -422,24 +408,20 @@ impl ColumnEncoder {
             }
             let mut rows = rest.num_rows().min(self.row_group_room());
             let mut piece = rest.slice(0, rows);
-            let mut column_bytes = column_sizes(&piece);
-            let mut bytes: usize = column_bytes.iter().sum();
+            let mut sizes = column_sizes(&piece);
             let is_small =
-                rows < SMALL_BATCH_ROWS && bytes < self.slab_bytes && !has_dictionary(&rest);
+                rows < SMALL_BATCH_ROWS && sizes.bytes < self.slab_bytes && !has_dictionary(&rest);
             if !is_small {
                 self.flush_small().await?;
                 if self.row_group_rows() > 0 && self.is_full() {
                     self.seal().await?;
                 }
             }
-            let shared_slab_rows = self.any_shared_backing.then(|| {
-                if bytes > self.slab_bytes {
-                    ((rows as u128 * self.slab_bytes as u128) / (bytes as u128)).max(1) as usize
-                } else {
-                    rows
-                }
-            });
-            let rg_fit = self.fit_in_row_group(rows, &column_bytes, bytes);
+            // Shared-backing byte rate (`shared_bytes / rows`) measured before
+            // `rg_fit` slicing so sub-additive backing buffers do not appear
+            // artificially denser inside a row-group-fitted prefix.
+            let shared_rate = (sizes.shared_bytes(), rows);
+            let rg_fit = self.fit_in_row_group(rows, &sizes.columns, sizes.bytes);
             if rg_fit == 0 && self.row_group_rows() > 0 {
                 self.flush_small().await?;
                 self.seal().await?;
@@ -448,14 +430,10 @@ impl ColumnEncoder {
             if rg_fit < rows {
                 rows = rg_fit.max(1);
                 piece = rest.slice(0, rows);
-                column_bytes = column_sizes(&piece);
-                bytes = column_bytes.iter().sum();
+                sizes = column_sizes(&piece);
                 while rows > 1 {
-                    let refined = if self.any_shared_backing {
-                        self.fit_in_row_group_additive(rows, &column_bytes)
-                    } else {
-                        self.fit_in_row_group(rows, &column_bytes, bytes)
-                    };
+                    let refined =
+                        self.fit_in_row_group(rows, sizes.additive_columns(), sizes.additive_bytes);
                     if (refined == 0 && self.row_group_rows() > 0)
                         || (refined as u128) * 4 >= (rows as u128) * 3
                     {
@@ -463,11 +441,10 @@ impl ColumnEncoder {
                     }
                     rows = refined.max(1);
                     piece = rest.slice(0, rows);
-                    column_bytes = column_sizes(&piece);
-                    bytes = column_bytes.iter().sum();
+                    sizes = column_sizes(&piece);
                 }
                 if self.row_group_rows() > 0
-                    && self.fit_in_row_group(rows, &column_bytes, bytes) == 0
+                    && self.fit_in_row_group(rows, &sizes.columns, sizes.bytes) == 0
                 {
                     self.flush_small().await?;
                     self.seal().await?;
@@ -476,12 +453,10 @@ impl ColumnEncoder {
             }
             if is_small {
                 rest = rest.slice(rows, rest.num_rows() - rows);
-                self.add_small(piece, column_bytes).await?;
+                self.add_small(piece, sizes.columns).await?;
                 continue;
             }
-            let consumed = self
-                .add_slabs(piece, column_bytes, bytes, shared_slab_rows)
-                .await?;
+            let consumed = self.add_slabs(piece, sizes, shared_rate).await?;
             rest = rest.slice(consumed, rest.num_rows() - consumed);
         }
         Ok(())
@@ -532,8 +507,8 @@ impl ColumnEncoder {
             None => batches,
         };
         for batch in batches {
-            let column_bytes = column_sizes(&batch);
-            self.add(batch, column_bytes).await?;
+            let sizes = column_sizes(&batch);
+            self.add(batch, sizes.columns).await?;
         }
         Ok(())
     }
@@ -567,25 +542,6 @@ impl ColumnEncoder {
         )
     }
 
-    /// Like [`Self::fit_in_row_group`], but considers only additive columns so
-    /// front-loaded skew refinement never collapses sub-additive shared-backing columns.
-    fn fit_in_row_group_additive(&self, rows: usize, column_bytes: &[usize]) -> usize {
-        let additive_bytes: usize = column_bytes
-            .iter()
-            .zip(&self.shared_backing)
-            .filter_map(|(&b, &shared)| (!shared).then_some(b))
-            .sum();
-        if additive_bytes == 0 {
-            return rows;
-        }
-        let additive_col_bytes: Vec<usize> = column_bytes
-            .iter()
-            .zip(&self.shared_backing)
-            .map(|(&b, &shared)| if shared { 0 } else { b })
-            .collect();
-        self.fit_in_row_group(rows, &additive_col_bytes, additive_bytes)
-    }
-
     /// The number of rows that the row group that receives rows has.
     fn row_group_rows(&self) -> usize {
         self.open.as_ref().map_or(0, |x| x.rows) + self.pending.rows + self.small.rows
@@ -594,66 +550,63 @@ impl ColumnEncoder {
     /// Divides `piece` (already sized to fit the open row group) into slabs of
     /// approximately `self.slab_bytes` so parallel encode jobs stay bounded
     /// without sealing the open row group prematurely.
+    ///
+    /// Tracks additive bytes directly and sub-additive shared-backing bytes
+    /// proportionally from `shared_rate = (shared_bytes, candidate_rows)`,
+    /// refining front-loaded skew only on additive bytes and re-anchoring if
+    /// an additive tail estimate ever underflows.
     async fn add_slabs(
         &mut self,
         mut piece: RecordBatch,
-        column_bytes: Vec<usize>,
-        bytes: usize,
-        shared_slab_rows: Option<usize>,
+        sizes: ColumnSizes,
+        shared_rate: (usize, usize),
     ) -> Result<usize> {
         let total_rows = piece.num_rows();
-        if bytes <= self.slab_bytes || total_rows <= 1 {
-            self.add(piece, column_bytes).await?;
+        let shared_num = shared_rate.0 as u128;
+        let shared_den = shared_rate.1.max(1) as u128;
+        let initial_shared = (shared_num * total_rows as u128 / shared_den) as usize;
+        let initial_est = sizes.additive_bytes.saturating_add(initial_shared);
+        if initial_est <= self.slab_bytes || total_rows <= 1 {
+            self.add(piece, sizes.columns).await?;
             return Ok(total_rows);
         }
-        if let Some(slab_rows) = shared_slab_rows {
-            if total_rows <= slab_rows {
-                self.add(piece, column_bytes).await?;
-                return Ok(total_rows);
-            }
-            let mut consumed = 0;
-            while piece.num_rows() > 0 {
-                let rows = piece.num_rows().min(slab_rows);
-                let slab = piece.slice(0, rows);
-                let col_bytes = column_sizes(&slab);
-                piece = piece.slice(rows, piece.num_rows() - rows);
-                consumed += rows;
-                self.add(slab, col_bytes).await?;
-                if self.row_group_rows() == 0 {
+        let mut consumed = 0;
+        let mut rem_add_bytes = sizes.additive_bytes;
+        while piece.num_rows() > 0 {
+            let rem_rows = piece.num_rows();
+            let rem_shared = (shared_num * rem_rows as u128 / shared_den) as usize;
+            let rem_est = rem_add_bytes.saturating_add(rem_shared);
+            if rem_est <= self.slab_bytes || rem_rows == 1 {
+                let tail_sizes = column_sizes(&piece);
+                if rem_rows == 1
+                    || tail_sizes.additive_bytes.saturating_add(rem_shared)
+                        <= self.slab_bytes.saturating_mul(2)
+                {
+                    self.add(piece, tail_sizes.columns).await?;
+                    consumed += rem_rows;
                     break;
                 }
+                rem_add_bytes = tail_sizes.additive_bytes;
+                continue;
             }
-            return Ok(consumed);
-        }
-        // Additive columns: exact rem_bytes tracking + front-loaded skew refinement.
-        let mut consumed = 0;
-        let mut rem_bytes = bytes;
-        while piece.num_rows() > 0 {
-            if rem_bytes <= self.slab_bytes || piece.num_rows() == 1 {
-                let rows = piece.num_rows();
-                let col_bytes = column_sizes(&piece);
-                self.add(piece, col_bytes).await?;
-                consumed += rows;
-                break;
-            }
-            let slab_rows = (piece.num_rows() as u128 * self.slab_bytes as u128)
-                .div_ceil(rem_bytes as u128)
-                .min(piece.num_rows() as u128) as usize;
+            let slab_rows = (rem_rows as u128 * self.slab_bytes as u128)
+                .div_ceil(rem_est as u128)
+                .min(rem_rows as u128) as usize;
             let mut rows = slab_rows.max(1);
             let mut slab = piece.slice(0, rows);
-            let mut col_bytes = column_sizes(&slab);
-            let mut slab_bytes: usize = col_bytes.iter().sum();
-            while rows > 1 && slab_bytes > self.slab_bytes.saturating_mul(2) {
+            let mut slab_sizes = column_sizes(&slab);
+            while rows > 1 && slab_sizes.additive_bytes > self.slab_bytes.saturating_mul(2) {
                 rows =
-                    ((rows as u128 * self.slab_bytes as u128 / slab_bytes as u128) as usize).max(1);
+                    ((rows as u128 * self.slab_bytes as u128 / slab_sizes.additive_bytes as u128)
+                        as usize)
+                        .max(1);
                 slab = piece.slice(0, rows);
-                col_bytes = column_sizes(&slab);
-                slab_bytes = col_bytes.iter().sum();
+                slab_sizes = column_sizes(&slab);
             }
-            rem_bytes = rem_bytes.saturating_sub(slab_bytes);
-            piece = piece.slice(rows, piece.num_rows() - rows);
+            rem_add_bytes = rem_add_bytes.saturating_sub(slab_sizes.additive_bytes);
+            piece = piece.slice(rows, rem_rows - rows);
             consumed += rows;
-            self.add(slab, col_bytes).await?;
+            self.add(slab, slab_sizes.columns).await?;
             if self.row_group_rows() == 0 {
                 break;
             }
@@ -1020,13 +973,58 @@ pub(super) fn row_group_fit(
     fit
 }
 
-/// The size of the values of each column of the batch.
-fn column_sizes(batch: &RecordBatch) -> Vec<usize> {
-    batch
-        .columns()
-        .iter()
-        .map(|x| logical_size(x.as_ref()))
-        .collect()
+/// Per-column and total logical byte sizes of a [`RecordBatch`], split into
+/// additive bytes and sub-additive shared-backing bytes.
+struct ColumnSizes {
+    /// Total logical size (`additive + shared`) of each top-level column.
+    columns: Vec<usize>,
+    /// Sum of `columns`.
+    bytes: usize,
+    /// Per-column additive logical size, allocated lazily only when at least
+    /// one column contains non-zero shared-backing bytes.
+    additive_columns: Option<Vec<usize>>,
+    /// Sum of additive logical bytes across all columns.
+    additive_bytes: usize,
+}
+
+impl ColumnSizes {
+    fn additive_columns(&self) -> &[usize] {
+        self.additive_columns.as_deref().unwrap_or(&self.columns)
+    }
+
+    fn shared_bytes(&self) -> usize {
+        self.bytes - self.additive_bytes
+    }
+}
+
+/// The total and additive sizes of the values of each column of the batch.
+fn column_sizes(batch: &RecordBatch) -> ColumnSizes {
+    let num_columns = batch.num_columns();
+    let mut columns = Vec::with_capacity(num_columns);
+    let mut bytes = 0usize;
+    let mut additive_columns: Option<Vec<usize>> = None;
+    let mut additive_bytes = 0usize;
+    for column in batch.columns() {
+        let (additive, shared) = logical_size_parts(column.as_ref());
+        let total = additive + shared;
+        if shared > 0 && additive_columns.is_none() {
+            let mut add_cols = Vec::with_capacity(num_columns);
+            add_cols.extend_from_slice(&columns);
+            additive_columns = Some(add_cols);
+        }
+        if let Some(add_cols) = &mut additive_columns {
+            add_cols.push(additive);
+        }
+        columns.push(total);
+        bytes += total;
+        additive_bytes += additive;
+    }
+    ColumnSizes {
+        columns,
+        bytes,
+        additive_columns,
+        additive_bytes,
+    }
 }
 
 /// Returns whether a column of the batch is a dictionary or has a dictionary
@@ -1038,29 +1036,6 @@ fn has_dictionary(batch: &RecordBatch) -> bool {
         .columns()
         .iter()
         .any(|column| contains_dictionary(column.data_type()))
-}
-
-/// Returns whether `data_type` contains an Arrow type whose [`logical_size`]
-/// is sub-additive across slices due to shared backing buffers.
-pub(super) fn has_shared_backing(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Dictionary(_, _)
-        | DataType::RunEndEncoded(_, _)
-        | DataType::ListView(_)
-        | DataType::LargeListView(_) => true,
-        DataType::Union(fields, mode) => {
-            matches!(mode, UnionMode::Dense)
-                || fields
-                    .iter()
-                    .any(|(_, f)| has_shared_backing(f.data_type()))
-        }
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::Map(f, _) => has_shared_backing(f.data_type()),
-        DataType::Struct(fields) => fields.iter().any(|f| has_shared_backing(f.data_type())),
-        _ => false,
-    }
 }
 
 /// Combines the batches into one batch, or returns nothing if there is
@@ -1132,20 +1107,48 @@ async fn upload_buffer(
 /// and the values of a dictionary and the runs of equal values in proportion
 /// to the rows of the array.
 pub(super) fn logical_size(array: &dyn Array) -> usize {
+    let (additive, shared) = logical_size_parts(array);
+    additive + shared
+}
+
+/// Returns `(additive_bytes, shared_bytes)` whose sum equals [`logical_size`].
+///
+/// `additive_bytes` covers buffers sliced proportionally with rows; `shared_bytes`
+/// covers sub-additive backing buffers (`Dictionary` values, `RunEndEncoded` runs
+/// and values, `ListView`/`LargeListView` values, and dense `Union` children).
+pub(super) fn logical_size_parts(array: &dyn Array) -> (usize, usize) {
     let nulls = array.nulls().map_or(0, |_| array.len().div_ceil(8));
     match array.data_type() {
-        DataType::List(_) => list_size(array.as_list::<i32>()) + nulls,
-        DataType::LargeList(_) => list_size(array.as_list::<i64>()) + nulls,
-        DataType::ListView(_) => list_view_size(array.as_list_view::<i32>()) + nulls,
-        DataType::LargeListView(_) => list_view_size(array.as_list_view::<i64>()) + nulls,
+        DataType::List(_) => {
+            let (additive, shared) = list_size_parts(array.as_list::<i32>());
+            (additive + nulls, shared)
+        }
+        DataType::LargeList(_) => {
+            let (additive, shared) = list_size_parts(array.as_list::<i64>());
+            (additive + nulls, shared)
+        }
+        DataType::ListView(_) => {
+            let (additive, shared) = list_view_size_parts(array.as_list_view::<i32>());
+            (additive + nulls, shared)
+        }
+        DataType::LargeListView(_) => {
+            let (additive, shared) = list_view_size_parts(array.as_list_view::<i64>());
+            (additive + nulls, shared)
+        }
         DataType::Map(_, _) => {
             let map = array.as_map();
             let (start, end) = offset_range(map.offsets());
             let entries = map.entries().slice(start, end - start);
-            size_of_val(map.offsets().inner().as_ref()) + logical_size(&entries) + nulls
+            let (additive, shared) = logical_size_parts(&entries);
+            (
+                size_of_val(map.offsets().inner().as_ref()) + additive + nulls,
+                shared,
+            )
         }
         DataType::FixedSizeList(_, _) => {
-            logical_size(array.as_fixed_size_list().values().as_ref()) + nulls
+            let (additive, shared) =
+                logical_size_parts(array.as_fixed_size_list().values().as_ref());
+            (additive + nulls, shared)
         }
         DataType::Dictionary(_, _) => {
             let dictionary = array.as_any_dictionary();
@@ -1154,9 +1157,9 @@ pub(super) fn logical_size(array: &dyn Array) -> usize {
             // are rows, and the dictionary is shared with the other rows of
             // the array that this array is a slice of.
             let referred = array.len().min(values.len()) as u128;
-            let size =
-                logical_size(values.as_ref()) as u128 * referred / values.len().max(1) as u128;
-            logical_size(dictionary.keys()) + size as usize
+            let shared = (logical_size(values.as_ref()) as u128 * referred
+                / values.len().max(1) as u128) as usize;
+            (logical_size(dictionary.keys()), shared)
         }
         DataType::RunEndEncoded(_, _) => {
             // The rows are in no more runs than there are rows, and the runs
@@ -1169,43 +1172,75 @@ pub(super) fn logical_size(array: &dyn Array) -> usize {
                 .iter()
                 .map(|x| logical_size(make_array(x.clone()).as_ref()))
                 .sum();
-            (size as u128 * array.len().min(runs) as u128 / runs.max(1) as u128) as usize
+            let shared =
+                (size as u128 * array.len().min(runs) as u128 / runs.max(1) as u128) as usize;
+            (0, shared)
         }
-        DataType::Struct(_) => {
-            let columns = array.as_struct().columns();
-            columns
-                .iter()
-                .map(|x| logical_size(x.as_ref()))
-                .sum::<usize>()
-                + nulls
+        DataType::Struct(_) => array.as_struct().columns().iter().fold(
+            (nulls, 0usize),
+            |(additive, shared), column| {
+                let (col_add, col_shared) = logical_size_parts(column.as_ref());
+                (additive + col_add, shared + col_shared)
+            },
+        ),
+        DataType::Union(_, mode) => {
+            let data = array.to_data();
+            match mode {
+                UnionMode::Sparse => data.child_data().iter().fold(
+                    (array.len(), 0usize),
+                    |(additive, shared), child| {
+                        let (col_add, col_shared) =
+                            logical_size_parts(make_array(child.clone()).as_ref());
+                        (additive + col_add, shared + col_shared)
+                    },
+                ),
+                UnionMode::Dense => {
+                    let header = array.len() * (size_of::<i8>() + size_of::<i32>());
+                    let shared = if array.is_empty() {
+                        0
+                    } else {
+                        data.child_data()
+                            .iter()
+                            .map(|child| logical_size(make_array(child.clone()).as_ref()))
+                            .sum()
+                    };
+                    (header, shared)
+                }
+            }
         }
         _ => {
             let data = array.to_data();
-            match data.get_slice_memory_size() {
+            let size = match data.get_slice_memory_size() {
                 Ok(size) => {
                     let (values, buffers) = view_data_size(&data);
                     size.saturating_sub(buffers) + values
                 }
                 Err(_) => array.get_array_memory_size(),
-            }
+            };
+            (size, 0)
         }
     }
 }
 
-fn list_size<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> usize {
+fn list_size_parts<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> (usize, usize) {
     let (start, end) = offset_range(list.offsets());
     let values = list.values().slice(start, end - start);
-    size_of_val(list.offsets().inner().as_ref()) + logical_size(values.as_ref())
+    let (additive, shared) = logical_size_parts(values.as_ref());
+    (
+        size_of_val(list.offsets().inner().as_ref()) + additive,
+        shared,
+    )
 }
 
 /// The values of a list view array can be anywhere in the array of its values,
 /// so they are counted in proportion to the number of values of the rows.
-fn list_view_size<O: OffsetSizeTrait>(list: &GenericListViewArray<O>) -> usize {
+fn list_view_size_parts<O: OffsetSizeTrait>(list: &GenericListViewArray<O>) -> (usize, usize) {
     let values = list.values();
     let referred: usize = list.sizes().iter().map(|x| x.as_usize()).sum();
-    let size = logical_size(values.as_ref()) as u128 * referred.min(values.len()) as u128
-        / values.len().max(1) as u128;
-    size_of_val(list.offsets().as_ref()) + size_of_val(list.sizes().as_ref()) + size as usize
+    let shared = (logical_size(values.as_ref()) as u128 * referred.min(values.len()) as u128
+        / values.len().max(1) as u128) as usize;
+    let header = size_of_val(list.offsets().as_ref()) + size_of_val(list.sizes().as_ref());
+    (header, shared)
 }
 
 /// The range of the values of a list array in the array of its values.

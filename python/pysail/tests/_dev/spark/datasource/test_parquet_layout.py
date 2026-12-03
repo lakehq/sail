@@ -1331,3 +1331,131 @@ def test_parquet_sub_additive_arrow_types_sizing_and_readback(spark, tmp_path):
     mixed_meta = pq.read_metadata(mixed_out / mixed_file)
     mixed_rgs = [mixed_meta.row_group(i).num_rows for i in range(mixed_meta.num_row_groups)]
     assert mixed_rgs == [1, 1, 20, 20, 8], mixed_rgs
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Arrow IPC non-byte-array Dictionary source is specific to Sail")
+def test_parquet_non_byte_array_dictionary_sizing_and_readback(spark, tmp_path):
+    n = 10_000
+    keys_20 = pa.array([i % 20 for i in range(n)], type=pa.int32())
+    u_vals = pa.array([f"{i:04d}-" + ("U" * (500 * 1024 - 5)) for i in range(20)], type=pa.string())
+
+    def write_ipc(name, table):
+        src = tmp_path / f"src_{name}"
+        src.mkdir()
+        with pa.OSFile(str(src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
+            writer.write_table(table)
+        return src
+
+    # 1. Default settings (`max_row_group_bytes` unset): non-byte-array Dictionary wrappers
+    #    stripped by `file_schema` must still slice proportionally without `Offset overflow error`.
+    list_vals = pa.array([[f"{i:04d}-" + ("L" * (500 * 1024 - 5))] for i in range(20)], type=pa.list_(pa.string()))
+    fsl_inner = pa.array([f"{i:04d}-" + ("F" * (250 * 1024 - 5)) for i in range(40)], type=pa.string())
+    default_cases = [
+        (
+            "dict_struct",
+            pa.table({"d": pa.DictionaryArray.from_arrays(keys_20, pa.StructArray.from_arrays([u_vals], names=["s"]))}),
+            lambda row: row["s"],
+        ),
+        (
+            "dict_list",
+            pa.table({"d": pa.DictionaryArray.from_arrays(keys_20, list_vals)}),
+            lambda row: row[0],
+        ),
+        (
+            "dict_map",
+            pa.table(
+                {
+                    "d": pa.DictionaryArray.from_arrays(
+                        keys_20,
+                        pa.MapArray.from_arrays(
+                            pa.array(list(range(21)), type=pa.int32()),
+                            pa.array([f"k{i}" for i in range(20)], type=pa.string()),
+                            u_vals,
+                        ),
+                    )
+                }
+            ),
+            lambda row: row[0][1],
+        ),
+        (
+            "dict_fsl",
+            pa.table({"d": pa.DictionaryArray.from_arrays(keys_20, pa.FixedSizeListArray.from_arrays(fsl_inner, 2))}),
+            lambda row: row[0],
+        ),
+    ]
+
+    # 2. Explicit `max_row_group_bytes = 2 MiB`: top-level and nested stripped
+    #    `Dictionary(Int32, FixedSizeBinary)` must not shatter into tiny row groups.
+    fsb_1m_vals = pa.array([bytes([65 + i]) * (1024 * 1024) for i in range(10)], type=pa.binary(1024 * 1024))
+    d_fsb_1m = pa.DictionaryArray.from_arrays(pa.array([i % 10 for i in range(n)], type=pa.int32()), fsb_1m_vals)
+
+    fsb_200k_vals = pa.array([bytes([65 + (i % 26)]) * (200 * 1024) for i in range(50)], type=pa.binary(200 * 1024))
+    d_fsb_200k = pa.DictionaryArray.from_arrays(pa.array([i % 50 for i in range(n)], type=pa.int32()), fsb_200k_vals)
+    struct_dict_fsb = pa.StructArray.from_arrays([d_fsb_200k], names=["inner"])
+
+    def verify_streamed_readback(out, check_first, check_last, name, max_rgs):
+        files = data_files(out)
+        assert files, name
+        meta_rows = 0
+        total_rgs = 0
+        total = 0
+        first_val = None
+        last_val = None
+        for file in files:
+            pf = pq.ParquetFile(out / file)
+            meta_rows += pf.metadata.num_rows
+            total_rgs += pf.metadata.num_row_groups
+            for batch in pf.iter_batches(batch_size=128):
+                col = batch.column("d")
+                if first_val is None and len(col) > 0:
+                    first_val = col[0].as_py()
+                if len(col) > 0:
+                    last_val = col[len(col) - 1].as_py()
+                total += len(col)
+        assert meta_rows == n, (name, meta_rows)
+        assert total == n, (name, total)
+        assert 1 <= total_rgs <= max_rgs, (name, total_rgs)
+        assert check_first(first_val), name
+        assert check_last(last_val), name
+
+    spark.sql("SET datafusion.execution.batch_size = 20000")
+    try:
+        for name, tbl, extract in default_cases:
+            src = write_ipc(name, tbl)
+            out = tmp_path / f"out_{name}_default"
+            spark.read.format("arrow").load(str(src)).write.parquet(str(out))
+            expected_last_prefix = f"{(n - 1) % 20:04d}-" if name != "dict_fsl" else f"{((n - 1) % 20) * 2:04d}-"
+            verify_streamed_readback(
+                out,
+                lambda v, ext=extract: ext(v).startswith("0000-"),
+                lambda v, ext=extract, pfx=expected_last_prefix: ext(v).startswith(pfx),
+                name,
+                max_rgs=10,
+            )
+
+        for name, tbl, check_first, check_last in [
+            (
+                "dict_fsb_1m",
+                pa.table({"d": d_fsb_1m}),
+                lambda v: v == bytes([65]) * (1024 * 1024),
+                lambda v: v == bytes([65 + (n - 1) % 10]) * (1024 * 1024),
+            ),
+            (
+                "struct_dict_fsb_200k",
+                pa.table({"d": struct_dict_fsb}),
+                lambda v: v["inner"] == bytes([65]) * (200 * 1024),
+                lambda v: v["inner"] == bytes([65 + ((n - 1) % 50) % 26]) * (200 * 1024),
+            ),
+        ]:
+            src = write_ipc(name, tbl)
+            out = tmp_path / f"out_{name}_2m"
+            (
+                spark.read.format("arrow")
+                .load(str(src))
+                .write.option("compression", "lz4_raw")
+                .option("max_row_group_bytes", str(2 * 1024 * 1024))
+                .parquet(str(out))
+            )
+            verify_streamed_readback(out, check_first, check_last, name, max_rgs=100)
+    finally:
+        spark.sql("RESET datafusion.execution.batch_size")
