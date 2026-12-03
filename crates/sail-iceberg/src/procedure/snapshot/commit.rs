@@ -23,6 +23,7 @@ use crate::operations::snapshot::CreatedPathCleanup;
 use crate::procedure::cherrypick::CherryPick;
 use crate::procedure::expire_snapshots::{Expiration, ExpireSnapshots};
 use crate::procedure::rewrite_manifests::RewriteManifests;
+use crate::procedure::rewrite_position_delete_files::RewritePositionDeleteFiles;
 use crate::spec::TableMetadata;
 use crate::table::metadata_loader::{
     load_registered_metadata, metadata_file_version_from_path,
@@ -38,6 +39,7 @@ pub(crate) enum ProcedureCommitOperation {
     CherryPick(CherryPick),
     AddFiles(crate::procedure::add_files::AddFiles),
     RewriteManifests(RewriteManifests),
+    RewritePositionDeleteFiles(RewritePositionDeleteFiles),
     ExpireSnapshots(ExpireSnapshots),
 }
 
@@ -74,6 +76,12 @@ impl From<SnapshotOperation> for ProcedureCommitOperation {
 impl From<RewriteManifests> for ProcedureCommitOperation {
     fn from(operation: RewriteManifests) -> Self {
         Self::RewriteManifests(operation)
+    }
+}
+
+impl From<RewritePositionDeleteFiles> for ProcedureCommitOperation {
+    fn from(operation: RewritePositionDeleteFiles) -> Self {
+        Self::RewritePositionDeleteFiles(operation)
     }
 }
 
@@ -301,6 +309,17 @@ pub(crate) async fn commit_snapshot_operation(
                     output: prepared.output,
                 }
             }
+            ProcedureCommitOperation::RewritePositionDeleteFiles(operation) => {
+                operation
+                    .prepare(
+                        ctx,
+                        &store_context,
+                        table_url,
+                        &metadata,
+                        output_schema.clone(),
+                    )
+                    .await?
+            }
         };
         if !prepared.changed {
             return Ok(prepared.output);
@@ -329,6 +348,20 @@ pub(crate) async fn commit_snapshot_operation(
         let mut cleanup = if matches!(&operation, ProcedureCommitOperation::Stats(_)) {
             stage_files(&store_context, &prepared.staged_files, |path| {
                 store_context.statistics_object(ctx, path)
+            })
+            .await?
+        } else if matches!(
+            &operation,
+            ProcedureCommitOperation::RewritePositionDeleteFiles(_)
+        ) {
+            stage_files(&store_context, &prepared.staged_files, |path| {
+                if let Some(url) = crate::utils::parse_absolute_url(path) {
+                    let object_path = store_context.statistics_uri_path(&url, path)?;
+                    Ok((store_context.base.clone(), object_path))
+                } else {
+                    let (store, object_path) = store_context.resolve(path)?;
+                    Ok((store.clone(), object_path))
+                }
             })
             .await?
         } else {

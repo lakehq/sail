@@ -28,6 +28,7 @@ mod register_table;
 mod remove_orphan_files;
 mod rewrite_data_files;
 mod rewrite_manifests;
+mod rewrite_position_delete_files;
 pub(crate) mod snapshot;
 mod stats;
 pub(crate) mod table;
@@ -43,6 +44,7 @@ pub(crate) use rewrite_data_files::{RewriteDataFilesRunNode, RewriteDataFilesSca
 use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
 use table::{ProcedureTable, load_current_metadata};
 
+use crate::datasource::predicate::Predicate;
 use crate::lake_source::IcebergLakeSource;
 
 #[async_trait]
@@ -89,6 +91,32 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     call.clone(),
                     worker_plan,
                     Some(rewrite_plan),
+                )?),
+            });
+            return Ok(LakeProcedurePlan::coordinator(implementation));
+        }
+        if matches!(
+            procedure_type,
+            IcebergProcedureType::RewritePositionDeleteFiles
+        ) {
+            let LakeProcedurePlanningTarget::Table {
+                info, predicates, ..
+            } = target
+            else {
+                return plan_err!("Iceberg system procedures require a table target");
+            };
+            let predicate = rewrite_position_delete_files::plan_predicate(
+                session,
+                *info,
+                predicates,
+                &call.invocation,
+            )
+            .await?;
+            let implementation = LogicalPlan::Extension(Extension {
+                node: Arc::new(IcebergProcedureNode::try_new_with_predicate(
+                    call.clone(),
+                    None,
+                    predicate,
                 )?),
             });
             return Ok(LakeProcedurePlan::coordinator(implementation));
@@ -156,6 +184,7 @@ pub(crate) async fn execute_iceberg_procedure(
     ctx: &TaskContext,
     table: ProcedureTable,
     invocation: LakeProcedureInvocation,
+    predicate: Option<Predicate>,
     input: Option<datafusion::execution::SendableRecordBatchStream>,
 ) -> Result<RecordBatch> {
     let ProcedureTable {
@@ -222,6 +251,22 @@ pub(crate) async fn execute_iceberg_procedure(
         }
         IcebergProcedureType::ExpireSnapshots => {
             let operation = expire_snapshots::ExpireSnapshots::from_invocation(&invocation)?;
+            commit_snapshot_operation(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                operation,
+                invocation.procedure.schema(),
+            )
+            .await
+        }
+        IcebergProcedureType::RewritePositionDeleteFiles => {
+            let operation =
+                rewrite_position_delete_files::RewritePositionDeleteFiles::from_invocation(
+                    &invocation,
+                    predicate,
+                )?;
             commit_snapshot_operation(
                 ctx,
                 &table_url,
@@ -402,6 +447,7 @@ mod tests {
                 "ancestors_of",
                 "register_table",
                 "publish_changes",
+                "rewrite_position_delete_files",
                 "fast_forward",
                 "compute_table_stats",
                 "compute_partition_stats",

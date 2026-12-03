@@ -97,12 +97,18 @@ pub(crate) struct DeletionVector {
 
 pub(crate) const TARGET_PUFFIN_SIZE: usize = 64 * 1024 * 1024;
 
-pub(crate) async fn write_deletion_vectors(
-    store_ctx: &StoreContext,
+pub(crate) struct EncodedDeletionVectorFile {
+    pub relative_name: String,
+    pub file_path: String,
+    pub bytes: Vec<u8>,
+    pub entries: Vec<DataFile>,
+}
+
+pub(crate) fn encode_deletion_vectors(
     data_url: &Url,
     vectors: Vec<DeletionVector>,
     target_size: usize,
-) -> Result<Vec<DataFile>> {
+) -> Result<Vec<EncodedDeletionVectorFile>> {
     let mut bytes = PUFFIN_MAGIC.to_vec();
     let mut blobs = Vec::new();
     let mut entries = Vec::new();
@@ -130,7 +136,7 @@ pub(crate) async fn write_deletion_vectors(
         if !entries.is_empty()
             && bytes.len() + blob.len() + footer_size + descriptor_size + 32 > target_size
         {
-            files.extend(publish_puffin(store_ctx, data_url, bytes, blobs, entries).await?);
+            files.push(finish_encoded_puffin(data_url, bytes, blobs, entries)?);
             bytes = PUFFIN_MAGIC.to_vec();
             blobs = Vec::new();
             entries = Vec::new();
@@ -167,37 +173,55 @@ pub(crate) async fn write_deletion_vectors(
         });
     }
     if !entries.is_empty() {
-        files.extend(publish_puffin(store_ctx, data_url, bytes, blobs, entries).await?);
+        files.push(finish_encoded_puffin(data_url, bytes, blobs, entries)?);
     }
     Ok(files)
 }
 
-async fn publish_puffin(
+pub(crate) async fn write_deletion_vectors(
     store_ctx: &StoreContext,
+    data_url: &Url,
+    vectors: Vec<DeletionVector>,
+    target_size: usize,
+) -> Result<Vec<DataFile>> {
+    let encoded = encode_deletion_vectors(data_url, vectors, target_size)?;
+    let mut files = Vec::new();
+    for item in encoded {
+        store_ctx
+            .prefixed
+            .put(
+                &object_store::path::Path::from(item.relative_name.as_str()),
+                Bytes::from(item.bytes).into(),
+            )
+            .await?;
+        files.extend(item.entries);
+    }
+    Ok(files)
+}
+
+fn finish_encoded_puffin(
     data_url: &Url,
     mut bytes: Vec<u8>,
     blobs: Vec<serde_json::Value>,
     mut entries: Vec<DataFile>,
-) -> Result<Vec<DataFile>> {
+) -> Result<EncodedDeletionVectorFile> {
     append_puffin_footer(&mut bytes, blobs)?;
     let file_size_in_bytes = bytes.len() as u64;
-    let name = format!("deletion-vector-{}.puffin", uuid::Uuid::new_v4());
+    let relative_name = format!("deletion-vector-{}.puffin", uuid::Uuid::new_v4());
     let file_path = data_url
-        .join(&name)
+        .join(&relative_name)
         .map_err(|error| DataFusionError::External(Box::new(error)))?
         .to_string();
-    store_ctx
-        .prefixed
-        .put(
-            &object_store::path::Path::from(name.as_str()),
-            Bytes::from(bytes).into(),
-        )
-        .await?;
     for entry in &mut entries {
         entry.file_path = file_path.clone();
         entry.file_size_in_bytes = file_size_in_bytes;
     }
-    Ok(entries)
+    Ok(EncodedDeletionVectorFile {
+        relative_name,
+        file_path,
+        bytes,
+        entries,
+    })
 }
 
 #[cfg(test)]
