@@ -207,20 +207,18 @@ impl LakeRelationProvider for IcebergLakeSource {
             };
         }
         match parse_iceberg_table_selector(name) {
-            Some(IcebergTableSelector::Branch(branch)) => {
-                LakeRelationResolution::Supported(
-                    LakeRelation::new(
-                        name,
-                        LakeRelationAccess::DataRead,
-                        LakeRelationTimeTravel::Unsupported,
-                    )
-                    .with_time_travel_error("Can't time travel in branch")
-                    .with_write(LakeRelationWrite::Options(vec![(
-                        "branch".to_string(),
-                        branch.to_string(),
-                    )])),
+            Some(IcebergTableSelector::Branch(branch)) => LakeRelationResolution::Supported(
+                LakeRelation::new(
+                    name,
+                    LakeRelationAccess::DataRead,
+                    LakeRelationTimeTravel::Unsupported,
                 )
-            }
+                .with_time_travel_error("Can't time travel in branch")
+                .with_write(LakeRelationWrite::Options(vec![(
+                    "branch".to_string(),
+                    branch.to_string(),
+                )])),
+            ),
             Some(
                 IcebergTableSelector::Tag(_)
                 | IcebergTableSelector::SnapshotId(_)
@@ -1070,6 +1068,9 @@ pub(crate) async fn plan_iceberg_write(
         .map(IcebergLakeSource::partition_columns_from_metadata)
         .transpose()?;
     let resolved_write_target = if replacement.is_some() {
+        if iceberg_options.branch.is_some() {
+            return plan_err!("Cannot replace a table with an explicit branch target");
+        }
         crate::wap::ResolvedWriteTarget {
             commit_target: crate::wap::SnapshotCommitTarget::default(),
             wap_id: None,
@@ -1244,6 +1245,32 @@ pub(crate) async fn plan_iceberg_write(
         writer_input_schema.as_ref(),
     )?;
     write_context.rewrite_lineage = rewrite_lineage;
+    if replacement.is_none()
+        && matches!(
+            mode,
+            PhysicalSinkMode::Overwrite
+                | PhysicalSinkMode::OverwriteIf { .. }
+                | PhysicalSinkMode::OverwritePartitions
+        )
+        && let Some(table) = table.as_ref()
+        && let crate::wap::SnapshotCommitTarget::Branch {
+            name: branch,
+            create_if_missing: true,
+        } = &resolved_write_target.commit_target
+        && branch != crate::spec::snapshots::MAIN_BRANCH
+        && !table.metadata().refs.contains_key(branch)
+    {
+        let main_req = crate::spec::TableRequirement::RefSnapshotIdMatch {
+            r#ref: crate::spec::snapshots::MAIN_BRANCH.to_string(),
+            snapshot_id: table
+                .metadata()
+                .current_snapshot()
+                .map(Snapshot::snapshot_id),
+        };
+        if !write_context.requirements.contains(&main_req) {
+            write_context.requirements.push(main_req);
+        }
+    }
     if replacement.is_some() {
         if !table_exists {
             write_context.base_table = None;

@@ -357,7 +357,16 @@ impl PlanResolver<'_> {
                 mut column_match,
             } => {
                 let mut partition_predicate = None;
-                let info = self.resolve_table_info(&table, state).await?;
+                let allow_lake_relation = matches!(
+                    mode,
+                    WriteMode::Append { .. }
+                        | WriteMode::Truncate
+                        | WriteMode::TruncateIf { .. }
+                        | WriteMode::TruncatePartitions
+                );
+                let info = self
+                    .resolve_table_info_with_relation(&table, allow_lake_relation, state)
+                    .await?;
                 let mode = match mode {
                     WriteMode::SaveAsTableOverwrite { replace_where } => {
                         let conditional_delta = info.as_ref().is_some_and(|info| {
@@ -867,6 +876,16 @@ impl PlanResolver<'_> {
         table: &spec::ObjectName,
         state: &mut PlanResolverState,
     ) -> PlanResult<Option<TableInfo>> {
+        self.resolve_table_info_with_relation(table, false, state)
+            .await
+    }
+
+    async fn resolve_table_info_with_relation(
+        &self,
+        table: &spec::ObjectName,
+        allow_lake_relation: bool,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Option<TableInfo>> {
         let catalog_table: Vec<String> = table.clone().into();
         let manager = self.ctx.extension::<CatalogManager>()?;
         // The table shares the catalog lookup of the reads in the query, so that the query
@@ -875,6 +894,9 @@ impl PlanResolver<'_> {
         let (lookup, write_options) = match lookup {
             Ok(x) => (x, Vec::new()),
             Err(CatalogError::NotFound(_, _) | CatalogError::NotSupported(_)) => {
+                if !allow_lake_relation {
+                    return Ok(None);
+                }
                 let Some((candidate_name, base_reference)) = catalog_table.split_last() else {
                     return Ok(None);
                 };

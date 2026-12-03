@@ -143,6 +143,16 @@ impl ResolveOptions for r#gen::IcebergWriteOptions {
         for layer in options {
             if let OptionLayer::OptionList { items } = &layer {
                 for (key, value) in items {
+                    if key.eq_ignore_ascii_case("wap-id") {
+                        return Err(crate::error::DataSourceError::InvalidOption {
+                            key: key.clone(),
+                            value: value.clone(),
+                            cause: Some(
+                                "Iceberg 'wap-id' write option is not supported; use session config 'spark.wap.id' instead"
+                                    .to_string(),
+                            ),
+                        });
+                    }
                     if key.eq_ignore_ascii_case("branch") {
                         if value.trim().is_empty() {
                             return Err(crate::error::DataSourceError::InvalidOption {

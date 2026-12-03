@@ -1546,7 +1546,7 @@ impl<'a> SnapshotProducer<'a> {
                     snapshot_id: expected_snapshot_id,
                 }]
             }
-            crate::wap::SnapshotCommitTarget::Branch(branch) => {
+            crate::wap::SnapshotCommitTarget::Branch { name: branch, .. } => {
                 let expected_snapshot_id = if self.is_bootstrap || !self.target_branch_exists {
                     None
                 } else {

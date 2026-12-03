@@ -1961,6 +1961,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 output,
                 target_branch,
                 stage_only,
+                create_branch_if_missing,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1972,7 +1973,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let commit_target = if stage_only {
                     sail_iceberg::wap::SnapshotCommitTarget::StageOnly
                 } else if let Some(branch) = target_branch {
-                    sail_iceberg::wap::SnapshotCommitTarget::Branch(branch)
+                    sail_iceberg::wap::SnapshotCommitTarget::Branch {
+                        name: branch,
+                        create_if_missing: create_branch_if_missing,
+                    }
                 } else {
                     sail_iceberg::wap::SnapshotCommitTarget::default()
                 };
@@ -3613,11 +3617,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             )?;
             let expected_snapshot_id = iceberg_commit_exec.expected_snapshot_id();
             let commit_target = iceberg_commit_exec.commit_target();
-            let (target_branch, stage_only) = match commit_target {
-                sail_iceberg::wap::SnapshotCommitTarget::StageOnly => (None, true),
-                sail_iceberg::wap::SnapshotCommitTarget::Branch(branch) => {
-                    (Some(branch.clone()), false)
-                }
+            let (target_branch, stage_only, create_branch_if_missing) = match commit_target {
+                sail_iceberg::wap::SnapshotCommitTarget::StageOnly => (None, true, false),
+                sail_iceberg::wap::SnapshotCommitTarget::Branch {
+                    name,
+                    create_if_missing,
+                } => (Some(name.clone()), false, *create_if_missing),
             };
             NodeKind::IcebergCommit(r#gen::IcebergCommitExecNode {
                 input,
@@ -3635,6 +3640,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .transpose().map_err(|error| plan_datafusion_err!("failed to encode Iceberg replacement: {error}"))?,
                 target_branch,
                 stage_only,
+                create_branch_if_missing,
                 output: Some(match iceberg_commit_exec.output() {
                     sail_iceberg::physical_plan::commit::commit_exec::CommitOutput::Command(output) =>
                         r#gen::iceberg_commit_exec_node::Output::CommandOutput(Self::encode_command_output(*output)),

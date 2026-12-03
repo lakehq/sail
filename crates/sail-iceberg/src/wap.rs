@@ -19,8 +19,13 @@ pub(crate) const STAGED_WAP_ID_PROP: &str = "wap.id";
 /// Commit destination for an Iceberg snapshot write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SnapshotCommitTarget {
-    /// Advance (or create) the named branch ref (defaults to `"main"`).
-    Branch(String),
+    /// Advance (or create, when `create_if_missing` is true) the named branch ref
+    /// (defaults to `"main"`).
+    Branch {
+        name: String,
+        #[serde(default)]
+        create_if_missing: bool,
+    },
     /// Stage the snapshot only (`AddSnapshot` without `SetSnapshotRef`),
     /// used for `spark.wap.id` when `write.wap.enabled = true`.
     StageOnly,
@@ -28,19 +33,34 @@ pub enum SnapshotCommitTarget {
 
 impl Default for SnapshotCommitTarget {
     fn default() -> Self {
-        Self::Branch(MAIN_BRANCH.to_string())
+        Self::Branch {
+            name: MAIN_BRANCH.to_string(),
+            create_if_missing: true,
+        }
     }
 }
 
 impl SnapshotCommitTarget {
-    pub fn branch(name: impl Into<String>) -> Self {
-        Self::Branch(name.into())
+    pub fn branch(name: impl Into<String>, create_if_missing: bool) -> Self {
+        Self::Branch {
+            name: name.into(),
+            create_if_missing,
+        }
     }
 
     pub fn branch_name(&self) -> Option<&str> {
         match self {
-            Self::Branch(name) => Some(name.as_str()),
+            Self::Branch { name, .. } => Some(name.as_str()),
             Self::StageOnly => None,
+        }
+    }
+
+    pub fn create_if_missing(&self) -> bool {
+        match self {
+            Self::Branch {
+                create_if_missing, ..
+            } => *create_if_missing,
+            Self::StageOnly => false,
         }
     }
 
@@ -49,7 +69,7 @@ impl SnapshotCommitTarget {
     }
 
     pub fn is_main(&self) -> bool {
-        matches!(self, Self::Branch(name) if name == MAIN_BRANCH)
+        matches!(self, Self::Branch { name, .. } if name == MAIN_BRANCH)
     }
 }
 
@@ -170,7 +190,10 @@ pub(crate) fn resolve_write_target(
             }
         }
         return Ok(ResolvedWriteTarget {
-            commit_target: SnapshotCommitTarget::Branch(branch.to_string()),
+            commit_target: SnapshotCommitTarget::Branch {
+                name: branch.to_string(),
+                create_if_missing: branch == MAIN_BRANCH,
+            },
             wap_id: None,
         });
     }
@@ -193,35 +216,46 @@ pub(crate) fn resolve_write_target(
                 );
             }
             return Ok(ResolvedWriteTarget {
-                commit_target: SnapshotCommitTarget::Branch(wap_branch),
+                commit_target: SnapshotCommitTarget::Branch {
+                    name: wap_branch,
+                    create_if_missing: true,
+                },
                 wap_id: None,
             });
         }
     }
 
     Ok(ResolvedWriteTarget {
-        commit_target: SnapshotCommitTarget::Branch(MAIN_BRANCH.to_string()),
+        commit_target: SnapshotCommitTarget::default(),
         wap_id: None,
     })
 }
 
 /// Resolve the base snapshot for committing to `target`:
-/// - `Branch("main")` or `StageOnly`: `main`'s current snapshot.
-/// - `Branch(name)` where `name` exists in `refs`: that branch's head snapshot.
-/// - `Branch(name)` where `name` does not yet exist (auto-created WAP branch):
+/// - `Branch { name: "main", .. }` or `StageOnly`: `main`'s current snapshot.
+/// - `Branch { name, .. }` where `name` exists in `refs`: that branch's head snapshot.
+/// - `Branch { name, create_if_missing: true }` where `name` does not yet exist (auto-created WAP branch):
 ///   `main`'s current snapshot (or `None` if `main` is empty).
+/// - `Branch { name, create_if_missing: false }` where `name` no longer exists (e.g. dropped concurrently):
+///   returns an error rather than silently recreating the branch from `main`.
 pub(crate) fn target_snapshot<'a>(
     meta: &'a TableMetadata,
     target: &SnapshotCommitTarget,
 ) -> Result<Option<&'a Snapshot>> {
     match target {
         SnapshotCommitTarget::StageOnly => Ok(meta.current_snapshot()),
-        SnapshotCommitTarget::Branch(branch) if branch == MAIN_BRANCH => {
+        SnapshotCommitTarget::Branch { name, .. } if name == MAIN_BRANCH => {
             Ok(meta.current_snapshot())
         }
-        SnapshotCommitTarget::Branch(branch) => {
+        SnapshotCommitTarget::Branch {
+            name: branch,
+            create_if_missing,
+        } => {
             let Some(ref_entry) = meta.refs.get(branch) else {
-                return Ok(meta.current_snapshot());
+                if *create_if_missing {
+                    return Ok(meta.current_snapshot());
+                }
+                return plan_err!("Cannot use branch (does not exist): {branch}");
             };
             if !ref_entry.is_branch() {
                 return plan_err!(
@@ -247,10 +281,10 @@ pub(crate) fn target_snapshot<'a>(
 pub(crate) fn target_branch_exists(meta: &TableMetadata, target: &SnapshotCommitTarget) -> bool {
     match target {
         SnapshotCommitTarget::StageOnly => meta.current_snapshot_id.is_some(),
-        SnapshotCommitTarget::Branch(branch) if branch == MAIN_BRANCH => {
+        SnapshotCommitTarget::Branch { name, .. } if name == MAIN_BRANCH => {
             meta.current_snapshot_id.is_some()
         }
-        SnapshotCommitTarget::Branch(branch) => meta.refs.contains_key(branch),
+        SnapshotCommitTarget::Branch { name: branch, .. } => meta.refs.contains_key(branch),
     }
 }
 
@@ -271,19 +305,19 @@ pub(crate) fn target_branch_retention(
 }
 
 /// Compute the expected snapshot id on the target ref at planning time.
-/// - For `Branch(b)` where `b` exists in `refs`: `Some(Some(ref.snapshot_id))`.
-/// - For `Branch(b)` where `b != main` does not yet exist: `Some(None)` (assert branch doesn't exist yet).
-/// - For `Branch("main")` or `StageOnly`: `Some(meta.current_snapshot().map(Snapshot::snapshot_id))`.
+/// - For `Branch { name, .. }` where `name` exists in `refs`: `Some(ref.snapshot_id)`.
+/// - For `Branch { name, .. }` where `name != main` does not yet exist: `None` (assert branch doesn't exist yet).
+/// - For `Branch { name: "main", .. }` or `StageOnly`: `meta.current_snapshot().map(Snapshot::snapshot_id)`.
 pub(crate) fn planned_expected_snapshot_id(
     meta: &TableMetadata,
     target: &SnapshotCommitTarget,
 ) -> Option<i64> {
     match target {
         SnapshotCommitTarget::StageOnly => meta.current_snapshot().map(Snapshot::snapshot_id),
-        SnapshotCommitTarget::Branch(branch) if branch == MAIN_BRANCH => {
+        SnapshotCommitTarget::Branch { name, .. } if name == MAIN_BRANCH => {
             meta.current_snapshot().map(Snapshot::snapshot_id)
         }
-        SnapshotCommitTarget::Branch(branch) => {
+        SnapshotCommitTarget::Branch { name: branch, .. } => {
             meta.refs.get(branch).map(|entry| entry.snapshot_id)
         }
     }
@@ -296,7 +330,7 @@ pub(crate) fn expected_snapshot_requirement(
 ) -> Option<TableRequirement> {
     expected_snapshot_id.map(|snapshot_id| {
         let ref_name = match commit_target {
-            SnapshotCommitTarget::Branch(branch) => branch.clone(),
+            SnapshotCommitTarget::Branch { name, .. } => name.clone(),
             SnapshotCommitTarget::StageOnly => MAIN_BRANCH.to_string(),
         };
         TableRequirement::RefSnapshotIdMatch {
@@ -424,7 +458,7 @@ mod tests {
         assert_eq!(
             resolved,
             ResolvedWriteTarget {
-                commit_target: SnapshotCommitTarget::Branch(MAIN_BRANCH.to_string()),
+                commit_target: SnapshotCommitTarget::default(),
                 wap_id: None,
             }
         );
@@ -447,11 +481,24 @@ mod tests {
         let meta = sample_metadata(true);
 
         // Explicit existing branch takes priority over spark.wap.branch.
-        let resolved = resolve_write_target(&ctx, Some(&meta), &[], Some("audit"))
-            .expect("explicit branch");
+        let resolved =
+            resolve_write_target(&ctx, Some(&meta), &[], Some("audit")).expect("explicit branch");
         assert_eq!(
             resolved.commit_target,
-            SnapshotCommitTarget::Branch("audit".to_string())
+            SnapshotCommitTarget::Branch {
+                name: "audit".to_string(),
+                create_if_missing: false,
+            }
+        );
+
+        // If an explicit branch is dropped before commit, target_snapshot rejects it
+        // instead of silently recreating it from main.
+        let mut dropped_meta = meta.clone();
+        dropped_meta.refs.remove("audit");
+        let err = target_snapshot(&dropped_meta, &resolved.commit_target).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Cannot use branch (does not exist): audit")
         );
 
         // Non-existent explicit branch fails.
@@ -474,7 +521,10 @@ mod tests {
             resolve_write_target(&ctx, Some(&meta), &[], None).expect("auto-create wap branch");
         assert_eq!(
             resolved.commit_target,
-            SnapshotCommitTarget::Branch("new_wap".to_string())
+            SnapshotCommitTarget::Branch {
+                name: "new_wap".to_string(),
+                create_if_missing: true,
+            }
         );
 
         let tag_ctx = session_with(&[(SPARK_WAP_BRANCH, "v1")]);

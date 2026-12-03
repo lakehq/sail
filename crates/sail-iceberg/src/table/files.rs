@@ -178,9 +178,13 @@ pub(crate) async fn collect_live_files<T: Send>(
     concurrency: usize,
     select: impl Fn(DataFile) -> Result<Option<T>> + Sync,
 ) -> Result<Vec<T>> {
-    collect_live_entries_with_scope(store, metadata, SnapshotScope::Current, concurrency, |entry| {
-        select(entry.data_file)
-    })
+    collect_live_entries_with_scope(
+        store,
+        metadata,
+        SnapshotScope::Current,
+        concurrency,
+        |entry| select(entry.data_file),
+    )
     .await
 }
 

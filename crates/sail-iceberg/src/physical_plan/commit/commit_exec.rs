@@ -2046,7 +2046,7 @@ mod tests {
                     Some(metadata.current_snapshot_id),
                     &SnapshotCommitTarget::default(),
                 )
-                    .expect("DELETE must capture its read snapshot")
+                .expect("DELETE must capture its read snapshot")
             };
             delete_barrier.wait();
             delete_barrier.wait();
@@ -2071,7 +2071,7 @@ mod tests {
     fn empty_read_snapshot_requirement_preserves_none() {
         let requirement =
             expected_snapshot_requirement(Some(None), &SnapshotCommitTarget::default())
-            .expect("planned empty snapshot must produce a requirement");
+                .expect("planned empty snapshot must produce a requirement");
         assert!(
             IcebergCommitExec::validate_requirements(
                 Some(&table_metadata_at_snapshot(None)),

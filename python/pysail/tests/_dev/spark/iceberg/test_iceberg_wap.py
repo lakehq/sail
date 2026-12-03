@@ -152,10 +152,7 @@ def test_branch_write_preserves_branch_retention(spark, tmp_path):
     try:
         spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
         spark.sql(f"INSERT INTO {table} VALUES (1)")
-        spark.sql(
-            f"ALTER TABLE {table} CREATE BRANCH audit "
-            "RETAIN 7 DAYS WITH SNAPSHOT RETENTION 3 SNAPSHOTS 2 HOURS"
-        )
+        spark.sql(f"ALTER TABLE {table} CREATE BRANCH audit RETAIN 7 DAYS WITH SNAPSHOT RETENTION 3 SNAPSHOTS 2 HOURS")
         before_ref = _find_latest_metadata(tmp_path)["refs"]["audit"]
         spark.sql(f"INSERT INTO {table}.branch_audit VALUES (2)")
         after_ref = _find_latest_metadata(tmp_path)["refs"]["audit"]
@@ -191,7 +188,7 @@ def test_branch_and_tag_selector_reads_and_errors(spark, tmp_path):
         spark.sql(f"CREATE TABLE {table} (id BIGINT, v STRING) USING iceberg LOCATION '{tmp_path.as_uri()}'")
         spark.sql(f"INSERT INTO {table} VALUES (1, 'one')")
         snap1 = _find_latest_metadata(tmp_path)["current-snapshot-id"]
-        ts1 = _find_latest_metadata(tmp_path)["snapshots"][-1]["timestamp-ms"]
+        ts1 = _find_latest_metadata(tmp_path)["snapshot-log"][-1]["timestamp-ms"]
         spark.sql(f"ALTER TABLE {table} CREATE TAG t1")
         spark.sql(f"ALTER TABLE {table} CREATE BRANCH b1")
 
@@ -398,7 +395,7 @@ def test_delete_on_branch_and_wap_branch(spark, tmp_path, mode):
         assert _rows(spark, f"SELECT id, dep FROM {table}") == [(1, "hr"), (2, "hr"), (3, "eng"), (4, "eng")]
 
         # 4. Non-existing branch and tag errors
-        with pytest.raises(Exception, match="Unknown Iceberg ref: nope|Cannot use branch \\(does not exist\\): nope"):
+        with pytest.raises(Exception, match=r"Unknown Iceberg ref: nope|Cannot use branch \(does not exist\): nope"):
             spark.sql(f"DELETE FROM {table}.branch_nope WHERE id = 1")
         with pytest.raises(Exception, match="Cannot write to table with time travel"):
             spark.sql(f"DELETE FROM {table}.tag_snap_tag WHERE id = 1")
@@ -445,7 +442,7 @@ def test_update_on_branch_and_wap_branch(spark, tmp_path, mode):
         assert _rows(spark, f"SELECT id, v FROM {table}") == [(1, "a"), (2, "b"), (3, "c")]
 
         # 3. Non-existing branch and tag errors
-        with pytest.raises(Exception, match="Unknown Iceberg ref: nope|Cannot use branch \\(does not exist\\): nope"):
+        with pytest.raises(Exception, match=r"Unknown Iceberg ref: nope|Cannot use branch \(does not exist\): nope"):
             spark.sql(f"UPDATE {table}.branch_nope SET v = 'x' WHERE id = 1")
         with pytest.raises(Exception, match="Cannot write to table with time travel"):
             spark.sql(f"UPDATE {table}.tag_snap_tag SET v = 'x' WHERE id = 1")
@@ -523,7 +520,7 @@ def test_merge_on_branch_and_wap_branch(spark, tmp_path, mode):
         assert _rows(spark, f"SELECT id, v FROM {table}") == [(1, "a"), (2, "b")]
 
         # 3. Non-existing branch and tag errors
-        with pytest.raises(Exception, match="Unknown Iceberg ref: nope|Cannot use branch \\(does not exist\\): nope"):
+        with pytest.raises(Exception, match=r"Unknown Iceberg ref: nope|Cannot use branch \(does not exist\): nope"):
             spark.sql(
                 f"MERGE INTO {table}.branch_nope AS t USING (SELECT 1L AS id) AS s ON t.id = s.id "
                 "WHEN MATCHED THEN DELETE"
@@ -695,7 +692,71 @@ def test_wap_id_duplicate_rejected_on_publish(spark, tmp_path):
             spark.sql(f"INSERT INTO {table} VALUES (2)")
             spark.sql(f"INSERT INTO {table} VALUES (3)")
 
-        with pytest.raises(Exception, match="non-unique WAP ID|multiple snapshots"):
+        with pytest.raises(Exception, match=r"non-unique WAP ID|multiple snapshots"):
             spark.sql(f"CALL system.publish_changes('{table}', 'dup-1')").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_timestamp_lookup_does_not_expose_unpublished_snapshots(spark, tmp_path):
+    table = "wap_ts_unpublished"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id BIGINT) USING iceberg "
+            f"LOCATION '{tmp_path.as_uri()}' TBLPROPERTIES ('write.wap.enabled'='true')"
+        )
+        with _wap_conf(spark, wap_id="staged-only"):
+            spark.sql(f"INSERT INTO {table} VALUES (1)")
+        meta = _find_latest_metadata(tmp_path)
+        staged_ts = meta["snapshots"][0]["timestamp-ms"]
+
+        with pytest.raises(Exception, match="No Iceberg snapshot exists at or before timestamp"):
+            spark.sql(f"SELECT * FROM {table}.at_timestamp_{staged_ts + 1000}").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_replacement_rejects_explicit_branch_and_wap_id_option_rejected(spark, tmp_path):
+    table = "wap_replace_branch"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id BIGINT) USING iceberg "
+            f"LOCATION '{tmp_path.as_uri()}' TBLPROPERTIES ('write.wap.enabled'='true')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        spark.sql(f"ALTER TABLE {table} CREATE BRANCH audit")
+
+        df = spark.createDataFrame([(2,)], ["id"])
+        with pytest.raises(Exception, match="Cannot replace a table with an explicit branch target"):
+            df.writeTo(table).option("branch", "audit").replace()
+        assert _rows(spark, f"SELECT id FROM {table}") == [(1,)]
+
+        with pytest.raises(Exception, match="wap-id"):
+            df.writeTo(table).option("wap-id", "audit").append()
+        assert _rows(spark, f"SELECT id FROM {table}") == [(1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_v3_mor_update_and_delete_on_diverged_branch_with_qualified_assignment(spark, tmp_path):
+    table = "wap_v3_mor_branch"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id BIGINT, v STRING) USING iceberg "
+            f"LOCATION '{tmp_path.as_uri()}' "
+            "TBLPROPERTIES ('format-version'='3', 'write.update.mode'='merge-on-read', 'write.delete.mode'='merge-on-read')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
+        spark.sql(f"ALTER TABLE {table} CREATE BRANCH audit")
+        # Diverge branch from main
+        spark.sql(f"INSERT INTO {table} VALUES (3, 'c')")
+        spark.sql(f"INSERT INTO {table}.branch_audit VALUES (4, 'd')")
+
+        # Qualified column assignment using the branch selector name
+        spark.sql(f"UPDATE {table}.branch_audit SET branch_audit.v = 'a_v3' WHERE id = 1")
+        spark.sql(f"DELETE FROM {table}.branch_audit WHERE id = 2")
+
+        assert _rows(spark, f"SELECT id, v FROM {table}") == [(1, "a"), (2, "b"), (3, "c")]
+        assert _rows(spark, f"SELECT id, v FROM {table}.branch_audit") == [(1, "a_v3"), (4, "d")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -116,6 +116,9 @@ async fn plan_iceberg_merge_on_read(
         node.expected_snapshot_id(),
         &mut write_context.requirements,
     );
+    if let Some(base_table) = write_context.base_table.as_mut() {
+        base_table.current_snapshot_id = node.expected_snapshot_id().flatten();
+    }
     write_context.operation =
         crate::operation_metrics::IcebergOperation::from_row_level(node.command());
     let writer: Arc<dyn ExecutionPlan> = Arc::new(IcebergWriterExec::new_merge(
@@ -209,6 +212,9 @@ async fn plan_iceberg_copy_on_write(
         node.expected_snapshot_id(),
         &mut write_context.requirements,
     );
+    if let Some(base_table) = write_context.base_table.as_mut() {
+        base_table.current_snapshot_id = node.expected_snapshot_id().flatten();
+    }
     write_context.operation =
         crate::operation_metrics::IcebergOperation::from_row_level(node.command());
     let writer = Arc::new(IcebergWriterExec::new_copy_on_write(
@@ -302,6 +308,9 @@ async fn plan_metadata_delete(
         node.expected_snapshot_id(),
         &mut write_context.requirements,
     );
+    if let Some(base_table) = write_context.base_table.as_mut() {
+        base_table.current_snapshot_id = node.expected_snapshot_id().flatten();
+    }
     let batch = encode_commit_meta(CommitMeta {
         table_uri: table_url.to_string(),
         removed_data_file_paths: paths,
@@ -377,7 +386,7 @@ fn apply_row_level_expected_snapshot_requirements(
     node_expected_snapshot_id: Option<Option<i64>>,
     requirements: &mut Vec<crate::spec::TableRequirement>,
 ) -> Option<Option<i64>> {
-    if let crate::wap::SnapshotCommitTarget::Branch(branch) = commit_target
+    if let crate::wap::SnapshotCommitTarget::Branch { name: branch, .. } = commit_target
         && branch != crate::spec::snapshots::MAIN_BRANCH
         && !table_meta.refs.contains_key(branch)
     {

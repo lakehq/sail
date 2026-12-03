@@ -99,10 +99,7 @@ def test_branch_writes_and_wap_via_rest_catalog(spark, reference_catalog):
     table = f"{namespace}.t"
     spark.sql(f"CREATE NAMESPACE {namespace}")
     try:
-        spark.sql(
-            f"CREATE TABLE {table} (id INT, v INT) USING iceberg "
-            "TBLPROPERTIES ('write.wap.enabled'='true')"
-        )
+        spark.sql(f"CREATE TABLE {table} (id INT, v INT) USING iceberg TBLPROPERTIES ('write.wap.enabled'='true')")
         spark.sql(f"INSERT INTO {table} VALUES (1, 10), (2, 20), (3, 30)")
         spark.sql(f"ALTER TABLE {table} CREATE BRANCH audit")
 
@@ -156,9 +153,12 @@ def test_branch_writes_and_wap_via_rest_catalog(spark, reference_catalog):
             (3, 30),
         ]
         audit_snap = ref_table.refs()["audit"].snapshot_id
-        assert sorted(
-            (r["id"], r["v"]) for r in ref_table.scan(snapshot_id=audit_snap).to_arrow().to_pylist()
-        ) == [(2, 25), (3, 35), (4, 40), (5, 50)]
+        assert sorted((r["id"], r["v"]) for r in ref_table.scan(snapshot_id=audit_snap).to_arrow().to_pylist()) == [
+            (2, 25),
+            (3, 35),
+            (4, 40),
+            (5, 50),
+        ]
 
         # Fast-forward publishes audit to main
         spark.sql(f"CALL system.fast_forward('{table}', 'main', 'audit')").collect()

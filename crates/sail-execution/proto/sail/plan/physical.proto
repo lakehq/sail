@@ -1310,6 +1310,8 @@ message IcebergCommitExecNode {
   optional string target_branch = 12;
   // Stage the snapshot only without advancing any branch ref (spark.wap.id).
   bool stage_only = 13;
+  // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
+  bool create_branch_if_missing = 14;
 }
 
 message IcebergRewriteDataFilesOutput {
