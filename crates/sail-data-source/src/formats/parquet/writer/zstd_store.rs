@@ -1168,6 +1168,7 @@ mod tests {
     use crate::formats::parquet::writer::encoder::logical_size;
     use crate::formats::parquet::writer::resources::EncodeLimits;
     use crate::formats::parquet::writer::tests::default_file_writer;
+    use crate::listing::writer::FormatFileWriter;
 
     fn native_arrow_writer_bytes(
         schema: &SchemaRef,

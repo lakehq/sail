@@ -11,8 +11,8 @@ from pysail.testing.spark.utils.common import is_jvm_spark
 
 _DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
 _FORMATS = ["parquet", "csv", "json"]
-# CSV/JSON move off DataSinkExec (`Path::join`) in sibling workstream I4a; flip to `_FORMATS` on merge.
-_ESCAPED_FORMATS = _FORMATS if is_jvm_spark() else ["parquet"]
+_ALL_LISTING_FORMATS = ["parquet", "csv", "json", "text", "arrow", "avro"]
+_ESCAPED_FORMATS = _FORMATS
 _SPACE = "%20" if os.name == "nt" else " "
 
 
@@ -265,3 +265,59 @@ def test_partition_pruning_non_canonical_directories(spark, tmp_path):
         df = reader.parquet(str(col_table))
         matched = df.where(df["`a=b`"] == "x/y").collect()
         assert [(r.id, r["a=b"]) for r in matched] == [(1, "x/y")], with_base_path
+
+
+@pytest.mark.parametrize("file_format", _ALL_LISTING_FORMATS)
+def test_partition_escaping_across_all_listing_formats(spark, tmp_path, file_format):
+    if file_format in ("arrow", "avro") and is_jvm_spark():
+        pytest.skip(f"{file_format} format is Sail-specific in default test env")
+
+    path = tmp_path / f"escaped_all_{file_format}"
+    rows = [
+        ("r0", "a 5"),
+        ("r1", "a:b"),
+        ("r2", "a=b"),
+        ("r3", "a/b"),
+        ("r4", "é"),
+        ("r5", ""),
+        ("r6", None),
+    ]
+    writer = (
+        spark.createDataFrame(rows, schema="value STRING, `a=b:k` STRING")
+        .write.partitionBy("a=b:k")
+        .format(file_format)
+    )
+    if file_format == "csv":
+        writer = writer.option("header", "true")
+    writer.save(str(path))
+    assert partition_directories(path) == {
+        f"a%3Db%3Ak=a{_SPACE}5",
+        "a%3Db%3Ak=a%3Ab",
+        "a%3Db%3Ak=a%3Db",
+        "a%3Db%3Ak=a%2Fb",
+        "a%3Db%3Ak=é",
+        f"a%3Db%3Ak={_DEFAULT_PARTITION}",
+    }
+
+    reader = spark.read.format(file_format)
+    if file_format == "csv":
+        reader = reader.option("header", "true")
+    df = reader.load(str(path))
+    assert df.columns == ["value", "a=b:k"]
+    for expected_val, probe in [("r0", "a 5"), ("r1", "a:b"), ("r2", "a=b"), ("r3", "a/b"), ("r4", "é")]:
+        matched = df.where(df["`a=b:k`"] == probe).collect()
+        assert [(r.value, r["a=b:k"]) for r in matched] == [(expected_val, probe)]
+    assert sorted(r.value for r in df.where(df["`a=b:k`"].isNull()).collect()) == ["r5", "r6"]
+
+    ts_path = tmp_path / f"escaped_ts_{file_format}"
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "Asia/Shanghai")
+        ts_df = spark.sql("SELECT 'v1' AS value, TIMESTAMP '1970-01-01 08:00:01.5' AS k")
+        ts_writer = ts_df.write.partitionBy("k").format(file_format)
+        if file_format == "csv":
+            ts_writer = ts_writer.option("header", "true")
+        ts_writer.save(str(ts_path))
+        assert partition_directories(ts_path) == {f"k=1970-01-01{_SPACE}08%3A00%3A01.5"}
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

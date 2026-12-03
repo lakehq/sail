@@ -138,6 +138,10 @@ pub(crate) enum Publish {
         /// The identifiers of the parts in the order of the parts.
         parts: Vec<String>,
     },
+    /// The file is 0 bytes and is published directly via an empty atomic `PUT` at commit time,
+    /// avoiding 0-byte multipart parts (forbidden by Azure Blob Storage) and 0-part completions
+    /// (forbidden by AWS S3).
+    Empty,
 }
 
 /// A file that a writer task has uploaded and that no reader can see yet.
@@ -223,7 +227,6 @@ impl Publisher {
                     writer: Box::new(writer),
                     id,
                     part_size,
-                    size: 0,
                 }
             }
             Self::Multipart { multipart, .. } => {
@@ -242,7 +245,11 @@ impl Publisher {
                 }
             }
         };
-        StagedUpload { inner, buffered }
+        StagedUpload {
+            inner,
+            buffered,
+            written: 0,
+        }
     }
 
     /// Whether the files have a largest number of parts, which is the case
@@ -257,6 +264,7 @@ impl Publisher {
             (self, &file.publish),
             (Self::Rename { .. }, Publish::Rename(_))
                 | (Self::Multipart { .. }, Publish::Multipart { .. })
+                | (_, Publish::Empty)
         )
     }
 
@@ -299,6 +307,11 @@ impl Publisher {
                     .await
                     .map(|_| ())
             }
+            (_, Publish::Empty) => self
+                .store()
+                .put(&file.location, PutPayload::new())
+                .await
+                .map(|_| ()),
             (Self::Rename { .. }, Publish::Multipart { .. })
             | (Self::Multipart { .. }, Publish::Rename(_)) => {
                 return internal_err!(
@@ -334,6 +347,7 @@ impl Publisher {
                     result => result,
                 }
             }
+            (_, Publish::Empty) => Ok(()),
             (Self::Rename { .. }, Publish::Multipart { upload_id, .. }) => {
                 // The upload cannot be aborted without the multipart upload
                 // interface of the object store, so it stays open.
@@ -415,6 +429,8 @@ pub(crate) struct StagedUpload {
     inner: UploadState,
     /// The size in bytes of the data that was added and that is not stored.
     buffered: Arc<AtomicUsize>,
+    /// Total bytes written to this upload so far.
+    written: u64,
 }
 
 enum UploadState {
@@ -422,8 +438,6 @@ enum UploadState {
         writer: Box<BufWriter>,
         id: Uuid,
         part_size: usize,
-        /// The size in bytes of the data that was added.
-        size: usize,
     },
     Multipart {
         writer: Box<WriteMultipart>,
@@ -445,10 +459,15 @@ impl StagedUpload {
                 writer: Box::new(writer),
                 id: Uuid::nil(),
                 part_size,
-                size: 0,
             },
             buffered: Arc::new(AtomicUsize::new(0)),
+            written: 0,
         }
+    }
+
+    /// Total bytes written to this upload so far.
+    pub(crate) fn written(&self) -> u64 {
+        self.written
     }
 
     /// The size in bytes of the data that was added and that the object store
@@ -467,17 +486,20 @@ impl StagedUpload {
 
     /// Adds data to the file. This waits when too many parts are being uploaded.
     pub(crate) async fn put(&mut self, data: Bytes) -> Result<()> {
+        let len = data.len();
         match &mut self.inner {
             UploadState::Rename {
-                writer,
-                part_size,
-                size,
-                ..
+                writer, part_size, ..
             } => {
-                *size += data.len();
+                if len == 0 {
+                    return Ok(());
+                }
                 writer.put(data).await?;
-                self.buffered
-                    .store(*size % (*part_size).max(1), Ordering::Relaxed);
+                self.written += len as u64;
+                self.buffered.store(
+                    (self.written % (*part_size).max(1) as u64) as usize,
+                    Ordering::Relaxed,
+                );
                 Ok(())
             }
             UploadState::Multipart {
@@ -485,9 +507,13 @@ impl StagedUpload {
                 max_concurrency,
                 ..
             } => {
+                if len == 0 {
+                    return Ok(());
+                }
                 writer.wait_for_capacity(*max_concurrency).await?;
-                self.buffered.fetch_add(data.len(), Ordering::Relaxed);
+                self.buffered.fetch_add(len, Ordering::Relaxed);
                 writer.put(data);
+                self.written += len as u64;
                 Ok(())
             }
             UploadState::Finished(_) | UploadState::Failed => {
@@ -507,8 +533,12 @@ impl StagedUpload {
                 Publish::Rename(id)
             }
             UploadState::Multipart { writer, parts, .. } => {
-                writer.finish().await?;
-                parts.publish()?
+                if self.written == 0 {
+                    Publish::Empty
+                } else {
+                    writer.finish().await?;
+                    parts.publish()?
+                }
             }
             UploadState::Finished(publish) => publish,
             UploadState::Failed => return internal_err!("the file upload has failed"),
@@ -895,10 +925,67 @@ mod tests {
             };
             assert_eq!(store.requests(), expected);
 
-            // A file without data cannot be a multipart upload.
-            let mut upload = self::upload(&store, mode, 4);
-            assert_eq!(upload.finish().await.is_ok(), mode == Mode::Rename);
+            // A 0-byte file can be staged and published in both modes without issuing
+            // 0-byte multipart parts (forbidden on Azure) or 0-part completions (forbidden on S3).
+            let empty_store = FaultStore::new();
+            let publisher = empty_store.publisher(mode);
+            let mut empty_upload = self::upload(&empty_store, mode, 4);
+            assert_eq!(empty_upload.written(), 0);
+            let empty_publish = empty_upload.finish().await?;
+            match mode {
+                Mode::Rename => {
+                    assert!(matches!(empty_publish, Publish::Rename(_)));
+                    assert_eq!(empty_store.requests(), vec!["PUT table/_staged-* 0"]);
+                }
+                Mode::Multipart => {
+                    assert_eq!(empty_publish, Publish::Empty);
+                    assert_eq!(empty_store.requests(), Vec::<String>::new());
+                }
+            }
+            let empty_file = staged_file(empty_publish, 0);
+            assert!(publisher.accepts(&empty_file));
+            publisher
+                .publish(&Path::from("table"), &WRITE_ID, &empty_file)
+                .await?;
+            let meta = empty_store.inner().head(&empty_file.location).await?;
+            assert_eq!(meta.size, 0);
+            // Retry idempotency: re-publishing an already-published 0-byte file succeeds.
+            publisher
+                .publish(&Path::from("table"), &WRITE_ID, &empty_file)
+                .await?;
+            assert_eq!(empty_store.open_uploads(), Vec::<String>::new());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_zero_byte_multipart_uses_empty_publish_and_aborts_with_zero_requests()
+    -> Result<()> {
+        let store = FaultStore::new();
+        let publisher = store.publisher(Mode::Multipart);
+        let mut upload = upload(&store, Mode::Multipart, 4);
+        let publish = upload.finish().await?;
+        assert_eq!(publish, Publish::Empty);
+        let file = staged_file(publish, 0);
+        // Aborting Publish::Empty sends zero requests and leaves zero objects/uploads.
+        publisher
+            .abort(&Path::from("table"), &WRITE_ID, &file)
+            .await;
+        assert_eq!(store.requests(), Vec::<String>::new());
+        assert_eq!(store.open_uploads(), Vec::<String>::new());
+        store.wait_for(&[]).await?;
+
+        // Publish failure on PUT propagates cleanly and leaves zero open uploads.
+        store.fail("PUT", 0);
+        assert!(
+            publisher
+                .publish(&Path::from("table"), &WRITE_ID, &file)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.count("CREATE"), 0);
+        assert_eq!(store.count("PART"), 0);
+        assert_eq!(store.open_uploads(), Vec::<String>::new());
         Ok(())
     }
 

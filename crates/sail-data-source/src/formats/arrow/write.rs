@@ -4,27 +4,31 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::datasource::file_format::arrow::ArrowFormat;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::Result;
-use datafusion_datasource::file_format::FileFormat;
 
 use crate::listing::source::{ListingSinkInput, WriteFormat};
+use crate::listing::writer::exec::FileWriteSink;
+use crate::listing::writer::{CommonWriteSettings, plan_listing_write};
 
-#[derive(Debug, Default, Clone)]
-pub struct ArrowWriteFormat;
+#[derive(Debug, Clone)]
+pub struct ArrowWriteFormat {
+    pub(super) settings: CommonWriteSettings,
+}
 
 #[async_trait]
 impl WriteFormat for ArrowWriteFormat {
     async fn sink(
         &self,
         ctx: &dyn Session,
-        mut input: ListingSinkInput,
+        input: ListingSinkInput,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let format = ArrowFormat::default();
-        input.sink.file_extension = format.get_ext();
-        format
-            .create_writer_physical_plan(input.input, ctx, input.sink, input.sort_order)
-            .await
+        plan_listing_write(
+            ctx,
+            input,
+            FileWriteSink::Arrow,
+            ".arrow".to_string(),
+            self.settings,
+        )
     }
 }

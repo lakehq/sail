@@ -8,6 +8,7 @@ use datafusion_datasource::file_compression_type::FileCompressionType;
 use sail_common_datafusion::datasource::OptionLayer;
 
 use crate::error::{DataSourceError, DataSourceResult};
+use crate::listing::writer::CommonWriteSettings;
 use crate::options::r#gen::{
     CsvReadOptions, CsvReadPartialOptions, CsvWriteOptions, CsvWritePartialOptions,
 };
@@ -46,6 +47,9 @@ impl BuildPartialOptions<CsvWritePartialOptions> for CsvOptions {
             null_value: self.null_value,
             escape_quotes: self.double_quote,
             compression: Some(self.compression.to_string()),
+            max_open_files_per_task: None,
+            write_success_file: None,
+            max_records_per_file: None,
         })
     }
 }
@@ -163,6 +167,9 @@ impl CsvWriteOptions {
             null_value,
             escape_quotes,
             compression,
+            max_open_files_per_task: _,
+            write_success_file: _,
+            max_records_per_file: _,
         } = self;
         let delimiter =
             char_to_u8(delimiter, "delimiter").map_err(|e| DataSourceError::InvalidOption {
@@ -229,6 +236,13 @@ impl ResolveOptions for CsvWriteOptions {
     fn resolve(ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         let mut partial = CsvWritePartialOptions::initialize();
         partial.merge(ctx.default_table_options().csv.build_partial_options()?);
+        let common = CommonWriteSettings::from_session(ctx)?;
+        partial.merge(CsvWritePartialOptions {
+            max_open_files_per_task: Some(common.max_open_files_per_task),
+            write_success_file: Some(common.write_success_file),
+            max_records_per_file: Some(common.max_records_per_file),
+            ..Default::default()
+        });
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }

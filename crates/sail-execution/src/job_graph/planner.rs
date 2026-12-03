@@ -37,7 +37,6 @@ use sail_catalog_system::physical_plan::SystemTableExec;
 use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::commit::FileWriteCommitExec;
-use sail_data_source::listing::delete::FileDeleteExec;
 use sail_delta_lake::physical_plan::DeltaCommitExec;
 use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
@@ -1343,7 +1342,6 @@ fn is_driver_stage_node(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<SystemTableExec>()
         || plan.is::<CatalogCommandExec>()
         || is_coordinator_lake_procedure(plan)
-        || plan.is::<FileDeleteExec>()
         || plan.is::<DeltaCommitExec>()
         || plan.is::<IcebergCommitExec>()
         || plan.is::<RemoteCheckpointCommitExec>()
@@ -1754,8 +1752,8 @@ mod tests {
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
     use sail_catalog::command::CatalogCommand;
     use sail_celeborn::common::PartitionSplitMode;
-    use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
     use sail_data_source::listing::commit::FileWriteCommitExec;
+    use sail_data_source::listing::writer::exec::FileWriteExec;
     use sail_physical_plan::barrier::BarrierExec;
     use sail_physical_plan::catalog_command::CatalogCommandExec;
     use sail_physical_plan::coalesce::CoalesceExec;
@@ -3674,7 +3672,7 @@ mod tests {
         let write_id = uuid::Uuid::from_u128(1);
         let input = Arc::new(EmptyExec::new(schema()).with_partitions(partitions));
         let mut plan: Arc<dyn ExecutionPlan> = Arc::new(
-            ParquetWriteExec::try_new(
+            FileWriteExec::try_new(
                 input,
                 ObjectStoreUrl::parse("memory://").unwrap(),
                 object_store::path::Path::from("table"),
@@ -3715,13 +3713,13 @@ mod tests {
             assert_eq!(stages.len(), 1);
             stages[0]
         };
-        let writer = find(|plan| plan.is::<ParquetWriteExec>());
+        let writer = find(|plan| plan.is::<FileWriteExec>());
         let commit = find(|plan| plan.is::<FileWriteCommitExec>());
         assert_ne!(writer, commit);
 
         let stage = &graph.stages()[writer];
         assert_eq!(stage.placement, TaskPlacement::Worker);
-        assert!(stage.plan.is::<ParquetWriteExec>());
+        assert!(stage.plan.is::<FileWriteExec>());
         assert_eq!(
             stage.plan.output_partitioning().partition_count(),
             partitions

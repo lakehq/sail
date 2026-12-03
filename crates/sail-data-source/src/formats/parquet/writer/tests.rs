@@ -76,9 +76,7 @@ use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use uuid::Uuid;
 
-use crate::formats::parquet::write::plan_writer_input;
 use crate::formats::parquet::writer::encoder::{logical_size, row_group_fit};
-use crate::formats::parquet::writer::exec::ParquetWriteExec;
 use crate::formats::parquet::writer::file::{MAX_UPLOAD_CONCURRENCY, ParquetFileWriter};
 use crate::formats::parquet::writer::resources::{EncodeLimits, EncodeResources};
 use crate::formats::parquet::writer::schema::file_schema;
@@ -91,6 +89,8 @@ use crate::listing::commit::{
 use crate::listing::helpers::pruned_partition_list;
 use crate::listing::staging::{Publisher, StagedFile, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
+use crate::listing::writer::exec::FileWriteExec as ParquetWriteExec;
+use crate::listing::writer::{FormatFileWriter, plan_writer_input};
 
 const WRITE_ID: Uuid = Uuid::from_u128(0x0f1e2d3c_4b5a_4978_8a9b_acbdcedfe0f1);
 
@@ -4364,7 +4364,7 @@ async fn test_write_plan_writes_planned_schema() -> Result<()> {
 
 #[test]
 fn test_file_size_limit_of_upload() {
-    use crate::formats::parquet::writer::exec::file_size_limit;
+    use crate::listing::writer::exec::file_size_limit;
 
     // An object store that limits the parts of a file: a file has at most
     // nine tenths of the parts that an upload can have, which are 10 MiB each.

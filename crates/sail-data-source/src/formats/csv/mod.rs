@@ -17,6 +17,7 @@ mod projected;
 mod read;
 mod source;
 mod write;
+pub(crate) mod writer;
 
 pub use read::CsvReadFormat;
 pub use source::CsvSource;

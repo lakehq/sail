@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion::catalog::Session;
-use datafusion_common::Result;
+use datafusion_common::{DataFusionError, Result};
 use sail_common_datafusion::datasource::OptionLayer;
 
 use crate::listing::source::{FormatFactory, ListingDataSource};
+use crate::listing::writer::CommonWriteSettings;
 
 // Some of the Avro implementation is adapted from DataFusion's `AvroFormat` and `AvroSource`.
 
 mod read;
 mod source;
 mod write;
+pub(crate) mod writer;
 
 pub use read::AvroReadFormat;
 pub use source::AvroSource;
@@ -33,7 +35,9 @@ impl FormatFactory for AvroFormatFactory {
         Ok(AvroReadFormat::default())
     }
 
-    fn write(_ctx: &dyn Session, _options: Vec<OptionLayer>) -> Result<Self::Write> {
-        Ok(AvroWriteFormat)
+    fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
+        let settings =
+            CommonWriteSettings::resolve_layers(ctx, options).map_err(DataFusionError::from)?;
+        Ok(AvroWriteFormat { settings })
     }
 }

@@ -13,6 +13,7 @@ use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
 mod options;
 mod read;
 mod write;
+pub(crate) mod writer;
 
 pub use read::JsonReadFormat;
 pub use write::JsonWriteFormat;

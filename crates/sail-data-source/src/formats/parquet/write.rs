@@ -4,20 +4,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr_common::sort_expr::LexOrdering;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::parquet_config::DFParquetCompression;
-use datafusion_common::{DataFusionError, Result, internal_datafusion_err, plan_err};
-use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::session::parquet::ParquetWriteConfig;
-use sail_physical_plan::writer_input::WriterInputExec;
+use datafusion_common::{DataFusionError, Result};
 
-use crate::formats::parquet::writer::exec::ParquetWriteExec;
-use crate::listing::commit::FileWriteCommitExec;
 use crate::listing::source::{ListingSinkInput, WriteFormat};
+use crate::listing::writer::exec::FileWriteSink;
+use crate::listing::writer::{CommonWriteSettings, plan_listing_write};
 use crate::options::r#gen::ParquetWriteOptions;
 
 #[derive(Debug, Clone)]
@@ -32,10 +26,11 @@ impl WriteFormat for ParquetWriteFormat {
         ctx: &dyn Session,
         input: ListingSinkInput,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let max_open_files_per_task = self.options.max_open_files_per_task;
-        // A limit on the rows of a file that is not positive means that there is no limit.
-        let max_records_per_file = u64::try_from(self.options.max_records_per_file).unwrap_or(0);
-        let write_success_file = self.options.write_success_file;
+        let settings = CommonWriteSettings {
+            max_open_files_per_task: self.options.max_open_files_per_task,
+            max_records_per_file: self.options.max_records_per_file,
+            write_success_file: self.options.write_success_file,
+        };
         let mut options = self
             .options
             .clone()
@@ -47,95 +42,18 @@ impl WriteFormat for ParquetWriteFormat {
             options.column_specific_options = default_parquet.column_specific_options;
         }
         let file_suffix = file_suffix(&options).to_string();
-        let ListingSinkInput {
+        let write_sorting_columns = input.sort_order.is_some();
+        plan_listing_write(
+            ctx,
             input,
-            sink,
-            sort_order,
-            write_id,
-            overwrite,
-        } = input;
-        let table_path = sink
-            .table_paths
-            .first()
-            .ok_or_else(|| internal_datafusion_err!("missing table path for Parquet write"))?
-            .prefix()
-            .clone();
-        let partition_columns: Vec<_> = sink
-            .table_partition_cols
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        // The ordering of each file is recorded in the file only when
-        // the ordering was requested for the files of the table; implicit query
-        // sorts are analyzed after join selection in `ResolveWriterInputs`.
-        let (explicit_ordering, write_sorting_columns) = match sort_order {
-            Some(sort_order) => (Some(LexOrdering::from(sort_order)), true),
-            None => (None, false),
-        };
-        // The files have the data types of the input of the write.
-        let schema = input.schema();
-        let single_writer_task = ctx.extension::<ParquetWriteConfig>()?.single_writer_task();
-        let writer_input = plan_writer_input(
-            input,
-            &partition_columns,
-            ctx.config().target_partitions(),
-            single_writer_task,
-            explicit_ordering,
-        )?;
-        let ordering = writer_input.file_ordering().cloned();
-        let writer = Arc::new(
-            ParquetWriteExec::try_new(
-                writer_input,
-                sink.object_store_url.clone(),
-                table_path.clone(),
-                write_id,
-                partition_columns,
-                options,
-                file_suffix,
-                ordering,
+            FileWriteSink::Parquet {
+                options: Box::new(options),
                 write_sorting_columns,
-                max_open_files_per_task,
-            )?
-            .try_with_schema(schema)?
-            .with_max_records_per_file(max_records_per_file),
-        );
-        Ok(Arc::new(
-            FileWriteCommitExec::new(writer, sink.object_store_url, table_path, write_id)
-                .with_overwrite(overwrite)
-                .with_success_file(write_success_file),
-        ))
+            },
+            file_suffix,
+            settings,
+        )
     }
-
-    fn writes_table_directory(&self) -> bool {
-        true
-    }
-}
-
-/// Wraps the input of the writer in [`WriterInputExec`] so `ResolveWriterInputs`
-/// decides how the rows are divided among tasks after join selection and filter
-/// pushdown, and right before `EnsureRequirements`.
-pub(super) fn plan_writer_input(
-    input: Arc<dyn ExecutionPlan>,
-    partition_columns: &[String],
-    partitions: usize,
-    single_writer_task: bool,
-    ordering: Option<LexOrdering>,
-) -> Result<Arc<WriterInputExec>> {
-    let schema = input.schema();
-    let keys = partition_columns
-        .iter()
-        .map(|column| match schema.index_of(column) {
-            Ok(index) => Ok(Arc::new(Column::new(column, index)) as Arc<dyn PhysicalExpr>),
-            Err(_) => plan_err!("partition column {column} does not exist in schema {schema}"),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Arc::new(WriterInputExec::unresolved(
-        input,
-        keys,
-        partitions,
-        single_writer_task,
-        ordering,
-    )))
 }
 
 /// Returns the suffix of the file names, which has the compression codec
@@ -160,15 +78,18 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
+    use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
     use datafusion::physical_plan::{ExecutionPlanProperties, Partitioning};
+    use datafusion_common::internal_datafusion_err;
     use sail_physical_plan::key_distribution::KeyDistributionExec;
     use sail_physical_plan::repartition::ExplicitRepartitionExec;
-    use sail_physical_plan::writer_input::WriterInputMode;
+    use sail_physical_plan::writer_input::{WriterInputExec, WriterInputMode};
 
     use super::*;
     use crate::formats::parquet::options::parse_parquet_compression;
+    use crate::listing::writer::plan_writer_input;
 
     #[test]
     fn test_file_suffix() -> Result<()> {

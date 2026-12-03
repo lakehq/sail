@@ -7,7 +7,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
-use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, TableSource};
 use datafusion::physical_expr::{LexRequirement, Partitioning};
@@ -148,12 +147,13 @@ pub struct ListingScanInput {
 /// Configuration for creating a listing-file sink execution plan.
 pub struct ListingSinkInput {
     pub input: Arc<dyn ExecutionPlan>,
-    pub sink: FileSinkConfig,
+    pub object_store_url: ObjectStoreUrl,
+    pub table_path: object_store::path::Path,
+    pub partition_columns: Vec<String>,
     pub sort_order: Option<LexRequirement>,
     /// The identifier of the write, shared by all files that the write produces.
     pub write_id: Uuid,
     /// Whether the write replaces the content of the table directory.
-    /// This is for the formats that replace the content themselves.
     pub overwrite: bool,
 }
 
@@ -165,15 +165,6 @@ pub trait WriteFormat: Debug + Send + Sync + 'static {
         ctx: &dyn Session,
         input: ListingSinkInput,
     ) -> Result<Arc<dyn ExecutionPlan>>;
-
-    /// Whether the plan of the sink writes the table directory itself: naming
-    /// partition directories from the values of the partition columns and
-    /// replacing existing files when the write overwrites. Formats that use
-    /// DataFusion's file sink return `false`, so the planner formats partition
-    /// values as strings beforehand and deletes existing files before the sink runs.
-    fn writes_table_directory(&self) -> bool {
-        false
-    }
 }
 
 #[derive(Debug, Default)]

@@ -8,6 +8,7 @@ use datafusion_datasource::file_compression_type::FileCompressionType;
 use sail_common_datafusion::datasource::OptionLayer;
 
 use crate::error::{DataSourceError, DataSourceResult};
+use crate::listing::writer::CommonWriteSettings;
 use crate::options::r#gen::{
     JsonReadOptions, JsonReadPartialOptions, JsonWriteOptions, JsonWritePartialOptions,
 };
@@ -28,6 +29,9 @@ impl BuildPartialOptions<JsonWritePartialOptions> for JsonOptions {
     fn build_partial_options(self) -> DataSourceResult<JsonWritePartialOptions> {
         Ok(JsonWritePartialOptions {
             compression: Some(self.compression.to_string()),
+            max_open_files_per_task: None,
+            write_success_file: None,
+            max_records_per_file: None,
         })
     }
 }
@@ -57,7 +61,12 @@ impl JsonReadOptions {
 
 impl JsonWriteOptions {
     pub fn into_table_options(self) -> DataSourceResult<JsonOptions> {
-        let JsonWriteOptions { compression } = self;
+        let JsonWriteOptions {
+            compression,
+            max_open_files_per_task: _,
+            write_success_file: _,
+            max_records_per_file: _,
+        } = self;
         let compression = FileCompressionType::from_str(&compression)
             .map_err(|e| DataSourceError::InvalidOption {
                 key: "compression".to_string(),
@@ -87,6 +96,13 @@ impl ResolveOptions for JsonWriteOptions {
     fn resolve(ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         let mut partial = JsonWritePartialOptions::initialize();
         partial.merge(ctx.default_table_options().json.build_partial_options()?);
+        let common = CommonWriteSettings::from_session(ctx)?;
+        partial.merge(JsonWritePartialOptions {
+            max_open_files_per_task: Some(common.max_open_files_per_task),
+            write_success_file: Some(common.write_success_file),
+            max_records_per_file: Some(common.max_records_per_file),
+            ..Default::default()
+        });
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }

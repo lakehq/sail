@@ -8,24 +8,18 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Metadata};
+use datafusion::arrow::datatypes::Metadata;
 use datafusion::catalog::Session;
-use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
 use datafusion::execution::cache::cache_manager::CachedFileMetadata;
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{Expr, LogicalPlan, ScalarUDF, TableScan, UserDefinedLogicalNode};
-use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{
-    Partitioning, PhysicalExpr, ScalarFunctionExpr, create_lex_ordering,
-};
+use datafusion::logical_expr::{Expr, LogicalPlan, TableScan, UserDefinedLogicalNode};
+use datafusion::physical_expr::{Partitioning, create_lex_ordering};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
 use datafusion_common::{DFSchema, Statistics, internal_err, plan_err};
@@ -42,13 +36,10 @@ use sail_common_datafusion::datasource::create_sort_order;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
-use sail_physical_plan::barrier::BarrierExec;
 use uuid::Uuid;
 
-use crate::listing::delete::FileDeleteExec;
 use crate::listing::helpers::{filter_partitioned_file, pruned_partition_list_with_fields};
 use crate::listing::partition::qualified_partition_path;
-use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::table::ListingTableSource;
@@ -253,83 +244,26 @@ async fn plan_file_write(
     } = node.options();
     let table_path = ListingTableUrl::try_new(url.clone(), None)?;
     let object_store_url = table_path.object_store();
-    // We do not need to specify the exact data type for partition columns,
-    // since the type is inferred from the record batch during writing.
-    let table_partition_cols = partition_by
+    let partition_columns = partition_by
         .iter()
-        .map(|field| (field.column.clone(), DataType::Null))
+        .map(|field| field.column.clone())
         .collect::<Vec<_>>();
-    // The file sink of DataFusion takes the values of the partition columns
-    // as the strings that it writes in the names of the partition directories.
-    let writes_table_directory = format.writes_table_directory();
-    let physical_input = if table_partition_cols.is_empty() || writes_table_directory {
-        physical_input
-    } else {
-        let schema = physical_input.schema();
-        let exprs = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-                let column = if table_partition_cols
-                    .iter()
-                    .any(|(name, _)| name == field.name())
-                {
-                    Arc::new(ScalarFunctionExpr::try_new(
-                        Arc::new(ScalarUDF::from(HivePartitionValue::default())),
-                        vec![column],
-                        &schema,
-                        Arc::clone(session.config().options()),
-                    )?)
-                } else {
-                    column
-                };
-                Ok((column, field.name().clone()))
-            })
-            .collect::<datafusion_common::Result<Vec<_>>>()?;
-        Arc::new(ProjectionExec::try_new(exprs, physical_input)?)
-    };
-    let conf = FileSinkConfig {
-        original_url: url.to_string(),
-        object_store_url: object_store_url.clone(),
-        file_group: Default::default(),
-        table_paths: vec![table_path.clone()],
-        output_schema: physical_input.schema(),
-        table_partition_cols,
-        insert_op: InsertOp::Append,
-        keep_partition_by_columns: false,
-        file_extension: String::new(),
-        file_output_mode: FileOutputMode::Automatic,
-    };
     let sort_order = create_sort_order(session, sort_by.clone(), logical_input.schema())?;
     let write_id = Uuid::new_v4();
-    let plan = format
+    format
         .sink(
             session,
             ListingSinkInput {
                 input: physical_input,
-                sink: conf,
+                object_store_url,
+                table_path: table_path.prefix().clone(),
+                partition_columns,
                 sort_order,
                 write_id,
                 overwrite: *overwrite,
             },
         )
-        .await?;
-    let plan: Arc<dyn ExecutionPlan> = if partition_by.is_empty() || writes_table_directory {
-        plan
-    } else {
-        Arc::new(HivePartitionWriteExec::new(plan))
-    };
-    if *overwrite && !writes_table_directory {
-        let delete = Arc::new(FileDeleteExec::new(
-            object_store_url,
-            table_path.prefix().clone(),
-        ));
-        Ok(Arc::new(BarrierExec::new(vec![delete], plan)))
-    } else {
-        Ok(plan)
-    }
+        .await
 }
 
 fn try_create_output_ordering(

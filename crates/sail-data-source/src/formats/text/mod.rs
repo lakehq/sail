@@ -14,7 +14,7 @@ mod read;
 pub mod reader;
 pub mod source;
 mod write;
-pub mod writer;
+pub(crate) mod writer;
 
 pub use read::TextReadFormat;
 pub use write::TextWriteFormat;

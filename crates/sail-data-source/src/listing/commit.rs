@@ -116,6 +116,7 @@ pub(crate) fn file_wire_bytes(file: &StagedFile) -> usize {
         Publish::Multipart { upload_id, parts } => {
             upload_id.len() + parts.iter().map(|p| p.len() + 4).sum::<usize>()
         }
+        Publish::Empty => 0,
     };
     file.location.as_ref().len() + publish_bytes
 }
@@ -183,6 +184,11 @@ pub(crate) fn writer_files_batch(
                     parts.values().append_value(part_id);
                 }
                 parts.append(true);
+            }
+            Publish::Empty => {
+                rename_ids.append_null();
+                upload_ids.append_null();
+                parts.append_null();
             }
         }
     }
@@ -301,6 +307,12 @@ impl WriterOutputs {
                             upload_id: upload_id.value(i).to_string(),
                             parts: (0..arr.len()).map(|j| arr.value(j).to_string()).collect(),
                         })
+                } else if rename_id.is_null(i)
+                    && upload_id.is_null(i)
+                    && parts.is_null(i)
+                    && size.value(i) == 0
+                {
+                    Ok(Publish::Empty)
                 } else {
                     internal_err!("invalid output of a writer task: invalid publish columns")
                 };
@@ -1652,6 +1664,12 @@ mod tests {
                     parts: vec![],
                 },
             },
+            StagedFile {
+                location: Path::from("table/empty.csv"),
+                size: 0,
+                num_rows: 0,
+                publish: Publish::Empty,
+            },
         ];
 
         // Interleaved multi-batch output across 3 partitions (including an empty partition
@@ -1659,7 +1677,7 @@ mod tests {
         let slots: Vec<Option<StagedFile>> = files.iter().cloned().map(Some).collect();
         let p0_b0 = writer_files_batch(&table, 0, 3, 2, false, &slots[..1])?;
         let p1_empty = writer_empty_batch(1, 3, false)?;
-        let p2_only = writer_files_batch(&table, 2, 3, 1, true, &slots[2..3])?;
+        let p2_only = writer_files_batch(&table, 2, 3, 2, true, &slots[2..4])?;
         let p0_b1 = writer_files_batch(&table, 0, 3, 2, false, &slots[1..2])?;
 
         let mut outputs = WriterOutputs::default();
@@ -1670,7 +1688,12 @@ mod tests {
         assert_eq!(outputs.finish()?, (10, true));
         assert_eq!(
             decoded,
-            vec![files[0].clone(), files[2].clone(), files[1].clone()]
+            vec![
+                files[0].clone(),
+                files[2].clone(),
+                files[3].clone(),
+                files[1].clone()
+            ]
         );
 
         // Root table directory (empty `table_path`) round-trips cleanly.

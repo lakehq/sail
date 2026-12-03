@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod commit;
-pub mod delete;
 pub(crate) mod helpers;
 pub mod input_files;
 pub(crate) mod part_file;
@@ -16,6 +15,7 @@ pub mod table;
 pub(crate) mod testing;
 pub mod utils;
 pub mod write;
+pub mod writer;
 
 pub use partition::cast_catalog_partition_value;
 pub use registered::RegisteredTableSource;

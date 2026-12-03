@@ -31,14 +31,12 @@ use object_store::path::Path;
 use sail_common_datafusion::data_type::coalesce_batch_size;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
-use crate::formats::parquet::writer::resources::MIN_DYNAMIC_ROW_GROUP_BYTES;
-use crate::formats::parquet::writer::task::{
-    ClosingFile, DirectoryWriter, FileFactory, try_reserve,
-};
 use crate::listing::partition_write::{
     append_partition_directory, check_partition_column as check_listing_partition_column,
     partition_directory_values_for_field,
 };
+use crate::listing::writer::FormatFileFactory;
+use crate::listing::writer::task::{ClosingFile, DirectoryWriter, OpenFileFactory, try_reserve};
 
 /// The values of the partition columns as they are written in the directory names.
 type PartitionKey = Vec<String>;
@@ -76,7 +74,11 @@ pub(super) struct PartitionRouter {
 }
 
 impl PartitionRouter {
-    pub(super) fn try_new(input_schema: &SchemaRef, partition_columns: &[String]) -> Result<Self> {
+    pub(super) fn try_new(
+        input_schema: &SchemaRef,
+        partition_columns: &[String],
+        format_name: &str,
+    ) -> Result<Self> {
         let column_indices = partition_columns
             .iter()
             .map(|name| {
@@ -89,7 +91,7 @@ impl PartitionRouter {
             .iter()
             .map(|index| {
                 let field = Arc::clone(&input_schema.fields()[*index]);
-                check_partition_column(&field)?;
+                check_partition_column(&field, format_name)?;
                 Ok(field)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -307,8 +309,8 @@ impl PartitionRouter {
 
 /// Checks that the values of the partition column can be written
 /// in the names of the partition directories.
-pub(super) fn check_partition_column(column: &Field) -> Result<()> {
-    check_listing_partition_column(column, "Parquet")
+pub(crate) fn check_partition_column(column: &Field, format_name: &str) -> Result<()> {
+    check_listing_partition_column(column, format_name)
 }
 
 /// Returns whether all rows of a non-empty batch are known to have the values
@@ -553,7 +555,7 @@ impl Overflow {
 ///
 /// When the rows of each directory are next to each other in the input,
 /// the task writes to one directory at a time and nothing is sorted.
-pub(super) struct PartitionedWriter {
+pub(super) struct PartitionedWriter<F: FormatFileFactory> {
     router: PartitionRouter,
     table_path: Path,
     max_open_files: usize,
@@ -563,7 +565,7 @@ pub(super) struct PartitionedWriter {
     ordering: Option<LexOrdering>,
     context: Arc<TaskContext>,
     rows_sorted: Count,
-    open: HashMap<PartitionKey, DirectoryWriter>,
+    open: HashMap<PartitionKey, DirectoryWriter<F>>,
     /// The encoded partition values of the open directory when `clustered` is set.
     clustered_key: Option<OwnedRow>,
     /// The number of files that the task has written for an input in which the rows
@@ -579,7 +581,7 @@ pub(super) struct PartitionedWriter {
     overflow: Option<Overflow>,
 }
 
-impl PartitionedWriter {
+impl<F: FormatFileFactory> PartitionedWriter<F> {
     pub(super) fn new(
         router: PartitionRouter,
         table_path: Path,
@@ -611,9 +613,13 @@ impl PartitionedWriter {
         self.clustered
     }
 
-    pub(super) async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
+    pub(super) async fn write(
+        &mut self,
+        factory: &OpenFileFactory<F>,
+        batch: &RecordBatch,
+    ) -> Result<()> {
         let (parts, data) = {
-            let _timer = factory.elapsed_compute().timer();
+            let _timer = factory.inner.elapsed_compute().timer();
             (
                 self.router.split(batch, !self.clustered)?,
                 self.router.file_columns(batch)?,
@@ -648,7 +654,7 @@ impl PartitionedWriter {
     }
 
     /// Returns the open directory of the partition key, which is opened if it is not open.
-    fn directory(&mut self, key: PartitionKey) -> Result<&mut DirectoryWriter> {
+    fn directory(&mut self, key: PartitionKey) -> Result<&mut DirectoryWriter<F>> {
         match self.open.entry(key) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
@@ -663,7 +669,7 @@ impl PartitionedWriter {
 
     /// Starts to complete the files of the open directories, before the given
     /// number of other directories receive rows.
-    async fn close_open(&mut self, factory: &FileFactory, others: usize) -> Result<()> {
+    async fn close_open(&mut self, factory: &OpenFileFactory<F>, others: usize) -> Result<()> {
         let open = std::mem::take(&mut self.open);
         for mut writer in open.into_values() {
             if self.clustered {
@@ -683,8 +689,8 @@ impl PartitionedWriter {
     /// other directories that receive rows.
     async fn start_close(
         &mut self,
-        writer: &mut DirectoryWriter,
-        factory: &FileFactory,
+        writer: &mut DirectoryWriter<F>,
+        factory: &OpenFileFactory<F>,
         others: usize,
     ) -> Result<()> {
         self.closing.extend(writer.start_close(factory));
@@ -741,7 +747,7 @@ impl PartitionedWriter {
     /// sorted. The reservation follows the memory of the files while these rows are written.
     pub(super) async fn close(
         &mut self,
-        factory: &FileFactory,
+        factory: &OpenFileFactory<F>,
         reservation: &MemoryReservation,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<()> {
@@ -754,11 +760,11 @@ impl PartitionedWriter {
         if matches!(pool.memory_limit(), MemoryLimit::Finite(_)) {
             self.wait_for_closing(0).await?;
             let size = self.memory_size();
-            factory.resources().record_memory(size);
+            factory.inner.record_memory(size);
             reservation.resize(size);
         }
         // The rows of a partition key are next to each other, so one directory is open at a time.
-        let mut current: Option<(u32, DirectoryWriter)> = None;
+        let mut current: Option<(u32, DirectoryWriter<F>)> = None;
         while let Some(batch) = overflow.next().await? {
             let ids = match batch.columns().last() {
                 Some(ids) => as_uint32_array(ids)?.clone(),
@@ -789,14 +795,12 @@ impl PartitionedWriter {
                 writer.write(factory, &data.slice(start, length)).await?;
                 start += length;
             }
-            let size = |writer: &Option<(u32, DirectoryWriter)>, files: &Self| {
+            let size = |writer: &Option<(u32, DirectoryWriter<F>)>, files: &Self| {
                 files.memory_size() + writer.as_ref().map_or(0, |(_, x)| x.memory_size())
             };
             let current_size = size(&current, self);
-            factory.resources().record_memory(current_size);
-            if try_reserve(reservation, pool, current_size)?
-                && !factory.resources().is_over_ceiling()
-            {
+            factory.inner.record_memory(current_size);
+            if try_reserve(reservation, pool, current_size)? && !factory.inner.is_over_ceiling() {
                 continue;
             }
             // As for the rows that are not sorted: the jobs first, then the row groups.
@@ -805,11 +809,11 @@ impl PartitionedWriter {
                 writer.wait_for_jobs().await?;
             }
             let current_size = size(&current, self);
-            factory.resources().record_memory(current_size);
+            factory.inner.record_memory(current_size);
             let flushable = current.as_ref().map_or(0, |(_, x)| x.flushable_size());
             if reservation.try_resize(current_size).is_ok()
-                && (!factory.resources().is_over_ceiling()
-                    || flushable <= MIN_DYNAMIC_ROW_GROUP_BYTES)
+                && (!factory.inner.is_over_ceiling()
+                    || flushable <= factory.inner.min_flushable_bytes())
             {
                 continue;
             }
@@ -817,7 +821,7 @@ impl PartitionedWriter {
                 writer.flush().await?;
             }
             let current_size = size(&current, self);
-            factory.resources().record_memory(current_size);
+            factory.inner.record_memory(current_size);
             reservation.resize(current_size);
         }
         if let Some((_, mut writer)) = current {

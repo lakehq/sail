@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::fmt::Write;
-use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, DurationMicrosecondArray, FixedSizeBinaryArray,
@@ -15,14 +14,6 @@ use datafusion::arrow::datatypes::{
     Float32Type, Float64Type, IntervalUnit, Metadata, RunEndIndexType, TimeUnit,
     validate_decimal_precision_and_scale,
 };
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
-};
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::utils::take_function_args;
 use datafusion_common::{
     Result, exec_err, internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
@@ -37,7 +28,6 @@ use sail_common_datafusion::display::{
 use sail_common_datafusion::formatter::{
     SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
 };
-use sail_common_datafusion::session::time_zone::spark_session_time_zone;
 use sail_common_datafusion::utils::datetime::SparkZone;
 
 /// Returns whether `data_type` has a valid Arrow array layout that will not
@@ -471,144 +461,10 @@ fn format_qualified_interval_array(
     Ok(builder.finish())
 }
 
-/// Formats and escapes partition column values for Hive partition directory names.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct HivePartitionValue {
-    signature: Signature,
-}
-
-impl Default for HivePartitionValue {
-    fn default() -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for HivePartitionValue {
-    fn name(&self) -> &str {
-        "sail_hive_partition_value"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [data_type] = take_function_args(self.name(), arg_types)?;
-        let field = Field::new("", data_type.clone(), true);
-        if !can_partition_on(&field) {
-            return plan_err!("{} does not support the data type {data_type}", self.name());
-        }
-        Ok(DataType::Utf8)
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
-        let [field] = take_function_args(self.name(), args.arg_fields)?;
-        if !can_partition_on(field) {
-            return plan_err!(
-                "{} does not support the data type {} of partition column {}",
-                self.name(),
-                field.data_type(),
-                field.name()
-            );
-        }
-        Ok(Arc::new(Field::new(self.name(), DataType::Utf8, false)))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [arg] = take_function_args(self.name(), &args.args)?;
-        let [field] = take_function_args(self.name(), &args.arg_fields)?;
-        let values = arg.clone().into_array(args.number_rows)?;
-        let session_tz = spark_session_time_zone(&args.config_options);
-        let names = partition_directory_values_for_field(field, &values, session_tz)?;
-        Ok(ColumnarValue::Array(Arc::new(names)))
-    }
-}
-
-/// Lets listing sinks write the Spark Hive null marker as a partition value.
-#[derive(Debug)]
-pub struct HivePartitionWriteExec {
-    input: Arc<dyn ExecutionPlan>,
-}
-
-impl HivePartitionWriteExec {
-    pub fn new(input: Arc<dyn ExecutionPlan>) -> Self {
-        Self { input }
-    }
-
-    pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
-        &self.input
-    }
-}
-
-impl DisplayAs for HivePartitionWriteExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}", self.name())
-    }
-}
-
-impl ExecutionPlan for HivePartitionWriteExec {
-    fn name(&self) -> &'static str {
-        Self::static_name()
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        self.input.properties()
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
-    }
-
-    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        vec![false]
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-    ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let [input] = children.try_into().map_err(|_| {
-            datafusion_common::internal_datafusion_err!("HivePartitionWriteExec expects one child")
-        })?;
-        Ok(Arc::new(Self::new(input)))
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        context: Arc<TaskContext>,
-    ) -> Result<SendableRecordBatchStream> {
-        let mut config = context.session_config().clone();
-        config
-            .options_mut()
-            .execution
-            .listing_table_hive_default_partition_name
-            .clear();
-        let context = Arc::new(TaskContext::new(
-            context.task_id(),
-            context.session_id(),
-            config,
-            context.scalar_functions().clone(),
-            context.higher_order_functions().clone(),
-            context.aggregate_functions().clone(),
-            context.window_functions().clone(),
-            context.runtime_env(),
-        ));
-        self.input.execute(partition, context)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use datafusion::arrow::array::{
         BinaryArray, Date64Array, Float32Array, Int32Array, RunArray, TimestampMicrosecondArray,
     };
