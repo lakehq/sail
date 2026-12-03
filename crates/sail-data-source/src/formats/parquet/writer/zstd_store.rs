@@ -12,7 +12,8 @@
 //! `Compression::UNCOMPRESSED` on the `ArrowWriterOptions` copy of
 //! `WriterProperties`, compresses finished pages in [`ZstdPageStore::put`]
 //! through one `thread_local!` `zstd::zstd_safe::CCtx<'static>` per worker
-//! thread (evicting contexts above `2 MiB` immediately after each call), and
+//! thread (retaining contexts and scratch buffers up to `2 MiB` per thread and
+//! pooling larger ones across active write tasks until those tasks finish), and
 //! splices finalized chunks into [`SerializedRowGroupWriter::append_column`].
 //! Note that C `libzstd` produces bit-identical frames across `CCtx` reuse at
 //! levels `<= 4` (including default level `3`) and `13..=22`, while levels
@@ -22,7 +23,9 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -41,8 +44,10 @@ use datafusion::parquet::file::writer::SerializedRowGroupWriter;
 use zstd::zstd_safe::{self, CCtx, CParameter, ResetDirective};
 
 /// Upper bound on the C-heap size of a cached thread-local `ZSTD_CCtx` or
-/// scratch output buffer. Contexts for ultra levels (`19..=22`) or multi-MiB
-/// pages exceed this bound and are freed immediately after compressing a page.
+/// scratch output buffer. Contexts for high levels (`>= 13` on 1 MiB pages) or
+/// multi-MiB pages exceed this bound and are moved into the write's bounded
+/// [`ZstdContextPool`] while active, then freed when active tasks using them end
+/// (or freed immediately when compressing without a lease).
 const MAX_CACHED_ZSTD_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum nesting depth permitted when skipping unknown or statistics Thrift
@@ -55,6 +60,155 @@ struct CachedZstd {
     scratch: Vec<u8>,
 }
 
+impl CachedZstd {
+    fn is_oversized(&self) -> bool {
+        self.cctx
+            .as_ref()
+            .is_some_and(|cctx| cctx.sizeof() > MAX_CACHED_ZSTD_BYTES)
+            || self.scratch.capacity() > MAX_CACHED_ZSTD_BYTES
+    }
+
+    fn evict_oversized(&mut self) {
+        if self
+            .cctx
+            .as_ref()
+            .is_some_and(|cctx| cctx.sizeof() > MAX_CACHED_ZSTD_BYTES)
+        {
+            self.cctx = None;
+        }
+        if self.scratch.capacity() > MAX_CACHED_ZSTD_BYTES {
+            self.scratch = Vec::new();
+        }
+    }
+}
+
+/// Bounded pool of oversized (`> MAX_CACHED_ZSTD_BYTES`) Zstandard contexts and
+/// scratch buffers shared across active writer tasks.
+///
+/// Contexts are retained only while at least one [`ZstdOversizedLease`] has
+/// produced an oversized context and remains alive, and are drained immediately
+/// once the last such lease drops.
+pub(super) struct ZstdContextPool {
+    max_cached: usize,
+    active_tasks: AtomicUsize,
+    contexts: Mutex<Vec<CachedZstd>>,
+}
+
+impl fmt::Debug for ZstdContextPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cached = self.contexts.lock().map(|c| c.len()).unwrap_or(0);
+        f.debug_struct("ZstdContextPool")
+            .field("max_cached", &self.max_cached)
+            .field("active_tasks", &self.active_tasks.load(Ordering::Relaxed))
+            .field("cached", &cached)
+            .finish()
+    }
+}
+
+impl ZstdContextPool {
+    pub(super) fn new(max_cached: usize) -> Self {
+        Self {
+            max_cached: max_cached.max(1),
+            active_tasks: AtomicUsize::new(0),
+            contexts: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_count(&self) -> usize {
+        self.contexts.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_bytes(&self) -> usize {
+        self.contexts
+            .lock()
+            .map(|c| {
+                c.iter()
+                    .map(|entry| {
+                        entry.cctx.as_ref().map_or(0, CCtx::sizeof) + entry.scratch.capacity()
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Per-writer-task lazy lease on a shared [`ZstdContextPool`].
+///
+/// Normal writes whose contexts and scratch buffers stay within
+/// [`MAX_CACHED_ZSTD_BYTES`] never activate the lease and stay on the lock-free
+/// thread-local cache. Once a task produces an oversized context, its lease
+/// activates so subsequent pages, slabs, columns, and files reuse pooled
+/// contexts without per-page `mmap`/`munmap` churn.
+#[derive(Debug)]
+pub(super) struct ZstdOversizedLease {
+    pool: Arc<ZstdContextPool>,
+    active: AtomicBool,
+}
+
+impl ZstdOversizedLease {
+    pub(super) fn new(pool: Arc<ZstdContextPool>) -> Self {
+        Self {
+            pool,
+            active: AtomicBool::new(false),
+        }
+    }
+
+    fn try_pop(&self) -> Option<CachedZstd> {
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.pool.contexts.lock().ok()?.pop()
+    }
+
+    fn push(&self, cached: CachedZstd) {
+        if !self.active.swap(true, Ordering::AcqRel) {
+            self.pool.active_tasks.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Ok(mut contexts) = self.pool.contexts.lock()
+            && self.pool.active_tasks.load(Ordering::Acquire) > 0
+            && contexts.len() < self.pool.max_cached
+        {
+            contexts.push(cached);
+        }
+    }
+}
+
+impl Drop for ZstdOversizedLease {
+    fn drop(&mut self) {
+        if *self.active.get_mut() {
+            let prev = self.pool.active_tasks.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1
+                && let Ok(mut contexts) = self.pool.contexts.lock()
+                && self.pool.active_tasks.load(Ordering::Acquire) == 0
+            {
+                contexts.clear();
+            }
+        }
+    }
+}
+
+struct TlsGuard<'a, 'b> {
+    cached: &'a mut CachedZstd,
+    lease: Option<&'b ZstdOversizedLease>,
+    pool_on_drop: bool,
+}
+
+impl Drop for TlsGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.pool_on_drop
+            && !std::thread::panicking()
+            && self.cached.is_oversized()
+            && let Some(lease) = self.lease
+        {
+            lease.push(std::mem::take(self.cached));
+            return;
+        }
+        self.cached.evict_oversized();
+    }
+}
+
 thread_local! {
     static ZSTD_TLS: RefCell<CachedZstd> = RefCell::new(CachedZstd::default());
 }
@@ -63,7 +217,8 @@ fn zstd_err(code: zstd_safe::ErrorCode) -> ParquetError {
     ParquetError::General(format!("zstd error: {}", zstd_safe::get_error_name(code)))
 }
 
-fn compress_with_tls<R>(
+fn compress_with_cache<R>(
+    lease: Option<&ZstdOversizedLease>,
     src: &[u8],
     level: i32,
     consume: impl FnOnce(&[u8]) -> Result<R>,
@@ -94,17 +249,31 @@ fn compress_with_tls<R>(
         let compressed = cached.scratch.get(..written).ok_or_else(|| {
             ParquetError::General("Zstd output length exceeded scratch buffer".to_string())
         })?;
-        let out = consume(compressed);
-        if cctx.sizeof() > MAX_CACHED_ZSTD_BYTES {
-            cached.cctx = None;
-        }
-        if cached.scratch.capacity() > MAX_CACHED_ZSTD_BYTES {
-            cached.scratch = Vec::new();
-        }
-        out
+        consume(compressed)
     };
+
+    if let Some(mut pooled) = lease.and_then(ZstdOversizedLease::try_pop) {
+        let out = run(&mut pooled);
+        if out.is_ok()
+            && pooled.is_oversized()
+            && let Some(lease) = lease
+        {
+            lease.push(pooled);
+        }
+        return out;
+    }
+
     ZSTD_TLS.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut cached) => run(&mut cached),
+        Ok(mut cached) => {
+            let mut guard = TlsGuard {
+                cached: &mut cached,
+                lease,
+                pool_on_drop: false,
+            };
+            let out = run(guard.cached);
+            guard.pool_on_drop = out.is_ok();
+            out
+        }
         Err(_) => run(&mut CachedZstd::default()),
     })
 }
@@ -142,6 +311,7 @@ pub(super) fn configure_zstd_page_store(
     schema: &SchemaRef,
     props: WriterProperties,
     skip_arrow_metadata: bool,
+    zstd_lease: Arc<ZstdOversizedLease>,
 ) -> (ArrowWriterOptions, Option<Arc<ZstdPageStoreFactory>>) {
     let base_options = |props: WriterProperties| {
         ArrowWriterOptions::new()
@@ -182,6 +352,7 @@ pub(super) fn configure_zstd_page_store(
     }
     let factory = Arc::new(ZstdPageStoreFactory {
         specs,
+        zstd_lease,
         created: Mutex::new(Vec::new()),
     });
     let store_factory = Arc::clone(&factory) as Arc<dyn PageStoreFactory>;
@@ -194,6 +365,7 @@ pub(super) fn configure_zstd_page_store(
 #[derive(Debug)]
 pub(super) struct ZstdPageStoreFactory {
     specs: Vec<Option<ZstdLeafSpec>>,
+    zstd_lease: Arc<ZstdOversizedLease>,
     created: Mutex<Vec<Option<ZstdChunkHandle>>>,
 }
 
@@ -245,7 +417,7 @@ impl PageStoreFactory for ZstdPageStoreFactory {
                 let deposit = Arc::new(Mutex::new(None));
                 created.push(Some(ZstdChunkHandle(Arc::clone(&deposit))));
                 Ok(Box::new(ZstdPageStore {
-                    state: Some(ZstdChunkState::new(spec)),
+                    state: Some(ZstdChunkState::new(spec, Arc::clone(&self.zstd_lease))),
                     deposit,
                 }))
             }
@@ -493,6 +665,7 @@ impl PageStore for ZstdPageStore {
 #[derive(Debug)]
 struct ZstdChunkState {
     spec: ZstdLeafSpec,
+    zstd_lease: Arc<ZstdOversizedLease>,
     next_key: u64,
     pending_header: Option<(Bytes, ParsedPageHeader)>,
     dict_blobs: Vec<Bytes>,
@@ -505,9 +678,10 @@ struct ZstdChunkState {
 }
 
 impl ZstdChunkState {
-    fn new(spec: ZstdLeafSpec) -> Self {
+    fn new(spec: ZstdLeafSpec, zstd_lease: Arc<ZstdOversizedLease>) -> Self {
         Self {
             spec,
+            zstd_lease,
             next_key: 0,
             pending_header: None,
             dict_blobs: Vec::new(),
@@ -573,9 +747,10 @@ impl ZstdChunkState {
         let level = self.spec.level.compression_level();
         let (new_header, new_data) = match parsed.kind {
             ParsedPageKind::DataPageV1 | ParsedPageKind::DictionaryPage => {
-                let new_data = compress_with_tls(&data, level, |compressed| {
-                    Ok(Bytes::copy_from_slice(compressed))
-                })?;
+                let new_data =
+                    compress_with_cache(Some(&self.zstd_lease), &data, level, |compressed| {
+                        Ok(Bytes::copy_from_slice(compressed))
+                    })?;
                 let new_header = rewrite_page_header(&header, &parsed, new_data.len(), None)?;
                 (new_header, new_data)
             }
@@ -588,26 +763,26 @@ impl ZstdChunkState {
                 })?;
                 let threshold = self.spec.v2_ratio_threshold;
                 let uncompressed_size = parsed.uncompressed_size;
-                let maybe_compressed = compress_with_tls(values, level, |compressed| {
-                    // Match `parquet-60.2.0/src/column/writer/mod.rs:1610` exactly:
-                    // compare `compressed_values_size` against whole-page `uncompressed_size`.
-                    if (compressed.len() as f64) >= (uncompressed_size as f64) * threshold {
-                        Ok(None)
-                    } else {
-                        let total_len =
-                            levels_byte_len
+                let maybe_compressed =
+                    compress_with_cache(Some(&self.zstd_lease), values, level, |compressed| {
+                        // Match `parquet-60.2.0/src/column/writer/mod.rs:1610` exactly:
+                        // compare `compressed_values_size` against whole-page `uncompressed_size`.
+                        if (compressed.len() as f64) >= (uncompressed_size as f64) * threshold {
+                            Ok(None)
+                        } else {
+                            let total_len = levels_byte_len
                                 .checked_add(compressed.len())
                                 .ok_or_else(|| {
                                     ParquetError::General(
                                         "DataPageV2 compressed size overflow".to_string(),
                                     )
                                 })?;
-                        let mut buf = Vec::with_capacity(total_len);
-                        buf.extend_from_slice(&data[..levels_byte_len]);
-                        buf.extend_from_slice(compressed);
-                        Ok(Some(Bytes::from(buf)))
-                    }
-                })?;
+                            let mut buf = Vec::with_capacity(total_len);
+                            buf.extend_from_slice(&data[..levels_byte_len]);
+                            buf.extend_from_slice(compressed);
+                            Ok(Some(Bytes::from(buf)))
+                        }
+                    })?;
                 match maybe_compressed {
                     None => (header, data),
                     Some(new_data) => {
@@ -1469,13 +1644,16 @@ mod tests {
                 .set_data_page_row_count_limit(4096)
                 .set_write_batch_size(512)
                 .build();
+            let limits = EncodeLimits::new();
             assert_byte_identical(
                 &single_schema,
                 std::slice::from_ref(&large_page_batch),
                 props,
-                EncodeLimits::new(),
+                Arc::clone(&limits),
             )
             .await?;
+            assert_eq!(limits.zstd_pool().cached_count(), 0);
+            assert_eq!(limits.zstd_pool().cached_bytes(), 0);
             let cached = cached_zstd_context_bytes();
             if level_num >= 9 {
                 assert_eq!(cached, 0, "level {level_num} context was not evicted");
@@ -1486,6 +1664,115 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_oversized_zstd_pool_reuses_across_pages_and_evicts_on_lease_drop() -> Result<()> {
+        reset_thread_local_zstd_cctx();
+        // ~1.1 MiB compressible payload: at `zstd(15)` libzstd allocates a >2 MiB `ZSTD_CCtx`.
+        let payload: Vec<u8> = (0..(1_150_000 / 32))
+            .flat_map(|i| format!("row-{i:07}-alpha-beta-gamma-0123").into_bytes())
+            .collect();
+        let small_payload = b"small-zstd-level-3-payload-repeated-several-times".repeat(64);
+
+        let pool = Arc::new(ZstdContextPool::new(4));
+
+        // 1. Standalone (`None` lease) evicts oversized `ZSTD_CCtx` immediately after one page.
+        let standalone = compress_with_cache(None, &payload, 15, |c| Ok(c.to_vec()))?;
+        assert!(!standalone.is_empty());
+        assert_eq!(cached_zstd_context_bytes(), 0);
+        assert_eq!(pool.cached_count(), 0);
+
+        // 2. Active lease retains the oversized `ZSTD_CCtx` in `pool` across multiple pages
+        //    and checks out that exact pooled context instead of allocating per page.
+        let lease1 = ZstdOversizedLease::new(Arc::clone(&pool));
+        let page1 = compress_with_cache(Some(&lease1), &payload, 15, |c| Ok(c.to_vec()))?;
+        assert_eq!(page1, standalone);
+        assert_eq!(cached_zstd_context_bytes(), 0);
+        assert_eq!(pool.cached_count(), 1);
+        assert!(pool.cached_bytes() > MAX_CACHED_ZSTD_BYTES);
+
+        let mut checked_out_count = usize::MAX;
+        let page2 = compress_with_cache(Some(&lease1), &payload, 15, |c| {
+            checked_out_count = pool.cached_count();
+            Ok(c.to_vec())
+        })?;
+        assert_eq!(page2, standalone);
+        assert_eq!(checked_out_count, 0);
+        assert_eq!(pool.cached_count(), 1);
+        assert_eq!(cached_zstd_context_bytes(), 0);
+
+        // 3. Overlapping active lease keeps pooled context alive until both leases drop.
+        let lease2 = ZstdOversizedLease::new(Arc::clone(&pool));
+        let _ = compress_with_cache(Some(&lease2), &payload, 15, |c| Ok(c.len()))?;
+        assert_eq!(pool.cached_count(), 2);
+
+        drop(lease1);
+        assert_eq!(pool.cached_count(), 2);
+
+        // 4. Sibling low-level `zstd(3)` lease never activates or keeps the oversized pool alive.
+        let lease_low = ZstdOversizedLease::new(Arc::clone(&pool));
+        let _ = compress_with_cache(Some(&lease_low), &small_payload, 3, |c| Ok(c.len()))?;
+        let tls_bytes = cached_zstd_context_bytes();
+        assert!(tls_bytes > 0 && tls_bytes <= MAX_CACHED_ZSTD_BYTES);
+        assert_eq!(pool.cached_count(), 2);
+
+        drop(lease2);
+        assert_eq!(pool.cached_count(), 0);
+        assert_eq!(pool.cached_bytes(), 0);
+        drop(lease_low);
+
+        // 5. Panic unwind during `zstd(15)` evicts oversized TLS context and does not leak to pool.
+        let lease_panic = ZstdOversizedLease::new(Arc::clone(&pool));
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = compress_with_cache(
+                Some(&lease_panic),
+                &payload,
+                15,
+                |_| -> datafusion::parquet::errors::Result<()> {
+                    #[expect(clippy::panic)]
+                    {
+                        panic!("simulated panic during page consume");
+                    }
+                },
+            );
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(cached_zstd_context_bytes(), 0);
+        assert_eq!(pool.cached_count(), 0);
+        assert_eq!(pool.cached_bytes(), 0);
+        drop(lease_panic);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_column_encoder_reuses_and_evicts_oversized_zstd_across_slabs() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let chunk = "alpha-beta-gamma-delta-".repeat(4);
+        let rows_per_batch = 8192usize;
+        let batches: Vec<RecordBatch> = (0..4)
+            .map(|b| {
+                let base = b * rows_per_batch;
+                let vals: Vec<String> = (base..(base + rows_per_batch))
+                    .map(|i| format!("r0-{i:07}-{chunk}-{:04}", (i * 7) % 9973))
+                    .collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(StringArray::from(vals)) as ArrayRef],
+                )
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::try_new(15)?))
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(1024 * 1024)
+            .build();
+        let limits = EncodeLimits::with_slab_bytes(1024 * 1024);
+        assert_byte_identical(&schema, &batches, props, Arc::clone(&limits)).await?;
+        assert_eq!(limits.zstd_pool().cached_count(), 0);
+        assert_eq!(limits.zstd_pool().cached_bytes(), 0);
+        assert_eq!(cached_zstd_context_bytes(), 0);
         Ok(())
     }
 

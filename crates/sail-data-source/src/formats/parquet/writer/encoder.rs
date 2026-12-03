@@ -291,8 +291,12 @@ impl ColumnEncoder {
         // The buffer grows with the data of the file, so that a small file
         // does not have a buffer of the size of the threshold.
         let buffer = SharedBuffer::new(0);
-        let (options, zstd_factory) =
-            configure_zstd_page_store(&schema, props, skip_arrow_metadata);
+        let (options, zstd_factory) = configure_zstd_page_store(
+            &schema,
+            props,
+            skip_arrow_metadata,
+            Arc::clone(resources.zstd_lease()),
+        );
         let writer =
             ArrowWriter::try_new_with_options(buffer.clone(), Arc::clone(&schema), options)?;
         let (writer, row_group_writer_factory) = writer.into_serialized_writer()?;
