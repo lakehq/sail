@@ -2,6 +2,7 @@
 
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use aws_config::identity::IdentityCache;
@@ -23,10 +24,21 @@ use object_store::aws::{
     AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential, resolve_bucket_region,
 };
 use object_store::{ClientOptions, CredentialProvider};
+use sail_common::utils::retry::RetryStrategy;
 use tokio::sync::OnceCell;
 use url::Url;
 
 static DEFAULT_AWS_CONFIG: OnceCell<SdkConfig> = OnceCell::const_new();
+
+/// The retry strategy for discovering the region of an S3 bucket.
+/// The discovery is a single HTTP request that the object store
+/// does not retry, unlike the requests of the S3 client.
+const BUCKET_REGION_RETRY_STRATEGY: RetryStrategy = RetryStrategy::ExponentialBackoff {
+    max_count: 3,
+    initial_delay: Duration::from_millis(500),
+    max_delay: Duration::from_secs(2),
+    factor: 2,
+};
 
 #[derive(Debug)]
 struct IdentityDataError;
@@ -133,7 +145,7 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
 
     if should_resolve_bucket_region(&builder, url)? {
         debug!("Resolving S3 bucket region for url: {url} bucket: {bucket}");
-        let region = resolve_bucket_region(bucket.as_str(), &ClientOptions::default()).await?;
+        let region = resolve_bucket_region_with_retry(bucket.as_str()).await?;
         debug!("S3 object store bucket: {bucket} resolved region: {region}");
         builder = builder.with_region(region);
     } else if region.is_none_or(|r| r.is_empty()) {
@@ -141,7 +153,7 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
             Some(region) if !region.as_ref().is_empty() => region.to_string(),
             _ => {
                 debug!("Resolving S3 bucket region for url: {url} bucket: {bucket}");
-                resolve_bucket_region(bucket.as_str(), &ClientOptions::default()).await?
+                resolve_bucket_region_with_retry(bucket.as_str()).await?
             }
         };
         debug!("S3 object store bucket: {bucket} resolved region: {region}");
@@ -149,6 +161,13 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
     }
 
     builder.build()
+}
+
+async fn resolve_bucket_region_with_retry(bucket: &str) -> object_store::Result<String> {
+    let options = ClientOptions::default();
+    BUCKET_REGION_RETRY_STRATEGY
+        .run(|| resolve_bucket_region(bucket, &options))
+        .await
 }
 
 /// Discover ordinary AWS bucket regions without overriding explicit URL or endpoint settings.
