@@ -177,6 +177,74 @@ impl Drop for MemoryGuard {
     }
 }
 
+struct SharedStagedBudget {
+    used: Mutex<usize>,
+    limit: usize,
+    memory_tracker: Arc<CoordinatorMemoryTracker>,
+}
+
+impl SharedStagedBudget {
+    fn new(limit: usize, memory_tracker: Arc<CoordinatorMemoryTracker>) -> Arc<Self> {
+        Arc::new(Self {
+            used: Mutex::new(0),
+            limit,
+            memory_tracker,
+        })
+    }
+
+    fn try_reserve(self: &Arc<Self>, add: usize) -> Result<StagedBytesGuard> {
+        let mut guard = self
+            .used
+            .lock()
+            .map_err(|_| DataFusionError::Internal("Poisoned staged budget mutex".into()))?;
+        let next = guard
+            .checked_add(add)
+            .filter(|total| *total <= self.limit)
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "rewrite_position_delete_files staged output byte limit ({}) exceeded",
+                    self.limit
+                ))
+            })?;
+        self.memory_tracker.try_grow(add)?;
+        *guard = next;
+        Ok(StagedBytesGuard {
+            budget: Arc::clone(self),
+            bytes: add,
+        })
+    }
+
+    fn remaining(&self) -> usize {
+        self.used
+            .lock()
+            .map(|used| self.limit.saturating_sub(*used))
+            .unwrap_or(0)
+    }
+
+    fn release(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.used.lock() {
+            let actual = delta.min(*guard);
+            *guard -= actual;
+            self.memory_tracker.shrink(actual);
+        }
+    }
+}
+
+struct StagedBytesGuard {
+    budget: Arc<SharedStagedBudget>,
+    bytes: usize,
+}
+
+impl Drop for StagedBytesGuard {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+        self.bytes = 0;
+    }
+}
+
 struct TrackedPositionMap {
     entries: BTreeMap<String, (RoaringTreemap, usize)>,
     total_bytes: usize,
@@ -520,9 +588,12 @@ impl RewritePositionDeleteFiles {
         }
 
         let mut loaded_delete_manifests = Vec::with_capacity(delete_manifests.len());
+        let mut untouched_delete_manifests = Vec::new();
         let mut source_schema_by_spec: HashMap<i32, (Arc<IcebergSchema>, i32)> = HashMap::new();
         let mut matching_candidates = Vec::new();
         let mut all_live_puffin_by_partition: HashMap<PartitionKey, Vec<CandidateDeleteEntry>> =
+            HashMap::new();
+        let mut all_live_legacy_by_partition: HashMap<PartitionKey, Vec<CandidateDeleteEntry>> =
             HashMap::new();
 
         for mut descriptor in delete_manifests {
@@ -541,6 +612,15 @@ impl RewritePositionDeleteFiles {
                 }
                 _ => true,
             };
+            if !manifest_may_match {
+                if missing_counts(&descriptor) {
+                    let (_, entries, _) =
+                        read_entries(store, &descriptor, &mut read_budget).await?;
+                    populate_counts(&mut descriptor, &entries)?;
+                }
+                untouched_delete_manifests.push(descriptor);
+                continue;
+            }
             let (mut manifest_metadata, entries, _) =
                 read_entries(store, &descriptor, &mut read_budget).await?;
             if missing_counts(&descriptor) {
@@ -590,11 +670,20 @@ impl RewritePositionDeleteFiles {
                         .entry(pkey)
                         .or_default()
                         .push(candidate.clone());
+                } else if metadata.format_version == FormatVersion::V3 {
+                    let pkey = PartitionKey::new(
+                        candidate.data_file.partition_spec_id,
+                        &candidate.data_file.partition,
+                    );
+                    all_live_legacy_by_partition
+                        .entry(pkey)
+                        .or_default()
+                        .push(candidate.clone());
                 }
-                if manifest_may_match
-                    && self.predicate.as_ref().is_none_or(|pred| {
-                        pred.partition(spec, &entry.data_file.partition).may_match()
-                    })
+                if self
+                    .predicate
+                    .as_ref()
+                    .is_none_or(|pred| pred.partition(spec, &entry.data_file.partition).may_match())
                 {
                     matching_candidates.push(candidate);
                 }
@@ -633,7 +722,18 @@ impl RewritePositionDeleteFiles {
             HashMap::new();
         for descriptor in &mut data_manifests {
             let needs_counts = missing_counts(descriptor);
-            let needs_index = affected_spec_ids.contains(&descriptor.partition_spec_id);
+            let manifest_may_match = match (
+                &self.predicate,
+                specs_by_id.get(&descriptor.partition_spec_id).copied(),
+                descriptor.partitions.as_deref(),
+            ) {
+                (Some(predicate), Some(spec), Some(summaries)) => {
+                    predicate.manifest(spec, summaries).may_match()
+                }
+                _ => true,
+            };
+            let needs_index =
+                affected_spec_ids.contains(&descriptor.partition_spec_id) && manifest_may_match;
             if !needs_counts && !needs_index {
                 continue;
             }
@@ -669,11 +769,12 @@ impl RewritePositionDeleteFiles {
 
         let format_version = metadata.format_version;
         let live_data_files = Arc::new(live_data_files);
+        let staged_budget = SharedStagedBudget::new(max_output_bytes, Arc::clone(&memory_tracker));
         let mut replaced_keys: HashSet<DeleteEntryKey> = HashSet::new();
         let mut rewritten_files_count: usize = 0;
         let mut rewritten_bytes_count: u64 = 0;
         let mut staged_files: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut staged_bytes: usize = 0;
+        let mut staged_guards: Vec<StagedBytesGuard> = Vec::new();
         let mut added_entries: Vec<AddedDeleteEntry> = Vec::new();
         let mut changed_partitions: HashSet<PartitionKey> = HashSet::new();
 
@@ -741,6 +842,7 @@ impl RewritePositionDeleteFiles {
                 let group_max_seq = item.group.max_data_sequence_number;
                 let (mut entries_iter, mut item_guard) = item.tracked.into_parts();
                 for (file_path, (positions, entry_bytes)) in &mut entries_iter {
+                    item_guard.shrink_by(entry_bytes);
                     if !positions.is_empty() {
                         state
                             .max_seq_by_file
@@ -749,7 +851,6 @@ impl RewritePositionDeleteFiles {
                             .or_insert(group_max_seq);
                         state.tracked.union_bitmap(&file_path, positions)?;
                     }
-                    item_guard.shrink_by(entry_bytes);
                 }
                 drop(item_guard);
 
@@ -764,6 +865,67 @@ impl RewritePositionDeleteFiles {
                 let Some(mut state) = by_partition.remove(&pkey) else {
                     continue;
                 };
+                if let Some(existing_legacy) = all_live_legacy_by_partition.get(&pkey)
+                    && !state.max_seq_by_file.is_empty()
+                {
+                    let target_paths: HashSet<String> =
+                        state.max_seq_by_file.keys().cloned().collect();
+                    let live_in_partition = live_data_files.get(&pkey);
+                    for legacy_entry in existing_legacy {
+                        if replaced_keys.contains(&legacy_entry.key) {
+                            continue;
+                        }
+                        if let Some(ref_path) =
+                            legacy_entry.data_file.referenced_data_file.as_deref()
+                            && !target_paths.contains(ref_path)
+                        {
+                            continue;
+                        }
+                        let PositionDeleteFile::File {
+                            path,
+                            size,
+                            file_format,
+                        } = PositionDeleteFile::try_from(&legacy_entry.data_file)?
+                        else {
+                            continue;
+                        };
+                        if file_format != DataFileFormat::Parquet {
+                            return not_impl_err!(
+                                "Unsupported Iceberg position delete file format {:?}: {path}",
+                                file_format
+                            );
+                        }
+                        let Some(live_files) = live_in_partition else {
+                            continue;
+                        };
+                        let mut target_filter = LegacyTargetFilter {
+                            target_paths: &target_paths,
+                            max_seq_by_file: &mut state.max_seq_by_file,
+                        };
+                        let outcome = read_parquet_position_deletes(
+                            store,
+                            ParquetDeleteSource {
+                                path: &path,
+                                size,
+                                sequence_number: legacy_entry.data_sequence_number,
+                            },
+                            live_files,
+                            false,
+                            &memory_tracker,
+                            &mut state.tracked,
+                            Some(&mut target_filter),
+                        )
+                        .await?;
+                        if outcome.matched_target && !outcome.has_other_live_targets {
+                            record_replaced_entries(
+                                std::slice::from_ref(legacy_entry),
+                                &mut replaced_keys,
+                                &mut rewritten_files_count,
+                                &mut rewritten_bytes_count,
+                            )?;
+                        }
+                    }
+                }
                 if let Some(existing_dvs) = all_live_puffin_by_partition.get(&pkey) {
                     for dv_entry in existing_dvs {
                         if replaced_keys.contains(&dv_entry.key) {
@@ -844,11 +1006,8 @@ impl RewritePositionDeleteFiles {
                 }
                 let encoded = encode_deletion_vectors(&data_url, vectors, puffin_target)?;
                 for puffin_file in encoded {
-                    reserve_staged_bytes(
-                        &mut staged_bytes,
-                        max_output_bytes,
-                        puffin_file.bytes.len(),
-                    )?;
+                    let guard = staged_budget.try_reserve(puffin_file.bytes.len())?;
+                    staged_guards.push(guard);
                     staged_files.push((puffin_file.file_path, puffin_file.bytes));
                     for df in puffin_file.entries {
                         let ref_path = df.referenced_data_file.as_deref().unwrap_or_default();
@@ -872,6 +1031,7 @@ impl RewritePositionDeleteFiles {
                     let store = store.clone();
                     let live_data_files = Arc::clone(&live_data_files);
                     let tracker = Arc::clone(&memory_tracker);
+                    let staged_budget = Arc::clone(&staged_budget);
                     let data_url = data_url.clone();
                     let parquet_properties = parquet_properties.clone();
                     async move {
@@ -895,7 +1055,7 @@ impl RewritePositionDeleteFiles {
                                 granularity,
                                 write_max_file_size,
                                 &parquet_properties,
-                                max_output_bytes,
+                                &staged_budget,
                             )
                             .await?
                         };
@@ -914,8 +1074,8 @@ impl RewritePositionDeleteFiles {
                     &mut rewritten_bytes_count,
                 )?;
                 changed_partitions.insert(group.partition_key);
-                for (file_path, bytes, df) in group_written {
-                    reserve_staged_bytes(&mut staged_bytes, max_output_bytes, bytes.len())?;
+                for (file_path, bytes, df, guard) in group_written {
+                    staged_guards.push(guard);
                     staged_files.push((file_path, bytes));
                     added_entries.push(AddedDeleteEntry {
                         data_file: df,
@@ -947,7 +1107,7 @@ impl RewritePositionDeleteFiles {
         let mut removed_pos_delete_files: usize = 0;
         let mut removed_dvs: usize = 0;
         let mut removed_position_deletes: u64 = 0;
-        let mut final_delete_manifests: Vec<ManifestFile> = Vec::new();
+        let mut final_delete_manifests: Vec<ManifestFile> = untouched_delete_manifests;
 
         for (descriptor, manifest_metadata, entries) in loaded_delete_manifests {
             let has_replaced = entries.iter().enumerate().any(|(ordinal, entry)| {
@@ -996,7 +1156,7 @@ impl RewritePositionDeleteFiles {
             let bytes = writer
                 .to_avro_bytes_v2()
                 .map_err(DataFusionError::Execution)?;
-            reserve_staged_bytes(&mut staged_bytes, max_output_bytes, bytes.len())?;
+            staged_guards.push(staged_budget.try_reserve(bytes.len())?);
             let path = format!("metadata/delete-m-{}.avro", uuid::Uuid::new_v4());
             let mut new_descriptor = writer
                 .into_manifest_file(
@@ -1058,7 +1218,7 @@ impl RewritePositionDeleteFiles {
             let bytes = writer
                 .to_avro_bytes_v2()
                 .map_err(DataFusionError::Execution)?;
-            reserve_staged_bytes(&mut staged_bytes, max_output_bytes, bytes.len())?;
+            staged_guards.push(staged_budget.try_reserve(bytes.len())?);
             let path = format!("metadata/delete-m-{}.avro", uuid::Uuid::new_v4());
             let mut new_descriptor = writer
                 .into_manifest_file(
@@ -1121,11 +1281,12 @@ impl RewritePositionDeleteFiles {
                     sequence_number,
                     first_row_id,
                 },
-                max_output_bytes.saturating_sub(staged_bytes),
+                staged_budget.remaining(),
             )
             .map_err(DataFusionError::Execution)?;
-        reserve_staged_bytes(&mut staged_bytes, max_output_bytes, list_bytes.len())?;
+        staged_guards.push(staged_budget.try_reserve(list_bytes.len())?);
         staged_files.push((list_path.clone(), list_bytes));
+        drop(staged_guards);
 
         let mut snapshot = SnapshotBuilder::new()
             .with_snapshot_id(snapshot_id)
@@ -1227,18 +1388,6 @@ fn record_replaced_entries(
                 })?;
         }
     }
-    Ok(())
-}
-
-fn reserve_staged_bytes(used: &mut usize, limit: usize, add: usize) -> Result<()> {
-    *used = used
-        .checked_add(add)
-        .filter(|total| *total <= limit)
-        .ok_or_else(|| {
-            DataFusionError::ResourcesExhausted(format!(
-                "rewrite_position_delete_files staged output byte limit ({limit}) exceeded"
-            ))
-        })?;
     Ok(())
 }
 
@@ -1614,13 +1763,16 @@ async fn collect_group_positions(
                 }
                 read_parquet_position_deletes(
                     store_ctx,
-                    &path,
-                    size,
-                    entry.data_sequence_number,
+                    ParquetDeleteSource {
+                        path: &path,
+                        size,
+                        sequence_number: entry.data_sequence_number,
+                    },
                     live_files,
                     format_version == FormatVersion::V2,
                     &memory_tracker,
                     &mut tracked,
+                    None,
                 )
                 .await?;
             }
@@ -1629,16 +1781,38 @@ async fn collect_group_positions(
     Ok(tracked)
 }
 
+struct ParquetDeleteSource<'a> {
+    path: &'a str,
+    size: u64,
+    sequence_number: i64,
+}
+
+struct LegacyTargetFilter<'a> {
+    target_paths: &'a HashSet<String>,
+    max_seq_by_file: &'a mut HashMap<String, i64>,
+}
+
+#[derive(Default)]
+struct ParquetDeleteReadOutcome {
+    matched_target: bool,
+    has_other_live_targets: bool,
+}
+
 async fn read_parquet_position_deletes(
     store_ctx: &StoreContext,
-    file_path: &str,
-    file_size: u64,
-    delete_sequence_number: i64,
+    source: ParquetDeleteSource<'_>,
     live_files: &HashMap<String, LiveDataFile>,
     reject_row_data: bool,
     memory_tracker: &Arc<CoordinatorMemoryTracker>,
     tracked: &mut TrackedPositionMap,
-) -> Result<()> {
+    mut target_filter: Option<&mut LegacyTargetFilter<'_>>,
+) -> Result<ParquetDeleteReadOutcome> {
+    let ParquetDeleteSource {
+        path: file_path,
+        size: file_size,
+        sequence_number: delete_sequence_number,
+    } = source;
+    let mut outcome = ParquetDeleteReadOutcome::default();
     let (store, object_path) = store_ctx.resolve(file_path)?;
     let reader = ObjectStoreParquetReader::new(store.clone(), object_path, file_size, None);
     let builder = ParquetRecordBatchStreamBuilder::new(reader)
@@ -1746,6 +1920,16 @@ async fn read_parquet_position_deletes(
             if live_file.sequence_number > delete_sequence_number {
                 continue;
             }
+            if let Some(filter) = target_filter.as_deref_mut() {
+                if !filter.target_paths.contains(target_path) {
+                    outcome.has_other_live_targets = true;
+                    continue;
+                }
+                outcome.matched_target = true;
+                if let Some(max_seq) = filter.max_seq_by_file.get_mut(target_path) {
+                    *max_seq = (*max_seq).max(delete_sequence_number);
+                }
+            }
             let pos = pos_col.value(row);
             if pos < 0 {
                 return plan_err!(
@@ -1767,7 +1951,7 @@ async fn read_parquet_position_deletes(
         tracked.insert_batch_positions(batch_positions)?;
         drop(batch_guard);
     }
-    Ok(())
+    Ok(outcome)
 }
 
 fn find_pos_delete_column(schema: &Schema, name: &str, field_id: &str) -> Option<usize> {
@@ -1809,12 +1993,11 @@ async fn encode_v2_position_delete_files(
     granularity: PositionDeleteGranularity,
     write_max_file_size: u64,
     parquet_properties: &WriterProperties,
-    max_output_bytes: usize,
-) -> Result<Vec<(String, Vec<u8>, DataFile)>> {
+    staged_budget: &Arc<SharedStagedBudget>,
+) -> Result<Vec<(String, Vec<u8>, DataFile, StagedBytesGuard)>> {
     let arrow_schema = Arc::new(position_delete_arrow_schema());
     let chunk_rows = (write_max_file_size / 32).clamp(64, 8192) as usize;
     let mut out = Vec::new();
-    let mut group_encoded_bytes: usize = 0;
     let (mut map_iter, mut map_guard) = tracked.into_parts();
 
     match granularity {
@@ -1868,7 +2051,7 @@ async fn encode_v2_position_delete_files(
                         }
                     }
 
-                    let finished = finish_v2_delete_parquet(
+                    let (file_path, bytes, df) = finish_v2_delete_parquet(
                         data_url,
                         spec_id,
                         partition,
@@ -1880,12 +2063,8 @@ async fn encode_v2_position_delete_files(
                         )),
                     )
                     .await?;
-                    reserve_staged_bytes(
-                        &mut group_encoded_bytes,
-                        max_output_bytes,
-                        finished.1.len(),
-                    )?;
-                    out.push(finished);
+                    let guard = staged_budget.try_reserve(bytes.len())?;
+                    out.push((file_path, bytes, df, guard));
                 }
                 map_guard.shrink_by(entry_bytes);
             }
@@ -2000,11 +2179,11 @@ async fn encode_v2_position_delete_files(
                 } else {
                     None
                 };
-                let finished =
+                let (file_path, bytes, df) =
                     finish_v2_delete_parquet(data_url, spec_id, partition, writer, single_ref)
                         .await?;
-                reserve_staged_bytes(&mut group_encoded_bytes, max_output_bytes, finished.1.len())?;
-                out.push(finished);
+                let guard = staged_budget.try_reserve(bytes.len())?;
+                out.push((file_path, bytes, df, guard));
             }
         }
     }
@@ -2499,10 +2678,12 @@ mod tests {
         let spec = PartitionSpec::builder().with_spec_id(0).build();
 
         // Write a real position-delete Parquet file referencing a live data file.
-        let mut tracked = TrackedPositionMap::new(CoordinatorMemoryTracker::new(
+        let encode_tracker = CoordinatorMemoryTracker::new(
             &(Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024)) as Arc<dyn MemoryPool>),
             10 * 1024 * 1024,
-        ));
+        );
+        let encode_budget = SharedStagedBudget::new(MAX_OUTPUT_BYTES, Arc::clone(&encode_tracker));
+        let mut tracked = TrackedPositionMap::new(Arc::clone(&encode_tracker));
         tracked
             .union_bitmap(
                 "memory://bucket/table/data/data-0.parquet",
@@ -2517,11 +2698,11 @@ mod tests {
             PositionDeleteGranularity::Partition,
             64 * 1024 * 1024,
             &WriterProperties::default(),
-            MAX_OUTPUT_BYTES,
+            &encode_budget,
         )
         .await
         .expect("encode delete parquet");
-        let (del_uri, del_bytes, del_df) = written.remove(0);
+        let (del_uri, del_bytes, del_df, _del_guard) = written.remove(0);
         let (base_store, del_obj_path) = store.resolve(&del_uri).expect("resolve del");
         base_store
             .put(&del_obj_path, del_bytes.into())
@@ -2731,5 +2912,430 @@ mod tests {
         assert!(prepared.changed);
         assert!(tracker.peak_bytes() > 0);
         assert_eq!(tracker.state.lock().expect("lock").1, 0);
+    }
+
+    #[tokio::test]
+    async fn skips_excluded_delete_and_data_manifests_via_partition_summaries() {
+        use datafusion::logical_expr::{col, lit};
+
+        let table_url = Url::parse("memory://bucket/part-table/").expect("url");
+        let data_url = Url::parse("memory://bucket/part-table/data/").expect("data url");
+        let store = StoreContext::new(Arc::new(InMemory::new()), &table_url).expect("store");
+
+        let schema = Arc::new(
+            IcebergSchema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    Arc::new(NestedField::optional(
+                        1,
+                        "id",
+                        Type::Primitive(PrimitiveType::Long),
+                    )),
+                    Arc::new(NestedField::optional(
+                        2,
+                        "p",
+                        Type::Primitive(PrimitiveType::Int),
+                    )),
+                ])
+                .build()
+                .expect("schema"),
+        );
+        let spec = PartitionSpec::builder()
+            .with_spec_id(0)
+            .add_field(2, "p", Transform::Identity)
+            .build();
+        let p1 = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(1)))];
+        let p2 = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(2)))];
+
+        let encode_tracker = CoordinatorMemoryTracker::new(
+            &(Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024)) as Arc<dyn MemoryPool>),
+            10 * 1024 * 1024,
+        );
+        let encode_budget = SharedStagedBudget::new(MAX_OUTPUT_BYTES, Arc::clone(&encode_tracker));
+        let mut tracked = TrackedPositionMap::new(Arc::clone(&encode_tracker));
+        tracked
+            .union_bitmap(
+                "memory://bucket/part-table/data/p1-data-0.parquet",
+                RoaringTreemap::from_iter(0..10),
+            )
+            .expect("union");
+        let mut written = encode_v2_position_delete_files(
+            &data_url,
+            0,
+            &p1,
+            tracked,
+            PositionDeleteGranularity::Partition,
+            64 * 1024 * 1024,
+            &WriterProperties::default(),
+            &encode_budget,
+        )
+        .await
+        .expect("encode delete parquet");
+        let (del_uri, del_bytes, del_df_p1, _guard) = written.remove(0);
+        let (base_store, del_obj_path) = store.resolve(&del_uri).expect("resolve del");
+        base_store
+            .put(&del_obj_path, del_bytes.into())
+            .await
+            .expect("put del");
+
+        let make_data_file = |path: String, partition: Vec<Option<Literal>>| DataFile {
+            content: DataContentType::Data,
+            file_path: path,
+            file_format: DataFileFormat::Parquet,
+            partition,
+            record_count: 100,
+            file_size_in_bytes: 1024,
+            column_sizes: Default::default(),
+            value_counts: Default::default(),
+            null_value_counts: Default::default(),
+            nan_value_counts: Default::default(),
+            lower_bounds: Default::default(),
+            upper_bounds: Default::default(),
+            block_size_in_bytes: None,
+            key_metadata: None,
+            split_offsets: vec![],
+            equality_ids: vec![],
+            sort_order_id: None,
+            first_row_id: None,
+            partition_spec_id: 0,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        };
+
+        // Partition p = 1 data manifest (1 entry) + delete manifest (1 entry), stored in memory.
+        let mut p1_data_writer = ManifestWriter::new(
+            Some(10),
+            None,
+            ManifestMetadata::new(
+                Arc::clone(&schema),
+                0,
+                spec.clone(),
+                FormatVersion::V2,
+                ManifestContentType::Data,
+            ),
+        );
+        p1_data_writer.add_entry(ManifestEntry::new(
+            ManifestStatus::Added,
+            Some(10),
+            Some(1),
+            Some(1),
+            make_data_file(
+                "memory://bucket/part-table/data/p1-data-0.parquet".into(),
+                p1.clone(),
+            ),
+        ));
+        let p1_data_avro = p1_data_writer.to_avro_bytes_v2().expect("p1 data avro");
+        let mut p1_data_manifest = p1_data_writer
+            .into_manifest_file(
+                "memory://bucket/part-table/metadata/p1-data.avro".into(),
+                1,
+                10,
+            )
+            .expect("p1 data manifest");
+        p1_data_manifest.manifest_length = p1_data_avro.len() as i64;
+        store
+            .prefixed
+            .put(
+                &ObjectPath::from("metadata/p1-data.avro"),
+                p1_data_avro.into(),
+            )
+            .await
+            .expect("put p1 data");
+
+        let mut p1_del_writer = ManifestWriter::new(
+            Some(10),
+            None,
+            ManifestMetadata::new(
+                Arc::clone(&schema),
+                0,
+                spec.clone(),
+                FormatVersion::V2,
+                ManifestContentType::Deletes,
+            ),
+        );
+        p1_del_writer.add_entry(ManifestEntry::new(
+            ManifestStatus::Added,
+            Some(10),
+            Some(1),
+            Some(1),
+            del_df_p1.clone(),
+        ));
+        let p1_del_avro = p1_del_writer.to_avro_bytes_v2().expect("p1 del avro");
+        let mut p1_del_manifest = p1_del_writer
+            .into_manifest_file(
+                "memory://bucket/part-table/metadata/p1-del.avro".into(),
+                1,
+                10,
+            )
+            .expect("p1 del manifest");
+        p1_del_manifest.manifest_length = p1_del_avro.len() as i64;
+        store
+            .prefixed
+            .put(
+                &ObjectPath::from("metadata/p1-del.avro"),
+                p1_del_avro.into(),
+            )
+            .await
+            .expect("put p1 del");
+
+        // Partition p = 2 manifests (5 entries each, pre-counted) are intentionally NOT written
+        // to the object store: if either manifest were read, prepare_with_limits would fail with
+        // either NotFound or entry-budget exhaustion.
+        let mut p2_data_writer = ManifestWriter::new(
+            Some(10),
+            None,
+            ManifestMetadata::new(
+                Arc::clone(&schema),
+                0,
+                spec.clone(),
+                FormatVersion::V2,
+                ManifestContentType::Data,
+            ),
+        );
+        for idx in 0..5 {
+            p2_data_writer.add_entry(ManifestEntry::new(
+                ManifestStatus::Added,
+                Some(10),
+                Some(1),
+                Some(1),
+                make_data_file(
+                    format!("memory://bucket/part-table/data/p2-data-{idx}.parquet"),
+                    p2.clone(),
+                ),
+            ));
+        }
+        let p2_data_avro = p2_data_writer.to_avro_bytes_v2().expect("p2 data avro");
+        let mut p2_data_manifest = p2_data_writer
+            .into_manifest_file(
+                "memory://bucket/part-table/metadata/p2-data-unwritten.avro".into(),
+                1,
+                10,
+            )
+            .expect("p2 data manifest");
+        p2_data_manifest.manifest_length = p2_data_avro.len() as i64;
+        assert!(!missing_counts(&p2_data_manifest));
+
+        let mut p2_del_writer = ManifestWriter::new(
+            Some(10),
+            None,
+            ManifestMetadata::new(
+                Arc::clone(&schema),
+                0,
+                spec.clone(),
+                FormatVersion::V2,
+                ManifestContentType::Deletes,
+            ),
+        );
+        for idx in 0..5 {
+            let mut df = del_df_p1.clone();
+            df.file_path = format!("memory://bucket/part-table/data/p2-del-{idx}.parquet");
+            df.partition = p2.clone();
+            p2_del_writer.add_entry(ManifestEntry::new(
+                ManifestStatus::Added,
+                Some(10),
+                Some(1),
+                Some(1),
+                df,
+            ));
+        }
+        let p2_del_avro = p2_del_writer.to_avro_bytes_v2().expect("p2 del avro");
+        let mut p2_del_manifest = p2_del_writer
+            .into_manifest_file(
+                "memory://bucket/part-table/metadata/p2-del-unwritten.avro".into(),
+                1,
+                10,
+            )
+            .expect("p2 del manifest");
+        p2_del_manifest.manifest_length = p2_del_avro.len() as i64;
+        assert!(!missing_counts(&p2_del_manifest));
+
+        let mut list = ManifestListWriter::new();
+        list.append(p1_data_manifest);
+        list.append(p2_data_manifest);
+        list.append(p1_del_manifest);
+        list.append(p2_del_manifest);
+        let list_bytes = list
+            .to_bytes_with_context(ManifestListWriteContext {
+                version: FormatVersion::V2,
+                snapshot_id: 10,
+                parent_snapshot_id: None,
+                sequence_number: 1,
+                first_row_id: None,
+            })
+            .expect("list bytes");
+        store
+            .prefixed
+            .put(
+                &ObjectPath::from("metadata/snap-10.avro"),
+                list_bytes.into(),
+            )
+            .await
+            .expect("put list");
+
+        let snapshot = SnapshotBuilder::new()
+            .with_snapshot_id(10)
+            .with_sequence_number(1)
+            .with_schema_id(0)
+            .with_manifest_list("memory://bucket/part-table/metadata/snap-10.avro")
+            .with_summary(Summary::new(Operation::Append))
+            .build()
+            .expect("snapshot");
+        let table_meta = TableMetadata {
+            format_version: FormatVersion::V2,
+            table_uuid: Some(uuid::Uuid::new_v4()),
+            location: "memory://bucket/part-table".to_string(),
+            last_sequence_number: 1,
+            last_updated_ms: 1,
+            last_column_id: 2,
+            schemas: vec![(*schema).clone()],
+            current_schema_id: 0,
+            partition_specs: vec![spec],
+            default_spec_id: 0,
+            last_partition_id: 1000,
+            properties: HashMap::new(),
+            current_snapshot_id: Some(10),
+            snapshots: vec![snapshot],
+            snapshot_log: vec![],
+            metadata_log: vec![],
+            sort_orders: vec![],
+            default_sort_order_id: Some(0),
+            refs: HashMap::new(),
+            statistics: vec![],
+            partition_statistics: vec![],
+            encryption_keys: vec![],
+            next_row_id: None,
+        };
+
+        let predicate = Predicate::new(&schema, &col("p").eq(lit(1i32)));
+        assert!(predicate.supported());
+        let inv = make_invocation(Some(vec![("rewrite-all", "true")]));
+        let op = RewritePositionDeleteFiles::from_invocation(&inv, Some(predicate)).expect("op");
+        let out_schema = IcebergProcedureType::RewritePositionDeleteFiles
+            .descriptor()
+            .expect("desc")
+            .schema();
+        let ctx = TaskContext::default();
+        let tracker = CoordinatorMemoryTracker::new(ctx.memory_pool(), MAX_MATERIALIZED_BYTES);
+
+        // Entry budget of 6 is ONLY enough for the 4 manifest-list entries plus p = 1's 1 delete
+        // entry + 1 data entry (reading either 5-entry p = 2 manifest would exceed the budget and
+        // fail with NotFound since those manifests are not stored).
+        let prepared = op
+            .prepare_with_limits(
+                &ctx,
+                &store,
+                &table_url,
+                &table_meta,
+                out_schema,
+                ManifestReadBudget::new(MAX_INPUT_BYTES, 6),
+                Arc::clone(&tracker),
+                MAX_OUTPUT_BYTES,
+            )
+            .await
+            .expect("excluded p=2 manifests must be pruned without reading");
+        assert!(prepared.changed);
+        assert_eq!(tracker.state.lock().expect("lock").1, 0);
+    }
+
+    #[test]
+    fn v3_bitmap_transfer_releases_source_before_destination_reserve() {
+        let bitmap = RoaringTreemap::from_iter((0..10_000).map(|i| i * 3));
+        let path = "memory://bucket/table/data/data-0.parquet";
+        let entry_bytes = TrackedPositionMap::estimate_entry_bytes(path, &bitmap);
+        // Limit is > 1x entry_bytes but < 2x entry_bytes, so double-charging would fail.
+        let limit = entry_bytes + (entry_bytes / 2);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let tracker = CoordinatorMemoryTracker::new(&pool, limit);
+
+        let mut source = TrackedPositionMap::new(Arc::clone(&tracker));
+        source.union_bitmap(path, bitmap).expect("source union");
+
+        let mut dest = TrackedPositionMap::new(Arc::clone(&tracker));
+        let (mut entries_iter, mut source_guard) = source.into_parts();
+        for (file_path, (positions, bytes)) in &mut entries_iter {
+            source_guard.shrink_by(bytes);
+            dest.union_bitmap(&file_path, positions)
+                .expect("transfer must not double-charge memory tracker");
+        }
+        drop(source_guard);
+        assert_eq!(tracker.peak_bytes(), entry_bytes);
+        drop(dest);
+        assert_eq!(tracker.state.lock().expect("lock").1, 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_v2_encoders_share_staged_output_budget_and_memory_tracker() {
+        let data_url = Url::parse("memory://bucket/table/data/").expect("data url");
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
+        let probe_tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
+        let probe_budget = SharedStagedBudget::new(MAX_OUTPUT_BYTES, Arc::clone(&probe_tracker));
+
+        let mut probe_map = TrackedPositionMap::new(Arc::clone(&probe_tracker));
+        probe_map
+            .union_bitmap(
+                "memory://bucket/table/data/data-0.parquet",
+                RoaringTreemap::from_iter(0..200),
+            )
+            .expect("probe union");
+        let probe_out = encode_v2_position_delete_files(
+            &data_url,
+            0,
+            &[],
+            probe_map,
+            PositionDeleteGranularity::Partition,
+            64 * 1024 * 1024,
+            &WriterProperties::default(),
+            &probe_budget,
+        )
+        .await
+        .expect("probe encode");
+        let single_file_len = probe_out[0].1.len();
+        drop(probe_out);
+        assert_eq!(probe_tracker.state.lock().expect("lock").1, 0);
+
+        // Shared limit allows 1 encoded Parquet file across all concurrent groups, not 4.
+        let shared_limit = single_file_len + (single_file_len / 2);
+        let tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
+        let shared_budget = SharedStagedBudget::new(shared_limit, Arc::clone(&tracker));
+
+        let futs: Vec<_> = (0..4)
+            .map(|idx| {
+                let data_url = data_url.clone();
+                let tracker = Arc::clone(&tracker);
+                let shared_budget = Arc::clone(&shared_budget);
+                async move {
+                    let mut map = TrackedPositionMap::new(tracker);
+                    map.union_bitmap(
+                        &format!("memory://bucket/table/data/data-{idx}.parquet"),
+                        RoaringTreemap::from_iter(0..200),
+                    )?;
+                    encode_v2_position_delete_files(
+                        &data_url,
+                        0,
+                        &[],
+                        map,
+                        PositionDeleteGranularity::Partition,
+                        64 * 1024 * 1024,
+                        &WriterProperties::default(),
+                        &shared_budget,
+                    )
+                    .await
+                }
+            })
+            .collect();
+
+        let err = futures::stream::iter(futs)
+            .buffered(4)
+            .try_collect::<Vec<_>>()
+            .await
+            .err()
+            .expect("concurrent v2 encoders must hit shared staged budget");
+        assert!(
+            err.to_string().contains("staged output byte limit"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(tracker.state.lock().expect("lock").1, 0);
+        assert_eq!(*shared_budget.used.lock().expect("lock"), 0);
     }
 }

@@ -652,3 +652,43 @@ def test_escaped_local_path_and_dropped_partition_column_evolution(spark, tmp_pa
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {dropped_name}")
+
+
+def test_v2_to_v3_upgrade_merges_unselected_trailing_legacy_deletes(spark, tmp_path):
+    name = "pos_del_v3_trailing_legacy"
+    path = tmp_path / name
+    spark.sql(f"""
+        CREATE TABLE {name} (id BIGINT, v STRING) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(path))}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'merge-on-read',
+            'write.delete.granularity' = 'partition'
+        )
+    """)
+    try:
+        values = ", ".join(f"({i}, 'v{i}')" for i in range(1, 7))
+        spark.sql(f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES {values}")
+
+        # Create 3 legacy Parquet position-delete files for the single data file.
+        spark.sql(f"DELETE FROM {name} WHERE id = 1")
+        spark.sql(f"DELETE FROM {name} WHERE id = 2")
+        spark.sql(f"DELETE FROM {name} WHERE id = 3")
+        assert len(_live_pos_delete_entries(path)) == 3
+
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('format-version' = '3')")
+
+        # With min-input-files=2 and max-file-group-input-files=2, only the first 2 legacy files
+        # form a selected group while the 3rd sits in an unselected trailing bin. Upgrading the
+        # data file to a V3 deletion vector must still merge the 3rd file so row 3 cannot reappear.
+        rewritten_cnt, added_cnt, _, _ = _call_rewrite_pos_deletes(
+            spark,
+            name,
+            "options => map('min-input-files', '2', 'max-file-group-input-files', '2')",
+        )
+        assert (rewritten_cnt, added_cnt) == (3, 1)
+        assert len(_current_deletion_vectors(path)) == 1
+        assert len(_live_pos_delete_entries(path)) == 1
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == [4, 5, 6]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
