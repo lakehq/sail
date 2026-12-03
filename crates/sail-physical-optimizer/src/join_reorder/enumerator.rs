@@ -574,7 +574,6 @@ impl PlanEnumerator {
             right,
             left_plan.cardinality,
             right_plan.cardinality,
-            edge_indices,
         );
         let (physical_left, physical_right, mut new_cost) =
             if self.query_graph.can_swap_physical_order(edge_indices) {
@@ -725,7 +724,6 @@ impl PlanEnumerator {
                     next_set,
                     current_plan.cardinality,
                     next_plan.cardinality,
-                    &edge_indices,
                 );
                 let new_cost =
                     self.cost_model

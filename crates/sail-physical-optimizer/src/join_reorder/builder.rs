@@ -57,6 +57,12 @@ pub enum ColumnMapEntry {
     },
 }
 
+struct PeeledFilterChain {
+    pre_filter_plan: Arc<dyn ExecutionPlan>,
+    selectivity: f64,
+    projections: Vec<Vec<usize>>,
+}
+
 /// Builder for constructing query graph from ExecutionPlan.
 #[derive(Clone)]
 pub struct GraphBuilder {
@@ -659,57 +665,92 @@ impl GraphBuilder {
         // statistics from its *input* (pre-filter) so we retain the most original/accurate
         // datasource stats (e.g., Parquet), and apply the filter's selectivity as a penalty
         // factor to initial cardinality.
-        let (stats, initial_cardinality, base_cardinality) = if plan.is::<FilterExec>() {
-            // NOTE: We still keep FilterExec as the boundary leaf (filter-boundary strategy), but
-            // we must avoid
-            // an inconsistent stats state where num_rows is "post-filter" while distinct_count
-            // (and thus TDom) remains "pre-filter". That mismatch can cause greedy join ordering
-            // to prefer catastrophic NLJs.
-            //
-            // We therefore:
-            // - read base (pre-filter) datasource statistics from beneath the filter chain, and
-            // - estimate a selectivity factor for the filter predicate(s), and
-            // - apply that selectivity to num_rows / total_byte_size (inexact) while preserving
-            //   base column stats as a best-effort proxy for join planning.
-            let (pre_filter_plan, selectivity) =
-                self.peel_filter_chain_and_estimate_selectivity(plan.clone())?;
-            let pre_stats = overall_statistics(pre_filter_plan.as_ref())?;
-            let base = match pre_stats.num_rows {
-                Precision::Exact(count) => count as f64,
-                Precision::Inexact(count) => count as f64,
-                Precision::Absent => 1000.0,
-            };
+        let (stats, initial_cardinality, base_cardinality) =
+            if plan.is::<FilterExec>() {
+                // NOTE: We keep FilterExec as the boundary leaf (filter-boundary strategy), but avoid
+                // an inconsistent stats state where num_rows is post-filter while distinct_count (and
+                // thus TDom) remains pre-filter.
+                let peeled = self.peel_filter_chain_and_estimate_selectivity(plan.clone())?;
+                let pre_stats = overall_statistics(peeled.pre_filter_plan.as_ref())?;
+                let base = match pre_stats.num_rows {
+                    Precision::Exact(count) => count as f64,
+                    Precision::Inexact(count) => count as f64,
+                    Precision::Absent => 1000.0,
+                };
 
-            let mut adjusted = pre_stats.to_inexact();
-            adjusted.num_rows = adjusted.num_rows.with_estimated_selectivity(selectivity);
-            adjusted.total_byte_size = adjusted
-                .total_byte_size
-                .with_estimated_selectivity(selectivity);
+                let mut adjusted = pre_stats.to_inexact();
+                adjusted.num_rows = adjusted
+                    .num_rows
+                    .with_estimated_selectivity(peeled.selectivity);
+                adjusted.total_byte_size = adjusted
+                    .total_byte_size
+                    .with_estimated_selectivity(peeled.selectivity);
+                for proj in peeled.projections.into_iter().rev() {
+                    adjusted.column_statistics =
+                        proj.into_iter()
+                            .map(|idx| {
+                                adjusted.column_statistics.get(idx).cloned().unwrap_or_else(
+                                    datafusion::common::ColumnStatistics::new_unknown,
+                                )
+                            })
+                            .collect();
+                }
 
-            (adjusted, base * selectivity, base)
-        } else if plan.is::<ProjectionExec>() {
-            // Preserve ProjectionExec as a relation leaf, but prefer its input statistics
-            // (ProjectionExec may not have accurate stats of its own).
-            let mut cur = plan.clone();
-            while let Some(p) = cur.downcast_ref::<ProjectionExec>() {
-                cur = p.input().clone();
-            }
-            let stats = overall_statistics(cur.as_ref())?;
-            let initial_cardinality = match stats.num_rows {
-                Precision::Exact(count) => count as f64,
-                Precision::Inexact(count) => count as f64,
-                Precision::Absent => 1000.0, // Default estimation
+                (adjusted, base * peeled.selectivity, base)
+            } else if plan.is::<ProjectionExec>() {
+                // Preserve ProjectionExec as a relation leaf, preferring row-count statistics from
+                // beneath the projection chain while remapping `column_statistics` to align 1-to-1
+                // with `plan.schema()`.
+                let mut proj_chain: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+                let mut cur = plan.clone();
+                while let Some(p) = cur.downcast_ref::<ProjectionExec>() {
+                    proj_chain.push(cur.clone());
+                    cur = p.input().clone();
+                }
+                let mut stats = overall_statistics(cur.as_ref())?;
+                for proj_plan in proj_chain.into_iter().rev() {
+                    if let Some(p) = proj_plan.downcast_ref::<ProjectionExec>() {
+                        let own_stats = overall_statistics(proj_plan.as_ref()).ok();
+                        stats.column_statistics = p
+                            .expr()
+                            .iter()
+                            .enumerate()
+                            .map(|(out_idx, proj_expr)| {
+                                if let Some(col) = proj_expr.expr.downcast_ref::<Column>() {
+                                    stats
+                                        .column_statistics
+                                        .get(col.index())
+                                        .cloned()
+                                        .unwrap_or_else(
+                                            datafusion::common::ColumnStatistics::new_unknown,
+                                        )
+                                } else {
+                                    own_stats
+                                        .as_ref()
+                                        .and_then(|s| s.column_statistics.get(out_idx).cloned())
+                                        .unwrap_or_else(
+                                            datafusion::common::ColumnStatistics::new_unknown,
+                                        )
+                                }
+                            })
+                            .collect();
+                    }
+                }
+                let initial_cardinality = match stats.num_rows {
+                    Precision::Exact(count) => count as f64,
+                    Precision::Inexact(count) => count as f64,
+                    Precision::Absent => 1000.0, // Default estimation
+                };
+                (stats, initial_cardinality, initial_cardinality)
+            } else {
+                let stats = overall_statistics(plan.as_ref())?;
+                let initial_cardinality = match stats.num_rows {
+                    Precision::Exact(count) => count as f64,
+                    Precision::Inexact(count) => count as f64,
+                    Precision::Absent => 1000.0, // Default estimation
+                };
+                (stats, initial_cardinality, initial_cardinality)
             };
-            (stats, initial_cardinality, initial_cardinality)
-        } else {
-            let stats = overall_statistics(plan.as_ref())?;
-            let initial_cardinality = match stats.num_rows {
-                Precision::Exact(count) => count as f64,
-                Precision::Inexact(count) => count as f64,
-                Precision::Absent => 1000.0, // Default estimation
-            };
-            (stats, initial_cardinality, initial_cardinality)
-        };
 
         let relation_node = RelationNode::new(
             plan.clone(),
@@ -746,11 +787,15 @@ impl GraphBuilder {
     fn peel_filter_chain_and_estimate_selectivity(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-    ) -> Result<(Arc<dyn ExecutionPlan>, f64)> {
+    ) -> Result<PeeledFilterChain> {
         let mut cur = plan;
         let mut selectivity: f64 = 1.0;
+        let mut projections: Vec<Vec<usize>> = Vec::new();
 
         while let Some(filter) = cur.downcast_ref::<FilterExec>() {
+            if let Some(proj) = filter.projection() {
+                projections.push(proj.to_vec());
+            }
             let input = filter.input().clone();
             let input_stats = overall_statistics(input.as_ref())?;
             let input_schema = input.schema();
@@ -765,7 +810,11 @@ impl GraphBuilder {
             cur = input;
         }
 
-        Ok((cur, selectivity.clamp(0.0, 1.0)))
+        Ok(PeeledFilterChain {
+            pre_filter_plan: cur,
+            selectivity: selectivity.clamp(0.0, 1.0),
+            projections,
+        })
     }
 
     /// Estimate selectivity for a Filter predicate using DataFusion's interval analysis when
@@ -2837,6 +2886,141 @@ mod tests {
             20,
         );
         assert!((oor_sel - 1.0).abs() < 1e-9, "oor_sel={oor_sel}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_projection_and_projected_filter_leaves_remap_column_statistics() -> Result<()> {
+        use datafusion::common::NullEquality;
+        use datafusion::physical_plan::Partitioning;
+        use datafusion::physical_plan::joins::PartitionMode;
+        use sail_physical_plan::shared_cte::SharedCte;
+
+        use crate::join_reorder::cardinality_estimator::CardinalityEstimator;
+        use crate::join_reorder::join_set::JoinSet;
+
+        // Base table schema: (year [1900..2100], id [1..1_000_000]), 1,000,000 rows, absent NDV.
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new("year", DataType::Int32, false),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let mut base_stats = datafusion::common::Statistics::new_unknown(&base_schema);
+        base_stats.num_rows = Precision::Exact(1_000_000);
+        base_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Int32(Some(1900)));
+        base_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(2100)));
+        base_stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int32(Some(1)));
+        base_stats.column_statistics[1].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(1_000_000)));
+
+        let make_base = |cte_id: usize| -> Arc<dyn ExecutionPlan> {
+            let cte = SharedCte::new(
+                cte_id,
+                format!("base_{cte_id}"),
+                Partitioning::UnknownPartitioning(1),
+            );
+            Arc::new(SharedCteScanExec::new(
+                Arc::new(cte),
+                Arc::clone(&base_schema),
+                &base_stats,
+                None,
+            ))
+        };
+
+        // Right-hand join table: (id [1..1_000_000]), 1,000,000 rows, absent NDV.
+        let right_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let mut right_stats = datafusion::common::Statistics::new_unknown(&right_schema);
+        right_stats.num_rows = Precision::Exact(1_000_000);
+        right_stats.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int32(Some(1)));
+        right_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(1_000_000)));
+        let make_right = |cte_id: usize| -> Arc<dyn ExecutionPlan> {
+            let cte = SharedCte::new(
+                cte_id,
+                format!("right_{cte_id}"),
+                Partitioning::UnknownPartitioning(1),
+            );
+            Arc::new(SharedCteScanExec::new(
+                Arc::new(cte),
+                Arc::clone(&right_schema),
+                &right_stats,
+                None,
+            ))
+        };
+
+        // Case 1: Non-trivial ProjectionExec projecting `(id@1, year@0 + 1)`.
+        // Output column 0 is `id` ([1..1_000_000]), NOT `year` ([1900..2100]).
+        let year_plus_one: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("year", 0)),
+            Operator::Plus,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+        ));
+        let proj_leaf: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![
+                ProjectionExpr::new(Arc::new(Column::new("id", 1)), "id".to_string()),
+                ProjectionExpr::new(year_plus_one, "next_year".to_string()),
+            ],
+            make_base(1),
+        )?);
+        let join1: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            proj_leaf,
+            make_right(2),
+            vec![(
+                Arc::new(Column::new("id", 0)),
+                Arc::new(Column::new("id", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let (graph1, _) = GraphBuilder::default()
+            .build(join1)?
+            .ok_or_else(|| DataFusionError::Internal("expected reorderable graph".to_string()))?;
+        let mut est1 = CardinalityEstimator::new(graph1);
+        let card1 = est1.estimate_cardinality(JoinSet::from_iter([0, 1])?)?;
+        // TDom(id) = 1,000,000 => 1e12 / 1e6 = 1,000,000 (would be ~4.975e9 if year's 201 leaked).
+        assert!((card1 - 1_000_000.0).abs() < 1e-3, "card1={card1}");
+
+        // Case 2: FilterExec (`year@0 = 2000`) with embedded projection `Some(vec![1])` outputting `[id]`.
+        let year_eq_2000: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("year", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(2000)))),
+        ));
+        let filter_leaf: Arc<dyn ExecutionPlan> = Arc::new(
+            datafusion::physical_plan::filter::FilterExecBuilder::new(year_eq_2000, make_base(3))
+                .apply_projection(Some(vec![1]))?
+                .build()?,
+        );
+        let join2: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            filter_leaf,
+            make_right(4),
+            vec![(
+                Arc::new(Column::new("id", 0)),
+                Arc::new(Column::new("id", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let (graph2, _) = GraphBuilder::default()
+            .build(join2)?
+            .ok_or_else(|| DataFusionError::Internal("expected reorderable graph".to_string()))?;
+        let mut est2 = CardinalityEstimator::new(graph2);
+        let card2 = est2.estimate_cardinality(JoinSet::from_iter([0, 1])?)?;
+        let expected_filtered = 1_000_000.0 / 201.0;
+        assert!(
+            (card2 - expected_filtered).abs() < 1e-3,
+            "card2={card2}, expected={expected_filtered}"
+        );
 
         Ok(())
     }

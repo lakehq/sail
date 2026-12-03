@@ -91,17 +91,35 @@ impl ColumnUnionFind {
     }
 }
 
+/// Precomputed edge metadata for spanning-forest / cycle reduction estimation.
+struct PrecomputedEdge {
+    join_set: JoinSet,
+    is_equi: bool,
+    filter_selectivity: f64,
+    order_tdom: f64,
+    has_known_stats: bool,
+    min_base_card: f64,
+    /// `(left_dense_id, right_dense_id, equiv_set_idx)` for each equi-join column pair.
+    dense_pairs: Vec<(usize, usize, usize)>,
+}
+
 /// Cardinality estimator.
 pub struct CardinalityEstimator {
     graph: QueryGraph,
     /// Cache for computed cardinalities.
     cardinality_cache: HashMap<JoinSet, f64>,
+    /// Cache for canonical join-reduction denominators per `JoinSet`.
+    reduction_cache: HashMap<JoinSet, f64>,
     /// List of equivalence sets.
     equivalence_sets: Vec<EquivalenceSet>,
     /// Fast lookup from stable column -> equivalence set index.
     column_to_equiv_set: HashMap<StableColumn, usize>,
     /// Dense ID per stable column participating in equi-join predicates.
     column_to_dense_id: HashMap<StableColumn, usize>,
+    /// Precomputed edge attributes aligned with `graph.edges`.
+    precomputed_edges: Vec<PrecomputedEdge>,
+    /// Global Kruskal edge indices sorted by `order_tdom` desc, `has_known_stats` desc, `idx` asc.
+    sorted_edge_order: Vec<usize>,
     /// Mapping from (relation_id, column_index) to initial distinct_count
     initial_distinct_counts: HashMap<StableColumn, f64>,
 }
@@ -111,14 +129,18 @@ impl CardinalityEstimator {
         let mut estimator = Self {
             graph,
             cardinality_cache: HashMap::new(),
+            reduction_cache: HashMap::new(),
             equivalence_sets: vec![],
             column_to_equiv_set: HashMap::new(),
             column_to_dense_id: HashMap::new(),
+            precomputed_edges: vec![],
+            sorted_edge_order: vec![],
             initial_distinct_counts: HashMap::new(),
         };
 
         estimator.populate_initial_distinct_counts();
         estimator.init_equivalence_sets();
+        estimator.init_precomputed_edges();
 
         trace!(
             "CardinalityEstimator: Initialized with {} equivalence sets.",
@@ -144,6 +166,9 @@ impl CardinalityEstimator {
         for relation in &self.graph.relations {
             let relation_id = relation.relation_id;
             let column_stats = &relation.statistics.column_statistics;
+            if column_stats.len() != relation.plan.schema().fields().len() {
+                continue;
+            }
             for (column_index, stats) in column_stats.iter().enumerate() {
                 let distinct_count = stats.distinct_count;
                 let stable_col = StableColumn {
@@ -251,6 +276,89 @@ impl CardinalityEstimator {
         }
     }
 
+    /// Precompute per-edge reduction metadata and global Kruskal edge ordering once per query graph.
+    fn init_precomputed_edges(&mut self) {
+        let mut precomputed_edges = Vec::with_capacity(self.graph.edges.len());
+        for edge in &self.graph.edges {
+            let is_equi = !edge.equi_pairs.is_empty();
+            let filter_selectivity = if !is_equi {
+                // Theta join (no equi keys): assume *not selective* to avoid underestimating output.
+                HEURISTIC_THETA_JOIN_SELECTIVITY
+            } else if self.has_non_equi_filter(edge) {
+                // Non-equi residual predicates: apply a mild factor so greedy/DP does not pull
+                // NLJ-like residual joins too early.
+                0.8
+            } else {
+                1.0
+            };
+
+            let min_base_card = edge
+                .join_set
+                .iter()
+                .map(|id| {
+                    self.graph
+                        .get_relation(id)
+                        .map(|r| r.base_cardinality)
+                        .unwrap_or(1.0)
+                })
+                .fold(f64::INFINITY, f64::min)
+                .max(1.0);
+
+            let has_known_stats = self.edge_has_known_distinct_stats(edge);
+            let raw_tdom = self.get_tdom_for_edge(edge);
+            let order_tdom = if is_equi {
+                if raw_tdom > 1.0 {
+                    raw_tdom
+                } else {
+                    1.0 / HEURISTIC_FILTER_SELECTIVITY
+                }
+            } else {
+                1.0
+            };
+
+            let mut dense_pairs = Vec::with_capacity(edge.equi_pairs.len());
+            for (left_col, right_col) in &edge.equi_pairs {
+                if let (Some(&u), Some(&v)) = (
+                    self.column_to_dense_id.get(left_col),
+                    self.column_to_dense_id.get(right_col),
+                ) && let Some(&set_idx) = self
+                    .column_to_equiv_set
+                    .get(left_col)
+                    .or_else(|| self.column_to_equiv_set.get(right_col))
+                {
+                    dense_pairs.push((u, v, set_idx));
+                }
+            }
+
+            precomputed_edges.push(PrecomputedEdge {
+                join_set: edge.join_set,
+                is_equi,
+                filter_selectivity,
+                order_tdom,
+                has_known_stats,
+                min_base_card,
+                dense_pairs,
+            });
+        }
+
+        // Sort by Kruskal spanning-forest weight (`order_tdom`) descending FIRST so the maximum
+        // spanning forest is matroid-monotonic across subset expansions (`D(L | R) >= D(L) * D(R)`),
+        // breaking equal-weight ties in favor of edges backed by explicit distinct-count stats.
+        let mut sorted_edge_order: Vec<usize> = (0..precomputed_edges.len()).collect();
+        sorted_edge_order.sort_by(|&idx_l, &idx_r| {
+            let left = &precomputed_edges[idx_l];
+            let right = &precomputed_edges[idx_r];
+            right
+                .order_tdom
+                .total_cmp(&left.order_tdom)
+                .then_with(|| right.has_known_stats.cmp(&left.has_known_stats))
+                .then_with(|| idx_l.cmp(&idx_r))
+        });
+
+        self.precomputed_edges = precomputed_edges;
+        self.sorted_edge_order = sorted_edge_order;
+    }
+
     /// Compute an upper bound on a single column's non-null value domain from its type or min/max
     /// statistics when available.
     fn column_domain_upper_bound(relation: &RelationNode, column_index: usize) -> Option<f64> {
@@ -259,6 +367,10 @@ impl CardinalityEstimator {
         let data_type = field.data_type();
         if data_type == &DataType::Boolean {
             return Some(2.0);
+        }
+
+        if relation.statistics.column_statistics.len() != schema.fields().len() {
+            return None;
         }
 
         // Restrict `Interval::cardinality()` to unit-step discrete types (integers, Date32, and
@@ -283,6 +395,9 @@ impl CardinalityEstimator {
         else {
             return None;
         };
+        if &min.data_type() != data_type || &max.data_type() != data_type {
+            return None;
+        }
         let card = Interval::try_new(min.clone(), max.clone())
             .ok()
             .and_then(|interval| interval.cardinality())?;
@@ -379,7 +494,7 @@ impl CardinalityEstimator {
     }
 
     /// Estimate cardinality for multi-relation joins using numerator/denominator formula.
-    fn estimate_multi_relation_cardinality(&self, join_set: JoinSet) -> f64 {
+    fn estimate_multi_relation_cardinality(&mut self, join_set: JoinSet) -> f64 {
         let numerator = join_set
             .iter()
             .map(|id| {
@@ -390,51 +505,39 @@ impl CardinalityEstimator {
             })
             .product::<f64>();
 
-        let indexed_edges: Vec<(usize, &JoinEdge)> = self
-            .graph
-            .edges
-            .iter()
-            .enumerate()
-            .filter(|(_, edge)| edge.join_set.is_subset(&join_set))
-            .collect();
-        numerator / self.estimate_edges_reduction_factor(join_set, indexed_edges)
+        numerator / self.get_or_compute_reduction_factor(join_set)
     }
 
-    /// Compute the canonical join-reduction denominator for `join_set` over `indexed_edges`.
+    /// Return the cached canonical join-reduction denominator for `join_set`, computing it once
+    /// from the pre-sorted Kruskal spanning forest + cycle-cap basis if not yet cached.
     ///
     /// Using the same canonical maximum-TDom spanning forest + cycle-cap basis for both whole-set
     /// and incremental DP join estimation guarantees that a relation set's estimated cardinality is
     /// independent of the join order used to construct it.
-    fn estimate_edges_reduction_factor(
-        &self,
-        join_set: JoinSet,
-        mut indexed_edges: Vec<(usize, &JoinEdge)>,
-    ) -> f64 {
-        if join_set.cardinality() <= 1 || indexed_edges.is_empty() {
+    fn get_or_compute_reduction_factor(&mut self, join_set: JoinSet) -> f64 {
+        if join_set.cardinality() <= 1 {
             return 1.0;
+        }
+        if let Some(&cached) = self.reduction_cache.get(&join_set) {
+            return cached;
         }
 
         let mut filter_selectivity = 1.0;
-        for &(_, edge) in &indexed_edges {
-            if edge.equi_pairs.is_empty() {
-                // Theta join (no equi keys): assume *not selective* to avoid underestimating output.
-                filter_selectivity *= HEURISTIC_THETA_JOIN_SELECTIVITY;
-            } else if self.has_non_equi_filter(edge) {
-                // Non-equi residual predicates: apply a mild factor so greedy/DP does not pull
-                // NLJ-like residual joins too early.
-                filter_selectivity *= 0.8;
+        let mut any_equi = false;
+        for &edge_idx in &self.sorted_edge_order {
+            let edge = &self.precomputed_edges[edge_idx];
+            if edge.join_set.is_subset(&join_set) {
+                filter_selectivity *= edge.filter_selectivity;
+                if edge.is_equi {
+                    any_equi = true;
+                }
             }
         }
-
-        indexed_edges.sort_by(|&(idx_l, left), &(idx_r, right)| {
-            self.edge_has_known_distinct_stats(right)
-                .cmp(&self.edge_has_known_distinct_stats(left))
-                .then_with(|| {
-                    self.get_tdom_for_edge(right)
-                        .total_cmp(&self.get_tdom_for_edge(left))
-                })
-                .then_with(|| idx_l.cmp(&idx_r))
-        });
+        if !any_equi {
+            let factor = 1.0 / filter_selectivity;
+            self.reduction_cache.insert(join_set, factor);
+            return factor;
+        }
 
         let mut components: Vec<JoinSet> = join_set
             .iter()
@@ -442,21 +545,30 @@ impl CardinalityEstimator {
             .collect();
         let mut uf = ColumnUnionFind::new(self.column_to_dense_id.len());
         let mut denominator = 1.0;
+        let mut active_sets = Vec::new();
 
-        for (_, edge) in indexed_edges {
-            if edge.equi_pairs.is_empty() {
+        for &edge_idx in &self.sorted_edge_order {
+            let edge = &self.precomputed_edges[edge_idx];
+            if !edge.is_equi || !edge.join_set.is_subset(&join_set) {
                 continue;
             }
+
             let touches_multiple_components = components
                 .iter()
                 .filter(|comp| !comp.is_disjoint(&edge.join_set))
                 .count()
                 > 1;
 
-            let active_sets = self.collect_new_edge_equiv_sets(edge, &mut uf);
+            active_sets.clear();
+            for &(u, v, set_idx) in &edge.dense_pairs {
+                if uf.union(u, v) && !active_sets.contains(&set_idx) {
+                    active_sets.push(set_idx);
+                }
+            }
+
             if touches_multiple_components {
                 if !active_sets.is_empty() {
-                    let tdom = self.get_tdom_for_equiv_sets(edge, &active_sets);
+                    let tdom = self.tdom_for_equiv_sets(edge.min_base_card, &active_sets);
                     let base_tdom = if tdom > 1.0 {
                         tdom
                     } else {
@@ -483,7 +595,7 @@ impl CardinalityEstimator {
                 if active_sets.is_empty() {
                     continue;
                 }
-                let tdom = self.get_tdom_for_equiv_sets(edge, &active_sets);
+                let tdom = self.tdom_for_equiv_sets(edge.min_base_card, &active_sets);
                 let all_known = active_sets.iter().all(|&idx| {
                     self.equivalence_sets
                         .get(idx)
@@ -503,7 +615,9 @@ impl CardinalityEstimator {
             }
         }
 
-        denominator / filter_selectivity
+        let factor = denominator / filter_selectivity;
+        self.reduction_cache.insert(join_set, factor);
+        factor
     }
 
     /// Get all edges that are completely contained within the given join_set.
@@ -529,29 +643,6 @@ impl CardinalityEstimator {
         used.into_iter().collect()
     }
 
-    /// Record `edge`'s equi-join column pairs in `uf` and return the equivalence-set indices for
-    /// pairs that were not already transitively enforced.
-    fn collect_new_edge_equiv_sets(&self, edge: &JoinEdge, uf: &mut ColumnUnionFind) -> Vec<usize> {
-        let mut active = Vec::with_capacity(edge.equi_pairs.len());
-        for (left_col, right_col) in &edge.equi_pairs {
-            let (Some(&u), Some(&v)) = (
-                self.column_to_dense_id.get(left_col),
-                self.column_to_dense_id.get(right_col),
-            ) else {
-                continue;
-            };
-            if uf.union(u, v)
-                && let Some(&set_idx) = self
-                    .column_to_equiv_set
-                    .get(left_col)
-                    .or_else(|| self.column_to_equiv_set.get(right_col))
-            {
-                active.push(set_idx);
-            }
-        }
-        active
-    }
-
     fn edge_has_known_distinct_stats(&self, edge: &JoinEdge) -> bool {
         let sets = self.edge_equiv_sets(edge);
         !sets.is_empty()
@@ -562,19 +653,7 @@ impl CardinalityEstimator {
             })
     }
 
-    fn get_tdom_for_equiv_sets(&self, edge: &JoinEdge, used_equiv_sets: &[usize]) -> f64 {
-        let min_base_card = edge
-            .join_set
-            .iter()
-            .map(|id| {
-                self.graph
-                    .get_relation(id)
-                    .map(|r| r.base_cardinality)
-                    .unwrap_or(1.0)
-            })
-            .fold(f64::INFINITY, f64::min)
-            .max(1.0);
-
+    fn tdom_for_equiv_sets(&self, min_base_card: f64, used_equiv_sets: &[usize]) -> f64 {
         if used_equiv_sets.is_empty() {
             return min_base_card;
         }
@@ -609,62 +688,40 @@ impl CardinalityEstimator {
             return 1.0;
         }
 
+        let min_base_card = edge
+            .join_set
+            .iter()
+            .map(|id| {
+                self.graph
+                    .get_relation(id)
+                    .map(|r| r.base_cardinality)
+                    .unwrap_or(1.0)
+            })
+            .fold(f64::INFINITY, f64::min)
+            .max(1.0);
+
         // Gather the referenced equivalence sets in a stable order for floating-point multiplication.
         let used_equiv_sets = self.edge_equiv_sets(edge);
-        self.get_tdom_for_equiv_sets(edge, &used_equiv_sets)
+        self.tdom_for_equiv_sets(min_base_card, &used_equiv_sets)
     }
 
     /// Estimate join cardinality for a specific split (used by PlanEnumerator).
     ///
     /// Computes the incremental reduction `(D(left_set) * D(right_set)) / D(left_set | right_set)`
-    /// from the canonical spanning/cycle basis so cyclic subplan cardinalities do not depend on the
-    /// join order in which edges were closed.
+    /// from the cached canonical spanning/cycle basis so cyclic subplan cardinalities do not depend
+    /// on the join order in which edges were closed.
     pub fn estimate_join_cardinality(
-        &self,
+        &mut self,
         left_set: JoinSet,
         right_set: JoinSet,
         left_card: f64,
         right_card: f64,
-        connecting_edge_indices: &[usize],
     ) -> f64 {
-        let collect_internal = |subplan: JoinSet| -> Vec<(usize, &JoinEdge)> {
-            if subplan.cardinality() <= 1 {
-                return Vec::new();
-            }
-            self.graph
-                .edges
-                .iter()
-                .enumerate()
-                .filter(|(_, edge)| edge.join_set.is_subset(&subplan))
-                .collect()
-        };
-
-        let left_edges = collect_internal(left_set);
-        let right_edges = collect_internal(right_set);
-        let d_left = self.estimate_edges_reduction_factor(left_set, left_edges.clone());
-        let d_right = self.estimate_edges_reduction_factor(right_set, right_edges.clone());
-
-        let mut seen_indices = BTreeSet::new();
-        let mut parent_edges = Vec::with_capacity(
-            left_edges.len() + right_edges.len() + connecting_edge_indices.len(),
-        );
-        for (idx, edge) in left_edges.into_iter().chain(right_edges) {
-            if seen_indices.insert(idx) {
-                parent_edges.push((idx, edge));
-            }
-        }
-        for &idx in connecting_edge_indices {
-            if let Some(edge) = self.graph.edges.get(idx)
-                && seen_indices.insert(idx)
-            {
-                parent_edges.push((idx, edge));
-            }
-        }
-
-        let parent_set = left_set | right_set;
-        let d_parent = self.estimate_edges_reduction_factor(parent_set, parent_edges);
+        let d_left = self.get_or_compute_reduction_factor(left_set);
+        let d_right = self.get_or_compute_reduction_factor(right_set);
+        let d_parent = self.get_or_compute_reduction_factor(left_set | right_set);
         if d_parent > 0.0 && d_parent.is_finite() {
-            left_card * right_card * (d_left * d_right / d_parent)
+            left_card * right_card * (d_left * d_right / d_parent).clamp(0.0, 1.0)
         } else {
             left_card * right_card
         }
@@ -768,13 +825,12 @@ mod tests {
             vec![],
         ))?;
 
-        let estimator = CardinalityEstimator::new(graph);
+        let mut estimator = CardinalityEstimator::new(graph);
         let out = estimator.estimate_join_cardinality(
             JoinSet::new_singleton(0)?,
             JoinSet::new_singleton(1)?,
             1_000_000.0,
             1_000_000.0,
-            &[0],
         );
 
         // For theta joins, we should not estimate an unrealistically tiny output.
@@ -1099,7 +1155,7 @@ mod tests {
             )],
         ))?;
 
-        let estimator = CardinalityEstimator::new(graph);
+        let mut estimator = CardinalityEstimator::new(graph);
         let s01 = JoinSet::from_iter([0, 1])?;
         let edges = estimator.get_edges_contained_in_set(s01);
         assert_eq!(edges.len(), 1);
@@ -1113,7 +1169,6 @@ mod tests {
             JoinSet::new_singleton(1)?,
             400_000.0,
             60_000_000.0,
-            &[0],
         );
         assert!((join_card - 12_000_000.0).abs() < 1e-6);
 
@@ -1549,14 +1604,12 @@ mod tests {
             JoinSet::new_singleton(1)?,
             216_000_000.0,
             384_160.0,
-            &[0],
         );
         let via_wr_cd1 = estimator.estimate_join_cardinality(
             JoinSet::from_iter([0, 1])?,
             JoinSet::new_singleton(2)?,
             wr_cd1,
             1_920_800.0,
-            &[1, 2],
         );
 
         // Order B: (cd1 ⋈ cd2) ⋈ wr
@@ -1565,14 +1618,12 @@ mod tests {
             JoinSet::new_singleton(2)?,
             384_160.0,
             1_920_800.0,
-            &[2],
         );
         let via_cd1_cd2 = estimator.estimate_join_cardinality(
             JoinSet::from_iter([1, 2])?,
             JoinSet::new_singleton(0)?,
             cd1_cd2,
             216_000_000.0,
-            &[0, 1],
         );
 
         // Must NOT collapse to 22.5 rows; should be 4,320,000 across all paths.
@@ -1637,7 +1688,6 @@ mod tests {
             JoinSet::new_singleton(1)?,
             1_000.0,
             1_000.0,
-            &[0],
         );
         assert!((r01 - 10_000.0).abs() < 1e-6);
 
@@ -1648,7 +1698,6 @@ mod tests {
             JoinSet::new_singleton(2)?,
             r01,
             1_000.0,
-            &[1, 2],
         );
         let set_012 = estimator.estimate_cardinality(JoinSet::from_iter([0, 1, 2])?)?;
         assert!((r012 - 100_000.0).abs() < 1e-6, "r012={r012}");
@@ -1721,7 +1770,6 @@ mod tests {
             JoinSet::new_singleton(1)?,
             100.0,
             100.0,
-            &[0],
         );
         assert!((ab - 1_000.0).abs() < 1e-6, "ab={ab}");
 
@@ -1730,7 +1778,6 @@ mod tests {
             JoinSet::new_singleton(2)?,
             ab,
             100.0,
-            &[1, 2],
         );
         let set_abc = estimator.estimate_cardinality(JoinSet::from_iter([0, 1, 2])?)?;
         assert!((abc - 1_000.0).abs() < 1e-6, "abc={abc}");
@@ -1811,14 +1858,12 @@ mod tests {
             JoinSet::new_singleton(1)?,
             1_000.0,
             1_000.0,
-            &[0],
         );
         let via_ab = estimator.estimate_join_cardinality(
             JoinSet::from_iter([0, 1])?,
             JoinSet::new_singleton(2)?,
             ab,
             1_000.0,
-            &[1, 2],
         );
 
         let ac = estimator.estimate_join_cardinality(
@@ -1826,19 +1871,172 @@ mod tests {
             JoinSet::new_singleton(2)?,
             1_000.0,
             1_000.0,
-            &[1],
         );
         let via_ac = estimator.estimate_join_cardinality(
             JoinSet::from_iter([0, 2])?,
             JoinSet::new_singleton(1)?,
             ac,
             1_000.0,
-            &[0, 2],
         );
 
         assert!((set_abc - 100.0).abs() < 1e-6, "set_abc={set_abc}");
         assert!((via_ab - 100.0).abs() < 1e-6, "via_ab={via_ab}");
         assert!((via_ac - 100.0).abs() < 1e-6, "via_ac={via_ac}");
         Ok(())
+    }
+
+    #[test]
+    fn test_mixed_known_and_unknown_triangle_never_exceeds_cross_product() -> Result<()> {
+        // Three 1,000,000-row relations:
+        // - AB has absent distinct stats => TDom = 1,000,000 (unknown)
+        // - AC and BC have Exact(10) distinct stats => TDom = 10 (known)
+        // Maximum-TDom Kruskal ordering must keep AB in the spanning tree of {A, B, C} so
+        // D({A, B, C}) >= D({A, B}) * D({C}) and joining {A, B} with {C} never exceeds the
+        // cross product `ab * 1_000_000`.
+        let mut graph = QueryGraph::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k_ab", DataType::Int32, false),
+            Field::new("k_ac", DataType::Int32, false),
+            Field::new("k_bc", DataType::Int32, false),
+        ]));
+        for id in 0..3 {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.column_statistics[1].distinct_count = Precision::Exact(10);
+            stats.column_statistics[2].distinct_count = Precision::Exact(10);
+            graph.add_relation(RelationNode::new(
+                Arc::new(EmptyExec::new(schema.clone())),
+                id,
+                1_000_000.0,
+                1_000_000.0,
+                stats,
+            ));
+        }
+        let dummy_eq = || -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("c", 0)),
+                Operator::Eq,
+                Arc::new(Column::new("c", 0)),
+            ))
+        };
+        let sc = |rel: usize, col: usize| StableColumn {
+            relation_id: rel,
+            column_index: col,
+            name: format!("R{rel}.C{col}"),
+        };
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            dummy_eq(),
+            JoinType::Inner,
+            vec![(sc(0, 0), sc(1, 0))],
+        ))?;
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(2)?,
+            dummy_eq(),
+            JoinType::Inner,
+            vec![(sc(0, 1), sc(2, 1))],
+        ))?;
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(1)?,
+            JoinSet::new_singleton(2)?,
+            dummy_eq(),
+            JoinType::Inner,
+            vec![(sc(1, 2), sc(2, 2))],
+        ))?;
+
+        let mut estimator = CardinalityEstimator::new(graph);
+        let set_abc = estimator.estimate_cardinality(JoinSet::from_iter([0, 1, 2])?)?;
+
+        let ab = estimator.estimate_join_cardinality(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            1_000_000.0,
+            1_000_000.0,
+        );
+        let via_ab = estimator.estimate_join_cardinality(
+            JoinSet::from_iter([0, 1])?,
+            JoinSet::new_singleton(2)?,
+            ab,
+            1_000_000.0,
+        );
+        let ac = estimator.estimate_join_cardinality(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(2)?,
+            1_000_000.0,
+            1_000_000.0,
+        );
+        let via_ac = estimator.estimate_join_cardinality(
+            JoinSet::from_iter([0, 2])?,
+            JoinSet::new_singleton(1)?,
+            ac,
+            1_000_000.0,
+        );
+
+        assert!(
+            via_ab <= ab * 1_000_000.0,
+            "via_ab={via_ab} exceeded cross product {}",
+            ab * 1_000_000.0
+        );
+        // Expected: (10^6)^3 / (1_000_000 * 10 * 10) = 10_000_000_000 across all join orders.
+        let expected = 10_000_000_000.0;
+        assert!(
+            (set_abc - expected).abs() < 1e-2,
+            "set_abc={set_abc}, expected={expected}"
+        );
+        assert!(
+            (via_ab - expected).abs() < 1e-2,
+            "via_ab={via_ab}, expected={expected}"
+        );
+        assert!(
+            (via_ac - expected).abs() < 1e-2,
+            "via_ac={via_ac}, expected={expected}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_column_domain_upper_bound_rejects_mismatched_schema_or_scalar_type() {
+        let out_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let two_col_schema = Arc::new(Schema::new(vec![
+            Field::new("year", DataType::Int32, false),
+            Field::new("id", DataType::Int32, false),
+        ]));
+
+        // Mismatched column_statistics length (2 stats for a 1-column schema) must return None.
+        let mut unmapped_stats = Statistics::new_unknown(&two_col_schema);
+        unmapped_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Int32(Some(1900)));
+        unmapped_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(2100)));
+        let rel_len_mismatch = RelationNode::new(
+            Arc::new(EmptyExec::new(out_schema.clone())),
+            0,
+            1_000_000.0,
+            1_000_000.0,
+            unmapped_stats,
+        );
+        assert_eq!(
+            CardinalityEstimator::column_domain_upper_bound(&rel_len_mismatch, 0),
+            None
+        );
+
+        // Mismatched ScalarValue DataType (Int64 bounds for an Int32 field) must return None.
+        let mut wrong_type_stats = Statistics::new_unknown(&out_schema);
+        wrong_type_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Int64(Some(1)));
+        wrong_type_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Int64(Some(10)));
+        let rel_type_mismatch = RelationNode::new(
+            Arc::new(EmptyExec::new(out_schema)),
+            1,
+            1_000_000.0,
+            1_000_000.0,
+            wrong_type_stats,
+        );
+        assert_eq!(
+            CardinalityEstimator::column_domain_upper_bound(&rel_type_mismatch, 0),
+            None
+        );
     }
 }
