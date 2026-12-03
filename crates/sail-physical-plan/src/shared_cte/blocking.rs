@@ -16,12 +16,14 @@ use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
-use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::sorts::sort::SortExec as DfSortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec as DfSortPreservingMergeExec;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_common::JoinType;
 
 use crate::shared_cte::SharedCteScanExec;
+use crate::sorts::sort::SortExec;
+use crate::sorts::sort_preserving_merge::SortPreservingMergeExec;
 
 /// Returns whether the plan holds its whole output before it returns any row of it, in
 /// memory that the plan itself takes, so that the rows that a shared CTE keeps for a
@@ -34,7 +36,7 @@ pub fn holds_output(plan: &Arc<dyn ExecutionPlan>) -> bool {
     let plan = through(plan, true);
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
         holds_groups(aggregate)
-    } else if plan.is::<SortExec>() {
+    } else if plan.is::<SortExec>() || plan.is::<DfSortExec>() {
         true
     } else if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
         holds_window(plan, window.window_expr())
@@ -68,10 +70,10 @@ fn holds_window(plan: &Arc<dyn ExecutionPlan>, expressions: &[Arc<dyn WindowExpr
     expressions.iter().all(|expr| {
         expr.field()
             .is_ok_and(|field| field.data_type().primitive_width().is_some())
-    }) && plan
-        .children()
-        .first()
-        .is_some_and(|input| through(input, false).is::<SortExec>())
+    }) && plan.children().first().is_some_and(|input| {
+        let base = through(input, false);
+        base.is::<SortExec>() || base.is::<DfSortExec>()
+    })
 }
 
 fn holds_semi_join(
@@ -124,6 +126,7 @@ fn moves(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<RepartitionExec>()
         || plan.is::<CoalescePartitionsExec>()
         || plan.is::<SortPreservingMergeExec>()
+        || plan.is::<DfSortPreservingMergeExec>()
         // The subqueries return one value each, which the input reads.
         || plan.is::<ScalarSubqueryExec>()
         || plan

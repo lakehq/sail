@@ -26,8 +26,7 @@ use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
-use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec as DfSortPreservingMergeExec;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     replace_children_if_necessary,
@@ -55,6 +54,8 @@ use sail_physical_plan::shared_cte::{
     SharedCte, SharedCteExec, SharedCteScanExec, project_shared_cte_input,
     sanitize_stage_safe_equivalence_properties,
 };
+use sail_physical_plan::sorts::sort::SortExec;
+use sail_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_graph::{
@@ -308,7 +309,9 @@ fn ensure_worker_input_for_driver_commit(
         if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
             return has_exchange(cooperative.input());
         }
-        plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>()
+        plan.is::<CoalescePartitionsExec>()
+            || plan.is::<SortPreservingMergeExec>()
+            || plan.is::<DfSortPreservingMergeExec>()
     }
 
     Ok(plan
@@ -617,6 +620,9 @@ fn is_plain_exchange(plan: &dyn ExecutionPlan) -> bool {
         || plan
             .downcast_ref::<SortPreservingMergeExec>()
             .is_some_and(|merge| merge.fetch().is_none())
+        || plan
+            .downcast_ref::<DfSortPreservingMergeExec>()
+            .is_some_and(|merge| merge.fetch().is_none())
 }
 
 fn repartition_ordering_to_restore(repartition: &RepartitionExec) -> Option<&LexOrdering> {
@@ -853,6 +859,7 @@ fn plan_job_graph_stages(
         || plan.is::<RangeShuffleExec>()
         || plan.is::<CoalescePartitionsExec>()
         || plan.is::<SortPreservingMergeExec>()
+        || plan.is::<DfSortPreservingMergeExec>()
         || plan.is::<CoalesceExec>()
     {
         let child = plan.children().one()?;
@@ -999,7 +1006,9 @@ fn plan_job_graph_stages(
         } else {
             PlannedSubtree::without_pending_scalar_subquery_expr(shuffled)
         }
-    } else if subtree.plan.is::<SortPreservingMergeExec>() {
+    } else if subtree.plan.is::<SortPreservingMergeExec>()
+        || subtree.plan.is::<DfSortPreservingMergeExec>()
+    {
         let child = subtree.only_child()?;
         let plan = replace_children_if_necessary(
             subtree.plan.clone(),
@@ -1775,8 +1784,6 @@ mod tests {
     use datafusion::physical_plan::limit::GlobalLimitExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
-    use datafusion::physical_plan::sorts::sort::SortExec;
-    use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
     use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
     use sail_catalog::command::CatalogCommand;
@@ -1789,6 +1796,8 @@ mod tests {
     use sail_physical_plan::coalesce::CoalesceExec;
     use sail_physical_plan::key_distribution::KeyDistributionExec;
     use sail_physical_plan::repartition::ExplicitRepartitionExec;
+    use sail_physical_plan::sorts::sort::SortExec;
+    use sail_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 
     use super::{JobGraph, JobGraphOptions, create_scalar_subquery_input};
     use crate::job_graph::{

@@ -18,8 +18,8 @@ use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
-use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::sorts::sort::SortExec as DfSortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec as DfSortPreservingMergeExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::unnest::UnnestExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -33,6 +33,8 @@ use crate::range_repartition::RangeRepartitionExec;
 use crate::repartition::ExplicitRepartitionExec;
 use crate::seeded_random::SeededRandomExec;
 use crate::shared_cte::{SharedCteExec, SharedCteScanExec};
+use crate::sorts::sort::SortExec;
+use crate::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use crate::spark_partition_id::SparkPartitionIdExec;
 use crate::tail::TailExec;
 
@@ -59,6 +61,9 @@ pub fn keeps_rows_in_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan
             .downcast_ref::<SortExec>()
             .is_some_and(SortExec::preserve_partitioning)
+        || plan
+            .downcast_ref::<DfSortExec>()
+            .is_some_and(DfSortExec::preserve_partitioning)
         || is_partition_sensitive(plan)
 }
 
@@ -185,7 +190,9 @@ pub fn has_layout_or_sort_on_spine(plan: &Arc<dyn ExecutionPlan>) -> bool {
             || plan.is::<RangeRepartitionExec>()
             || plan.is::<CoalesceExec>()
             || plan.is::<SortPreservingMergeExec>()
+            || plan.is::<DfSortPreservingMergeExec>()
             || plan.is::<SortExec>()
+            || plan.is::<DfSortExec>()
             || plan.is::<TailExec>()
         {
             return true;

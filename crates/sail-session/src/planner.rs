@@ -96,6 +96,7 @@ use sail_physical_plan::shared_cte::{
     SharedCte, SharedCteRestriction, ctes_read_again, shared_cte_restrictions,
 };
 use sail_physical_plan::show_string::ShowStringExec;
+use sail_physical_plan::sorts::rewrite_sort_exec;
 use sail_physical_plan::spark_partition_id::SparkPartitionIdExec;
 use sail_physical_plan::streaming::collector::StreamCollectorExec;
 use sail_physical_plan::streaming::filter::StreamFilterExec;
@@ -141,7 +142,8 @@ impl QueryPlanner for ExtensionQueryPlanner {
             self.restrict_shared_ctes(session, &plan, &mut bodies, &mut shared_ctes)
                 .await?;
         }
-        shared_ctes.finish(plan)
+        let plan = shared_ctes.finish(plan)?;
+        rewrite_sort_exec(plan)
     }
 }
 

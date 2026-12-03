@@ -16,7 +16,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use log::{debug, warn};
-use sail_common_datafusion::data_type::run_end_batch_size;
+use sail_common_datafusion::data_type::coalesce_batch_size;
 use sail_common_datafusion::extension::EagerShuffleRead;
 use tokio::runtime::Handle;
 
@@ -188,8 +188,10 @@ impl ExecutionPlan for ShuffleReadExec {
         .try_flatten();
         let output: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(self.schema(), output));
+        let configured_batch_size = context.session_config().batch_size();
         // Unbounded inputs and commit readers must emit each batch promptly without coalescing.
         if self.properties.boundedness.is_unbounded()
+            || configured_batch_size <= 1
             || context
                 .session_config()
                 .get_extension::<EagerShuffleRead>()
@@ -199,8 +201,7 @@ impl ExecutionPlan for ShuffleReadExec {
         }
         // The reader has merged the producers for this partition. Share one
         // coalescer across them instead of buffering each producer separately.
-        let Some(target_batch_size) =
-            run_end_batch_size(&self.schema(), context.session_config().batch_size())
+        let Some(target_batch_size) = coalesce_batch_size(&self.schema(), configured_batch_size)
         else {
             return Ok(output);
         };
@@ -511,6 +512,89 @@ mod tests {
             })?;
         assert_eq!(first.num_rows(), 1);
         assert!(matches!(eager.next().await, Some(Err(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_coalescing_narrow_dictionary_batches_and_batch_size_one() -> Result<()> {
+        use datafusion::arrow::array::{DictionaryArray, Int8Array, StringArray};
+        use datafusion::arrow::datatypes::Int8Type;
+
+        #[derive(Debug)]
+        struct FixedBatchesReader(Vec<RecordBatch>);
+
+        #[tonic::async_trait]
+        impl TaskStreamReader for FixedBatchesReader {
+            async fn open(&self, _partition: usize) -> Result<TaskStreamSource> {
+                Ok(Box::pin(futures::stream::iter(
+                    self.0.clone().into_iter().map(Ok),
+                )))
+            }
+
+            fn close_unopened(&self) -> bool {
+                false
+            }
+
+            async fn release(&self, _partition: usize) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dict_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        let dict_schema = Arc::new(Schema::new(vec![Field::new("s", dict_type, true)]));
+        let mk_dict_batch = |offset: usize| -> Result<RecordBatch> {
+            let vals: Vec<String> = (offset..offset + 100).map(|i| format!("v_{i}")).collect();
+            let keys = Int8Array::from_iter_values(0..100i8);
+            let arr =
+                DictionaryArray::<Int8Type>::try_new(keys, Arc::new(StringArray::from(vals)))?;
+            Ok(RecordBatch::try_new(
+                Arc::clone(&dict_schema),
+                vec![Arc::new(arr)],
+            )?)
+        };
+        let b1 = mk_dict_batch(0)?;
+        let b2 = mk_dict_batch(100)?; // 200 combined values > 128 Int8 capacity
+        let dict_props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&dict_schema)),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let dict_exec = ShuffleReadExec::new(
+            Arc::new(FixedBatchesReader(vec![b1, b2])),
+            dict_props,
+            false,
+        );
+        let out: Vec<RecordBatch> = dict_exec
+            .execute(0, Arc::new(TaskContext::default()))?
+            .try_collect()
+            .await?;
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].num_rows(), 100);
+        assert_eq!(out[1].num_rows(), 100);
+
+        // Also verify batch_size == 1 passes multi-row batches through unsliced.
+        let int_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let five_rows = RecordBatch::try_new(
+            Arc::clone(&int_schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5]))],
+        )?;
+        let int_props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&int_schema)),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let int_exec = ShuffleReadExec::new(
+            Arc::new(FixedBatchesReader(vec![five_rows])),
+            int_props,
+            false,
+        );
+        let cfg = datafusion::prelude::SessionConfig::new().with_batch_size(1);
+        let ctx_bs1 = Arc::new(TaskContext::default().with_session_config(cfg));
+        let out_bs1: Vec<RecordBatch> = int_exec.execute(0, ctx_bs1)?.try_collect().await?;
+        assert_eq!(out_bs1.len(), 1);
+        assert_eq!(out_bs1[0].num_rows(), 5);
         Ok(())
     }
 }

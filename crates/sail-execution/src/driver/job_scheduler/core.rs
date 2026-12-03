@@ -2186,12 +2186,12 @@ pub(super) mod tests {
         use datafusion::execution::TaskContext;
         use datafusion::physical_expr::expressions::col;
         use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-        use datafusion::physical_plan::sorts::sort::SortExec;
-        use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
         use datafusion::prelude::SessionContext;
         use sail_common::actor::{ActorContext, ActorSystem};
         use sail_common::config::{AppConfig, SystemCatalogStore};
         use sail_common::runtime::RuntimeHandle;
+        use sail_physical_plan::sorts::sort::SortExec;
+        use sail_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 
         use super::JobScheduler;
         use crate::driver::job_scheduler::JobSchedulerOptions;

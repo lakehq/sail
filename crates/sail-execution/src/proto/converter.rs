@@ -7,12 +7,15 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, FieldRef, Float16Type, Schema};
 use datafusion::common::metadata::FieldMetadata;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Result, ScalarValue, plan_datafusion_err, plan_err};
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion::logical_expr::{HigherOrderUDF, LambdaParametersProgress, ValueOrLambda};
 use datafusion::physical_expr::expressions::{LambdaExpr, LambdaVariable, Literal};
 use datafusion::physical_expr::{HigherOrderFunctionExpr, PhysicalExpr};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::sorts::sort::SortExec as DfSortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec as DfSortPreservingMergeExec;
+use datafusion::physical_plan::{ExecutionPlan, replace_children_if_necessary};
 use datafusion_proto::physical_plan::to_proto::serialize_physical_expr_with_converter;
 use datafusion_proto::physical_plan::{
     PhysicalExtensionCodec, PhysicalPlanDecodeContext, PhysicalPlanNodeExt,
@@ -22,6 +25,8 @@ use datafusion_proto::protobuf::{
     PhysicalExprNode, PhysicalExtensionExprNode, PhysicalPlanNode, physical_expr_node,
 };
 use prost::Message;
+use sail_physical_plan::sorts::sort::SortExec as SailSortExec;
+use sail_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec as SailSortPreservingMergeExec;
 
 use crate::plan::r#gen::extended_physical_expr_node::ExprKind;
 use crate::plan::r#gen::{
@@ -30,6 +35,40 @@ use crate::plan::r#gen::{
 };
 use crate::proto::decode::{try_decode_field_ref, try_decode_higher_order_udf};
 use crate::proto::encode::{try_encode_field_ref, try_encode_higher_order_udf};
+
+pub(super) fn rewrite_sail_sorts_to_df(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(sail_sort_node_to_df).data()
+}
+
+fn sail_sort_node_to_df(
+    node: Arc<dyn ExecutionPlan>,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if let Some(sort) = node.downcast_ref::<SailSortExec>() {
+        let df_sort: Arc<dyn ExecutionPlan> = match sort.topk_delegate() {
+            Some(delegate) => replace_children_if_necessary(
+                Arc::clone(delegate) as Arc<dyn ExecutionPlan>,
+                vec![Arc::clone(sort.input())],
+            )?,
+            None => Arc::new(
+                DfSortExec::new(sort.expr().clone(), Arc::clone(sort.input()))
+                    .with_fetch(sort.fetch())
+                    .with_preserve_partitioning(sort.preserve_partitioning()),
+            ),
+        };
+        return Ok(Transformed::yes(df_sort));
+    }
+    if let Some(spm) = node.downcast_ref::<SailSortPreservingMergeExec>() {
+        let df_spm: Arc<dyn ExecutionPlan> = Arc::new(
+            DfSortPreservingMergeExec::new(spm.expr().clone(), Arc::clone(spm.input()))
+                .with_fetch(spm.fetch())
+                .with_round_robin_repartition(spm.enable_round_robin_repartition()),
+        );
+        return Ok(Transformed::yes(df_spm));
+    }
+    Ok(Transformed::no(node))
+}
 
 #[derive(Default)]
 pub(super) struct RemotePhysicalProtoConverter {
@@ -48,15 +87,16 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         proto: &PhysicalPlanNode,
         ctx: &PhysicalPlanDecodeContext<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if let Some(results) = ctx.scalar_subquery_results() {
+        let plan = if let Some(results) = ctx.scalar_subquery_results() {
             let converter = ScopedPhysicalProtoConverter {
                 inner: self,
                 results,
             };
-            converter.default_proto_to_execution_plan(proto, ctx)
+            converter.default_proto_to_execution_plan(proto, ctx)?
         } else {
-            self.default_proto_to_execution_plan(proto, ctx)
-        }
+            self.default_proto_to_execution_plan(proto, ctx)?
+        };
+        Ok(sail_physical_plan::sorts::rewrite_sort_node(plan).data)
     }
 
     fn execution_plan_to_proto(
@@ -64,7 +104,8 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         plan: &Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<PhysicalPlanNode> {
-        PhysicalPlanNode::try_from_physical_plan_with_converter(Arc::clone(plan), codec, self)
+        let plan = sail_sort_node_to_df(Arc::clone(plan))?.data;
+        PhysicalPlanNode::try_from_physical_plan_with_converter(plan, codec, self)
     }
 
     fn proto_to_physical_expr(
@@ -712,6 +753,69 @@ mod tests {
             );
         }
         assert_eq!(decoded.schema(), plan.schema());
+        Ok(())
+    }
+
+    #[test]
+    fn sail_sort_and_sort_preserving_merge_proto_round_trip() -> Result<()> {
+        use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+
+        let codec = DefaultPhysicalExtensionCodec {};
+        let task_ctx = TaskContext::default();
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("k", 0)))])
+                .ok_or_else(|| plan_datafusion_err!("empty ordering"))?;
+
+        let sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SailSortExec::new(ordering.clone(), Arc::clone(&input))
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(25)),
+        );
+        let spm: Arc<dyn ExecutionPlan> =
+            Arc::new(SailSortPreservingMergeExec::new(ordering, sort).with_fetch(Some(10)));
+
+        let bytes = crate::proto::encode::try_encode_physical_plan(&codec, Arc::clone(&spm))?;
+        let decoded = crate::proto::decode::try_decode_physical_plan(&task_ctx, &codec, &bytes)?;
+
+        let decoded_spm = decoded
+            .downcast_ref::<SailSortPreservingMergeExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected SailSortPreservingMergeExec"))?;
+        assert_eq!(decoded_spm.fetch(), Some(10));
+        let decoded_sort = decoded_spm
+            .input()
+            .downcast_ref::<SailSortExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected SailSortExec"))?;
+        assert_eq!(decoded_sort.fetch(), Some(25));
+        assert!(decoded_sort.preserve_partitioning());
+        assert!(decoded_sort.topk_delegate().is_some());
+
+        // Extension-wrapped sort nodes must also round-trip: `datafusion-proto`
+        // encodes extension children directly via `try_from_physical_plan_with_converter`
+        // without calling `proto_converter.execution_plan_to_proto`.
+        let remote_codec = crate::proto::RemoteExecutionCodec;
+        let wrapped: Arc<dyn ExecutionPlan> =
+            Arc::new(sail_physical_plan::tail::TailExec::new(Arc::clone(&spm), 5));
+        let wrapped_bytes =
+            crate::proto::encode::encode_remote_physical_plan(&remote_codec, wrapped)?;
+        let decoded_wrapped = crate::proto::decode::decode_remote_physical_plan(
+            &task_ctx,
+            &remote_codec,
+            &wrapped_bytes,
+        )?;
+        let decoded_tail = decoded_wrapped
+            .downcast_ref::<sail_physical_plan::tail::TailExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected TailExec"))?;
+        let decoded_inner_spm = decoded_tail
+            .input()
+            .downcast_ref::<SailSortPreservingMergeExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected SailSortPreservingMergeExec"))?;
+        let decoded_inner_sort = decoded_inner_spm
+            .input()
+            .downcast_ref::<SailSortExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected SailSortExec"))?;
+        assert_eq!(decoded_inner_sort.fetch(), Some(25));
         Ok(())
     }
 }

@@ -17,7 +17,6 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::metrics::Count;
-use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{EmptyRecordBatchStream, ExecutionPlan};
@@ -28,7 +27,7 @@ use datafusion_common::{
 };
 use futures::StreamExt;
 use object_store::path::Path;
-use sail_common_datafusion::data_type::coalesce_batch_size;
+use sail_physical_plan::sorts::sort::SortExec;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::listing::partition_write::{
@@ -441,29 +440,7 @@ impl Overflow {
             .chain(ordering.into_iter().flat_map(|x| x.iter().cloned()));
         let order = LexOrdering::new(order)
             .ok_or_else(|| internal_datafusion_err!("empty ordering for partition keys"))?;
-        let configured_batch_size = context.session_config().batch_size();
-        let has_narrow_index = coalesce_batch_size(&schema, usize::MAX) != Some(usize::MAX);
-        let sort_batch_size = coalesce_batch_size(&schema, configured_batch_size).unwrap_or(1);
-        let sort_context = if has_narrow_index {
-            let mut config = context
-                .session_config()
-                .clone()
-                .with_batch_size(sort_batch_size);
-            config.options_mut().execution.sort_in_place_threshold_bytes = 0;
-            Arc::new(TaskContext::new(
-                context.task_id(),
-                context.session_id(),
-                config,
-                context.scalar_functions().clone(),
-                context.higher_order_functions().clone(),
-                context.aggregate_functions().clone(),
-                context.window_functions().clone(),
-                context.runtime_env(),
-            ))
-        } else {
-            Arc::clone(context)
-        };
-        let mut stream = SortExec::new(order, Arc::new(input)).execute(0, sort_context)?;
+        let mut stream = SortExec::new(order, Arc::new(input)).execute(0, Arc::clone(context))?;
         let (output, sorted) = channel(OVERFLOW_CHANNEL_CAPACITY);
         let sort = SpawnedTask::spawn(async move {
             while let Some(batch) = stream.next().await {

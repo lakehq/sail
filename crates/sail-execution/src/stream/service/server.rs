@@ -3,16 +3,19 @@
 use std::fmt::Debug;
 use std::pin::Pin;
 
-use arrow_flight::encode::FlightDataEncoderBuilder;
+use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::FlightService;
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use log::debug;
 use prost::Message;
+use sail_common_datafusion::array::record_batch::{
+    collapse_direct_nested_dictionaries, has_direct_nested_dictionary,
+};
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status, Streaming, async_trait};
 
@@ -113,19 +116,31 @@ impl<K> TaskStreamFlightServer<K> {
 type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
 /// Encodes a task stream as Flight data. The stream can have the data of several
-/// tasks in arbitrary order, since the encoder keeps no state from one batch to the
-/// next other than the schema of the first batch, and the sink of a task gives the
-/// batches of all tasks of a stage the schema of the stage.
+/// tasks in arbitrary order: replacement dictionary batches are emitted whenever a
+/// batch's dictionary values differ from the previous batch, and the sink of a task
+/// gives the batches of all tasks of a stage the schema of the stage.
 pub(super) fn encode_task_stream(
     stream: TaskStreamSource,
     compression: ShuffleCompression,
 ) -> Result<impl Stream<Item = Result<FlightData, Status>> + Send + 'static, Status> {
-    let stream = stream.map_err(|e| FlightError::Tonic(Box::new(e.into())));
+    let mut collapse_nested_dict: Option<bool> = None;
+    let stream = stream.map(move |item| {
+        let batch = item.map_err(|e| FlightError::Tonic(Box::new(e.into())))?;
+        let collapse = *collapse_nested_dict
+            .get_or_insert_with(|| has_direct_nested_dictionary(batch.schema_ref()));
+        if collapse {
+            collapse_direct_nested_dictionaries(&batch)
+                .map_err(|e| FlightError::ExternalError(Box::new(e)))
+        } else {
+            Ok(batch)
+        }
+    });
     let options = compression
         .ipc_write_options()
         .map_err(|e| Status::internal(e.to_string()))?;
     Ok(FlightDataEncoderBuilder::new()
         .with_options(options)
+        .with_dictionary_handling(DictionaryHandling::Resend)
         .build(stream)
         .map_err(Status::from))
 }

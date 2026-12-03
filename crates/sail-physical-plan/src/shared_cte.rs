@@ -19,7 +19,6 @@ use datafusion::physical_plan::joins::NestedLoopJoinExec;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet, SpillMetrics};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::repartition::RepartitionExec;
-use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -31,6 +30,7 @@ use futures::StreamExt;
 use crate::range_repartition::{apply_with_samples, transform_up_with_samples};
 use crate::scalar_subquery::expr_uses_scalar_subquery;
 use crate::shared_cte::tee::{Tee, TeeReader};
+use crate::sorts::sort::SortExec;
 
 pub mod blocking;
 mod tee;

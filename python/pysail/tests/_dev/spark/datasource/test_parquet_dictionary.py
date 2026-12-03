@@ -10,7 +10,6 @@ read the files that Sail writes, and every value is compared with the input.
 
 import datetime
 import decimal
-import os
 
 import numpy as np
 import pyarrow as pa
@@ -111,13 +110,11 @@ def dictionary_input(request, tmp_path_factory):
 _WRITES = {
     "plain": lambda df: df.write,
     "coalesce": lambda df: df.coalesce(1).write,
+    "repartition": lambda df: df.repartition(4).write,
+    "order_by": lambda df: df.orderBy("id").write,
     "partition_by": lambda df: df.write.partitionBy("p"),
     "partition_by_one_open_file": lambda df: df.write.partitionBy("p").option("max_open_files_per_task", "1"),
 }
-
-# An exchange of rows between the workers of a cluster does not combine batches
-# that have dictionaries of their own.
-_EXCHANGES_ROWS = os.environ.get("SAIL_MODE") in ("local-cluster", "kubernetes-cluster")
 
 
 def _read_files(path, key_type):
@@ -156,8 +153,6 @@ def _checksums(df):
 
 @pytest.mark.parametrize("write", _WRITES.keys())
 def test_parquet_dictionary_columns_are_read_back(spark, dictionary_input, tmp_path, write):
-    if _EXCHANGES_ROWS and write != "plain":
-        pytest.skip("the rows of the write are exchanged between the workers of the cluster")
     key_type, source, plain, expected = dictionary_input
     path = tmp_path / "table"
     _WRITES[write](spark.read.format("arrow").load(str(source))).parquet(str(path))
@@ -452,3 +447,25 @@ def test_pyarrow_narrow_dictionary_merge_schema_and_partition_pruning(spark, tmp
         "count(extra)",
     ).collect() == [(300, 300, decimal.Decimal("2.99"), 0)]
     assert df.groupBy("p").count().orderBy("p").collect() == [(1, 300), (2, 10)]
+
+
+def test_narrow_dictionary_sort_and_topk(spark, dictionary_input, tmp_path):
+    key_type, source, _, expected = dictionary_input
+    df = spark.read.format("arrow").load(str(source))
+
+    topk_path = tmp_path / "topk"
+    df.orderBy("id").limit(150).write.parquet(str(topk_path))
+    topk_rows = _read_files(topk_path, key_type)
+    assert topk_rows == {row_id: expected[row_id] for row_id in range(150)}
+
+    sorted_path = tmp_path / "sorted_string"
+    df.orderBy("string").write.parquet(str(sorted_path))
+    assert _read_files(sorted_path, key_type) == expected
+    sorted_files = sorted(sorted_path.rglob("*.parquet"))
+    assert len(sorted_files) == 1
+    sorted_strings = pq.ParquetFile(sorted_files[0]).read(columns=["string"]).column("string").to_pylist()
+    expected_strings = sorted(
+        (row["string"] for row in expected.values()),
+        key=lambda v: (v is not None, v or ""),
+    )
+    assert sorted_strings == expected_strings

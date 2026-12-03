@@ -7949,11 +7949,11 @@ async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> R
                     .downcast_ref::<sail_physical_plan::writer_input::WriterInputExec>()
                     .map(|w| Arc::clone(w.input()))
                     .unwrap_or(resolved);
-                // The distributed rows have no dictionaries, and the distribution is the input
-                // of the plan that replaces them, so that the optimizer adds no repartition.
-                assert!(input.children()[0].is::<KeyDistributionExec>());
+                // Dictionary columns are preserved through key distribution, sort, and
+                // Parquet writing without inserting a dictionary-stripping projection.
+                assert!(input.is::<KeyDistributionExec>());
                 assert!(
-                    !input
+                    input
                         .schema()
                         .fields()
                         .iter()
@@ -7976,6 +7976,7 @@ async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> R
                 config.execution.target_partitions = 2;
                 let plan =
                     EnsureRequirements::new().optimize(commit_exec(Arc::new(writer))?, &config)?;
+                let plan = sail_physical_plan::sorts::rewrite_sort_exec(plan)?;
                 check_plan_tree_sanity(&plan, &config.optimizer)?;
                 let display = datafusion::physical_plan::displayable(plan.as_ref())
                     .indent(true)
@@ -8076,15 +8077,19 @@ async fn test_jobs_are_counted_as_waiting_when_they_are_created() -> Result<()> 
     Ok(())
 }
 
-/// A sorted local write funnels multiple sorted partitions through
-/// `SortPreservingMergeExec` into one writer task. Narrow `Int8` dictionary keys
-/// must be unpacked beforehand so merging >127 distinct values across partitions
-/// does not fail with `DictionaryKeyOverflowError`.
+/// A sorted local write funnels multiple sorted partitions through Sail's
+/// `SortPreservingMergeExec` into one writer task. Narrow `Int8` dictionary
+/// columns stay dictionary-encoded (with no dictionary-stripping `ProjectionExec`
+/// cast) and merge >127 distinct values across partitions without
+/// `DictionaryKeyOverflowError`, writing `RLE_DICTIONARY`-encoded Parquet pages.
 #[tokio::test]
 async fn test_sorted_single_writer_merges_narrow_dictionary_partitions_without_overflow()
 -> Result<()> {
     use datafusion::arrow::array::Int8Array;
-    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::parquet::basic::Encoding;
+    use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+    use sail_physical_plan::sorts::rewrite_sort_exec;
+    use sail_physical_plan::sorts::sort::SortExec;
 
     let dict_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
     let schema = Arc::new(Schema::new(vec![
@@ -8129,10 +8134,15 @@ async fn test_sorted_single_writer_merges_narrow_dictionary_partitions_without_o
     let mut config = ConfigOptions::default();
     config.execution.target_partitions = 8;
     let plan = EnsureRequirements::new().optimize(commit_exec(Arc::new(writer))?, &config)?;
+    let plan = rewrite_sort_exec(plan)?;
     let display = datafusion::physical_plan::displayable(plan.as_ref())
         .indent(true)
         .to_string();
     assert!(display.contains("SortPreservingMergeExec"), "{display}");
+    assert!(
+        !display.contains("ProjectionExec"),
+        "expected no dictionary-stripping ProjectionExec in sorted write plan:\n{display}"
+    );
 
     let output = collect(plan, ctx.task_ctx()).await?;
     assert_eq!(count_value(&output)?, vec![240]);
@@ -8143,6 +8153,15 @@ async fn test_sorted_single_writer_merges_narrow_dictionary_partitions_without_o
         .collect();
     assert_eq!(files.len(), 1, "{files:?}");
     let data = read_bytes(store.as_ref(), &files[0].0).await?;
+    let reader = SerializedFileReader::new(data.clone())?;
+    let tag_chunk = reader.metadata().row_group(0).column(1);
+    assert!(
+        tag_chunk
+            .encodings()
+            .any(|enc| enc == Encoding::RLE_DICTIONARY),
+        "expected RLE_DICTIONARY encoding on tag column, got {:?}",
+        tag_chunk.encodings().collect::<Vec<_>>()
+    );
     let columns = read_file_values(data, &schema)?;
     let ids = columns[0].as_primitive::<Int64Type>();
     let tags = cast(&columns[1], &DataType::Utf8)?;

@@ -23,6 +23,7 @@ use datafusion::physical_plan::{
     PlanProperties, ReplaceChildrenOptions, apply_expression_roots,
 };
 use futures::StreamExt;
+use sail_common_datafusion::data_type::run_end_batch_size;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
@@ -529,10 +530,12 @@ impl ExecutionPlan for ShuffleWriteExec {
         )?;
         let empty = RecordBatch::new_empty(self.schema());
         let channels = self.partitioning.partition_count();
+        let payload_schema = self.partitioning.payload_schema(&stream.schema());
+        let buffer_batch_size = run_end_batch_size(&payload_schema, batch_size).unwrap_or(1);
         let buffer = ShuffleBuffer::try_new(
-            &self.partitioning.payload_schema(&stream.schema()),
+            &payload_schema,
             channels,
-            batch_size,
+            buffer_batch_size,
             buffer_size,
             matches!(router, Router::Batch { .. }),
         )?;
@@ -2375,6 +2378,69 @@ mod tests {
         }
     }
     // SPDX-SnippetEnd
+
+    #[tokio::test]
+    async fn shuffles_narrow_run_end_encoded_with_oversized_batch_size() -> Result<()> {
+        let ree_i16 = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", DataType::Int64, true)),
+        );
+        let list_ree_i16 = DataType::List(Arc::new(Field::new_list_field(ree_i16.clone(), true)));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("r", ree_i16, false),
+            Field::new("lr", list_ree_i16, false),
+        ]));
+
+        let mk_batch = |start: i64| -> Result<RecordBatch> {
+            let rows = 20_000usize;
+            let a = Int64Array::from_iter_values(start..start + rows as i64);
+            let run_ends = Int16Array::from_iter_values(1..=rows as i16);
+            let vals = Int64Array::from_iter_values((0..rows as i64).map(|v| v + start));
+            let r = RunArray::<Int16Type>::try_new(&run_ends, &vals)?;
+
+            // 1 element per row (20,000 child elements per batch -> 40,000 combined across 2 batches > i16::MAX!)
+            let child_ends = Int16Array::from_iter_values(1..=rows as i16);
+            let child_vals = Int64Array::from_iter_values(0..rows as i64);
+            let child_ree: ArrayRef =
+                Arc::new(RunArray::<Int16Type>::try_new(&child_ends, &child_vals)?);
+            let offsets = datafusion::arrow::buffer::OffsetBuffer::new(
+                datafusion::arrow::buffer::ScalarBuffer::from_iter(0..=rows as i32),
+            );
+            let lr = ListArray::try_new(
+                Arc::new(Field::new_list_field(child_ree.data_type().clone(), true)),
+                offsets,
+                child_ree,
+                None,
+            )?;
+            Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(a), Arc::new(r), Arc::new(lr)],
+            )?)
+        };
+
+        let batches = vec![mk_batch(0)?, mk_batch(20_000)?];
+        let plan = stream(&batches, false)?;
+        let capture = Arc::new(Mutex::new(Capture::default()));
+        let writer = Arc::new(CaptureWriter {
+            capture: Arc::clone(&capture),
+            state: TaskStreamWriteState::Active,
+        });
+        let partitioning = ShufflePartitioning::RoundRobinRow(1);
+        let exec = ShuffleWriteExec::new(plan, writer, partitioning);
+        let cfg = session_config().with_batch_size(65_536);
+        let context = TaskContext::default().with_session_config(cfg);
+        collect(exec.execute(0, Arc::new(context))?).await?;
+        let captured = std::mem::take(&mut *capture.lock().await);
+        let total_rows: usize = captured
+            .channels
+            .iter()
+            .flatten()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(total_rows, 40_000);
+        Ok(())
+    }
 
     mod memory;
     mod probe;

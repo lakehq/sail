@@ -70,6 +70,10 @@ pub fn run_end_batch_size(schema: &adt::Schema, batch_size: usize) -> Option<usi
     Some(batch_size.min(limit).max(1))
 }
 
+pub(crate) fn contains_narrow_run_end(data_type: &adt::DataType) -> bool {
+    field_run_end_limit(data_type, false) != Some(usize::MAX)
+}
+
 fn field_run_end_limit(data_type: &adt::DataType, multi_element: bool) -> Option<usize> {
     use adt::DataType;
     match data_type {

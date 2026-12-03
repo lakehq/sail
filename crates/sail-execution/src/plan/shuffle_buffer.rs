@@ -586,15 +586,16 @@ impl ShuffleBuffer {
                 record_batch(&self.compacted_schema, columns, run.rows as usize)
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut sizes = vec![0; self.capacities.len()];
+        let mut sizes = vec![0usize; self.capacities.len()];
         let mut start = 0;
         for (i, piece) in pieces.iter().enumerate() {
             let incoming = dictionary_sizes(piece);
-            let overflows = sizes
-                .iter()
-                .zip(&incoming)
-                .zip(&self.capacities)
-                .any(|((held, incoming), capacity)| held + incoming > *capacity);
+            let overflows = sizes.iter().zip(&incoming).zip(&self.capacities).any(
+                |((held, incoming), capacity)| {
+                    held.saturating_add(*incoming) > *capacity
+                        || (*held == *capacity && *capacity < usize::MAX)
+                },
+            );
             if overflows && i > start {
                 let batch = self.build_batch(&runs[start..i], &pieces[start..i], direct)?;
                 place(rounds, round, channel, batch);
@@ -1871,6 +1872,53 @@ mod tests {
             let bytes: usize = buffers.iter().map(Buffer::capacity).sum();
             assert_eq!(bytes, 10 * 200);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn full_int8_dictionary_followed_by_all_null_piece_splits_before_concat() -> Result<()> {
+        use datafusion::arrow::array::{BooleanArray, DictionaryArray, Int8Array};
+        use datafusion::arrow::datatypes::Int8Type;
+
+        let dict_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Boolean));
+        let schema = Arc::new(Schema::new(vec![Field::new("d", dict_type, true)]));
+
+        // Piece 0: 128 valid dictionary values (indices 0..=127), filling Int8 capacity (128).
+        let vals_full = BooleanArray::from(
+            (0..128usize)
+                .map(|i| i.is_multiple_of(2))
+                .collect::<Vec<_>>(),
+        );
+        let keys_full = Int8Array::from_iter_values(0..=127i8);
+        let full_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(DictionaryArray::<Int8Type>::try_new(
+                keys_full,
+                Arc::new(vals_full),
+            )?)],
+        )?;
+
+        // Piece 1: all-null slice whose trimmed dictionary has 0 values (`128 + 0` boundary!).
+        let keys_null = Int8Array::from(vec![None; 4]);
+        let null_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(DictionaryArray::<Int8Type>::try_new(
+                keys_null,
+                Arc::new(BooleanArray::from(vec![true])),
+            )?)],
+        )?;
+
+        let mut buffer = ShuffleBuffer::try_new(&schema, 1, 8192, 0, true)?;
+        assert!(buffer.push_batch(0, full_batch, false)?.is_empty());
+        assert!(buffer.push_batch(0, null_batch, false)?.is_empty());
+        let rounds = buffer.flush()?;
+        let total_rows: usize = rounds
+            .iter()
+            .flatten()
+            .map(|(_, batch)| batch.num_rows())
+            .sum();
+        assert_eq!(total_rows, 132);
+        assert_eq!(rounds.len(), 2);
         Ok(())
     }
 }
