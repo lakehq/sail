@@ -16,6 +16,7 @@ use sail_data_source::listing::{RegisteredTableSource, cast_catalog_partition_va
 use sail_data_source::parse_absolute_directory_url;
 use url::Position;
 
+use super::temp_view::TableOrigin;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
@@ -140,6 +141,7 @@ impl PlanResolver<'_> {
         &self,
         sources: Vec<Arc<dyn TableSource>>,
         reference: TableReference,
+        origin: Option<TableOrigin>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         if let [source] = sources.as_slice() {
@@ -149,8 +151,16 @@ impl PlanResolver<'_> {
                 None,
                 vec![],
                 None,
+                origin,
                 state,
             );
+        }
+        if let (Some(origin), Some(reads)) = (origin, state.view_definition_mut()) {
+            let origin = Arc::new(origin);
+            let group_id = reads.next_group_id();
+            for source in &sources {
+                reads.record_table_origin(source, Arc::clone(&origin), Some(group_id));
+            }
         }
         let inputs = sources
             .into_iter()

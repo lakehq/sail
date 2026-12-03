@@ -96,13 +96,19 @@ pub fn parse_delta_log_replay_strategy(
     }
 }
 
-impl ResolveOptions for r#gen::DeltaReadOptions {
-    fn resolve(_ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
+impl r#gen::DeltaReadOptions {
+    pub(crate) fn resolve_option_layers(options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         let mut partial = r#gen::DeltaReadPartialOptions::initialize();
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
         partial.finalize()
+    }
+}
+
+impl ResolveOptions for r#gen::DeltaReadOptions {
+    fn resolve(_ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
+        Self::resolve_option_layers(options)
     }
 }
 
@@ -256,6 +262,7 @@ mod tests {
             }],
             lakehouse_table: None,
             deferred_layout_error: None,
+            snapshot_pins: None,
         };
         let checked = DeltaLakeSource.create_writer(&state, info.clone()).await?;
         *provider.value.lock().unwrap() = Some("false".to_string());

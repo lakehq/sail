@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_expr::LogicalPlan;
 pub use sail_common::spec::{ColumnChange, CreateTableMode};
 pub use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
@@ -107,6 +107,30 @@ pub struct CreateTableColumnOptions {
     pub default: Option<String>,
     pub generated_always_as: Option<String>,
     pub identity: Option<CatalogTableColumnIdentity>,
+}
+
+impl From<&Field> for CreateTableColumnOptions {
+    fn from(field: &Field) -> Self {
+        let features = sail_common_datafusion::column_features::ColumnFeatures::from_field(field);
+        Self {
+            metadata: field
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            name: field.name().clone(),
+            data_type: field.data_type().clone(),
+            nullable: field.is_nullable(),
+            comment: field
+                .metadata()
+                .get("comment")
+                .or_else(|| field.metadata().get("doc"))
+                .cloned(),
+            default: features.current_default(),
+            generated_always_as: features.generation_expression(),
+            identity: features.identity(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]

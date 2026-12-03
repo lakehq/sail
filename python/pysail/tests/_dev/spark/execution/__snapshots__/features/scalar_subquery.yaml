@@ -600,6 +600,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[(#9@0, asc)], dist_by=SinglePartition
       SortPreservingMergeExec: [#9@0 ASC]
@@ -677,6 +680,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -1207,6 +1213,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[(#9@0, asc), (#10@1, asc)], dist_by=SinglePartition
       SortPreservingMergeExec: [#9@0 ASC, #10@1 ASC]
@@ -1297,6 +1306,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -1827,6 +1839,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[(#9@0, asc)], dist_by=SinglePartition
       SortPreservingMergeExec: [#9@0 ASC]
@@ -1917,6 +1932,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -2715,6 +2733,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#12@0, asc)], dist_by=SinglePartition
@@ -2821,6 +2842,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -3451,6 +3475,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#12@0, asc), (#13@1, asc)], dist_by=SinglePartition
@@ -3575,6 +3602,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -4054,6 +4084,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -4127,6 +4160,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -4569,6 +4605,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#5@0, asc)], dist_by=SinglePartition
@@ -4651,6 +4690,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -5138,6 +5180,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -5217,6 +5262,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -5736,6 +5784,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -5830,6 +5881,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -6299,6 +6353,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -6378,6 +6435,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -6816,6 +6876,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -6904,6 +6967,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -7403,6 +7469,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -7492,6 +7561,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -7972,6 +8044,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -8066,6 +8141,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -8533,6 +8611,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -8621,6 +8702,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -9075,6 +9159,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -9163,6 +9250,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -9639,6 +9729,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -9730,6 +9823,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -10254,6 +10350,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#7@0, asc)], dist_by=SinglePartition
@@ -10364,6 +10463,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -10859,6 +10961,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#7@0, asc), (#8@1, asc)], dist_by=SinglePartition
@@ -10953,6 +11058,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -11416,6 +11524,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -11518,6 +11629,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -11980,6 +12094,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -12059,6 +12176,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -12497,6 +12617,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -12568,6 +12691,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -13012,6 +13138,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#6@0, asc)], dist_by=SinglePartition
@@ -13097,6 +13226,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -13557,6 +13689,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#7@1, asc)], dist_by=SinglePartition
@@ -13642,6 +13777,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -14115,6 +14253,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#6@0, asc)], dist_by=SinglePartition
@@ -14203,6 +14344,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:

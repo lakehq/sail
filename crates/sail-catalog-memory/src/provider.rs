@@ -406,6 +406,10 @@ impl CatalogProvider for MemoryCatalogProvider {
         self.default_namespace.clone()
     }
 
+    fn is_session_local(&self) -> bool {
+        true
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,
@@ -540,6 +544,12 @@ impl CatalogProvider for MemoryCatalogProvider {
             CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
         })?;
         db.check_known(table)?;
+        if db.views.contains_key(table) {
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::View,
+                table.into(),
+            ));
+        }
         if let Some(status) = db.tables.get(table) {
             match mode {
                 CreateTableMode::CreateIfNotExists => return Ok(status.clone()),

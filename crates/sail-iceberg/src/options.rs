@@ -73,14 +73,20 @@ pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/options/iceberg.rs"));
 }
 
-impl ResolveOptions for r#gen::IcebergReadOptions {
-    fn resolve(_ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
+impl r#gen::IcebergReadOptions {
+    pub(crate) fn resolve_option_layers(options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         validate_snapshot_selectors(&options)?;
         let mut partial = r#gen::IcebergReadPartialOptions::initialize();
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
         partial.finalize()
+    }
+}
+
+impl ResolveOptions for r#gen::IcebergReadOptions {
+    fn resolve(_ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
+        Self::resolve_option_layers(options)
     }
 }
 

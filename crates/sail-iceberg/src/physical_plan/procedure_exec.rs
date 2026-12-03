@@ -58,10 +58,10 @@ impl IcebergProcedureExec {
         Ok(procedure)
     }
 
-    pub(crate) fn try_new_rewrite_data_files(
+    pub(crate) fn try_new_with_input(
         call: LakeProcedureCall,
         input: Arc<dyn ExecutionPlan>,
-        rewrite_data_files: RewriteDataFilesPlan,
+        rewrite_data_files: Option<RewriteDataFilesPlan>,
     ) -> Result<Self> {
         call.validate()?;
         let schema = call.invocation.procedure.schema();
@@ -75,7 +75,7 @@ impl IcebergProcedureExec {
             call,
             planned_table: None,
             input: Some(input),
-            rewrite_data_files: Some(rewrite_data_files),
+            rewrite_data_files,
             schema,
             properties,
         };
@@ -105,26 +105,25 @@ impl IcebergProcedureExec {
         rewrite_data_files: &str,
         input: Option<Arc<dyn ExecutionPlan>>,
     ) -> Result<Self> {
-        if rewrite_data_files.is_empty() {
-            if input.is_some() {
-                return internal_err!("leaf Iceberg procedure cannot have a physical input");
+        let Some(input) = input else {
+            if !rewrite_data_files.is_empty() {
+                return internal_err!("rewrite_data_files is missing its physical input");
             }
             return Self::try_new_from_serialized_table(call, planned_table);
-        }
+        };
         if !planned_table.is_empty() {
-            return internal_err!("rewrite_data_files cannot carry a planned procedure table");
+            return internal_err!("Iceberg procedure input cannot carry a planned table");
         }
-        let rewrite_data_files = serde_json::from_str(rewrite_data_files).map_err(|error| {
-            datafusion_common::DataFusionError::Plan(format!(
-                "failed to decode Iceberg rewrite_data_files plan: {error}"
-            ))
-        })?;
-        let input = input.ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(
-                "rewrite_data_files is missing its physical input".to_string(),
-            )
-        })?;
-        Self::try_new_rewrite_data_files(call, input, rewrite_data_files)
+        let rewrite_data_files = if rewrite_data_files.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(rewrite_data_files).map_err(|error| {
+                datafusion_common::DataFusionError::Plan(format!(
+                    "failed to decode Iceberg rewrite_data_files plan: {error}"
+                ))
+            })?)
+        };
+        Self::try_new_with_input(call, input, rewrite_data_files)
     }
 
     pub fn serialized_table(&self) -> Result<String> {
@@ -180,7 +179,21 @@ impl IcebergProcedureExec {
                     "distributed Iceberg metadata procedure is missing its planned table"
                 );
             }
-            (LakeProcedureAccess::MetadataCommit, None, None, None) => {}
+            (LakeProcedureAccess::MetadataCommit, None, input, None) => {
+                let needs_input = self
+                    .call
+                    .invocation
+                    .procedure
+                    .name
+                    .eq_ignore_ascii_case("remove_orphan_files")
+                    && matches!(
+                        self.call.invocation.argument("file_list_view"),
+                        Some(sail_common_datafusion::lakeprocedure::LakeProcedureValue::Utf8(_))
+                    );
+                if input.is_some() != needs_input {
+                    return internal_err!("Iceberg procedure input does not match file_list_view");
+                }
+            }
             (LakeProcedureAccess::MetadataCommit, None, Some(_), Some(_))
                 if self
                     .call
@@ -265,14 +278,10 @@ impl ExecutionPlan for IcebergProcedureExec {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         match (&self.input, children.as_slice()) {
             (None, []) => Ok(self),
-            (Some(_), [input]) => Ok(Arc::new(Self::try_new_rewrite_data_files(
+            (Some(_), [input]) => Ok(Arc::new(Self::try_new_with_input(
                 self.call.clone(),
                 Arc::clone(input),
-                self.rewrite_data_files.clone().ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "Iceberg procedure child is missing rewrite state".to_string(),
-                    )
-                })?,
+                self.rewrite_data_files.clone(),
             )?)),
             _ => internal_err!("{} child count does not match its operation", self.name()),
         }
@@ -310,7 +319,7 @@ impl ExecutionPlan for IcebergProcedureExec {
                 None => {
                     let target = prepare_lake_procedure_execution(context.as_ref(), &call).await?;
                     if matches!(target, sail_common_datafusion::lakeprocedure::LakeProcedureExecutionTarget::Catalog { .. }) {
-                        return crate::procedure::migration::execute(&context, &call).await;
+                        return crate::procedure::execute_catalog_procedure(&context, &call).await;
                     }
                     ProcedureTable::from_execution_target(target).await?
                 }
@@ -348,7 +357,11 @@ impl ExecutionPlan for IcebergProcedureExec {
                 }
                 return Ok(batch);
             }
-            let batch = execute_iceberg_procedure(context.as_ref(), table, call.invocation).await?;
+            let input = input
+                .map(|input| input.execute(0, Arc::clone(&context)))
+                .transpose()?;
+            let batch =
+                execute_iceberg_procedure(context.as_ref(), table, call.invocation, input).await?;
             Ok(batch)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))

@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import gzip
 import json
 from datetime import datetime, timedelta, timezone
 
 import pyarrow as pa
 import pytest
 from pyiceberg.schema import Schema
-from pyiceberg.types import LongType, NestedField
+from pyiceberg.types import LongType, NestedField, StringType
+from pyspark.errors import PySparkException
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.plan import normalize_plan_text
@@ -642,3 +644,118 @@ def test_snapshot_procedures_on_diverged_history(spark, tmp_path):
         assert spark.table(table).orderBy("id").collect() == [(1,), (2,)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
+def test_register_table_at_metadata_file(spark, sql_catalog, tmp_path, populated):
+    # [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestRegisterTableProcedure.java#L54-L84
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False), NestedField(2, "data", StringType(), required=False)
+    )
+    source = sql_catalog.create_table("default.source", schema, location=(tmp_path / "source").as_uri())
+    if populated:
+        for batch in (range(500), range(500, 1000)):
+            source.append(pa.table({"id": batch, "data": [str(i) for i in batch]}))
+    metadata_file = source.metadata_location
+    rows = [(i, str(i)) for i in range(1000)] if populated else []
+    expected = (
+        (source.current_snapshot().snapshot_id, len(rows), source.inspect.files().num_rows)
+        if populated
+        else (None, None, None)
+    )
+    source.append(pa.table({"id": [1000], "data": ["1000"]}))
+    files = set((tmp_path / "source").rglob("*"))
+    try:
+        result = spark.sql(
+            f"CALL sail.system.register_table(metadata_file => '{escape_sql_string_literal(metadata_file)}', "
+            "table => 'default.`registered.table`')"
+        )
+        assert (
+            result.schema.simpleString()
+            == "struct<current_snapshot_id:bigint,total_records_count:bigint,total_data_files_count:bigint>"
+        )
+        assert all(field.nullable for field in result.schema)
+        assert [tuple(row) for row in result.collect()] == [expected]
+        with pytest.raises(Exception, match="already exists"):
+            spark.sql(
+                f"CALL system.register_table('default.`registered.table`', '{source.metadata_location}')"
+            ).collect()
+        assert spark.table("default.`registered.table`").orderBy("id").collect() == rows
+        assert set((tmp_path / "source").rglob("*")) == files
+    finally:
+        spark.sql("DROP TABLE IF EXISTS default.`registered.table`")
+    assert source.scan().to_arrow().num_rows == len(rows) + 1
+
+
+@pytest.mark.parametrize(
+    ("summary", "totals", "compressed"),
+    [
+        ({"operation": "append"}, (None, None), False),
+        ({"operation": "append", "total-records": "2"}, (2, None), False),
+        ({"operation": "append", "total-data-files": "1"}, (None, 1), True),
+    ],
+)
+def test_register_table_with_optional_snapshot_totals(spark, sql_catalog, tmp_path, summary, totals, compressed):
+    location = tmp_path / "source"
+    source = sql_catalog.create_table(
+        "default.source", Schema(NestedField(1, "id", LongType(), required=False)), location=location.as_uri()
+    )
+    source.append(pa.table({"id": [1, 2]}))
+    metadata = json.loads(_latest_metadata_file(location).read_text(encoding="utf-8"))
+    snapshot_id = source.current_snapshot().snapshot_id
+    metadata["snapshots"][0]["summary"] = summary
+    pointer = tmp_path / ("sparse.gz.metadata.json" if compressed else "sparse.metadata.json")
+    payload = json.dumps(metadata).encode("utf-8")
+    pointer.write_bytes(gzip.compress(payload) if compressed else payload)
+    try:
+        result = spark.sql(
+            f"CALL system.register_table('registered_sparse', '{escape_sql_string_literal(str(pointer))}')"
+        )
+        assert tuple(result.first()) == (snapshot_id, *totals)
+        assert spark.table("registered_sparse").orderBy("id").collect() == [(1,), (2,)]
+        assert [row.snapshot_id for row in spark.table("registered_sparse.snapshots").collect()] == [snapshot_id]
+        assert spark.table("registered_sparse.files").count() == 1
+        assert spark.table("registered_sparse.metadata_log_entries").collect()[-1].file == pointer.as_uri()
+    finally:
+        spark.sql("DROP TABLE IF EXISTS registered_sparse")
+
+
+def test_register_table_preserves_existing_view(spark, sql_catalog):
+    source = sql_catalog.create_table("default.source", Schema(NestedField(1, "id", LongType(), required=False)))
+    spark.sql("CREATE VIEW registered_view AS SELECT 42 AS id")
+    try:
+        with pytest.raises(PySparkException, match="View already exists"):
+            spark.sql(f"CALL system.register_table('registered_view', '{source.metadata_location}')").collect()
+        assert spark.table("registered_view").first().id == 42
+    finally:
+        spark.sql("DROP VIEW registered_view")
+
+
+def test_register_table_rejects_invalid_metadata(spark, sql_catalog, tmp_path):
+    location = tmp_path / "source"
+    sql_catalog.create_table(
+        "default.source", Schema(NestedField(1, "id", LongType(), required=False)), location=location.as_uri()
+    )
+    valid = json.loads(_latest_metadata_file(location).read_text(encoding="utf-8"))
+
+    bad = tmp_path / "bad.metadata.json"
+    bad.write_text("{}", encoding="utf-8")
+
+    missing_snapshot = tmp_path / "missing-snapshot.metadata.json"
+    missing_snapshot.write_text(json.dumps({**valid, "current-snapshot-id": 999, "snapshots": []}), encoding="utf-8")
+
+    relative_location = tmp_path / "relative-location.metadata.json"
+    relative_location.write_text(json.dumps({**valid, "location": "relative/table"}), encoding="utf-8")
+
+    for metadata_file in [
+        "",
+        str(bad),
+        str(missing_snapshot),
+        str(relative_location),
+        str(tmp_path / "missing.metadata.json"),
+    ]:
+        with pytest.raises(PySparkException):
+            spark.sql(
+                f"CALL system.register_table('invalid_registration', '{escape_sql_string_literal(metadata_file)}')"
+            ).collect()
+        assert not spark.catalog.tableExists("invalid_registration")

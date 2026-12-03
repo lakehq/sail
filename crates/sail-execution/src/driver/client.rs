@@ -250,6 +250,7 @@ impl DriverClient {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        commit_messages: Vec<Vec<u8>>,
         sequence: u64,
     ) -> ExecutionResult<()> {
         let cause = cause
@@ -268,6 +269,7 @@ impl DriverClient {
             status: r#gen::TaskStatus::from(status) as i32,
             message,
             cause,
+            commit_messages,
             sequence,
         });
         let response = self.inner.get().await?.report_task_status(request).await?;

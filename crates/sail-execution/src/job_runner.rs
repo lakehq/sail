@@ -231,7 +231,6 @@ mod tests {
     use datafusion::physical_expr::PhysicalSortExpr;
     use datafusion::physical_expr::expressions::col;
     use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-    use futures::StreamExt;
     use sail_physical_plan::range_repartition::RangeSample;
     use sail_physical_plan::range_sample::RangePartitionSampleExec;
 

@@ -1121,28 +1121,7 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
             options.columns = schema
                 .fields()
                 .iter()
-                .map(|field| {
-                    let features =
-                        sail_common_datafusion::column_features::ColumnFeatures::from_field(field);
-                    crate::provider::CreateTableColumnOptions {
-                        metadata: field
-                            .metadata()
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect(),
-                        name: field.name().clone(),
-                        data_type: field.data_type().clone(),
-                        nullable: field.is_nullable(),
-                        comment: field
-                            .metadata()
-                            .get("comment")
-                            .or_else(|| field.metadata().get("doc"))
-                            .cloned(),
-                        default: features.current_default(),
-                        generated_always_as: features.generation_expression(),
-                        identity: features.identity(),
-                    }
-                })
+                .map(|field| crate::provider::CreateTableColumnOptions::from(field.as_ref()))
                 .collect();
         }
         if let Some(partition_by) = metadata.partition_by {

@@ -7209,6 +7209,7 @@ dependencies = [
  "half",
  "iana-time-zone",
  "icu_casemap 2.3.0",
+ "libc",
  "log",
  "num-traits",
  "num_enum",
@@ -7336,10 +7337,14 @@ dependencies = [
  "sail-sql-analyzer",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "url",
+ "uuid",
+ "zstd 0.14.4",
 ]
 
 [[package]]
@@ -7410,7 +7415,6 @@ dependencies = [
  "indexmap",
  "k8s-openapi",
  "kube",
- "libc",
  "log",
  "object_store",
  "opentelemetry-proto",
@@ -7447,6 +7451,7 @@ dependencies = [
  "tonic-types",
  "tower",
  "url",
+ "uuid",
 ]
 
 [[package]]

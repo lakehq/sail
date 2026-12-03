@@ -29,8 +29,8 @@ use sail_common_datafusion::column_features::{
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaCheckConstraintExpr, DeltaConstraintViolation,
-    OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo, create_sort_order,
-    find_path_in_options,
+    LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
+    create_sort_order, find_path_in_options,
 };
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
@@ -48,7 +48,7 @@ use url::Url;
 
 use crate::catalog_managed::{metadata_with_catalog_managed, protocol_with_catalog_managed};
 use crate::datasource::actions::adds_to_remove_actions;
-use crate::delta_log::StorageConfig;
+use crate::delta_log::{HeaderLoadMode, StorageConfig, has_contiguous_commit_entries_after};
 use crate::options::r#gen::{DeltaReadOptions, DeltaWriteOptions};
 use crate::options::session_replace_where_constraint_check;
 use crate::physical_plan::planner::{DeltaPhysicalPlanner, DeltaPlannerConfig, PlannerContext};
@@ -68,9 +68,11 @@ use crate::spec::{
     canonicalize_and_validate_table_properties, route_table_property_key,
 };
 use crate::table::{
-    DeltaTable, catalog_managed_commit_context, create_delta_table_with_object_store,
-    create_logstore_with_object_store, infer_delta_logical_metadata, infer_delta_logical_schema,
+    DeltaPinKey, DeltaSnapshot, PinnedSnapshotReload, catalog_managed_commit_context,
+    create_delta_table_with_object_store, create_logstore_with_object_store,
+    infer_delta_logical_metadata, infer_delta_logical_schema,
     load_catalog_managed_commits_for_snapshot, open_table_with_object_store_and_table_config,
+    pinned_version_unavailable_error, reload_pinned_snapshot,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 use crate::{DeltaTableError, create_delta_source};
@@ -104,10 +106,19 @@ impl DataSource for DeltaLakeSource {
             sort_order: _,
             options,
             read_case_sensitive: _,
+            snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
         let options = DeltaReadOptions::resolve(ctx, options)?;
-        create_delta_source(ctx, table_url, schema, options, lakehouse_table).await
+        create_delta_source(
+            ctx,
+            table_url,
+            schema,
+            options,
+            lakehouse_table,
+            snapshot_pins.as_deref(),
+        )
+        .await
     }
 
     async fn infer_schema(&self, ctx: &dyn Session, info: SourceInfo) -> Result<SchemaRef> {
@@ -121,10 +132,19 @@ impl DataSource for DeltaLakeSource {
             sort_order: _,
             options,
             read_case_sensitive: _,
+            snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
         let options = DeltaReadOptions::resolve(ctx, options)?;
-        infer_delta_logical_schema(ctx, table_url, schema, options, lakehouse_table).await
+        infer_delta_logical_schema(
+            ctx,
+            table_url,
+            schema,
+            options,
+            lakehouse_table,
+            snapshot_pins.as_deref(),
+        )
+        .await
     }
 
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
@@ -142,6 +162,7 @@ impl DataSource for DeltaLakeSource {
             options,
             lakehouse_table,
             deferred_layout_error,
+            snapshot_pins,
         } = info;
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Delta format");
@@ -181,6 +202,7 @@ impl DataSource for DeltaLakeSource {
                     options,
                     lakehouse_table,
                     deferred_layout_error,
+                    snapshot_pins,
                 },
             )),
         }))
@@ -207,6 +229,29 @@ fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstr
 
 #[async_trait]
 impl LakeSource for DeltaLakeSource {
+    fn selects_table_version(&self, options: &[(String, String)]) -> bool {
+        let Ok(resolved) = DeltaReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }]) else {
+            return false;
+        };
+        resolved.version_as_of.is_some()
+            || resolved.timestamp_as_of.is_some()
+            || (resolved.read_change_feed
+                && (resolved.ending_version.is_some() || resolved.ending_timestamp.is_some()))
+    }
+
+    fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
+        let Ok(resolved) = DeltaReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }]) else {
+            return false;
+        };
+        resolved.version_as_of.is_none()
+            && resolved.timestamp_as_of.is_none()
+            && !resolved.read_change_feed
+    }
+
     async fn prepare_shallow_clone(
         &self,
         ctx: &datafusion::execution::TaskContext,
@@ -266,10 +311,19 @@ impl LakeSource for DeltaLakeSource {
             sort_order: _,
             options,
             read_case_sensitive: _,
+            snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
         let options = DeltaReadOptions::resolve(ctx, options)?;
-        infer_delta_logical_metadata(ctx, table_url, schema, options, lakehouse_table).await
+        infer_delta_logical_metadata(
+            ctx,
+            table_url,
+            schema,
+            options,
+            lakehouse_table,
+            snapshot_pins.as_deref(),
+        )
+        .await
     }
 
     async fn create_table_metadata(
@@ -712,8 +766,8 @@ fn delta_alter_operation_name(operation: &LakeSourceAlterTableOperation) -> &'st
     }
 }
 
-#[derive(Clone, Debug, Educe)]
-#[educe(PartialEq, Eq, Hash, PartialOrd)]
+#[derive(Clone, Educe)]
+#[educe(Debug, PartialEq, Eq, Hash, PartialOrd)]
 pub struct DeltaWriteNodeOptions {
     pub identity_columns_to_track: Vec<String>,
     pub output: CommandOutput,
@@ -726,6 +780,8 @@ pub struct DeltaWriteNodeOptions {
     pub options: Vec<OptionLayer>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
     pub deferred_layout_error: Option<String>,
+    #[educe(Debug(ignore), PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -799,6 +855,7 @@ pub(crate) async fn plan_delta_write(
         options,
         lakehouse_table,
         deferred_layout_error,
+        snapshot_pins,
     } = node.options().clone();
 
     if is_flow_event_schema(logical_input.schema().as_arrow()) {
@@ -853,31 +910,71 @@ pub(crate) async fn plan_delta_write(
                     LakehouseOperation::Create | LakehouseOperation::Register
                 )
         });
-    let table = match open_delta_write_planning_table(
-        ctx,
-        table_url.clone(),
-        object_store,
-        lakehouse_planning_context,
-        delta_options.txn_app_id.is_some(),
-    )
-    .await
-    {
-        Ok(table) => Some(table),
-        Err(DeltaTableError::InvalidTableLocation(_)) | Err(DeltaTableError::FileNotFound(_)) => {
-            None
+    // A committing write that reads its own table writes on the snapshot that the statement read,
+    // as one Delta transaction does, so that it removes the files that it read and commits on the
+    // version that it read. Reads that travel in time do not record their snapshots.
+    // Non-committing existence-check modes (`ErrorIfExists`, `IgnoreIfExists`) never commit
+    // against an existing table, so they inspect the current target directly.
+    let commits_existing_table = matches!(
+        mode,
+        PhysicalSinkMode::Append
+            | PhysicalSinkMode::Overwrite
+            | PhysicalSinkMode::OverwriteIf { .. }
+            | PhysicalSinkMode::OverwritePartitions
+    );
+    let pinned = if commits_existing_table {
+        match snapshot_pins {
+            Some(pins) => {
+                let pin_key = DeltaPinKey {
+                    table_url: table_url.clone(),
+                    catalog_managed: lakehouse_planning_context.is_some(),
+                };
+                pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key)?
+            }
+            None => None,
         }
-        Err(err) => return Err(DataFusionError::External(Box::new(err))),
+    } else {
+        None
     };
-    let table_exists = table.is_some();
-    let table_snapshot = table
-        .as_ref()
-        .map(|table| {
-            table
-                .snapshot()
-                .map_err(|e| DataFusionError::External(Box::new(e)))
-                .cloned()
-        })
-        .transpose()?;
+    let table_snapshot = match pinned {
+        Some(pinned) => Some(
+            open_delta_write_base_snapshot(
+                ctx,
+                table_url.clone(),
+                object_store,
+                lakehouse_planning_context,
+                pinned,
+                &mode,
+                delta_options.txn_app_id.as_deref(),
+                delta_options.txn_version,
+            )
+            .await?,
+        ),
+        None => {
+            let require_transactions = delta_options.txn_app_id.is_some();
+            let header_mode = if require_transactions {
+                HeaderLoadMode::AuthoritativeLogOnly
+            } else {
+                HeaderLoadMode::AllowChecksumFastPath
+            };
+            match open_delta_write_planning_snapshot(
+                ctx,
+                table_url.clone(),
+                object_store,
+                lakehouse_planning_context,
+                require_transactions,
+                header_mode,
+            )
+            .await
+            {
+                Ok(snapshot) => Some(snapshot),
+                Err(DeltaTableError::InvalidTableLocation(_))
+                | Err(DeltaTableError::FileNotFound(_)) => None,
+                Err(err) => return Err(DataFusionError::External(Box::new(err))),
+            }
+        }
+    };
+    let table_exists = table_snapshot.is_some();
     if let (Some(snapshot), Some(app_id), Some(version)) = (
         &table_snapshot,
         &delta_options.txn_app_id,
@@ -1030,26 +1127,23 @@ pub(crate) async fn plan_delta_write(
         .await
 }
 
-async fn open_delta_write_planning_table(
+async fn open_delta_write_planning_snapshot(
     ctx: &dyn Session,
     table_url: Url,
     object_store: Arc<dyn object_store::ObjectStore>,
     lakehouse_table: Option<&LakehouseExecutionContext>,
     require_transactions: bool,
-) -> std::result::Result<DeltaTable, DeltaTableError> {
+    header_mode: HeaderLoadMode,
+) -> std::result::Result<Arc<DeltaSnapshot>, DeltaTableError> {
     // Checksums may omit setTransactions. Replay the log for idempotent writes.
     let mut table_config = DeltaSnapshotConfig {
         require_files: false,
         require_transactions,
         ..Default::default()
     };
-
+    let log_store =
+        create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)?;
     if let Some(lakehouse_table) = catalog_managed_commit_context(lakehouse_table) {
-        let log_store = create_logstore_with_object_store(
-            Arc::clone(&object_store),
-            table_url.clone(),
-            StorageConfig,
-        )?;
         table_config.catalog_managed_commits = load_catalog_managed_commits_for_snapshot(
             &ctx,
             lakehouse_table,
@@ -1059,17 +1153,151 @@ async fn open_delta_write_planning_table(
         )
         .await
         .map_err(DeltaTableError::from)?;
-        let mut table = DeltaTable::new(log_store, table_config);
-        table.load().await?;
-        Ok(table)
+    }
+    let snapshot = match header_mode {
+        HeaderLoadMode::AllowChecksumFastPath => {
+            DeltaSnapshot::try_new(log_store.as_ref(), table_config, None, None).await?
+        }
+        HeaderLoadMode::AuthoritativeLogOnly => {
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), table_config, None).await?
+        }
+    };
+    Ok(Arc::new(snapshot))
+}
+
+/// Authoritatively reloads the version of the table that the statement read, with the commits
+/// that the catalog ratified for the read. For blind appends when transaction actions are not
+/// required, if checkpoint log cleanup has already removed that version or an intervening commit
+/// on the same table with unchanged metadata and protocol, advances to the latest authoritative
+/// snapshot instead of failing. For other committing storage-managed write modes, fails cleanly
+/// at planning time if an intervening commit is missing so no orphan Parquet files are written.
+async fn open_delta_write_base_snapshot(
+    ctx: &dyn Session,
+    table_url: Url,
+    object_store: Arc<dyn object_store::ObjectStore>,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    pinned: Arc<DeltaSnapshot>,
+    mode: &PhysicalSinkMode,
+    txn_app_id: Option<&str>,
+    txn_version: Option<i64>,
+) -> Result<Arc<DeltaSnapshot>> {
+    debug_assert!(matches!(
+        mode,
+        PhysicalSinkMode::Append
+            | PhysicalSinkMode::Overwrite
+            | PhysicalSinkMode::OverwriteIf { .. }
+            | PhysicalSinkMode::OverwritePartitions
+    ));
+    let is_append = matches!(mode, PhysicalSinkMode::Append);
+    let require_transactions = txn_app_id.is_some();
+    let table_config = DeltaSnapshotConfig {
+        require_files: false,
+        require_transactions,
+        catalog_managed_commits: pinned.load_config().catalog_managed_commits.clone(),
+        ..Default::default()
+    };
+    let log_store = create_logstore_with_object_store(
+        Arc::clone(&object_store),
+        table_url.clone(),
+        StorageConfig,
+    )?;
+
+    match reload_pinned_snapshot(&log_store, table_config, &pinned).await {
+        PinnedSnapshotReload::Matched(snapshot) => {
+            let already_executed = match (txn_app_id, txn_version) {
+                (Some(app_id), Some(version)) => snapshot
+                    .transaction_version(app_id)?
+                    .is_some_and(|recorded| recorded >= version),
+                _ => false,
+            };
+            // Storage-managed committing writes run WinningCommitSummary over
+            // (base_version + 1)..=latest. If non-atomic checkpoint cleanup deleted an
+            // intervening commit while keeping base_version, staying on base_version would
+            // write orphan Parquet files before failing at commit time. Catalog-managed
+            // tables do not use WinningCommitSummary (they refresh or compare against
+            // catalog latest_table_version directly).
+            if !already_executed && pinned.load_config().catalog_managed_commits.is_none() {
+                let contiguous =
+                    has_contiguous_commit_entries_after(log_store.as_ref(), snapshot.version())
+                        .await?;
+                if !contiguous {
+                    if is_append && !require_transactions {
+                        return advance_append_base_to_latest(
+                            ctx,
+                            table_url,
+                            object_store,
+                            lakehouse_table,
+                            &pinned,
+                            DeltaTableError::MissingVersion,
+                        )
+                        .await;
+                    }
+                    return Err(pinned_version_unavailable_error(
+                        &table_url,
+                        pinned.version(),
+                        Some(&DeltaTableError::MissingVersion),
+                    ));
+                }
+            }
+            Ok(snapshot)
+        }
+        PinnedSnapshotReload::Mismatched => Err(pinned_version_unavailable_error(
+            &table_url,
+            pinned.version(),
+            None,
+        )),
+        PinnedSnapshotReload::Unavailable(err) => {
+            if is_append && !require_transactions {
+                advance_append_base_to_latest(
+                    ctx,
+                    table_url,
+                    object_store,
+                    lakehouse_table,
+                    &pinned,
+                    err,
+                )
+                .await
+            } else {
+                Err(pinned_version_unavailable_error(
+                    &table_url,
+                    pinned.version(),
+                    Some(&err),
+                ))
+            }
+        }
+    }
+}
+
+async fn advance_append_base_to_latest(
+    ctx: &dyn Session,
+    table_url: Url,
+    object_store: Arc<dyn object_store::ObjectStore>,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    pinned: &DeltaSnapshot,
+    cause: DeltaTableError,
+) -> Result<Arc<DeltaSnapshot>> {
+    let latest = open_delta_write_planning_snapshot(
+        ctx,
+        table_url.clone(),
+        object_store,
+        lakehouse_table,
+        false,
+        HeaderLoadMode::AuthoritativeLogOnly,
+    )
+    .await
+    .ok();
+    if let Some(latest) = latest
+        && latest.version() > pinned.version()
+        && latest.metadata() == pinned.metadata()
+        && latest.protocol() == pinned.protocol()
+    {
+        Ok(latest)
     } else {
-        open_table_with_object_store_and_table_config(
-            table_url,
-            object_store,
-            Default::default(),
-            table_config,
-        )
-        .await
+        Err(pinned_version_unavailable_error(
+            &table_url,
+            pinned.version(),
+            Some(&cause),
+        ))
     }
 }
 
@@ -2474,5 +2702,74 @@ mod tests {
 
         assert!(adjusted.has_reader_feature(&TableFeature::TypeWidening));
         assert!(adjusted.has_writer_feature(&TableFeature::TypeWidening));
+    }
+
+    #[test]
+    fn delta_selects_table_version_matches_read_options() {
+        let source = DeltaLakeSource;
+        let opts = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(source.selects_table_version(&opts(&[("versionAsOf", "0")])));
+        assert!(source.selects_table_version(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(source.selects_table_version(&opts(&[
+            ("readChangeFeed", "1"),
+            ("startingVersion", "0"),
+            ("endingVersion", "2"),
+        ])));
+        assert!(!source.selects_table_version(&opts(&[("versionAsOf", "")])));
+        assert!(!source.selects_table_version(&opts(&[("timestampAsOf", "")])));
+        assert!(
+            !source.selects_table_version(&opts(&[("versionAsOf", "0"), ("version_as_of", ""),]))
+        );
+        assert!(!source.selects_table_version(&opts(&[
+            ("readChangeFeed", "true"),
+            ("startingVersion", "0"),
+            ("endingVersion", ""),
+        ])));
+        assert!(!source.selects_table_version(&opts(&[
+            ("readChangeFeed", "true"),
+            ("startingVersion", "0"),
+            ("endingVersion", "2"),
+            ("ending_version", ""),
+        ])));
+        assert!(!source.selects_table_version(&opts(&[
+            ("readChangeFeed", "true"),
+            ("endingVersion", "2"),
+            ("readChangeFeed", "false"),
+        ])));
+    }
+
+    #[test]
+    fn delta_pins_snapshot_matches_read_options() {
+        let source = DeltaLakeSource;
+        let opts = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(source.pins_snapshot(&opts(&[])));
+        assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
+        assert!(source.pins_snapshot(&opts(&[("versionAsOf", "")])));
+        assert!(source.pins_snapshot(&opts(&[("timestampAsOf", "")])));
+        assert!(source.pins_snapshot(&opts(&[("readChangeFeed", "false")])));
+        assert!(source.pins_snapshot(&opts(&[
+            ("readChangeFeed", "true"),
+            ("read_change_feed", "false"),
+        ])));
+        assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "0")])));
+        assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(!source.pins_snapshot(&opts(&[
+            ("readChangeFeed", "true"),
+            ("startingVersion", "0"),
+        ])));
+        assert!(
+            !source.pins_snapshot(&opts(&[("readChangeFeed", "1"), ("startingVersion", "0"),]))
+        );
+        assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "not-an-int")])));
     }
 }

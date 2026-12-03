@@ -45,6 +45,8 @@ pub enum TaskRunnerMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        /// What the task attempt tells the commit of its job, when it has ended.
+        commit_messages: Vec<Vec<u8>>,
     },
     ProbePendingLocalStream {
         key: TaskStreamKey,
@@ -180,6 +182,7 @@ impl SpanAssociation for TaskRunnerMessage {
                 status,
                 message,
                 cause,
+                commit_messages: _,
             } => {
                 properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
                 properties.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));

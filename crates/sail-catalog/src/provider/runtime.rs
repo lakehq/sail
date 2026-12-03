@@ -9,7 +9,7 @@ use tokio::runtime::Handle;
 use super::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, StageTableOptions,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -39,6 +39,14 @@ impl<P: CatalogProvider> RuntimeAwareCatalogProvider<P> {
 impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvider<P> {
     fn get_name(&self) -> &str {
         self.inner.get_name()
+    }
+
+    fn default_namespace(&self) -> Namespace {
+        self.inner.default_namespace()
+    }
+
+    fn is_session_local(&self) -> bool {
+        self.inner.is_session_local()
     }
 
     async fn create_database(
@@ -103,6 +111,26 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
             .spawn(async move { inner.create_table(&database, &table, options).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute create_table: {e}")))?
+    }
+
+    async fn register_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        let inner = self.inner.clone();
+        let database = database.clone();
+        let table = table.to_owned();
+        let metadata_file = metadata_file.to_owned();
+        self.handle
+            .spawn(async move {
+                inner
+                    .register_iceberg_table(&database, &table, &metadata_file)
+                    .await
+            })
+            .await
+            .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn stage_table_replacement(
@@ -452,5 +480,129 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
             .spawn(async move { inner.drop_view(&database, &view, options).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute drop_view: {e}")))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummySessionLocalCatalog(bool);
+
+    #[async_trait::async_trait]
+    impl CatalogProvider for DummySessionLocalCatalog {
+        fn get_name(&self) -> &str {
+            "dummy"
+        }
+
+        fn is_session_local(&self) -> bool {
+            self.0
+        }
+
+        async fn create_database(
+            &self,
+            _database: &Namespace,
+            _options: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            unimplemented!()
+        }
+
+        async fn get_database(&self, _database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            unimplemented!()
+        }
+
+        async fn list_databases(
+            &self,
+            _prefix: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_database(
+            &self,
+            _database: &Namespace,
+            _options: DropDatabaseOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn create_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn get_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: DropTableOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn alter_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn create_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn get_view(&self, _database: &Namespace, _view: &str) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: DropViewOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_runtime_aware_catalog_provider_forwards_is_session_local() -> CatalogResult<()> {
+        let handle = Handle::current();
+        let local = RuntimeAwareCatalogProvider::try_new(
+            || Ok(DummySessionLocalCatalog(true)),
+            handle.clone(),
+        )?;
+        assert!(local.is_session_local());
+        let shared =
+            RuntimeAwareCatalogProvider::try_new(|| Ok(DummySessionLocalCatalog(false)), handle)?;
+        assert!(!shared.is_session_local());
+        Ok(())
     }
 }
