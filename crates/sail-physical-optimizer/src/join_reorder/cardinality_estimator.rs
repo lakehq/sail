@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
@@ -561,10 +561,11 @@ impl CardinalityEstimator {
 
             active_sets.clear();
             for &(u, v, set_idx) in &edge.dense_pairs {
-                if uf.union(u, v) && !active_sets.contains(&set_idx) {
+                if uf.union(u, v) {
                     active_sets.push(set_idx);
                 }
             }
+            active_sets.sort_unstable();
 
             if touches_multiple_components {
                 if !active_sets.is_empty() {
@@ -630,17 +631,30 @@ impl CardinalityEstimator {
             .collect()
     }
 
+    /// Return the equivalence-set indices for all independent column equalities enforced by `edge`,
+    /// preserving multiplicity when multiple independent column pairs belong to the same global
+    /// equivalence set while ignoring duplicate pairs within `edge`.
     fn edge_equiv_sets(&self, edge: &JoinEdge) -> Vec<usize> {
-        let mut used = BTreeSet::new();
+        let mut uf = ColumnUnionFind::new(self.column_to_dense_id.len());
+        let mut used = Vec::with_capacity(edge.equi_pairs.len());
         for (left_col, right_col) in &edge.equi_pairs {
-            if let Some(idx) = self.column_to_equiv_set.get(left_col) {
-                used.insert(*idx);
-            }
-            if let Some(idx) = self.column_to_equiv_set.get(right_col) {
-                used.insert(*idx);
+            let (Some(&u), Some(&v)) = (
+                self.column_to_dense_id.get(left_col),
+                self.column_to_dense_id.get(right_col),
+            ) else {
+                continue;
+            };
+            if uf.union(u, v)
+                && let Some(&idx) = self
+                    .column_to_equiv_set
+                    .get(left_col)
+                    .or_else(|| self.column_to_equiv_set.get(right_col))
+            {
+                used.push(idx);
             }
         }
-        used.into_iter().collect()
+        used.sort_unstable();
+        used
     }
 
     fn edge_has_known_distinct_stats(&self, edge: &JoinEdge) -> bool {
@@ -2038,5 +2052,159 @@ mod tests {
             CardinalityEstimator::column_domain_upper_bound(&rel_type_mismatch, 0),
             None
         );
+    }
+
+    #[test]
+    fn test_multi_column_hub_and_clique_preserves_equality_multiplicity() -> Result<()> {
+        // Five 1,000-row relations with Exact(10) distinct count on every column:
+        // - R0..R3 form a 4-clique where each pair (i, j) joins on dedicated columns (12 columns,
+        //   6 independent equalities => D(clique) = 10^6, card(clique) = 10^6).
+        // - Hub R4 has key column `k` and joins each R_i via all 3 of R_i's columns equated to `k`
+        //   (4 edges * 3 independent equalities = 12 independent equalities => D(all) = 10^12,
+        //   card(all) = 1,000 across both clique-first and hub-first join orders).
+        let mut graph = QueryGraph::new();
+        let clique_schema = Arc::new(Schema::new(vec![
+            Field::new("c0", DataType::Int32, false),
+            Field::new("c1", DataType::Int32, false),
+            Field::new("c2", DataType::Int32, false),
+        ]));
+        for id in 0..4 {
+            let mut stats = Statistics::new_unknown(&clique_schema);
+            for col in &mut stats.column_statistics {
+                col.distinct_count = Precision::Exact(10);
+            }
+            graph.add_relation(RelationNode::new(
+                Arc::new(EmptyExec::new(clique_schema.clone())),
+                id,
+                1_000.0,
+                1_000.0,
+                stats,
+            ));
+        }
+
+        let hub_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let mut hub_stats = Statistics::new_unknown(&hub_schema);
+        hub_stats.column_statistics[0].distinct_count = Precision::Exact(10);
+        graph.add_relation(RelationNode::new(
+            Arc::new(EmptyExec::new(hub_schema.clone())),
+            4,
+            1_000.0,
+            1_000.0,
+            hub_stats,
+        ));
+
+        let dummy_eq = || -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("a", 0)),
+                Operator::Eq,
+                Arc::new(Column::new("b", 0)),
+            ))
+        };
+        let sc = |rel: usize, col: usize| StableColumn {
+            relation_id: rel,
+            column_index: col,
+            name: format!("R{rel}.C{col}"),
+        };
+
+        // 6 clique edges using dedicated column slots on each endpoint:
+        // R0 slots: (1->0, 2->1, 3->2)
+        // R1 slots: (0->0, 2->1, 3->2)
+        // R2 slots: (0->0, 1->1, 3->2)
+        // R3 slots: (0->0, 1->1, 2->2)
+        let clique_edges = [
+            (0, 0, 1, 0),
+            (0, 1, 2, 0),
+            (0, 2, 3, 0),
+            (1, 1, 2, 1),
+            (1, 2, 3, 1),
+            (2, 2, 3, 2),
+        ];
+        for (l, lc, r, rc) in clique_edges {
+            graph.add_edge(JoinEdge::new(
+                JoinSet::new_singleton(l)?,
+                JoinSet::new_singleton(r)?,
+                dummy_eq(),
+                JoinType::Inner,
+                vec![(sc(l, lc), sc(r, rc))],
+            ))?;
+        }
+
+        // 4 hub edges: each equates all 3 columns of R_i to R4.C0.
+        let three_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(dummy_eq(), Operator::And, dummy_eq())),
+            Operator::And,
+            dummy_eq(),
+        ));
+        for rel in 0..4 {
+            graph.add_edge(JoinEdge::new(
+                JoinSet::new_singleton(rel)?,
+                JoinSet::new_singleton(4)?,
+                Arc::clone(&three_eq),
+                JoinType::Inner,
+                vec![
+                    (sc(rel, 0), sc(4, 0)),
+                    (sc(rel, 1), sc(4, 0)),
+                    (sc(rel, 2), sc(4, 0)),
+                ],
+            ))?;
+        }
+
+        let mut estimator = CardinalityEstimator::new(graph);
+        let clique = JoinSet::from_iter([0, 1, 2, 3])?;
+        let all = JoinSet::from_iter([0, 1, 2, 3, 4])?;
+
+        let d_clique = estimator.get_or_compute_reduction_factor(clique);
+        let d_all = estimator.get_or_compute_reduction_factor(all);
+        assert!(
+            d_all >= d_clique,
+            "d_all={d_all} must not shrink below d_clique={d_clique}"
+        );
+        assert!((d_clique - 1_000_000.0).abs() < 1e-3, "d_clique={d_clique}");
+        assert!((d_all - 1_000_000_000_000.0).abs() < 1e-1, "d_all={d_all}");
+
+        let clique_card = estimator.estimate_cardinality(clique)?;
+        let set_all_card = estimator.estimate_cardinality(all)?;
+        let clique_first = estimator.estimate_join_cardinality(
+            clique,
+            JoinSet::new_singleton(4)?,
+            clique_card,
+            1_000.0,
+        );
+
+        let h0 = estimator.estimate_join_cardinality(
+            JoinSet::new_singleton(4)?,
+            JoinSet::new_singleton(0)?,
+            1_000.0,
+            1_000.0,
+        );
+        let h01 = estimator.estimate_join_cardinality(
+            JoinSet::from_iter([4, 0])?,
+            JoinSet::new_singleton(1)?,
+            h0,
+            1_000.0,
+        );
+        let h012 = estimator.estimate_join_cardinality(
+            JoinSet::from_iter([4, 0, 1])?,
+            JoinSet::new_singleton(2)?,
+            h01,
+            1_000.0,
+        );
+        let hub_first = estimator.estimate_join_cardinality(
+            JoinSet::from_iter([4, 0, 1, 2])?,
+            JoinSet::new_singleton(3)?,
+            h012,
+            1_000.0,
+        );
+
+        assert!(
+            (set_all_card - 1_000.0).abs() < 1e-6,
+            "set_all_card={set_all_card}"
+        );
+        assert!(
+            (clique_first - 1_000.0).abs() < 1e-6,
+            "clique_first={clique_first}"
+        );
+        assert!((hub_first - 1_000.0).abs() < 1e-6, "hub_first={hub_first}");
+        Ok(())
     }
 }

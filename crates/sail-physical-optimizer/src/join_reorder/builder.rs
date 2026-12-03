@@ -934,7 +934,10 @@ impl GraphBuilder {
             return None;
         }
         let col = cols.iter().next()?;
-        let col_idx = schema.index_of(col.name()).ok()?;
+        let col_idx = col.index();
+        if col_idx >= schema.fields().len() {
+            return None;
+        }
         let stats = input_stats.column_statistics.get(col_idx)?;
         let (min_val, max_val) = match (&stats.min_value, &stats.max_value) {
             (Precision::Exact(min), Precision::Exact(max))
@@ -956,11 +959,17 @@ impl GraphBuilder {
             return None;
         }
 
-        let has_known_ndv =
-            matches!(stats.distinct_count, Precision::Exact(v) | Precision::Inexact(v) if v > 0);
+        let known_ndv = match stats.distinct_count {
+            Precision::Exact(v) | Precision::Inexact(v) if v > 0 => {
+                let ndv = v as f64;
+                ndv.is_finite().then_some(ndv)
+            }
+            _ => None,
+        };
+        let has_known_ndv = known_ndv.is_some();
         let intervals = Self::eval_column_intervals(
             expr,
-            col.name(),
+            col_idx,
             domain_min,
             domain_max,
             discrete,
@@ -984,8 +993,8 @@ impl GraphBuilder {
         };
 
         let covered: f64 = intervals
-            .into_iter()
-            .map(|(lo, hi)| {
+            .iter()
+            .map(|&(lo, hi)| {
                 if hi < lo {
                     0.0
                 } else if discrete {
@@ -996,12 +1005,33 @@ impl GraphBuilder {
             })
             .sum();
 
-        Some((covered / width).clamp(0.0, 1.0))
+        // When `distinct_count` is known, `domain_min` and `domain_max` are witnessed distinct
+        // values present in the column; any range covering one (or both distinct) endpoints must
+        // match at least `1 / NDV` (or `2 / NDV`), preventing redundant bounds like
+        // `k >= 0 AND k <= 1` on a sparse `[0, 10^9]` domain from collapsing to `~2e-9`.
+        let endpoint_floor = if let Some(ndv) = known_ndv {
+            let contains_min = intervals
+                .iter()
+                .any(|&(lo, hi)| lo <= domain_min && domain_min <= hi);
+            let contains_max = intervals
+                .iter()
+                .any(|&(lo, hi)| lo <= domain_max && domain_max <= hi);
+            let witnessed = if (domain_max - domain_min).abs() == 0.0 {
+                usize::from(contains_min || contains_max)
+            } else {
+                usize::from(contains_min) + usize::from(contains_max)
+            };
+            (witnessed as f64 / ndv).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        Some(((covered / width).max(endpoint_floor)).clamp(0.0, 1.0))
     }
 
     fn eval_column_intervals(
         expr: &Arc<dyn PhysicalExpr>,
-        col_name: &str,
+        col_idx: usize,
         domain_min: f64,
         domain_max: f64,
         discrete: bool,
@@ -1014,7 +1044,7 @@ impl GraphBuilder {
                 return None;
             }
             let col = in_list.expr().downcast_ref::<Column>()?;
-            if col.name() != col_name || !discrete {
+            if col.index() != col_idx || !discrete {
                 return None;
             }
             let mut raw = Vec::new();
@@ -1039,7 +1069,7 @@ impl GraphBuilder {
             Operator::And => {
                 let left = Self::eval_column_intervals(
                     bin.left(),
-                    col_name,
+                    col_idx,
                     domain_min,
                     domain_max,
                     discrete,
@@ -1047,7 +1077,7 @@ impl GraphBuilder {
                 )?;
                 let right = Self::eval_column_intervals(
                     bin.right(),
-                    col_name,
+                    col_idx,
                     domain_min,
                     domain_max,
                     discrete,
@@ -1069,7 +1099,7 @@ impl GraphBuilder {
             Operator::Or => {
                 let mut combined = Self::eval_column_intervals(
                     bin.left(),
-                    col_name,
+                    col_idx,
                     domain_min,
                     domain_max,
                     discrete,
@@ -1077,7 +1107,7 @@ impl GraphBuilder {
                 )?;
                 let right = Self::eval_column_intervals(
                     bin.right(),
-                    col_name,
+                    col_idx,
                     domain_min,
                     domain_max,
                     discrete,
@@ -1089,7 +1119,7 @@ impl GraphBuilder {
             }
             Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
                 let (col, op, lit) = Self::extract_col_op_lit(bin)?;
-                if col.name() != col_name {
+                if col.index() != col_idx {
                     return None;
                 }
                 let (v, lit_discrete) = Self::scalar_to_domain_f64(lit.value())?;
@@ -1204,7 +1234,10 @@ impl GraphBuilder {
         input_stats: &datafusion::common::Statistics,
     ) -> Option<f64> {
         let col = in_list.expr().downcast_ref::<Column>()?;
-        let col_idx = schema.index_of(col.name()).ok()?;
+        let col_idx = col.index();
+        if col_idx >= schema.fields().len() {
+            return None;
+        }
         let stats = input_stats.column_statistics.get(col_idx)?;
 
         if in_list.negated() {
@@ -1295,7 +1328,10 @@ impl GraphBuilder {
         input_stats: &datafusion::common::Statistics,
     ) -> Option<f64> {
         let (col, op, lit) = Self::extract_col_op_lit(bin)?;
-        let col_idx = schema.index_of(col.name()).ok()?;
+        let col_idx = col.index();
+        if col_idx >= schema.fields().len() {
+            return None;
+        }
         let stats = input_stats.column_statistics.get(col_idx)?;
 
         let ndv_sel = match stats.distinct_count {
@@ -1355,7 +1391,16 @@ impl GraphBuilder {
             let width = (max - min + 1.0).max(1.0);
             let frac = match op {
                 Operator::Eq => 1.0 / width,
-                Operator::Lt => ((v - min) / width).clamp(0.0, 1.0),
+                Operator::Lt => {
+                    let raw = ((v - min) / width).clamp(0.0, 1.0);
+                    if v > min
+                        && let Some(sel) = ndv_sel
+                    {
+                        raw.max(sel)
+                    } else {
+                        raw
+                    }
+                }
                 Operator::LtEq => {
                     let raw = (((v - min) + 1.0) / width).clamp(0.0, 1.0);
                     if v >= min
@@ -1366,7 +1411,16 @@ impl GraphBuilder {
                         raw
                     }
                 }
-                Operator::Gt => ((max - v) / width).clamp(0.0, 1.0),
+                Operator::Gt => {
+                    let raw = ((max - v) / width).clamp(0.0, 1.0);
+                    if v < max
+                        && let Some(sel) = ndv_sel
+                    {
+                        raw.max(sel)
+                    } else {
+                        raw
+                    }
+                }
                 Operator::GtEq => {
                     let raw = (((max - v) + 1.0) / width).clamp(0.0, 1.0);
                     if v <= max
@@ -1401,7 +1455,12 @@ impl GraphBuilder {
                     if v <= min {
                         0.0
                     } else {
-                        ((v - min) / span).clamp(0.0, 1.0)
+                        let raw = ((v - min) / span).clamp(0.0, 1.0);
+                        if let Some(sel) = ndv_sel {
+                            raw.max(sel)
+                        } else {
+                            raw
+                        }
                     }
                 }
                 Operator::LtEq => {
@@ -1410,14 +1469,24 @@ impl GraphBuilder {
                     } else if (v - min).abs() == 0.0 {
                         return ndv_sel;
                     } else {
-                        ((v - min) / span).clamp(0.0, 1.0)
+                        let raw = ((v - min) / span).clamp(0.0, 1.0);
+                        if let Some(sel) = ndv_sel {
+                            raw.max(sel)
+                        } else {
+                            raw
+                        }
                     }
                 }
                 Operator::Gt => {
                     if v >= max {
                         0.0
                     } else {
-                        ((max - v) / span).clamp(0.0, 1.0)
+                        let raw = ((max - v) / span).clamp(0.0, 1.0);
+                        if let Some(sel) = ndv_sel {
+                            raw.max(sel)
+                        } else {
+                            raw
+                        }
                     }
                 }
                 Operator::GtEq => {
@@ -1426,7 +1495,12 @@ impl GraphBuilder {
                     } else if (v - max).abs() == 0.0 {
                         return ndv_sel;
                     } else {
-                        ((max - v) / span).clamp(0.0, 1.0)
+                        let raw = ((max - v) / span).clamp(0.0, 1.0);
+                        if let Some(sel) = ndv_sel {
+                            raw.max(sel)
+                        } else {
+                            raw
+                        }
                     }
                 }
                 _ => return None,
@@ -3020,6 +3094,101 @@ mod tests {
         assert!(
             (card2 - expected_filtered).abs() < 1e-3,
             "card2={card2}, expected={expected_filtered}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_duplicate_field_names_and_sparse_endpoint_ranges_in_filter_selectivity() -> Result<()> {
+        let builder = GraphBuilder::default();
+
+        // Physical schema with duplicate field names `"k"` (e.g. post-join boundary leaf):
+        // - slot 0: k in [1, 10], NDV = 10
+        // - slot 1: k in [100, 199], NDV = 100
+        let dup_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("k", DataType::Int32, false),
+        ]));
+        let mut dup_stats = datafusion::common::Statistics::new_unknown(&dup_schema);
+        dup_stats.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int32(Some(1)));
+        dup_stats.column_statistics[0].max_value = Precision::Exact(ScalarValue::Int32(Some(10)));
+        dup_stats.column_statistics[0].distinct_count = Precision::Exact(10);
+        dup_stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int32(Some(100)));
+        dup_stats.column_statistics[1].max_value = Precision::Exact(ScalarValue::Int32(Some(199)));
+        dup_stats.column_statistics[1].distinct_count = Precision::Exact(100);
+
+        // Compound range on slot 1 (`k@1 >= 120 AND k@1 <= 139` => 20 / 100 = 0.20, NOT 0.0 from slot 0).
+        let range_slot1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 1)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(120)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 1)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(139)))),
+            )),
+        ));
+        let range_sel =
+            builder.estimate_filter_selectivity(&range_slot1, &dup_schema, &dup_stats, 20);
+        assert!((range_sel - 0.20).abs() < 1e-9, "range_sel={range_sel}");
+
+        // IN-list on slot 1 (`k@1 IN (120, 130)` => 2 / 100 = 0.02, NOT 0.0 from slot 0).
+        let in_slot1 = datafusion::physical_expr::expressions::in_list(
+            Arc::new(Column::new("k", 1)),
+            vec![
+                Arc::new(Literal::new(ScalarValue::Int32(Some(120)))),
+                Arc::new(Literal::new(ScalarValue::Int32(Some(130)))),
+            ],
+            &false,
+            &dup_schema,
+        )?;
+        let in_sel = builder.estimate_filter_selectivity(&in_slot1, &dup_schema, &dup_stats, 20);
+        assert!((in_sel - 0.02).abs() < 1e-9, "in_sel={in_sel}");
+
+        // Binary equality on slot 1 (`k@1 = 120` => 1 / 100 = 0.01, NOT 0.0 from slot 0).
+        let eq_slot1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 1)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(120)))),
+        ));
+        let eq_sel = builder.estimate_filter_selectivity(&eq_slot1, &dup_schema, &dup_stats, 20);
+        assert!((eq_sel - 0.01).abs() < 1e-9, "eq_sel={eq_sel}");
+
+        // Sparse range regression: values {0, 1_000_000_000} with NDV = 2.
+        // Both `k <= 1` and `k >= 0 AND k <= 1` cover the known endpoint 0 and must estimate 0.5
+        // rather than collapsing to ~2e-9.
+        let sparse_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let mut sparse_stats = datafusion::common::Statistics::new_unknown(&sparse_schema);
+        sparse_stats.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int32(Some(0)));
+        sparse_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(1_000_000_000)));
+        sparse_stats.column_statistics[0].distinct_count = Precision::Exact(2);
+
+        let k_le_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+        ));
+        let k_ge_0: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::GtEq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+        ));
+        let k_between_0_1: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(k_ge_0, Operator::And, Arc::clone(&k_le_1)));
+
+        let sel_single =
+            builder.estimate_filter_selectivity(&k_le_1, &sparse_schema, &sparse_stats, 20);
+        let sel_compound =
+            builder.estimate_filter_selectivity(&k_between_0_1, &sparse_schema, &sparse_stats, 20);
+        assert!((sel_single - 0.5).abs() < 1e-9, "sel_single={sel_single}");
+        assert!(
+            (sel_compound - 0.5).abs() < 1e-9,
+            "sel_compound={sel_compound}"
         );
 
         Ok(())
