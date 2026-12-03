@@ -39,10 +39,10 @@ impl IcebergProcedureNode {
         })
     }
 
-    pub(super) fn try_new_rewrite_data_files(
+    pub(super) fn try_new_with_input(
         call: LakeProcedureCall,
         input: LogicalPlan,
-        rewrite_data_files: RewriteDataFilesPlan,
+        rewrite_data_files: Option<RewriteDataFilesPlan>,
     ) -> Result<Self> {
         call.validate()?;
         let schema = DFSchemaRef::new(DFSchema::try_from(call.invocation.procedure.schema())?);
@@ -50,7 +50,7 @@ impl IcebergProcedureNode {
             call,
             planned_table: None,
             input: Some(Arc::new(input)),
-            rewrite_data_files: Some(rewrite_data_files),
+            rewrite_data_files,
             schema,
         })
     }

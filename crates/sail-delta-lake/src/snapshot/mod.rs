@@ -21,7 +21,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::checkpoint::{
-    ReplayedTableState, latest_replayable_version, load_replayed_table_header,
+    HeaderLoadMode, ReplayedTableState, latest_replayable_version, load_replayed_table_header,
     load_replayed_table_state,
 };
 use crate::delta_log::LogStore;
@@ -149,6 +149,40 @@ impl DeltaSnapshot {
         version: Option<i64>,
         replay_hint: Option<&ReplayedTableHeader>,
     ) -> DeltaResult<Self> {
+        let header_mode = if config.require_transactions {
+            HeaderLoadMode::AuthoritativeLogOnly
+        } else {
+            HeaderLoadMode::AllowChecksumFastPath
+        };
+        Self::try_new_with_header_mode(log_store, config, version, replay_hint, header_mode).await
+    }
+
+    /// Loads a snapshot without consulting `.crc` checksum fast paths.
+    /// When `config.require_files == false`, validates the authoritative log segment and
+    /// replays only header actions (protocol, metadata, transactions, domain metadata, timestamps).
+    /// When `config.require_files == true`, performs full state replay.
+    pub(crate) async fn try_new_authoritative(
+        log_store: &dyn LogStore,
+        config: DeltaSnapshotConfig,
+        version: Option<i64>,
+    ) -> DeltaResult<Self> {
+        Self::try_new_with_header_mode(
+            log_store,
+            config,
+            version,
+            None,
+            HeaderLoadMode::AuthoritativeLogOnly,
+        )
+        .await
+    }
+
+    async fn try_new_with_header_mode(
+        log_store: &dyn LogStore,
+        config: DeltaSnapshotConfig,
+        version: Option<i64>,
+        replay_hint: Option<&ReplayedTableHeader>,
+        header_mode: HeaderLoadMode,
+    ) -> DeltaResult<Self> {
         let target_version = match version {
             Some(v) => v,
             None => {
@@ -176,7 +210,7 @@ impl DeltaSnapshot {
                 log_store,
                 replay_hint,
                 config.catalog_managed_commits.as_ref(),
-                config.require_transactions,
+                header_mode,
             )
             .await
             {
@@ -184,6 +218,9 @@ impl DeltaSnapshot {
                     return Self::from_replayed_header(log_store, config, replayed);
                 }
                 Ok(None) => {}
+                Err(err) if header_mode == HeaderLoadMode::AuthoritativeLogOnly => {
+                    return Err(err);
+                }
                 Err(err) => {
                     debug!(
                         "Failed to load table header fast-path for version {}: {}; falling back to full replay",
@@ -1945,5 +1982,97 @@ mod tests {
 
         let checksum = snapshot.build_version_checksum(None, None).unwrap();
         assert_eq!(checksum.map(|checksum| checksum.protocol), Some(protocol));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used)]
+    async fn try_new_authoritative_ignores_stray_crc_and_reads_v0_checkpoint() {
+        use object_store::ObjectStoreExt;
+        use object_store::path::Path;
+        use uuid::Uuid;
+
+        use crate::spec::Action;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = default_logstore(
+            store.clone(),
+            store.clone(),
+            &Url::parse("memory:///").unwrap(),
+            &StorageConfig,
+        );
+        let protocol = Protocol::new(1, 4, None, None);
+        let metadata = test_metadata([]);
+        let commit_bytes = format!(
+            "{}
+{}
+",
+            serde_json::to_string(&Action::Protocol(protocol.clone())).unwrap(),
+            serde_json::to_string(&Action::Metadata(metadata.clone())).unwrap(),
+        );
+        let commit_path = Path::from("_delta_log/00000000000000000000.json");
+        let crc_path = Path::from("_delta_log/00000000000000000000.crc");
+        store
+            .put(&commit_path, commit_bytes.clone().into())
+            .await
+            .unwrap();
+        let initial = test_snapshot(protocol.clone(), metadata.clone(), Vec::new());
+        let crc = initial.build_version_checksum(None, None).unwrap().unwrap();
+        store
+            .put(&crc_path, serde_json::to_vec(&crc).unwrap().into())
+            .await
+            .unwrap();
+
+        // Delete 0000.json while leaving 0000.crc behind.
+        store.delete(&commit_path).await.unwrap();
+
+        let header_cfg = DeltaSnapshotConfig {
+            require_files: false,
+            require_transactions: false,
+            ..Default::default()
+        };
+        // Non-authoritative try_new still takes the .crc fast path.
+        let fast = DeltaSnapshot::try_new(log_store.as_ref(), header_cfg.clone(), Some(0), None)
+            .await
+            .unwrap();
+        assert_eq!(fast.version(), 0);
+        // Authoritative reload must reject stray 0000.crc for both Some(0) and None.
+        assert!(
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg.clone(), Some(0))
+                .await
+                .is_err()
+        );
+        assert!(
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg.clone(), None)
+                .await
+                .is_err()
+        );
+
+        // Recreate 0000.json, materialize 0000.checkpoint.parquet, then delete 0000.json
+        // and poison 0000.crc with stale metadata to verify the checkpoint is authoritative.
+        store.put(&commit_path, commit_bytes.into()).await.unwrap();
+        crate::checkpoint::create_checkpoint_for(0, log_store.as_ref(), Uuid::new_v4())
+            .await
+            .unwrap();
+        store.delete(&commit_path).await.unwrap();
+        let stale_metadata = metadata
+            .clone()
+            .with_description(Some("stale crc metadata".to_string()));
+        let stale_snapshot = test_snapshot(protocol.clone(), stale_metadata, Vec::new());
+        let stale_crc = stale_snapshot
+            .build_version_checksum(None, None)
+            .unwrap()
+            .unwrap();
+        store
+            .put(&crc_path, serde_json::to_vec(&stale_crc).unwrap().into())
+            .await
+            .unwrap();
+
+        let authoritative =
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg, Some(0))
+                .await
+                .unwrap();
+        assert_eq!(authoritative.version(), 0);
+        assert_eq!(authoritative.protocol(), &protocol);
+        assert_eq!(authoritative.metadata(), &metadata);
     }
 }

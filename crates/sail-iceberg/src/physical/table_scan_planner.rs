@@ -36,24 +36,21 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         if let Some(node) = node.as_any().downcast_ref::<IcebergProcedureNode>() {
-            let procedure = if let Some(rewrite_data_files) = node.rewrite_data_files() {
-                let [input] = physical_inputs else {
-                    return datafusion_common::internal_err!(
-                        "rewrite_data_files requires exactly one physical input"
-                    );
-                };
-                IcebergProcedureExec::try_new_rewrite_data_files(
+            let procedure = match physical_inputs {
+                [] => IcebergProcedureExec::try_new(
+                    node.call().clone(),
+                    node.planned_table().cloned(),
+                )?,
+                [input] => IcebergProcedureExec::try_new_with_input(
                     node.call().clone(),
                     Arc::clone(input),
-                    rewrite_data_files.clone(),
-                )?
-            } else {
-                if !physical_inputs.is_empty() {
+                    node.rewrite_data_files().cloned(),
+                )?,
+                _ => {
                     return datafusion_common::internal_err!(
-                        "leaf Iceberg procedure cannot have physical inputs"
+                        "Iceberg procedure expects at most one input"
                     );
                 }
-                IcebergProcedureExec::try_new(node.call().clone(), node.planned_table().cloned())?
             };
             return Ok(Some(Arc::new(procedure)));
         }

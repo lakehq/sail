@@ -237,7 +237,7 @@ Feature: Iceberg copy-on-write row operations
       """
     When query
       """
-      EXPLAIN MERGE INTO iceberg_cow t USING (SELECT 1 AS id) s ON t.id = s.id
+      EXPLAIN MERGE INTO iceberg_cow t USING (SELECT * FROM VALUES (1), (5) AS src(id)) s ON t.id = s.id
       WHEN MATCHED THEN UPDATE SET value = value + 1
       """
     Then query plan matches snapshot

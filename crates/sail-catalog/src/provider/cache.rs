@@ -20,7 +20,7 @@ use crate::lakehouse::{
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, StageTableOptions,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 
 #[derive(Clone)]
@@ -285,6 +285,22 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         Ok(status)
     }
 
+    async fn register_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        let result = self
+            .inner
+            .register_iceberg_table(database, table, metadata_file)
+            .await;
+        if let Some(cache) = &self.table_cache {
+            cache.invalidate(database).await;
+        }
+        result
+    }
+
     async fn stage_table_replacement(
         &self,
         database: &Namespace,
@@ -322,6 +338,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         options: &CreateTableOptions,
     ) -> CatalogResult<CreateTableMetadataRequirement> {
         self.inner.create_table_metadata_requirement(options)
+    }
+
+    fn is_session_local(&self) -> bool {
+        self.inner.is_session_local()
     }
 
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {

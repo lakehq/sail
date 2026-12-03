@@ -7,7 +7,7 @@ use std::path::Path;
 /// of its control groups if they have one that is below the physical memory of the
 /// machine, and the physical memory of the machine otherwise.
 /// Returns [`None`] if neither is known.
-pub(super) fn available_memory() -> Option<u64> {
+pub fn available_memory() -> Option<u64> {
     let limit = fs::read_to_string("/proc/self/cgroup")
         .ok()
         .and_then(|groups| {

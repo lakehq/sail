@@ -502,7 +502,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "not implemented: nanosecond timestamp precision"
       }
     },
     {
@@ -1954,7 +1954,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: localtime"
+        "failure": "not implemented: function: localtime"
       }
     },
     {
@@ -1976,7 +1976,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: localtime"
+        "failure": "not implemented: function: localtime"
       }
     },
     {
@@ -1998,7 +1998,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: localtime"
+        "failure": "not implemented: function: localtime"
       }
     },
     {
@@ -2020,7 +2020,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: localtime"
+        "failure": "not implemented: function: localtime"
       }
     },
     {
@@ -2042,7 +2042,7 @@
         }
       },
       "output": {
-        "failure": "analysis error: attribute ObjectName([Identifier(\"localtime\")]) is missing from the schema: cannot resolve attribute"
+        "failure": "not implemented: function: localtime"
       }
     },
     {
@@ -2086,7 +2086,7 @@
         }
       },
       "output": {
-        "failure": "invalid argument: current_timestamp takes 0 arguments, got [Literal(Int32(9), None)]"
+        "failure": "not implemented: nanosecond timestamp precision"
       }
     },
     {
@@ -3010,7 +3010,7 @@
         }
       },
       "output": {
-        "failure": "invalid argument: current_timestamp takes 0 arguments, got [Literal(Int32(9), None)]"
+        "failure": "not implemented: nanosecond timestamp precision"
       }
     },
     {
@@ -3912,7 +3912,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: timestamp_nanos"
+        "failure": "not implemented: function: timestamp_nanos"
       }
     },
     {
@@ -4880,7 +4880,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: try_to_date"
+        "failure": "not implemented: function: try_to_date"
       }
     },
     {
@@ -4902,7 +4902,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: try_to_date"
+        "failure": "not implemented: function: try_to_date"
       }
     },
     {
@@ -4924,7 +4924,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: try_to_date"
+        "failure": "not implemented: function: try_to_date"
       }
     },
     {
@@ -5188,7 +5188,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: unix_nanos"
+        "failure": "not implemented: function: unix_nanos"
       }
     },
     {

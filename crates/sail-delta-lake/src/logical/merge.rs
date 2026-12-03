@@ -14,6 +14,7 @@ use sail_common_datafusion::datasource::{
     MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN, MergeCapableSource, MergeInfo, MergeMatchedAction,
     MergeNotMatchedBySourceAction, RowLevelWriteMode,
 };
+use sail_logical_plan::merge::pruning::merge_key_file_predicates;
 use sail_logical_plan::merge::{
     MergePlanRequirements, expand_merge, validate_merge_internal_columns,
 };
@@ -37,6 +38,17 @@ pub fn expand_merge_node(mut info: MergeInfo) -> Result<LogicalPlan> {
         MERGE_FILE_COLUMN,
         row_index_column,
     )?;
+    let file_predicates = merge_key_file_predicates(&info);
+    if !file_predicates.is_empty() {
+        target_plan = sail_logical_plan::row_level::map_target_table_source(
+            target_plan,
+            |source: &DeltaTableSource| {
+                let mut source = source.clone();
+                source.file_predicates = file_predicates.clone();
+                Arc::new(source)
+            },
+        )?;
+    }
     let target_fields: Vec<String> = target_plan
         .schema()
         .fields()

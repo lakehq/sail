@@ -29,6 +29,7 @@ use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use url::Url;
+use uuid::Uuid;
 
 use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
@@ -150,6 +151,11 @@ pub struct ListingSinkInput {
     pub input: Arc<dyn ExecutionPlan>,
     pub sink: FileSinkConfig,
     pub sort_order: Option<LexRequirement>,
+    /// The identifier of the write, shared by all files that the write produces.
+    pub write_id: Uuid,
+    /// Whether the write replaces the content of the table directory.
+    /// This is for the formats that replace the content themselves.
+    pub overwrite: bool,
 }
 
 /// A trait for format-specific logic for writing listing files.
@@ -160,6 +166,15 @@ pub trait WriteFormat: Debug + Send + Sync + 'static {
         ctx: &dyn Session,
         input: ListingSinkInput,
     ) -> Result<Arc<dyn ExecutionPlan>>;
+
+    /// Whether the plan of the sink writes the table directory itself: naming
+    /// partition directories from the values of the partition columns and
+    /// replacing existing files when the write overwrites. Formats that use
+    /// DataFusion's file sink return `false`, so the planner formats partition
+    /// values as strings beforehand and deletes existing files before the sink runs.
+    fn writes_table_directory(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -188,6 +203,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             sort_order,
             options,
             read_case_sensitive,
+            snapshot_pins: _,
         } = info;
 
         let recursive = boolean_option(
@@ -489,6 +505,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             lakehouse_table,
             sql_insert: _,
             identity_columns_to_track: _,
+            snapshot_pins: _,
         } = info;
         let catalog_managed = lakehouse_table.is_some();
         if bucket_by.is_some() {

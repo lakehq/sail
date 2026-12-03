@@ -30,9 +30,9 @@ use crate::delta_log::{
 use crate::options::session_user_metadata;
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
-    Action, CommitAction, DeltaError, DeltaOperation, DeltaResult, Metadata, TableFeature,
-    Transaction, VersionChecksum, checksum_path, logical_file_key, staged_commit_path,
-    temp_commit_path,
+    Action, CommitAction, DeltaError, DeltaOperation, DeltaResult, Metadata, SaveMode,
+    TableFeature, Transaction, VersionChecksum, checksum_path, logical_file_key,
+    staged_commit_path, temp_commit_path,
 };
 pub use crate::spec::{CommitConflictError, TransactionError};
 use crate::table::DeltaSnapshot;
@@ -678,14 +678,16 @@ impl CommitData {
 
     pub(crate) fn is_blind_append(actions: &[CommitAction], operation: &DeltaOperation) -> bool {
         match operation {
-            DeltaOperation::Write { predicate, .. } if predicate.is_none() => {
-                actions.iter().all(|action| {
-                    matches!(
-                        action,
-                        CommitAction::Add(_) | CommitAction::Txn(_) | CommitAction::CommitInfo(_)
-                    )
-                })
-            }
+            DeltaOperation::Write {
+                mode: SaveMode::Append,
+                predicate,
+                ..
+            } if predicate.is_none() => actions.iter().all(|action| {
+                matches!(
+                    action,
+                    CommitAction::Add(_) | CommitAction::Txn(_) | CommitAction::CommitInfo(_)
+                )
+            }),
             _ => false,
         }
     }

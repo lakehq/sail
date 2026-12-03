@@ -148,8 +148,8 @@ fn strip_windows_drive_prefix(path: &str) -> Option<&str> {
 fn metadata_file_codec_from_path(path: &str) -> Option<MetadataFileCodec> {
     path.rsplit('/')
         .next()
-        .and_then(parse_metadata_file_name)
-        .map(|file| file.codec)
+        .and_then(metadata_file_stem)
+        .map(|(_, codec)| codec)
 }
 
 pub(crate) fn decode_metadata_file(path: &str, data: &[u8]) -> io::Result<Vec<u8>> {
@@ -547,5 +547,21 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn roundtrips_gzip_metadata_without_version_prefix() -> io::Result<()> {
+        for path in [
+            "file:///tmp/custom.gz.metadata.json",
+            "s3://bucket/path/backup.metadata.json.gz",
+        ] {
+            let encoded = encode_metadata_file(path, b"{\"format-version\":2}")?;
+            assert_ne!(encoded, b"{\"format-version\":2}");
+            assert_eq!(
+                decode_metadata_file(path, &encoded)?,
+                b"{\"format-version\":2}"
+            );
+        }
+        Ok(())
     }
 }

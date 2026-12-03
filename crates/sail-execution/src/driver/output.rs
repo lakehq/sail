@@ -16,7 +16,7 @@ use futures::{Stream, StreamExt};
 use sail_common::actor::ActorContext;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::session::job::QueryCancellation;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 
 use crate::driver::{DriverActor, DriverMessage};
@@ -117,12 +117,40 @@ pub fn build_job_output(
             () = shutdown.cancelled() => return,
             outcome = forward_job_output(JobOutputStream::new(receiver), &tx) => outcome,
         };
+        // The commit of a job that has completed is run before the job ends,
+        // so that the job has failed when it fails.
+        let mut failure = None;
+        if outcome == JobOutputOutcome::Completed {
+            let (sender, result) = oneshot::channel();
+            let _ = handle
+                .send(DriverMessage::CommitJob {
+                    job_id,
+                    result: sender,
+                })
+                .await;
+            failure = result
+                .await
+                .unwrap_or_else(|_| {
+                    datafusion::common::exec_err!(
+                        "the job is not committed: the driver has stopped before the job has ended"
+                    )
+                })
+                .err();
+        }
+        let outcome = match failure {
+            Some(_) => JobOutputOutcome::Failed,
+            None => outcome,
+        };
         // Output errors and consumer cancellation can precede terminal task updates.
         // Tell the scheduler why output ended so cleanup records the correct job status.
         // Keep `tx` alive until cleanup has been sent, before signaling EOF to the client.
         let _ = handle
             .send(DriverMessage::CleanUpJob { job_id, outcome })
             .await;
+        // The client sees the error of the commit in place of the end of the job.
+        if let Some(e) = failure {
+            let _ = tx.send(Err(e)).await;
+        }
     });
     (
         JobOutputManager { sender },
@@ -325,9 +353,11 @@ mod tests {
 
     use datafusion::arrow::array::{ArrayRef, Int32Array};
     use futures::task::{ArcWake, waker};
+    use sail_common::actor::ActorSystem;
 
     use super::*;
     use crate::driver::job_scheduler::JobState;
+    use crate::driver::job_scheduler::commit_tests::driver_options;
 
     #[derive(Default)]
     struct WakeCounter(AtomicUsize);
@@ -647,6 +677,149 @@ mod tests {
                 assert_eq!(state.status(), status);
             }
         }
+    }
+
+    type TestError = Box<dyn std::error::Error>;
+
+    fn batch() -> Result<RecordBatch> {
+        Ok(RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int32Array::from(vec![42])) as ArrayRef,
+        )])?)
+    }
+
+    /// The output of a job, as its client sees it.
+    struct TestOutput {
+        manager: JobOutputManager,
+        stream: SendableRecordBatchStream,
+        /// The work that forwards the output stops when this is dropped.
+        _ctx: ActorContext<DriverActor>,
+    }
+
+    /// Returns the output of a job whose driver is running or has stopped.
+    /// The driver does not have the job, so a driver that is running confirms
+    /// the end of the job without an error.
+    async fn job_output(
+        system: &mut ActorSystem,
+        name: &str,
+        running: bool,
+    ) -> std::result::Result<TestOutput, TestError> {
+        let driver = system.spawn::<DriverActor>(driver_options(name, 4)?);
+        if !running {
+            let (result, stopped) = oneshot::channel();
+            driver
+                .send(DriverMessage::Shutdown {
+                    result: Some(result),
+                })
+                .await
+                .map_err(|_| "the driver must be running")?;
+            stopped.await?;
+        }
+        let mut ctx = ActorContext::new(&driver);
+        let schema = batch()?.schema();
+        let shutdown = Arc::new(QueryCancellation::default());
+        let (manager, stream) = build_job_output(&mut ctx, stream_key().job_id, schema, shutdown);
+        Ok(TestOutput {
+            manager,
+            stream,
+            _ctx: ctx,
+        })
+    }
+
+    async fn with_timeout(
+        test: impl Future<Output = std::result::Result<(), TestError>>,
+    ) -> std::result::Result<(), TestError> {
+        tokio::time::timeout(std::time::Duration::from_secs(30), test).await?
+    }
+
+    #[tokio::test]
+    async fn completed_output_ends_without_an_error_when_the_driver_has_ended_the_job()
+    -> std::result::Result<(), TestError> {
+        with_timeout(async {
+            let mut system = ActorSystem::new();
+            let TestOutput {
+                manager,
+                stream: mut output,
+                _ctx,
+            } = job_output(&mut system, "output-completed", true).await?;
+            let stream = JobOutputItem::Stream {
+                key: stream_key(),
+                stream: Box::pin(futures::stream::iter([Ok(batch()?)])),
+                retry_cause: None,
+            };
+            manager.handle().send(stream).await;
+            drop(manager);
+
+            assert_eq!(output.next().await.transpose()?, Some(batch()?));
+            assert!(output.next().await.is_none());
+            Ok(())
+        })
+        .await
+    }
+
+    /// The client of a job whose output has completed sees the end of the job
+    /// only when the driver has run the commit of the job. A driver that has
+    /// stopped does not run it, so the job does not end as one that has succeeded.
+    #[tokio::test]
+    async fn completed_output_fails_when_the_driver_has_not_ended_the_job()
+    -> std::result::Result<(), TestError> {
+        with_timeout(async {
+            let mut system = ActorSystem::new();
+            let TestOutput {
+                manager,
+                stream: mut output,
+                _ctx,
+            } = job_output(&mut system, "output-stopped", false).await?;
+            let stream = JobOutputItem::Stream {
+                key: stream_key(),
+                stream: Box::pin(futures::stream::iter([Ok(batch()?)])),
+                retry_cause: None,
+            };
+            manager.handle().send(stream).await;
+            drop(manager);
+
+            assert_eq!(output.next().await.transpose()?, Some(batch()?));
+            let next = output.next().await;
+            assert!(
+                matches!(&next, Some(Err(e)) if e.to_string().contains(
+                    "the job is not committed: the driver has stopped before the job has ended"
+                )),
+                "{next:?}"
+            );
+            assert!(output.next().await.is_none());
+            Ok(())
+        })
+        .await
+    }
+
+    /// The commit of a job whose output has failed is aborted, and its
+    /// result is not a part of the output.
+    #[tokio::test]
+    async fn failed_output_ends_with_its_error_only() -> std::result::Result<(), TestError> {
+        with_timeout(async {
+            for running in [false, true] {
+                let mut system = ActorSystem::new();
+                let TestOutput {
+                    manager,
+                    stream: mut output,
+                    _ctx,
+                } = job_output(&mut system, "output-failed", running).await?;
+                let error = JobOutputItem::Error {
+                    cause: CommonErrorCause::Execution("test failure".to_string()),
+                };
+                manager.handle().send(error).await;
+                drop(manager);
+
+                let next = output.next().await;
+                assert!(
+                    matches!(&next, Some(Err(e)) if e.to_string().contains("test failure")),
+                    "{next:?}"
+                );
+                assert!(output.next().await.is_none());
+            }
+            Ok(())
+        })
+        .await
     }
 
     fn active_job_states() -> [JobState; 2] {

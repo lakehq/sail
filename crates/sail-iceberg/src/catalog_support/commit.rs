@@ -157,7 +157,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         }
     }
 
-    pub(crate) async fn load_expiration_table(
+    pub(crate) async fn load_gc_table(
         context: &C,
         catalog_table: &[String],
     ) -> Result<sail_catalog::lakehouse::LakehouseResolvedTable> {
@@ -185,7 +185,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         };
         if !supported || resolved.execution.format != LakehouseFormat::Iceberg {
             return plan_err!(
-                "expire_snapshots supports only filesystem-authoritative tables and Iceberg REST catalogs; pointer-authoritative registrations (including Glue and HMS) are unsupported"
+                "Iceberg garbage collection supports only filesystem-authoritative tables and Iceberg REST catalogs; pointer-authoritative registrations (including Glue and HMS) are unsupported"
             );
         }
         Ok(resolved)
