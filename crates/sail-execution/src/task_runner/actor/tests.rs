@@ -443,36 +443,27 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
     let job2 = JobId::from(2);
     let job3 = JobId::from(3);
 
-    let test_definition = |plan: Vec<u8>| TaskDefinition {
-        plan: Arc::from(plan),
-        inputs: vec![],
-        output: TaskOutput {
-            distribution: TaskOutputDistribution::RoundRobinBatch { channels: 1 },
-            locator: TaskOutputLocator::Blocking,
-        },
+    let test_definition = |plan: Vec<u8>| {
+        Arc::new(TaskDefinition {
+            plan: Arc::from(plan),
+            inputs: vec![],
+            output: TaskOutput {
+                distribution: TaskOutputDistribution::RoundRobinBatch { channels: 1 },
+                locator: TaskOutputLocator::Blocking,
+            },
+        })
     };
 
-    // Malformed PhysicalPlanNode bytes must be rejected before admitting a task batch.
-    assert!(matches!(
-        test_definition(vec![0xff]).decode_plan(),
-        Err(ExecutionError::InvalidArgument(_))
-    ));
-    // An invalid task batch must be rejected before populating `job_contexts`.
+    // Malformed PhysicalPlanNode bytes must be rejected before populating `job_contexts`.
     let invalid_output = runner.handle_run_task_batch(
         &mut ctx,
         job3,
         0,
-        vec![
-            TaskAttempt {
-                partition: 0,
-                attempt: 0,
-            },
-            TaskAttempt {
-                partition: 0,
-                attempt: 0,
-            },
-        ],
-        Arc::new(test_definition(Vec::new()).decode_plan()?),
+        vec![TaskAttempt {
+            partition: 0,
+            attempt: 0,
+        }],
+        test_definition(vec![0xff]),
         TaskBatchContext::Worker(Arc::clone(&session1)),
         vec![],
     );
@@ -518,7 +509,7 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
             partition: 0,
             attempt: 0,
         }],
-        Arc::new(test_definition(Vec::new()).decode_plan()?),
+        test_definition(Vec::new()),
         TaskBatchContext::Worker(session1),
         vec![],
     );

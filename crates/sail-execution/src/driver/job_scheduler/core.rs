@@ -5,13 +5,17 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::ExecutionPlanProperties;
+use datafusion::physical_expr::Partitioning;
+use datafusion::physical_plan::display::DisplayableExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use futures::future::BoxFuture;
 use futures::{FutureExt, future};
 use indexmap::{IndexMap, IndexSet};
-use log::warn;
+use log::{debug, warn};
 use sail_common::actor::ActorContext;
 use sail_common_datafusion::error::{CommitStateUnknownError, CommonErrorCause};
+use sail_data_source::listing::commit::job_commit;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
@@ -21,16 +25,20 @@ use crate::driver::job_scheduler::state::{
     JobDescriptor, RangeShuffleState, StageState, TaskAttemptDescriptor, TaskRegionState, TaskState,
 };
 use crate::driver::job_scheduler::topology::{TaskRegionTopology, TaskTopology};
-use crate::driver::job_scheduler::{
-    EncodedStagePlan, JobAction, JobScheduler, JobState, PlannedJob, RangeShuffleUpdate,
-};
+use crate::driver::job_scheduler::{JobAction, JobScheduler, JobState};
 use crate::driver::output::{JobOutputOutcome, build_job_output};
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{JobId, TaskKey, TaskKeyDisplay, TaskStreamKey};
-use crate::job_graph::{InputMode, OutputMode, Stage, StageInput, TaskPlacement};
+use crate::job_graph::{
+    InputMode, JobGraph, OutputDistribution, OutputMode, Stage, StageInput, TaskPlacement,
+};
+use crate::proto::{
+    encode_remote_partitioning, encode_remote_physical_expr, encode_remote_physical_plan,
+};
 use crate::shuffle::ShuffleBackendKind;
 use crate::task::definition::{
-    TaskDefinition, TaskInput, TaskInputKey, TaskInputLocator, TaskOutput,
+    TaskDefinition, TaskInput, TaskInputKey, TaskInputLocator, TaskOutput, TaskOutputDistribution,
+    TaskOutputLocator,
 };
 use crate::task::scheduling::{
     TaskAssignment, TaskAssignmentGetter, TaskOutputKind, TaskRegion, TaskSet, TaskSetEntry,
@@ -45,17 +53,30 @@ impl JobScheduler {
     pub fn accept_job(
         &mut self,
         ctx: &mut ActorContext<DriverActor>,
-        plan: PlannedJob,
+        plan: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
     ) -> ExecutionResult<(JobId, SendableRecordBatchStream)> {
         let job_id = self.next_job_id()?;
 
-        let (output, stream) = build_job_output(
-            ctx,
-            job_id,
-            plan.graph.schema().clone(),
-            self.shutdown.clone(),
+        debug!(
+            "job {job_id} execution plan\n{}",
+            DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
-        let descriptor = JobDescriptor::new(plan, JobState::Running { output });
+        // The commit of the job is known before any of its tasks runs, so
+        // that the work of every task can be removed when the job fails.
+        let commit = job_commit(&plan, &context)?;
+        let graph = JobGraph::try_new(
+            plan,
+            crate::job_graph::JobGraphOptions {
+                shuffle_backend: self.options.shuffle_backend.clone(),
+            },
+        )?;
+        debug!("job {job_id} job graph \n{graph}");
+
+        let (output, stream) =
+            build_job_output(ctx, job_id, graph.schema().clone(), self.shutdown.clone());
+        let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
+        descriptor.commits.commit = commit;
         self.jobs.insert(job_id, descriptor);
 
         if let Some(job) = self.jobs.get(&job_id) {
@@ -76,7 +97,7 @@ impl JobScheduler {
                     inputs: stage.inputs.iter().map(Into::into).collect(),
                     group: stage.group.clone(),
                     mode: stage.mode.to_string(),
-                    distribution: job.topology.stages[s].distribution_description.clone(),
+                    distribution: stage.distribution.to_string(),
                     placement: stage.placement.to_string(),
                     status: descriptor.state.status().to_string(),
                     created_at: Utc::now(),
@@ -361,11 +382,7 @@ impl JobScheduler {
 
     /// Reads the split points of each range shuffle once they are picked.
     fn read_range_split_points(job_id: JobId, job: &mut JobDescriptor) -> Vec<JobAction> {
-        // Each update resizes the last installed graph. Start the next update after
-        // installing this one so independent shuffles cannot overwrite each other.
-        if job.range_shuffles.contains(&RangeShuffleState::Reading) {
-            return vec![];
-        }
+        let mut actions = vec![];
         for (shuffle, range) in job.graph.range_shuffles().iter().enumerate() {
             if job.range_shuffles[shuffle] != RangeShuffleState::Sampling {
                 continue;
@@ -381,8 +398,7 @@ impl JobScheduler {
                 continue;
             }
             job.range_shuffles[shuffle] = RangeShuffleState::Reading;
-            return vec![JobAction::ReadRangeSplitPoints {
-                graph: job.graph.clone(),
+            actions.push(JobAction::ReadRangeSplitPoints {
                 job_id,
                 shuffle,
                 key: TaskStreamKey {
@@ -393,9 +409,9 @@ impl JobScheduler {
                     channel: 0,
                 },
                 schema: job.graph.stages()[range.split_points].plan.schema(),
-            }];
+            });
         }
-        vec![]
+        actions
     }
 
     /// Gives a range shuffle the number of partitions that the driver has read from its
@@ -404,7 +420,7 @@ impl JobScheduler {
         &mut self,
         job_id: JobId,
         shuffle: usize,
-        update: ExecutionResult<RangeShuffleUpdate>,
+        partitions: ExecutionResult<usize>,
     ) -> Vec<JobAction> {
         let Some(job) = self.jobs.get_mut(&job_id) else {
             warn!("job {job_id} not found");
@@ -415,7 +431,9 @@ impl JobScheduler {
         {
             return vec![];
         }
-        let error = match update.and_then(|update| job.resolve_range_shuffle(shuffle, update)) {
+        let error = match partitions
+            .and_then(|partitions| job.resolve_range_shuffle(shuffle, partitions))
+        {
             Err(error) => error,
             Ok(changed) => {
                 for s in changed {
@@ -426,9 +444,13 @@ impl JobScheduler {
                         stage: s as u64,
                         partitions: stage.plan.output_partitioning().partition_count() as u64,
                         inputs: stage.inputs.iter().map(Into::into).collect(),
-                        distribution: job.topology.stages[s].distribution_description.clone(),
+                        distribution: stage.distribution.to_string(),
                     });
                 }
+                debug!(
+                    "job {job_id} job graph after range shuffle {shuffle}\n{}",
+                    job.graph
+                );
                 return vec![];
             }
         };
@@ -885,7 +907,6 @@ impl JobScheduler {
             stage: None,
             context: job.context.clone(),
         });
-        job.stage_definitions.clear();
         job.state.finish_output(outcome);
         event_reporter.report(SystemEvent::JobUpdated {
             session_id,
@@ -913,11 +934,7 @@ impl JobScheduler {
         &self,
         key: &TaskKey,
         assignments: &dyn TaskAssignmentGetter,
-    ) -> ExecutionResult<(
-        TaskDefinition<EncodedStagePlan>,
-        Arc<TaskContext>,
-        Arc<JobSession>,
-    )> {
+    ) -> ExecutionResult<(TaskDefinition, Arc<TaskContext>, Arc<JobSession>)> {
         let Some(job) = self.jobs.get(&key.job_id) else {
             return Err(ExecutionError::InvalidArgument(format!(
                 "job {} not found",
@@ -931,23 +948,15 @@ impl JobScheduler {
             )));
         };
 
-        let Some(encoded) = job.stage_definitions.get(key.stage) else {
-            return Err(ExecutionError::InvalidArgument(format!(
-                "job {} has been closed",
-                key.job_id
-            )));
-        };
+        let plan = encode_remote_physical_plan(self.codec.as_ref(), stage.plan.clone())?;
         let inputs = stage
             .inputs
             .iter()
             .map(|input| TaskInputBuilder::try_new(job, key, input, assignments)?.build())
             .collect::<ExecutionResult<Vec<_>>>()?;
-        let output = TaskOutput {
-            distribution: encoded.distribution.clone(),
-            locator: job.topology.stages[key.stage].output_locator.clone(),
-        };
+        let output = TaskOutputBuilder::new(job, key, stage, self.codec.as_ref()).build()?;
         let definition = TaskDefinition {
-            plan: encoded.plan.clone(),
+            plan: Arc::from(plan),
             inputs,
             output,
         };
@@ -960,7 +969,6 @@ impl JobScheduler {
         let event_reporter = self.event_reporter.clone();
         let session_id = self.options.session_id.clone();
         for (job_id, job) in self.jobs.iter_mut() {
-            job.stage_definitions.clear();
             let job_id = u64::from(*job_id);
             if !job.commits.ended {
                 job.commits.ended = true;
@@ -1270,6 +1278,85 @@ impl<'a> TaskInputBuilder<'a> {
     }
 }
 
+struct TaskOutputBuilder<'a> {
+    job: &'a JobDescriptor,
+    key: &'a TaskKey,
+    stage: &'a Stage,
+    codec: &'a dyn PhysicalExtensionCodec,
+}
+
+impl<'a> TaskOutputBuilder<'a> {
+    fn new(
+        job: &'a JobDescriptor,
+        key: &'a TaskKey,
+        stage: &'a Stage,
+        codec: &'a dyn PhysicalExtensionCodec,
+    ) -> Self {
+        Self {
+            job,
+            key,
+            stage,
+            codec,
+        }
+    }
+
+    fn build(&self) -> ExecutionResult<TaskOutput> {
+        let distribution = match &self.stage.distribution {
+            OutputDistribution::Hash { keys, channels } => {
+                let keys = keys
+                    .iter()
+                    .map(|expr| {
+                        let expr = encode_remote_physical_expr(self.codec, expr)?;
+                        Ok(Arc::from(expr))
+                    })
+                    .collect::<ExecutionResult<Vec<Arc<[u8]>>>>()?;
+                TaskOutputDistribution::Hash {
+                    keys,
+                    channels: *channels,
+                }
+            }
+            OutputDistribution::Range {
+                partitioning,
+                channels,
+            } => {
+                let channels = *channels;
+                let partitioning = encode_remote_partitioning(
+                    self.codec,
+                    &Partitioning::Range(partitioning.clone()),
+                )?;
+                TaskOutputDistribution::Range {
+                    partitioning: Arc::from(partitioning),
+                    channels,
+                }
+            }
+            OutputDistribution::RoundRobinBatch { channels } => {
+                TaskOutputDistribution::RoundRobinBatch {
+                    channels: *channels,
+                }
+            }
+            OutputDistribution::RoundRobinRow { channels } => {
+                TaskOutputDistribution::RoundRobinRow {
+                    channels: *channels,
+                }
+            }
+            OutputDistribution::Channel { channels } => TaskOutputDistribution::Channel {
+                channels: *channels,
+            },
+        };
+        let locator = match self.stage.mode {
+            OutputMode::Pipelined => TaskOutputLocator::Pipelined {
+                replicas: self.job.graph.replicas(self.key.stage),
+                bounded: self.job.graph.bounded_output(self.key.stage),
+            },
+            OutputMode::Blocking => TaskOutputLocator::Blocking,
+        };
+        Ok(TaskOutput {
+            distribution,
+            locator,
+        })
+    }
+}
+
 #[derive(PartialEq, Eq, Hash)]
 struct StageGroupKey {
     placement: TaskPlacement,
@@ -1314,7 +1401,7 @@ impl StageGroup {
 pub(super) mod tests {
     use std::collections::HashSet;
 
-    use super::{EncodedStagePlan, PlannedJob, StageGroup};
+    use super::StageGroup;
     use crate::id::{JobId, TaskKey};
     use crate::task::scheduling::{TaskOutputKind, TaskSetEntry};
 
@@ -1407,9 +1494,6 @@ pub(super) mod tests {
             DriverId::from(1),
             0,
         )?;
-        let graph_options = crate::job_graph::JobGraphOptions {
-            shuffle_backend: options.shuffle_backend.clone(),
-        };
         let mut scheduler =
             JobScheduler::new(JobSchedulerOptions::from(&options), reporter.clone());
         let mut assigner = TaskAssigner::new(TaskAssignerOptions::from(&options));
@@ -1429,10 +1513,8 @@ pub(super) mod tests {
             None,
             SnapshotUpdateKind::FastAppend,
         ));
-        let (job_id, _output) = scheduler.accept_job(
-            &mut ctx,
-            PlannedJob::try_new(plan, graph_options, Arc::new(TaskContext::default()))?,
-        )?;
+        let (job_id, _output) =
+            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()))?;
         scheduler.refresh_job(job_id);
         let original = TaskKey {
             job_id,
@@ -1542,9 +1624,6 @@ pub(super) mod tests {
             DriverId::from(1),
             0,
         )?;
-        let graph_options = crate::job_graph::JobGraphOptions {
-            shuffle_backend: options.shuffle_backend.clone(),
-        };
         let mut scheduler =
             JobScheduler::new(JobSchedulerOptions::from(&options), reporter.clone());
         let mut system = ActorSystem::new();
@@ -1565,10 +1644,8 @@ pub(super) mod tests {
             input,
             Partitioning::RoundRobinBatch(2),
         )?);
-        let (job_id, _output) = scheduler.accept_job(
-            &mut ctx,
-            PlannedJob::try_new(plan, graph_options, Arc::new(TaskContext::default()))?,
-        )?;
+        let (job_id, _output) =
+            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()))?;
         scheduler.refresh_job(job_id);
         let key = |stage, partition, attempt| TaskKey {
             job_id,
@@ -1649,7 +1726,7 @@ pub(super) mod tests {
         use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
         use sail_physical_plan::range_sample::RangePartitionSampleExec;
 
-        use super::{JobAction, JobScheduler, JobState, RangeShuffleUpdate, TaskState};
+        use super::{JobAction, JobScheduler, JobState, TaskState};
         use crate::driver::job_scheduler::JobSchedulerOptions;
         use crate::driver::{DriverActor, DriverComponents, DriverOptions};
         use crate::id::DriverId;
@@ -1670,9 +1747,6 @@ pub(super) mod tests {
             DriverId::from(1),
             0,
         )?;
-        let graph_options = crate::job_graph::JobGraphOptions {
-            shuffle_backend: options.shuffle_backend.clone(),
-        };
         let mut scheduler =
             JobScheduler::new(JobSchedulerOptions::from(&options), reporter.clone());
         let mut system = ActorSystem::new();
@@ -1699,14 +1773,8 @@ pub(super) mod tests {
         )?);
         let ordering = [PhysicalSortExpr::new_default(col("k", &schema)?)].into();
         let plan = Arc::new(RangeRepartitionExec::try_new(input()?, sample, ordering)?);
-        let (job_id, _output) = scheduler.accept_job(
-            &mut ctx,
-            PlannedJob::try_new(
-                plan,
-                graph_options.clone(),
-                Arc::new(TaskContext::default()),
-            )?,
-        )?;
+        let (job_id, _output) =
+            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()))?;
         let (split_points, writer) = {
             let graph = &scheduler.jobs[&job_id].graph;
             (
@@ -1752,33 +1820,7 @@ pub(super) mod tests {
         assert!(scheduled(&scheduler.refresh_job(job_id)).is_empty());
 
         // The split points give 2 partitions, so the stages after them have 2 tasks.
-        let update = RangeShuffleUpdate::try_new(job_id, &scheduler.jobs[&job_id].graph, 0, 2)?;
-        assert!(
-            scheduler
-                .resolve_range_shuffle(job_id, 0, Ok(update))
-                .is_empty()
-        );
-        // The worker must receive the resized plan and channel count as well.
-        let job = &scheduler.jobs[&job_id];
-        let stage = &job.stage_definitions[last];
-        let plan = match &stage.plan {
-            EncodedStagePlan::Driver(proto) => crate::proto::proto_to_physical_plan(
-                &job.context,
-                &crate::proto::RemoteExecutionCodec,
-                proto,
-            )?,
-            EncodedStagePlan::Worker(bytes) => crate::proto::decode_remote_physical_plan(
-                &job.context,
-                &crate::proto::RemoteExecutionCodec,
-                bytes,
-            )?,
-        };
-        assert_eq!(plan.properties().output_partitioning().partition_count(), 2);
-        assert!(matches!(
-            job.stage_definitions[writer].distribution,
-            crate::task::definition::TaskOutputDistribution::Channel { channels: 2 }
-        ));
-
+        assert!(scheduler.resolve_range_shuffle(job_id, 0, Ok(2)).is_empty());
         let tasks = scheduled(&scheduler.refresh_job(job_id));
         let mut last_partitions = tasks
             .iter()
@@ -1805,10 +1847,8 @@ pub(super) mod tests {
             )
         };
         let plan = range(range(input()?)?)?;
-        let (job_id, _output) = scheduler.accept_job(
-            &mut ctx,
-            PlannedJob::try_new(plan, graph_options, Arc::new(TaskContext::default()))?,
-        )?;
+        let (job_id, _output) =
+            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()))?;
         let shuffles = scheduler.jobs[&job_id].graph.range_shuffles().len();
         let mut resolved = 0;
         for _ in 0..100 {
@@ -1820,11 +1860,10 @@ pub(super) mod tests {
                 scheduler.update_task(&task, TaskState::Succeeded, None, None);
             }
             for action in &actions {
-                if let JobAction::ReadRangeSplitPoints { graph, shuffle, .. } = action {
-                    let update = RangeShuffleUpdate::try_new(job_id, graph, *shuffle, 2)?;
+                if let JobAction::ReadRangeSplitPoints { shuffle, .. } = action {
                     assert!(
                         scheduler
-                            .resolve_range_shuffle(job_id, *shuffle, Ok(update))
+                            .resolve_range_shuffle(job_id, *shuffle, Ok(2))
                             .is_empty()
                     );
                     resolved += 1;
@@ -1868,10 +1907,8 @@ pub(super) mod tests {
                 },
             },
         )?;
-        let mut job = JobDescriptor::new(
-            PlannedJob::try_from_graph(graph, Arc::new(TaskContext::default()))?,
-            JobState::Draining,
-        );
+        let mut job =
+            JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))?;
         let attempt = |state, cause| TaskAttemptDescriptor {
             state,
             messages: vec![],
@@ -1931,8 +1968,9 @@ pub(super) mod tests {
         use datafusion::physical_expr::Partitioning;
         use datafusion::physical_plan::repartition::RepartitionExec;
 
-        use super::{JobDescriptor, JobState};
+        use super::{JobDescriptor, JobState, TaskOutputBuilder};
         use crate::job_graph::{JobGraph, JobGraphOptions};
+        use crate::proto::RemoteExecutionCodec;
         use crate::shuffle::{ShuffleBackendKind, ShuffleCompression};
         use crate::task::definition::TaskOutputLocator;
 
@@ -1952,16 +1990,23 @@ pub(super) mod tests {
                 },
             },
         )?;
-        let job = JobDescriptor::new(
-            PlannedJob::try_from_graph(graph, Arc::new(TaskContext::default()))?,
-            JobState::Draining,
-        );
-        assert_eq!(job.topology.stages.len(), 2);
-        for (s, stage) in job.topology.stages.iter().enumerate() {
+        let job =
+            JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))?;
+        let stages = job.graph.stages();
+        assert_eq!(stages.len(), 2);
+        for (s, stage) in stages.iter().enumerate() {
+            let key = TaskKey {
+                job_id: JobId::from(1),
+                stage: s,
+                partition: 0,
+                attempt: 0,
+            };
+            let output =
+                TaskOutputBuilder::new(&job, &key, stage, &RemoteExecutionCodec).build()?;
             // The first stage is read by the second stage, which is read by the driver.
             // The tasks that produce the result of the job never wait for the client.
             assert!(matches!(
-                stage.output_locator,
+                output.locator,
                 TaskOutputLocator::Pipelined { bounded, .. } if bounded == (s == 0)
             ));
         }
@@ -2009,10 +2054,8 @@ pub(super) mod tests {
                 },
             },
         )?;
-        let mut job = JobDescriptor::new(
-            PlannedJob::try_from_graph(graph, Arc::new(TaskContext::default()))?,
-            JobState::Draining,
-        );
+        let mut job =
+            JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))?;
         let attempt = || TaskAttemptDescriptor {
             state: TaskState::Created,
             messages: vec![],
@@ -2204,9 +2247,6 @@ pub(super) mod tests {
             DriverId::from(1),
             0,
         )?;
-        let graph_options = crate::job_graph::JobGraphOptions {
-            shuffle_backend: options.shuffle_backend.clone(),
-        };
         let mut scheduler =
             JobScheduler::new(JobSchedulerOptions::from(&options), reporter.clone());
         let mut system = ActorSystem::new();
@@ -2226,10 +2266,8 @@ pub(super) mod tests {
             .ok_or("missing ordering")?;
         let sort = SortExec::new(ordering.clone(), input).with_preserve_partitioning(true);
         let plan = Arc::new(SortPreservingMergeExec::new(ordering, Arc::new(sort)));
-        let (job_id, _output) = scheduler.accept_job(
-            &mut ctx,
-            PlannedJob::try_new(plan, graph_options, Arc::new(TaskContext::default()))?,
-        )?;
+        let (job_id, _output) =
+            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()))?;
         scheduler.refresh_job(job_id);
         let key = TaskKey {
             job_id,

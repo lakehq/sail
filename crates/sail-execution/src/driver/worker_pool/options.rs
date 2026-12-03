@@ -11,7 +11,6 @@ use crate::shuffle::ShuffleBackendKind;
 
 #[readonly::make]
 pub struct WorkerPoolOptions {
-    pub compute: tokio::runtime::Handle,
     pub enable_tls: bool,
     pub session_id: String,
     pub driver_id: DriverId,
@@ -34,7 +33,6 @@ pub struct WorkerPoolOptions {
 impl From<&DriverOptions> for WorkerPoolOptions {
     fn from(options: &DriverOptions) -> Self {
         Self {
-            compute: options.runtime.compute().clone(),
             enable_tls: options.enable_tls,
             session_id: options.session_id.clone(),
             driver_id: options.driver_id,

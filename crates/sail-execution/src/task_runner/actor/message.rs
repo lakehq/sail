@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::execution::TaskContext;
-use datafusion_proto::protobuf::PhysicalPlanNode;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
 use sail_common_datafusion::error::CommonErrorCause;
 use tokio::sync::oneshot;
@@ -33,7 +32,7 @@ pub enum TaskRunnerMessage {
         job_id: JobId,
         stage: usize,
         tasks: Vec<TaskAttempt>,
-        definition: Arc<TaskDefinition<Arc<PhysicalPlanNode>>>,
+        definition: Arc<TaskDefinition>,
         context: TaskBatchContext,
         peers: Vec<WorkerLocation>,
         result: oneshot::Sender<ExecutionResult<()>>,

@@ -8,6 +8,7 @@ use datafusion::common::DataFusionError;
 use datafusion::execution::TaskContext;
 use datafusion_proto::protobuf::PhysicalPlanNode;
 use log::{error, warn};
+use prost::Message;
 use sail_common::actor::{ActorAction, ActorContext};
 use sail_common::config::GRPC_MAX_MESSAGE_LENGTH_DEFAULT;
 use sail_common_datafusion::error::CommonErrorCause;
@@ -42,7 +43,7 @@ impl TaskRunnerActor {
         job_id: JobId,
         stage: usize,
         tasks: Vec<TaskAttempt>,
-        definition: Arc<TaskDefinition<Arc<PhysicalPlanNode>>>,
+        definition: Arc<TaskDefinition>,
         context: TaskBatchContext,
         peers: Vec<WorkerLocation>,
     ) -> ExecutionResult<()> {
@@ -71,6 +72,11 @@ impl TaskRunnerActor {
         if !self.tasks.check_batch(job_id, stage, &tasks)? {
             return Ok(());
         }
+        // Validate shared descriptions before admitting any task. Only descriptions are shared;
+        // every task gets a fresh converter, executable plan, and shuffle reader/writer.
+        let proto = Arc::new(PhysicalPlanNode::decode(definition.plan.as_ref()).map_err(
+            |error| ExecutionError::InvalidArgument(format!("invalid physical plan: {error}")),
+        )?);
         // Build the job context so task preparation converts the plan with the job's options.
         let context = match context {
             TaskBatchContext::Driver(context) => context,
@@ -98,6 +104,7 @@ impl TaskRunnerActor {
             .stream(
                 key.clone(),
                 definition.clone(),
+                proto.clone(),
                 task_context_with_extension(&context, Arc::clone(&commit_messages)),
             );
             let (tx, rx) = oneshot::channel();

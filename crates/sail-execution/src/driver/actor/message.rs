@@ -3,9 +3,11 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Formatter;
+use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::ExecutionPlan;
 use sail_celeborn::lifecycle::LifecycleManagerActor;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
@@ -14,7 +16,6 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::driver::r#gen;
-use crate::driver::job_scheduler::{PlannedJob, RangeShuffleUpdate};
 use crate::driver::output::JobOutputOutcome;
 use crate::driver::worker_scaler::WorkerRetryRequest;
 use crate::error::ExecutionResult;
@@ -57,7 +58,8 @@ pub enum DriverMessage {
         instant: Instant,
     },
     ExecuteJob {
-        graph: PlannedJob,
+        plan: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     },
     /// Runs the commit of a job whose output has completed. The job has
@@ -91,7 +93,7 @@ pub enum DriverMessage {
     RangeSplitPointsRead {
         job_id: JobId,
         shuffle: usize,
-        update: ExecutionResult<RangeShuffleUpdate>,
+        partitions: ExecutionResult<usize>,
     },
     FetchDriverStream {
         key: TaskStreamKey,
@@ -217,7 +219,8 @@ impl SpanAssociation for DriverMessage {
                 p.push((SpanAttribute::RETRY_ATTEMPT, request.attempt.to_string()));
             }
             DriverMessage::ExecuteJob {
-                graph: _,
+                plan: _,
+                context: _,
                 result: _,
             } => {}
             DriverMessage::CommitJob { job_id, .. } | DriverMessage::CleanUpJob { job_id, .. } => {
@@ -269,7 +272,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::RangeSplitPointsRead {
                 job_id,
                 shuffle: _,
-                update: _,
+                partitions: _,
             } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
             }

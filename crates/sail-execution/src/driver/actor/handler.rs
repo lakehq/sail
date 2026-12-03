@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
-use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::ExecutionPlan;
 use futures::TryStreamExt;
 use log::{debug, error, info, warn};
 use sail_celeborn::lifecycle::{LifecycleManagerActor, LocalLifecycleManager};
@@ -16,9 +17,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::driver::actor::DriverActor;
-use crate::driver::job_scheduler::{
-    EncodedStagePlan, JobAction, PlannedJob, RangeShuffleUpdate, TaskState,
-};
+use crate::driver::job_scheduler::{JobAction, TaskState};
 use crate::driver::output::{JobOutputItem, JobOutputOutcome};
 use crate::driver::worker_scaler::{WorkerLaunchRequest, WorkerRetryRequest};
 use crate::driver::{DriverMessage, TaskStatus};
@@ -29,7 +28,6 @@ use crate::id::{
 };
 use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
-use crate::task::definition::TaskDefinition;
 use crate::task::scheduling::{TaskAssignment, TaskAssignmentGetter, TaskStreamAssignment};
 use crate::task_runner::{TaskBatchContext, TaskRunnerMessage};
 
@@ -215,10 +213,11 @@ impl DriverActor {
     pub(super) fn handle_execute_job(
         &mut self,
         ctx: &mut ActorContext<Self>,
-        graph: PlannedJob,
+        plan: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     ) -> ActorAction {
-        let out = self.job_scheduler.accept_job(ctx, graph);
+        let out = self.job_scheduler.accept_job(ctx, plan, context);
         if let Ok((job_id, _)) = &out {
             self.refresh_job(ctx, *job_id);
             self.run_tasks(ctx);
@@ -340,11 +339,11 @@ impl DriverActor {
         ctx: &mut ActorContext<Self>,
         job_id: JobId,
         shuffle: usize,
-        update: ExecutionResult<RangeShuffleUpdate>,
+        partitions: ExecutionResult<usize>,
     ) -> ActorAction {
         for action in self
             .job_scheduler
-            .resolve_range_shuffle(job_id, shuffle, update)
+            .resolve_range_shuffle(job_id, shuffle, partitions)
         {
             self.run_job_action(ctx, action);
         }
@@ -469,12 +468,9 @@ impl DriverActor {
     }
 
     fn run_job_action(&mut self, ctx: &mut ActorContext<Self>, action: JobAction) {
+        debug!("job action: {action:?}");
         match action {
             JobAction::ScheduleTaskRegion { region } => {
-                debug!(
-                    "scheduling task region with {} task sets",
-                    region.tasks.len()
-                );
                 if let Err(e) = self.task_assigner.enqueue_tasks(&region) {
                     // Failing one task fails the entire region. Report this as a
                     // separate message so that the current job actions finish first.
@@ -502,7 +498,6 @@ impl DriverActor {
                 }
             }
             JobAction::CancelTask { key } => {
-                debug!("canceling task {}", TaskKeyDisplay(&key));
                 self.task_assigner.exclude_task(&key);
                 if let Some(assignment) = self.unassign_task(ctx, &key) {
                     match assignment {
@@ -526,7 +521,6 @@ impl DriverActor {
                 schema,
                 retry_cause,
             } => {
-                debug!("extending job output with {}", TaskStreamKeyDisplay(&key));
                 let assignment =
                     TaskAssignmentGetter::get(&self.task_assigner, &TaskKey::from(key.clone()));
                 let (result, receiver) = oneshot::channel();
@@ -584,25 +578,21 @@ impl DriverActor {
                 });
             }
             JobAction::FailJobOutput { handle, cause } => {
-                debug!("failing job output");
                 ctx.spawn(async move {
                     handle.send(JobOutputItem::Error { cause }).await;
                 });
             }
             JobAction::ReadRangeSplitPoints {
-                graph,
                 job_id,
                 shuffle,
                 key,
                 schema,
             } => {
-                debug!("reading split points for job {job_id} range shuffle {shuffle}");
                 // The split points are picked on the driver, so their stream is local.
                 let task_runner = self.task_runner.clone();
                 let driver = ctx.handle().clone();
-                let compute = self.options.runtime.compute().clone();
                 ctx.spawn(async move {
-                    let plan = compute.spawn(async move {
+                    let partitions = async {
                         let task_runner = task_runner.ok_or_else(|| {
                             ExecutionError::InternalError("task runner is not started".to_string())
                         })?;
@@ -624,22 +614,14 @@ impl DriverActor {
                                         "cannot read the range split points: {e}"
                                     ))
                                 })?;
-                        RangeShuffleUpdate::try_new(
-                            job_id,
-                            &graph,
-                            shuffle,
-                            range_split_from_batches(&batches)?.partitions(),
-                        )
-                    });
-                    let update = tokio_util::task::AbortOnDropHandle::new(plan)
-                        .await
-                        .map_err(ExecutionError::from)
-                        .and_then(|result| result);
+                        Ok(range_split_from_batches(&batches)?.partitions())
+                    }
+                    .await;
                     let _ = driver
                         .send(DriverMessage::RangeSplitPointsRead {
                             job_id,
                             shuffle,
-                            update,
+                            partitions,
                         })
                         .await;
                 });
@@ -649,7 +631,6 @@ impl DriverActor {
                 stage,
                 context,
             } => {
-                debug!("cleaning up job {job_id} stage {stage:?}");
                 // Job closure is a lifecycle operation, independent of shuffle ownership.
                 // Keep a closed-job record even on workers whose streams were cleaned earlier.
                 if stage.is_none() {
@@ -810,61 +791,16 @@ impl DriverActor {
                 })
                 .collect::<Vec<_>>();
             if let Some(worker_id) = worker_id {
-                let TaskDefinition {
-                    plan,
-                    inputs,
-                    output,
-                } = Arc::unwrap_or_clone(definition);
-                let EncodedStagePlan::Worker(plan) = plan else {
-                    for task in tasks {
-                        ctx.send(DriverMessage::UpdateTask {
-                            key: task.task_key(job_id, stage),
-                            status: TaskStatus::Failed,
-                            message: Some("driver stage assigned to worker".into()),
-                            cause: None,
-                            commit_messages: vec![],
-                            sequence: None,
-                        });
-                    }
-                    continue;
-                };
                 self.worker_pool.run_task_batch(
                     ctx,
                     worker_id,
                     job_id,
                     stage,
                     tasks,
-                    Arc::new(TaskDefinition {
-                        plan,
-                        inputs,
-                        output,
-                    }),
+                    definition,
                     session.clone(),
                 );
             } else {
-                let TaskDefinition {
-                    plan,
-                    inputs,
-                    output,
-                } = Arc::unwrap_or_clone(definition);
-                let EncodedStagePlan::Driver(plan) = plan else {
-                    for task in tasks {
-                        ctx.send(DriverMessage::UpdateTask {
-                            key: task.task_key(job_id, stage),
-                            status: TaskStatus::Failed,
-                            message: Some("worker stage assigned to driver".into()),
-                            cause: None,
-                            commit_messages: vec![],
-                            sequence: None,
-                        });
-                    }
-                    continue;
-                };
-                let definition = Arc::new(TaskDefinition {
-                    plan,
-                    inputs,
-                    output,
-                });
                 let context = context.clone();
                 let task_runner = self.task_runner.clone();
                 let driver = ctx.handle().clone();

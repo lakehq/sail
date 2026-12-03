@@ -8,7 +8,6 @@ use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::common::spawn_buffered;
-use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
@@ -21,7 +20,6 @@ use sail_telemetry::{TracingExecOptions, trace_execution_plan};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
-use crate::driver::job_scheduler::PlannedJob;
 use crate::driver::{DriverActor, DriverComponents, DriverHandle, DriverMessage, DriverOptions};
 use crate::job_graph::{JobGraph, JobGraphOptions};
 use crate::shuffle::ShuffleBackendKind;
@@ -194,20 +192,7 @@ impl JobRunner for ClusterJobRunner {
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream> {
-        log::debug!(
-            "execution plan\n{}",
-            DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
-        );
-        let job = PlannedJob::try_new(
-            plan,
-            JobGraphOptions {
-                shuffle_backend: self.shuffle_backend.clone(),
-            },
-            ctx.task_ctx(),
-        )
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        log::debug!("job graph\n{}", job.graph);
-        let stream = execute_job(&self.driver, job).await?;
+        let stream = execute_job(&self.driver, plan, ctx.task_ctx()).await?;
         Ok(QueryCancellation::cancel_stream_on_shutdown(ctx, stream))
     }
 
@@ -218,11 +203,16 @@ impl JobRunner for ClusterJobRunner {
 
 async fn execute_job(
     driver: &DriverHandle,
-    graph: PlannedJob,
+    plan: Arc<dyn ExecutionPlan>,
+    context: Arc<TaskContext>,
 ) -> Result<SendableRecordBatchStream> {
     let (tx, rx) = oneshot::channel();
     driver
-        .send(DriverMessage::ExecuteJob { graph, result: tx })
+        .send(DriverMessage::ExecuteJob {
+            plan,
+            context,
+            result: tx,
+        })
         .await
         .map_err(|e| internal_datafusion_err!("{e}"))?;
     rx.await

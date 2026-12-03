@@ -99,15 +99,6 @@ where
     }
 }
 
-/// Run a blocking closure on `handle` and cancel the task if the returned future is dropped.
-pub async fn run_blocking_on<F, R>(handle: &Handle, f: F) -> Result<R, JoinError>
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    AbortOnDropHandle::new(handle.spawn_blocking(f)).await
-}
-
 /// Start polling a stream on its owning runtime at the first read. Dropping the
 /// receiver cancels the producer, including when it is waiting for I/O.
 pub fn spawn_stream_on<T, S>(handle: Handle, stream: S) -> BoxStream<'static, T>

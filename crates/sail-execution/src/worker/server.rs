@@ -5,8 +5,6 @@ use std::sync::Arc;
 use log::debug;
 use prost::Message;
 use sail_common::actor::ActorHandle;
-use sail_common::runtime::run_blocking_on;
-use tokio::runtime::Handle;
 use tonic::{Request, Response, Status};
 
 use crate::error::{ExecutionError, ExecutionResult};
@@ -23,19 +21,16 @@ use crate::worker::{WorkerActor, WorkerMessage};
 pub struct WorkerServer {
     worker: ActorHandle<WorkerActor>,
     task_runner: ActorHandle<TaskRunnerActor>,
-    compute: Handle,
 }
 
 impl WorkerServer {
     pub fn new(
         worker: ActorHandle<WorkerActor>,
         task_runner: ActorHandle<TaskRunnerActor>,
-        compute: Handle,
     ) -> Self {
         Self {
             worker,
             task_runner,
-            compute,
         }
     }
 }
@@ -61,14 +56,8 @@ impl WorkerService for WorkerServer {
             .into_iter()
             .map(|x| x.try_into())
             .collect::<ExecutionResult<Vec<_>>>()?;
-        let definition = run_blocking_on(&self.compute, move || {
-            let definition = crate::task::r#gen::TaskDefinition::decode(definition.as_slice())
-                .map_err(|e| Status::invalid_argument(format!("invalid task definition: {e}")))?;
-            let definition = TaskDefinition::try_from(definition)?.decode_plan()?;
-            Ok::<_, Status>(Arc::new(definition))
-        })
-        .await
-        .map_err(ExecutionError::from)??;
+        let definition = crate::task::r#gen::TaskDefinition::decode(definition.as_slice())
+            .map_err(|e| Status::invalid_argument(format!("invalid task definition: {e}")))?;
         let stage =
             usize::try_from(stage).map_err(|_| Status::invalid_argument("stage overflow"))?;
         let tasks = tasks
@@ -88,7 +77,7 @@ impl WorkerService for WorkerServer {
                 job_id: job_id.into(),
                 stage,
                 tasks,
-                definition,
+                definition: Arc::new(TaskDefinition::try_from(definition)?),
                 context: TaskBatchContext::Worker(Arc::new(session)),
                 peers,
                 result,

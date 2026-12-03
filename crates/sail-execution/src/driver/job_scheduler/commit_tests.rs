@@ -234,20 +234,7 @@ pub(crate) fn accept_job(
     ctx: &mut ActorContext<DriverActor>,
     commit: RecordingCommit,
 ) -> std::result::Result<(JobId, SendableRecordBatchStream), TestError> {
-    let context = Arc::new(TaskContext::default());
-    let job = crate::driver::job_scheduler::PlannedJob::try_new(
-        plan()?,
-        crate::job_graph::JobGraphOptions {
-            shuffle_backend: crate::shuffle::ShuffleBackendKind::Flight {
-                compression: crate::shuffle::ShuffleCompression::None,
-                connection_count: std::num::NonZeroUsize::MIN,
-                initial_stream_window_size: None,
-                initial_connection_window_size: None,
-            },
-        },
-        context,
-    )?;
-    let (job_id, output) = scheduler.accept_job(ctx, job)?;
+    let (job_id, output) = scheduler.accept_job(ctx, plan()?, Arc::new(TaskContext::default()))?;
     let job = scheduler.jobs.get_mut(&job_id).ok_or("missing job")?;
     job.commits.commit = Some(Arc::new(commit));
     Ok((job_id, output))
@@ -1017,7 +1004,6 @@ async fn storage_shuffle_commit_job_defers_stage_cleanup_until_consumer_region_s
             compression: ShuffleCompression::None,
         })),
     )?;
-    let shuffle_backend = options.shuffle_backend.clone();
     let mut scheduler = JobScheduler::new(
         JobSchedulerOptions::from(&options),
         components.event_reporter.clone(),
@@ -1051,13 +1037,7 @@ async fn storage_shuffle_commit_job_defers_stage_cleanup_until_consumer_region_s
         write_id,
     ));
 
-    let context = session.task_ctx();
-    let job = crate::driver::job_scheduler::PlannedJob::try_new(
-        plan,
-        crate::job_graph::JobGraphOptions { shuffle_backend },
-        context,
-    )?;
-    let (job_id, _output) = scheduler.accept_job(&mut ctx, job)?;
+    let (job_id, _output) = scheduler.accept_job(&mut ctx, plan, session.task_ctx())?;
     {
         let graph = &scheduler.jobs[&job_id].graph;
         assert_eq!(graph.stages().len(), 4);

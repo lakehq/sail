@@ -41,22 +41,24 @@ impl TaskPreparation {
     pub fn stream(
         self,
         key: TaskKey,
-        definition: Arc<TaskDefinition<Arc<PhysicalPlanNode>>>,
+        definition: Arc<TaskDefinition>,
+        proto: Arc<PhysicalPlanNode>,
         context: Arc<TaskContext>,
     ) -> SendableRecordBatchStream {
         preparation_stream(key.clone(), move |canceled| {
-            self.execute_plan(&key, &definition, &canceled, context)
+            self.execute_plan(&key, &definition, &proto, &canceled, context)
         })
     }
 
     fn execute_plan(
         &self,
         key: &TaskKey,
-        definition: &TaskDefinition<Arc<PhysicalPlanNode>>,
+        definition: &TaskDefinition,
+        proto: &PhysicalPlanNode,
         canceled: &CancellationToken,
         context: Arc<TaskContext>,
     ) -> ExecutionResult<SendableRecordBatchStream> {
-        let plan = proto_to_physical_plan(&context, &RemoteExecutionCodec, &definition.plan)?;
+        let plan = proto_to_physical_plan(&context, &RemoteExecutionCodec, proto)?;
         let plan = self.rewrite_file_scans(plan)?;
         let plan = self.rewrite_shuffle(
             key,
