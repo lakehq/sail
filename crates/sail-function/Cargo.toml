@@ -72,6 +72,7 @@ xee-xpath-compiler = { workspace = true }
 xee-xpath-lexer = { workspace = true }
 xot = { workspace = true }
 itertools = { workspace = true }
+indexmap = { workspace = true }
 hashbrown = { workspace = true }
 memchr = { workspace = true }
 ryu = { workspace = true }

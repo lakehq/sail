@@ -7514,6 +7514,7 @@ dependencies = [
  "futures",
  "half",
  "hashbrown 0.17.2",
+ "indexmap",
  "itertools 0.15.0",
  "jiter",
  "lazy_static",

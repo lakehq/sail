@@ -273,3 +273,76 @@ Feature: to_json
       Then query result
         | result                                                                                         |
         | {"alpha":{"alpha_inner":"A","zeta_inner":"Z"},"zeta":{"alpha_inner":"a","zeta_inner":"z"}} |
+
+  Rule: Decimal values
+
+    Scenario Outline: to_json preserves sign and scale for <value>
+      When query
+        """
+        SELECT to_json(named_struct('d', CAST(<value> AS DECIMAL(10, 2)))) AS result
+        """
+      Then query result
+        | result     |
+        | <expected> |
+
+      Examples:
+        | value | expected    |
+        | -0.5  | {"d":-0.50} |
+        | -0.05 | {"d":-0.05} |
+        | -1.5  | {"d":-1.50} |
+        | 0.05  | {"d":0.05}  |
+        | 0     | {"d":0.00}  |
+
+    Scenario: to_json preserves trailing scale zeros and full 38-digit decimal precision
+      When query
+        """
+        SELECT
+          to_json(named_struct(
+            'd', CAST(12.5 AS DECIMAL(38, 9)),
+            'e', CAST(1 AS DECIMAL(10, 2))
+          )) AS scaled,
+          to_json(named_struct(
+            'd', CAST('12345678901234567890.123456789' AS DECIMAL(38, 9))
+          )) AS large_value
+        """
+      Then query result
+        | scaled                      | large_value                          |
+        | {"d":12.500000000,"e":1.00} | {"d":12345678901234567890.123456789} |
+
+    Scenario: to_json matches Spark scientific notation threshold for small decimals
+      When query
+        """
+        SELECT
+          to_json(named_struct(
+            'zero_scale6', CAST(0 AS DECIMAL(10, 6)),
+            'zero_scale9', CAST(0 AS DECIMAL(38, 9)),
+            'boundary', CAST('-0.000001' AS DECIMAL(38, 9)),
+            'below_threshold', CAST('-0.000000999' AS DECIMAL(38, 9)),
+            'tiny_neg', CAST('-0.000000001' AS DECIMAL(38, 9))
+          )) AS result
+        """
+      Then query result
+        | result                                                                                                         |
+        | {"zero_scale6":0.000000,"zero_scale9":0E-9,"boundary":-0.000001000,"below_threshold":-9.99E-7,"tiny_neg":-1E-9} |
+
+    Scenario: to_json formats decimals in arrays, maps, and structs with null fields
+      When query
+        """
+        SELECT
+          to_json(array(
+            CAST(-0.5 AS DECIMAL(10, 2)),
+            CAST(NULL AS DECIMAL(10, 2)),
+            CAST(12.5 AS DECIMAL(10, 2))
+          )) AS array_result,
+          to_json(map(
+            CAST(-0.5 AS DECIMAL(10, 2)),
+            CAST(12.5 AS DECIMAL(38, 9))
+          )) AS map_result,
+          to_json(named_struct(
+            'present', CAST(-0.5 AS DECIMAL(10, 2)),
+            'missing', CAST(NULL AS DECIMAL(10, 2))
+          )) AS struct_with_null
+        """
+      Then query result
+        | array_result       | map_result             | struct_with_null  |
+        | [-0.50,null,12.50] | {"-0.50":12.500000000} | {"present":-0.50} |
