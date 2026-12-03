@@ -589,7 +589,10 @@ impl PlanResolver<'_> {
             ],
             read_case_sensitive,
             snapshot_pins: (lake_pins_snapshot
-                && lake_relation.is_none()
+                && lake_relation.as_ref().is_none_or(|(_, relation)| {
+                    relation.access() == LakeRelationAccess::DataRead
+                        && !relation.selects_table_version()
+                })
                 && temporal_options.is_empty())
             .then(|| state.lake_snapshot_pins()),
         };

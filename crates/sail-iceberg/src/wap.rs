@@ -189,6 +189,17 @@ pub(crate) fn resolve_write_target(
                 );
             }
         }
+        if wap_enabled && let Some(wap_id) = wap.wap_id {
+            if branch == MAIN_BRANCH {
+                return Ok(ResolvedWriteTarget {
+                    commit_target: SnapshotCommitTarget::StageOnly,
+                    wap_id: Some(wap_id),
+                });
+            }
+            return plan_err!(
+                "Cannot set both WAP ID and branch, but got ID [{wap_id}] and branch [{branch}]"
+            );
+        }
         return Ok(ResolvedWriteTarget {
             commit_target: SnapshotCommitTarget::Branch {
                 name: branch.to_string(),
@@ -549,6 +560,24 @@ mod tests {
                 wap_id: Some("wap-123".to_string()),
             }
         );
+
+        // Explicit `main` branch with spark.wap.id still stages instead of advancing main.
+        let resolved_main =
+            resolve_write_target(&ctx, Some(&meta), &[], Some(MAIN_BRANCH)).expect("wap id main");
+        assert_eq!(
+            resolved_main,
+            ResolvedWriteTarget {
+                commit_target: SnapshotCommitTarget::StageOnly,
+                wap_id: Some("wap-123".to_string()),
+            }
+        );
+
+        // Explicit non-main branch with spark.wap.id is rejected instead of bypassing staging.
+        let err = resolve_write_target(&ctx, Some(&meta), &[], Some("audit"))
+            .expect_err("wap id with explicit non-main branch must fail");
+        assert!(err.to_string().contains(
+            "Cannot set both WAP ID and branch, but got ID [wap-123] and branch [audit]"
+        ));
     }
 
     #[test]
