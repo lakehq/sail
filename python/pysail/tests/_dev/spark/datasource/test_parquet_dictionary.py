@@ -17,7 +17,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from pysail.testing._dev.spark.parquet_dictionary import NARROW_KEYS, encode_arrow_schema
+from pysail.testing._dev.spark.parquet_dictionary import (
+    NARROW_KEYS,
+    encode_arrow_schema,
+    write_narrow_and_special_dictionary_parquet,
+)
 from pysail.testing.spark.utils.common import is_jvm_spark
 
 pytestmark = pytest.mark.skipif(is_jvm_spark(), reason="Sail only: uses Arrow IPC inputs and Arrow Float16 types")
@@ -177,76 +181,8 @@ def test_pyarrow_narrow_and_special_dictionary_parquet_read(spark, tmp_path, key
     dictionaries read cleanly without key overflow or unsupported-dictionary reader errors,
     including schema inference and unsigned/temporal statistics in infer_file_meta.
     """
-    key_type = NARROW_KEYS[key_name]
     direct_path = tmp_path / f"direct_{key_name}.parquet"
-
-    # 3 batches x 100 distinct values = 300 distinct values (> Int8 max 128 and UInt8 max 256).
-    batches = []
-    for batch_idx in range(3):
-        n = 100
-        base = batch_idx * n
-        keys = pa.array(range(n), type=key_type)
-        bool_keys = pa.array([i % 2 for i in range(n)], type=key_type)
-        list_keys = pa.array([i % n for i in range(2 * n)], type=key_type)
-        offsets = pa.array(range(0, 2 * n + 1, 2), type=pa.int32())
-        large_offsets = pa.array(range(0, 2 * n + 1, 2), type=pa.int64())
-
-        str_dict = pa.DictionaryArray.from_arrays(keys, pa.array([f"s_{base + i}" for i in range(n)], pa.string()))
-        lstr_dict = pa.DictionaryArray.from_arrays(
-            keys, pa.array([f"ls_{base + i}" for i in range(n)], pa.large_string())
-        )
-        bin_dict = pa.DictionaryArray.from_arrays(
-            keys, pa.array([f"b_{base + i}".encode() for i in range(n)], pa.binary())
-        )
-        fsb_dict = pa.DictionaryArray.from_arrays(
-            keys, pa.array([(base + i).to_bytes(4, "big") for i in range(n)], pa.binary(4))
-        )
-        bool_dict = pa.DictionaryArray.from_arrays(bool_keys, pa.array([False, True], pa.bool_()))
-        i64_dict = pa.DictionaryArray.from_arrays(keys, pa.array([(base + i) * 1000 for i in range(n)], pa.int64()))
-        u32_vals = [2**32 - 1 if (batch_idx == 2 and i == n - 1) else 10 + base + i for i in range(n)]
-        u32_dict = pa.DictionaryArray.from_arrays(keys, pa.array(u32_vals, pa.uint32()))
-        dec128_dict = pa.DictionaryArray.from_arrays(
-            keys, pa.array([decimal.Decimal(base + i) / 100 for i in range(n)], pa.decimal128(10, 2))
-        )
-        ts_dict = pa.DictionaryArray.from_arrays(
-            keys,
-            pa.array(
-                [1_700_000_000_000_000 + (base + i) * 1_000_000 for i in range(n)],
-                pa.timestamp("us", "UTC"),
-            ),
-        )
-
-        list_str_dict = pa.DictionaryArray.from_arrays(
-            list_keys, pa.array([f"item_{base + i}" for i in range(n)], pa.string())
-        )
-        map_key_dict = pa.DictionaryArray.from_arrays(keys, pa.array([f"k_{base + i}" for i in range(n)], pa.string()))
-        map_val_dict = pa.DictionaryArray.from_arrays(keys, pa.array([base + i for i in range(n)], pa.int64()))
-        map_offsets = pa.array(range(n + 1), type=pa.int32())
-
-        batch = pa.RecordBatch.from_pydict(
-            {
-                "id": pa.array(range(base, base + n), pa.int64()),
-                "s": str_dict,
-                "ls": lstr_dict,
-                "b": bin_dict,
-                "fsb": fsb_dict,
-                "flag": bool_dict,
-                "i64": i64_dict,
-                "u32": u32_dict,
-                "dec128": dec128_dict,
-                "ts": ts_dict,
-                "st": pa.StructArray.from_arrays([str_dict, bool_dict], names=["x", "y"]),
-                "lst": pa.ListArray.from_arrays(offsets, list_str_dict),
-                "llst": pa.LargeListArray.from_arrays(large_offsets, list_str_dict),
-                "fsl": pa.FixedSizeListArray.from_arrays(list_str_dict, 2),
-                "mp": pa.MapArray.from_arrays(map_offsets, map_key_dict, map_val_dict),
-            }
-        )
-        batches.append(batch)
-
-    with pq.ParquetWriter(direct_path, batches[0].schema) as writer:
-        for b in batches:
-            writer.write_batch(b)
+    write_narrow_and_special_dictionary_parquet(direct_path, NARROW_KEYS[key_name], include_u32=True)
 
     df = spark.read.parquet(str(direct_path))
     schema_by_name = {f.name: f.dataType.simpleString() for f in df.schema}
@@ -256,7 +192,7 @@ def test_pyarrow_narrow_and_special_dictionary_parquet_read(spark, tmp_path, key
     assert schema_by_name["b"] == "binary"
     assert schema_by_name["fsb"] == "binary"
     assert schema_by_name["flag"] == "boolean"
-    assert schema_by_name["dec128"] == "decimal(10,2)"
+    assert schema_by_name["dec"] == "decimal(10,2)"
 
     # Verify unsigned UInt32 > i32::MAX statistics & filter pushdown (infer_file_meta).
     assert df.where("u32 > 3000000000").select("id", "u32").collect() == [(299, 2**32 - 1)]

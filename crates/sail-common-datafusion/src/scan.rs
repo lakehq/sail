@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use bytes::Bytes;
-use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::config::TableParquetOptions;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
+use datafusion::datasource::physical_plan::parquet::metadata::{
+    CachedParquetMetaData, DFParquetMetadata,
+};
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, ParquetFileReaderFactory,
 };
 use datafusion::datasource::physical_plan::{FileGroup, ParquetSource};
-use datafusion::execution::cache::cache_manager::FileMetadataCache;
+use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache};
 use datafusion::object_store::path::Path as ObjectPath;
-use datafusion::object_store::{ObjectStore, ObjectStoreExt};
+use datafusion::object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
 use datafusion::parquet::arrow::{
@@ -41,6 +42,7 @@ pub struct ObjectStoreParquetReader {
     path: ObjectPath,
     file_size: u64,
     metadata_size_hint: Option<usize>,
+    skip_arrow_metadata: bool,
 }
 
 impl ObjectStoreParquetReader {
@@ -55,7 +57,13 @@ impl ObjectStoreParquetReader {
             path,
             file_size,
             metadata_size_hint,
+            skip_arrow_metadata: false,
         }
+    }
+
+    pub fn with_skip_arrow_metadata(mut self, skip_arrow_metadata: bool) -> Self {
+        self.skip_arrow_metadata = skip_arrow_metadata;
+        self
     }
 }
 
@@ -86,23 +94,123 @@ impl AsyncFileReader for ObjectStoreParquetReader {
     ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
         let file_size = self.file_size;
         let metadata_size_hint = self.metadata_size_hint;
+        let skip_arrow_metadata = self.skip_arrow_metadata;
         async move {
             let metadata = ParquetMetaDataReader::new()
                 .with_prefetch_hint(metadata_size_hint)
                 .with_arrow_reader_options(options)
                 .load_and_finish(self, file_size)
                 .await?;
-            sanitize_parquet_metadata(Arc::new(metadata))
+            let metadata = Arc::new(metadata);
+            if skip_arrow_metadata {
+                Ok(metadata)
+            } else {
+                Ok(sanitize_parquet_metadata(metadata).0)
+            }
         }
         .boxed()
     }
 }
 
+const VERIFIED_SHARDS: usize = 64;
+const VERIFIED_BUCKETS_PER_SHARD: usize = 128;
+const VERIFIED_WAYS: usize = 4;
+const VERIFIED_SLOTS_PER_SHARD: usize = VERIFIED_BUCKETS_PER_SHARD * VERIFIED_WAYS;
+
+struct VerifiedShard {
+    slots: Box<[Weak<ParquetMetaData>; VERIFIED_SLOTS_PER_SHARD]>,
+    clock: [u8; VERIFIED_BUCKETS_PER_SHARD],
+}
+
+struct VerifiedMetadataCache {
+    shards: [RwLock<VerifiedShard>; VERIFIED_SHARDS],
+}
+
+impl VerifiedMetadataCache {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                RwLock::new(VerifiedShard {
+                    slots: Box::new(std::array::from_fn(|_| Weak::new())),
+                    clock: [0; VERIFIED_BUCKETS_PER_SHARD],
+                })
+            }),
+        }
+    }
+
+    #[inline]
+    fn locate(ptr: *const ParquetMetaData) -> (usize, usize) {
+        let hash = (ptr as usize as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let shard = ((hash >> 58) as usize) & (VERIFIED_SHARDS - 1);
+        let bucket = ((hash >> 51) as usize) & (VERIFIED_BUCKETS_PER_SHARD - 1);
+        (shard, bucket)
+    }
+
+    fn contains(&self, metadata: &Arc<ParquetMetaData>) -> bool {
+        let ptr = Arc::as_ptr(metadata);
+        let (shard_idx, bucket) = Self::locate(ptr);
+        let Ok(shard) = self.shards[shard_idx].read() else {
+            return false;
+        };
+        let base = bucket * VERIFIED_WAYS;
+        shard.slots[base..base + VERIFIED_WAYS]
+            .iter()
+            .any(|slot| slot.strong_count() > 0 && std::ptr::eq(slot.as_ptr(), ptr))
+    }
+
+    fn insert(&self, metadata: &Arc<ParquetMetaData>) {
+        let ptr = Arc::as_ptr(metadata);
+        let (shard_idx, bucket) = Self::locate(ptr);
+        let Ok(mut shard) = self.shards[shard_idx].write() else {
+            return;
+        };
+        let shard = &mut *shard;
+        let base = bucket * VERIFIED_WAYS;
+        let way_slice = &mut shard.slots[base..base + VERIFIED_WAYS];
+        let mut empty_way = None;
+        for (i, slot) in way_slice.iter().enumerate() {
+            let live = slot.strong_count() > 0;
+            if live && std::ptr::eq(slot.as_ptr(), ptr) {
+                return;
+            }
+            if !live && empty_way.is_none() {
+                empty_way = Some(i);
+            }
+        }
+        let target = match empty_way {
+            Some(i) => i,
+            None => {
+                let hand = shard.clock[bucket] as usize;
+                shard.clock[bucket] = ((hand + 1) & (VERIFIED_WAYS - 1)) as u8;
+                hand
+            }
+        };
+        way_slice[target] = Arc::downgrade(metadata);
+    }
+}
+
+fn verified_metadata_cache() -> &'static VerifiedMetadataCache {
+    static CACHE: OnceLock<VerifiedMetadataCache> = OnceLock::new();
+    CACHE.get_or_init(VerifiedMetadataCache::new)
+}
+
 /// Reader factory that sanitizes narrow or non-byte-array dictionary hints in
-/// `ARROW:schema` at execution time when a scan left `file.arrow_schema` unset
-/// (such as row-level delete, CoW rewrite, or checkpoint scans).
+/// `ARROW:schema` at execution time when `file.arrow_schema` is unset, updating
+/// `FileMetadataCache` in place so warm hits do O(1) work.
 #[derive(Debug)]
-pub struct SanitizingParquetFileReaderFactory(pub CachedParquetFileReaderFactory);
+pub struct SanitizingParquetFileReaderFactory {
+    inner: CachedParquetFileReaderFactory,
+    metadata_cache: Arc<FileMetadataCache>,
+}
+
+impl SanitizingParquetFileReaderFactory {
+    pub fn new(store: Arc<dyn ObjectStore>, metadata_cache: Arc<FileMetadataCache>) -> Self {
+        Self {
+            inner: CachedParquetFileReaderFactory::new(store, Arc::clone(&metadata_cache)),
+            metadata_cache,
+        }
+    }
+}
 
 impl ParquetFileReaderFactory for SanitizingParquetFileReaderFactory {
     fn create_reader(
@@ -113,18 +221,25 @@ impl ParquetFileReaderFactory for SanitizingParquetFileReaderFactory {
         metrics: &ExecutionPlanMetricsSet,
     ) -> Result<Box<dyn AsyncFileReader + Send>> {
         let already_sanitized = file.arrow_schema.is_some();
+        let object_meta = (!already_sanitized).then(|| file.object_meta.clone());
         let inner = self
-            .0
+            .inner
             .create_reader(partition_index, file, metadata_size_hint, metrics)?;
-        if already_sanitized {
+        let Some(object_meta) = object_meta else {
             return Ok(inner);
-        }
-        Ok(Box::new(SanitizingParquetReader { inner }))
+        };
+        Ok(Box::new(SanitizingParquetReader {
+            inner,
+            object_meta,
+            metadata_cache: Arc::clone(&self.metadata_cache),
+        }))
     }
 }
 
 struct SanitizingParquetReader {
     inner: Box<dyn AsyncFileReader + Send>,
+    object_meta: ObjectMeta,
+    metadata_cache: Arc<FileMetadataCache>,
 }
 
 impl AsyncFileReader for SanitizingParquetReader {
@@ -145,33 +260,76 @@ impl AsyncFileReader for SanitizingParquetReader {
     ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
         Box::pin(async move {
             let metadata = self.inner.get_metadata(options).await?;
-            sanitize_parquet_metadata(metadata)
+            if active_arrow_schema_value(metadata.file_metadata()).is_none() {
+                return Ok(metadata);
+            }
+            let verified = verified_metadata_cache();
+            if verified.contains(&metadata) {
+                return Ok(metadata);
+            }
+            // Hold a Weak (not strong Arc) so Arc::unwrap_or_clone still avoids cloning
+            // when unshared (e.g. CacheType::None), while preventing ABA pointer reuse
+            // during the in-place FileMetadataCache comparison below.
+            let original = Arc::downgrade(&metadata);
+            let (metadata, changed) = sanitize_parquet_metadata(metadata);
+            if changed
+                && let Some(existing) = self.metadata_cache.get(&self.object_meta.location)
+                && existing.is_valid_for(&self.object_meta)
+                && existing
+                    .file_metadata
+                    .as_any()
+                    .downcast_ref::<CachedParquetMetaData>()
+                    .is_some_and(|cached| {
+                        std::ptr::eq(Arc::as_ptr(cached.parquet_metadata()), original.as_ptr())
+                    })
+            {
+                self.metadata_cache.put(
+                    &self.object_meta.location,
+                    CachedFileMetadataEntry::new(
+                        self.object_meta.clone(),
+                        Arc::new(CachedParquetMetaData::new(Arc::clone(&metadata))),
+                    ),
+                );
+            }
+            verified.insert(&metadata);
+            Ok(metadata)
         })
     }
 }
 
-fn file_meta_needs_arrow_schema_sanitization(file_meta: &FileMetaData) -> bool {
-    file_meta.key_value_metadata().is_some_and(|kv| {
-        kv.iter().any(|entry| {
-            entry.key == ARROW_SCHEMA_META_KEY
-                && entry
-                    .value
-                    .as_deref()
-                    .is_some_and(arrow_schema_ipc_needs_sanitization)
+fn active_arrow_schema_value(file_meta: &FileMetaData) -> Option<&str> {
+    file_meta
+        .key_value_metadata()?
+        .iter()
+        .rev()
+        .find_map(|entry| {
+            (entry.key == ARROW_SCHEMA_META_KEY)
+                .then_some(entry.value.as_deref())
+                .flatten()
         })
-    })
 }
 
-fn sanitize_parquet_metadata(
-    metadata: Arc<ParquetMetaData>,
-) -> ParquetResult<Arc<ParquetMetaData>> {
+/// Sanitizes narrow or non-byte-array dictionary hints in `ARROW:schema` if present.
+///
+/// Returns `(metadata, changed)`. If `ARROW:schema` cannot be parsed or reconciled
+/// against the Parquet schema, returns the original metadata untouched so the caller's
+/// `ArrowReaderMetadata::try_new` either reports the original `arrow-rs` error or
+/// ignores `ARROW:schema` when `skip_arrow_metadata` / `with_schema` is set.
+fn sanitize_parquet_metadata(metadata: Arc<ParquetMetaData>) -> (Arc<ParquetMetaData>, bool) {
     let file_meta = metadata.file_metadata();
-    if !file_meta_needs_arrow_schema_sanitization(file_meta) {
-        return Ok(metadata);
+    let Some(encoded) = active_arrow_schema_value(file_meta) else {
+        return (metadata, false);
+    };
+    if !arrow_schema_ipc_needs_sanitization(encoded) {
+        return (metadata, false);
     }
-    let schema = parquet_to_arrow_schema(file_meta.schema_descr(), file_meta.key_value_metadata())?;
+    let Ok(schema) =
+        parquet_to_arrow_schema(file_meta.schema_descr(), file_meta.key_value_metadata())
+    else {
+        return (metadata, false);
+    };
     let Some(sanitized) = sanitize_parquet_arrow_schema(&schema) else {
-        return Ok(metadata);
+        return (metadata, false);
     };
     let encoded = encode_arrow_schema(&sanitized);
     let mut kv = file_meta.key_value_metadata().cloned().unwrap_or_default();
@@ -180,11 +338,12 @@ fn sanitize_parquet_metadata(
             entry.value = Some(encoded.clone());
         }
     }
-    Ok(Arc::new(
-        ParquetMetaDataBuilder::new_from_metadata((*metadata).clone())
+    let rebuilt = Arc::new(
+        ParquetMetaDataBuilder::new_from_metadata(Arc::unwrap_or_clone(metadata))
             .set_key_value_metadata(Some(kv))
             .build(),
-    ))
+    );
+    (rebuilt, true)
 }
 
 /// Sets the Parquet options and applies their metadata size hint to the source.
@@ -231,24 +390,9 @@ pub async fn load_parquet_scan_metadata(
         metadata_cache,
         metadata_size_hint,
         concurrency,
-        |file, file_meta| {
-            if file.arrow_schema.is_none()
-                && let Some(schema) = sanitize_parquet_file_arrow_schema(file_meta)?
-            {
-                file.arrow_schema = Some(schema);
-            }
-            Ok(())
-        },
+        |_, _| Ok(()),
     )
     .await
-}
-
-fn sanitize_parquet_file_arrow_schema(file_meta: &FileMetaData) -> Result<Option<SchemaRef>> {
-    if !file_meta_needs_arrow_schema_sanitization(file_meta) {
-        return Ok(None);
-    }
-    let schema = parquet_to_arrow_schema(file_meta.schema_descr(), file_meta.key_value_metadata())?;
-    Ok(sanitize_parquet_arrow_schema(&schema))
 }
 
 /// Validate scan columns while the footer is available for partition planning.
@@ -525,7 +669,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_parquet_scan_metadata_sanitizes_dictionary_arrow_schema() -> Result<()> {
+    async fn sanitizing_parquet_reader_caches_and_sanitizes_dictionary_arrow_schema() -> Result<()>
+    {
         use datafusion::arrow::array::{
             ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, Float16Array,
             Int8Array, Int32Array, Int64Array, IntervalYearMonthArray, RecordBatch, StringArray,
@@ -533,10 +678,12 @@ mod tests {
         };
         use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, Schema};
         use datafusion::datasource::object_store::ObjectStoreUrl;
-        use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
         use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
         use datafusion::datasource::source::DataSourceExec;
         use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::arrow::arrow_reader::ArrowReaderMetadata;
+        use datafusion::parquet::file::metadata::KeyValue;
+        use datafusion::parquet::file::properties::WriterProperties;
         use datafusion::physical_plan::collect;
         use datafusion::prelude::SessionContext;
         use datafusion_datasource::TableSchema;
@@ -548,14 +695,14 @@ mod tests {
         let cache =
             CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
 
-        // 1. Plain Parquet file without ARROW:schema -> arrow_schema remains None.
+        // 1. Plain Parquet file without ARROW:schema.
         let raw_bytes = write_raw_id_parquet(&[1, 2])?;
         let no_arrow_path = Path::from("no_arrow.parquet");
         store
             .put(&no_arrow_path, PutPayload::from(raw_bytes))
             .await?;
 
-        // 2. String/binary dictionary file with >= 32-bit keys -> arrow_schema remains None.
+        // 2. String/binary dictionary file with >= 32-bit keys.
         let valid_schema = Arc::new(Schema::new(vec![
             Field::new(
                 "s",
@@ -708,10 +855,39 @@ mod tests {
             .put(&narrow_path, PutPayload::from(narrow_buf))
             .await?;
 
+        // 4. Parquet file with corrupted ARROW:schema must preserve arrow-rs error.
+        let corrupt_schema = Arc::new(parse_message_type("message test { REQUIRED INT64 id; }")?);
+        let corrupt_props = Arc::new(
+            WriterProperties::builder()
+                .set_key_value_metadata(Some(vec![KeyValue::new(
+                    ARROW_SCHEMA_META_KEY.to_string(),
+                    "not-valid-base64!!!".to_string(),
+                )]))
+                .build(),
+        );
+        let mut corrupt_writer =
+            SerializedFileWriter::new(Vec::new(), corrupt_schema, corrupt_props)?;
+        {
+            let mut rg = corrupt_writer.next_row_group()?;
+            let mut col = rg.next_column()?.expect("id column");
+            col.typed::<Int64Type>().write_batch(&[1, 2], None, None)?;
+            col.close()?;
+            rg.close()?;
+        }
+        let corrupt_path = Path::from("corrupt_arrow_schema.parquet");
+        store
+            .put(
+                &corrupt_path,
+                PutPayload::from(corrupt_writer.into_inner()?),
+            )
+            .await?;
+
         let prepopulated_schema = Arc::new(Schema::empty());
         let mut prepopulated_file = PartitionedFile::from(store.head(&narrow_path).await?);
         prepopulated_file.arrow_schema = Some(Arc::clone(&prepopulated_schema));
 
+        // Plan-time load_parquet_scan_metadata does zero ARROW:schema decoding and leaves
+        // `file.arrow_schema == None` while preserving pre-populated schemas.
         let groups = vec![FileGroup::new(vec![
             PartitionedFile::from(store.head(&no_arrow_path).await?),
             PartitionedFile::from(store.head(&valid_path).await?),
@@ -722,7 +898,37 @@ mod tests {
         let files = loaded[0].files();
         assert!(files[0].arrow_schema.is_none());
         assert!(files[1].arrow_schema.is_none());
-        let sanitized = files[2].arrow_schema.as_ref().expect("sanitized schema");
+        assert!(files[2].arrow_schema.is_none());
+        let preserved = files[3].arrow_schema.as_ref().expect("prepopulated schema");
+        assert!(Arc::ptr_eq(preserved, &prepopulated_schema));
+
+        // SanitizingParquetFileReaderFactory sanitizes narrow_dicts at execution time, updates
+        // FileMetadataCache in place, and returns the exact same Arc on subsequent warm hits.
+        let factory =
+            SanitizingParquetFileReaderFactory::new(Arc::clone(&store), Arc::clone(&cache));
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        // Plain and valid-wide-dict files pass through untouched and cache cleanly.
+        let mut r_no_arrow = factory.create_reader(0, files[0].clone(), None, &metrics)?;
+        let m_no_arrow_1 = r_no_arrow.get_metadata(None).await?;
+        let mut r_no_arrow_2 = factory.create_reader(0, files[0].clone(), None, &metrics)?;
+        let m_no_arrow_2 = r_no_arrow_2.get_metadata(None).await?;
+        assert!(Arc::ptr_eq(&m_no_arrow_1, &m_no_arrow_2));
+
+        let mut r_valid = factory.create_reader(0, files[1].clone(), None, &metrics)?;
+        let m_valid_1 = r_valid.get_metadata(None).await?;
+        assert!(verified_metadata_cache().contains(&m_valid_1));
+        let mut r_valid_2 = factory.create_reader(0, files[1].clone(), None, &metrics)?;
+        let m_valid_2 = r_valid_2.get_metadata(None).await?;
+        assert!(Arc::ptr_eq(&m_valid_1, &m_valid_2));
+
+        // Narrow-dict file is sanitized on first execution read and stored back in FileMetadataCache.
+        let mut r_narrow_1 = factory.create_reader(0, files[2].clone(), None, &metrics)?;
+        let m_narrow_1 = r_narrow_1.get_metadata(None).await?;
+        let sanitized = parquet_to_arrow_schema(
+            m_narrow_1.file_metadata().schema_descr(),
+            m_narrow_1.file_metadata().key_value_metadata(),
+        )?;
         assert_eq!(
             sanitized.field(1).data_type(),
             &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
@@ -750,10 +956,36 @@ mod tests {
                 .into()
             )
         );
-        let preserved = files[3].arrow_schema.as_ref().expect("prepopulated schema");
-        assert!(Arc::ptr_eq(preserved, &prepopulated_schema));
+        // Verify FileMetadataCache now holds the sanitized ParquetMetaData in place.
+        let cached_entry = cache.get(&narrow_path).expect("cached narrow metadata");
+        let cached_meta = cached_entry
+            .file_metadata
+            .as_any()
+            .downcast_ref::<CachedParquetMetaData>()
+            .expect("CachedParquetMetaData")
+            .parquet_metadata();
+        assert!(Arc::ptr_eq(cached_meta, &m_narrow_1));
+        assert!(verified_metadata_cache().contains(&m_narrow_1));
 
-        // Execute end-to-end DataSourceExec scan over the 300-row sanitized file.
+        // Warm-cache second read returns the exact same sanitized Arc without re-sanitizing.
+        let mut r_narrow_2 = factory.create_reader(0, files[2].clone(), None, &metrics)?;
+        let m_narrow_2 = r_narrow_2.get_metadata(None).await?;
+        assert!(Arc::ptr_eq(&m_narrow_1, &m_narrow_2));
+
+        // Corrupted ARROW:schema still surfaces arrow-rs's decode error via ArrowReaderMetadata.
+        let corrupt_file = PartitionedFile::from(store.head(&corrupt_path).await?);
+        let mut r_corrupt = factory.create_reader(0, corrupt_file, None, &metrics)?;
+        let corrupt_meta = r_corrupt.get_metadata(None).await?;
+        let corrupt_res = ArrowReaderMetadata::try_new(corrupt_meta, ArrowReaderOptions::new());
+        let Err(corrupt_err) = corrupt_res else {
+            return datafusion_common::internal_err!("corrupted ARROW:schema should fail");
+        };
+        assert!(
+            corrupt_err.to_string().contains("ARROW:schema"),
+            "unexpected error: {corrupt_err}"
+        );
+
+        // Execute end-to-end DataSourceExec scan over the 300-row narrow-dict file.
         let logical_schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("s", DataType::Utf8, true),
@@ -774,7 +1006,7 @@ mod tests {
         ctx.runtime_env()
             .register_object_store(url.as_ref(), Arc::clone(&store));
         let source = ParquetSource::new(TableSchema::from(Arc::clone(&logical_schema)))
-            .with_parquet_file_reader_factory(Arc::new(CachedParquetFileReaderFactory::new(
+            .with_parquet_file_reader_factory(Arc::new(SanitizingParquetFileReaderFactory::new(
                 Arc::clone(&store),
                 Arc::clone(&cache),
             )));
@@ -782,27 +1014,246 @@ mod tests {
             .with_file_groups(vec![FileGroup::new(vec![files[2].clone()])])
             .with_expr_adapter(Some(Arc::new(SchemaEvolutionPhysicalExprAdapterFactory {})))
             .build();
-        let exec = DataSourceExec::from_data_source(scan_cfg);
-        let batches = collect(exec, ctx.task_ctx()).await?;
+        let batches = collect(DataSourceExec::from_data_source(scan_cfg), ctx.task_ctx()).await?;
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 300);
 
-        // Also verify execution-time sanitization via SanitizingParquetFileReaderFactory
-        // when `file.arrow_schema` is None (as in Iceberg delete/rewrite scans).
-        let unprefetched = PartitionedFile::from(store.head(&narrow_path).await?);
-        assert!(unprefetched.arrow_schema.is_none());
-        let lazy_source = ParquetSource::new(TableSchema::from(logical_schema))
-            .with_parquet_file_reader_factory(Arc::new(SanitizingParquetFileReaderFactory(
-                CachedParquetFileReaderFactory::new(Arc::clone(&store), cache),
+        // Verify execution-time sanitization still works when FileMetadataCache is disabled (0-limit).
+        let zero_cache =
+            CacheManager::try_new(&CacheManagerConfig::default().with_metadata_cache_limit(0))?
+                .get_file_metadata_cache();
+        let uncached_file = PartitionedFile::from(store.head(&narrow_path).await?);
+        let uncached_source = ParquetSource::new(TableSchema::from(logical_schema))
+            .with_parquet_file_reader_factory(Arc::new(SanitizingParquetFileReaderFactory::new(
+                Arc::clone(&store),
+                zero_cache,
             )));
-        let lazy_cfg = FileScanConfigBuilder::new(url, Arc::new(lazy_source))
-            .with_file_groups(vec![FileGroup::new(vec![unprefetched])])
+        let uncached_cfg = FileScanConfigBuilder::new(url, Arc::new(uncached_source))
+            .with_file_groups(vec![FileGroup::new(vec![uncached_file])])
             .with_expr_adapter(Some(Arc::new(SchemaEvolutionPhysicalExprAdapterFactory {})))
             .build();
-        let lazy_batches =
-            collect(DataSourceExec::from_data_source(lazy_cfg), ctx.task_ctx()).await?;
-        let lazy_rows: usize = lazy_batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(lazy_rows, 300);
+        let uncached_batches = collect(
+            DataSourceExec::from_data_source(uncached_cfg),
+            ctx.task_ctx(),
+        )
+        .await?;
+        let uncached_rows: usize = uncached_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(uncached_rows, 300);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_metadata_cache_reclaims_dead_weak_and_evicts_clock() -> Result<()> {
+        let raw_bytes = Bytes::from(write_raw_id_parquet(&[1, 2, 3])?);
+        let make_meta = || -> Result<Arc<ParquetMetaData>> {
+            Ok(Arc::new(
+                ParquetMetaDataReader::new().parse_and_finish(&raw_bytes)?,
+            ))
+        };
+
+        let cache = VerifiedMetadataCache::new();
+        let m0 = make_meta()?;
+        assert!(!cache.contains(&m0));
+        cache.insert(&m0);
+        assert!(cache.contains(&m0));
+        // Duplicate insert is idempotent.
+        cache.insert(&m0);
+        assert!(cache.contains(&m0));
+
+        // Find VERIFIED_WAYS + 2 allocations that land in the same (shard, bucket) as m0.
+        let target_loc = VerifiedMetadataCache::locate(Arc::as_ptr(&m0));
+        let mut same_bucket = vec![m0];
+        let mut hold = Vec::new();
+        while same_bucket.len() < VERIFIED_WAYS + 2 {
+            let candidate = make_meta()?;
+            if VerifiedMetadataCache::locate(Arc::as_ptr(&candidate)) == target_loc {
+                same_bucket.push(candidate);
+            } else {
+                hold.push(candidate);
+            }
+        }
+        drop(hold);
+
+        // Fill all 4 ways of the bucket.
+        for item in &same_bucket[1..VERIFIED_WAYS] {
+            cache.insert(item);
+        }
+        for item in &same_bucket[..VERIFIED_WAYS] {
+            assert!(cache.contains(item));
+        }
+
+        // Drop way 1; inserting a new entry must reclaim the dead Weak slot without evicting live entries.
+        let mut live = same_bucket;
+        let dropped = live.remove(1);
+        drop(dropped);
+        let replacement = live.pop().expect("replacement");
+        cache.insert(&replacement);
+        assert!(cache.contains(&replacement));
+        for item in &live[..VERIFIED_WAYS - 1] {
+            assert!(cache.contains(item));
+        }
+
+        // Now all 4 ways are live; inserting one more triggers clock eviction of way 0.
+        let overflow = live.pop().expect("overflow");
+        cache.insert(&overflow);
+        assert!(cache.contains(&overflow));
+        assert!(!cache.contains(&live[0]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn object_store_parquet_reader_respects_skip_arrow_metadata() -> Result<()> {
+        use datafusion::arrow::array::{
+            ArrayRef, DictionaryArray, Int8Array, Int64Array, RecordBatch, StringArray,
+        };
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+        use datafusion::parquet::file::metadata::KeyValue;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        // 1. Narrow Int8 dictionary file with 300 distinct strings in 1 row group.
+        let narrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "s",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                true,
+            ),
+        ]));
+        let mut narrow_buf = Vec::new();
+        {
+            let mut w = ArrowWriter::try_new(&mut narrow_buf, Arc::clone(&narrow_schema), None)?;
+            for batch_idx in 0..3i64 {
+                let n = 100usize;
+                let base = batch_idx * n as i64;
+                let ids = Int64Array::from_iter_values(base..base + n as i64);
+                let keys = Int8Array::from_iter_values((0..n).map(|i| i as i8));
+                let vals: ArrayRef = Arc::new(StringArray::from_iter_values(
+                    (0..n).map(|i| format!("k_{}", base + i as i64)),
+                ));
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&narrow_schema),
+                    vec![
+                        Arc::new(ids),
+                        Arc::new(DictionaryArray::try_new(keys, vals)?),
+                    ],
+                )?;
+                w.write(&batch)?;
+            }
+            w.close()?;
+        }
+        let narrow_path = Path::from("os_narrow.parquet");
+        let narrow_len = narrow_buf.len() as u64;
+        store
+            .put(&narrow_path, PutPayload::from(narrow_buf))
+            .await?;
+
+        // Default ObjectStoreParquetReader sanitizes narrow ARROW:schema and reads all 300 rows.
+        let default_reader =
+            ObjectStoreParquetReader::new(Arc::clone(&store), narrow_path, narrow_len, None);
+        let default_batches: Vec<RecordBatch> =
+            ParquetRecordBatchStreamBuilder::new(default_reader)
+                .await?
+                .build()?
+                .try_collect()
+                .await?;
+        let default_rows: usize = default_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(default_rows, 300);
+
+        // 2. Parquet file with corrupted base64 ARROW:schema.
+        let write_with_arrow_schema = |arrow_schema_val: String| -> Result<Vec<u8>> {
+            let schema = Arc::new(parse_message_type("message test { REQUIRED INT64 id; }")?);
+            let props = Arc::new(
+                WriterProperties::builder()
+                    .set_key_value_metadata(Some(vec![KeyValue::new(
+                        ARROW_SCHEMA_META_KEY.to_string(),
+                        arrow_schema_val,
+                    )]))
+                    .build(),
+            );
+            let mut writer = SerializedFileWriter::new(Vec::new(), schema, props)?;
+            let mut rg = writer.next_row_group()?;
+            let mut col = rg.next_column()?.expect("id column");
+            col.typed::<Int64Type>()
+                .write_batch(&[10, 20, 30], None, None)?;
+            col.close()?;
+            rg.close()?;
+            Ok(writer.into_inner()?)
+        };
+
+        let corrupt_bytes = write_with_arrow_schema("not-valid-base64!!!".to_string())?;
+        let corrupt_path = Path::from("os_corrupt.parquet");
+        let corrupt_len = corrupt_bytes.len() as u64;
+        store
+            .put(&corrupt_path, PutPayload::from(corrupt_bytes))
+            .await?;
+
+        // Default mode preserves arrow-rs decode error.
+        let corrupt_default = ObjectStoreParquetReader::new(
+            Arc::clone(&store),
+            corrupt_path.clone(),
+            corrupt_len,
+            None,
+        );
+        let Err(err) = ParquetRecordBatchStreamBuilder::new(corrupt_default).await else {
+            return datafusion_common::internal_err!(
+                "default reader should fail on corrupted ARROW:schema"
+            );
+        };
+        assert!(err.to_string().contains("ARROW:schema"));
+
+        // skip_arrow_metadata=true succeeds cleanly on corrupted base64 ARROW:schema.
+        let corrupt_skip =
+            ObjectStoreParquetReader::new(Arc::clone(&store), corrupt_path, corrupt_len, None)
+                .with_skip_arrow_metadata(true);
+        let corrupt_batches: Vec<RecordBatch> = ParquetRecordBatchStreamBuilder::new_with_options(
+            corrupt_skip,
+            ArrowReaderOptions::new().with_skip_arrow_metadata(true),
+        )
+        .await?
+        .build()?
+        .try_collect()
+        .await?;
+        let corrupt_rows: usize = corrupt_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(corrupt_rows, 3);
+
+        // 3. Valid FlatBuffer ARROW:schema with narrow dict + extra phantom column not in Parquet schema.
+        let mismatched_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "phantom",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                true,
+            ),
+        ]);
+        let mismatched_bytes = write_with_arrow_schema(encode_arrow_schema(&mismatched_schema))?;
+        let mismatched_path = Path::from("os_mismatched.parquet");
+        let mismatched_len = mismatched_bytes.len() as u64;
+        store
+            .put(&mismatched_path, PutPayload::from(mismatched_bytes))
+            .await?;
+
+        let mismatched_skip = ObjectStoreParquetReader::new(
+            Arc::clone(&store),
+            mismatched_path,
+            mismatched_len,
+            None,
+        )
+        .with_skip_arrow_metadata(true);
+        let mismatched_batches: Vec<RecordBatch> =
+            ParquetRecordBatchStreamBuilder::new_with_options(
+                mismatched_skip,
+                ArrowReaderOptions::new().with_skip_arrow_metadata(true),
+            )
+            .await?
+            .build()?
+            .try_collect()
+            .await?;
+        let mismatched_rows: usize = mismatched_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(mismatched_rows, 3);
         Ok(())
     }
 }

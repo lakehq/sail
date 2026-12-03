@@ -11,7 +11,6 @@ use datafusion::common::scalar::ScalarValue;
 use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::common::{Result, ToDFSchema, plan_err};
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -1191,17 +1190,15 @@ impl IcebergScan {
         {
             return Ok(scan);
         }
-        let reader_factory = Arc::new(SanitizingParquetFileReaderFactory(
-            CachedParquetFileReaderFactory::new(
-                session.runtime_env().object_store(&object_store_url)?,
-                scoped_file_metadata_cache(
-                    session
-                        .runtime_env()
-                        .cache_manager
-                        .get_file_metadata_cache(),
-                    &object_store_url,
-                    session.session_id(),
-                ),
+        let reader_factory = Arc::new(SanitizingParquetFileReaderFactory::new(
+            session.runtime_env().object_store(&object_store_url)?,
+            scoped_file_metadata_cache(
+                session
+                    .runtime_env()
+                    .cache_manager
+                    .get_file_metadata_cache(),
+                &object_store_url,
+                session.session_id(),
             ),
         ));
 
@@ -1444,17 +1441,15 @@ impl IcebergScan {
             }
         }
 
-        let reader_factory = Arc::new(SanitizingParquetFileReaderFactory(
-            CachedParquetFileReaderFactory::new(
-                session.runtime_env().object_store(&object_store_url)?,
-                scoped_file_metadata_cache(
-                    session
-                        .runtime_env()
-                        .cache_manager
-                        .get_file_metadata_cache(),
-                    &object_store_url,
-                    session.session_id(),
-                ),
+        let reader_factory = Arc::new(SanitizingParquetFileReaderFactory::new(
+            session.runtime_env().object_store(&object_store_url)?,
+            scoped_file_metadata_cache(
+                session
+                    .runtime_env()
+                    .cache_manager
+                    .get_file_metadata_cache(),
+                &object_store_url,
+                session.session_id(),
             ),
         ));
         let mut branches: Vec<Arc<dyn ExecutionPlan>> =

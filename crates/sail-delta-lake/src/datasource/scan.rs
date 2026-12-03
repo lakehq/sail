@@ -17,7 +17,6 @@ use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::config::TableParquetOptions;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource, wrap_partition_type_in_dict,
     wrap_partition_value_in_dict,
@@ -470,8 +469,9 @@ pub async fn build_file_scan_config(
         &object_store_url,
         session.session_id(),
     );
-    let reader_factory = Arc::new(SanitizingParquetFileReaderFactory(
-        CachedParquetFileReaderFactory::new(Arc::clone(&store), Arc::clone(&metadata_cache)),
+    let reader_factory = Arc::new(SanitizingParquetFileReaderFactory::new(
+        Arc::clone(&store),
+        Arc::clone(&metadata_cache),
     ));
     let mut parquet_source =
         with_parquet_options(ParquetSource::new(table_schema), parquet_options)

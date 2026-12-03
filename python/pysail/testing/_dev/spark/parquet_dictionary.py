@@ -30,6 +30,8 @@ _FSB_WIDTH = 4
 _DEC_PRECISION = 10
 _DEC_SCALE = 2
 _I64_SCALE = 10
+_U32_OFFSET = 10
+_U32_MAX = 2**32 - 1
 _DECIMAL_DIVISOR = 100
 _TIMESTAMP_BASE_US = 1_700_000_000_000_000
 _MICROS_PER_SEC = 1_000_000
@@ -39,7 +41,7 @@ def encode_arrow_schema(schema: pa.Schema) -> str:
     return base64.b64encode(schema.serialize().to_pybytes()).decode()
 
 
-def write_narrow_and_special_dictionary_parquet(path: Path, key_type: pa.DataType) -> int:
+def write_narrow_and_special_dictionary_parquet(path: Path, key_type: pa.DataType, *, include_u32: bool = False) -> int:
     """Writes a 300-row Parquet file across 3 batches (> UInt8 max 256) with narrow
     and non-byte-array dictionary columns across scalar and nested containers.
     """
@@ -93,26 +95,30 @@ def write_narrow_and_special_dictionary_parquet(path: Path, key_type: pa.DataTyp
             keys, pa.array([base + i for i in range(_BATCH_ROWS)], pa.int64())
         )
 
-        batches.append(
-            pa.RecordBatch.from_pydict(
-                {
-                    "id": pa.array(range(base, base + _BATCH_ROWS), pa.int64()),
-                    "s": str_dict,
-                    "ls": lstr_dict,
-                    "b": bin_dict,
-                    "fsb": fsb_dict,
-                    "flag": bool_dict,
-                    "i64": i64_dict,
-                    "dec": dec_dict,
-                    "ts": ts_dict,
-                    "st": pa.StructArray.from_arrays([str_dict, bool_dict], names=["x", "y"]),
-                    "lst": pa.ListArray.from_arrays(offsets, list_str_dict),
-                    "llst": pa.LargeListArray.from_arrays(large_offsets, list_str_dict),
-                    "fsl": pa.FixedSizeListArray.from_arrays(list_str_dict, _LIST_WIDTH),
-                    "mp": pa.MapArray.from_arrays(map_offsets, map_key_dict, map_val_dict),
-                }
-            )
-        )
+        columns = {
+            "id": pa.array(range(base, base + _BATCH_ROWS), pa.int64()),
+            "s": str_dict,
+            "ls": lstr_dict,
+            "b": bin_dict,
+            "fsb": fsb_dict,
+            "flag": bool_dict,
+            "i64": i64_dict,
+            "dec": dec_dict,
+            "ts": ts_dict,
+            "st": pa.StructArray.from_arrays([str_dict, bool_dict], names=["x", "y"]),
+            "lst": pa.ListArray.from_arrays(offsets, list_str_dict),
+            "llst": pa.LargeListArray.from_arrays(large_offsets, list_str_dict),
+            "fsl": pa.FixedSizeListArray.from_arrays(list_str_dict, _LIST_WIDTH),
+            "mp": pa.MapArray.from_arrays(map_offsets, map_key_dict, map_val_dict),
+        }
+        if include_u32:
+            u32_vals = [
+                _U32_MAX if (batch_idx == _BATCH_COUNT - 1 and i == _BATCH_ROWS - 1) else _U32_OFFSET + base + i
+                for i in range(_BATCH_ROWS)
+            ]
+            columns["u32"] = pa.DictionaryArray.from_arrays(keys, pa.array(u32_vals, pa.uint32()))
+
+        batches.append(pa.RecordBatch.from_pydict(columns))
 
     with pq.ParquetWriter(path, batches[0].schema) as writer:
         for batch in batches:

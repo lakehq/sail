@@ -893,7 +893,8 @@ async fn read_equality_delete_keys(
     display_path: &str,
     metadata_size_hint: Option<usize>,
 ) -> Result<Vec<Vec<ArrayRef>>> {
-    let reader = ObjectStoreParquetReader::new(store, path.clone(), size, metadata_size_hint);
+    let reader = ObjectStoreParquetReader::new(store, path.clone(), size, metadata_size_hint)
+        .with_skip_arrow_metadata(true);
     let builder = ParquetRecordBatchStreamBuilder::new_with_options(
         reader,
         ArrowReaderOptions::new().with_skip_arrow_metadata(true),
@@ -934,7 +935,8 @@ async fn read_parquet_all(
     size: u64,
     metadata_size_hint: Option<usize>,
 ) -> Result<Vec<RecordBatch>> {
-    let reader = ObjectStoreParquetReader::new(store, path.clone(), size, metadata_size_hint);
+    let reader = ObjectStoreParquetReader::new(store, path.clone(), size, metadata_size_hint)
+        .with_skip_arrow_metadata(true);
     let builder = ParquetRecordBatchStreamBuilder::new_with_options(
         reader,
         ArrowReaderOptions::new().with_skip_arrow_metadata(true),

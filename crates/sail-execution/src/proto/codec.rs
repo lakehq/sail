@@ -115,7 +115,7 @@ use sail_common_datafusion::input_file::{
 };
 use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
-use sail_common_datafusion::scan::with_parquet_options;
+use sail_common_datafusion::scan::{SanitizingParquetFileReaderFactory, with_parquet_options};
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionCastMode, SchemaEvolutionDefaultExpr,
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
@@ -775,20 +775,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     &ctx.session_id(),
                 );
                 let cast_mode = Self::try_decode_schema_evolution_cast_mode(cast_mode)?;
-                let cached_reader = CachedParquetFileReaderFactory::new(store, metadata_cache);
                 let reader_factory: Arc<dyn ParquetFileReaderFactory> =
                     if cast_mode == SchemaEvolutionCastMode::Parquet {
                         Arc::new(
                             sail_data_source::formats::parquet::ListingParquetReaderFactory(
-                                cached_reader,
+                                CachedParquetFileReaderFactory::new(store, metadata_cache),
                             ),
                         )
                     } else {
-                        Arc::new(
-                            sail_common_datafusion::scan::SanitizingParquetFileReaderFactory(
-                                cached_reader,
-                            ),
-                        )
+                        Arc::new(SanitizingParquetFileReaderFactory::new(
+                            store,
+                            metadata_cache,
+                        ))
                     };
                 let mut source = with_parquet_options(ParquetSource::new(table_schema), options)
                     .with_parquet_file_reader_factory(reader_factory);

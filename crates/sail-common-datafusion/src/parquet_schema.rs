@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -12,7 +13,7 @@ use datafusion::arrow::datatypes::{
     DECIMAL128_MAX_PRECISION, DataType, Decimal256Type, Field, FieldRef, Float64Type, Int8Type,
     Int16Type, Int32Type, Int64Type, IntervalUnit, Schema, SchemaRef, TimeUnit,
 };
-use datafusion::arrow::ipc::{Field as FbField, Type as FbType, root_as_message};
+use datafusion::arrow::ipc;
 use datafusion_common::{Result, internal_err, plan_err};
 
 use crate::data_type::{contains_dictionary, map_dictionaries};
@@ -427,53 +428,233 @@ pub fn recorded_dictionary(keys: &DataType, values: DataType) -> DataType {
     }
 }
 
+const MAX_FB_DEPTH: u8 = 64;
+const MAX_FB_TABLES: usize = 1_000_000;
+const MAX_RETAINED_DECODE_BUF: usize = 256 * 1024;
+
+#[derive(Clone, Copy)]
+struct FbReader<'a>(&'a [u8]);
+
+#[derive(Clone, Copy)]
+struct FbTable<'a> {
+    fb: FbReader<'a>,
+    table_pos: usize,
+    vtable_pos: usize,
+    vtable_len: usize,
+}
+
+impl<'a> FbReader<'a> {
+    #[inline]
+    fn u8_at(&self, pos: usize) -> Option<u8> {
+        self.0.get(pos).copied()
+    }
+
+    #[inline]
+    fn u16_at(&self, pos: usize) -> Option<u16> {
+        let bytes: [u8; 2] = self.0.get(pos..pos.checked_add(2)?)?.try_into().ok()?;
+        Some(u16::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    fn u32_at(&self, pos: usize) -> Option<u32> {
+        let bytes: [u8; 4] = self.0.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    fn i32_at(&self, pos: usize) -> Option<i32> {
+        let bytes: [u8; 4] = self.0.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
+        Some(i32::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    fn follow_uoffset(&self, pos: usize) -> Option<usize> {
+        let offset = self.u32_at(pos)? as usize;
+        let target = pos.checked_add(offset)?;
+        (target <= self.0.len()).then_some(target)
+    }
+
+    #[inline]
+    fn table(&self, table_pos: usize) -> Option<FbTable<'a>> {
+        let soffset = self.i32_at(table_pos)?;
+        let vtable_pos = if soffset >= 0 {
+            table_pos.checked_sub(soffset as usize)?
+        } else {
+            table_pos.checked_add(soffset.unsigned_abs() as usize)?
+        };
+        let vtable_len = self.u16_at(vtable_pos)? as usize;
+        if vtable_len < 4
+            || !vtable_len.is_multiple_of(2)
+            || vtable_pos
+                .checked_add(vtable_len)
+                .is_none_or(|end| end > self.0.len())
+        {
+            return None;
+        }
+        Some(FbTable {
+            fb: *self,
+            table_pos,
+            vtable_pos,
+            vtable_len,
+        })
+    }
+}
+
+impl<'a> FbTable<'a> {
+    /// Returns `Ok(Some(pos))` when present, `Ok(None)` when absent/default, or `Err(())` if out of bounds.
+    #[inline]
+    fn slot(&self, voffset: u16) -> std::result::Result<Option<usize>, ()> {
+        let voffset = voffset as usize;
+        if voffset >= self.vtable_len {
+            return Ok(None);
+        }
+        let field_offset = self.fb.u16_at(self.vtable_pos + voffset).ok_or(())? as usize;
+        if field_offset == 0 {
+            return Ok(None);
+        }
+        let field_pos = self.table_pos.checked_add(field_offset).ok_or(())?;
+        if field_pos > self.fb.0.len() {
+            return Err(());
+        }
+        Ok(Some(field_pos))
+    }
+}
+
+fn fb_slice_needs_sanitization(slice: &[u8]) -> bool {
+    let mut budget = MAX_FB_TABLES;
+    fb_message_needs_sanitization(FbReader(slice), &mut budget).unwrap_or(true)
+}
+
+fn fb_message_needs_sanitization(
+    fb: FbReader<'_>,
+    budget: &mut usize,
+) -> std::result::Result<bool, ()> {
+    let root_pos = fb.follow_uoffset(0).ok_or(())?;
+    let message = fb.table(root_pos).ok_or(())?;
+    let header_type = match message.slot(ipc::Message::VT_HEADER_TYPE)? {
+        Some(pos) => fb.u8_at(pos).ok_or(())?,
+        None => ipc::MessageHeader::NONE.0,
+    };
+    if header_type != ipc::MessageHeader::Schema.0 {
+        return Err(());
+    }
+    let header_slot = message.slot(ipc::Message::VT_HEADER)?.ok_or(())?;
+    let schema_pos = fb.follow_uoffset(header_slot).ok_or(())?;
+    let schema = fb.table(schema_pos).ok_or(())?;
+    let Some(fields_slot) = schema.slot(ipc::Schema::VT_FIELDS)? else {
+        return Ok(false);
+    };
+    let vec_pos = fb.follow_uoffset(fields_slot).ok_or(())?;
+    fb_field_vector_needs_sanitization(fb, vec_pos, 0, budget)
+}
+
+fn fb_field_vector_needs_sanitization(
+    fb: FbReader<'_>,
+    vec_pos: usize,
+    depth: u8,
+    budget: &mut usize,
+) -> std::result::Result<bool, ()> {
+    if depth > MAX_FB_DEPTH {
+        return Err(());
+    }
+    let len = fb.u32_at(vec_pos).ok_or(())? as usize;
+    let elems_start = vec_pos.checked_add(4).ok_or(())?;
+    let elems_bytes = len.checked_mul(4).ok_or(())?;
+    let elems_end = elems_start.checked_add(elems_bytes).ok_or(())?;
+    if elems_end > fb.0.len() {
+        return Err(());
+    }
+    for i in 0..len {
+        if *budget == 0 {
+            return Err(());
+        }
+        *budget -= 1;
+        let elem_pos = elems_start + i * 4;
+        let field_pos = fb.follow_uoffset(elem_pos).ok_or(())?;
+        if fb_field_needs_sanitization(fb, field_pos, depth, budget)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn fb_field_needs_sanitization(
+    fb: FbReader<'_>,
+    field_pos: usize,
+    depth: u8,
+    budget: &mut usize,
+) -> std::result::Result<bool, ()> {
+    let field = fb.table(field_pos).ok_or(())?;
+    if let Some(dict_slot) = field.slot(ipc::Field::VT_DICTIONARY)? {
+        let dict_pos = fb.follow_uoffset(dict_slot).ok_or(())?;
+        let dict = fb.table(dict_pos).ok_or(())?;
+        let valid_key = match dict.slot(ipc::DictionaryEncoding::VT_INDEXTYPE)? {
+            Some(index_slot) => {
+                let index_pos = fb.follow_uoffset(index_slot).ok_or(())?;
+                let int_table = fb.table(index_pos).ok_or(())?;
+                let bit_width = match int_table.slot(ipc::Int::VT_BITWIDTH)? {
+                    Some(bw_pos) => fb.i32_at(bw_pos).ok_or(())?,
+                    None => 0,
+                };
+                matches!(bit_width, 32 | 64)
+            }
+            None => false,
+        };
+        let type_type = match field.slot(ipc::Field::VT_TYPE_TYPE)? {
+            Some(tt_pos) => fb.u8_at(tt_pos).ok_or(())?,
+            None => ipc::Type::NONE.0,
+        };
+        let valid_value = matches!(
+            ipc::Type(type_type),
+            ipc::Type::Utf8
+                | ipc::Type::LargeUtf8
+                | ipc::Type::Utf8View
+                | ipc::Type::Binary
+                | ipc::Type::LargeBinary
+                | ipc::Type::BinaryView
+        );
+        if !valid_key || !valid_value {
+            return Ok(true);
+        }
+    }
+    if let Some(children_slot) = field.slot(ipc::Field::VT_CHILDREN)? {
+        let children_pos = fb.follow_uoffset(children_slot).ok_or(())?;
+        if fb_field_vector_needs_sanitization(fb, children_pos, depth + 1, budget)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Returns `true` if a base64-encoded `ARROW:schema` IPC payload contains any
 /// dictionary field requiring sanitization (or cannot be inspected in place,
 /// deferring parse errors to `parquet_to_arrow_schema`).
 ///
-/// Walks the FlatBuffer `Field` tree directly over the decoded bytes without
-/// allocating `Schema`, `Field`, `String`, or metadata maps on ordinary files.
-pub fn arrow_schema_ipc_needs_sanitization(encoded: &str) -> bool {
-    let Ok(bytes) = BASE64_STANDARD.decode(encoded) else {
-        return true;
-    };
-    let slice = if bytes.len() > 8 && bytes[..4] == [255u8; 4] {
-        &bytes[8..]
-    } else {
-        bytes.as_slice()
-    };
-    let Ok(message) = root_as_message(slice) else {
-        return true;
-    };
-    let Some(fb_schema) = message.header_as_schema() else {
-        return true;
-    };
-    fb_schema
-        .fields()
-        .is_some_and(|fields| fields.iter().any(fb_field_needs_sanitization))
-}
-
-fn fb_field_needs_sanitization(field: FbField<'_>) -> bool {
-    if let Some(dict) = field.dictionary() {
-        let valid_key = dict
-            .indexType()
-            .is_some_and(|int| matches!(int.bitWidth(), 32 | 64));
-        let valid_value = matches!(
-            field.type_type(),
-            FbType::Utf8
-                | FbType::LargeUtf8
-                | FbType::Utf8View
-                | FbType::Binary
-                | FbType::LargeBinary
-                | FbType::BinaryView
-        );
-        if !valid_key || !valid_value {
-            return true;
-        }
+/// Decodes into a thread-local scratch buffer and walks only the `Field`
+/// dictionary and child vtable slots without verifying unrelated names or
+/// metadata strings or constructing Arrow objects on ordinary files.
+pub(crate) fn arrow_schema_ipc_needs_sanitization(encoded: &str) -> bool {
+    thread_local! {
+        static DECODE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
-    field
-        .children()
-        .is_some_and(|children| children.iter().any(fb_field_needs_sanitization))
+    DECODE_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        let needs = if BASE64_STANDARD.decode_vec(encoded, &mut buf).is_ok() {
+            let slice = if buf.len() > 8 && buf[..4] == [255u8; 4] {
+                &buf[8..]
+            } else {
+                buf.as_slice()
+            };
+            fb_slice_needs_sanitization(slice)
+        } else {
+            true
+        };
+        if buf.capacity() > MAX_RETAINED_DECODE_BUF {
+            *buf = Vec::new();
+        }
+        needs
+    })
 }
 
 /// Returns `Some(sanitized_schema)` if `schema` contains any `Dictionary` type
@@ -481,31 +662,26 @@ fn fb_field_needs_sanitization(field: FbField<'_>) -> bool {
 /// field clones when `schema` has no dictionary columns (or all dictionaries
 /// already satisfy `recorded_dictionary`).
 pub fn sanitize_parquet_arrow_schema(schema: &Schema) -> Option<SchemaRef> {
-    if !schema
-        .fields()
-        .iter()
-        .any(|f| contains_dictionary(f.data_type()))
-    {
-        return None;
+    let mut updated: Option<Vec<FieldRef>> = None;
+    for (i, field) in schema.fields().iter().enumerate() {
+        let sanitized = contains_dictionary(field.data_type())
+            .then(|| map_dictionaries(field.data_type(), &recorded_dictionary))
+            .filter(|dt| dt != field.data_type());
+        match (&mut updated, sanitized) {
+            (Some(fields), Some(dt)) => {
+                fields.push(Arc::new(field.as_ref().clone().with_data_type(dt)));
+            }
+            (Some(fields), None) => fields.push(Arc::clone(field)),
+            (None, Some(dt)) => {
+                let mut fields = Vec::with_capacity(schema.fields().len());
+                fields.extend(schema.fields()[..i].iter().cloned());
+                fields.push(Arc::new(field.as_ref().clone().with_data_type(dt)));
+                updated = Some(fields);
+            }
+            (None, None) => {}
+        }
     }
-    let mut changed = false;
-    let fields: Vec<FieldRef> = schema
-        .fields()
-        .iter()
-        .map(|field| {
-            if !contains_dictionary(field.data_type()) {
-                return Arc::clone(field);
-            }
-            let sanitized = map_dictionaries(field.data_type(), &recorded_dictionary);
-            if &sanitized == field.data_type() {
-                Arc::clone(field)
-            } else {
-                changed = true;
-                Arc::new(field.as_ref().clone().with_data_type(sanitized))
-            }
-        })
-        .collect();
-    changed.then(|| Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
+    updated.map(|fields| Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
 }
 
 #[cfg(test)]
@@ -751,6 +927,246 @@ mod tests {
         assert!(arrow_schema_ipc_needs_sanitization(
             &BASE64_STANDARD.encode(b"bad-flatbuffer")
         ));
+        Ok(())
+    }
+
+    fn reference_fb_needs_sanitization(encoded: &str) -> bool {
+        let Ok(bytes) = BASE64_STANDARD.decode(encoded) else {
+            return true;
+        };
+        let slice = if bytes.len() > 8 && bytes[..4] == [255u8; 4] {
+            &bytes[8..]
+        } else {
+            bytes.as_slice()
+        };
+        let Ok(message) = ipc::root_as_message(slice) else {
+            return true;
+        };
+        let Some(fb_schema) = message.header_as_schema() else {
+            return true;
+        };
+        fn check_field(field: ipc::Field<'_>) -> bool {
+            if let Some(dict) = field.dictionary() {
+                let valid_key = dict
+                    .indexType()
+                    .is_some_and(|int| matches!(int.bitWidth(), 32 | 64));
+                let valid_value = matches!(
+                    field.type_type(),
+                    ipc::Type::Utf8
+                        | ipc::Type::LargeUtf8
+                        | ipc::Type::Utf8View
+                        | ipc::Type::Binary
+                        | ipc::Type::LargeBinary
+                        | ipc::Type::BinaryView
+                );
+                if !valid_key || !valid_value {
+                    return true;
+                }
+            }
+            field
+                .children()
+                .is_some_and(|children| children.iter().any(check_field))
+        }
+        fb_schema
+            .fields()
+            .is_some_and(|fields| fields.iter().any(check_field))
+    }
+
+    #[test]
+    fn test_targeted_fb_scanner_parity_and_malformed_inputs() -> Result<(), ArrowError> {
+        let byte_array_values = [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+        ];
+        let valid_keys = [
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt32,
+            DataType::UInt64,
+        ];
+        let narrow_keys = [
+            DataType::Int8,
+            DataType::UInt8,
+            DataType::Int16,
+            DataType::UInt16,
+        ];
+
+        // Empty schema + all valid 32/64-bit byte-array dictionary combinations.
+        let mut valid_fields = vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("plain_s", DataType::Utf8, true),
+        ];
+        for (ki, k) in valid_keys.iter().enumerate() {
+            for (vi, v) in byte_array_values.iter().enumerate() {
+                valid_fields.push(Field::new(
+                    format!("v_{ki}_{vi}"),
+                    DataType::Dictionary(Box::new(k.clone()), Box::new(v.clone())),
+                    true,
+                ));
+            }
+        }
+        let valid_schema = Schema::new(valid_fields);
+        for candidate in [Schema::empty(), valid_schema] {
+            let encoded = encode_arrow_schema(&candidate);
+            assert_eq!(
+                arrow_schema_ipc_needs_sanitization(&encoded),
+                reference_fb_needs_sanitization(&encoded)
+            );
+            assert!(!arrow_schema_ipc_needs_sanitization(&encoded));
+
+            // Also verify raw FlatBuffer without the 8-byte IPC continuation prefix.
+            let bytes = BASE64_STANDARD
+                .decode(&encoded)
+                .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+            assert!(bytes.len() > 8 && bytes[..4] == [255u8; 4]);
+            let raw_encoded = BASE64_STANDARD.encode(&bytes[8..]);
+            assert_eq!(
+                arrow_schema_ipc_needs_sanitization(&raw_encoded),
+                reference_fb_needs_sanitization(&raw_encoded)
+            );
+            assert!(!arrow_schema_ipc_needs_sanitization(&raw_encoded));
+        }
+
+        // Narrow keys and non-byte-array values across scalar and nested containers.
+        for k in &narrow_keys {
+            let narrow = DataType::Dictionary(Box::new(k.clone()), Box::new(DataType::Utf8));
+            let non_ba = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64));
+            let cases = [
+                Schema::new(vec![Field::new("c", narrow.clone(), true)]),
+                Schema::new(vec![Field::new("c", non_ba.clone(), true)]),
+                Schema::new(vec![Field::new(
+                    "st",
+                    DataType::Struct(vec![Field::new("x", narrow.clone(), true)].into()),
+                    true,
+                )]),
+                Schema::new(vec![Field::new(
+                    "lst",
+                    DataType::List(Arc::new(Field::new("item", narrow.clone(), true))),
+                    true,
+                )]),
+                Schema::new(vec![Field::new(
+                    "llst",
+                    DataType::LargeList(Arc::new(Field::new("item", narrow.clone(), true))),
+                    true,
+                )]),
+                Schema::new(vec![Field::new(
+                    "fsl",
+                    DataType::FixedSizeList(Arc::new(Field::new("item", narrow.clone(), true)), 2),
+                    true,
+                )]),
+                Schema::new(vec![Field::new(
+                    "lv",
+                    DataType::ListView(Arc::new(Field::new("item", narrow.clone(), true))),
+                    true,
+                )]),
+                Schema::new(vec![Field::new(
+                    "llv",
+                    DataType::LargeListView(Arc::new(Field::new("item", narrow.clone(), true))),
+                    true,
+                )]),
+                Schema::new(vec![Field::new(
+                    "mp",
+                    DataType::Map(
+                        Arc::new(Field::new(
+                            "entries",
+                            DataType::Struct(
+                                vec![
+                                    Field::new("key", narrow.clone(), false),
+                                    Field::new("value", DataType::Int64, true),
+                                ]
+                                .into(),
+                            ),
+                            false,
+                        )),
+                        false,
+                    ),
+                    true,
+                )]),
+                Schema::new(vec![Field::new(
+                    "ree",
+                    DataType::RunEndEncoded(
+                        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                        Arc::new(Field::new("values", non_ba.clone(), true)),
+                    ),
+                    true,
+                )]),
+                Schema::new(vec![Field::new(
+                    "u",
+                    DataType::Union(
+                        UnionFields::try_new(
+                            vec![0, 1],
+                            vec![
+                                Field::new("a", DataType::Int32, true),
+                                Field::new("b", narrow, true),
+                            ],
+                        )?,
+                        UnionMode::Sparse,
+                    ),
+                    true,
+                )]),
+            ];
+            for schema in &cases {
+                let encoded = encode_arrow_schema(schema);
+                assert_eq!(
+                    arrow_schema_ipc_needs_sanitization(&encoded),
+                    reference_fb_needs_sanitization(&encoded)
+                );
+                assert!(arrow_schema_ipc_needs_sanitization(&encoded));
+            }
+        }
+
+        // Truncated valid schema prefixes must never panic and must defer (return true).
+        let sample_encoded = encode_arrow_schema(&Schema::new(vec![Field::new(
+            "s",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let full_bytes = BASE64_STANDARD
+            .decode(&sample_encoded)
+            .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+        for trunc_len in [0usize, 1, 4, 8, 12, 16, full_bytes.len() / 2] {
+            let truncated = BASE64_STANDARD.encode(&full_bytes[..trunc_len]);
+            assert!(arrow_schema_ipc_needs_sanitization(&truncated));
+        }
+
+        // Negative soffset underflow/overflow and uoffset overflow must return true without panicking.
+        let mut bad_soffset = Vec::new();
+        bad_soffset.extend_from_slice(&4u32.to_le_bytes());
+        bad_soffset.extend_from_slice(&i32::MIN.to_le_bytes());
+        assert!(fb_slice_needs_sanitization(&bad_soffset));
+
+        let mut overflow_uoffset = Vec::new();
+        overflow_uoffset.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(fb_slice_needs_sanitization(&overflow_uoffset));
+
+        // Omitted Int::VT_BITWIDTH slot defaults to 0 (not 32 or 64).
+        let mut default_bw_buf = Vec::new();
+        default_bw_buf.extend_from_slice(&6u16.to_le_bytes());
+        default_bw_buf.extend_from_slice(&8u16.to_le_bytes());
+        default_bw_buf.extend_from_slice(&0u16.to_le_bytes());
+        default_bw_buf.extend_from_slice(&0u16.to_le_bytes());
+        default_bw_buf.extend_from_slice(&8i32.to_le_bytes());
+        let fb = FbReader(&default_bw_buf);
+        let tab = fb.table(8);
+        assert!(tab.is_some());
+        if let Some(tab) = tab {
+            assert_eq!(tab.slot(ipc::Int::VT_BITWIDTH), Ok(None));
+        }
+
+        // Nesting beyond MAX_FB_DEPTH returns true (defers safely) without stack overflow.
+        let mut deep_type = DataType::Int32;
+        for _ in 0..70 {
+            deep_type = DataType::Struct(vec![Field::new("n", deep_type, true)].into());
+        }
+        let deep_schema = Schema::new(vec![Field::new("root", deep_type, true)]);
+        assert!(arrow_schema_ipc_needs_sanitization(&encode_arrow_schema(
+            &deep_schema
+        )));
+
         Ok(())
     }
 }

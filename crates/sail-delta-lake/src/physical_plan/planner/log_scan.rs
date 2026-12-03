@@ -13,7 +13,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::object_store::ObjectStoreUrl;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{
-    CachedParquetFileReaderFactory, transform_binary_to_string, transform_schema_to_view,
+    transform_binary_to_string, transform_schema_to_view,
 };
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
@@ -511,9 +511,9 @@ pub async fn build_delta_log_datasource_scans_with_options(
             .metadata_size_hint;
         let mut source =
             with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
-                .with_parquet_file_reader_factory(Arc::new(SanitizingParquetFileReaderFactory(
-                    CachedParquetFileReaderFactory::new(Arc::clone(&store), metadata_cache),
-                )));
+                .with_parquet_file_reader_factory(Arc::new(
+                    SanitizingParquetFileReaderFactory::new(Arc::clone(&store), metadata_cache),
+                ));
         if let Some(predicate) = &options.parquet_predicate {
             source = source.with_predicate(Arc::clone(predicate));
         }

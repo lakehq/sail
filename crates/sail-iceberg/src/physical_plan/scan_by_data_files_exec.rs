@@ -12,7 +12,6 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfigBuilder, FileSource, ParquetSource,
 };
@@ -266,17 +265,15 @@ impl ScanByDataFilesState {
             table_reference: None,
         };
         let object_store_url = self.object_store_url()?;
-        let reader = Arc::new(SanitizingParquetFileReaderFactory(
-            CachedParquetFileReaderFactory::new(
-                store,
-                scoped_file_metadata_cache(
-                    self.context
-                        .runtime_env()
-                        .cache_manager
-                        .get_file_metadata_cache(),
-                    &object_store_url,
-                    &self.context.session_id(),
-                ),
+        let reader = Arc::new(SanitizingParquetFileReaderFactory::new(
+            store,
+            scoped_file_metadata_cache(
+                self.context
+                    .runtime_env()
+                    .cache_manager
+                    .get_file_metadata_cache(),
+                &object_store_url,
+                &self.context.session_id(),
             ),
         ));
         let source = with_parquet_options(
@@ -570,8 +567,9 @@ impl ScanByDataFilesState {
                 .into(),
         )
         .await?;
-        let reader_factory = Arc::new(SanitizingParquetFileReaderFactory(
-            CachedParquetFileReaderFactory::new(object_store, metadata_cache),
+        let reader_factory = Arc::new(SanitizingParquetFileReaderFactory::new(
+            object_store,
+            metadata_cache,
         ));
         let mut parquet_source =
             with_parquet_options(ParquetSource::new(Arc::clone(file_schema)), parquet_options)
