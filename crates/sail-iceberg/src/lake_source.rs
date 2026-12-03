@@ -399,10 +399,15 @@ impl LakeSource for IcebergLakeSource {
     ) -> Result<LakeSourceMetadata> {
         // Iceberg writes bypass read snapshot pins in `plan_iceberg_write` (using the cached
         // catalog metadata pointer for catalog-pointer tables or the latest storage metadata for
-        // storage-discovered tables), so write metadata inference skips read pins as well.
+        // storage-discovered tables) and always write against the table's current schema
+        // regardless of session `spark.wap.branch`.
         info.snapshot_pins = None;
+        let (table, _) = load_iceberg_read_table(ctx, info, IcebergReadPurpose::DataScan).await?;
+        let current_schema = table.metadata().current_schema().ok_or_else(|| {
+            DataFusionError::Plan("No current schema found in table metadata".to_string())
+        })?;
         Ok(LakeSourceMetadata {
-            schema: self.infer_schema(ctx, info).await?,
+            schema: Arc::new(iceberg_schema_to_arrow(current_schema)?),
             properties: vec![],
             partition_by: None,
         })
