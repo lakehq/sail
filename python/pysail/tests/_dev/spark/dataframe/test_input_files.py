@@ -22,7 +22,7 @@ def test_input_files_single_file(spark, tmp_path):
 def test_input_files_multiple_files(spark, tmp_path):
     """Return one entry per file when the dataset spans multiple partitions."""
     partitions = 3
-    spark.range(0, 10, 1, partitions).write.json(str(tmp_path), mode="overwrite")
+    spark.range(0, 10, 1, partitions).repartition(partitions).write.json(str(tmp_path), mode="overwrite")
     df = spark.read.format("json").load(str(tmp_path))
 
     assert len(df.inputFiles()) == partitions
@@ -31,7 +31,7 @@ def test_input_files_multiple_files(spark, tmp_path):
 def test_input_files_union_is_deduplicated(spark, tmp_path):
     """Files shared by both sides of a union are reported only once."""
     partitions = 3
-    spark.range(0, 10, 1, partitions).write.json(str(tmp_path), mode="overwrite")
+    spark.range(0, 10, 1, partitions).repartition(partitions).write.json(str(tmp_path), mode="overwrite")
     df = spark.read.format("json").load(str(tmp_path))
 
     # The union references the same source twice; the files must not be double-counted.

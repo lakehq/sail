@@ -136,7 +136,11 @@ def test_scalar_subquery_stage_reads_the_same_evaluation(spark, function):
 # A CTE that is large enough for its references to read it at different paces.
 
 LARGE_ROWS = 2_000_000
-LARGE_CTE = f"c AS (SELECT id, max(id % 1000) AS g FROM range({LARGE_ROWS}) GROUP BY id)"  # noqa: S608
+# Permute `id` so `GROUP BY id` stays a blocking hash aggregate rather than streaming over ordered `range()`.
+LARGE_CTE = (
+    "c AS (SELECT id, max(id % 1000) AS g "  # noqa: S608
+    f"FROM (SELECT (id * 3) % {LARGE_ROWS} AS id FROM range({LARGE_ROWS})) GROUP BY id)"
+)
 
 
 def test_self_join_reads_shared_cte_at_different_paces(spark):

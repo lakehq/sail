@@ -265,7 +265,7 @@ Feature: uniform() generates random numbers within a range
     Scenario: uniform int with seed 42 multi-row matches Spark
       When query
         """
-        SELECT uniform(0, 1000, 42) AS result FROM range(0, 5, 1, 1)
+        SELECT uniform(0, 1000, 42) AS result FROM range(5)
         """
       Then query result
         | result |
@@ -278,7 +278,7 @@ Feature: uniform() generates random numbers within a range
     Scenario: uniform int with seed 0 multi-row matches Spark
       When query
         """
-        SELECT uniform(0, 1000, 0) AS result FROM range(0, 5, 1, 1)
+        SELECT uniform(0, 1000, 0) AS result FROM range(5)
         """
       Then query result
         | result |

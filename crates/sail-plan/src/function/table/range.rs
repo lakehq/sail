@@ -38,7 +38,7 @@ impl TableProvider for RangeTableProvider {
 
     async fn scan(
         &self,
-        state: &dyn Session,
+        _state: &dyn Session,
         projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
@@ -47,11 +47,9 @@ impl TableProvider for RangeTableProvider {
         let projection = projection
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..schema.fields().len()).collect());
-        let num_partitions = self
-            .node
-            .num_partitions()
-            .unwrap_or_else(|| state.config().target_partitions())
-            .max(1);
+        // Keep default `None` at 1 partition until `CoalescePartitionsExec` / `collect()`
+        // preserves partition index order rather than merging in arrival order.
+        let num_partitions = self.node.num_partitions().unwrap_or(1);
         Ok(Arc::new(RangeExec::try_new(
             self.node.range().clone(),
             num_partitions,

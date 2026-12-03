@@ -1421,13 +1421,16 @@ def test_save_as_table_sort_by_null_ordering_and_append_consistency(spark, tmp_p
 
 @pytest.mark.skipif(is_jvm_spark(), reason="Checks Sail RangeExec partitioning and SortExec elision")
 def test_range_default_parallelism_ordering_and_extreme_bounds(spark, tmp_path):
-    # Default `spark.range(100)` uses `default_parallelism` (4 in tests) for queries.
-    pids = {r.pid for r in spark.range(100).select(F.spark_partition_id().alias("pid")).collect()}
-    assert pids == {0, 1, 2, 3}
+    # Default `spark.range(100)` keeps 1 partition (deterministic collect order), while
+    # explicit `numPartitions` fans out across the requested partitions.
+    default_pids = {r.pid for r in spark.range(100).select(F.spark_partition_id().alias("pid")).collect()}
+    assert default_pids == {0}
+    explicit_pids = {r.pid for r in spark.range(0, 100, 1, 4).select(F.spark_partition_id().alias("pid")).collect()}
+    assert explicit_pids == {0, 1, 2, 3}
 
     # RUL-10: unpartitioned local-mode write without explicit query layout still writes 1 file.
     out_range = tmp_path / "range_rul10"
-    spark.range(100).write.parquet(str(out_range))
+    spark.range(0, 100, 1, 4).write.parquet(str(out_range))
     if not _CLUSTER:
         assert len(data_files(out_range)) == 1
     assert spark.read.parquet(str(out_range)).count() == 100
@@ -1435,8 +1438,9 @@ def test_range_default_parallelism_ordering_and_extreme_bounds(spark, tmp_path):
     # `RangeExec` declares per-partition ordering on `id`, eliding `SortExec` for matching sorts.
     for query in [
         spark.range(100).orderBy("id"),
-        spark.range(100).sortWithinPartitions("id"),
-        spark.range(100, 0, -1).sortWithinPartitions(F.col("id").desc()),
+        spark.range(0, 100, 1, 4).orderBy("id"),
+        spark.range(0, 100, 1, 4).sortWithinPartitions("id"),
+        spark.range(100, 0, -1, 4).sortWithinPartitions(F.col("id").desc()),
     ]:
         plan = query._explain_string()  # noqa: SLF001
         assert "SortExec" not in plan, plan

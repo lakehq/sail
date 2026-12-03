@@ -558,10 +558,9 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
         } else if let Some(node) = node.as_any().downcast_ref::<RangeNode>() {
             let schema = UserDefinedLogicalNode::schema(node).inner().clone();
             let projection = (0..schema.fields().len()).collect();
-            let num_partitions = node
-                .num_partitions()
-                .unwrap_or_else(|| session.config().target_partitions())
-                .max(1);
+            // Keep default `None` at 1 partition until `CoalescePartitionsExec` / `collect()`
+            // preserves partition index order rather than merging in arrival order.
+            let num_partitions = node.num_partitions().unwrap_or(1);
             Arc::new(RangeExec::try_new(
                 node.range().clone(),
                 num_partitions,
