@@ -20,8 +20,8 @@ pub struct LocalStreamManager {
     memory: Arc<queue::StreamMemory>,
     streams: HashMap<TaskStreamKey, LocalStreamState>,
     /// Admitted pipelined tasks that have not yet created their local streams,
-    /// mapped to their expected output channel counts.
-    pending_tasks: HashMap<TaskKey, usize>,
+    /// or that failed before creating them.
+    tasks: HashMap<TaskKey, LocalTaskState>,
     /// The stages whose streams have been removed.
     cleaned: HashSet<(JobId, usize)>,
 }
@@ -39,6 +39,16 @@ pub enum LocalStreamState {
         stream: memory::MemoryStream,
     },
     Failed {
+        cause: CommonErrorCause,
+    },
+}
+
+enum LocalTaskState {
+    Pending {
+        channels: usize,
+    },
+    Failed {
+        channels: usize,
         cause: CommonErrorCause,
     },
 }

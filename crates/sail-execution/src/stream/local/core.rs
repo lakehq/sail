@@ -19,7 +19,7 @@ use crate::stream::error::TaskStreamError;
 use crate::stream::local::memory::MemoryStream;
 use crate::stream::local::options::LocalStreamManagerOptions;
 use crate::stream::local::queue::{QueueLimit, StreamMemory};
-use crate::stream::local::{LocalStreamManager, LocalStreamState};
+use crate::stream::local::{LocalStreamManager, LocalStreamState, LocalTaskState};
 use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::TaskStreamSink;
 use crate::task_runner::{TaskRunnerActor, TaskRunnerMessage};
@@ -76,10 +76,21 @@ fn process_stream_memory(ceiling: usize) -> Arc<StreamMemory> {
     memory.clone()
 }
 
-fn is_stream_task_pending(pending_tasks: &HashMap<TaskKey, usize>, key: &TaskStreamKey) -> bool {
-    pending_tasks
-        .get(&TaskKey::from(key.clone()))
-        .is_some_and(|&channels| key.channel < channels)
+fn is_stream_task_pending(tasks: &HashMap<TaskKey, LocalTaskState>, key: &TaskStreamKey) -> bool {
+    matches!(
+        tasks.get(&TaskKey::from(key.clone())),
+        Some(LocalTaskState::Pending { channels }) if key.channel < *channels
+    )
+}
+
+fn failed_stream_task_cause<'a>(
+    tasks: &'a HashMap<TaskKey, LocalTaskState>,
+    key: &TaskStreamKey,
+) -> Option<&'a CommonErrorCause> {
+    match tasks.get(&TaskKey::from(key.clone())) {
+        Some(LocalTaskState::Failed { channels, cause }) if key.channel < *channels => Some(cause),
+        _ => None,
+    }
 }
 
 fn for_each_task_stream_mut(
@@ -133,23 +144,25 @@ impl LocalStreamManager {
             memory: process_stream_memory(process_ceiling(options.task_stream_memory_limit)),
             options,
             streams: HashMap::new(),
-            pending_tasks: HashMap::new(),
+            tasks: HashMap::new(),
             cleaned: HashSet::new(),
         }
     }
 
     pub fn register_task(&mut self, key: TaskKey, channels: usize) {
-        self.pending_tasks.insert(key, channels);
+        self.tasks.insert(key, LocalTaskState::Pending { channels });
     }
 
     pub fn is_task_pending(&self, key: &TaskKey) -> bool {
-        self.pending_tasks.contains_key(key)
+        matches!(self.tasks.get(key), Some(LocalTaskState::Pending { .. }))
     }
 
     pub fn unregister_task(&mut self, ctx: &mut ActorContext<TaskRunnerActor>, key: &TaskKey) {
-        let Some(channels) = self.pending_tasks.remove(key) else {
+        let Some(LocalTaskState::Pending { channels }) = self.tasks.get(key) else {
             return;
         };
+        let channels = *channels;
+        self.tasks.remove(key);
         let timeout = self.options.task_stream_creation_timeout;
         for_each_task_stream_mut(&mut self.streams, key, channels, |stream_key, value| {
             if let LocalStreamState::Pending { waiters, probes } = value
@@ -162,19 +175,53 @@ impl LocalStreamManager {
     }
 
     pub fn fail_task_if_pending(&mut self, key: &TaskKey, cause: CommonErrorCause) {
-        let Some(channels) = self.pending_tasks.remove(key) else {
+        let Entry::Occupied(mut entry) = self.tasks.entry(key.clone()) else {
             return;
         };
-        for_each_task_stream_mut(&mut self.streams, key, channels, |_, value| {
-            if let LocalStreamState::Pending { waiters, .. } = value {
-                for waiter in waiters.drain(..) {
-                    let _ = waiter.send(Err(TaskStreamError::from(cause.clone())));
+        let LocalTaskState::Pending { channels } = entry.get() else {
+            return;
+        };
+        let channels = *channels;
+        if channels == 0 {
+            entry.remove();
+            return;
+        }
+        if !self.streams.is_empty() {
+            let wake_if_pending = |value: &mut LocalStreamState| -> bool {
+                if let LocalStreamState::Pending { waiters, .. } = value {
+                    for waiter in waiters.drain(..) {
+                        let _ = waiter.send(Err(TaskStreamError::from(cause.clone())));
+                    }
+                    true
+                } else {
+                    false
                 }
-                *value = LocalStreamState::Failed {
-                    cause: cause.clone(),
-                };
+            };
+            if channels <= self.streams.len() {
+                for channel in 0..channels {
+                    if let Entry::Occupied(mut stream_entry) =
+                        self.streams.entry(key.task_stream_key(channel))
+                        && wake_if_pending(stream_entry.get_mut())
+                    {
+                        stream_entry.remove();
+                    }
+                }
+            } else {
+                self.streams.retain(|stream_key, value| {
+                    if stream_key.job_id == key.job_id
+                        && stream_key.stage == key.stage
+                        && stream_key.partition == key.partition
+                        && stream_key.attempt == key.attempt
+                        && stream_key.channel < channels
+                    {
+                        !wake_if_pending(value)
+                    } else {
+                        true
+                    }
+                });
             }
-        });
+        }
+        entry.insert(LocalTaskState::Failed { channels, cause });
     }
 
     /// Creates the streams for all channels of a task.
@@ -187,13 +234,23 @@ impl LocalStreamManager {
         bounded: bool,
         schema: SchemaRef,
     ) -> ExecutionResult<Box<dyn TaskStreamSink>> {
-        if let Some(&registered) = self.pending_tasks.get(key)
-            && registered != channels
-        {
-            return Err(ExecutionError::InternalError(format!(
-                "local stream channel count mismatch for {}: expected {registered}, got {channels}",
-                TaskKeyDisplay(key)
-            )));
+        match self.tasks.get(key) {
+            Some(LocalTaskState::Failed { cause, .. }) => {
+                return Err(ExecutionError::InternalError(format!(
+                    "local stream creation has failed for {}: {}",
+                    TaskKeyDisplay(key),
+                    TaskStreamError::from(cause.clone())
+                )));
+            }
+            Some(LocalTaskState::Pending {
+                channels: registered,
+            }) if *registered != channels => {
+                return Err(ExecutionError::InternalError(format!(
+                    "local stream channel count mismatch for {}: expected {registered}, got {channels}",
+                    TaskKeyDisplay(key)
+                )));
+            }
+            Some(LocalTaskState::Pending { .. }) | None => {}
         }
         let keys = (0..channels)
             .map(|channel| key.task_stream_key(channel))
@@ -216,7 +273,7 @@ impl LocalStreamManager {
                 Some(LocalStreamState::Pending { .. }) | None => {}
             }
         }
-        self.pending_tasks.remove(key);
+        self.tasks.remove(key);
         let waiters = keys
             .iter()
             .map(|key| match self.streams.remove(key) {
@@ -260,7 +317,7 @@ impl LocalStreamManager {
                     // There is no need to probe the pending stream again, unless all
                     // earlier readers have left. The earlier probes are then ignored.
                     if waiters.iter().all(|waiter| waiter.is_closed())
-                        && !is_stream_task_pending(&self.pending_tasks, key)
+                        && !is_stream_task_pending(&self.tasks, key)
                     {
                         *probes += 1;
                         schedule_probe(
@@ -281,13 +338,19 @@ impl LocalStreamManager {
                 }
             },
             Entry::Vacant(entry) => {
-                let (waiter, source) = MemoryStream::pending();
-                let probes = if is_stream_task_pending(&self.pending_tasks, key) {
-                    0
-                } else {
-                    schedule_probe(ctx, key, 1, self.options.task_stream_creation_timeout);
-                    1
+                let probes = match self.tasks.get(&TaskKey::from(key.clone())) {
+                    Some(LocalTaskState::Failed { channels, cause }) if key.channel < *channels => {
+                        return Err(ExecutionError::RemoteError(RemoteError {
+                            cause: cause.clone(),
+                        }));
+                    }
+                    Some(LocalTaskState::Pending { channels }) if key.channel < *channels => 0,
+                    _ => {
+                        schedule_probe(ctx, key, 1, self.options.task_stream_creation_timeout);
+                        1
+                    }
                 };
+                let (waiter, source) = MemoryStream::pending();
                 entry.insert(LocalStreamState::Pending {
                     waiters: vec![waiter],
                     probes,
@@ -336,17 +399,24 @@ impl LocalStreamManager {
     /// learns so at once, or when it creates the stream. A stream that is not created
     /// yet is not probed, since the reader does not wait for it.
     fn release_stream(&mut self, key: TaskStreamKey) {
-        // The reader of this source has left.
-        let (waiter, _) = MemoryStream::pending();
         match self.streams.entry(key) {
             Entry::Occupied(mut entry) => match entry.get_mut() {
                 LocalStreamState::Created { stream } => {
                     let _ = stream.subscribe();
                 }
-                LocalStreamState::Pending { waiters, .. } => waiters.push(waiter),
+                LocalStreamState::Pending { waiters, .. } => {
+                    // The reader of this source has left.
+                    let (waiter, _) = MemoryStream::pending();
+                    waiters.push(waiter);
+                }
                 LocalStreamState::Failed { .. } => {}
             },
             Entry::Vacant(entry) => {
+                if failed_stream_task_cause(&self.tasks, entry.key()).is_some() {
+                    return;
+                }
+                // The reader of this source has left.
+                let (waiter, _) = MemoryStream::pending();
                 entry.insert(LocalStreamState::Pending {
                     waiters: vec![waiter],
                     probes: 0,
@@ -364,17 +434,22 @@ impl LocalStreamManager {
                     || key.stage != stage
                     || matches!(value, LocalStreamState::Pending { .. })
             });
+            self.tasks.retain(|key, state| {
+                key.job_id != job_id
+                    || key.stage != stage
+                    || matches!(state, LocalTaskState::Pending { .. })
+            });
             self.cleaned.insert((job_id, stage));
         } else {
             self.streams.retain(|key, _| key.job_id != job_id);
-            self.pending_tasks.retain(|key, _| key.job_id != job_id);
+            self.tasks.retain(|key, _| key.job_id != job_id);
             self.cleaned.retain(|(id, _)| *id != job_id);
         }
     }
 
     /// Fails a stream that is not created yet, for the given probe of the stream.
     pub fn fail_stream_if_pending(&mut self, key: &TaskStreamKey, probe: usize) {
-        if is_stream_task_pending(&self.pending_tasks, key) {
+        if is_stream_task_pending(&self.tasks, key) {
             return;
         }
         let Some(value) = self.streams.get_mut(key) else {
@@ -809,7 +884,7 @@ mod tests {
         manager.fail_stream_if_pending(&huge_sk, 1);
         assert_creation_timeout(&mut huge_reader).await?;
 
-        // Case 3: `channels == 0` removes `pending_tasks` cleanly.
+        // Case 3: `channels == 0` clears pending task state cleanly.
         let zero_key = task_key(2);
         manager.register_task(zero_key.clone(), 0);
         manager.unregister_task(&mut ctx, &zero_key);
@@ -849,10 +924,13 @@ mod tests {
             ));
             assert!(reader.next().await.is_none());
         }
+        assert!(!manager.streams.contains_key(&sk0));
+        assert!(!manager.streams.contains_key(&sk1));
         assert!(matches!(
-            manager.streams.get(&sk0),
-            Some(LocalStreamState::Failed {
-                cause: CommonErrorCause::CommitStateUnknown(message)
+            manager.tasks.get(&key),
+            Some(LocalTaskState::Failed {
+                channels: 2,
+                cause: CommonErrorCause::CommitStateUnknown(message),
             }) if message == "ambiguous commit"
         ));
         let Err(fetch_err) = manager.fetch_stream(&mut ctx, &sk0) else {
@@ -960,7 +1038,7 @@ mod tests {
         assert!(futures::poll!(reader0.next()).is_pending());
         assert!(futures::poll!(reader1.next()).is_pending());
 
-        // Because `pending_tasks` stayed intact, failing the task wakes all registered channels.
+        // Because the task stayed pending, failing the task wakes all registered channels.
         manager.fail_task_if_pending(&key, CommonErrorCause::Execution("producer failed".into()));
         for reader in [&mut reader0, &mut reader1] {
             let Some(Err(error)) = reader.next().await else {
@@ -1065,6 +1143,319 @@ mod tests {
 
         manager.fail_stream_if_pending(&sk, 2);
         assert_creation_timeout(&mut waiter2).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fail_task_if_pending_retains_cause_for_unfetched_channels_and_preserves_oob_timeout()
+    -> TestResult {
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
+        let mut manager = manager()?;
+
+        let key = task_key(0);
+        let sk0 = key.task_stream_key(0);
+        let sk1 = key.task_stream_key(1);
+        let oob = key.task_stream_key(2);
+        manager.register_task(key.clone(), 2);
+        let mut reader0 = manager.fetch_stream(&mut ctx, &sk0)?;
+
+        let cause = CommonErrorCause::CommitStateUnknown("ambiguous commit".into());
+        manager.fail_task_if_pending(&key, cause);
+        assert!(!manager.streams.contains_key(&sk0));
+        assert!(!manager.streams.contains_key(&sk1));
+
+        let Some(Err(error)) = reader0.next().await else {
+            return Err("channel 0 reader must wake with exact cause".into());
+        };
+        assert!(matches!(
+            CommonErrorCause::from(error),
+            CommonErrorCause::CommitStateUnknown(ref message) if message == "ambiguous commit"
+        ));
+        assert!(reader0.next().await.is_none());
+
+        // Unseen channel 1 returns the exact `RemoteError` without inserting into `self.streams`.
+        let Err(fetch_err) = manager.fetch_stream(&mut ctx, &sk1) else {
+            return Err("fetch_stream on unseen channel 1 must return Err".into());
+        };
+        assert!(matches!(
+            fetch_err,
+            ExecutionError::RemoteError(RemoteError {
+                cause: CommonErrorCause::CommitStateUnknown(ref message),
+            }) if message == "ambiguous commit"
+        ));
+        assert!(!manager.streams.contains_key(&sk1));
+
+        // Out-of-bounds channel 2 still enters `Pending` and hits creation timeout.
+        let mut oob_reader = manager.fetch_stream(&mut ctx, &oob)?;
+        assert!(matches!(
+            manager.streams.get(&oob),
+            Some(LocalStreamState::Pending { probes: 1, .. })
+        ));
+        manager.fail_stream_if_pending(&oob, 1);
+        assert_creation_timeout(&mut oob_reader).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fail_task_if_pending_with_no_prior_fetches_propagates_to_fetch_and_blocks_create()
+    -> TestResult {
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
+        let mut manager = manager()?;
+        let schema = Arc::new(Schema::empty());
+
+        let key = task_key(0);
+        let sk0 = key.task_stream_key(0);
+        manager.register_task(key.clone(), 1);
+        manager.fail_task_if_pending(
+            &key,
+            CommonErrorCause::CommitRequiresReplanning("stale plan".into()),
+        );
+        assert!(!manager.is_task_pending(&key));
+        assert!(!manager.streams.contains_key(&sk0));
+
+        // Single-stream fetch fails immediately with exact `RemoteError`.
+        let Err(fetch_err) = manager.fetch_stream(&mut ctx, &sk0) else {
+            return Err("fetch_stream on fast-failed task must return Err".into());
+        };
+        assert!(matches!(
+            fetch_err,
+            ExecutionError::RemoteError(RemoteError {
+                cause: CommonErrorCause::CommitRequiresReplanning(ref message),
+            }) if message == "stale plan"
+        ));
+        assert!(!manager.streams.contains_key(&sk0));
+
+        // Grouped `fetch_streams` with a healthy sibling fails with exact `RemoteError`
+        // and closes the healthy sibling stream.
+        let sibling_key = task_key(1);
+        let mut sibling_sink = manager.create_stream(&sibling_key, 1, 1, false, schema.clone())?;
+        let multi_keys = TaskStreamKeySet {
+            job_id: JobId::from(1),
+            stage: 0,
+            tasks: vec![(0, 0), (1, 0)],
+            channels: vec![0],
+            release: false,
+        };
+        let Err(multi_err) = manager.fetch_streams(&mut ctx, &multi_keys) else {
+            return Err("fetch_streams with fast-failed task must return Err".into());
+        };
+        assert!(matches!(
+            multi_err,
+            ExecutionError::RemoteError(RemoteError {
+                cause: CommonErrorCause::CommitRequiresReplanning(ref message),
+            }) if message == "stale plan"
+        ));
+        assert_eq!(
+            sibling_sink.write(vec![Some(batch()?)]).await?,
+            TaskStreamWriteState::Closed
+        );
+
+        // Late `create_stream` is rejected because the task already failed.
+        let Err(ExecutionError::InternalError(message)) =
+            manager.create_stream(&key, 1, 1, false, schema)
+        else {
+            return Err("create_stream on failed task must return InternalError".into());
+        };
+        assert!(message.contains("local stream creation has failed"));
+        assert!(message.contains("stale plan"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_stream_on_unseen_failed_task_channel_does_not_shadow_later_fetch() -> TestResult
+    {
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
+        let mut manager = manager()?;
+
+        let key = task_key(0);
+        let sk1 = key.task_stream_key(1);
+        manager.register_task(key.clone(), 2);
+        manager.fail_task_if_pending(
+            &key,
+            CommonErrorCause::CommitStateUnknown("failed before release".into()),
+        );
+
+        let release_keys = TaskStreamKeySet {
+            job_id: JobId::from(1),
+            stage: 0,
+            tasks: vec![(0, 0)],
+            channels: vec![1],
+            release: true,
+        };
+        let mut released = manager.fetch_streams(&mut ctx, &release_keys)?;
+        assert!(released.next().await.is_none());
+        assert!(!manager.streams.contains_key(&sk1));
+
+        // A second replica fetching channel 1 still observes the exact `RemoteError`.
+        let Err(fetch_err) = manager.fetch_stream(&mut ctx, &sk1) else {
+            return Err("fetch_stream after release on failed task must return Err".into());
+        };
+        assert!(matches!(
+            fetch_err,
+            ExecutionError::RemoteError(RemoteError {
+                cause: CommonErrorCause::CommitStateUnknown(ref message),
+            }) if message == "failed before release"
+        ));
+        assert!(!manager.streams.contains_key(&sk1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unregister_task_after_fail_task_if_pending_preserves_failed_cause() -> TestResult {
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
+        let mut manager = manager()?;
+
+        let key = task_key(0);
+        let sk1 = key.task_stream_key(1);
+        manager.register_task(key.clone(), 2);
+        manager.fail_task_if_pending(
+            &key,
+            CommonErrorCause::CommitStateUnknown("original cause".into()),
+        );
+
+        // Late `unregister_task` or duplicate `fail_task_if_pending` must not erase or overwrite.
+        manager.unregister_task(&mut ctx, &key);
+        manager.fail_task_if_pending(&key, CommonErrorCause::Execution("second cause".into()));
+
+        let Err(fetch_err) = manager.fetch_stream(&mut ctx, &sk1) else {
+            return Err("fetch_stream after unregister_task on failed task must return Err".into());
+        };
+        assert!(matches!(
+            fetch_err,
+            ExecutionError::RemoteError(RemoteError {
+                cause: CommonErrorCause::CommitStateUnknown(ref message),
+            }) if message == "original cause"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fail_task_if_pending_does_not_retain_zero_channel_tasks() -> TestResult {
+        let mut manager = manager()?;
+        let zero_key = task_key(0);
+        manager.register_task(zero_key.clone(), 0);
+        manager.fail_task_if_pending(&zero_key, CommonErrorCause::Execution("zero".into()));
+        assert!(!manager.tasks.contains_key(&zero_key));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fail_task_if_pending_preserves_preadmission_failed_channel_while_failing_others()
+    -> TestResult {
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
+        let mut manager = manager()?;
+
+        let key = task_key(0);
+        let sk0 = key.task_stream_key(0);
+        let sk1 = key.task_stream_key(1);
+        let mut ch0_reader = manager.fetch_stream(&mut ctx, &sk0)?;
+        manager.fail_stream_if_pending(&sk0, 1);
+        assert_creation_timeout(&mut ch0_reader).await?;
+
+        manager.register_task(key.clone(), 2);
+        manager.fail_task_if_pending(
+            &key,
+            CommonErrorCause::CommitStateUnknown("producer failed".into()),
+        );
+
+        // Channel 0 preserves its pre-admission creation timeout `LocalStreamState::Failed`.
+        let Err(ExecutionError::RemoteError(RemoteError { cause: ch0_cause })) =
+            manager.fetch_stream(&mut ctx, &sk0)
+        else {
+            return Err("channel 0 must still fail with pre-admission timeout".into());
+        };
+        assert!(matches!(
+            ch0_cause,
+            CommonErrorCause::Execution(ref message)
+                if message.contains("local stream is not created within the expected time")
+        ));
+
+        // Unseen channel 1 gets the producer's structured failure cause.
+        let Err(ExecutionError::RemoteError(RemoteError { cause: ch1_cause })) =
+            manager.fetch_stream(&mut ctx, &sk1)
+        else {
+            return Err("channel 1 must fail with producer cause".into());
+        };
+        assert!(matches!(
+            ch1_cause,
+            CommonErrorCause::CommitStateUnknown(ref message) if message == "producer failed"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_streams_purges_failed_tasks_on_stage_cleanup_and_all_tasks_on_job_cleanup()
+    -> TestResult {
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
+        let mut manager = manager()?;
+
+        let job1_stage0_pending = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        let job1_stage0_failed = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 1,
+            attempt: 0,
+        };
+        let job1_stage1_failed = TaskKey {
+            job_id: JobId::from(1),
+            stage: 1,
+            partition: 0,
+            attempt: 0,
+        };
+        let job2_stage0_failed = TaskKey {
+            job_id: JobId::from(2),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+
+        manager.register_task(job1_stage0_pending.clone(), 2);
+        for failed_key in [
+            &job1_stage0_failed,
+            &job1_stage1_failed,
+            &job2_stage0_failed,
+        ] {
+            manager.register_task(failed_key.clone(), 2);
+            manager.fail_task_if_pending(
+                failed_key,
+                CommonErrorCause::CommitStateUnknown("failed".into()),
+            );
+        }
+
+        // Stage cleanup for (job 1, stage 0) purges `Failed` in that stage while retaining
+        // `Pending` in that stage and `Failed` in other stages/jobs.
+        manager.remove_streams(JobId::from(1), Some(0));
+        assert!(manager.is_task_pending(&job1_stage0_pending));
+        assert!(!manager.tasks.contains_key(&job1_stage0_failed));
+        assert!(manager.tasks.contains_key(&job1_stage1_failed));
+        assert!(manager.tasks.contains_key(&job2_stage0_failed));
+        assert!(
+            manager
+                .fetch_stream(&mut ctx, &job1_stage1_failed.task_stream_key(1))
+                .is_err()
+        );
+        assert!(
+            manager
+                .fetch_stream(&mut ctx, &job2_stage0_failed.task_stream_key(1))
+                .is_err()
+        );
+
+        // Job cleanup for job 1 purges both `Pending` and `Failed` for job 1, leaving job 2.
+        manager.remove_streams(JobId::from(1), None);
+        assert!(!manager.tasks.contains_key(&job1_stage0_pending));
+        assert!(!manager.tasks.contains_key(&job1_stage1_failed));
+        assert!(manager.tasks.contains_key(&job2_stage0_failed));
         Ok(())
     }
 }

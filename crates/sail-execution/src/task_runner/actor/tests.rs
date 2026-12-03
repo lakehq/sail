@@ -12,7 +12,7 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use futures::StreamExt;
 use prost::Message;
 use sail_common::actor::{Actor, ActorContext, ActorHandle, ActorSystem};
-use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::error::{CommonErrorCause, RemoteError};
 use tokio::sync::oneshot;
 
 use crate::driver::{DriverClientSet, TaskStatus};
@@ -924,7 +924,7 @@ async fn pre_admission_timeout_on_channel_zero_suppresses_running_and_fails_chan
     assert!(direct.runner.deferred_running.contains(&key));
 
     // `CreateLocalStream` fails due to channel 0 already being `Failed`.
-    // `Running` must NOT be sent, `deferred_running` must be cleared, and `pending_tasks` must stay intact.
+    // `Running` must NOT be sent, `deferred_running` must be cleared, and the task must stay pending.
     let (tx, rx) = oneshot::channel();
     direct.runner.handle_create_local_stream(
         &mut direct.ctx,
@@ -1052,7 +1052,7 @@ async fn rejected_or_replayed_task_batches_do_not_mutate_pending_or_deferred_sta
             .is_task_pending(&replay_key)
     );
 
-    // Replaying the exact same batch returns Ok(()) without re-registering `pending_tasks`.
+    // Replaying the exact same batch returns Ok(()) without re-registering the task as pending.
     direct.admit(&replay_key, pipelined_definition(plan, 1))?;
     assert!(
         !direct
@@ -1087,7 +1087,7 @@ async fn job_local_stream_cleanup_and_close_job_clear_pending_and_deferred_runni
         assert!(direct.runner.deferred_running.contains(key));
     }
 
-    // Stage-level cleanup preserves both `pending_tasks` and `deferred_running`.
+    // Stage-level cleanup preserves both pending tasks and `deferred_running`.
     direct
         .runner
         .handle_clean_up_local_streams(JobId::from(1), Some(0));
@@ -1203,6 +1203,153 @@ fn waiter_turnover_race_with_real_timers_fires_only_rearmed_probe() -> Result<()
         );
 
         gate.release().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn early_preparation_failure_retains_cause_for_unfetched_channels_after_late_stop_task()
+-> Result<(), TestError> {
+    run_paused_single_blocking_thread(|| async {
+        // Part A: Full async `TaskRunnerActor` with a 2-channel task failing in preparation:
+        // channel 0 is fetched before failure, channel 1 is unseen until after a late `StopTask`.
+        let mut system = ActorSystem::new();
+        let runner = task_runner(&mut system, "early-prep-unfetched-channels-async")?;
+        let definition = pipelined_definition(empty_plan(), 2);
+        let context = task_context_with_shuffle();
+
+        let gate = BlockingGate::acquire().await?;
+        run_task_batch(
+            &runner,
+            JobId::from(1),
+            0,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            definition,
+            context,
+        )
+        .await??;
+
+        let mut p0_ch0 = fetch(&runner, keys(&[0], &[0])).await??;
+        let start = tokio::time::Instant::now();
+        gate.release().await?;
+
+        let Some(Err(p0_ch0_err)) = p0_ch0.next().await else {
+            return Err("fetched channel 0 must wake immediately on prep failure".into());
+        };
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let p0_ch0_msg = p0_ch0_err.to_string();
+        assert!(
+            !p0_ch0_msg.contains("local stream is not created within the expected time"),
+            "unexpected timeout error: {p0_ch0_msg}"
+        );
+
+        // Late `StopTask` for the failed task must not erase its retained failure cause.
+        runner
+            .send(TaskRunnerMessage::StopTask {
+                key: task_key(1, 0),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        yield_tasks().await;
+
+        let Err(ExecutionError::RemoteError(RemoteError { cause })) =
+            fetch(&runner, keys(&[0], &[1])).await?
+        else {
+            return Err("expected RemoteError for unseen channel 1".into());
+        };
+        let cause_msg = cause.to_string();
+        assert!(
+            !cause_msg.contains("local stream is not created within the expected time"),
+            "unexpected timeout error for unseen channel 1: {cause_msg}"
+        );
+
+        // Part B: Direct `TaskRunnerActor` checks verifying exact structured `RemoteError`
+        // via `handle_fetch_local_streams` after late `StopTask` for both partially-fetched
+        // (partition 0) and never-fetched (partition 1) 2-channel tasks.
+        let mut direct = DirectWorkerHarness::new("early-prep-unfetched-channels-direct")?;
+        let key0 = task_key(1, 0);
+        direct.admit(&key0, pipelined_definition(empty_plan(), 2))?;
+        let mut ch0 = direct
+            .runner
+            .extensions
+            .local_streams
+            .fetch_stream(&mut direct.ctx, &key0.task_stream_key(0))?;
+
+        direct.runner.handle_report_task_status(
+            &mut direct.ctx,
+            key0.clone(),
+            TaskStatus::Failed,
+            Some("prep failed".into()),
+            Some(CommonErrorCause::CommitStateUnknown("ambiguous".into())),
+            vec![],
+        );
+        let Some(Err(ch0_err)) = ch0.next().await else {
+            return Err("channel 0 must wake immediately on TaskStatus::Failed".into());
+        };
+        assert!(matches!(
+            CommonErrorCause::from(ch0_err),
+            CommonErrorCause::CommitStateUnknown(ref m) if m == "ambiguous"
+        ));
+
+        // Late `StopTask` and duplicate `Canceled` report must preserve the failed task's cause.
+        direct
+            .runner
+            .handle_stop_task(&mut direct.ctx, key0.clone());
+        direct.runner.handle_report_task_status(
+            &mut direct.ctx,
+            key0,
+            TaskStatus::Canceled,
+            Some("task canceled".into()),
+            None,
+            vec![],
+        );
+
+        let (tx, rx) = oneshot::channel();
+        direct
+            .runner
+            .handle_fetch_local_streams(&mut direct.ctx, keys(&[0], &[1]), tx);
+        let Err(ExecutionError::RemoteError(RemoteError { cause })) = rx.await? else {
+            return Err("FetchLocalStreams for unseen channel 1 must return RemoteError".into());
+        };
+        assert!(!cause.is_retryable());
+        assert!(matches!(
+            cause,
+            CommonErrorCause::CommitStateUnknown(ref m) if m == "ambiguous"
+        ));
+
+        // Partition 1: 2-channel task fails before any consumer fetches either channel.
+        let key1 = task_key(1, 1);
+        direct.admit(&key1, pipelined_definition(empty_plan(), 2))?;
+        direct.runner.handle_report_task_status(
+            &mut direct.ctx,
+            key1.clone(),
+            TaskStatus::Failed,
+            Some("fast prep failure".into()),
+            Some(CommonErrorCause::CommitStateUnknown("fast-fail".into())),
+            vec![],
+        );
+        direct.runner.handle_stop_task(&mut direct.ctx, key1);
+
+        for channel in [0, 1] {
+            let (tx, rx) = oneshot::channel();
+            direct
+                .runner
+                .handle_fetch_local_streams(&mut direct.ctx, keys(&[1], &[channel]), tx);
+            let Err(ExecutionError::RemoteError(RemoteError { cause })) = rx.await? else {
+                return Err(format!(
+                    "FetchLocalStreams for never-fetched channel {channel} must return RemoteError"
+                )
+                .into());
+            };
+            assert!(!cause.is_retryable());
+            assert!(matches!(
+                cause,
+                CommonErrorCause::CommitStateUnknown(ref m) if m == "fast-fail"
+            ));
+        }
         Ok(())
     })
 }
