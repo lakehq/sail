@@ -315,6 +315,7 @@ mod tests {
     }
 
     mod cluster_tests {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex, PoisonError};
         use std::time::Duration;
 
@@ -336,7 +337,6 @@ mod tests {
         use sail_common::config::{AppConfig, GRPC_MAX_MESSAGE_LENGTH_DEFAULT, SystemCatalogStore};
         use sail_common::runtime::RuntimeHandle;
         use sail_common::server::{CONNECTION_GRACE_PERIOD, ServerBuilder};
-        use sail_common::utils::retry::RetryStrategy;
         use sail_common_datafusion::error::CommonErrorCause;
         use sail_common_datafusion::session::job::JobRunner;
         use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
@@ -363,55 +363,16 @@ mod tests {
             TaskBatchContext, TaskRunnerActor, TaskRunnerComponents, TaskRunnerExtensions,
             TaskRunnerMessage, TaskRunnerPlacement,
         };
+        use crate::test_utils::{BlockingGate, TestError};
         use crate::worker::r#gen::worker_service_server::{WorkerService, WorkerServiceServer};
         use crate::worker::r#gen::{
-            CleanUpJobRequest, CleanUpJobResponse, RunTaskBatchRequest, RunTaskBatchResponse,
-            StopTaskRequest, StopTaskResponse, StopWorkerRequest, StopWorkerResponse,
+            CleanUpJobRequest, CleanUpJobResponse, JobSession, RunTaskBatchRequest,
+            RunTaskBatchResponse, StopTaskRequest, StopTaskResponse, StopWorkerRequest,
+            StopWorkerResponse,
         };
         use crate::worker::peer_tracker::{PeerTracker, PeerTrackerOptions};
         use crate::worker::{WorkerActor, WorkerLocation, WorkerOptions};
         use crate::worker_manager::{LocalWorkerManager, WorkerLaunchOptions, WorkerManager};
-
-        type TestError = Box<dyn std::error::Error>;
-
-        struct BlockingGate {
-            release: Option<std::sync::mpsc::Sender<()>>,
-            handle: Option<tokio::task::JoinHandle<()>>,
-        }
-
-        impl BlockingGate {
-            async fn acquire() -> Result<Self, TestError> {
-                let (started_tx, started_rx) = oneshot::channel();
-                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-                let handle = tokio::task::spawn_blocking(move || {
-                    let _ = started_tx.send(());
-                    let _ = release_rx.recv();
-                });
-                started_rx.await?;
-                Ok(Self {
-                    release: Some(release_tx),
-                    handle: Some(handle),
-                })
-            }
-
-            async fn release(mut self) -> Result<(), TestError> {
-                if let Some(tx) = self.release.take() {
-                    let _ = tx.send(());
-                }
-                if let Some(handle) = self.handle.take() {
-                    handle.await?;
-                }
-                Ok(())
-            }
-        }
-
-        impl Drop for BlockingGate {
-            fn drop(&mut self) {
-                if let Some(tx) = self.release.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
 
         #[derive(Default)]
         struct SingleDriverRegistry {
@@ -438,15 +399,55 @@ mod tests {
             }
         }
 
+        struct WorkerRegistrationTracker {
+            expected: usize,
+            registered: AtomicUsize,
+            ready: Notify,
+        }
+
+        impl WorkerRegistrationTracker {
+            fn new(expected: usize) -> Arc<Self> {
+                Arc::new(Self {
+                    expected,
+                    registered: AtomicUsize::new(0),
+                    ready: Notify::new(),
+                })
+            }
+
+            fn mark_registered(&self) {
+                if self.registered.fetch_add(1, Ordering::SeqCst) + 1 >= self.expected {
+                    self.ready.notify_waiters();
+                }
+            }
+
+            async fn wait_ready(&self) {
+                loop {
+                    let notified = self.ready.notified();
+                    if self.registered.load(Ordering::SeqCst) >= self.expected {
+                        return;
+                    }
+                    notified.await;
+                }
+            }
+        }
+
         fn int_schema() -> SchemaRef {
             Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]))
         }
 
-        fn int_batch(value: i32) -> Result<RecordBatch, TestError> {
-            Ok(RecordBatch::try_new(
-                int_schema(),
-                vec![Arc::new(Int32Array::from(vec![value]))],
-            )?)
+        fn memory_plan(partitions: &[Vec<i32>]) -> Result<Arc<dyn ExecutionPlan>, TestError> {
+            let schema = int_schema();
+            let batches = partitions
+                .iter()
+                .map(|values| {
+                    let batch = RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![Arc::new(Int32Array::from(values.clone()))],
+                    )?;
+                    Ok(vec![batch])
+                })
+                .collect::<Result<Vec<_>, TestError>>()?;
+            Ok(MemorySourceConfig::try_new_exec(&batches, schema, None)?)
         }
 
         fn cluster_session(config: &AppConfig) -> SessionContext {
@@ -460,15 +461,20 @@ mod tests {
             SessionContext::new_with_config(session_config)
         }
 
-        fn cluster_config(timeout_secs: u64, max_attempts: usize) -> Result<AppConfig, TestError> {
+        fn cluster_config(
+            timeout_secs: u64,
+            max_attempts: usize,
+            workers: usize,
+            slots: usize,
+        ) -> Result<AppConfig, TestError> {
             let mut config = AppConfig::load()?;
             config.cluster.driver_listen_host = "127.0.0.1".to_string();
             config.cluster.driver_listen_port = 0;
             config.cluster.driver_external_host = "127.0.0.1".to_string();
             config.cluster.driver_external_port = 0;
-            config.cluster.worker_initial_count = 1;
-            config.cluster.worker_max_count = 1;
-            config.cluster.worker_task_slots = 4;
+            config.cluster.worker_initial_count = workers;
+            config.cluster.worker_max_count = workers;
+            config.cluster.worker_task_slots = slots;
             config.cluster.task_stream_creation_timeout_secs = timeout_secs;
             config.cluster.task_max_attempts = max_attempts;
             config.catalog.system.store = SystemCatalogStore::Memory;
@@ -476,6 +482,19 @@ mod tests {
             config.telemetry.export_metrics = false;
             config.telemetry.export_logs = false;
             Ok(config)
+        }
+
+        fn run_cluster_test<F, Fut>(max_blocking_threads: usize, f: F) -> Result<(), TestError>
+        where
+            F: FnOnce() -> Fut,
+            Fut: Future<Output = Result<(), TestError>>,
+        {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(max_blocking_threads)
+                .enable_all()
+                .build()?;
+            runtime.block_on(async { tokio::time::timeout(Duration::from_secs(30), f()).await? })
         }
 
         async fn collect_i32_values(
@@ -490,8 +509,97 @@ mod tests {
             Ok(values)
         }
 
+        /// Builds an inert `ActorHandle<WorkerActor>` without polling `WorkerActor::start`,
+        /// so the test worker does not bind a second server or issue background RPCs.
+        fn inert_worker_handle(
+            options: WorkerOptions,
+        ) -> ExecutionResult<ActorHandle<WorkerActor>> {
+            let idle = tokio::runtime::Builder::new_current_thread().build()?;
+            let handle = {
+                let _guard = idle.enter();
+                let mut system = ActorSystem::new();
+                system.spawn::<WorkerActor>(options)
+            };
+            idle.shutdown_background();
+            Ok(handle)
+        }
+
+        struct DecodedTaskBatch {
+            job_id: JobId,
+            stage: usize,
+            tasks: Vec<TaskAttempt>,
+            definition: TaskDefinition,
+            session: Arc<JobSession>,
+            peers: Vec<WorkerLocation>,
+        }
+
+        fn decode_task_batch(request: RunTaskBatchRequest) -> Result<DecodedTaskBatch, Status> {
+            let RunTaskBatchRequest {
+                job_id,
+                stage,
+                tasks,
+                definition,
+                peers,
+                session,
+            } = request;
+            let job_id = JobId::from(job_id);
+            let session =
+                Arc::new(session.ok_or_else(|| Status::invalid_argument("missing job session"))?);
+            let peers = peers
+                .into_iter()
+                .map(|x| x.try_into())
+                .collect::<ExecutionResult<Vec<WorkerLocation>>>()?;
+            let definition = crate::task::r#gen::TaskDefinition::decode(definition.as_slice())
+                .map_err(|e| Status::invalid_argument(format!("invalid task definition: {e}")))?;
+            let definition = TaskDefinition::try_from(definition)?;
+            let stage =
+                usize::try_from(stage).map_err(|_| Status::invalid_argument("stage overflow"))?;
+            let tasks = tasks
+                .into_iter()
+                .map(|task| {
+                    Ok(TaskAttempt {
+                        partition: usize::try_from(task.partition)
+                            .map_err(|_| Status::invalid_argument("partition overflow"))?,
+                        attempt: usize::try_from(task.attempt)
+                            .map_err(|_| Status::invalid_argument("attempt overflow"))?,
+                    })
+                })
+                .collect::<Result<Vec<_>, Status>>()?;
+            Ok(DecodedTaskBatch {
+                job_id,
+                stage,
+                tasks,
+                definition,
+                session,
+                peers,
+            })
+        }
+
+        async fn admit_task_batch(
+            task_runner: &ActorHandle<TaskRunnerActor>,
+            batch: DecodedTaskBatch,
+        ) -> Result<(), Status> {
+            let (result, rx) = oneshot::channel();
+            task_runner
+                .send(TaskRunnerMessage::RunTaskBatch {
+                    job_id: batch.job_id,
+                    stage: batch.stage,
+                    tasks: batch.tasks,
+                    definition: Arc::new(batch.definition),
+                    context: TaskBatchContext::Worker(batch.session),
+                    peers: batch.peers,
+                    result,
+                })
+                .await
+                .map_err(ExecutionError::from)?;
+            rx.await
+                .map_err(|_| Status::unavailable("task runner stopped before admission"))??;
+            Ok(())
+        }
+
         struct LocalTaskStreamFetcher {
             task_runner: ActorHandle<TaskRunnerActor>,
+            mode: Arc<FaultMode>,
         }
 
         #[tonic::async_trait]
@@ -501,29 +609,70 @@ mod tests {
                 keys: TaskStreamKeySet,
                 sender: oneshot::Sender<ExecutionResult<TaskStreamSource>>,
             ) -> ExecutionResult<()> {
+                let (inner_tx, inner_rx) = oneshot::channel();
                 self.task_runner
                     .send(TaskRunnerMessage::FetchLocalStreams {
-                        keys,
-                        result: sender,
+                        keys: keys.clone(),
+                        result: inner_tx,
                     })
                     .await
-                    .map_err(ExecutionError::from)
+                    .map_err(ExecutionError::from)?;
+                let result = inner_rx.await?;
+                let ok = result.is_ok();
+                let _ = sender.send(result);
+                if ok {
+                    match self.mode.as_ref() {
+                        FaultMode::SlowProducerAfterConsumerFetch {
+                            target_job_id,
+                            stage0_fetched,
+                            stage0_flight_fetched,
+                            ..
+                        } if keys.job_id == *target_job_id && keys.stage == 0 => {
+                            stage0_flight_fetched.store(true, Ordering::SeqCst);
+                            stage0_fetched.notify_one();
+                        }
+                        FaultMode::CancelPendingUpstreamOnSiblingFailure {
+                            target_job_id,
+                            stage0_p0_fetched,
+                            stage1_p0_fetched,
+                            ..
+                        } if keys.job_id == *target_job_id => {
+                            if keys.stage == 0 && keys.tasks.iter().any(|&(p, _)| p == 0) {
+                                stage0_p0_fetched.notify_one();
+                            } else if keys.stage == 1 && keys.tasks.iter().any(|&(p, _)| p == 0) {
+                                stage1_p0_fetched.notify_one();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
             }
         }
 
         enum FaultMode {
+            /// Stage 1 runs first and sends a real inter-stage Flight `DoGet` for Stage 0;
+            /// once Stage 0's pending local stream is registered, Stage 0 is admitted under
+            /// `BlockingGate` and held past `task_stream_creation_timeout` before releasing.
+            SlowProducerAfterConsumerFetch {
+                target_job_id: JobId,
+                stage0_fetched: Arc<Notify>,
+                stage0_flight_fetched: Arc<AtomicBool>,
+                hold_duration: Duration,
+            },
             /// For `target_job_id`: attempt 0 fails in `TaskPreparation` before `CreateLocalStream`,
             /// and attempt 1 sleeps past `task_stream_creation_timeout` before running cleanly.
             FinalStageRetryAfterPrepFailure {
                 target_job_id: JobId,
                 attempt_1_delay: Duration,
             },
-            /// Scenario Z-cancel for `target_job_id`:
-            /// Stage 1 p0 creates its output stream and waits on Stage 0 p0's pending local stream,
+            /// Stage 1 p0 runs on its own worker, subscribes `JobOutputStream` via Flight `DoGet`,
+            /// and fetches Stage 0 p0 via inter-stage Flight `DoGet`. Once both fetches are live,
             /// Stage 0 p0 is admitted under `BlockingGate`, and Stage 1 p1 fails with a real error.
-            ScenarioZCancel {
+            CancelPendingUpstreamOnSiblingFailure {
                 target_job_id: JobId,
-                allow_stage0: Arc<Notify>,
+                stage0_p0_fetched: Arc<Notify>,
+                stage1_p0_fetched: Arc<Notify>,
                 stage0_admitted: Arc<Notify>,
                 gate: Arc<Mutex<Option<BlockingGate>>>,
                 error_message: String,
@@ -536,215 +685,109 @@ mod tests {
             mode: Arc<FaultMode>,
         }
 
-        impl FaultInjectingWorkerService {
-            async fn admit(
-                task_runner: &ActorHandle<TaskRunnerActor>,
-                job_id: JobId,
-                stage: usize,
-                tasks: Vec<TaskAttempt>,
-                definition: Arc<TaskDefinition>,
-                session: Arc<crate::worker::r#gen::JobSession>,
-                peers: Vec<WorkerLocation>,
-            ) -> Result<(), Status> {
-                let (result, rx) = oneshot::channel();
-                task_runner
-                    .send(TaskRunnerMessage::RunTaskBatch {
-                        job_id,
-                        stage,
-                        tasks,
-                        definition,
-                        context: TaskBatchContext::Worker(session),
-                        peers,
-                        result,
-                    })
-                    .await
-                    .map_err(ExecutionError::from)?;
-                rx.await
-                    .map_err(|_| Status::unavailable("task runner stopped before admission"))??;
-                Ok(())
-            }
-        }
-
         #[tonic::async_trait]
         impl WorkerService for FaultInjectingWorkerService {
             async fn run_task_batch(
                 &self,
                 request: Request<RunTaskBatchRequest>,
             ) -> Result<Response<RunTaskBatchResponse>, Status> {
-                let RunTaskBatchRequest {
-                    job_id,
-                    stage,
-                    tasks,
-                    definition,
-                    peers,
-                    session,
-                } = request.into_inner();
-                let job_id = JobId::from(job_id);
-                let session = Arc::new(
-                    session.ok_or_else(|| Status::invalid_argument("missing job session"))?,
-                );
-                let peers = peers
-                    .into_iter()
-                    .map(|x| x.try_into())
-                    .collect::<ExecutionResult<Vec<WorkerLocation>>>()?;
-                let definition = crate::task::r#gen::TaskDefinition::decode(definition.as_slice())
-                    .map_err(|e| {
-                        Status::invalid_argument(format!("invalid task definition: {e}"))
-                    })?;
-                let mut definition = TaskDefinition::try_from(definition)?;
-                let stage = usize::try_from(stage)
-                    .map_err(|_| Status::invalid_argument("stage overflow"))?;
-                let tasks = tasks
-                    .into_iter()
-                    .map(|task| {
-                        Ok(TaskAttempt {
-                            partition: usize::try_from(task.partition)
-                                .map_err(|_| Status::invalid_argument("partition overflow"))?,
-                            attempt: usize::try_from(task.attempt)
-                                .map_err(|_| Status::invalid_argument("attempt overflow"))?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, Status>>()?;
-
+                let mut batch = decode_task_batch(request.into_inner())?;
                 match self.mode.as_ref() {
+                    FaultMode::SlowProducerAfterConsumerFetch {
+                        target_job_id,
+                        stage0_fetched,
+                        hold_duration,
+                        ..
+                    } if batch.job_id == *target_job_id && batch.stage == 0 => {
+                        let stage0_fetched = Arc::clone(stage0_fetched);
+                        let hold_duration = *hold_duration;
+                        let task_runner = self.task_runner.clone();
+                        tokio::spawn(async move {
+                            stage0_fetched.notified().await;
+                            let Ok(gate) = BlockingGate::acquire().await else {
+                                return;
+                            };
+                            if admit_task_batch(&task_runner, batch).await.is_ok() {
+                                tokio::time::sleep(hold_duration).await;
+                            }
+                            let _ = gate.release().await;
+                        });
+                    }
                     FaultMode::FinalStageRetryAfterPrepFailure {
                         target_job_id,
                         attempt_1_delay,
-                    } if job_id == *target_job_id => {
-                        let attempt = tasks.first().map(|t| t.attempt).unwrap_or(0);
+                    } if batch.job_id == *target_job_id => {
+                        let attempt = batch.tasks.first().map(|t| t.attempt).unwrap_or(0);
                         if attempt == 0 {
-                            definition.plan =
+                            batch.definition.plan =
                                 Arc::from(PhysicalPlanNode::default().encode_to_vec());
-                            Self::admit(
-                                &self.task_runner,
-                                job_id,
-                                stage,
-                                tasks,
-                                Arc::new(definition),
-                                session,
-                                peers,
-                            )
-                            .await?;
+                            admit_task_batch(&self.task_runner, batch).await?;
                         } else {
                             let delay = *attempt_1_delay;
                             let task_runner = self.task_runner.clone();
-                            let definition = Arc::new(definition);
                             tokio::spawn(async move {
                                 tokio::time::sleep(delay).await;
-                                let _ = Self::admit(
-                                    &task_runner,
-                                    job_id,
-                                    stage,
-                                    tasks,
-                                    definition,
-                                    session,
-                                    peers,
-                                )
-                                .await;
+                                let _ = admit_task_batch(&task_runner, batch).await;
                             });
                         }
-                        Ok(Response::new(RunTaskBatchResponse {}))
                     }
-                    FaultMode::ScenarioZCancel {
+                    FaultMode::CancelPendingUpstreamOnSiblingFailure {
                         target_job_id,
-                        allow_stage0,
+                        stage0_p0_fetched,
+                        stage1_p0_fetched,
                         stage0_admitted,
                         gate,
                         error_message,
-                    } if job_id == *target_job_id => {
-                        let definition = Arc::new(definition);
-                        if stage == 0 {
-                            let allow_stage0 = Arc::clone(allow_stage0);
+                    } if batch.job_id == *target_job_id => {
+                        if batch.stage == 0 {
+                            let stage0_p0_fetched = Arc::clone(stage0_p0_fetched);
+                            let stage1_p0_fetched = Arc::clone(stage1_p0_fetched);
                             let stage0_admitted = Arc::clone(stage0_admitted);
+                            let gate = Arc::clone(gate);
                             let task_runner = self.task_runner.clone();
                             tokio::spawn(async move {
-                                allow_stage0.notified().await;
-                                if Self::admit(
-                                    &task_runner,
-                                    job_id,
-                                    stage,
-                                    tasks,
-                                    definition,
-                                    session,
-                                    peers,
-                                )
-                                .await
-                                .is_ok()
+                                // Wait deterministically until JobOutputStream has subscribed to
+                                // Stage 1 p0 AND Stage 1 p0 has fetched Stage 0 p0 over Flight.
+                                stage1_p0_fetched.notified().await;
+                                stage0_p0_fetched.notified().await;
+                                let Ok(acquired) = BlockingGate::acquire().await else {
+                                    return;
+                                };
                                 {
+                                    let mut slot =
+                                        gate.lock().unwrap_or_else(PoisonError::into_inner);
+                                    *slot = Some(acquired);
+                                }
+                                if admit_task_batch(&task_runner, batch).await.is_ok() {
                                     stage0_admitted.notify_one();
                                 }
                             });
-                        } else {
-                            for task in tasks {
-                                if task.partition == 0 {
-                                    let task_peers = peers
-                                        .iter()
-                                        .map(|peer| WorkerLocation {
-                                            worker_id: peer.worker_id,
-                                            host: peer.host.clone(),
-                                            port: peer.port,
-                                        })
-                                        .collect();
-                                    Self::admit(
-                                        &self.task_runner,
-                                        job_id,
-                                        stage,
-                                        vec![task],
-                                        Arc::clone(&definition),
-                                        Arc::clone(&session),
-                                        task_peers,
-                                    )
-                                    .await?;
-                                    let allow_stage0 = Arc::clone(allow_stage0);
-                                    let gate = Arc::clone(gate);
-                                    tokio::spawn(async move {
-                                        // Allow Stage 1 p0 to prepare, create its local stream,
-                                        // subscribe JobOutputStream, and wait on Stage 0 p0.
-                                        tokio::time::sleep(Duration::from_millis(200)).await;
-                                        if let Ok(acquired) = BlockingGate::acquire().await {
-                                            let mut slot =
-                                                gate.lock().unwrap_or_else(PoisonError::into_inner);
-                                            *slot = Some(acquired);
-                                            allow_stage0.notify_one();
-                                        }
-                                    });
-                                } else {
-                                    let stage0_admitted = Arc::clone(stage0_admitted);
-                                    let task_runner = self.task_runner.clone();
-                                    let error_message = error_message.clone();
-                                    tokio::spawn(async move {
-                                        stage0_admitted.notified().await;
-                                        let _ = task_runner
-                                            .send(TaskRunnerMessage::ReportTaskStatus {
-                                                key: task.task_key(job_id, stage),
-                                                status: TaskStatus::Failed,
-                                                message: Some(error_message.clone()),
-                                                cause: Some(CommonErrorCause::Execution(
-                                                    error_message,
-                                                )),
-                                                commit_messages: vec![],
-                                            })
-                                            .await;
-                                    });
-                                }
-                            }
+                        } else if batch.tasks.first().is_some_and(|t| t.partition == 0) {
+                            admit_task_batch(&self.task_runner, batch).await?;
+                        } else if let Some(task) = batch.tasks.first().copied() {
+                            let stage0_admitted = Arc::clone(stage0_admitted);
+                            let task_runner = self.task_runner.clone();
+                            let error_message = error_message.clone();
+                            let key = task.task_key(batch.job_id, batch.stage);
+                            tokio::spawn(async move {
+                                stage0_admitted.notified().await;
+                                let _ = task_runner
+                                    .send(TaskRunnerMessage::ReportTaskStatus {
+                                        key,
+                                        status: TaskStatus::Failed,
+                                        message: Some(error_message.clone()),
+                                        cause: Some(CommonErrorCause::Execution(error_message)),
+                                        commit_messages: vec![],
+                                    })
+                                    .await;
+                            });
                         }
-                        Ok(Response::new(RunTaskBatchResponse {}))
                     }
                     _ => {
-                        Self::admit(
-                            &self.task_runner,
-                            job_id,
-                            stage,
-                            tasks,
-                            Arc::new(definition),
-                            session,
-                            peers,
-                        )
-                        .await?;
-                        Ok(Response::new(RunTaskBatchResponse {}))
+                        admit_task_batch(&self.task_runner, batch).await?;
                     }
                 }
+                Ok(Response::new(RunTaskBatchResponse {}))
             }
 
             async fn stop_task(
@@ -812,6 +855,7 @@ mod tests {
             runtime: RuntimeHandle,
             session: SessionContext,
             mode: Arc<FaultMode>,
+            tracker: Arc<WorkerRegistrationTracker>,
         }
 
         #[tonic::async_trait]
@@ -822,27 +866,8 @@ mod tests {
                 id: WorkerId,
                 options: WorkerLaunchOptions,
             ) -> BoxFuture<'static, ExecutionResult<()>> {
-                let worker_options = WorkerOptions::local(
-                    id,
-                    options.clone(),
-                    self.runtime.clone(),
-                    self.session.clone(),
-                );
-                let placeholder_options = WorkerOptions::local(
-                    id,
-                    WorkerLaunchOptions {
-                        driver_id: DriverId::from(999),
-                        driver_external_port: 1,
-                        rpc_retry_strategy: RetryStrategy::Fixed {
-                            max_count: 0,
-                            delay: Duration::from_millis(1),
-                        },
-                        ..options
-                    },
-                    self.runtime.clone(),
-                    self.session.clone(),
-                );
-                let placeholder_worker = system.spawn::<WorkerActor>(placeholder_options);
+                let worker_options =
+                    WorkerOptions::local(id, options, self.runtime.clone(), self.session.clone());
                 let driver = DriverClientSet::new(
                     worker_options.driver_id,
                     ClientOptions {
@@ -860,10 +885,19 @@ mod tests {
                             .flight_initial_connection_window_size(),
                     },
                 );
+                let session_id = worker_options.session_id.clone();
+                let local_streams = LocalStreamManager::new((&worker_options).into());
+                let peers = Box::new(PeerTracker::new(PeerTrackerOptions::from(&worker_options)));
+                let retry_strategy = worker_options.rpc_retry_strategy.clone();
+                let compression = worker_options.shuffle_backend.flight_compression();
+                let worker = match inert_worker_handle(worker_options) {
+                    Ok(handle) => handle,
+                    Err(error) => return Box::pin(async move { Err(error) }),
+                };
                 let task_runner = system.spawn::<TaskRunnerActor>(TaskRunnerComponents {
-                    session_id: worker_options.session_id.clone(),
+                    session_id,
                     extensions: TaskRunnerExtensions {
-                        local_streams: LocalStreamManager::new((&worker_options).into()),
+                        local_streams,
                         storage_streams: None,
                         celeborn_streams: None,
                     },
@@ -871,16 +905,14 @@ mod tests {
                         worker_id: id,
                         sequence: 42,
                         driver: driver.clone(),
-                        worker: placeholder_worker,
-                        peers: Box::new(PeerTracker::new(PeerTrackerOptions::from(
-                            &worker_options,
-                        ))),
-                        retry_strategy: worker_options.rpc_retry_strategy.clone(),
+                        worker,
+                        peers,
+                        retry_strategy,
                         context: self.session.task_ctx(),
                     },
                 });
-                let compression = worker_options.shuffle_backend.flight_compression();
                 let mode = Arc::clone(&self.mode);
+                let tracker = Arc::clone(&self.tracker);
                 Box::pin(async move {
                     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
                     let port = listener.local_addr()?.port();
@@ -888,7 +920,7 @@ mod tests {
                     let worker_service = WorkerServiceServer::new(FaultInjectingWorkerService {
                         task_runner: task_runner.clone(),
                         shutdown: Mutex::new(Some(shutdown_tx)),
-                        mode,
+                        mode: Arc::clone(&mode),
                     })
                     .max_decoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)
                     .accept_compressed(CompressionEncoding::Gzip)
@@ -897,7 +929,7 @@ mod tests {
                     .send_compressed(CompressionEncoding::Zstd);
                     let flight_service =
                         FlightServiceServer::new(TaskStreamFlightServer::<TaskStreamKeySet>::new(
-                            Box::new(LocalTaskStreamFetcher { task_runner }),
+                            Box::new(LocalTaskStreamFetcher { task_runner, mode }),
                             compression,
                         ))
                         .max_decoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)
@@ -924,6 +956,7 @@ mod tests {
                         .core
                         .register_worker(id, "127.0.0.1".to_string(), port)
                         .await?;
+                    tracker.mark_registered();
                     Ok(())
                 })
             }
@@ -967,201 +1000,190 @@ mod tests {
         #[test]
         fn cluster_pipelined_shuffle_survives_slow_producer_startup_past_creation_timeout()
         -> Result<(), TestError> {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .max_blocking_threads(1)
-                .enable_all()
-                .build()?;
+            run_cluster_test(1, || async {
+                let config = cluster_config(1, 1, 1, 4)?;
+                let handle = tokio::runtime::Handle::current();
+                let rt_handle = RuntimeHandle::new(handle.clone(), handle);
+                let worker_manager =
+                    Box::new(LocalWorkerManager::new(rt_handle, cluster_session(&config)));
+                let (_system, mut gateway, runner, session) =
+                    start_cluster(&config, "e2e-slow-producer", worker_manager).await?;
 
-            runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    let config = cluster_config(1, 1)?;
-                    let handle = tokio::runtime::Handle::current();
-                    let rt_handle = RuntimeHandle::new(handle.clone(), handle);
-                    let worker_manager =
-                        Box::new(LocalWorkerManager::new(rt_handle, cluster_session(&config)));
-                    let (_system, mut gateway, runner, session) =
-                        start_cluster(&config, "e2e-slow-producer", worker_manager).await?;
+                // Warmup query ensures the worker is registered before the timed test.
+                assert_eq!(
+                    collect_i32_values(runner.execute(&session, memory_plan(&[vec![1]])?).await?)
+                        .await?,
+                    vec![1]
+                );
 
-                    // Warmup query ensures the worker is registered before the timed test.
-                    let warmup = MemorySourceConfig::try_new_exec(
-                        &[vec![int_batch(1)?]],
-                        int_schema(),
-                        None,
-                    )?;
-                    assert_eq!(
-                        collect_i32_values(runner.execute(&session, warmup).await?).await?,
-                        vec![1]
-                    );
+                // Multi-stage pipelined hash shuffle delayed past `task_stream_creation_timeout` (1s).
+                let schema = int_schema();
+                let input = memory_plan(&[vec![10], vec![20]])?;
+                let plan: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+                    input,
+                    Partitioning::Hash(vec![col("x", &schema)?], 2),
+                )?);
 
-                    // Multi-stage pipelined hash shuffle delayed past `task_stream_creation_timeout` (1s).
-                    let schema = int_schema();
-                    let input = MemorySourceConfig::try_new_exec(
-                        &[vec![int_batch(10)?], vec![int_batch(20)?]],
-                        Arc::clone(&schema),
-                        None,
-                    )?;
-                    let plan: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
-                        input,
-                        Partitioning::Hash(vec![col("x", &schema)?], 2),
-                    )?);
+                let gate = BlockingGate::acquire().await?;
+                let stream = runner.execute(&session, plan).await?;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                gate.release().await?;
 
-                    let gate = BlockingGate::acquire().await?;
-                    let stream = runner.execute(&session, plan).await?;
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
-                    gate.release().await?;
+                assert_eq!(collect_i32_values(stream).await?, vec![10, 20]);
 
-                    let values = collect_i32_values(stream).await?;
-                    assert_eq!(values, vec![10, 20]);
+                runner.stop().await;
+                gateway.stop().await;
+                Ok(())
+            })
+        }
 
-                    runner.stop().await;
-                    gateway.stop().await;
-                    Ok::<_, TestError>(())
-                })
-                .await?
+        #[test]
+        fn cluster_inter_stage_pipelined_fetch_survives_slow_producer_startup_past_creation_timeout()
+        -> Result<(), TestError> {
+            run_cluster_test(1, || async {
+                let config = cluster_config(1, 1, 2, 1)?;
+                let handle = tokio::runtime::Handle::current();
+                let rt_handle = RuntimeHandle::new(handle.clone(), handle);
+                let tracker = WorkerRegistrationTracker::new(2);
+                let stage0_flight_fetched = Arc::new(AtomicBool::new(false));
+                let mode = Arc::new(FaultMode::SlowProducerAfterConsumerFetch {
+                    target_job_id: JobId::from(1),
+                    stage0_fetched: Arc::new(Notify::new()),
+                    stage0_flight_fetched: Arc::clone(&stage0_flight_fetched),
+                    hold_duration: Duration::from_millis(1500),
+                });
+                let worker_manager = Box::new(FaultInjectingWorkerManager {
+                    runtime: rt_handle,
+                    session: cluster_session(&config),
+                    mode,
+                    tracker: Arc::clone(&tracker),
+                });
+                let (_system, mut gateway, runner, session) =
+                    start_cluster(&config, "e2e-inter-stage-flight", worker_manager).await?;
+                tracker.wait_ready().await;
+
+                // `StageGroup` assigns `max(stage0_partitions, stage1_partitions)` slot-sharing
+                // buckets, placing Stage 0 p0 in bucket 0 and Stage 1 p0 in bucket 1. With two
+                // single-slot workers, Stage 1 p0 runs on a distinct worker from Stage 0 p0 and
+                // fetches Stage 0 channel 0 over a real inter-stage Flight `DoGet` while Stage 0
+                // is held in `TaskPreparation` past the 1s `task_stream_creation_timeout`.
+                let schema = int_schema();
+                let plan: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+                    memory_plan(&[vec![10, 20]])?,
+                    Partitioning::Hash(vec![col("x", &schema)?], 2),
+                )?);
+                let values = collect_i32_values(runner.execute(&session, plan).await?).await?;
+                assert_eq!(values, vec![10, 20]);
+                assert!(
+                    stage0_flight_fetched.load(Ordering::SeqCst),
+                    "expected Stage 1 to fetch Stage 0 over inter-stage Flight DoGet"
+                );
+
+                runner.stop().await;
+                gateway.stop().await;
+                Ok(())
             })
         }
 
         #[test]
         fn cluster_final_stage_retry_after_preparation_failure_survives_creation_timeout()
         -> Result<(), TestError> {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .max_blocking_threads(2)
-                .enable_all()
-                .build()?;
+            run_cluster_test(2, || async {
+                let config = cluster_config(1, 2, 1, 4)?;
+                let handle = tokio::runtime::Handle::current();
+                let rt_handle = RuntimeHandle::new(handle.clone(), handle);
+                let tracker = WorkerRegistrationTracker::new(1);
+                let mode = Arc::new(FaultMode::FinalStageRetryAfterPrepFailure {
+                    target_job_id: JobId::from(1),
+                    attempt_1_delay: Duration::from_millis(1500),
+                });
+                let worker_manager = Box::new(FaultInjectingWorkerManager {
+                    runtime: rt_handle,
+                    session: cluster_session(&config),
+                    mode,
+                    tracker: Arc::clone(&tracker),
+                });
+                let (_system, mut gateway, runner, session) =
+                    start_cluster(&config, "e2e-final-stage-retry", worker_manager).await?;
+                tracker.wait_ready().await;
 
-            runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    let config = cluster_config(1, 2)?;
-                    let handle = tokio::runtime::Handle::current();
-                    let rt_handle = RuntimeHandle::new(handle.clone(), handle);
-                    let mode = Arc::new(FaultMode::FinalStageRetryAfterPrepFailure {
-                        target_job_id: JobId::from(2),
-                        attempt_1_delay: Duration::from_millis(1500),
-                    });
-                    let worker_manager = Box::new(FaultInjectingWorkerManager {
-                        runtime: rt_handle,
-                        session: cluster_session(&config),
-                        mode,
-                    });
-                    let (_system, mut gateway, runner, session) =
-                        start_cluster(&config, "e2e-final-stage-retry", worker_manager).await?;
+                // Final-stage attempt 0 fails in `TaskPreparation` before `CreateLocalStream`,
+                // and attempt 1 starts after 1.5s (> 1s `task_stream_creation_timeout`).
+                // Deferred `Running` prevents premature `JobOutputStream` subscription on attempt 0.
+                let values =
+                    collect_i32_values(runner.execute(&session, memory_plan(&[vec![42]])?).await?)
+                        .await?;
+                assert_eq!(values, vec![42]);
 
-                    // Job 1 warmup ensures worker registration.
-                    let warmup = MemorySourceConfig::try_new_exec(
-                        &[vec![int_batch(1)?]],
-                        int_schema(),
-                        None,
-                    )?;
-                    assert_eq!(
-                        collect_i32_values(runner.execute(&session, warmup).await?).await?,
-                        vec![1]
-                    );
-
-                    // Job 2: final-stage attempt 0 fails in `TaskPreparation` before `CreateLocalStream`,
-                    // and attempt 1 starts after 1.5s (> 1s `task_stream_creation_timeout`).
-                    // Deferred `Running` prevents premature `JobOutputStream` subscription on attempt 0.
-                    let plan = MemorySourceConfig::try_new_exec(
-                        &[vec![int_batch(42)?]],
-                        int_schema(),
-                        None,
-                    )?;
-                    let values = collect_i32_values(runner.execute(&session, plan).await?).await?;
-                    assert_eq!(values, vec![42]);
-
-                    runner.stop().await;
-                    gateway.stop().await;
-                    Ok::<_, TestError>(())
-                })
-                .await?
+                runner.stop().await;
+                gateway.stop().await;
+                Ok(())
             })
         }
 
         #[test]
-        fn cluster_scenario_z_cancel_preserves_real_error_from_sibling_stage_task()
+        fn cluster_cancel_during_preparation_preserves_real_error_from_sibling_stage_task()
         -> Result<(), TestError> {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .max_blocking_threads(1)
-                .enable_all()
-                .build()?;
+            run_cluster_test(1, || async {
+                let config = cluster_config(5, 1, 3, 1)?;
+                let handle = tokio::runtime::Handle::current();
+                let rt_handle = RuntimeHandle::new(handle.clone(), handle);
+                let tracker = WorkerRegistrationTracker::new(3);
+                let gate = Arc::new(Mutex::new(None));
+                let mode = Arc::new(FaultMode::CancelPendingUpstreamOnSiblingFailure {
+                    target_job_id: JobId::from(1),
+                    stage0_p0_fetched: Arc::new(Notify::new()),
+                    stage1_p0_fetched: Arc::new(Notify::new()),
+                    stage0_admitted: Arc::new(Notify::new()),
+                    gate: Arc::clone(&gate),
+                    error_message: "stage 1 partition 1 real failure".to_string(),
+                });
+                let worker_manager = Box::new(FaultInjectingWorkerManager {
+                    runtime: rt_handle,
+                    session: cluster_session(&config),
+                    mode,
+                    tracker: Arc::clone(&tracker),
+                });
+                let (_system, mut gateway, runner, session) =
+                    start_cluster(&config, "e2e-cancel-preserves-error", worker_manager).await?;
+                tracker.wait_ready().await;
 
-            runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    let config = cluster_config(5, 1)?;
-                    let handle = tokio::runtime::Handle::current();
-                    let rt_handle = RuntimeHandle::new(handle.clone(), handle);
-                    let gate = Arc::new(Mutex::new(None));
-                    let mode = Arc::new(FaultMode::ScenarioZCancel {
-                        target_job_id: JobId::from(2),
-                        allow_stage0: Arc::new(Notify::new()),
-                        stage0_admitted: Arc::new(Notify::new()),
-                        gate: Arc::clone(&gate),
-                        error_message: "stage 1 partition 1 real failure".to_string(),
-                    });
-                    let worker_manager = Box::new(FaultInjectingWorkerManager {
-                        runtime: rt_handle,
-                        session: cluster_session(&config),
-                        mode,
-                    });
-                    let (_system, mut gateway, runner, session) =
-                        start_cluster(&config, "e2e-scenario-z-cancel", worker_manager).await?;
-
-                    // Job 1 warmup ensures worker registration.
-                    let warmup = MemorySourceConfig::try_new_exec(
-                        &[vec![int_batch(1)?]],
-                        int_schema(),
-                        None,
-                    )?;
-                    assert_eq!(
-                        collect_i32_values(runner.execute(&session, warmup).await?).await?,
-                        vec![1]
-                    );
-
-                    // Job 2: Stage 0 (1 partition) -> Stage 1 (2 partitions, RoundRobinBatch).
-                    // Stage 1 p0 subscribes to Stage 0 p0 while Stage 0 p0 is blocked in preparation;
-                    // Stage 1 p1 fails with a real error, triggering StopTask on Stage 0 p0.
-                    let input = MemorySourceConfig::try_new_exec(
-                        &[vec![int_batch(10)?]],
-                        int_schema(),
-                        None,
-                    )?;
-                    let plan: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
-                        input,
-                        Partitioning::RoundRobinBatch(2),
-                    )?);
-                    let mut stream = runner.execute(&session, plan).await?;
-                    let mut observed_error = None;
-                    while let Some(item) = stream.next().await {
-                        if let Err(error) = item {
-                            observed_error = Some(error.to_string());
-                            break;
-                        }
+                // Three workers with one slot each place Stage 0 p0, Stage 1 p0, and Stage 1 p1 on
+                // distinct workers. Stage 1 p0 subscribes to Stage 0 p0 over Flight while Stage 0 p0
+                // is held in preparation; Stage 1 p1 fails with a real error, triggering StopTask.
+                let plan: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+                    memory_plan(&[vec![10]])?,
+                    Partitioning::RoundRobinBatch(2),
+                )?);
+                let mut stream = runner.execute(&session, plan).await?;
+                let mut observed_error = None;
+                while let Some(item) = stream.next().await {
+                    if let Err(error) = item {
+                        observed_error = Some(error.to_string());
+                        break;
                     }
+                }
 
-                    // Always release the blocking gate before shutting down.
-                    let held = gate.lock().unwrap_or_else(PoisonError::into_inner).take();
-                    if let Some(held) = held {
-                        held.release().await?;
-                    }
+                // Always release the blocking gate before shutting down.
+                let held = gate.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(held) = held {
+                    held.release().await?;
+                }
 
-                    let error =
-                        observed_error.ok_or("expected job failure from stage 1 partition 1")?;
-                    assert!(
-                        error.contains("stage 1 partition 1 real failure"),
-                        "expected real stage 1 p1 error, got: {error}"
-                    );
-                    assert!(
-                        !error.contains("task canceled"),
-                        "real error was masked by task canceled: {error}"
-                    );
+                let error =
+                    observed_error.ok_or("expected job failure from stage 1 partition 1")?;
+                assert!(
+                    error.contains("stage 1 partition 1 real failure"),
+                    "expected real stage 1 p1 error, got: {error}"
+                );
+                assert!(
+                    !error.contains("task canceled"),
+                    "real error was masked by task canceled: {error}"
+                );
 
-                    runner.stop().await;
-                    gateway.stop().await;
-                    Ok::<_, TestError>(())
-                })
-                .await?
+                runner.stop().await;
+                gateway.stop().await;
+                Ok(())
             })
         }
     }

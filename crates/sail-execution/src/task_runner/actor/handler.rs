@@ -192,7 +192,10 @@ impl TaskRunnerActor {
         if !matches!(status, TaskStatus::Running) {
             self.signals.remove(&key);
             self.deferred_running.remove(&key);
-            if matches!(status, TaskStatus::Failed) && !self.tasks.is_canceled(&key) {
+            if matches!(status, TaskStatus::Failed)
+                && !self.tasks.is_canceled(&key)
+                && self.extensions.local_streams.is_task_pending(&key)
+            {
                 let fail_cause = cause.clone().unwrap_or_else(|| {
                     CommonErrorCause::Execution(
                         message

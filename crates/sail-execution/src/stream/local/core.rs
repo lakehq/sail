@@ -82,7 +82,7 @@ fn is_stream_task_pending(pending_tasks: &HashMap<TaskKey, usize>, key: &TaskStr
         .is_some_and(|&channels| key.channel < channels)
 }
 
-fn for_each_pending_stream_mut(
+fn for_each_task_stream_mut(
     streams: &mut HashMap<TaskStreamKey, LocalStreamState>,
     key: &TaskKey,
     channels: usize,
@@ -112,6 +112,21 @@ fn for_each_pending_stream_mut(
     }
 }
 
+fn schedule_probe(
+    ctx: &mut ActorContext<TaskRunnerActor>,
+    key: &TaskStreamKey,
+    probe: usize,
+    timeout: Duration,
+) {
+    ctx.send_with_delay(
+        TaskRunnerMessage::ProbePendingLocalStream {
+            key: key.clone(),
+            probe,
+        },
+        timeout,
+    );
+}
+
 impl LocalStreamManager {
     pub fn new(options: LocalStreamManagerOptions) -> Self {
         Self {
@@ -136,18 +151,12 @@ impl LocalStreamManager {
             return;
         };
         let timeout = self.options.task_stream_creation_timeout;
-        for_each_pending_stream_mut(&mut self.streams, key, channels, |stream_key, value| {
+        for_each_task_stream_mut(&mut self.streams, key, channels, |stream_key, value| {
             if let LocalStreamState::Pending { waiters, probes } = value
                 && waiters.iter().any(|waiter| !waiter.is_closed())
             {
                 *probes += 1;
-                ctx.send_with_delay(
-                    TaskRunnerMessage::ProbePendingLocalStream {
-                        key: stream_key.clone(),
-                        probe: *probes,
-                    },
-                    timeout,
-                );
+                schedule_probe(ctx, stream_key, *probes, timeout);
             }
         });
     }
@@ -156,7 +165,7 @@ impl LocalStreamManager {
         let Some(channels) = self.pending_tasks.remove(key) else {
             return;
         };
-        for_each_pending_stream_mut(&mut self.streams, key, channels, |_, value| {
+        for_each_task_stream_mut(&mut self.streams, key, channels, |_, value| {
             if let LocalStreamState::Pending { waiters, .. } = value {
                 for waiter in waiters.drain(..) {
                     let _ = waiter.send(Err(TaskStreamError::from(cause.clone())));
@@ -250,17 +259,16 @@ impl LocalStreamManager {
                 LocalStreamState::Pending { waiters, probes } => {
                     // There is no need to probe the pending stream again, unless all
                     // earlier readers have left. The earlier probes are then ignored.
-                    if waiters.iter().all(|waiter| waiter.is_closed()) {
+                    if waiters.iter().all(|waiter| waiter.is_closed())
+                        && !is_stream_task_pending(&self.pending_tasks, key)
+                    {
                         *probes += 1;
-                        if !is_stream_task_pending(&self.pending_tasks, key) {
-                            ctx.send_with_delay(
-                                TaskRunnerMessage::ProbePendingLocalStream {
-                                    key: key.clone(),
-                                    probe: *probes,
-                                },
-                                self.options.task_stream_creation_timeout,
-                            );
-                        }
+                        schedule_probe(
+                            ctx,
+                            key,
+                            *probes,
+                            self.options.task_stream_creation_timeout,
+                        );
                     }
                     let (waiter, source) = MemoryStream::pending();
                     waiters.push(waiter);
@@ -274,24 +282,16 @@ impl LocalStreamManager {
             },
             Entry::Vacant(entry) => {
                 let (waiter, source) = MemoryStream::pending();
-                if is_stream_task_pending(&self.pending_tasks, key) {
-                    entry.insert(LocalStreamState::Pending {
-                        waiters: vec![waiter],
-                        probes: 0,
-                    });
+                let probes = if is_stream_task_pending(&self.pending_tasks, key) {
+                    0
                 } else {
-                    entry.insert(LocalStreamState::Pending {
-                        waiters: vec![waiter],
-                        probes: 1,
-                    });
-                    ctx.send_with_delay(
-                        TaskRunnerMessage::ProbePendingLocalStream {
-                            key: key.clone(),
-                            probe: 1,
-                        },
-                        self.options.task_stream_creation_timeout,
-                    );
-                }
+                    schedule_probe(ctx, key, 1, self.options.task_stream_creation_timeout);
+                    1
+                };
+                entry.insert(LocalStreamState::Pending {
+                    waiters: vec![waiter],
+                    probes,
+                });
                 Ok(source)
             }
         }
@@ -406,11 +406,13 @@ mod tests {
     use datafusion::arrow::error::ArrowError;
     use datafusion::prelude::SessionContext;
     use futures::{FutureExt, StreamExt};
+    use sail_common::actor::ActorSystem;
     use sail_common::config::AppConfig;
     use sail_common::runtime::RuntimeHandle;
 
     use super::*;
     use crate::stream::writer::TaskStreamWriteState;
+    use crate::test_utils::test_task_runner;
     use crate::worker::WorkerOptions;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -683,58 +685,23 @@ mod tests {
         Ok(())
     }
 
-    fn actor_context(
-        system: &mut sail_common::actor::ActorSystem,
-    ) -> Result<ActorContext<TaskRunnerActor>, Box<dyn std::error::Error>> {
-        use sail_common::config::SystemCatalogStore;
-
-        use crate::driver::job_scheduler::event_reporter;
-        use crate::driver::{DriverActor, DriverComponents, DriverOptions};
-        use crate::id::DriverId;
-        use crate::task_runner::{TaskRunnerComponents, TaskRunnerExtensions, TaskRunnerPlacement};
-        use crate::worker_manager::LocalWorkerManager;
-
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        let mut config = AppConfig::load()?;
-        config.cluster.task_stream_creation_timeout_secs = 1;
-        config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
-        let reporter = event_reporter(&config)?;
-        let options = DriverOptions::try_new(
-            &config,
-            runtime.clone(),
-            "local-stream-unit".into(),
-            DriverId::from(1),
-            0,
-        )?;
-        let local_streams = LocalStreamManager::new((&options).into());
-        let driver = system.spawn::<DriverActor>((
-            options,
-            DriverComponents {
-                worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
-                event_reporter: reporter,
-            },
-        ));
-        let runner = system.spawn::<TaskRunnerActor>(TaskRunnerComponents {
-            session_id: "local-stream-unit".into(),
-            extensions: TaskRunnerExtensions {
-                local_streams,
-                storage_streams: None,
-                celeborn_streams: None,
-            },
-            placement: TaskRunnerPlacement::Driver { driver },
-        });
-        Ok(ActorContext::new(&runner))
+    async fn assert_creation_timeout(reader: &mut TaskStreamSource) -> TestResult {
+        let Some(Err(error)) = reader.next().await else {
+            return Err("expected stream creation timeout error".into());
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("local stream is not created within the expected time")
+        );
+        Ok(())
     }
 
     #[tokio::test]
     async fn register_task_suppresses_creation_timeout_and_create_stream_wakes_waiters()
     -> TestResult {
-        let mut system = sail_common::actor::ActorSystem::new();
-        let mut ctx = actor_context(&mut system)?;
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
         let mut manager = manager()?;
         let schema = Arc::new(Schema::empty());
 
@@ -787,8 +754,8 @@ mod tests {
     #[tokio::test]
     async fn unregister_task_rearms_active_waiters_and_handles_large_channel_counts() -> TestResult
     {
-        let mut system = sail_common::actor::ActorSystem::new();
-        let mut ctx = actor_context(&mut system)?;
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
         let mut manager = manager()?;
 
         // Case 1: `channels <= streams.len()`, active waiter + closed-only waiter.
@@ -818,14 +785,7 @@ mod tests {
         manager.fail_stream_if_pending(&sk0, 1);
         assert!(futures::poll!(active_reader.next()).is_pending());
         manager.fail_stream_if_pending(&sk0, 2);
-        let Some(Err(error)) = active_reader.next().await else {
-            return Err("re-armed probe must fail the active waiter".into());
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("local stream is not created within the expected time")
-        );
+        assert_creation_timeout(&mut active_reader).await?;
 
         // Case 2: `channels > streams.len()`, including `usize::MAX` without hanging.
         let huge_key = task_key(1);
@@ -845,14 +805,7 @@ mod tests {
         manager.fail_stream_if_pending(&huge_sk, 0);
         assert!(futures::poll!(huge_reader.next()).is_pending());
         manager.fail_stream_if_pending(&huge_sk, 1);
-        let Some(Err(error)) = huge_reader.next().await else {
-            return Err("re-armed probe must fail the huge-channel waiter".into());
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("local stream is not created within the expected time")
-        );
+        assert_creation_timeout(&mut huge_reader).await?;
 
         // Case 3: `channels == 0` removes `pending_tasks` cleanly.
         let zero_key = task_key(2);
@@ -865,8 +818,8 @@ mod tests {
     #[tokio::test]
     async fn fail_task_if_pending_propagates_exact_cause_and_is_noop_after_transition() -> TestResult
     {
-        let mut system = sail_common::actor::ActorSystem::new();
-        let mut ctx = actor_context(&mut system)?;
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
         let mut manager = manager()?;
         let schema = Arc::new(Schema::empty());
 
@@ -941,8 +894,8 @@ mod tests {
 
     #[tokio::test]
     async fn create_stream_rejects_channel_count_mismatch_and_keeps_task_pending() -> TestResult {
-        let mut system = sail_common::actor::ActorSystem::new();
-        let mut ctx = actor_context(&mut system)?;
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
         let mut manager = manager()?;
         let schema = Arc::new(Schema::empty());
 
@@ -973,8 +926,8 @@ mod tests {
 
     #[tokio::test]
     async fn out_of_bounds_channel_is_not_exempt_from_creation_timeout() -> TestResult {
-        let mut system = sail_common::actor::ActorSystem::new();
-        let mut ctx = actor_context(&mut system)?;
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
         let mut manager = manager()?;
 
         // Out-of-bounds fetch before `register_task`.
@@ -983,14 +936,7 @@ mod tests {
         let mut reader_before = manager.fetch_stream(&mut ctx, &oob_before)?;
         manager.register_task(key_before, 2);
         manager.fail_stream_if_pending(&oob_before, 1);
-        let Some(Err(error)) = reader_before.next().await else {
-            return Err("out-of-bounds channel fetched before register must time out".into());
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("local stream is not created within the expected time")
-        );
+        assert_creation_timeout(&mut reader_before).await?;
 
         // Out-of-bounds fetch after `register_task`.
         let key_after = task_key(1);
@@ -1002,14 +948,7 @@ mod tests {
             Some(LocalStreamState::Pending { probes: 1, .. })
         ));
         manager.fail_stream_if_pending(&oob_after, 1);
-        let Some(Err(error)) = reader_after.next().await else {
-            return Err("out-of-bounds channel fetched after register must time out".into());
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("local stream is not created within the expected time")
-        );
+        assert_creation_timeout(&mut reader_after).await?;
         Ok(())
     }
 
@@ -1045,8 +984,8 @@ mod tests {
     #[tokio::test]
     async fn waiter_turnover_race_invalidates_stale_probes_and_rearms_on_unregister() -> TestResult
     {
-        let mut system = sail_common::actor::ActorSystem::new();
-        let mut ctx = actor_context(&mut system)?;
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
         let mut manager = manager()?;
 
         let key = task_key(0);
@@ -1060,33 +999,25 @@ mod tests {
         ));
         manager.register_task(key.clone(), 1);
 
-        // Waiter 1 leaves and waiter 2 joins while task is pending (probes -> 2, no timer).
+        // Waiter 1 leaves and waiter 2 joins while task is pending (probes stays 1, no timer).
         drop(waiter1);
         let mut waiter2 = manager.fetch_stream(&mut ctx, &sk)?;
         assert!(matches!(
             manager.streams.get(&sk),
-            Some(LocalStreamState::Pending { probes: 2, .. })
+            Some(LocalStreamState::Pending { probes: 1, .. })
         ));
 
-        // Task unregisters -> re-arms probe 3; stale probes 1 and 2 must be ignored.
+        // Task unregisters -> re-arms probe 2; stale probe 1 must be ignored.
         manager.unregister_task(&mut ctx, &key);
         assert!(matches!(
             manager.streams.get(&sk),
-            Some(LocalStreamState::Pending { probes: 3, .. })
+            Some(LocalStreamState::Pending { probes: 2, .. })
         ));
         manager.fail_stream_if_pending(&sk, 1);
-        manager.fail_stream_if_pending(&sk, 2);
         assert!(futures::poll!(waiter2.next()).is_pending());
 
-        manager.fail_stream_if_pending(&sk, 3);
-        let Some(Err(error)) = waiter2.next().await else {
-            return Err("probe 3 must fail waiter 2".into());
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("local stream is not created within the expected time")
-        );
+        manager.fail_stream_if_pending(&sk, 2);
+        assert_creation_timeout(&mut waiter2).await?;
         Ok(())
     }
 }

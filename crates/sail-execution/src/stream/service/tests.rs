@@ -8,13 +8,19 @@ use std::time::Duration;
 
 use arrow_flight::flight_service_server::FlightServiceServer;
 use datafusion::arrow::array::{
-    Array, ArrayRef, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray,
+    Array, ArrayRef, Decimal256Array, DictionaryArray, Int32Array, Int64Array, ListViewArray,
+    MapArray, NullArray, RecordBatch, RecordBatchOptions, RunArray, StringArray, StringViewArray,
+    StructArray, UInt64Array, UnionArray,
 };
+use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{
+    DataType, Field, Int32Type, Schema, SchemaRef, UnionFields, i256,
+};
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
+use sail_common::actor::ActorSystem;
 use sail_common::server::ServerBuilder;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -26,7 +32,7 @@ use tonic::server::NamedService;
 use tower::Service;
 
 use crate::error::ExecutionResult;
-use crate::id::{JobId, TaskKey, TaskStreamKey, TaskStreamKeySet};
+use crate::id::{JobId, TaskAttempt, TaskKey, TaskStreamKey, TaskStreamKeySet};
 use crate::rpc::{ClientOptions, server_options};
 use crate::shuffle::ShuffleCompression;
 use crate::stream::r#gen::TaskStreamTicket;
@@ -39,8 +45,14 @@ use crate::stream::service::{
     TaskStreamFetcher, TaskStreamFlightClient, TaskStreamFlightServer, TaskStreamKeyDecoder,
     TaskStreamOwner,
 };
-
-type TestError = Box<dyn std::error::Error>;
+use crate::task::definition::{
+    TaskDefinition, TaskOutput, TaskOutputDistribution, TaskOutputLocator,
+};
+use crate::test_utils::{
+    BlockingGate, TestError, encode_memory_plan, fetch_local_streams,
+    run_paused_single_blocking_thread, run_task_batch, task_context_with_shuffle, test_task_runner,
+    yield_tasks,
+};
 
 #[test]
 fn ticket_has_the_channels_of_several_tasks() -> Result<(), TestError> {
@@ -374,121 +386,11 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
 #[test]
 fn delayed_run_task_batch_preserves_arrow_types_and_channel_partitioning() -> Result<(), TestError>
 {
-    use datafusion::arrow::array::{
-        Decimal256Array, ListViewArray, MapArray, NullArray, RecordBatchOptions, RunArray,
-        StringViewArray, StructArray, UInt64Array, UnionArray,
-    };
-    use datafusion::arrow::buffer::OffsetBuffer;
-    use datafusion::arrow::datatypes::{UnionFields, i256};
-    use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::prelude::{SessionConfig, SessionContext};
-    use sail_common::actor::ActorSystem;
-    use sail_common::config::{AppConfig, SystemCatalogStore};
-    use sail_common::runtime::RuntimeHandle;
-    use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
-    use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
-
-    use crate::driver::job_scheduler::event_reporter;
-    use crate::driver::{DriverActor, DriverComponents, DriverOptions};
-    use crate::id::{DriverId, TaskAttempt};
-    use crate::proto::{RemoteExecutionCodec, encode_remote_physical_plan};
-    use crate::stream::local::LocalStreamManager;
-    use crate::task::definition::{
-        TaskDefinition, TaskOutput, TaskOutputDistribution, TaskOutputLocator,
-    };
-    use crate::task_runner::{
-        TaskBatchContext, TaskRunnerActor, TaskRunnerComponents, TaskRunnerExtensions,
-        TaskRunnerMessage, TaskRunnerPlacement,
-    };
-    use crate::worker_manager::LocalWorkerManager;
-
-    struct BlockingGate {
-        release: Option<std::sync::mpsc::Sender<()>>,
-        handle: Option<tokio::task::JoinHandle<()>>,
-    }
-
-    impl BlockingGate {
-        async fn acquire() -> Result<Self, TestError> {
-            let (started_tx, started_rx) = oneshot::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let handle = tokio::task::spawn_blocking(move || {
-                let _ = started_tx.send(());
-                let _ = release_rx.recv();
-            });
-            started_rx.await?;
-            Ok(Self {
-                release: Some(release_tx),
-                handle: Some(handle),
-            })
-        }
-
-        async fn release(mut self) -> Result<(), TestError> {
-            if let Some(tx) = self.release.take() {
-                let _ = tx.send(());
-            }
-            if let Some(handle) = self.handle.take() {
-                handle.await?;
-            }
-            Ok(())
-        }
-    }
-
-    impl Drop for BlockingGate {
-        fn drop(&mut self) {
-            if let Some(tx) = self.release.take() {
-                let _ = tx.send(());
-            }
-        }
-    }
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(1)
-        .enable_all()
-        .start_paused(true)
-        .build()?;
-
-    runtime.block_on(async {
-        let mut config = AppConfig::load()?;
-        config.cluster.task_stream_creation_timeout_secs = 1;
-        config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
-        let reporter = event_reporter(&config)?;
-        let handle = tokio::runtime::Handle::current();
-        let rt_handle = RuntimeHandle::new(handle.clone(), handle);
-        let options = DriverOptions::try_new(
-            &config,
-            rt_handle.clone(),
-            "arrow-types-delayed".into(),
-            DriverId::from(1),
-            0,
-        )?;
-        let local_streams = LocalStreamManager::new((&options).into());
+    run_paused_single_blocking_thread(|| async {
         let mut system = ActorSystem::new();
-        let driver = system.spawn::<DriverActor>((
-            options,
-            DriverComponents {
-                worker_manager: Box::new(LocalWorkerManager::new(rt_handle, SessionContext::new())),
-                event_reporter: reporter,
-            },
-        ));
-        let runner = system.spawn::<TaskRunnerActor>(TaskRunnerComponents {
-            session_id: "arrow-types-delayed".into(),
-            extensions: TaskRunnerExtensions {
-                local_streams,
-                storage_streams: None,
-                celeborn_streams: None,
-            },
-            placement: TaskRunnerPlacement::Driver { driver },
-        });
+        let runner = test_task_runner(&mut system, "arrow-types-delayed")?;
+        let task_ctx = task_context_with_shuffle();
 
-        let session_config = SessionConfig::new()
-            .with_extension(Arc::new(RepartitionBufferConfig::new(16)))
-            .with_extension(Arc::new(ShuffleWriteConfig::new(1024 * 1024)));
-        let task_ctx = SessionContext::new_with_config(session_config).task_ctx();
-
-        // Part A: Rich Arrow types routed via `ShufflePartitioning::Channel(2)`.
         let utf8_view = Arc::new(StringViewArray::from(vec![
             Some("short"),
             Some("a-much-longer-string-view-payload"),
@@ -589,80 +491,51 @@ fn delayed_run_task_batch_preserves_arrow_types_and_channel_partitioning() -> Re
         let mut input_columns = payload_columns;
         input_columns.push(channel_col);
         let input_batch = RecordBatch::try_new(Arc::clone(&input_schema), input_columns)?;
-
-        let plan = MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None)?;
-        let encoded_plan = Arc::from(encode_remote_physical_plan(&RemoteExecutionCodec, plan)?);
+        let encoded_plan = encode_memory_plan(&[vec![input_batch]], input_schema)?;
 
         let gate = BlockingGate::acquire().await?;
 
         // Fetch channel 0 before `RunTaskBatch`.
-        let (tx0, rx0) = oneshot::channel();
-        runner
-            .send(TaskRunnerMessage::FetchLocalStreams {
-                keys: TaskStreamKey {
-                    job_id: JobId::from(1),
-                    stage: 0,
-                    partition: 0,
-                    attempt: 0,
-                    channel: 0,
-                }
-                .into(),
-                result: tx0,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        let source0 = rx0.await??;
-
-        let (run_tx, run_rx) = oneshot::channel();
-        runner
-            .send(TaskRunnerMessage::RunTaskBatch {
+        let key = |channel| {
+            TaskStreamKey {
                 job_id: JobId::from(1),
                 stage: 0,
-                tasks: vec![TaskAttempt {
-                    partition: 0,
-                    attempt: 0,
-                }],
-                definition: Arc::new(TaskDefinition {
-                    plan: encoded_plan,
-                    inputs: vec![],
-                    output: TaskOutput {
-                        distribution: TaskOutputDistribution::Channel { channels: 2 },
-                        locator: TaskOutputLocator::Pipelined {
-                            replicas: 1,
-                            bounded: false,
-                        },
+                partition: 0,
+                attempt: 0,
+                channel,
+            }
+            .into()
+        };
+        let source0 = fetch_local_streams(&runner, key(0)).await??;
+
+        run_task_batch(
+            &runner,
+            JobId::from(1),
+            0,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            Arc::new(TaskDefinition {
+                plan: encoded_plan,
+                inputs: vec![],
+                output: TaskOutput {
+                    distribution: TaskOutputDistribution::Channel { channels: 2 },
+                    locator: TaskOutputLocator::Pipelined {
+                        replicas: 1,
+                        bounded: false,
                     },
-                }),
-                context: TaskBatchContext::Driver(Arc::clone(&task_ctx)),
-                peers: vec![],
-                result: run_tx,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        run_rx.await??;
+                },
+            }),
+            task_ctx,
+        )
+        .await??;
 
         // Fetch channel 1 after `RunTaskBatch`.
-        let (tx1, rx1) = oneshot::channel();
-        runner
-            .send(TaskRunnerMessage::FetchLocalStreams {
-                keys: TaskStreamKey {
-                    job_id: JobId::from(1),
-                    stage: 0,
-                    partition: 0,
-                    attempt: 0,
-                    channel: 1,
-                }
-                .into(),
-                result: tx1,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        let source1 = rx1.await??;
+        let source1 = fetch_local_streams(&runner, key(1)).await??;
 
         tokio::time::advance(Duration::from_secs(5)).await;
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        yield_tasks().await;
         gate.release().await?;
 
         for (channel_idx, source) in [source0, source1].into_iter().enumerate() {
@@ -690,78 +563,69 @@ fn delayed_run_task_batch_preserves_arrow_types_and_channel_partitioning() -> Re
                 }
             }
         }
+        Ok(())
+    })
+}
 
-        // Part B: 0-column `Schema::empty()` batch delayed past creation timeout.
+#[test]
+fn delayed_run_task_batch_preserves_empty_schema_batch() -> Result<(), TestError> {
+    run_paused_single_blocking_thread(|| async {
+        let mut system = ActorSystem::new();
+        let runner = test_task_runner(&mut system, "empty-schema-delayed")?;
+        let task_ctx = task_context_with_shuffle();
+
         let empty_schema = Arc::new(Schema::empty());
         let empty_batch = RecordBatch::try_new_with_options(
             Arc::clone(&empty_schema),
             vec![],
             &RecordBatchOptions::new().with_row_count(Some(3)),
         )?;
-        let empty_plan = MemorySourceConfig::try_new_exec(
-            &[vec![empty_batch]],
-            Arc::clone(&empty_schema),
-            None,
-        )?;
-        let encoded_empty_plan = Arc::from(encode_remote_physical_plan(
-            &RemoteExecutionCodec,
-            empty_plan,
-        )?);
+        let encoded_empty_plan =
+            encode_memory_plan(&[vec![empty_batch]], Arc::clone(&empty_schema))?;
 
-        let gate_empty = BlockingGate::acquire().await?;
-        let (tx_empty, rx_empty) = oneshot::channel();
-        runner
-            .send(TaskRunnerMessage::FetchLocalStreams {
-                keys: TaskStreamKey {
-                    job_id: JobId::from(2),
-                    stage: 0,
-                    partition: 0,
-                    attempt: 0,
-                    channel: 0,
-                }
-                .into(),
-                result: tx_empty,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        let source_empty = rx_empty.await??;
-
-        let (run_empty_tx, run_empty_rx) = oneshot::channel();
-        runner
-            .send(TaskRunnerMessage::RunTaskBatch {
-                job_id: JobId::from(2),
+        let gate = BlockingGate::acquire().await?;
+        let source = fetch_local_streams(
+            &runner,
+            TaskStreamKey {
+                job_id: JobId::from(1),
                 stage: 0,
-                tasks: vec![TaskAttempt {
-                    partition: 0,
-                    attempt: 0,
-                }],
-                definition: Arc::new(TaskDefinition {
-                    plan: encoded_empty_plan,
-                    inputs: vec![],
-                    output: TaskOutput {
-                        distribution: TaskOutputDistribution::RoundRobinBatch { channels: 1 },
-                        locator: TaskOutputLocator::Pipelined {
-                            replicas: 1,
-                            bounded: false,
-                        },
+                partition: 0,
+                attempt: 0,
+                channel: 0,
+            }
+            .into(),
+        )
+        .await??;
+
+        run_task_batch(
+            &runner,
+            JobId::from(1),
+            0,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            Arc::new(TaskDefinition {
+                plan: encoded_empty_plan,
+                inputs: vec![],
+                output: TaskOutput {
+                    distribution: TaskOutputDistribution::RoundRobinBatch { channels: 1 },
+                    locator: TaskOutputLocator::Pipelined {
+                        replicas: 1,
+                        bounded: false,
                     },
-                }),
-                context: TaskBatchContext::Driver(task_ctx),
-                peers: vec![],
-                result: run_empty_tx,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        run_empty_rx.await??;
+                },
+            }),
+            task_ctx,
+        )
+        .await??;
 
         tokio::time::advance(Duration::from_secs(5)).await;
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
-        gate_empty.release().await?;
+        yield_tasks().await;
+        gate.release().await?;
 
-        let encoded = encode_task_stream(source_empty, ShuffleCompression::None)
-            .map_err(|e| e.to_string())?;
+        let encoded =
+            encode_task_stream(source, ShuffleCompression::None).map_err(|e| e.to_string())?;
         let decoded: Vec<RecordBatch> = decode_task_stream(encoded, Arc::clone(&empty_schema))
             .try_collect()
             .await?;
