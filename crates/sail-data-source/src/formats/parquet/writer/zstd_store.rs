@@ -44,11 +44,24 @@ use datafusion::parquet::file::writer::SerializedRowGroupWriter;
 use zstd::zstd_safe::{self, CCtx, CParameter, ResetDirective};
 
 /// Upper bound on the C-heap size of a cached thread-local `ZSTD_CCtx` or
-/// scratch output buffer. Contexts for high levels (`>= 13` on 1 MiB pages) or
-/// multi-MiB pages exceed this bound and are moved into the write's bounded
-/// [`ZstdContextPool`] while active, then freed when active tasks using them end
-/// (or freed immediately when compressing without a lease).
+/// scratch output buffer. Contexts for high levels (e.g. `>= 9` on `> 256 KiB`
+/// pages) or multi-MiB pages exceed this bound and are moved into the shared
+/// bounded [`ZstdContextPool`] while active, then freed when active tasks using
+/// them end (or freed immediately when compressing without a lease).
 const MAX_CACHED_ZSTD_BYTES: usize = 2 * 1024 * 1024;
+
+/// Conservative predicate for whether compressing `src_len` bytes at `level`
+/// can allocate a `ZSTD_CCtx` or scratch buffer larger than [`MAX_CACHED_ZSTD_BYTES`].
+///
+/// Mirrors `libzstd`'s `ZSTD_defaultCParameters` source-size tiers so default
+/// `zstd(<= 3)` and small-page writes stay on the lock-free thread-local fast
+/// path and never borrow or retain a sibling task's pooled oversized context.
+fn may_allocate_oversized(src_len: usize, compress_bound: usize, level: i32) -> bool {
+    compress_bound > MAX_CACHED_ZSTD_BYTES
+        || (level >= 4 && src_len > 256 * 1024)
+        || (level >= 5 && src_len > 128 * 1024)
+        || (level >= 11 && src_len > 16 * 1024)
+}
 
 /// Maximum nesting depth permitted when skipping unknown or statistics Thrift
 /// structs inside a `PageHeader`, matching `parquet-rs`'s `DEFAULT_SKIP_DEPTH`.
@@ -86,8 +99,8 @@ impl CachedZstd {
 /// scratch buffers shared across active writer tasks.
 ///
 /// Contexts are retained only while at least one [`ZstdOversizedLease`] has
-/// produced an oversized context and remains alive, and are drained immediately
-/// once the last such lease drops.
+/// produced or borrowed an oversized context and remains alive, and are drained
+/// immediately once the last such lease drops.
 pub(super) struct ZstdContextPool {
     max_cached: usize,
     active_tasks: AtomicUsize,
@@ -138,9 +151,9 @@ impl ZstdContextPool {
 ///
 /// Normal writes whose contexts and scratch buffers stay within
 /// [`MAX_CACHED_ZSTD_BYTES`] never activate the lease and stay on the lock-free
-/// thread-local cache. Once a task produces an oversized context, its lease
-/// activates so subsequent pages, slabs, columns, and files reuse pooled
-/// contexts without per-page `mmap`/`munmap` churn.
+/// thread-local cache. Tasks that produce or borrow an oversized context
+/// activate their lease so subsequent pages, slabs, columns, and concurrent
+/// oversized tasks reuse pooled contexts without `mmap`/`munmap` churn.
 #[derive(Debug)]
 pub(super) struct ZstdOversizedLease {
     pool: Arc<ZstdContextPool>,
@@ -155,11 +168,18 @@ impl ZstdOversizedLease {
         }
     }
 
-    fn try_pop(&self) -> Option<CachedZstd> {
-        if !self.active.load(Ordering::Acquire) {
+    fn try_pop(&self, may_be_oversized: bool) -> Option<CachedZstd> {
+        if !self.active.load(Ordering::Relaxed)
+            && (!may_be_oversized || self.pool.active_tasks.load(Ordering::Acquire) == 0)
+        {
             return None;
         }
-        self.pool.contexts.lock().ok()?.pop()
+        let mut contexts = self.pool.contexts.lock().ok()?;
+        let cached = contexts.pop()?;
+        if !self.active.swap(true, Ordering::AcqRel) {
+            self.pool.active_tasks.fetch_add(1, Ordering::AcqRel);
+        }
+        Some(cached)
     }
 
     fn push(&self, cached: CachedZstd) {
@@ -223,6 +243,7 @@ fn compress_with_cache<R>(
     level: i32,
     consume: impl FnOnce(&[u8]) -> Result<R>,
 ) -> Result<R> {
+    let bound = zstd_safe::compress_bound(src.len());
     let run = |cached: &mut CachedZstd| -> Result<R> {
         let cctx = match &mut cached.cctx {
             Some(cctx) => cctx,
@@ -236,7 +257,6 @@ fn compress_with_cache<R>(
         cctx.set_parameter(CParameter::CompressionLevel(level))
             .map_err(zstd_err)?;
         cached.scratch.clear();
-        let bound = zstd_safe::compress_bound(src.len());
         cached
             .scratch
             .try_reserve(bound)
@@ -252,12 +272,12 @@ fn compress_with_cache<R>(
         consume(compressed)
     };
 
-    if let Some(mut pooled) = lease.and_then(ZstdOversizedLease::try_pop) {
+    let may_be_oversized = may_allocate_oversized(src.len(), bound, level);
+    if let Some(lease) = lease
+        && let Some(mut pooled) = lease.try_pop(may_be_oversized)
+    {
         let out = run(&mut pooled);
-        if out.is_ok()
-            && pooled.is_oversized()
-            && let Some(lease) = lease
-        {
+        if out.is_ok() && pooled.is_oversized() {
             lease.push(pooled);
         }
         return out;
@@ -1625,8 +1645,9 @@ mod tests {
         }
 
         // 2. Single ~640 KiB page (`> 256 KiB` so `libzstd` uses `windowLog = 20` rather than
-        // clamping to `<= 17`): levels `>= 9` allocate `10.5..17.3 MiB > MAX_CACHED_ZSTD_BYTES`
-        // and must be evicted immediately (`0 B` retained), while levels `<= 3` stay cached.
+        // clamping to `<= 17`): levels `>= 9` allocate `10.5..17.3 MiB > MAX_CACHED_ZSTD_BYTES`,
+        // move out of TLS into `ZstdContextPool`, and must drain to `0 B` once the write ends,
+        // while levels `<= 3` stay cached in TLS.
         let large_page_prefix = "x".repeat(288);
         let large_values: Vec<Option<String>> = (0..2048)
             .map(|i| Some(format!("{large_page_prefix}-{:04}-{i:06}", i % 64)))
@@ -1703,20 +1724,26 @@ mod tests {
         assert_eq!(pool.cached_count(), 1);
         assert_eq!(cached_zstd_context_bytes(), 0);
 
-        // 3. Overlapping active lease keeps pooled context alive until both leases drop.
+        // 3. Overlapping oversized lease immediately reuses `lease1`'s pooled context
+        //    without duplicating it, and keeps the pool alive until both leases drop.
         let lease2 = ZstdOversizedLease::new(Arc::clone(&pool));
-        let _ = compress_with_cache(Some(&lease2), &payload, 15, |c| Ok(c.len()))?;
-        assert_eq!(pool.cached_count(), 2);
+        let mut lease2_checked_out = usize::MAX;
+        let _ = compress_with_cache(Some(&lease2), &payload, 15, |c| {
+            lease2_checked_out = pool.cached_count();
+            Ok(c.len())
+        })?;
+        assert_eq!(lease2_checked_out, 0);
+        assert_eq!(pool.cached_count(), 1);
 
         drop(lease1);
-        assert_eq!(pool.cached_count(), 2);
+        assert_eq!(pool.cached_count(), 1);
 
         // 4. Sibling low-level `zstd(3)` lease never activates or keeps the oversized pool alive.
         let lease_low = ZstdOversizedLease::new(Arc::clone(&pool));
         let _ = compress_with_cache(Some(&lease_low), &small_payload, 3, |c| Ok(c.len()))?;
         let tls_bytes = cached_zstd_context_bytes();
         assert!(tls_bytes > 0 && tls_bytes <= MAX_CACHED_ZSTD_BYTES);
-        assert_eq!(pool.cached_count(), 2);
+        assert_eq!(pool.cached_count(), 1);
 
         drop(lease2);
         assert_eq!(pool.cached_count(), 0);
@@ -1743,6 +1770,71 @@ mod tests {
         assert_eq!(pool.cached_count(), 0);
         assert_eq!(pool.cached_bytes(), 0);
         drop(lease_panic);
+        Ok(())
+    }
+
+    #[test]
+    fn test_oversized_zstd_lease_cross_task_try_pop_and_sibling_isolation() -> Result<()> {
+        reset_thread_local_zstd_cctx();
+        let payload: Vec<u8> = (0..(1_150_000 / 32))
+            .flat_map(|i| format!("row-{i:07}-alpha-beta-gamma-0123").into_bytes())
+            .collect();
+        let pool = Arc::new(ZstdContextPool::new(4));
+
+        // 1. `lease1` populates the pool with one oversized `zstd(15)` context.
+        let lease1 = ZstdOversizedLease::new(Arc::clone(&pool));
+        let _ = compress_with_cache(Some(&lease1), &payload, 15, |c| Ok(c.len()))?;
+        assert_eq!(pool.cached_count(), 1);
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 1);
+
+        // 2. Fresh `lease3` calling `try_pop(false)` returns `None` and does not activate.
+        let lease3 = ZstdOversizedLease::new(Arc::clone(&pool));
+        assert!(lease3.try_pop(false).is_none());
+        assert!(!lease3.active.load(Ordering::Acquire));
+        assert_eq!(pool.cached_count(), 1);
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 1);
+
+        // 3. Fresh `lease2` calling `try_pop(true)` pops the exact pooled context and activates.
+        let lease2 = ZstdOversizedLease::new(Arc::clone(&pool));
+        assert!(!lease2.active.load(Ordering::Acquire));
+        let Some(reused) = lease2.try_pop(true) else {
+            return Err(ParquetError::General(
+                "expected fresh oversized lease to reuse pooled context".to_string(),
+            )
+            .into());
+        };
+        assert!(reused.is_oversized());
+        assert!(lease2.active.load(Ordering::Acquire));
+        assert_eq!(pool.cached_count(), 0);
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 2);
+        lease2.push(reused);
+        assert_eq!(pool.cached_count(), 1);
+
+        // 4. Dropping `lease1` and inactive `lease3` keeps the pool alive until `lease2` drops.
+        drop(lease1);
+        assert_eq!(pool.cached_count(), 1);
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 1);
+        drop(lease3);
+        assert_eq!(pool.cached_count(), 1);
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 1);
+        drop(lease2);
+        assert_eq!(pool.cached_count(), 0);
+        assert_eq!(pool.cached_bytes(), 0);
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 0);
+
+        // 5. Verify `may_allocate_oversized` boundaries and tiny-page TLS residency.
+        let oversized = |n, lvl| may_allocate_oversized(n, zstd_safe::compress_bound(n), lvl);
+        assert!(!oversized(1024 * 1024, 3));
+        assert!(oversized(3 * 1024 * 1024, 3));
+        assert!(oversized(640 * 1024, 9));
+        assert!(oversized(128 * 1024, 15));
+        assert!(oversized(1024 * 1024, 19));
+        assert!(!oversized(16 * 1024, 22));
+        reset_thread_local_zstd_cctx();
+        let tiny_payload = vec![b'a'; 16 * 1024];
+        let _ = compress_with_cache(None, &tiny_payload, 22, |c| Ok(c.len()))?;
+        let tiny_tls_bytes = cached_zstd_context_bytes();
+        assert!(tiny_tls_bytes > 0 && tiny_tls_bytes <= MAX_CACHED_ZSTD_BYTES);
         Ok(())
     }
 

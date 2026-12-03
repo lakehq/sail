@@ -200,6 +200,7 @@ impl EncodeLimits {
         self.active_files.load(Ordering::Acquire)
     }
 
+    /// The shared pool of oversized Zstandard contexts for these limits.
     #[cfg(test)]
     pub(super) fn zstd_pool(&self) -> &Arc<ZstdContextPool> {
         &self.zstd_pool
@@ -238,6 +239,7 @@ impl EncodeResources {
         }
     }
 
+    /// The per-task lazy lease on the shared oversized Zstandard context pool.
     pub(super) fn zstd_lease(&self) -> &Arc<ZstdOversizedLease> {
         &self.zstd_lease
     }
