@@ -33,8 +33,8 @@ use crate::formats::parquet::writer::resources::{
 use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
 use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
 use crate::listing::commit::{
-    InProcessStagedFiles, WRITER_OUTPUT_BATCH_BYTES, WRITER_OUTPUT_BATCH_ROWS, file_wire_bytes,
-    writer_empty_batch, writer_files_batch,
+    InProcessStagedFiles, InProcessWriteFiles, WRITER_OUTPUT_BATCH_BYTES, WRITER_OUTPUT_BATCH_ROWS,
+    file_wire_bytes, writer_empty_batch, writer_files_batch,
 };
 use crate::listing::part_file::part_file_name;
 use crate::listing::staging::{Publisher, StagedFile};
@@ -118,7 +118,7 @@ struct TaskFiles {
     publisher: Publisher,
     table_path: Path,
     write_id: Uuid,
-    in_process: Option<Arc<Mutex<Vec<StagedFile>>>>,
+    in_process: Option<InProcessWriteFiles>,
     state: Mutex<TaskFilesState>,
     /// Canceled when the task has ended without emitting all staged files.
     abandoned: CancellationToken,
@@ -138,7 +138,7 @@ impl TaskFiles {
         publisher: Publisher,
         table_path: Path,
         write_id: Uuid,
-        in_process: Option<Arc<Mutex<Vec<StagedFile>>>>,
+        in_process: Option<InProcessWriteFiles>,
     ) -> Self {
         Self {
             publisher,
@@ -252,13 +252,12 @@ impl TaskFiles {
             retried,
             &state.staged[start..end],
         )?;
-        let mut in_process = self
-            .in_process
-            .as_ref()
-            .map(|shared| shared.lock().unwrap_or_else(PoisonError::into_inner));
-        for slot in &mut state.staged[start..end] {
-            if let (Some(file), Some(shared)) = (slot.take(), in_process.as_deref_mut()) {
-                shared.push(file);
+        match &self.in_process {
+            Some(in_process) => in_process.take_from_slots(&mut state.staged[start..end])?,
+            None => {
+                for slot in &mut state.staged[start..end] {
+                    slot.take();
+                }
             }
         }
         state.next = end;

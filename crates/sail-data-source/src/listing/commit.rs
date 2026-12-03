@@ -948,34 +948,75 @@ impl WriteCommitGates {
     }
 }
 
+#[derive(Debug, Default)]
+struct InProcessStagedState {
+    closed: bool,
+    files: Vec<StagedFile>,
+}
+
+/// Shared state for a single write's in-process staged files (`local` mode).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InProcessWriteFiles(Arc<Mutex<InProcessStagedState>>);
+
+impl InProcessWriteFiles {
+    fn state(&self) -> std::sync::MutexGuard<'_, InProcessStagedState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Moves the staged files of an outgoing writer batch into this shared registry
+    /// before the writer task disarms its own guard, or returns an error without taking
+    /// any slot if [`CommitAbandonGuard`] has already closed the write.
+    pub(crate) fn take_from_slots(&self, slots: &mut [Option<StagedFile>]) -> Result<()> {
+        let mut state = self.state();
+        if state.closed {
+            return exec_err!("the write is canceled");
+        }
+        for slot in slots {
+            if let Some(file) = slot.take() {
+                state.files.push(file);
+            }
+        }
+        Ok(())
+    }
+
+    fn close_and_clear(&self) {
+        let mut state = self.state();
+        state.closed = true;
+        state.files = Vec::new();
+    }
+
+    fn close_and_take(&self) -> Vec<StagedFile> {
+        let mut state = self.state();
+        state.closed = true;
+        std::mem::take(&mut state.files)
+    }
+}
+
 /// Shared registry of staged files emitted by in-process writer tasks (`local` mode)
 /// so [`CommitAbandonGuard`] retains ownership across intermediate channel buffers
 /// (such as `CoalescePartitionsExec`) on both error and stream cancellation.
 #[derive(Debug)]
-pub(crate) struct InProcessStagedFiles(HashMap<Uuid, Arc<Mutex<Vec<StagedFile>>>>);
+pub(crate) struct InProcessStagedFiles(HashMap<Uuid, InProcessWriteFiles>);
 
 impl InProcessStagedFiles {
-    pub(crate) fn for_write(
-        context: &TaskContext,
-        write_id: &Uuid,
-    ) -> Option<Arc<Mutex<Vec<StagedFile>>>> {
+    pub(crate) fn for_write(context: &TaskContext, write_id: &Uuid) -> Option<InProcessWriteFiles> {
         context
             .session_config()
             .get_extension::<Self>()
             .and_then(|ext| ext.0.get(write_id).cloned())
     }
 
-    fn attach(
+    pub(crate) fn attach(
         context: &TaskContext,
         write_id: Uuid,
-    ) -> (Arc<TaskContext>, Arc<Mutex<Vec<StagedFile>>>) {
-        let shared = Arc::new(Mutex::new(Vec::new()));
+    ) -> (Arc<TaskContext>, InProcessWriteFiles) {
+        let shared = InProcessWriteFiles::default();
         let mut map = context
             .session_config()
             .get_extension::<Self>()
             .map(|ext| ext.0.clone())
             .unwrap_or_default();
-        map.insert(write_id, Arc::clone(&shared));
+        map.insert(write_id, shared.clone());
         let context = task_context_with_extension(context, Arc::new(Self(map)));
         let context = task_context_with_extension(&context, Arc::new(EagerShuffleRead));
         (context, shared)
@@ -1071,12 +1112,12 @@ impl AbortedWriteCleanup {
 struct CommitAbandonGuard {
     commit: WriteCommit,
     files: Vec<StagedFile>,
-    in_process: Arc<Mutex<Vec<StagedFile>>>,
+    in_process: InProcessWriteFiles,
     armed: bool,
 }
 
 impl CommitAbandonGuard {
-    fn new(commit: WriteCommit, in_process: Arc<Mutex<Vec<StagedFile>>>) -> Self {
+    fn new(commit: WriteCommit, in_process: InProcessWriteFiles) -> Self {
         Self {
             commit,
             files: Vec::new(),
@@ -1087,26 +1128,18 @@ impl CommitAbandonGuard {
 
     fn disarm(&mut self) -> Vec<StagedFile> {
         self.armed = false;
-        self.in_process
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.in_process.close_and_clear();
         std::mem::take(&mut self.files)
     }
 
     fn take_abandoned(&mut self) -> Vec<StagedFile> {
         self.armed = false;
         let mut files = std::mem::take(&mut self.files);
-        let shared = std::mem::take(
-            &mut *self
-                .in_process
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let shared = self.in_process.close_and_take();
         if !shared.is_empty() {
-            let mut seen: HashSet<Path> = files.iter().map(|f| f.location.clone()).collect();
+            let mut seen: HashSet<StagedFile> = files.iter().cloned().collect();
             for file in shared {
-                if seen.insert(file.location.clone()) {
+                if seen.insert(file.clone()) {
                     files.push(file);
                 }
             }
@@ -3099,6 +3132,50 @@ mod tests {
                     vec!["table/_SUCCESS", "table/_staged-*", "table/a.parquet"]
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_in_process_staged_files_race_and_duplicate_path_dedup() -> Result<()> {
+        for mode in Mode::ALL {
+            let write = TestWrite::new(mode);
+            let commit = write.write_commit(false);
+            let ctx = write.context()?;
+            let (input_ctx, in_process) = InProcessStagedFiles::attach(&ctx, commit.write_id);
+            let mut guard = CommitAbandonGuard::new(commit.clone(), in_process);
+            let writer_registry = InProcessStagedFiles::for_write(&input_ctx, &commit.write_id)
+                .ok_or_else(|| internal_datafusion_err!("missing in-process registry"))?;
+
+            // Two distinct staged uploads targeting the same path (`dup.parquet`): the first
+            // already arrived in `guard.files` while both were registered in `in_process`.
+            let dup1 = write.stage("table/dup.parquet").await?;
+            let dup2 = write.stage("table/dup.parquet").await?;
+            assert_ne!(dup1, dup2);
+            guard.files.push(dup1.clone());
+            let mut early_slots = vec![Some(dup1), Some(dup2)];
+            writer_registry.take_from_slots(&mut early_slots)?;
+            assert!(early_slots.iter().all(Option::is_none));
+
+            // `take_abandoned` closes `in_process` and keeps BOTH distinct uploads for `dup.parquet`.
+            let abandoned = guard.take_abandoned();
+            assert_eq!(abandoned.len(), 2);
+            commit.remove(abandoned).await;
+            write.store.wait_for(&[]).await?;
+            assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+
+            // A late sibling writer task polling `next_batch` AFTER `take_abandoned()` closed
+            // `in_process` receives an error WITHOUT taking its slot, leaving its own
+            // `AbandonGuard` armed to abort `late`.
+            let late = write.stage("table/late.parquet").await?;
+            let mut late_slots = vec![Some(late.clone())];
+            assert!(writer_registry.take_from_slots(&mut late_slots).is_err());
+            assert_eq!(late_slots, vec![Some(late)]);
+            commit
+                .remove(late_slots.into_iter().flatten().collect())
+                .await;
+            write.store.wait_for(&[]).await?;
+            assert_eq!(write.store.open_uploads(), Vec::<String>::new());
         }
         Ok(())
     }

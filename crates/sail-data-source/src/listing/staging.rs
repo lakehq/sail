@@ -127,7 +127,7 @@ pub(crate) fn is_staged_name_of_write(name: &str, write_id: &Uuid) -> bool {
 pub(crate) const PUBLISH_CONCURRENCY: usize = 64;
 
 /// How a file that a writer task has uploaded becomes visible.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Publish {
     /// The file is an object at a hidden location in the table directory,
     /// identified by this UUID, which is renamed.
@@ -141,7 +141,7 @@ pub(crate) enum Publish {
 }
 
 /// A file that a writer task has uploaded and that no reader can see yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct StagedFile {
     /// The location that the file has when it is published.
     pub(crate) location: Path,

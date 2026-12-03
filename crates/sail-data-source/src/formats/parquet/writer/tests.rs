@@ -3696,6 +3696,93 @@ async fn test_canceled_write_removes_the_files_of_all_writer_tasks() -> Result<(
     Ok(())
 }
 
+/// Reproduces the multi-thread race where `FileWriteCommitExec` drops/abandons
+/// `in_process` BEFORE a sibling `ParquetWriteExec` task runs `TaskFiles::next_batch`:
+/// the closed `InProcessWriteFiles` rejects `take_from_slots` without taking `state.staged`,
+/// so `AbandonGuard::drop` aborts the late writer task's staged file and multipart upload.
+#[tokio::test]
+async fn test_late_writer_next_batch_after_commit_abandon_cleans_up_staged_files() -> Result<()> {
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+
+    #[derive(Debug)]
+    struct CaptureCtxStream {
+        schema: SchemaRef,
+        tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Arc<TaskContext>>>>,
+    }
+
+    impl PartitionStream for CaptureCtxStream {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            if let Some(tx) = self
+                .tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(ctx);
+            }
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                futures::stream::pending(),
+            ))
+        }
+    }
+
+    for mode in Mode::ALL {
+        let (ctx, store) = fault_context(mode, RuntimeEnvBuilder::new())?;
+        let schema = int_schema();
+        let writer = Arc::new(write_exec(
+            &[vec![int_batch(&schema, 0..5)?]],
+            &schema,
+            None,
+            false,
+        )?);
+        let out_schema = crate::listing::commit::writer_output_schema();
+        let (ctx_tx, ctx_rx) = tokio::sync::oneshot::channel();
+        let child = StreamingTableExec::try_new(
+            Arc::clone(&out_schema),
+            vec![Arc::new(CaptureCtxStream {
+                schema: out_schema,
+                tx: std::sync::Mutex::new(Some(ctx_tx)),
+            })],
+            None,
+            [],
+            false,
+            None,
+        )?;
+        let commit_plan = FileWriteCommitExec::new(
+            Arc::new(child),
+            ObjectStoreUrl::parse("memory://")?,
+            Path::from("table"),
+            WRITE_ID,
+        );
+        let mut commit_stream = commit_plan.execute(0, ctx.task_ctx())?;
+        let shared_writer_ctx = ctx_rx
+            .await
+            .map_err(|e| datafusion_common::internal_datafusion_err!("{e}"))?;
+        assert!(futures::poll!(commit_stream.next()).is_pending());
+
+        // Drop `commit_stream` BEFORE the sibling writer task calls `TaskFiles::next_batch()`.
+        drop(commit_stream);
+
+        let mut writer_stream = writer.execute(0, shared_writer_ctx)?;
+        let item = writer_stream.next().await;
+        assert!(
+            matches!(item, Some(Err(ref e)) if e.to_string().contains("the write is canceled")),
+            "unexpected writer item after commit abandon: {item:?}"
+        );
+        drop(writer_stream);
+
+        store.wait_for(&[]).await?;
+        assert_eq!(store.open_uploads(), Vec::<String>::new());
+        assert_eq!(store.count(mode.publish_request()), 0);
+    }
+    Ok(())
+}
+
 /// An input partition that panics after sibling writer tasks have staged files
 /// and emitted their output batches.
 #[derive(Debug)]
