@@ -63,6 +63,66 @@ struct PeeledFilterChain {
     projections: Vec<Vec<usize>>,
 }
 
+#[derive(Clone, Copy)]
+struct DomainInterval {
+    lo: f64,
+    hi: f64,
+    lo_inc: bool,
+    hi_inc: bool,
+}
+
+impl DomainInterval {
+    fn closed(lo: f64, hi: f64) -> Self {
+        Self {
+            lo,
+            hi,
+            lo_inc: true,
+            hi_inc: true,
+        }
+    }
+
+    fn is_non_empty(self) -> bool {
+        self.lo.is_finite()
+            && self.hi.is_finite()
+            && (self.lo < self.hi
+                || ((self.lo - self.hi).abs() == 0.0 && self.lo_inc && self.hi_inc))
+    }
+
+    fn is_singleton(self) -> bool {
+        self.is_non_empty() && (self.hi - self.lo).abs() == 0.0
+    }
+
+    fn contains(self, x: f64) -> bool {
+        let ge_lo = x > self.lo || ((x - self.lo).abs() == 0.0 && self.lo_inc);
+        let le_hi = x < self.hi || ((x - self.hi).abs() == 0.0 && self.hi_inc);
+        ge_lo && le_hi
+    }
+
+    fn intersect(self, other: Self) -> Option<Self> {
+        let (lo, lo_inc) = if self.lo > other.lo {
+            (self.lo, self.lo_inc)
+        } else if other.lo > self.lo {
+            (other.lo, other.lo_inc)
+        } else {
+            (self.lo, self.lo_inc && other.lo_inc)
+        };
+        let (hi, hi_inc) = if self.hi < other.hi {
+            (self.hi, self.hi_inc)
+        } else if other.hi < self.hi {
+            (other.hi, other.hi_inc)
+        } else {
+            (self.hi, self.hi_inc && other.hi_inc)
+        };
+        let res = Self {
+            lo,
+            hi,
+            lo_inc,
+            hi_inc,
+        };
+        res.is_non_empty().then_some(res)
+    }
+}
+
 /// Builder for constructing query graph from ExecutionPlan.
 #[derive(Clone)]
 pub struct GraphBuilder {
@@ -978,7 +1038,7 @@ impl GraphBuilder {
         // Defer singleton point intervals (including those formed by intersecting inequalities
         // like `f >= 1.0 AND f <= 1.0`) when continuous (zero interval width) or when explicit
         // `distinct_count` is available so point matches are not underestimated to ~0.
-        if (has_known_ndv || !discrete) && intervals.iter().any(|(lo, hi)| (hi - lo).abs() == 0.0) {
+        if (has_known_ndv || !discrete) && intervals.iter().any(|iv| iv.is_singleton()) {
             return None;
         }
 
@@ -994,28 +1054,24 @@ impl GraphBuilder {
 
         let covered: f64 = intervals
             .iter()
-            .map(|&(lo, hi)| {
-                if hi < lo {
+            .map(|iv| {
+                if !iv.is_non_empty() {
                     0.0
                 } else if discrete {
-                    (hi - lo + 1.0).max(0.0)
+                    (iv.hi - iv.lo + 1.0).max(0.0)
                 } else {
-                    (hi - lo).max(0.0)
+                    (iv.hi - iv.lo).max(0.0)
                 }
             })
             .sum();
 
         // When `distinct_count` is known, `domain_min` and `domain_max` are witnessed distinct
-        // values present in the column; any range covering one (or both distinct) endpoints must
-        // match at least `1 / NDV` (or `2 / NDV`), preventing redundant bounds like
-        // `k >= 0 AND k <= 1` on a sparse `[0, 10^9]` domain from collapsing to `~2e-9`.
+        // values present in the column; any range actually including one (or both distinct)
+        // endpoints must match at least `1 / NDV` (or `2 / NDV`), while strictly open bounds that
+        // exclude an endpoint (`f > 0 AND f <= 1` on `[0, 10^9]`) do not count it.
         let endpoint_floor = if let Some(ndv) = known_ndv {
-            let contains_min = intervals
-                .iter()
-                .any(|&(lo, hi)| lo <= domain_min && domain_min <= hi);
-            let contains_max = intervals
-                .iter()
-                .any(|&(lo, hi)| lo <= domain_max && domain_max <= hi);
+            let contains_min = intervals.iter().any(|iv| iv.contains(domain_min));
+            let contains_max = intervals.iter().any(|iv| iv.contains(domain_max));
             let witnessed = if (domain_max - domain_min).abs() == 0.0 {
                 usize::from(contains_min || contains_max)
             } else {
@@ -1036,7 +1092,7 @@ impl GraphBuilder {
         domain_max: f64,
         discrete: bool,
         has_known_ndv: bool,
-    ) -> Option<Vec<(f64, f64)>> {
+    ) -> Option<Vec<DomainInterval>> {
         const MAX_INTERVALS: usize = 64;
 
         if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
@@ -1057,7 +1113,7 @@ impl GraphBuilder {
                     return None;
                 };
                 if v >= domain_min && v <= domain_max {
-                    raw.push((v, v));
+                    raw.push(DomainInterval::closed(v, v));
                 }
             }
             let merged = Self::normalize_intervals(raw, discrete);
@@ -1084,12 +1140,10 @@ impl GraphBuilder {
                     has_known_ndv,
                 )?;
                 let mut intersected = Vec::new();
-                for &(l_lo, l_hi) in &left {
-                    for &(r_lo, r_hi) in &right {
-                        let lo = l_lo.max(r_lo);
-                        let hi = l_hi.min(r_hi);
-                        if lo <= hi {
-                            intersected.push((lo, hi));
+                for &l_iv in &left {
+                    for &r_iv in &right {
+                        if let Some(iv) = l_iv.intersect(r_iv) {
+                            intersected.push(iv);
                         }
                     }
                 }
@@ -1126,43 +1180,89 @@ impl GraphBuilder {
                 if lit_discrete != discrete || !v.is_finite() {
                     return None;
                 }
-                let step = if discrete { 1.0 } else { 0.0 };
-                let (lo, hi) = match op {
-                    Operator::Eq if discrete && !has_known_ndv => (v, v),
-                    // Defer equality leaves when continuous or when `distinct_count` is known so
-                    // they retain distinct-count / fallback estimation instead of span division.
-                    Operator::Eq => return None,
-                    Operator::Lt => (domain_min, v - step),
-                    Operator::LtEq => (domain_min, v),
-                    Operator::Gt => (v + step, domain_max),
-                    Operator::GtEq => (v, domain_max),
-                    _ => return None,
-                };
-                let clipped_lo = lo.max(domain_min);
-                let clipped_hi = hi.min(domain_max);
-                if clipped_lo <= clipped_hi {
-                    Some(vec![(clipped_lo, clipped_hi)])
+                let domain = DomainInterval::closed(domain_min, domain_max);
+                let unclipped = if discrete {
+                    match op {
+                        Operator::Eq if !has_known_ndv => DomainInterval::closed(v, v),
+                        Operator::Eq => return None,
+                        Operator::Lt => DomainInterval::closed(domain_min, v - 1.0),
+                        Operator::LtEq => DomainInterval::closed(domain_min, v),
+                        Operator::Gt => DomainInterval::closed(v + 1.0, domain_max),
+                        Operator::GtEq => DomainInterval::closed(v, domain_max),
+                        _ => return None,
+                    }
                 } else {
-                    Some(vec![])
-                }
+                    match op {
+                        // Defer continuous equality leaves so they retain distinct-count / fallback
+                        // estimation instead of zero-width span division.
+                        Operator::Eq => return None,
+                        Operator::Lt => DomainInterval {
+                            lo: f64::NEG_INFINITY,
+                            hi: v,
+                            lo_inc: false,
+                            hi_inc: false,
+                        },
+                        Operator::LtEq => DomainInterval {
+                            lo: f64::NEG_INFINITY,
+                            hi: v,
+                            lo_inc: false,
+                            hi_inc: true,
+                        },
+                        Operator::Gt => DomainInterval {
+                            lo: v,
+                            hi: f64::INFINITY,
+                            lo_inc: false,
+                            hi_inc: false,
+                        },
+                        Operator::GtEq => DomainInterval {
+                            lo: v,
+                            hi: f64::INFINITY,
+                            lo_inc: true,
+                            hi_inc: false,
+                        },
+                        _ => return None,
+                    }
+                };
+                Some(unclipped.intersect(domain).into_iter().collect())
             }
             _ => None,
         }
     }
 
-    fn normalize_intervals(mut intervals: Vec<(f64, f64)>, discrete: bool) -> Vec<(f64, f64)> {
-        intervals.retain(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi);
-        intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        let gap = if discrete { 1.0 } else { 0.0 };
-        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
-        for (lo, hi) in intervals {
-            if let Some(last) = merged.last_mut()
-                && lo <= last.1 + gap
-            {
-                last.1 = last.1.max(hi);
-            } else {
-                merged.push((lo, hi));
+    fn normalize_intervals(
+        mut intervals: Vec<DomainInterval>,
+        discrete: bool,
+    ) -> Vec<DomainInterval> {
+        intervals.retain(|iv| iv.is_non_empty());
+        intervals.sort_by(|a, b| {
+            a.lo.total_cmp(&b.lo)
+                .then_with(|| b.lo_inc.cmp(&a.lo_inc))
+                .then_with(|| a.hi.total_cmp(&b.hi))
+                .then_with(|| b.hi_inc.cmp(&a.hi_inc))
+        });
+        let mut merged: Vec<DomainInterval> = Vec::with_capacity(intervals.len());
+        for iv in intervals {
+            if let Some(last) = merged.last_mut() {
+                let can_merge = if discrete {
+                    iv.lo <= last.hi + 1.0
+                } else {
+                    iv.lo < last.hi
+                        || ((iv.lo - last.hi).abs() == 0.0 && (last.hi_inc || iv.lo_inc))
+                };
+                if can_merge {
+                    if (iv.lo - last.lo).abs() == 0.0 {
+                        last.lo_inc |= iv.lo_inc;
+                    }
+                    if iv.hi > last.hi {
+                        last.hi = iv.hi;
+                        last.hi_inc = iv.hi_inc;
+                    } else if (iv.hi - last.hi).abs() == 0.0 {
+                        last.hi_inc |= iv.hi_inc;
+                    }
+                    continue;
+                }
             }
+            merged.push(iv);
         }
         merged
     }
@@ -3190,6 +3290,83 @@ mod tests {
             (sel_compound - 0.5).abs() < 1e-9,
             "sel_compound={sel_compound}"
         );
+
+        // Continuous strict-inequality endpoint regression: Float64 bounds [0.0, 1e9], NDV = 2.
+        // `f > 0.0 AND f <= 1.0` excludes `0.0` (open lower bound), so it must NOT trigger the
+        // `1 / NDV = 0.5` endpoint floor (`~1e-9`), whereas `f >= 0.0 AND f <= 1.0` includes `0.0`
+        // (`0.5`), and `f > 1.0 AND f <= 1.0` is empty (`0.0`).
+        let sparse_f_schema =
+            Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, false)]));
+        let mut sparse_f_stats = datafusion::common::Statistics::new_unknown(&sparse_f_schema);
+        sparse_f_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Float64(Some(0.0)));
+        sparse_f_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Float64(Some(1_000_000_000.0)));
+        sparse_f_stats.column_statistics[0].distinct_count = Precision::Exact(2);
+
+        let f_gt_0_le_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::Gt,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+        ));
+        let f_ge_0_le_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+        ));
+        let f_empty: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::Gt,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+        ));
+
+        let sel_open = builder.estimate_filter_selectivity(
+            &f_gt_0_le_1,
+            &sparse_f_schema,
+            &sparse_f_stats,
+            20,
+        );
+        let sel_closed = builder.estimate_filter_selectivity(
+            &f_ge_0_le_1,
+            &sparse_f_schema,
+            &sparse_f_stats,
+            20,
+        );
+        let sel_empty =
+            builder.estimate_filter_selectivity(&f_empty, &sparse_f_schema, &sparse_f_stats, 20);
+        assert!(
+            (sel_open - 1e-9).abs() < 1e-12,
+            "sel_open={sel_open}, expected=1e-9"
+        );
+        assert!(
+            (sel_closed - 0.5).abs() < 1e-9,
+            "sel_closed={sel_closed}, expected=0.5"
+        );
+        assert_eq!(sel_empty, 0.0);
 
         Ok(())
     }
