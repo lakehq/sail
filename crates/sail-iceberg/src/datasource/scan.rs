@@ -3,9 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
@@ -371,10 +369,7 @@ impl IcebergScan {
         &self,
         session: &dyn Session,
         condition: &Expr,
-    ) -> Result<Vec<String>> {
-        if self.snapshot.is_none() {
-            return Ok(Vec::new());
-        }
+    ) -> Result<(Vec<String>, crate::operations::conflict::OverwriteFilter)> {
         let default_spec = self
             .partition_specs
             .iter()
@@ -384,14 +379,7 @@ impl IcebergScan {
                     "Iceberg table metadata has no default partition spec".to_string(),
                 )
             })?;
-        let identity_fields = default_spec
-            .fields()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, field)| {
-                matches!(field.transform, Transform::Identity).then_some((field.source_id, index))
-            })
-            .collect::<HashMap<_, _>>();
+        let identity_fields = crate::operations::conflict::identity_partition_fields(default_spec);
         for column in condition.column_refs() {
             let field = self.schema.field_by_name(&column.name).ok_or_else(|| {
                 datafusion::common::DataFusionError::Plan(format!(
@@ -407,6 +395,27 @@ impl IcebergScan {
                     ),
                 ));
             }
+        }
+
+        // Each file is probed with a single planning-only row that carries the file's
+        // identity-partition values and NULL for every other column. The probe schema
+        // keeps the table's names and types but lets every column hold that NULL, since
+        // a required column would otherwise reject the probe row.
+        let probe_schema = Arc::new(ArrowSchema::new_with_metadata(
+            self.arrow_schema
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+            self.arrow_schema.metadata().clone(),
+        ));
+        let df_schema = probe_schema.clone().to_dfschema()?;
+        let predicate = session.create_physical_expr(condition.clone(), &df_schema)?;
+        let overwrite_filter =
+            crate::operations::conflict::OverwriteFilter::new(predicate, probe_schema);
+
+        if self.snapshot.is_none() {
+            return Ok((Vec::new(), overwrite_filter));
         }
 
         let table_url = Url::parse(&self.table_uri)
@@ -429,66 +438,15 @@ impl IcebergScan {
             .into_iter()
             .map(|file| file.data_file)
             .collect::<Vec<_>>();
-        // Each file is probed with a single planning-only row that carries the file's
-        // identity-partition values and NULL for every other column. The probe schema
-        // keeps the table's names and types but lets every column hold that NULL, since
-        // a required column would otherwise reject the probe row.
-        let probe_schema = Arc::new(ArrowSchema::new_with_metadata(
-            self.arrow_schema
-                .fields()
-                .iter()
-                .map(|field| field.as_ref().clone().with_nullable(true))
-                .collect::<Vec<_>>(),
-            self.arrow_schema.metadata().clone(),
-        ));
-        let df_schema = probe_schema.clone().to_dfschema()?;
-        let predicate = session.create_physical_expr(condition.clone(), &df_schema)?;
         let mut paths = Vec::new();
         for file in files {
-            if file.partition_spec_id != default_spec.spec_id()
-                || file.partition.len() != default_spec.fields().len()
-            {
-                return Err(datafusion::common::DataFusionError::NotImplemented(
-                    "predicate overwrite is not supported for Iceberg tables with incomparable live partition specs"
-                        .to_string(),
-                ));
-            }
-            let columns = probe_schema
-                .fields()
-                .iter()
-                .map(|arrow_field| {
-                    let scalar = self
-                        .schema
-                        .field_by_name(arrow_field.name())
-                        .and_then(|field| {
-                            identity_fields
-                                .get(&field.id)
-                                .copied()
-                                .and_then(|index| file.partition.get(index))
-                                .and_then(Option::as_ref)
-                                .map(|literal| to_scalar(literal, &field.field_type))
-                        })
-                        .unwrap_or_else(|| ScalarValue::try_from(arrow_field.data_type()));
-                    scalar?.to_array_of_size(1)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let batch = RecordBatch::try_new(probe_schema.clone(), columns)?;
-            let result = predicate.evaluate(&batch)?.into_array(1)?;
-            let result = result
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| {
-                    datafusion::common::DataFusionError::Plan(
-                        "Iceberg overwrite predicate did not evaluate to boolean".to_string(),
-                    )
-                })?;
-            if !result.is_null(0) && result.value(0) {
+            if overwrite_filter.matches_file(&file, &self.schema, default_spec, &identity_fields)? {
                 paths.push(file.file_path);
             }
         }
         paths.sort();
         paths.dedup();
-        Ok(paths)
+        Ok((paths, overwrite_filter))
     }
 
     fn projected_arrow_schema(&self, projection: Option<&Vec<usize>>) -> Result<Arc<ArrowSchema>> {
@@ -1742,6 +1700,7 @@ impl IcebergScan {
 mod tests {
     use super::*;
     use crate::spec::types::{NestedField, PrimitiveLiteral, PrimitiveType, Type};
+    use datafusion::arrow::record_batch::RecordBatch;
 
     fn statistics_fixture() -> Result<(IcebergScan, DataFile)> {
         let schema = Schema::builder()
@@ -2683,7 +2642,7 @@ mod tests {
         let context = SessionContext::new();
         commit_data_files(&mut read_scan, &context, spec, files).await?;
 
-        let paths = read_scan
+        let (paths, _filter) = read_scan
             .predicate_overwrite_paths(&context.state(), &col("k").eq(lit("a")))
             .await?;
         assert_eq!(paths, vec!["k=a/data.parquet".to_string()]);

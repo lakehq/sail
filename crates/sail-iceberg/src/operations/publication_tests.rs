@@ -381,11 +381,10 @@ async fn writers_from_one_base_share_a_codec_key() -> TestResult {
                     );
                     f.store.bootstrap_release.wait().await;
                     let result = pending.await?;
-                    // Metadata-only ALTER and a compatible ordinary append may re-prepare on conflict.
-                    // A first append or replacement must not reuse old-schema outputs on a newer base.
+                    // Metadata-only ALTER and a compatible append may re-prepare on conflict.
+                    // A replacement must not reuse old-schema outputs on a newer base.
                     let retry_ok = matches!(loser, Writer::Alter)
-                        || (populated
-                            && matches!((loser, winner), (Writer::Append, Writer::Alter)));
+                        || matches!((loser, winner), (Writer::Append, Writer::Alter));
                     assert_eq!(
                         result.is_ok(),
                         retry_ok,
@@ -413,8 +412,9 @@ async fn writers_from_one_base_share_a_codec_key() -> TestResult {
                         final_metadata.current_schema(),
                         winner_metadata.current_schema()
                     );
-                    if populated && matches!((loser, winner), (Writer::Append, Writer::Alter)) {
-                        assert_eq!(rows(&f.context, &final_metadata).await?, vec![0, 1]);
+                    if matches!((loser, winner), (Writer::Append, Writer::Alter)) {
+                        let expected = if populated { vec![0, 1] } else { vec![1] };
+                        assert_eq!(rows(&f.context, &final_metadata).await?, expected);
                     } else {
                         assert_eq!(
                             final_metadata.current_snapshot_id,

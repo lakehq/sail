@@ -1306,6 +1306,12 @@ message IcebergCommitExecNode {
   }
   // Typed private replacement metadata and staged catalog identity, never a live guard.
   optional string table_replacement_json = 11;
+  optional IcebergOverwriteFilter overwrite_filter = 12;
+}
+
+message IcebergOverwriteFilter {
+  bytes predicate = 1;
+  bytes probe_schema = 2;
 }
 
 message IcebergRewriteDataFilesOutput {

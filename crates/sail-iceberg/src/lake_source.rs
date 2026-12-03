@@ -978,7 +978,7 @@ pub(crate) async fn plan_iceberg_write(
             .map(Snapshot::snapshot_id)
     });
     validate_scoped_overwrite_table(&mode, table.is_some())?;
-    let removed_data_file_paths = if let PhysicalSinkMode::OverwriteIf {
+    let (removed_data_file_paths, overwrite_filter) = if let PhysicalSinkMode::OverwriteIf {
         condition: Some(condition),
         ..
     } = &mode
@@ -989,12 +989,13 @@ pub(crate) async fn plan_iceberg_write(
             )
         })?;
         let read_options = IcebergReadOptions::resolve(ctx, vec![])?;
-        table
+        let (paths, filter) = table
             .new_scan(&read_options)?
             .predicate_overwrite_paths(ctx, &condition.expr)
-            .await?
+            .await?;
+        (paths, Some(filter))
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     if let Some(existing_partitions) = &existing_partition_columns
@@ -1159,7 +1160,8 @@ pub(crate) async fn plan_iceberg_write(
     } else if matches!(mode, PhysicalSinkMode::OverwriteIf { .. }) {
         builder = builder
             .with_expected_snapshot_id(expected_snapshot_id)
-            .with_removed_data_file_paths(removed_data_file_paths);
+            .with_removed_data_file_paths(removed_data_file_paths)
+            .with_overwrite_filter(overwrite_filter);
     } else if matches!(mode, PhysicalSinkMode::OverwritePartitions) {
         builder = builder
             .with_expected_snapshot_id(expected_snapshot_id)

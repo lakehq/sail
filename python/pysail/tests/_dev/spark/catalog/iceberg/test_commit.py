@@ -2129,3 +2129,70 @@ def test_remove_orphan_files_uses_rest_pointer(spark, iceberg_rest_endpoint, sea
     finally:
         spark.catalog.dropTempView("rest_inventory")
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("same_partition", [False, True], ids=["disjoint", "same_partition"])
+def test_concurrent_dynamic_partition_overwrite_rest_catalog(
+    spark: SparkSession,
+    gated_remote: str,
+    commit_gate_proxy: tuple[str, _CommitGate],
+    iceberg_rest_endpoint: str,
+    same_partition: bool,
+) -> None:
+    """Issue #3161: concurrent dynamic partition overwrites on REST catalog rebase on disjoint partitions and conflict on the same partition."""
+    table_name = f"concurrent_dyn_ow_{'same' if same_partition else 'disjoint'}_t"
+    table_fqn = f"{NAMESPACE}.{table_name}"
+    spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_fqn} (id INT, part STRING)
+        USING iceberg
+        PARTITIONED BY (part)
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_fqn} VALUES (1, 'p1'), (2, 'p2')")  # noqa: S608
+        _, gate = commit_gate_proxy
+        with spark_session_factory(gated_remote) as sessions:
+            slow = sessions.create()
+            slow.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+            gate.arm(NAMESPACE, table_name)
+
+            def slow_overwrite() -> None:
+                slow.createDataFrame([(10, "p1")], schema="id INT, part STRING").writeTo(
+                    table_fqn
+                ).overwritePartitions()
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(slow_overwrite)
+                try:
+                    if not gate.arrived.wait(timeout=60):
+                        outcome = future.exception(timeout=1) if future.done() else "still running"
+                        pytest.fail(f"Dynamic overwrite did not reach the REST commit gate: {outcome}")
+                    concurrent_part = "p1" if same_partition else "p2"
+                    spark.createDataFrame(
+                        [(20, concurrent_part)], schema="id INT, part STRING"
+                    ).writeTo(table_fqn).overwritePartitions()
+                    fast_commit = _load_table(iceberg_rest_endpoint, table_name)
+                finally:
+                    gate.release.set()
+
+                if same_partition:
+                    with pytest.raises(Exception, match="(?i)conflict"):
+                        future.result(timeout=60)
+                else:
+                    future.result(timeout=60)
+
+        assert gate.completed.wait(timeout=10)
+        assert gate.response_status == HTTP_CONFLICT
+
+        after = _load_table(iceberg_rest_endpoint, table_name)
+        rows = sorted((row.id, row.part) for row in spark.table(table_fqn).collect())
+        if same_partition:
+            assert after["metadata-location"] == fast_commit["metadata-location"]
+            assert rows == [(2, "p2"), (20, "p1")]
+        else:
+            assert after["metadata-location"] != fast_commit["metadata-location"]
+            assert rows == [(10, "p1"), (20, "p2")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
