@@ -729,44 +729,59 @@ impl JobScheduler {
     /// Returns the cause of the task failures of the job, if any task attempt has
     /// failed with a known cause.
     fn find_job_failure_cause(job: &JobDescriptor) -> Option<CommonErrorCause> {
-        let mut primary_causes: HashMap<(usize, usize), Vec<&CommonErrorCause>> = HashMap::new();
+        let mut failed_causes: HashMap<(usize, usize), Vec<&CommonErrorCause>> = HashMap::new();
+        let mut canceled_causes: HashMap<(usize, usize), Vec<&CommonErrorCause>> = HashMap::new();
         let mut aborted_causes: HashMap<(usize, usize), Vec<&CommonErrorCause>> = HashMap::new();
+        let mut bare_aborted: HashMap<(usize, usize), Vec<&CommonErrorCause>> = HashMap::new();
         let mut primary_terminal = None;
         let mut aborted_terminal = None;
         for (s, stage) in job.stages.iter().enumerate() {
             for (t, task) in stage.tasks.iter().enumerate() {
                 for attempt in task.attempts.iter() {
-                    if let Some(cause) = &attempt.cause {
-                        match cause {
-                            CommonErrorCause::CommitStateUnknown(_) => {
-                                return Some(cause.clone());
-                            }
-                            CommonErrorCause::StreamAborted(Some(inner))
-                                if matches!(
-                                    inner.as_ref(),
-                                    CommonErrorCause::CommitStateUnknown(_)
-                                ) =>
-                            {
-                                return Some((**inner).clone());
-                            }
-                            _ => {}
+                    let Some(cause) = &attempt.cause else {
+                        continue;
+                    };
+                    match cause {
+                        CommonErrorCause::CommitStateUnknown(_) => {
+                            return Some(cause.clone());
                         }
-                        if !cause.is_retryable() {
-                            if matches!(cause, CommonErrorCause::StreamAborted(_)) {
-                                aborted_terminal.get_or_insert(cause);
-                            } else {
-                                primary_terminal.get_or_insert(cause);
-                            }
+                        CommonErrorCause::StreamAborted(Some(inner))
+                            if matches!(
+                                inner.as_ref(),
+                                CommonErrorCause::CommitStateUnknown(_)
+                            ) =>
+                        {
+                            return Some((**inner).clone());
+                        }
+                        _ => {}
+                    }
+                    if !cause.is_retryable() {
+                        if matches!(cause, CommonErrorCause::StreamAborted(_)) {
+                            aborted_terminal.get_or_insert(cause);
+                        } else {
+                            primary_terminal.get_or_insert(cause);
                         }
                     }
-                    if matches!(attempt.state, TaskState::Failed)
-                        && let Some(cause) = &attempt.cause
-                    {
-                        if matches!(cause, CommonErrorCause::StreamAborted(_)) {
+                    match (attempt.state, cause) {
+                        (
+                            TaskState::Failed | TaskState::Canceled,
+                            CommonErrorCause::StreamAborted(Some(_)),
+                        ) => {
                             aborted_causes.entry((s, t)).or_default().push(cause);
-                        } else {
-                            primary_causes.entry((s, t)).or_default().push(cause);
                         }
+                        (
+                            TaskState::Failed | TaskState::Canceled,
+                            CommonErrorCause::StreamAborted(None),
+                        ) => {
+                            bare_aborted.entry((s, t)).or_default().push(cause);
+                        }
+                        (TaskState::Failed, _) => {
+                            failed_causes.entry((s, t)).or_default().push(cause);
+                        }
+                        (TaskState::Canceled, _) => {
+                            canceled_causes.entry((s, t)).or_default().push(cause);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -790,17 +805,16 @@ impl JobScheduler {
                 })
                 .and_then(|(_, causes)| causes.last().map(|cause| (*cause).clone()))
         };
-        // Prefer direct task failures over secondary stream-abort errors observed by consumers,
-        // and prefer stream-aborts carrying a producer cause over bare stream-aborts.
-        most_frequent(&primary_causes).or_else(|| {
-            aborted_causes
-                .values()
-                .flat_map(|v| v.iter().copied())
-                .find(|c| matches!(c, CommonErrorCause::StreamAborted(Some(_))))
-                .cloned()
-                .or_else(|| most_frequent(&aborted_causes))
-                .map(unwrap_aborted)
-        })
+        // Prefer direct `Failed` task causes first, then direct causes recorded on
+        // cascade-canceled attempts, and finally secondary `StreamAborted` causes
+        // (preferring aborts carrying a producer cause over bare aborts).
+        most_frequent(&failed_causes)
+            .or_else(|| most_frequent(&canceled_causes))
+            .or_else(|| {
+                most_frequent(&aborted_causes)
+                    .or_else(|| most_frequent(&bare_aborted))
+                    .map(unwrap_aborted)
+            })
     }
 
     /// Determine the actions needed in the driver to clean up the job.
@@ -2465,6 +2479,54 @@ pub(super) mod tests {
         assert!(matches!(
             JobScheduler::infer_job_failure_cause(&aborted_only),
             CommonErrorCause::CommitStateUnknown(message) if message == "ambiguous"
+        ));
+
+        // When a consumer fails with `StreamAborted(None)` first and cascade-cancels the
+        // producer attempt before the producer's `Failed` status arrives, `update_task` retains
+        // `TaskState::Canceled` alongside the producer's primary `cause`. The primary cause
+        // must still win over the consumer's `StreamAborted(None)`.
+        let mut cascade_canceled_primary = make_job()?;
+        cascade_canceled_primary.stages[0].tasks[0]
+            .attempts
+            .push(attempt(
+                TaskState::Canceled,
+                Some(CommonErrorCause::Execution(
+                    "upstream primary failure".into(),
+                )),
+            ));
+        cascade_canceled_primary.stages[1].tasks[0]
+            .attempts
+            .push(attempt(TaskState::Failed, Some(consumer_abort(None))));
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&cascade_canceled_primary),
+            CommonErrorCause::Execution(message) if message == "upstream primary failure"
+        ));
+
+        // A direct `TaskState::Failed` cause on a higher partition `(0, 1)` must strictly beat
+        // cancellation-induced non-`StreamAborted` causes recorded on a lower `TaskState::Canceled`
+        // sibling `(0, 0)` even if the canceled sibling failed more times.
+        let mut failed_beats_canceled = make_job()?;
+        for _ in 0..2 {
+            failed_beats_canceled.stages[0].tasks[0]
+                .attempts
+                .push(attempt(
+                    TaskState::Canceled,
+                    Some(CommonErrorCause::Unknown(
+                        "invalid argument: task or job has been canceled".into(),
+                    )),
+                ));
+        }
+        failed_beats_canceled.stages[0].tasks[1]
+            .attempts
+            .push(attempt(
+                TaskState::Failed,
+                Some(CommonErrorCause::ArrowDivideByZero(
+                    "division by zero".into(),
+                )),
+            ));
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&failed_beats_canceled),
+            CommonErrorCause::ArrowDivideByZero(message) if message == "division by zero"
         ));
         Ok(())
     }
