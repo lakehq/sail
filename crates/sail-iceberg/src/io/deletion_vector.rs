@@ -111,6 +111,7 @@ pub(crate) struct DeletionVectorEncoder<'a> {
     blobs: Vec<serde_json::Value>,
     entries: Vec<DataFile>,
     footer_size: usize,
+    metadata_bytes: usize,
 }
 
 impl<'a> DeletionVectorEncoder<'a> {
@@ -122,11 +123,26 @@ impl<'a> DeletionVectorEncoder<'a> {
             blobs: Vec::new(),
             entries: Vec::new(),
             footer_size: 0,
+            metadata_bytes: 0,
         }
     }
 
-    pub(crate) fn buffered_bytes(&self) -> usize {
-        self.bytes.len()
+    /// Estimate total heap memory owned by this encoder, including spare buffer capacity,
+    /// retained JSON descriptors, `DataFile` entries, referenced paths, and partition values.
+    pub(crate) fn memory_size(&self) -> usize {
+        self.bytes
+            .capacity()
+            .saturating_add(
+                self.blobs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<serde_json::Value>()),
+            )
+            .saturating_add(
+                self.entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<DataFile>()),
+            )
+            .saturating_add(self.metadata_bytes)
     }
 
     pub(crate) fn push(
@@ -160,6 +176,7 @@ impl<'a> DeletionVectorEncoder<'a> {
             let prev_blobs = std::mem::take(&mut self.blobs);
             let prev_entries = std::mem::take(&mut self.entries);
             self.footer_size = 0;
+            self.metadata_bytes = 0;
             rolled = Some(finish_encoded_puffin(
                 self.data_url,
                 prev_bytes,
@@ -172,6 +189,16 @@ impl<'a> DeletionVectorEncoder<'a> {
         self.bytes.extend_from_slice(&blob);
         self.blobs.push(descriptor);
         self.footer_size += descriptor_size;
+        let entry_heap = descriptor_size
+            .saturating_mul(4)
+            .saturating_add(vector.referenced_data_file.len())
+            .saturating_add(
+                vector
+                    .partition
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Option<Literal>>()),
+            );
+        self.metadata_bytes = self.metadata_bytes.saturating_add(entry_heap);
         self.entries.push(DataFile {
             content: DataContentType::PositionDeletes,
             file_path: String::new(),

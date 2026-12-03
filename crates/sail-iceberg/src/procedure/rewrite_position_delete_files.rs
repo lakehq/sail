@@ -270,7 +270,7 @@ pub(crate) struct PreparedPositionDeleteRewrite {
 
 async fn stage_object_now(
     store: &StoreContext,
-    cleanup: &mut CreatedPathCleanup,
+    cleanup: &Mutex<CreatedPathCleanup>,
     path: &str,
     bytes: Vec<u8>,
     guard: StagedBytesGuard,
@@ -289,7 +289,10 @@ async fn stage_object_now(
     drop(guard);
     match result {
         Ok(_) => {
-            cleanup.register_at(base.clone(), object_path);
+            cleanup
+                .lock()
+                .map_err(|_| DataFusionError::Internal("Poisoned cleanup mutex".into()))?
+                .register_at(base.clone(), object_path);
             Ok(())
         }
         Err(error) => Err(error.into()),
@@ -706,7 +709,7 @@ impl RewritePositionDeleteFiles {
         memory_tracker: Arc<CoordinatorMemoryTracker>,
         max_output_bytes: usize,
     ) -> Result<PreparedPositionDeleteRewrite> {
-        let mut cleanup = CreatedPathCleanup::new(store.clone());
+        let cleanup = Arc::new(Mutex::new(CreatedPathCleanup::new(store.clone())));
         match self
             .prepare_with_limits_inner(
                 ctx,
@@ -717,13 +720,26 @@ impl RewritePositionDeleteFiles {
                 read_budget,
                 memory_tracker,
                 max_output_bytes,
-                &mut cleanup,
+                &cleanup,
             )
             .await
         {
-            Ok(operation) => Ok(PreparedPositionDeleteRewrite { operation, cleanup }),
+            Ok(operation) => {
+                let cleanup = {
+                    let mut guard = cleanup
+                        .lock()
+                        .map_err(|_| DataFusionError::Internal("Poisoned cleanup mutex".into()))?;
+                    std::mem::replace(&mut *guard, CreatedPathCleanup::new(store.clone()))
+                };
+                Ok(PreparedPositionDeleteRewrite { operation, cleanup })
+            }
             Err(error) => {
-                cleanup.cleanup().await;
+                let taken = cleanup.lock().ok().map(|mut guard| {
+                    std::mem::replace(&mut *guard, CreatedPathCleanup::new(store.clone()))
+                });
+                if let Some(mut cleanup) = taken {
+                    cleanup.cleanup().await;
+                }
                 Err(error)
             }
         }
@@ -740,7 +756,7 @@ impl RewritePositionDeleteFiles {
         mut read_budget: ManifestReadBudget,
         memory_tracker: Arc<CoordinatorMemoryTracker>,
         max_output_bytes: usize,
-        cleanup: &mut CreatedPathCleanup,
+        cleanup: &Arc<Mutex<CreatedPathCleanup>>,
     ) -> Result<PreparedSnapshotOperation> {
         let custom_snapshot_properties = session_snapshot_properties(ctx.session_config())
             .map_err(|error| DataFusionError::Plan(error.to_string()))?;
@@ -1255,7 +1271,7 @@ impl RewritePositionDeleteFiles {
                     // Release the consumed source bitmap reservation before charging the encoded
                     // Puffin buffer or staged output so input and output are not double-counted.
                     state_guard.shrink_by(entry_bytes);
-                    encoder_guard.try_resize(encoder.buffered_bytes())?;
+                    encoder_guard.try_resize(encoder.memory_size())?;
                     if let Some(puffin_file) = rolled {
                         let guard = staged_budget.try_reserve(puffin_file.bytes.len())?;
                         stage_object_now(
@@ -1314,6 +1330,7 @@ impl RewritePositionDeleteFiles {
                     let live_data_files = Arc::clone(&live_data_files);
                     let tracker = Arc::clone(&memory_tracker);
                     let staged_budget = Arc::clone(&staged_budget);
+                    let cleanup = Arc::clone(cleanup);
                     let data_url = data_url.clone();
                     let parquet_properties = parquet_properties.clone();
                     async move {
@@ -1330,6 +1347,8 @@ impl RewritePositionDeleteFiles {
                             Vec::new()
                         } else {
                             encode_v2_position_delete_files(
+                                &store,
+                                &cleanup,
                                 &data_url,
                                 group.spec_id,
                                 &group.partition,
@@ -1356,8 +1375,7 @@ impl RewritePositionDeleteFiles {
                     &mut rewritten_bytes_count,
                 )?;
                 changed_partitions.insert(group.partition_key);
-                for (file_path, bytes, df, guard) in group_written {
-                    stage_object_now(store, cleanup, &file_path, bytes, guard).await?;
+                for df in group_written {
                     added_entries.push(AddedDeleteEntry {
                         data_file: df,
                         data_sequence_number: group.max_data_sequence_number,
@@ -2356,7 +2374,10 @@ fn string_value_at<'a>(array: &'a dyn Array, row: usize, file_path: &str) -> Res
     exec_err!("Position-delete file {file_path} '{POS_DELETE_FILE_PATH_COL}' column is not Utf8")
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn encode_v2_position_delete_files(
+    store: &StoreContext,
+    cleanup: &Mutex<CreatedPathCleanup>,
     data_url: &Url,
     spec_id: i32,
     partition: &[Option<Literal>],
@@ -2365,7 +2386,7 @@ async fn encode_v2_position_delete_files(
     write_max_file_size: u64,
     parquet_properties: &WriterProperties,
     staged_budget: &Arc<SharedStagedBudget>,
-) -> Result<Vec<(String, Vec<u8>, DataFile, StagedBytesGuard)>> {
+) -> Result<Vec<DataFile>> {
     let arrow_schema = Arc::new(position_delete_arrow_schema());
     let chunk_rows = (write_max_file_size / 32).clamp(64, 8192) as usize;
     let mut out = Vec::new();
@@ -2426,7 +2447,7 @@ async fn encode_v2_position_delete_files(
                     }
 
                     drop(writer_mem_guard);
-                    let finished = finish_v2_delete_parquet(
+                    let (file_path, bytes, df, guard) = finish_v2_delete_parquet(
                         data_url,
                         spec_id,
                         partition,
@@ -2438,7 +2459,8 @@ async fn encode_v2_position_delete_files(
                         )),
                     )
                     .await?;
-                    out.push(finished);
+                    stage_object_now(store, cleanup, &file_path, bytes, guard).await?;
+                    out.push(df);
                 }
                 map_guard.shrink_by(entry_bytes);
             }
@@ -2557,10 +2579,11 @@ async fn encode_v2_position_delete_files(
                 } else {
                     None
                 };
-                let finished =
+                let (file_path, bytes, df, guard) =
                     finish_v2_delete_parquet(data_url, spec_id, partition, writer, single_ref)
                         .await?;
-                out.push(finished);
+                stage_object_now(store, cleanup, &file_path, bytes, guard).await?;
+                out.push(df);
             }
         }
     }
@@ -3068,7 +3091,10 @@ mod tests {
                 RoaringTreemap::from_iter(0..200),
             )
             .expect("union");
+        let mut setup_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
         let mut written = encode_v2_position_delete_files(
+            &store,
+            &setup_cleanup,
             &data_url,
             0,
             &[],
@@ -3080,12 +3106,8 @@ mod tests {
         )
         .await
         .expect("encode delete parquet");
-        let (del_uri, del_bytes, del_df, _del_guard) = written.remove(0);
-        let (base_store, del_obj_path) = store.resolve(&del_uri).expect("resolve del");
-        base_store
-            .put(&del_obj_path, del_bytes.into())
-            .await
-            .expect("put del");
+        setup_cleanup.get_mut().expect("lock").disarm();
+        let del_df = written.remove(0);
 
         // Pre-counted data manifest with 2 live data entries.
         let data_meta = ManifestMetadata::new(
@@ -3340,7 +3362,10 @@ mod tests {
                 RoaringTreemap::from_iter(0..10),
             )
             .expect("union");
+        let mut setup_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
         let mut written = encode_v2_position_delete_files(
+            &store,
+            &setup_cleanup,
             &data_url,
             0,
             &p1,
@@ -3352,12 +3377,8 @@ mod tests {
         )
         .await
         .expect("encode delete parquet");
-        let (del_uri, del_bytes, del_df_p1, _guard) = written.remove(0);
-        let (base_store, del_obj_path) = store.resolve(&del_uri).expect("resolve del");
-        base_store
-            .put(&del_obj_path, del_bytes.into())
-            .await
-            .expect("put del");
+        setup_cleanup.get_mut().expect("lock").disarm();
+        let del_df_p1 = written.remove(0);
 
         let make_data_file = |path: String, partition: Vec<Option<Literal>>| DataFile {
             content: DataContentType::Data,
@@ -3649,10 +3670,13 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_v2_encoders_share_staged_output_budget_and_memory_tracker() {
+        let table_url = Url::parse("memory://bucket/table/").expect("table url");
         let data_url = Url::parse("memory://bucket/table/data/").expect("data url");
+        let store = StoreContext::new(Arc::new(InMemory::new()), &table_url).expect("store");
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
         let probe_tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
         let probe_budget = SharedStagedBudget::new(MAX_OUTPUT_BYTES, Arc::clone(&probe_tracker));
+        let mut probe_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
 
         let mut probe_map = TrackedPositionMap::new(Arc::clone(&probe_tracker));
         probe_map
@@ -3662,6 +3686,8 @@ mod tests {
             )
             .expect("probe union");
         let probe_out = encode_v2_position_delete_files(
+            &store,
+            &probe_cleanup,
             &data_url,
             0,
             &[],
@@ -3673,62 +3699,134 @@ mod tests {
         )
         .await
         .expect("probe encode");
-        let single_file_len = probe_out[0].1.len();
-        drop(probe_out);
+        probe_cleanup.get_mut().expect("lock").disarm();
+        let single_file_len = probe_out[0].file_size_in_bytes as usize;
         assert_eq!(probe_tracker.state.lock().expect("lock").1, 0);
 
-        // Shared limit allows 1 encoded Parquet file across all concurrent groups, not 4.
+        // Shared limit allows 1 in-flight encoded Parquet file across concurrent groups, not 2.
         let shared_limit = single_file_len + (single_file_len / 2);
         let tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
         let shared_budget = SharedStagedBudget::new(shared_limit, Arc::clone(&tracker));
+        let cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
 
-        let futs: Vec<_> = (0..4)
-            .map(|idx| {
-                let data_url = data_url.clone();
-                let tracker = Arc::clone(&tracker);
-                let shared_budget = Arc::clone(&shared_budget);
-                async move {
-                    let mut map = TrackedPositionMap::new(tracker);
-                    map.union_bitmap(
-                        &format!("memory://bucket/table/data/data-{idx}.parquet"),
-                        RoaringTreemap::from_iter(0..200),
-                    )?;
-                    encode_v2_position_delete_files(
-                        &data_url,
-                        0,
-                        &[],
-                        map,
-                        PositionDeleteGranularity::Partition,
-                        64 * 1024 * 1024,
-                        &WriterProperties::default(),
-                        &shared_budget,
-                    )
-                    .await
-                }
-            })
-            .collect();
-
-        let err = futures::stream::iter(futs)
-            .buffered(4)
-            .try_collect::<Vec<_>>()
-            .await
-            .err()
-            .expect("concurrent v2 encoders must hit shared staged budget");
+        // Hold an active in-flight reservation representing a peer concurrent encoder.
+        let peer_guard = shared_budget
+            .try_reserve(single_file_len)
+            .expect("peer reserve");
+        let mut map = TrackedPositionMap::new(Arc::clone(&tracker));
+        map.union_bitmap(
+            "memory://bucket/table/data/data-1.parquet",
+            RoaringTreemap::from_iter(0..200),
+        )
+        .expect("union");
+        let err = encode_v2_position_delete_files(
+            &store,
+            &cleanup,
+            &data_url,
+            0,
+            &[],
+            map,
+            PositionDeleteGranularity::Partition,
+            64 * 1024 * 1024,
+            &WriterProperties::default(),
+            &shared_budget,
+        )
+        .await
+        .expect_err("concurrent v2 encoder must hit shared staged budget");
         assert!(
             err.to_string().contains("staged output byte limit"),
             "unexpected error: {err}"
         );
+        drop(peer_guard);
         assert_eq!(tracker.state.lock().expect("lock").1, 0);
         assert_eq!(*shared_budget.used.lock().expect("lock"), 0);
     }
 
     #[tokio::test]
+    async fn single_group_rolling_multiple_v2_files_exceeds_working_budget() {
+        let table_url = Url::parse("memory://bucket/roll-table/").expect("table url");
+        let data_url = Url::parse("memory://bucket/roll-table/data/").expect("data url");
+        let store = StoreContext::new(Arc::new(InMemory::new()), &table_url).expect("store");
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
+        let probe_tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
+        let probe_budget = SharedStagedBudget::new(MAX_OUTPUT_BYTES, Arc::clone(&probe_tracker));
+        let mut probe_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
+
+        let mut probe_map = TrackedPositionMap::new(Arc::clone(&probe_tracker));
+        probe_map
+            .union_bitmap(
+                "memory://bucket/roll-table/data/data-0.parquet",
+                RoaringTreemap::from_iter(0..200),
+            )
+            .expect("probe union");
+        let probe_out = encode_v2_position_delete_files(
+            &store,
+            &probe_cleanup,
+            &data_url,
+            0,
+            &[],
+            probe_map,
+            PositionDeleteGranularity::File,
+            64 * 1024 * 1024,
+            &WriterProperties::default(),
+            &probe_budget,
+        )
+        .await
+        .expect("probe encode");
+        probe_cleanup.get_mut().expect("lock").disarm();
+        let single_file_len = probe_out[0].file_size_in_bytes as usize;
+
+        // One single group with 3 target files produces 3 rolled Parquet files whose combined size
+        // (3 * single_file_len) exceeds working_limit (1.5 * single_file_len).
+        let working_limit = single_file_len + (single_file_len / 2);
+        let tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
+        let shared_budget = SharedStagedBudget::new(working_limit, Arc::clone(&tracker));
+        let mut cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
+
+        let mut group_map = TrackedPositionMap::new(Arc::clone(&tracker));
+        for idx in 0..3 {
+            group_map
+                .union_bitmap(
+                    &format!("memory://bucket/roll-table/data/data-{idx}.parquet"),
+                    RoaringTreemap::from_iter(0..200),
+                )
+                .expect("group union");
+        }
+        let written = encode_v2_position_delete_files(
+            &store,
+            &cleanup,
+            &data_url,
+            0,
+            &[],
+            group_map,
+            PositionDeleteGranularity::File,
+            64 * 1024 * 1024,
+            &WriterProperties::default(),
+            &shared_budget,
+        )
+        .await
+        .expect("single group rolling multiple files must stage each file immediately");
+        assert_eq!(written.len(), 3);
+        let total_written: usize = written
+            .iter()
+            .map(|df| df.file_size_in_bytes as usize)
+            .sum();
+        assert!(total_written > working_limit);
+        assert_eq!(tracker.state.lock().expect("lock").1, 0);
+        assert_eq!(*shared_budget.used.lock().expect("lock"), 0);
+        cleanup.get_mut().expect("lock").disarm();
+    }
+
+    #[tokio::test]
     async fn v2_budgeted_parquet_sink_enforces_limit_during_write() {
+        let table_url = Url::parse("memory://bucket/table/").expect("table url");
         let data_url = Url::parse("memory://bucket/table/data/").expect("data url");
+        let store = StoreContext::new(Arc::new(InMemory::new()), &table_url).expect("store");
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
         let tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
         // Tiny 256-byte staged output limit: smaller than a single encoded Parquet file.
         let tiny_budget = SharedStagedBudget::new(256, Arc::clone(&tracker));
+        let cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
 
         let mut map = TrackedPositionMap::new(Arc::clone(&tracker));
         map.union_bitmap(
@@ -3737,6 +3835,8 @@ mod tests {
         )
         .expect("union");
         let err = encode_v2_position_delete_files(
+            &store,
+            &cleanup,
             &data_url,
             0,
             &[],
@@ -3747,8 +3847,7 @@ mod tests {
             &tiny_budget,
         )
         .await
-        .err()
-        .expect("budgeted parquet sink must reject writes exceeding staged limit");
+        .expect_err("budgeted parquet sink must reject writes exceeding staged limit");
         assert!(
             err.to_string().contains("staged output byte limit"),
             "unexpected error: {err}"
@@ -3993,7 +4092,7 @@ mod tests {
             );
             state_guard.shrink_by(bytes);
             encoder_guard
-                .try_resize(encoder.buffered_bytes())
+                .try_resize(encoder.memory_size())
                 .expect("encoder resize");
         }
         drop(state_guard);
@@ -4103,7 +4202,10 @@ mod tests {
             tracked
                 .union_bitmap(&data_path, RoaringTreemap::from_iter(0..200))
                 .expect("union");
+            let mut setup_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
             let mut written = encode_v2_position_delete_files(
+                &store,
+                &setup_cleanup,
                 &data_url,
                 0,
                 &p_lit,
@@ -4115,13 +4217,9 @@ mod tests {
             )
             .await
             .expect("encode");
-            let (del_uri, del_bytes, del_df, _guard) = written.remove(0);
-            single_del_size = single_del_size.max(del_bytes.len());
-            let (base_store, del_obj_path) = store.resolve(&del_uri).expect("resolve");
-            base_store
-                .put(&del_obj_path, del_bytes.into())
-                .await
-                .expect("put del");
+            setup_cleanup.get_mut().expect("lock").disarm();
+            let del_df = written.remove(0);
+            single_del_size = single_del_size.max(del_df.file_size_in_bytes as usize);
             del_writer.add_entry(ManifestEntry::new(
                 ManifestStatus::Added,
                 Some(10),
@@ -4251,5 +4349,288 @@ mod tests {
         assert_eq!(tracker.state.lock().expect("lock").1, 0);
         // Dropping without disarming must clean up all incrementally staged files.
         prepared.cleanup.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn error_after_partial_upload_cleans_up_staged_files_and_preserves_originals() {
+        use object_store::ObjectStore;
+
+        let table_url = Url::parse("memory://bucket/err-clean-table/").expect("url");
+        let data_url = Url::parse("memory://bucket/err-clean-table/data/").expect("data url");
+        let raw_store = Arc::new(InMemory::new());
+        let store = StoreContext::new(raw_store.clone(), &table_url).expect("store");
+
+        let schema = Arc::new(
+            IcebergSchema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    Arc::new(NestedField::optional(
+                        1,
+                        "id",
+                        Type::Primitive(PrimitiveType::Long),
+                    )),
+                    Arc::new(NestedField::optional(
+                        2,
+                        "p",
+                        Type::Primitive(PrimitiveType::Int),
+                    )),
+                ])
+                .build()
+                .expect("schema"),
+        );
+        let spec = PartitionSpec::builder()
+            .with_spec_id(0)
+            .add_field(2, "p", Transform::Identity)
+            .build();
+        let p1 = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(1)))];
+        let p2 = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(2)))];
+
+        let encode_tracker = CoordinatorMemoryTracker::new(
+            &(Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024)) as Arc<dyn MemoryPool>),
+            10 * 1024 * 1024,
+        );
+        let encode_budget = SharedStagedBudget::new(MAX_OUTPUT_BYTES, Arc::clone(&encode_tracker));
+        let mut tracked = TrackedPositionMap::new(Arc::clone(&encode_tracker));
+        tracked
+            .union_bitmap(
+                "memory://bucket/err-clean-table/data/data-p1.parquet",
+                RoaringTreemap::from_iter(0..50),
+            )
+            .expect("union");
+        let mut setup_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
+        let mut written = encode_v2_position_delete_files(
+            &store,
+            &setup_cleanup,
+            &data_url,
+            0,
+            &p1,
+            tracked,
+            PositionDeleteGranularity::Partition,
+            64 * 1024 * 1024,
+            &WriterProperties::default(),
+            &encode_budget,
+        )
+        .await
+        .expect("encode p1 del");
+        setup_cleanup.get_mut().expect("lock").disarm();
+        let del_df_p1 = written.remove(0);
+
+        let mut data_writer = ManifestWriter::new(
+            Some(10),
+            None,
+            ManifestMetadata::new(
+                Arc::clone(&schema),
+                0,
+                spec.clone(),
+                FormatVersion::V2,
+                ManifestContentType::Data,
+            ),
+        );
+        for (part, p_lit) in [(1, p1.clone()), (2, p2.clone())] {
+            data_writer.add_entry(ManifestEntry::new(
+                ManifestStatus::Added,
+                Some(10),
+                Some(1),
+                Some(1),
+                DataFile {
+                    content: DataContentType::Data,
+                    file_path: format!("memory://bucket/err-clean-table/data/data-p{part}.parquet"),
+                    file_format: DataFileFormat::Parquet,
+                    partition: p_lit,
+                    record_count: 500,
+                    file_size_in_bytes: 1024,
+                    column_sizes: Default::default(),
+                    value_counts: Default::default(),
+                    null_value_counts: Default::default(),
+                    nan_value_counts: Default::default(),
+                    lower_bounds: Default::default(),
+                    upper_bounds: Default::default(),
+                    block_size_in_bytes: None,
+                    key_metadata: None,
+                    split_offsets: vec![],
+                    equality_ids: vec![],
+                    sort_order_id: None,
+                    first_row_id: None,
+                    partition_spec_id: 0,
+                    referenced_data_file: None,
+                    content_offset: None,
+                    content_size_in_bytes: None,
+                },
+            ));
+        }
+        let data_avro = data_writer.to_avro_bytes_v2().expect("data avro");
+        let mut data_manifest = data_writer
+            .into_manifest_file(
+                "memory://bucket/err-clean-table/metadata/data-m.avro".into(),
+                1,
+                10,
+            )
+            .expect("data manifest");
+        data_manifest.manifest_length = data_avro.len() as i64;
+        store
+            .prefixed
+            .put(&ObjectPath::from("metadata/data-m.avro"), data_avro.into())
+            .await
+            .expect("put data manifest");
+
+        // Partition 1 has a valid delete file; Partition 2 references a missing delete file with
+        // larger declared size so `bytes-asc` processes Partition 1 first (uploading its staged
+        // Parquet delete file) and then fails on Partition 2!
+        let mut missing_del_df_p2 = del_df_p1.clone();
+        missing_del_df_p2.file_path =
+            "memory://bucket/err-clean-table/data/missing-p2-del.parquet".into();
+        missing_del_df_p2.partition = p2;
+        missing_del_df_p2.file_size_in_bytes = del_df_p1.file_size_in_bytes + 10_000;
+
+        let mut del_writer = ManifestWriter::new(
+            Some(10),
+            None,
+            ManifestMetadata::new(
+                Arc::clone(&schema),
+                0,
+                spec.clone(),
+                FormatVersion::V2,
+                ManifestContentType::Deletes,
+            ),
+        );
+        del_writer.add_entry(ManifestEntry::new(
+            ManifestStatus::Added,
+            Some(10),
+            Some(1),
+            Some(1),
+            del_df_p1,
+        ));
+        del_writer.add_entry(ManifestEntry::new(
+            ManifestStatus::Added,
+            Some(10),
+            Some(1),
+            Some(1),
+            missing_del_df_p2,
+        ));
+        let del_avro = del_writer.to_avro_bytes_v2().expect("del avro");
+        let mut del_manifest = del_writer
+            .into_manifest_file(
+                "memory://bucket/err-clean-table/metadata/del-m.avro".into(),
+                1,
+                10,
+            )
+            .expect("del manifest");
+        del_manifest.manifest_length = del_avro.len() as i64;
+        store
+            .prefixed
+            .put(&ObjectPath::from("metadata/del-m.avro"), del_avro.into())
+            .await
+            .expect("put del manifest");
+
+        let mut list = ManifestListWriter::new();
+        list.append(data_manifest);
+        list.append(del_manifest);
+        let list_bytes = list
+            .to_bytes_with_context(ManifestListWriteContext {
+                version: FormatVersion::V2,
+                snapshot_id: 10,
+                parent_snapshot_id: None,
+                sequence_number: 1,
+                first_row_id: None,
+            })
+            .expect("list bytes");
+        store
+            .prefixed
+            .put(
+                &ObjectPath::from("metadata/snap-10.avro"),
+                list_bytes.into(),
+            )
+            .await
+            .expect("put list");
+
+        let snapshot = SnapshotBuilder::new()
+            .with_snapshot_id(10)
+            .with_sequence_number(1)
+            .with_schema_id(0)
+            .with_manifest_list("memory://bucket/err-clean-table/metadata/snap-10.avro")
+            .with_summary(Summary::new(Operation::Append))
+            .build()
+            .expect("snapshot");
+        let table_meta = TableMetadata {
+            format_version: FormatVersion::V2,
+            table_uuid: Some(uuid::Uuid::new_v4()),
+            location: "memory://bucket/err-clean-table".to_string(),
+            last_sequence_number: 1,
+            last_updated_ms: 1,
+            last_column_id: 2,
+            schemas: vec![(*schema).clone()],
+            current_schema_id: 0,
+            partition_specs: vec![spec],
+            default_spec_id: 0,
+            last_partition_id: 1000,
+            properties: HashMap::new(),
+            current_snapshot_id: Some(10),
+            snapshots: vec![snapshot],
+            snapshot_log: vec![],
+            metadata_log: vec![],
+            sort_orders: vec![],
+            default_sort_order_id: Some(0),
+            refs: HashMap::new(),
+            statistics: vec![],
+            partition_statistics: vec![],
+            encryption_keys: vec![],
+            next_row_id: None,
+        };
+
+        let mut before_paths: Vec<ObjectPath> = raw_store
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list before")
+            .into_iter()
+            .map(|meta| meta.location)
+            .collect();
+        before_paths.sort();
+
+        let inv = make_invocation(Some(vec![
+            ("rewrite-all", "true"),
+            ("max-concurrent-file-group-rewrites", "1"),
+            ("rewrite-job-order", "bytes-asc"),
+        ]));
+        let op = RewritePositionDeleteFiles::from_invocation(&inv, None).expect("op");
+        let out_schema = IcebergProcedureType::RewritePositionDeleteFiles
+            .descriptor()
+            .expect("desc")
+            .schema();
+        let ctx = TaskContext::default();
+        let tracker = CoordinatorMemoryTracker::new(ctx.memory_pool(), MAX_MATERIALIZED_BYTES);
+        let err = op
+            .prepare_with_limits(
+                &ctx,
+                &store,
+                &table_url,
+                &table_meta,
+                out_schema,
+                ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES),
+                Arc::clone(&tracker),
+                MAX_OUTPUT_BYTES,
+            )
+            .await
+            .err()
+            .expect("missing p2 delete file must fail after p1 upload");
+        assert!(
+            err.to_string().contains("not found") || err.to_string().contains("NotFound"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(tracker.state.lock().expect("lock").1, 0);
+
+        let mut after_paths: Vec<ObjectPath> = raw_store
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list after")
+            .into_iter()
+            .map(|meta| meta.location)
+            .collect();
+        after_paths.sort();
+        assert_eq!(
+            after_paths, before_paths,
+            "staged files uploaded before the error must be removed and original table objects preserved"
+        );
     }
 }
