@@ -166,11 +166,16 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
 
 async fn resolve_bucket_region_with_retry(bucket: &str) -> object_store::Result<String> {
     let options = ClientOptions::default();
+    retry_bucket_region_discovery(|| resolve_bucket_region(bucket, &options)).await
+}
+
+async fn retry_bucket_region_discovery<F, Fut>(mut discover: F) -> object_store::Result<String>
+where
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = object_store::Result<String>> + Send,
+{
     BUCKET_REGION_RETRY_STRATEGY
-        .run(|| {
-            resolve_bucket_region(bucket, &options)
-                .inspect_err(|e| debug!("S3 bucket region discovery failed: {e:?}"))
-        })
+        .run(|| discover().inspect_err(|e| debug!("S3 bucket region discovery failed: {e:?}")))
         .await
 }
 
@@ -364,6 +369,42 @@ mod tests {
         )
         .unwrap();
         assert!(!should_resolve_bucket_region(&builder, &url).unwrap());
+    }
+
+    /// Discovers the region with a lookup that fails for the first `failures` attempts,
+    /// and returns the result with the number of attempts.
+    async fn discover_after(failures: usize) -> (object_store::Result<String>, usize) {
+        let mut attempts = 0;
+        let result = retry_bucket_region_discovery(|| {
+            attempts += 1;
+            let attempt = attempts;
+            async move {
+                if attempt > failures {
+                    Ok("us-east-2".to_string())
+                } else {
+                    Err(object_store::Error::Generic {
+                        store: "S3",
+                        source: format!("attempt {attempt} failed").into(),
+                    })
+                }
+            }
+        })
+        .await;
+        (result, attempts)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bucket_region_discovery_is_retried_three_times() {
+        for failures in 0..=3 {
+            let (result, attempts) = discover_after(failures).await;
+            assert_eq!(result.unwrap(), "us-east-2");
+            assert_eq!(attempts, failures + 1);
+        }
+
+        let (result, attempts) = discover_after(4).await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.ends_with("attempt 4 failed"), "error: {error}");
+        assert_eq!(attempts, 4);
     }
 
     #[test]
