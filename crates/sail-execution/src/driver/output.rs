@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::{fmt, mem};
 
 use datafusion::arrow::array::RecordBatch;
@@ -84,6 +84,8 @@ struct JobOutputStream {
     state: JobOutputState,
     /// Keep output history after completed streams have been removed from `SelectAll`.
     emitted: HashSet<OutputPartition>,
+    /// The latest task attempt whose stream has been added for each output partition.
+    latest_attempts: HashMap<OutputPartition, usize>,
 }
 
 impl JobOutputStream {
@@ -94,6 +96,7 @@ impl JobOutputStream {
                 inner: Box::pin(SelectAll::new()),
             },
             emitted: HashSet::new(),
+            latest_attempts: HashMap::new(),
         }
     }
 }
@@ -227,7 +230,15 @@ impl Stream for JobOutputStream {
                     stream,
                     retry_cause,
                 })) => {
-                    if self.emitted.contains(&OutputPartition::from(&key)) {
+                    let partition = OutputPartition::from(&key);
+                    // The driver sends each stream from its own task, so the stream of an
+                    // earlier attempt can arrive after the stream of a later attempt, even
+                    // after the later attempt has produced output. It is never read.
+                    let superseded = self
+                        .latest_attempts
+                        .get(&partition)
+                        .is_some_and(|latest| *latest > key.attempt);
+                    if !superseded && self.emitted.contains(&partition) {
                         self.state = JobOutputState::Failed;
                         // The output of the earlier attempt cannot be taken back, so the
                         // job fails with the cause of its task failures so far.
@@ -240,8 +251,11 @@ impl Stream for JobOutputStream {
                         };
                         return Poll::Ready(Some(Err(DataFusionError::External(Box::new(error)))));
                     }
-                    inner.iter_mut().for_each(|s| s.mute_if_needed(&key));
-                    inner.push(TaskStreamWrapper::new(key, stream));
+                    if !superseded {
+                        self.latest_attempts.insert(partition, key.attempt);
+                        inner.iter_mut().for_each(|s| s.mute_if_needed(&key));
+                        inner.push(TaskStreamWrapper::new(key, stream));
+                    }
                     self.state = JobOutputState::Active { receiver, inner };
                     // Receiving an item does not register the receiver's waker. Even if
                     // the new stream is immediately empty, poll again for queued items
@@ -313,6 +327,8 @@ impl From<&TaskStreamKey> for OutputPartition {
 struct TaskStreamWrapper {
     key: TaskStreamKey,
     inner: Option<TaskStreamSource>,
+    /// The waker of the last poll that returned pending.
+    waker: Option<Waker>,
 }
 
 impl TaskStreamWrapper {
@@ -320,6 +336,7 @@ impl TaskStreamWrapper {
         Self {
             key,
             inner: Some(inner),
+            waker: None,
         }
     }
 
@@ -328,8 +345,15 @@ impl TaskStreamWrapper {
             && self.key.stage == key.stage
             && self.key.partition == key.partition
             && self.key.channel == key.channel
+            && self.key.attempt < key.attempt
         {
             self.inner = None;
+            // `SelectAll` polls the wrapper again only when it is woken, and the waker
+            // was registered with the inner stream that has just been dropped.
+            // Wake it so that the wrapper ends and is removed from `SelectAll`.
+            if let Some(waker) = self.waker.take() {
+                waker.wake();
+            }
         }
     }
 }
@@ -342,6 +366,17 @@ impl Stream for TaskStreamWrapper {
             return Poll::Ready(None);
         };
         let poll = inner.as_mut().poll_next(cx);
+        if poll.is_pending() {
+            if !self
+                .waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(cx.waker()))
+            {
+                self.waker = Some(cx.waker().clone());
+            }
+        } else {
+            self.waker = None;
+        }
         poll.map(|item| item.map(|result| (OutputPartition::from(&self.key), result)))
     }
 }
@@ -561,6 +596,171 @@ mod tests {
             Pin::new(&mut output).poll_next(&mut cx),
             Poll::Ready(Some(Ok(actual))) if actual == batch
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_of_pending_attempt_does_not_keep_output_open() -> Result<()> {
+        let batch = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int32Array::from(vec![42])) as ArrayRef,
+        )])?;
+        let (sender, receiver) = mpsc::channel(2);
+        let mut output = JobOutputStream::new(receiver);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // The first attempt's stream is pending when the retry replaces it,
+        // and it is never woken again.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::pending()),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(futures::stream::iter([Ok(batch.clone())])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        drop(sender);
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch
+        ));
+
+        // The output ends once the retry has ended and no more streams can be added.
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(&output.state, JobOutputState::Completed));
+        Ok(())
+    }
+
+    #[test]
+    fn late_stream_of_earlier_attempt_does_not_replace_retry() -> Result<()> {
+        let batch = |value| {
+            RecordBatch::try_from_iter([(
+                "value",
+                Arc::new(Int32Array::from(vec![value])) as ArrayRef,
+            )])
+        };
+        let (sender, receiver) = mpsc::channel(2);
+        let mut output = JobOutputStream::new(receiver);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let (retry, retry_stream) = futures::channel::mpsc::unbounded();
+
+        // The retry's stream arrives first, before the retry has produced output.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(retry_stream),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        // The stream of the earlier attempt arrives late, with output of its own.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Ok(batch(7)?)])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        drop(sender);
+
+        // Only the retry's output is returned.
+        assert!(retry.unbounded_send(Ok(batch(42)?)).is_ok());
+        drop(retry);
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch(42)?
+        ));
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn late_stream_of_earlier_attempt_is_ignored_after_retry_output() -> Result<()> {
+        let batch = |value| {
+            RecordBatch::try_from_iter([(
+                "value",
+                Arc::new(Int32Array::from(vec![value])) as ArrayRef,
+            )])
+        };
+        let (sender, receiver) = mpsc::channel(2);
+        let mut output = JobOutputStream::new(receiver);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let (retry, retry_stream) = futures::channel::mpsc::unbounded();
+
+        // The retry's stream arrives first and produces output.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(retry_stream),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(retry.unbounded_send(Ok(batch(42)?)).is_ok());
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch(42)?
+        ));
+        // The stream of the earlier attempt arrives after that output. It is ignored
+        // rather than failing the job as a conflicting attempt.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Ok(batch(7)?)])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        drop(sender);
+
+        assert!(retry.unbounded_send(Ok(batch(43)?)).is_ok());
+        drop(retry);
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch(43)?
+        ));
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(&output.state, JobOutputState::Completed));
         Ok(())
     }
 
