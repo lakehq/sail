@@ -90,7 +90,7 @@ impl From<ExecutionError> for tonic::Status {
     fn from(e: ExecutionError) -> tonic::Status {
         match e {
             ExecutionError::TonicStatusError(e) => e,
-            ExecutionError::RemoteError(e) => TaskStreamError::from(e.cause).into(),
+            ExecutionError::RemoteError(e) => TaskStreamError::status_from_cause(&e.cause),
             x => tonic::Status::internal(x.to_string()),
         }
     }

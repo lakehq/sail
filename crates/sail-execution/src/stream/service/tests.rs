@@ -39,6 +39,7 @@ use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{DriverId, JobId, TaskAttempt, TaskKey, TaskStreamKey, TaskStreamKeySet};
 use crate::rpc::{ClientOptions, server_options};
 use crate::shuffle::ShuffleCompression;
+use crate::stream::error::TaskStreamError;
 use crate::stream::r#gen::TaskStreamTicket;
 use crate::stream::local::LocalStreamManager;
 use crate::stream::local::memory::MemoryStream;
@@ -759,81 +760,55 @@ async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_
         }
     };
 
-    // 1. Non-retryable `CommitStateUnknown` survives real Flight `do_get`.
-    let err = fetch_failed(0).await?;
-    assert!(matches!(
-        &err,
-        ExecutionError::RemoteError(RemoteError {
-            cause: CommonErrorCause::CommitStateUnknown(message)
-        }) if message == "ambiguous commit"
-    ));
-    let cause = CommonErrorCause::new::<PyErrExtractor>(&DataFusionError::External(Box::new(err)));
-    assert!(!cause.is_retryable());
-    assert!(matches!(
-        cause,
-        CommonErrorCause::CommitStateUnknown(ref message) if message == "ambiguous commit"
-    ));
+    for (partition, retryable) in [(0, false), (1, false), (2, true), (3, true)] {
+        let err = fetch_failed(partition).await?;
+        let ExecutionError::RemoteError(RemoteError {
+            cause: ref wire_cause,
+        }) = err
+        else {
+            return Err(
+                format!("expected RemoteError for partition {partition}, got {err}").into(),
+            );
+        };
+        assert_eq!(wire_cause.is_retryable(), retryable);
+        let cause =
+            CommonErrorCause::new::<PyErrExtractor>(&DataFusionError::External(Box::new(err)));
+        assert_eq!(cause.is_retryable(), retryable);
+        match (partition, cause) {
+            (0, CommonErrorCause::CommitStateUnknown(message)) => {
+                assert_eq!(message, "ambiguous commit");
+            }
+            (1, CommonErrorCause::CommitRequiresReplanning(message)) => {
+                assert_eq!(message, "stale plan");
+            }
+            (
+                2,
+                CommonErrorCause::Python(PythonErrorCause {
+                    summary,
+                    traceback: Some(frames),
+                }),
+            ) => {
+                assert_eq!(summary, "ZeroDivisionError: division by zero");
+                assert_eq!(
+                    frames.as_slice(),
+                    [
+                        "File \"udf.py\", line 1",
+                        "ZeroDivisionError: division by zero",
+                    ]
+                );
+            }
+            (3, CommonErrorCause::InvalidArgument(message)) => {
+                assert_eq!(message, "bad partition");
+            }
+            (_, other) => {
+                return Err(
+                    format!("unexpected cause for partition {partition}: {other:?}").into(),
+                );
+            }
+        }
+    }
 
-    // 2. Non-retryable `CommitRequiresReplanning` survives real Flight `do_get`.
-    let err = fetch_failed(1).await?;
-    assert!(matches!(
-        &err,
-        ExecutionError::RemoteError(RemoteError {
-            cause: CommonErrorCause::CommitRequiresReplanning(message)
-        }) if message == "stale plan"
-    ));
-    let cause = CommonErrorCause::new::<PyErrExtractor>(&DataFusionError::External(Box::new(err)));
-    assert!(!cause.is_retryable());
-    assert!(matches!(
-        cause,
-        CommonErrorCause::CommitRequiresReplanning(ref message) if message == "stale plan"
-    ));
-
-    // 3. Structured `Python { summary, traceback }` survives real Flight `do_get`.
-    let err = fetch_failed(2).await?;
-    assert!(matches!(
-        &err,
-        ExecutionError::RemoteError(RemoteError {
-            cause: CommonErrorCause::Python(PythonErrorCause {
-                summary,
-                traceback: Some(frames),
-            })
-        }) if summary == "ZeroDivisionError: division by zero"
-            && frames.as_slice()
-                == [
-                    "File \"udf.py\", line 1",
-                    "ZeroDivisionError: division by zero",
-                ]
-    ));
-    let cause = CommonErrorCause::new::<PyErrExtractor>(&DataFusionError::External(Box::new(err)));
-    assert!(matches!(
-        cause,
-        CommonErrorCause::Python(PythonErrorCause {
-            ref summary,
-            traceback: Some(ref frames),
-        }) if summary == "ZeroDivisionError: division by zero"
-            && frames.as_slice()
-                == [
-                    "File \"udf.py\", line 1",
-                    "ZeroDivisionError: division by zero",
-                ]
-    ));
-
-    // 4. `InvalidArgument` survives real Flight `do_get`.
-    let err = fetch_failed(3).await?;
-    assert!(matches!(
-        &err,
-        ExecutionError::RemoteError(RemoteError {
-            cause: CommonErrorCause::InvalidArgument(message)
-        }) if message == "bad partition"
-    ));
-    let cause = CommonErrorCause::new::<PyErrExtractor>(&DataFusionError::External(Box::new(err)));
-    assert!(matches!(
-        cause,
-        CommonErrorCause::InvalidArgument(ref message) if message == "bad partition"
-    ));
-
-    // 5. Non-task-stream gRPC errors (e.g. invalid ticket -> `Status::invalid_argument`)
+    // Non-task-stream gRPC errors (e.g. invalid ticket -> `Status::invalid_argument`)
     // remain `ExecutionError::TonicStatusError`.
     let invalid_keys = TaskStreamKeySet {
         job_id: JobId::from(1),
@@ -849,6 +824,305 @@ async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_
         status_err,
         ExecutionError::TonicStatusError(status) if status.code() == tonic::Code::InvalidArgument
     ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_connection_healthy()
+-> Result<(), TestError> {
+    let mut system = ActorSystem::new();
+    let runner = test_task_runner(&mut system, "flight-huge-error")?;
+    let mut ctx = ActorContext::new(&runner);
+    let (config, runtime) = test_config_and_runtime()?;
+    let options = DriverOptions::try_new(
+        &config,
+        runtime,
+        "flight-huge-error".to_string(),
+        DriverId::from(1),
+        0,
+    )?;
+    let mut manager = LocalStreamManager::new((&options).into());
+
+    let task_key = |partition| TaskKey {
+        job_id: JobId::from(1),
+        stage: 0,
+        partition,
+        attempt: 0,
+    };
+    let stream_keys = |partition| TaskStreamKeySet::from(task_key(partition).task_stream_key(0));
+
+    let huge_python_utf8 = || {
+        let mut frames = Vec::with_capacity(20_000);
+        frames.push("Traceback (most recent call last):\n".to_string());
+        for i in 1..19_999 {
+            frames.push(format!("  File \"udf.py\", line {i}, in run\n"));
+        }
+        frames.push("ValueError: final python failure\n".to_string());
+        CommonErrorCause::Python(PythonErrorCause {
+            summary: format!("HEAD_PY_🚀\n{}\nTAIL_PY_🎯", "🦀".repeat(300_000)),
+            traceback: Some(frames),
+        })
+    };
+    let huge_python_nul = || {
+        CommonErrorCause::Python(PythonErrorCause {
+            summary: format!("HEAD_NUL:{}:TAIL_NUL", "\0".repeat(1024 * 1024)),
+            traceback: Some(vec![format!(
+                "FRAME_HEAD:{}:FRAME_TAIL\n",
+                "\0".repeat(1024 * 1024)
+            )]),
+        })
+    };
+    let huge_commit_unknown = || {
+        CommonErrorCause::CommitStateUnknown(format!(
+            "HEAD_UNKNOWN:{}:TAIL_UNKNOWN",
+            "u".repeat(1024 * 1024)
+        ))
+    };
+    let huge_commit_replan = || {
+        CommonErrorCause::CommitRequiresReplanning(format!(
+            "HEAD_REPLAN:{}:TAIL_REPLAN",
+            "r".repeat(1024 * 1024)
+        ))
+    };
+
+    // Partitions 0..=3 fail before client `do_get` (refetching reader path via HTTP/2 headers).
+    for (partition, cause) in [
+        (0, huge_python_utf8()),
+        (1, huge_python_nul()),
+        (2, huge_commit_unknown()),
+        (3, huge_commit_replan()),
+    ] {
+        let key = task_key(partition);
+        manager.register_task(key.clone(), 1);
+        let _waiter = manager.fetch_stream(&mut ctx, &key.task_stream_key(0))?;
+        manager.fail_task_if_pending(&key, cause);
+    }
+    // Partitions 4..=5 fail while readers are waiting (streaming path via HTTP/2 trailers).
+    // Partitions 6..=7 are healthy streams sharing the exact same single HTTP/2 connection.
+    for partition in 4..=7 {
+        manager.register_task(task_key(partition), 1);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let state = Arc::new(Mutex::new((manager, ctx)));
+    let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
+        Box::new(LocalStreamManagerFetcher {
+            state: Arc::clone(&state),
+        }),
+        ShuffleCompression::None,
+    );
+    let service = FlightServiceServer::new(server);
+    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+        ServerBuilder::new("test-huge-error", server_options())
+            .add_service(service, None)
+            .await
+            .serve(listener, std::future::pending())
+            .await
+            .map_err(|e| e.to_string())
+    }));
+
+    let client_options = ClientOptions {
+        enable_tls: false,
+        host: address.ip().to_string(),
+        port: address.port(),
+        flight_connection_count: NonZeroUsize::MIN,
+        flight_initial_stream_window_size: None,
+        flight_initial_connection_window_size: None,
+    };
+    let client = TaskStreamFlightClient::new(client_options, TaskStreamOwner::Worker);
+    let empty_schema = Arc::new(Schema::empty());
+    let int_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+    let int_batch = |value: i32| -> Result<RecordBatch, TestError> {
+        Ok(RecordBatch::try_new(
+            Arc::clone(&int_schema),
+            vec![Arc::new(Int32Array::from(vec![value]))],
+        )?)
+    };
+    let extract_ints = |batch: &RecordBatch| -> Result<Vec<i32>, TestError> {
+        let array = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or("expected int32 column")?;
+        Ok(array.values().to_vec())
+    };
+
+    // Open a concurrent healthy stream on the single HTTP/2 connection and read its first batch
+    // so the connection and stream are provably active before any huge error is sent.
+    let mut concurrent_healthy = client
+        .fetch_task_streams(stream_keys(6), Arc::clone(&int_schema))
+        .await?;
+    let mut sink6 = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .0
+            .create_stream(&task_key(6), 1, 1, false, Arc::clone(&int_schema))?
+    };
+    sink6.write(vec![Some(int_batch(42)?)]).await?;
+    let first_batch = concurrent_healthy
+        .next()
+        .await
+        .ok_or("missing first batch from concurrent healthy stream")??;
+    assert_eq!(extract_ints(&first_batch)?, vec![42]);
+
+    // Open waiting readers for partitions 4 and 5 so `do_get` returns 200 OK and errors flow via
+    // HTTP/2 trailers through `encode_task_stream` -> `decode_task_stream`.
+    let waiting_py = client
+        .fetch_task_streams(stream_keys(4), Arc::clone(&empty_schema))
+        .await?;
+    let waiting_commit = client
+        .fetch_task_streams(stream_keys(5), Arc::clone(&empty_schema))
+        .await?;
+
+    let assert_truncated_python_utf8 = |cause: CommonErrorCause| -> Result<(), TestError> {
+        let CommonErrorCause::Python(PythonErrorCause {
+            summary,
+            traceback: Some(frames),
+        }) = cause
+        else {
+            return Err(format!("expected Python cause, got {cause:?}").into());
+        };
+        assert!(summary.starts_with("HEAD_PY_🚀\n"));
+        assert!(summary.contains("\n[truncated]\n"));
+        assert!(summary.ends_with("\nTAIL_PY_🎯"));
+        assert_eq!(
+            frames.first().map(String::as_str),
+            Some("Traceback (most recent call last):\n")
+        );
+        assert_eq!(
+            frames.last().map(String::as_str),
+            Some("ValueError: final python failure\n")
+        );
+        assert!(frames.iter().any(|frame| frame == "\n[truncated]\n"));
+        Ok(())
+    };
+
+    // Refetching reader path (`do_get` error headers) for partitions 0..=3.
+    let Err(ExecutionError::RemoteError(RemoteError { cause })) = client
+        .fetch_task_streams(stream_keys(0), Arc::clone(&empty_schema))
+        .await
+    else {
+        return Err("expected RemoteError for huge UTF-8 Python cause".into());
+    };
+    assert_truncated_python_utf8(cause)?;
+
+    let Err(ExecutionError::RemoteError(RemoteError { cause })) = client
+        .fetch_task_streams(stream_keys(1), Arc::clone(&empty_schema))
+        .await
+    else {
+        return Err("expected RemoteError for huge NUL Python cause".into());
+    };
+    assert!(matches!(
+        cause,
+        CommonErrorCause::Python(PythonErrorCause {
+            summary,
+            traceback: Some(frames),
+        }) if summary.starts_with("HEAD_NUL:")
+            && summary.contains("\n[truncated]\n")
+            && summary.ends_with(":TAIL_NUL")
+            && frames.len() == 1
+            && frames[0].starts_with("FRAME_HEAD:")
+            && frames[0].contains("\n[truncated]\n")
+            && frames[0].ends_with(":FRAME_TAIL\n")
+    ));
+
+    let Err(ExecutionError::RemoteError(RemoteError { cause })) = client
+        .fetch_task_streams(stream_keys(2), Arc::clone(&empty_schema))
+        .await
+    else {
+        return Err("expected RemoteError for huge CommitStateUnknown cause".into());
+    };
+    assert!(!cause.is_retryable());
+    assert!(matches!(
+        cause,
+        CommonErrorCause::CommitStateUnknown(message)
+            if message.starts_with("HEAD_UNKNOWN:")
+                && message.contains("\n[truncated]\n")
+                && message.ends_with(":TAIL_UNKNOWN")
+    ));
+
+    let Err(ExecutionError::RemoteError(RemoteError { cause })) = client
+        .fetch_task_streams(stream_keys(3), Arc::clone(&empty_schema))
+        .await
+    else {
+        return Err("expected RemoteError for huge CommitRequiresReplanning cause".into());
+    };
+    assert!(!cause.is_retryable());
+    assert!(matches!(
+        cause,
+        CommonErrorCause::CommitRequiresReplanning(message)
+            if message.starts_with("HEAD_REPLAN:")
+                && message.contains("\n[truncated]\n")
+                && message.ends_with(":TAIL_REPLAN")
+    ));
+
+    // Waiting reader path (`encode_task_stream` -> HTTP/2 trailers -> `decode_task_stream`).
+    {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .0
+            .fail_task_if_pending(&task_key(4), huge_python_utf8());
+        guard
+            .0
+            .fail_task_if_pending(&task_key(5), huge_commit_unknown());
+    }
+    let Err(err) = waiting_py.try_collect::<Vec<RecordBatch>>().await else {
+        return Err("expected waiting Python stream to fail".into());
+    };
+    assert_truncated_python_utf8(CommonErrorCause::from(err))?;
+
+    let Err(err) = waiting_commit.try_collect::<Vec<RecordBatch>>().await else {
+        return Err("expected waiting CommitStateUnknown stream to fail".into());
+    };
+    let cause = CommonErrorCause::from(err);
+    assert!(!cause.is_retryable());
+    assert!(matches!(
+        cause,
+        CommonErrorCause::CommitStateUnknown(message)
+            if message.starts_with("HEAD_UNKNOWN:")
+                && message.contains("\n[truncated]\n")
+                && message.ends_with(":TAIL_UNKNOWN")
+    ));
+
+    // Direct `encode_task_stream` -> `decode_task_stream` round-trip for a huge Python cause.
+    let err_source: TaskStreamSource = Box::pin(futures::stream::once(futures::future::ready(
+        Err(TaskStreamError::from(huge_python_utf8())),
+    )));
+    let encoded =
+        encode_task_stream(err_source, ShuffleCompression::None).map_err(|e| e.to_string())?;
+    let Err(err) = decode_task_stream(encoded, Arc::clone(&empty_schema))
+        .try_collect::<Vec<RecordBatch>>()
+        .await
+    else {
+        return Err("expected direct encoded stream to fail".into());
+    };
+    assert_truncated_python_utf8(CommonErrorCause::from(err))?;
+
+    // The concurrent healthy stream on the same shared HTTP/2 connection must still complete.
+    sink6.write(vec![Some(int_batch(99)?)]).await?;
+    sink6.commit().await?;
+    let remaining: Vec<RecordBatch> = concurrent_healthy.try_collect().await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(extract_ints(&remaining[0])?, vec![99]);
+
+    // A subsequent healthy Flight `do_get` on the same client must also succeed cleanly.
+    let mut sink7 = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .0
+            .create_stream(&task_key(7), 1, 1, false, Arc::clone(&int_schema))?
+    };
+    sink7.write(vec![Some(int_batch(7)?)]).await?;
+    sink7.commit().await?;
+    let batches: Vec<RecordBatch> = client
+        .fetch_task_streams(stream_keys(7), Arc::clone(&int_schema))
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(extract_ints(&batches[0])?, vec![7]);
 
     Ok(())
 }
