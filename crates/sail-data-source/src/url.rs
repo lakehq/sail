@@ -13,7 +13,7 @@ use futures::TryStreamExt;
 use glob::Pattern;
 use log::debug;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{ObjectStore, ObjectStoreExt, ObjectStoreScheme};
 use percent_encoding::{percent_decode, percent_encode_byte};
 use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -936,6 +936,46 @@ fn hadoop_path_sort_key(path: &str) -> Vec<u16> {
     key
 }
 
+fn is_aliyun_oss_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let labels = host.split('.').collect::<Vec<_>>();
+    matches!(
+        labels.as_slice(),
+        [_, "s3", region, "aliyuncs", "com"] | ["s3", region, "aliyuncs", "com"]
+            if region.starts_with("oss-")
+    )
+}
+
+/// Whether the store can expose empty directories independently of flat object keys.
+fn exposes_empty_directories(url: &Url) -> bool {
+    match url.scheme() {
+        "file" | "hdfs" | "az" | "adl" | "azure" | "abfs" | "abfss" => true,
+        "memory" | "s3" | "s3a" | "s3n" | "gs" | "gcs" | "oss" | "hf" => false,
+        "http" | "https" if is_aliyun_oss_url(url) => false,
+        "http" | "https"
+            if url.host_str().is_some_and(|host| {
+                host == "storage.googleapis.com" || host.ends_with(".storage.googleapis.com")
+            }) =>
+        {
+            false
+        }
+        _ => matches!(
+            ObjectStoreScheme::parse(url),
+            Ok((
+                ObjectStoreScheme::Local
+                    | ObjectStoreScheme::MicrosoftAzure
+                    | ObjectStoreScheme::Http,
+                _
+            ))
+        ),
+    }
+}
+
 /// Flat listings omit empty directories. Some stores expose only the flat listing.
 async fn additional_directories(
     store: &dyn ObjectStore,
@@ -961,6 +1001,9 @@ async fn directory_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<bo
     let store = ctx.runtime_env().object_store(url)?;
     if store.list(Some(prefix)).try_next().await?.is_some() {
         return Ok(true);
+    }
+    if !exposes_empty_directories(url.get_url()) {
+        return Ok(false);
     }
     // Stores with directory entries can expose an empty directory in its parent listing.
     Ok(
@@ -1055,7 +1098,10 @@ async fn url_glob_exists(
             return Ok(true);
         }
     }
-    // Flat object listings omit empty directories.
+    if !exposes_empty_directories(root.get_url()) {
+        return Ok(false);
+    }
+    // Flat object listings omit empty directories on stores with directory entries.
     let mut parents = vec![root.prefix().clone()];
     while let Some(parent) = parents.pop() {
         for dir in additional_directories(store.as_ref(), Some(&parent)).await? {
@@ -1878,5 +1924,208 @@ mod tests {
         test("./foo/", &[(&format!("{cwd}foo/",), None)]);
         test("./foo/.", &[(&format!("{cwd}foo",), None)]);
         test("foo/../bar", &[(&format!("{cwd}bar",), None)]);
+    }
+
+    #[test]
+    fn test_exposes_empty_directories_by_store_scheme() {
+        for url in [
+            "file:///tmp/data",
+            "file://localhost/tmp/data",
+            "hdfs://namenode:8020/warehouse",
+            "abfs://container@account.dfs.core.windows.net/warehouse",
+            "abfss://container@account.dfs.core.windows.net/warehouse",
+            "az://container/warehouse",
+            "https://account.dfs.core.windows.net/container/warehouse",
+            "https://account.blob.core.windows.net/container/warehouse",
+            "https://onelake.dfs.fabric.microsoft.com/ws/lh",
+            "https://webdav.example.com/warehouse",
+        ] {
+            assert!(
+                exposes_empty_directories(&Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+
+        for url in [
+            "s3://bucket/warehouse",
+            "s3a://bucket/warehouse",
+            "s3n://bucket/warehouse",
+            "https://bucket.s3.us-east-1.amazonaws.com/warehouse",
+            "https://s3.us-east-1.amazonaws.com/bucket/warehouse",
+            "https://account.r2.cloudflarestorage.com/bucket/warehouse",
+            "oss://bucket/warehouse",
+            "https://bucket.s3.oss-cn-hangzhou.aliyuncs.com/warehouse",
+            "https://s3.oss-cn-hangzhou.aliyuncs.com/bucket/warehouse",
+            "gs://bucket/warehouse",
+            "gcs://bucket/warehouse",
+            "https://storage.googleapis.com/bucket/warehouse",
+            "https://bucket.storage.googleapis.com/warehouse",
+            "hf://datasets/org/repo/data",
+            "memory:///warehouse",
+            "memory://named/warehouse",
+        ] {
+            assert!(
+                !exposes_empty_directories(&Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unmatched_url_glob_skips_delimiter_listings_on_flat_object_stores() -> Result<()>
+    {
+        use std::collections::BTreeSet;
+        use std::fmt::{Display, Formatter};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use datafusion::prelude::SessionContext;
+        use futures::stream::BoxStream;
+        use object_store::memory::InMemory;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+
+        #[derive(Debug)]
+        struct CountingDirectoryStore {
+            inner: InMemory,
+            empty_dirs: BTreeSet<ObjectPath>,
+            delimiter_calls: AtomicUsize,
+        }
+
+        impl Display for CountingDirectoryStore {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                write!(f, "CountingDirectoryStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for CountingDirectoryStore {
+            async fn put_opts(
+                &self,
+                location: &ObjectPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjectPath,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjectPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> object_store::Result<ListResult> {
+                self.delimiter_calls.fetch_add(1, Ordering::SeqCst);
+                let mut res = self.inner.list_with_delimiter(prefix).await?;
+                let root = ObjectPath::default();
+                let parent = prefix.unwrap_or(&root);
+                for dir in &self.empty_dirs {
+                    if dir.parent().as_ref() == Some(parent) && !res.common_prefixes.contains(dir) {
+                        res.common_prefixes.push(dir.clone());
+                    }
+                }
+                Ok(res)
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &ObjectPath,
+                to: &ObjectPath,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let inner = InMemory::new();
+        for key in [
+            "warehouse/p=1/sub/part-0.parquet",
+            "warehouse/p=2/sub/part-1.parquet",
+        ] {
+            inner
+                .put(&ObjectPath::from(key), Bytes::from_static(b"data").into())
+                .await?;
+        }
+        let s3_store = Arc::new(CountingDirectoryStore {
+            inner,
+            empty_dirs: BTreeSet::new(),
+            delimiter_calls: AtomicUsize::new(0),
+        });
+
+        let ctx = SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(&Url::parse("s3://bucket").unwrap(), s3_store.clone());
+
+        for input in [
+            "s3://bucket/warehouse/missing*.parquet",
+            "s3://bucket/warehouse/{missing-dir/,missing*.parquet}",
+        ] {
+            let err = resolve_read_urls(&ctx.state(), vec![input.to_string()], false, true)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DataFusionError::External(ref cause)
+                        if matches!(cause.downcast_ref::<ReadPathError>(), Some(ReadPathError::PathNotFound(_)))
+                ),
+                "{err:?}"
+            );
+        }
+        assert_eq!(s3_store.delimiter_calls.load(Ordering::SeqCst), 0);
+
+        // Filesystem-backed stores still discover empty directories via delimiter listings.
+        let hdfs_store = Arc::new(CountingDirectoryStore {
+            inner: InMemory::new(),
+            empty_dirs: BTreeSet::from([
+                ObjectPath::from("warehouse/a"),
+                ObjectPath::from("warehouse/a/empty-dir"),
+            ]),
+            delimiter_calls: AtomicUsize::new(0),
+        });
+        ctx.runtime_env()
+            .register_object_store(&Url::parse("hdfs://cluster").unwrap(), hdfs_store.clone());
+        let resolved = resolve_read_urls(
+            &ctx.state(),
+            vec!["hdfs://cluster/warehouse/**/empty-*".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        assert_eq!(resolved.len(), 1);
+        assert!(hdfs_store.delimiter_calls.load(Ordering::SeqCst) > 0);
+        Ok(())
     }
 }
