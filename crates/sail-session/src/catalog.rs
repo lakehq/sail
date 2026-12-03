@@ -255,7 +255,7 @@ pub fn create_catalog_manager(
                         connect_timeout_secs: *connect_timeout_secs,
                     };
                     let runtime_aware = RuntimeAwareCatalogProvider::try_new(
-                        || HmsCatalogProvider::try_new(name.to_string(), config, runtime.clone()),
+                        || HmsCatalogProvider::try_new(name.to_string(), config),
                         runtime.primary().clone(),
                     )?;
                     let provider = wrap_catalog_provider(

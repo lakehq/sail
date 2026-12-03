@@ -7046,7 +7046,6 @@ dependencies = [
  "futures",
  "libloading",
  "sail-catalog",
- "sail-common",
  "sail-common-datafusion",
  "sail-common-hms",
  "sail-thrift",

@@ -12,7 +12,6 @@ use sail_catalog::provider::{
     DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace,
     PartitionFileFormat, PartitionTransform, plain_lakehouse_create_table_metadata_requirement,
 };
-use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
 use sail_common_hms::hms::{
     EnvironmentContext, GetTableRequest, Table, ThriftHiveMetastoreAlterTableException,
@@ -395,19 +394,11 @@ fn connect_timeout(config: &HmsCatalogConfig) -> Duration {
 }
 
 impl HmsCatalogProvider {
-    pub fn new(
-        name: String,
-        config: HmsCatalogConfig,
-        runtime: RuntimeHandle,
-    ) -> CatalogResult<Self> {
-        Self::try_new(name, config, runtime)
+    pub fn new(name: String, config: HmsCatalogConfig) -> CatalogResult<Self> {
+        Self::try_new(name, config)
     }
 
-    pub fn try_new(
-        name: String,
-        config: HmsCatalogConfig,
-        _runtime: RuntimeHandle,
-    ) -> CatalogResult<Self> {
+    pub fn try_new(name: String, config: HmsCatalogConfig) -> CatalogResult<Self> {
         let min_sasl_qop = parse_min_sasl_qop(&config)?;
         let normalized = split_hms_uri_list(&config.uris)?;
         let endpoints = normalized

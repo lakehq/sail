@@ -49,7 +49,6 @@ impl PyHmsCatalogProvider {
                         min_sasl_qop,
                         connect_timeout_secs,
                     },
-                    runtime.clone(),
                 )
             },
             runtime.primary().clone(),

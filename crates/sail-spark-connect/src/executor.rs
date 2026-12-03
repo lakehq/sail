@@ -14,7 +14,7 @@ use datafusion::execution::SendableRecordBatchStream;
 use fastrace::Span;
 use fastrace::future::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
-use sail_common::runtime::spawn_stream_on;
+use sail_common::runtime::{RuntimeHandle, spawn_stream_on};
 use sail_common_datafusion::schema::{
     normalize_record_batch, record_batch_has_views, spark_arrow_schema,
 };
@@ -198,13 +198,16 @@ impl Executor {
         stream: SendableRecordBatchStream,
         heartbeat_interval: Duration,
         mode: ExecutorMode,
-        primary: Handle,
+        runtime: RuntimeHandle,
     ) -> Self {
         let reattachable = metadata.reattachable;
         let initial_schema = matches!(mode, ExecutorMode::Query)
             .then(|| to_spark_schema(stream.schema()).map(Box::new));
         // Keep the batch stream and command completion on the query runtime across reattachments.
-        let outputs = spawn_stream_on(Handle::current(), Self::outputs(stream, mode, reattachable));
+        let outputs = spawn_stream_on(
+            runtime.compute().clone(),
+            Self::outputs(stream, mode, reattachable),
+        );
         let buffer = if metadata.reattachable {
             ExecutorBuffer::new(EXECUTOR_BUFFER_CAPACITY)
         } else {
@@ -216,7 +219,7 @@ impl Executor {
                 context: ExecutorTaskContext {
                     initial_schema,
                     outputs,
-                    primary,
+                    primary: runtime.primary().clone(),
                     heartbeat_interval,
                     buffer: Arc::new(Mutex::new(buffer)),
                 },
@@ -321,6 +324,8 @@ impl Executor {
         }
     }
 
+    // TODO: Report a task panic as an error on `tx` so non-reattachable
+    // ExecutePlan streams do not end cleanly after the schema response.
     async fn run(
         mut context: ExecutorTaskContext,
         listener: oneshot::Receiver<()>,
@@ -479,20 +484,17 @@ mod tests {
         });
         primary.block_on(ready)?;
         let input = RecordBatchStreamAdapter::new(Arc::new(Schema::empty()), stream::empty());
-        let executor = {
-            let _guard = compute.enter();
-            Executor::new(
-                ExecutorMetadata {
-                    operation_id: "test".into(),
-                    tags: vec![],
-                    reattachable: true,
-                },
-                Box::pin(input),
-                Duration::from_millis(50),
-                ExecutorMode::Query,
-                primary.handle().clone(),
-            )
-        };
+        let executor = Executor::new(
+            ExecutorMetadata {
+                operation_id: "test".into(),
+                tags: vec![],
+                reattachable: true,
+            },
+            Box::pin(input),
+            Duration::from_millis(50),
+            ExecutorMode::Query,
+            RuntimeHandle::new(primary.handle().clone(), compute.handle().clone()),
+        );
         let mut responses = executor.start()?;
         primary.block_on(async {
             let mut next_batch = async || -> Result<_, Box<dyn std::error::Error>> {
@@ -523,20 +525,17 @@ mod tests {
                 panic!("compute stream panic");
             }),
         );
-        let executor = {
-            let _guard = compute.enter();
-            Executor::new(
-                ExecutorMetadata {
-                    operation_id: "test-panic".into(),
-                    tags: vec![],
-                    reattachable: true,
-                },
-                Box::pin(input),
-                Duration::from_secs(5),
-                ExecutorMode::Query,
-                primary.handle().clone(),
-            )
-        };
+        let executor = Executor::new(
+            ExecutorMetadata {
+                operation_id: "test-panic".into(),
+                tags: vec![],
+                reattachable: true,
+            },
+            Box::pin(input),
+            Duration::from_secs(5),
+            ExecutorMode::Query,
+            RuntimeHandle::new(primary.handle().clone(), compute.handle().clone()),
+        );
         let mut responses = executor.start()?;
         primary.block_on(async {
             // Drain initial schema and wait until the panicked run drops the sender.

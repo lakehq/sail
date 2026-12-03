@@ -151,16 +151,19 @@ async fn handle_execute_plan(
         service.runner().execute(ctx, plan).in_span(span).await?
     };
     let _guard = span.set_local_parent();
-    let primary = ctx
+    let runtime = ctx
         .extension::<RuntimeHandle>()
-        .map(|runtime| runtime.primary().clone())
-        .unwrap_or_else(|_| tokio::runtime::Handle::current());
+        .map(|runtime| (*runtime).clone())
+        .unwrap_or_else(|_| {
+            let current = tokio::runtime::Handle::current();
+            RuntimeHandle::new(current.clone(), current)
+        });
     let executor = Executor::new(
         metadata,
         stream,
         spark.options().execution_heartbeat_interval,
         mode,
-        primary,
+        runtime,
     );
     let rx = executor.start()?;
     spark.add_executor(executor)?;

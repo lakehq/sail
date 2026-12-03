@@ -10,13 +10,13 @@ use fastrace::collector::SpanContext;
 use futures::TryStreamExt;
 use log::{debug, error, info, warn};
 use sail_common::actor::ActorContext;
+use sail_common::runtime::run_on;
 use sail_common::telemetry::SpanAttribute;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
-use tokio_util::task::AbortOnDropHandle;
 use tonic::Code;
 
 use crate::driver::worker_pool::state::WorkerState;
@@ -452,9 +452,9 @@ impl WorkerPool {
         // the driver runtime so its HTTP/2 transport keeps running during computation.
         let primary = Handle::current();
         let stream = futures::stream::once(async move {
-            AbortOnDropHandle::new(
-                primary.spawn(async move { client.fetch_task_streams(keys, schema).await }),
-            )
+            run_on(&primary, async move {
+                client.fetch_task_streams(keys, schema).await
+            })
             .await
             .map_err(|e| TaskStreamError::External(Arc::new(e)))?
             .map_err(|e| TaskStreamError::External(Arc::new(e)))
