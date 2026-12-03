@@ -1160,17 +1160,24 @@ fn collect_consumer_refs_in_plan(
 /// value and index without filtering or mutating rows (e.g. exchanges, unbounded sorts,
 /// and pure identity projections). Value-changing projections like `a + 1 AS a` return `false`.
 fn is_value_preserving_single_child(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    if plan.children().len() != 1 || plan.schema() != plan.children()[0].schema() {
+    if plan.children().len() != 1
+        || plan.fetch().is_some()
+        || plan.schema() != plan.children()[0].schema()
+    {
         return false;
     }
     if plan.is::<datafusion::physical_plan::repartition::RepartitionExec>()
-        || plan.is::<datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec>()
         || plan.is::<crate::repartition::ExplicitRepartitionExec>()
         || plan.is::<crate::coalesce::CoalesceExec>()
         || plan.is::<crate::key_distribution::KeyDistributionExec>()
         || plan.is::<crate::range_repartition::RangeRepartitionExec>()
     {
         return true;
+    }
+    if let Some(coalesce) = plan
+        .downcast_ref::<datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec>(
+    ) {
+        return coalesce.fetch().is_none();
     }
     if let Some(sort) = plan.downcast_ref::<datafusion::physical_plan::sorts::sort::SortExec>() {
         return sort.fetch().is_none();
