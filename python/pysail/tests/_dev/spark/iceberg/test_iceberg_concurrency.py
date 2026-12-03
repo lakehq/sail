@@ -38,9 +38,10 @@ def test_concurrent_dynamic_partition_overwrite_disjoint_path_table(remote: str,
         try:
             df = session.range(100).withColumn("part", F.lit(part))
             df.write.format("iceberg").mode("overwrite").save(location)
-            return None
         except Exception as error:  # noqa: BLE001
             return f"{part}: {error}"
+        else:
+            return None
         finally:
             session.stop()
 
@@ -80,6 +81,7 @@ def test_concurrent_dynamic_partition_overwrite_same_partition_conflicts(remote:
     def gated_slow_write() -> None:
         session = _new_session(remote, dynamic_overwrite=True)
         try:
+
             @F.udf(LongType())
             def gate_udf(val: int) -> int:
                 arrived_path = StdPath(gate_arrived)
@@ -116,13 +118,15 @@ def test_concurrent_dynamic_partition_overwrite_same_partition_conflicts(remote:
             # Fast writer commits a new snapshot touching the same partition while slow writer is paused.
             fast = _new_session(remote, dynamic_overwrite=True)
             try:
-                fast.range(200).withColumn("part", F.lit("shared")).write.format("iceberg").mode("overwrite").save(location)
+                fast.range(200).withColumn("part", F.lit("shared")).write.format("iceberg").mode("overwrite").save(
+                    location
+                )
             finally:
                 fast.stop()
         finally:
             StdPath(gate_release).write_text("release", encoding="utf-8")
 
-        with pytest.raises(Exception, match="(?i)conflict"):
+        with pytest.raises(Exception, match=r"(?i)conflict"):
             slow_future.result(timeout=30)
 
     check = _new_session(remote)
@@ -150,13 +154,15 @@ def test_concurrent_dynamic_partition_overwrite_catalog_table(
         """
     )
     try:
+
         def write(part: str) -> str | None:
             try:
                 df = spark.range(50).withColumn("part", F.lit(part))
                 df.writeTo(table_name).overwritePartitions()
-                return None
             except Exception as error:  # noqa: BLE001
                 return f"{part}: {error}"
+            else:
+                return None
 
         parts = [f"p{i}" for i in range(writers)]
         with ThreadPoolExecutor(max_workers=writers) as pool:
@@ -197,9 +203,10 @@ def test_concurrent_predicate_overwrite_disjoint_partitions(
             try:
                 df = spark.range(25).withColumn("part", F.lit(part))
                 df.writeTo(table_name).overwrite(F.col("part") == part)
-                return None
             except Exception as error:  # noqa: BLE001
                 return f"{part}: {error}"
+            else:
+                return None
 
         parts = [f"p{i}" for i in range(writers)]
         with ThreadPoolExecutor(max_workers=writers) as pool:
@@ -231,13 +238,15 @@ def test_concurrent_appends_from_empty_table(
         """
     )
     try:
+
         def append(writer_id: int) -> str | None:
             try:
                 df = spark.range(20).withColumn("writer", F.lit(writer_id))
                 df.writeTo(table_name).append()
-                return None
             except Exception as error:  # noqa: BLE001
                 return f"writer-{writer_id}: {error}"
+            else:
+                return None
 
         with ThreadPoolExecutor(max_workers=writers) as pool:
             errors = [err for err in pool.map(append, range(writers)) if err is not None]
@@ -274,17 +283,16 @@ def test_concurrent_dynamic_overwrite_null_and_non_null_partitions(
             try:
                 rows = [(10, part), (11, part)] if part is None else [(20, part), (21, part)]
                 spark.createDataFrame(rows, schema="id BIGINT, part STRING").writeTo(table_name).overwritePartitions()
-                return None
             except Exception as error:  # noqa: BLE001
                 return f"{part!r}: {error}"
+            else:
+                return None
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             errors = [err for err in pool.map(write, [None, "a"]) if err is not None]
 
         assert not errors, errors
-        rows = sorted(
-            (row["id"], row["part"]) for row in spark.table(table_name).collect()
-        )
+        rows = sorted((row["id"], row["part"]) for row in spark.table(table_name).collect())
         assert rows == [(10, None), (11, None), (20, "a"), (21, "a")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")

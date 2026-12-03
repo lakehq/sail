@@ -1698,9 +1698,10 @@ impl IcebergScan {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::record_batch::RecordBatch;
+
     use super::*;
     use crate::spec::types::{NestedField, PrimitiveLiteral, PrimitiveType, Type};
-    use datafusion::arrow::record_batch::RecordBatch;
 
     fn statistics_fixture() -> Result<(IcebergScan, DataFile)> {
         let schema = Schema::builder()

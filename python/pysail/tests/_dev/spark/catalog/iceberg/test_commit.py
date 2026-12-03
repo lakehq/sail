@@ -2188,16 +2188,17 @@ def test_rewrite_position_delete_files_publishes_via_rest_catalog(
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-@pytest.mark.parametrize("same_partition", [False, True], ids=["disjoint", "same_partition"])
+@pytest.mark.parametrize("mode", ["disjoint", "same_partition"])
 def test_concurrent_dynamic_partition_overwrite_rest_catalog(
     spark: SparkSession,
     gated_remote: str,
     commit_gate_proxy: tuple[str, _CommitGate],
     iceberg_rest_endpoint: str,
-    same_partition: bool,
+    mode: str,
 ) -> None:
     """Issue #3161: concurrent dynamic partition overwrites on REST catalog rebase on disjoint partitions and conflict on the same partition."""
-    table_name = f"concurrent_dyn_ow_{'same' if same_partition else 'disjoint'}_t"
+    same_partition = mode == "same_partition"
+    table_name = f"concurrent_dyn_ow_{mode}_t"
     table_fqn = f"{NAMESPACE}.{table_name}"
     spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
     spark.sql(
@@ -2227,15 +2228,15 @@ def test_concurrent_dynamic_partition_overwrite_rest_catalog(
                         outcome = future.exception(timeout=1) if future.done() else "still running"
                         pytest.fail(f"Dynamic overwrite did not reach the REST commit gate: {outcome}")
                     concurrent_part = "p1" if same_partition else "p2"
-                    spark.createDataFrame(
-                        [(20, concurrent_part)], schema="id INT, part STRING"
-                    ).writeTo(table_fqn).overwritePartitions()
+                    spark.createDataFrame([(20, concurrent_part)], schema="id INT, part STRING").writeTo(
+                        table_fqn
+                    ).overwritePartitions()
                     fast_commit = _load_table(iceberg_rest_endpoint, table_name)
                 finally:
                     gate.release.set()
 
                 if same_partition:
-                    with pytest.raises(Exception, match="(?i)conflict"):
+                    with pytest.raises(Exception, match=r"(?i)conflict"):
                         future.result(timeout=60)
                 else:
                     future.result(timeout=60)
