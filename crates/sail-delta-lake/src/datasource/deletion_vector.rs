@@ -129,9 +129,6 @@ impl FileSource for DeltaParquetSource {
                 field.name(),
             )]));
         let position_reader = make_reader(self.position_parquet.as_ref(), &position_projection)?;
-        let allow_selection = self.filter().is_none_or(|filter| {
-            !DynamicFilterTracking::classify(&filter).contains_dynamic_filter()
-        });
         Ok(Box::new(DeltaMorselizer {
             reader,
             position_reader,
@@ -139,7 +136,7 @@ impl FileSource for DeltaParquetSource {
             table_url: self.table_url.clone(),
             bitmaps: self.bitmaps.clone(),
             output_columns,
-            allow_selection,
+            filter: self.filter(),
             metrics: DvMetrics::new(self.metrics(), partition),
         }))
     }
@@ -230,7 +227,7 @@ struct DeltaMorselizer {
     table_url: Url,
     bitmaps: BitmapCache,
     output_columns: usize,
-    allow_selection: bool,
+    filter: Option<Arc<dyn PhysicalExpr>>,
     metrics: DvMetrics,
 }
 
@@ -289,7 +286,17 @@ impl MorselPlanner for LoadDeletionVector {
                 })
                 .await
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
-            if source.allow_selection
+            // Pre-completed dynamic filters (e.g. HashJoin `AllComplete`) are evaluated
+            // completely by `prune_by_statistics` and `RowFilter` at file open time on
+            // `ParquetRowSelection`, so only still-incomplete `Watching` dynamic filters
+            // use `position_reader` for mid-file row-group pruning.
+            let allow_selection = source.filter.as_ref().is_none_or(|filter| {
+                !matches!(
+                    DynamicFilterTracking::classify(filter),
+                    DynamicFilterTracking::Watching(_)
+                )
+            });
+            if allow_selection
                 && let Some(rows) = dv.physical_rows
                 && let Some(selection) = deletion_vector_selection(&bitmap, rows)
             {

@@ -19,13 +19,19 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest_scan_exec::manifest_scan_schema;
 pub use crate::datasource::partition_defaults::IdentityPartitionDefaults;
+use crate::datasource::pruning::DataFilePruneMeta;
 use crate::spec::delete_index::{EqualityDeleteFile, PositionDeleteFile};
 use crate::spec::{DataContentType, DataFile, DataFileFormat, Schema as IcebergSchema};
 
 pub(crate) const COL_IDENTITY_PARTITION_DEFAULTS: &str = "identity_partition_defaults";
 pub(crate) const COL_REWRITE_SCAN_CONTEXT: &str = "rewrite_scan_context";
+pub(crate) const COL_FILE_PRUNE_META: &str = "file_prune_meta";
 
-/// Per-file state resolved against the snapshot pinned by the rewrite coordinator.
+const fn default_emit_merge_metadata() -> bool {
+    true
+}
+
+/// Per-file state resolved against the snapshot pinned by the rewrite coordinator or streaming MoR scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RewriteScanContext {
     pub read_schema: Schema,
@@ -35,6 +41,10 @@ pub(crate) struct RewriteScanContext {
     pub first_row_id: Option<i64>,
     pub data_sequence_number: i64,
     pub preserve_lineage: bool,
+    /// `true` for `rewrite_data_files` compaction (wraps scan in `IcebergMergeMetadataExec`),
+    /// `false` for ordinary streaming MoR read queries (`metadataAsDataRead = true`).
+    #[serde(default = "default_emit_merge_metadata")]
+    pub emit_merge_metadata: bool,
 }
 
 /// Immutable data-file input; column metrics are unnecessary for an unfiltered rewrite.
@@ -48,6 +58,9 @@ pub struct IcebergFileTask {
     /// JSON retains schema and delete descriptors (including Puffin blob ranges) in the task.
     #[serde(default)]
     pub rewrite_scan_context: Option<String>,
+    /// Optional per-file partition and column bounds metadata for Tier 1 dynamic pruning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_meta: Option<DataFilePruneMeta>,
 }
 
 impl From<&DataFile> for IcebergFileTask {
@@ -59,6 +72,7 @@ impl From<&DataFile> for IcebergFileTask {
             spec_id: file.partition_spec_id,
             identity_partition_defaults: Default::default(),
             rewrite_scan_context: None,
+            prune_meta: Some(DataFilePruneMeta::from_data_file(file, &[], None)),
         }
     }
 }
@@ -83,6 +97,11 @@ impl IcebergFileTasksExec {
         )));
         fields.push(Arc::new(Field::new(
             COL_REWRITE_SCAN_CONTEXT,
+            DataType::Utf8,
+            true,
+        )));
+        fields.push(Arc::new(Field::new(
+            COL_FILE_PRUNE_META,
             DataType::Utf8,
             true,
         )));
@@ -164,6 +183,21 @@ impl ExecutionPlan for IcebergFileTasksExec {
                 let defaults = files.iter().map(|file| serde_json::to_string(&file.identity_partition_defaults))
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))?;
+                let prune_metas = files
+                    .iter()
+                    .map(|file| {
+                        let meta = file.prune_meta.clone().map(|m| m.with_fallback_defaults(&file.identity_partition_defaults)).or_else(|| {
+                            (!file.identity_partition_defaults.is_empty()).then(|| DataFilePruneMeta {
+                                record_count: file.records,
+                                identity_partitions: file.identity_partition_defaults.clone(),
+                                ..Default::default()
+                            })
+                        });
+                        meta.map(|m| serde_json::to_string(&m))
+                            .transpose()
+                            .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))
+                    })
+                    .collect::<Result<Vec<Option<String>>>>()?;
                 yield RecordBatch::try_new(batch_schema.clone(), vec![
                     Arc::new(StringArray::from(files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>())),
                     Arc::new(StringArray::from(vec![DataFileFormat::Parquet.as_action_str(); files.len()])),
@@ -175,6 +209,7 @@ impl ExecutionPlan for IcebergFileTasksExec {
                     Arc::new(Int64Array::from(vec![None; files.len()])),
                     Arc::new(StringArray::from(defaults)),
                     Arc::new(StringArray::from(files.iter().map(|file| file.rewrite_scan_context.as_deref()).collect::<Vec<_>>())),
+                    Arc::new(StringArray::from(prune_metas.iter().map(Option::as_deref).collect::<Vec<_>>())),
                 ])?;
             }
         };
@@ -233,6 +268,7 @@ mod tests {
                 first_row_id: Some(100 + index as i64 * 10),
                 data_sequence_number: 7,
                 preserve_lineage: true,
+                emit_merge_metadata: true,
             })
             .collect::<Vec<_>>();
         let tasks = IcebergFileTasksExec::try_new(
@@ -249,6 +285,7 @@ mod tests {
                         rewrite_scan_context: Some(
                             serde_json::to_string(context).expect("context JSON"),
                         ),
+                        prune_meta: None,
                     }]
                 })
                 .collect(),

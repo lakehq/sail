@@ -111,7 +111,17 @@ impl IcebergScan {
         if files.is_empty() {
             return Ok(planned);
         }
-        let deletes = self.build_delete_file_index(&store_ctx, &manifests).await?;
+        let min_data_seq = files.iter().map(|f| f.data_sequence_number).min();
+        let deletes = crate::io::load_delete_file_index_pruned(
+            &self.partition_specs,
+            self.format_version,
+            &store_ctx,
+            &manifests,
+            Some(&self.schema),
+            &pruning_filters,
+            min_data_seq,
+        )
+        .await?;
         planned.tasks = files
             .into_iter()
             .map(|file| {

@@ -170,6 +170,10 @@ impl ServerSessionFactory {
     }
 
     fn create_session_state(&mut self, info: &mut ServerSessionInfo) -> Result<SessionState> {
+        let cluster = matches!(
+            self.config.mode,
+            ExecutionMode::LocalCluster | ExecutionMode::KubernetesCluster
+        );
         let config = self.create_session_config(info)?;
         let (runtime, multipart) = self
             .runtime_env
@@ -184,6 +188,7 @@ impl ServerSessionFactory {
             .with_optimizer_rules(default_optimizer_rules())
             .with_physical_optimizer_rules(get_physical_optimizers(PhysicalOptimizerOptions {
                 enable_join_reorder: self.config.optimizer.enable_join_reorder,
+                cluster,
                 ..Default::default()
             }))
             .with_query_planner(new_query_planner());

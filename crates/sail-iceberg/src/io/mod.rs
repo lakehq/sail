@@ -297,6 +297,53 @@ pub(crate) async fn load_delete_file_index(
     store_ctx: &StoreContext,
     manifest_list: &ManifestList,
 ) -> datafusion_common::Result<DeleteFileIndex> {
+    load_delete_file_index_pruned(
+        partition_specs,
+        format_version,
+        store_ctx,
+        manifest_list,
+        None,
+        &[],
+        None,
+    )
+    .await
+}
+
+/// Build a [`DeleteFileIndex`] while skipping Delete Manifests whose partition summaries
+/// cannot match `filters` or whose sequence number precedes all surviving data files.
+pub(crate) async fn load_delete_file_index_pruned(
+    partition_specs: &[PartitionSpec],
+    format_version: FormatVersion,
+    store_ctx: &StoreContext,
+    manifest_list: &ManifestList,
+    table_schema: Option<&crate::spec::Schema>,
+    filters: &[datafusion_expr::Expr],
+    min_data_sequence_number: Option<i64>,
+) -> datafusion_common::Result<DeleteFileIndex> {
+    let predicate = table_schema
+        .filter(|_| !filters.is_empty())
+        .map(|schema| crate::datasource::predicate::Predicate::conjunction(schema, filters));
+    load_delete_file_index_with_predicate(
+        partition_specs,
+        format_version,
+        store_ctx,
+        manifest_list,
+        predicate.as_ref(),
+        min_data_sequence_number,
+    )
+    .await
+}
+
+/// Build a [`DeleteFileIndex`] using a pre-constructed Iceberg [`Predicate`] and minimum
+/// surviving data sequence number.
+pub(crate) async fn load_delete_file_index_with_predicate(
+    partition_specs: &[PartitionSpec],
+    format_version: FormatVersion,
+    store_ctx: &StoreContext,
+    manifest_list: &ManifestList,
+    predicate: Option<&crate::datasource::predicate::Predicate>,
+    min_data_sequence_number: Option<i64>,
+) -> datafusion_common::Result<DeleteFileIndex> {
     let spec_map: std::collections::HashMap<i32, PartitionSpec> = partition_specs
         .iter()
         .map(|s| (s.spec_id(), s.clone()))
@@ -308,6 +355,20 @@ pub(crate) async fn load_delete_file_index(
         .iter()
         .filter(|mf| mf.content == ManifestContentType::Deletes)
     {
+        if let Some(min_seq) = min_data_sequence_number
+            && manifest_file.sequence_number > 0
+            && manifest_file.sequence_number < min_seq
+        {
+            continue;
+        }
+        if let Some(pred) = predicate
+            && let Some(spec) = spec_map.get(&manifest_file.partition_spec_id)
+            && !spec.is_unpartitioned()
+            && let Some(summaries) = manifest_file.partitions.as_ref()
+            && !pred.manifest(spec, summaries).may_match()
+        {
+            continue;
+        }
         let manifest_path_str = manifest_file.manifest_path.as_str();
         let manifest = load_manifest(store_ctx, manifest_path_str).await?;
         let partition_spec_id = manifest_file.partition_spec_id;

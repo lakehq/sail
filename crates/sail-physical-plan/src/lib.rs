@@ -2,8 +2,10 @@
 
 pub mod barrier;
 pub mod catalog_command;
+pub mod cluster_topology;
 pub mod coalesce;
 pub mod data_source;
+pub mod filter_pushdown;
 pub mod identity_generate;
 pub mod key_distribution;
 pub mod lake_procedure;

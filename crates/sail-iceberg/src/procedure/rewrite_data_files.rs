@@ -269,6 +269,7 @@ pub(super) async fn plan_rewrite_data_files(
                         first_row_id: entry.data_file.first_row_id,
                         data_sequence_number: sequence,
                         preserve_lineage,
+                        emit_merge_metadata: true,
                     })
                     .map_err(|error| {
                         datafusion_common::DataFusionError::External(Box::new(error))
@@ -609,6 +610,7 @@ fn rewrite_groups(
                 spec_id: file.partition_spec_id,
                 identity_partition_defaults: file.identity_partition_defaults.clone(),
                 rewrite_scan_context: file.rewrite_scan_context.clone(),
+                prune_meta: None,
             });
     }
     let mut groups: Vec<Vec<IcebergFileTask>> = Vec::new();

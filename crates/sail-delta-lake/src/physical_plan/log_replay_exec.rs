@@ -72,6 +72,13 @@ enum ReplayMode {
 /// TODO(aqe-after-log-replay): Emit replay output cardinality/bytes as first-class runtime
 /// feedback and allow adaptive re-planning (e.g., add shuffle, switch HashJoin to BroadcastJoin).
 #[derive(Debug, Clone)]
+pub struct LogReplayPruning {
+    pub table_schema: SchemaRef,
+    pub column_mapping_mode: crate::spec::ColumnMappingMode,
+    pub predicate: Arc<dyn PhysicalExpr>,
+}
+
+#[derive(Debug, Clone)]
 pub struct DeltaLogReplayExec {
     mode: ReplayMode,
     table_url: Url,
@@ -79,6 +86,7 @@ pub struct DeltaLogReplayExec {
     // purely for observability (EXPLAIN); populated by the planner when available
     checkpoint_files: Vec<String>,
     commit_files: Vec<String>,
+    pruning: Option<LogReplayPruning>,
     cache: Arc<PlanProperties>,
 }
 
@@ -104,6 +112,7 @@ impl DeltaLogReplayExec {
             version,
             checkpoint_files,
             commit_files,
+            pruning: None,
             cache,
         }
     }
@@ -145,6 +154,7 @@ impl DeltaLogReplayExec {
             version,
             checkpoint_files,
             commit_files,
+            pruning: None,
             cache,
         })
     }
@@ -170,8 +180,18 @@ impl DeltaLogReplayExec {
             version,
             checkpoint_files,
             commit_files,
+            pruning: None,
             cache,
         }
+    }
+
+    pub fn with_pruning(mut self, pruning: Option<LogReplayPruning>) -> Self {
+        self.pruning = pruning;
+        self
+    }
+
+    pub fn pruning(&self) -> Option<&LogReplayPruning> {
+        self.pruning.as_ref()
     }
 
     pub fn mode(&self) -> DeltaLogReplayMode {
@@ -792,9 +812,12 @@ impl ExecutionPlan for DeltaLogReplayExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
+        datafusion::physical_plan::apply_expression_roots(
+            self.pruning.iter().map(|p| &p.predicate),
+            f,
+        )
     }
 
     #[expect(deprecated)]
@@ -810,39 +833,42 @@ impl ExecutionPlan for DeltaLogReplayExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        match (&self.mode, children.len()) {
-            (ReplayMode::Sort { .. }, 1) => Ok(Arc::new(Self::new(
+        let rebuilt = match (&self.mode, children.len()) {
+            (ReplayMode::Sort { .. }, 1) => Self::new(
                 Arc::clone(&children[0]),
                 self.table_url.clone(),
                 self.version,
                 self.checkpoint_files.clone(),
                 self.commit_files.clone(),
-            ))),
-            (ReplayMode::Hash { .. }, 2) => Ok(Arc::new(Self::try_new_hash(
+            ),
+            (ReplayMode::Hash { .. }, 2) => Self::try_new_hash(
                 Arc::clone(&children[0]),
                 Arc::clone(&children[1]),
                 self.table_url.clone(),
                 self.version,
                 self.checkpoint_files.clone(),
                 self.commit_files.clone(),
-            )?)),
-            (ReplayMode::HashCommits { .. }, 1) => Ok(Arc::new(Self::new_hash_commits(
+            )?,
+            (ReplayMode::HashCommits { .. }, 1) => Self::new_hash_commits(
                 Arc::clone(&children[0]),
                 self.table_url.clone(),
                 self.version,
                 self.checkpoint_files.clone(),
                 self.commit_files.clone(),
-            ))),
+            ),
             (ReplayMode::Sort { .. }, _) => {
-                internal_err!("DeltaLogReplayExec (sort) expects exactly one child")
+                return internal_err!("DeltaLogReplayExec (sort) expects exactly one child");
             }
             (ReplayMode::Hash { .. }, _) => {
-                internal_err!("DeltaLogReplayExec (hash) expects exactly two children")
+                return internal_err!("DeltaLogReplayExec (hash) expects exactly two children");
             }
             (ReplayMode::HashCommits { .. }, _) => {
-                internal_err!("DeltaLogReplayExec (hash commits) expects exactly one child")
+                return internal_err!(
+                    "DeltaLogReplayExec (hash commits) expects exactly one child"
+                );
             }
-        }
+        };
+        Ok(Arc::new(rebuilt.with_pruning(self.pruning.clone())))
     }
 
     fn execute(
@@ -852,7 +878,7 @@ impl ExecutionPlan for DeltaLogReplayExec {
     ) -> Result<SendableRecordBatchStream> {
         let output_schema = self.schema();
 
-        match &self.mode {
+        let base_stream: SendableRecordBatchStream = match &self.mode {
             ReplayMode::Sort { input } => {
                 let input_stream = input.execute(partition, context)?;
                 let state = ReplayState::new(input_stream, Arc::clone(&output_schema));
@@ -887,7 +913,7 @@ impl ExecutionPlan for DeltaLogReplayExec {
                     }
                 });
 
-                Ok(Box::pin(RecordBatchStreamAdapter::new(output_schema, s)))
+                Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&output_schema), s))
             }
             ReplayMode::Hash {
                 checkpoint,
@@ -905,7 +931,7 @@ impl ExecutionPlan for DeltaLogReplayExec {
                     Arc::clone(&output_schema),
                     reservation,
                 );
-                Ok(hash_replay_stream(state, output_schema))
+                hash_replay_stream(state, Arc::clone(&output_schema))
             }
             ReplayMode::HashCommits { commits } => {
                 let reservation =
@@ -921,10 +947,82 @@ impl ExecutionPlan for DeltaLogReplayExec {
                     Arc::clone(&output_schema),
                     reservation,
                 );
-                Ok(hash_replay_stream(state, output_schema))
+                hash_replay_stream(state, Arc::clone(&output_schema))
             }
-        }
+        };
+
+        Ok(wrap_with_log_replay_pruning(
+            base_stream,
+            output_schema,
+            self.pruning.clone(),
+        ))
     }
+}
+
+fn wrap_with_log_replay_pruning(
+    stream: SendableRecordBatchStream,
+    output_schema: SchemaRef,
+    pruning: Option<LogReplayPruning>,
+) -> SendableRecordBatchStream {
+    let Some(pruning) = pruning else {
+        return stream;
+    };
+    let partition_columns: Vec<crate::schema::PhysicalPartitionColumn> =
+        crate::physical_plan::meta_adds::infer_partition_columns_from_schema(&output_schema)
+            .into_iter()
+            .map(|logical_name| {
+                let physical_name = pruning
+                    .table_schema
+                    .field_with_name(&logical_name)
+                    .map(|f| {
+                        crate::schema::arrow_field_physical_name(f, pruning.column_mapping_mode)
+                            .to_string()
+                    })
+                    .unwrap_or_else(|_| logical_name.clone());
+                crate::schema::PhysicalPartitionColumn {
+                    logical_name,
+                    physical_name,
+                }
+            })
+            .collect();
+
+    let filtered = stream.try_filter_map(move |batch| {
+        let pruning = pruning.clone();
+        let partition_columns = partition_columns.clone();
+        async move {
+            if batch.num_rows() == 0 {
+                return Ok(None);
+            }
+            if crate::datasource::pruning::is_pruning_predicate_always_true(
+                &pruning.table_schema,
+                &pruning.predicate,
+                pruning.column_mapping_mode,
+            ) {
+                return Ok(Some(batch));
+            }
+            let adds = crate::physical_plan::meta_adds::decode_adds_from_meta_batch_with_partition_value_columns(
+                &batch,
+                Some(&partition_columns),
+            )?;
+            let keep = crate::datasource::pruning::prune_adds_by_physical_predicate(
+                &adds,
+                Arc::clone(&pruning.table_schema),
+                Arc::clone(&pruning.predicate),
+                pruning.column_mapping_mode,
+            )?;
+            if keep.iter().all(|&k| k) {
+                return Ok(Some(batch));
+            }
+            if keep.iter().all(|&k| !k) {
+                return Ok(None);
+            }
+            let mask = datafusion::arrow::array::BooleanArray::from(keep);
+            let filtered_batch = datafusion::arrow::compute::filter_record_batch(&batch, &mask)
+                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+            Ok((filtered_batch.num_rows() > 0).then_some(filtered_batch))
+        }
+    });
+    Box::pin(RecordBatchStreamAdapter::new(output_schema, filtered))
 }
 
 impl DisplayAs for DeltaLogReplayExec {

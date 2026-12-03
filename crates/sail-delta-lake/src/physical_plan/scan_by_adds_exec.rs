@@ -30,8 +30,8 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::input_file::{
-    InputFileMetadataSource, is_input_file_metadata_function,
-    projection_references_input_file_metadata,
+    InputFileMetadataSource, expression_references_input_file_metadata,
+    is_input_file_metadata_function, projection_references_input_file_metadata,
 };
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use url::Url;
@@ -82,6 +82,7 @@ struct ScanByAddsStreamState {
     partition_scan: Option<bool>,
     emitted_partition_empty: bool,
     pending_adds: Vec<crate::spec::Add>,
+    last_pruned_generation: Option<u64>,
     current_scan: Option<SendableRecordBatchStream>,
 }
 
@@ -137,6 +138,7 @@ impl ScanByAddsStreamState {
             partition_scan: None,
             emitted_partition_empty: false,
             pending_adds: Vec::new(),
+            last_pruned_generation: None,
             current_scan: None,
         }
     }
@@ -250,11 +252,70 @@ impl ScanByAddsStreamState {
         Ok(())
     }
 
+    async fn prune_adds_slice(
+        &mut self,
+        adds: Vec<crate::spec::Add>,
+    ) -> Result<Vec<crate::spec::Add>> {
+        if adds.is_empty() || !self.scan_config.enable_parquet_pushdown {
+            return Ok(adds);
+        }
+        let Some(predicate) = self.pushdown_filter.as_ref().map(Arc::clone) else {
+            return Ok(adds);
+        };
+        let current_gen =
+            datafusion::physical_expr_common::physical_expr::snapshot_generation(&predicate);
+        self.ensure_table().await?;
+        let snapshot = self
+            .snapshot
+            .as_deref()
+            .ok_or_else(|| DataFusionError::Internal("missing snapshot".into()))?;
+        let table_schema = Arc::new(snapshot.schema().clone());
+        let kmode = snapshot.effective_column_mapping_mode();
+        self.last_pruned_generation = Some(current_gen);
+        if crate::datasource::pruning::is_pruning_predicate_always_true(
+            &table_schema,
+            &predicate,
+            kmode,
+        ) {
+            return Ok(adds);
+        }
+        let keep = crate::datasource::pruning::prune_adds_by_physical_predicate(
+            &adds,
+            table_schema,
+            predicate,
+            kmode,
+        )?;
+        Ok(adds
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(add, k)| k.then_some(add))
+            .collect())
+    }
+
     async fn build_next_scan(&mut self) -> Result<()> {
         if self.pending_adds.is_empty() {
             return Ok(());
         }
         self.ensure_table().await?;
+
+        // Re-prune remaining buffered `pending_adds` if a dynamic filter threshold tightened
+        // (e.g. TopK or Aggregate dynamic filter updated while streaming the previous chunk).
+        if let Some(predicate) = self.pushdown_filter.as_ref().map(Arc::clone)
+            && self.scan_config.enable_parquet_pushdown
+        {
+            let current_gen =
+                datafusion::physical_expr_common::physical_expr::snapshot_generation(&predicate);
+            let changed = self
+                .last_pruned_generation
+                .is_none_or(|prev| prev != current_gen);
+            if changed {
+                let buffered = std::mem::take(&mut self.pending_adds);
+                self.pending_adds = self.prune_adds_slice(buffered).await?;
+                if self.pending_adds.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
 
         let snapshot = self
             .snapshot
@@ -897,6 +958,101 @@ impl ExecutionPlan for DeltaScanByAddsExec {
         )))
     }
 
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+        child_pushdown_result: datafusion::physical_plan::filter_pushdown::ChildPushdownResult,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<
+        datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<
+            Arc<dyn ExecutionPlan>,
+        >,
+    > {
+        use datafusion::physical_expr::conjunction;
+        use datafusion::physical_expr::utils::split_conjunction;
+        use datafusion::physical_plan::filter_pushdown::{FilterPushdownPropagation, PushedDown};
+        use datafusion_common::tree_node::TreeNode;
+
+        let num_filters = child_pushdown_result.parent_filters.len();
+        // Return `PushedDown::No` so any static `FilterExec` above `DeltaScanByAddsExec` remains
+        // as an exactness safety net (e.g. for DV position-filter fallback files), while still
+        // updating `self.pushdown_filter` and `DeltaLogReplayExec` for Tier 1 + Tier 2 pruning.
+        let unsupported = vec![PushedDown::No; num_filters];
+        if num_filters == 0
+            || self.limit.is_some()
+            || self.scan_config.metadata_aggregate.is_some()
+            || !self.scan_config.enable_parquet_pushdown
+        {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                unsupported,
+            ));
+        }
+
+        let kmode = infer_column_mapping_mode_from_schema(&self.table_schema);
+        let existing_conjuncts: Vec<Arc<dyn PhysicalExpr>> = self
+            .pushdown_filter
+            .as_ref()
+            .map(|p| split_conjunction(p).into_iter().cloned().collect())
+            .unwrap_or_default();
+
+        let mut accepted = Vec::new();
+        for item in child_pushdown_result.parent_filters {
+            let filter = item.filter;
+            let is_volatile = filter.exists(|e| Ok(e.is_volatile_node())).unwrap_or(true);
+            if is_volatile || expression_references_input_file_metadata(&filter) {
+                continue;
+            }
+            let Some(mapped) = map_output_filter_to_table_schema(
+                &filter,
+                self.input_file_projection.as_ref(),
+                &self.table_schema,
+                &self.scan_config,
+                kmode,
+            )?
+            else {
+                continue;
+            };
+            if existing_conjuncts
+                .iter()
+                .chain(accepted.iter())
+                .any(|existing| existing.as_ref() == mapped.as_ref())
+            {
+                continue;
+            }
+            accepted.push(mapped);
+        }
+
+        if accepted.is_empty() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                unsupported,
+            ));
+        }
+
+        let combined = match &self.pushdown_filter {
+            Some(existing) => conjunction(std::iter::once(Arc::clone(existing)).chain(accepted)),
+            None => conjunction(accepted),
+        };
+
+        let updated_input =
+            propagate_pruning_to_log_replay(&self.input, &self.table_schema, kmode, &combined)?;
+
+        let mut updated = self.clone();
+        updated.input = updated_input;
+        updated.pushdown_filter = Some(combined);
+        updated.statistics = updated.statistics.clone().to_inexact();
+        updated.cache = Self::compute_properties(
+            updated.input.as_ref(),
+            Arc::clone(&updated.output_schema),
+            &updated.scan_config,
+            updated.input_file_projection.as_ref(),
+        );
+
+        Ok(
+            FilterPushdownPropagation::with_parent_pushdown_result(unsupported)
+                .with_updated_node(Arc::new(updated)),
+        )
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -1009,13 +1165,14 @@ impl ExecutionPlan for DeltaScanByAddsExec {
                             continue;
                         }
 
-                        if batch.column_by_name(COL_ACTION).is_some() {
-                            st.pending_adds.extend(decode_adds_from_batch(&batch)?);
+                        let decoded = if batch.column_by_name(COL_ACTION).is_some() {
+                            decode_adds_from_batch(&batch)?
                         } else {
                             // Arrow-native metadata rows path (preferred for query).
-                            let adds = st.decode_adds_from_meta_batch(&batch).await?;
-                            st.pending_adds.extend(adds);
-                        }
+                            st.decode_adds_from_meta_batch(&batch).await?
+                        };
+                        let pruned = st.prune_adds_slice(decoded).await?;
+                        st.pending_adds.extend(pruned);
                         continue;
                     }
                     None => {
@@ -1073,6 +1230,274 @@ fn sanitize_statistics_to_schema(mut statistics: Statistics, schema: &SchemaRef)
     sanitize_statistics_for_schema(schema, &mut statistics);
 
     statistics
+}
+
+fn infer_column_mapping_mode_from_schema(
+    table_schema: &SchemaRef,
+) -> crate::spec::ColumnMappingMode {
+    fn has_physical_name(fields: &datafusion::arrow::datatypes::Fields) -> bool {
+        fields.iter().any(|field| {
+            field
+                .metadata()
+                .contains_key(crate::spec::ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
+                || match field.data_type() {
+                    DataType::Struct(children) => has_physical_name(children),
+                    _ => false,
+                }
+        })
+    }
+    if has_physical_name(table_schema.fields()) {
+        crate::spec::ColumnMappingMode::Name
+    } else {
+        crate::spec::ColumnMappingMode::None
+    }
+}
+
+fn map_output_filter_to_table_schema(
+    filter: &Arc<dyn PhysicalExpr>,
+    input_file_projection: Option<&ProjectionExprs>,
+    table_schema: &SchemaRef,
+    scan_config: &DeltaScanConfig,
+    column_mapping_mode: crate::spec::ColumnMappingMode,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    use datafusion::physical_expr::expressions::Column as PhysicalColumn;
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+
+    // Step 1: Map through `input_file_projection` (if present) back to `scan_output_schema`.
+    let scan_expr = if let Some(proj) = input_file_projection {
+        let proj_slice = proj.as_ref();
+        let mut valid = true;
+        let transformed = Arc::clone(filter).transform_up(|node| {
+            let Some(col) = node.downcast_ref::<PhysicalColumn>() else {
+                return Ok(Transformed::no(node));
+            };
+            let Some(proj_expr) = proj_slice.get(col.index()) else {
+                valid = false;
+                return Ok(Transformed::no(node));
+            };
+            let Some(inner_col) = proj_expr.expr.downcast_ref::<PhysicalColumn>() else {
+                valid = false;
+                return Ok(Transformed::no(node));
+            };
+            Ok(Transformed::yes(Arc::new(inner_col.clone()) as _))
+        })?;
+        if !valid {
+            return Ok(None);
+        }
+        transformed.data
+    } else {
+        Arc::clone(filter)
+    };
+
+    // Step 2: Reject virtual columns (`row_index`, `file_column_name`, etc.) not in `table_schema`
+    // and rebind all `Column` indices onto `table_schema`.
+    let mut valid = true;
+    let rebound = scan_expr.transform_up(|node| {
+        let Some(col) = node.downcast_ref::<PhysicalColumn>() else {
+            return Ok(Transformed::no(node));
+        };
+        if scan_config
+            .row_index_column_name
+            .as_deref()
+            .is_some_and(|name| name == col.name())
+            || scan_config
+                .file_column_name
+                .as_deref()
+                .is_some_and(|name| name == col.name())
+        {
+            valid = false;
+            return Ok(Transformed::no(node));
+        }
+        let Ok(table_idx) = table_schema.index_of(col.name()) else {
+            valid = false;
+            return Ok(Transformed::no(node));
+        };
+        let field = table_schema.field(table_idx);
+        Ok(Transformed::yes(
+            Arc::new(PhysicalColumn::new(field.name(), table_idx)) as _,
+        ))
+    })?;
+    if !valid {
+        return Ok(None);
+    }
+
+    let mapped = crate::datasource::rewrite_predicate_for_column_mapping(
+        rebound.data,
+        table_schema,
+        column_mapping_mode,
+    )?;
+    Ok(Some(mapped))
+}
+
+fn inject_stats_json_into_replay_input(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    use datafusion::physical_expr::expressions::{
+        CaseExpr, CastExpr, Column as PhysicalColumn, IsNotNullExpr, Literal,
+    };
+    use datafusion::physical_plan::coop::CooperativeExec;
+    use datafusion::physical_plan::projection::ProjectionExpr;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion_common::ScalarValue;
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+
+    if let Some(coop) = plan.downcast_ref::<CooperativeExec>() {
+        return inject_stats_json_into_replay_input(coop.input())?
+            .map(|child| {
+                datafusion::physical_plan::replace_children_if_necessary(
+                    Arc::clone(plan),
+                    vec![child],
+                )
+            })
+            .transpose();
+    }
+    if let Some(sort) = plan.downcast_ref::<SortExec>() {
+        let Some(new_child) = inject_stats_json_into_replay_input(sort.input())? else {
+            return Ok(None);
+        };
+        let insert_idx = sort.input().schema().fields().len().saturating_sub(3);
+        let mut new_exprs = Vec::with_capacity(sort.expr().len());
+        for sort_expr in sort.expr().iter() {
+            let shifted = Arc::clone(&sort_expr.expr)
+                .transform_up(|node| {
+                    if let Some(col) = node.downcast_ref::<PhysicalColumn>()
+                        && col.index() >= insert_idx
+                    {
+                        return Ok(Transformed::yes(Arc::new(PhysicalColumn::new(
+                            col.name(),
+                            col.index() + 1,
+                        )) as _));
+                    }
+                    Ok(Transformed::no(node))
+                })?
+                .data;
+            new_exprs.push(datafusion::physical_expr::PhysicalSortExpr {
+                expr: shifted,
+                options: sort_expr.options,
+            });
+        }
+        let Some(ordering) = datafusion::physical_expr::LexOrdering::new(new_exprs) else {
+            return Ok(None);
+        };
+        let rebuilt = SortExec::new(ordering, new_child)
+            .with_preserve_partitioning(sort.preserve_partitioning())
+            .with_fetch(sort.fetch());
+        return Ok(Some(Arc::new(rebuilt)));
+    }
+    let Some(proj) = plan.downcast_ref::<ProjectionExec>() else {
+        return Ok(None);
+    };
+    if proj.schema().field_with_name("stats_json").is_ok() || proj.expr().len() < 3 {
+        return Ok(None);
+    }
+    let input_schema = proj.input().schema();
+    let Ok(add_idx) = input_schema.index_of("add") else {
+        return Ok(None);
+    };
+    let DataType::Struct(add_fields) = input_schema.field(add_idx).data_type() else {
+        return Ok(None);
+    };
+    let Some(stats_field) = add_fields.iter().find(|f| f.name() == "stats").cloned() else {
+        return Ok(None);
+    };
+
+    let add_col: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("add", add_idx));
+    let get_field_udf = Arc::new(datafusion::logical_expr::ScalarUDF::from(
+        datafusion::functions::core::getfield::GetFieldFunc::new(),
+    ));
+    let get_stats: Arc<dyn PhysicalExpr> =
+        Arc::new(datafusion::physical_expr::ScalarFunctionExpr::try_new(
+            get_field_udf,
+            vec![
+                Arc::clone(&add_col),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                    stats_field.name().clone(),
+                )))),
+            ],
+            &input_schema,
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        )?);
+    let guarded: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+        None,
+        vec![(Arc::new(IsNotNullExpr::new(add_col)), get_stats)],
+        None,
+    )?);
+    let stats_expr: Arc<dyn PhysicalExpr> = if stats_field.data_type() == &DataType::Utf8 {
+        guarded
+    } else {
+        Arc::new(CastExpr::new(guarded, DataType::Utf8, None))
+    };
+
+    let insert_idx = proj.expr().len() - 3;
+    let mut exprs: Vec<ProjectionExpr> = proj.expr().to_vec();
+    exprs.insert(insert_idx, ProjectionExpr::new(stats_expr, "stats_json"));
+    Ok(Some(Arc::new(ProjectionExec::try_new(
+        exprs,
+        Arc::clone(proj.input()),
+    )?)))
+}
+
+fn propagate_pruning_to_log_replay(
+    input: &Arc<dyn ExecutionPlan>,
+    table_schema: &SchemaRef,
+    column_mapping_mode: crate::spec::ColumnMappingMode,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+    use datafusion::physical_plan::replace_children_if_necessary;
+
+    use crate::physical_plan::{DeltaLogReplayExec, LogReplayPruning};
+
+    if let Some(replay) = input.downcast_ref::<DeltaLogReplayExec>() {
+        let mut updated_replay = replay.clone();
+        if replay.schema().field_with_name("stats_json").is_err() {
+            let children = replay.children();
+            let mut injected = Vec::with_capacity(children.len());
+            let mut all_ok = !children.is_empty();
+            for child in children {
+                match inject_stats_json_into_replay_input(child)? {
+                    Some(new_child) => injected.push(new_child),
+                    None => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if all_ok {
+                let rebuilt =
+                    replace_children_if_necessary(Arc::new(updated_replay.clone()), injected)?;
+                if let Some(r) = rebuilt.downcast_ref::<DeltaLogReplayExec>() {
+                    updated_replay = r.clone();
+                }
+            }
+        }
+        updated_replay = updated_replay.with_pruning(Some(LogReplayPruning {
+            table_schema: Arc::clone(table_schema),
+            column_mapping_mode,
+            predicate: Arc::clone(predicate),
+        }));
+        return Ok(Arc::new(updated_replay));
+    }
+
+    let children = input.children();
+    if children.len() != 1 {
+        return Ok(Arc::clone(input));
+    }
+    let new_child =
+        propagate_pruning_to_log_replay(children[0], table_schema, column_mapping_mode, predicate)?;
+    if Arc::ptr_eq(&new_child, children[0]) {
+        return Ok(Arc::clone(input));
+    }
+    if let Some(filter) = input.downcast_ref::<FilterExec>()
+        && filter.projection().is_none()
+    {
+        let rebuilt = FilterExecBuilder::new(Arc::clone(filter.predicate()), new_child)
+            .with_batch_size(filter.batch_size())
+            .with_fetch(filter.fetch())
+            .build()?;
+        return Ok(Arc::new(rebuilt));
+    }
+    replace_children_if_necessary(Arc::clone(input), vec![new_child])
 }
 
 impl DisplayAs for DeltaScanByAddsExec {

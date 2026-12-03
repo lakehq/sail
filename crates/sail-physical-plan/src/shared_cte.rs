@@ -24,7 +24,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
 use datafusion_common::{NullEquality, Result, Statistics, internal_datafusion_err, internal_err};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 use crate::range_repartition::{apply_with_samples, transform_up_with_samples};
 use crate::shared_cte::tee::{Tee, TeeReader};
@@ -193,12 +193,30 @@ impl SharedCte {
         let keep_all = rereadable
             && matches!(runtime.memory_pool.memory_limit(), MemoryLimit::Finite(_))
             && runtime.disk_manager.tmp_files_enabled();
+        let yield_for_sibling_dynamic_filters =
+            references > 1 && plan_contains_dynamic_filter(&plan)?;
         let output = (0..plan.output_partitioning().partition_count())
             .map(|partition| {
                 let source = {
                     let plan = Arc::clone(&plan);
                     let context = Arc::clone(&context);
-                    Box::new(move || plan.execute(partition, context)) as _
+                    Box::new(move || -> Result<SendableRecordBatchStream> {
+                        if !yield_for_sibling_dynamic_filters {
+                            return plan.execute(partition, context);
+                        }
+                        let schema = plan.schema();
+                        let stream = futures::stream::once(async move {
+                            // Yield once before opening the CTE producer stream so concurrently
+                            // spawned sibling consumer tasks (e.g. UnionExec / CoalescePartitionsExec)
+                            // can poll their HashJoin build sides and populate all branches of a
+                            // `(DF_1 OR DF_2 ...)` disjunction before the CTE scan opens files,
+                            // without risking deadlock if any consumer is polled sequentially.
+                            tokio::task::yield_now().await;
+                            plan.execute(partition, context)
+                        })
+                        .try_flatten();
+                        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+                    }) as _
                 };
                 Arc::new(Tee::new(
                     format!("SharedCteExec[{}#{}][{partition}]", self.name, self.id),
@@ -513,6 +531,49 @@ impl ExecutionPlan for SharedCteExec {
             None => Ok(Arc::new(Statistics::new_unknown(&self.schema()))),
         }
     }
+
+    fn gather_filters_for_pushdown(
+        &self,
+        _phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<datafusion::physical_plan::filter_pushdown::FilterDescription> {
+        use datafusion::physical_plan::filter_pushdown::{
+            ChildFilterDescription, FilterDescription,
+        };
+
+        let mut desc = FilterDescription::new().with_child(ChildFilterDescription::from_child(
+            &parent_filters,
+            &self.input,
+        )?);
+        for _ in &self.ctes {
+            desc = desc.with_child(ChildFilterDescription::all_unsupported(&parent_filters));
+        }
+        Ok(desc)
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+        child_pushdown_result: datafusion::physical_plan::filter_pushdown::ChildPushdownResult,
+        config: &datafusion::config::ConfigOptions,
+    ) -> Result<
+        datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<
+            Arc<dyn ExecutionPlan>,
+        >,
+    > {
+        use datafusion::physical_plan::filter_pushdown::{
+            FilterPushdownPhase, FilterPushdownPropagation,
+        };
+
+        let mut result = FilterPushdownPropagation::if_any(child_pushdown_result);
+        if phase == FilterPushdownPhase::Post
+            && let Some(updated) = propagate_consumer_filters_to_ctes(self, config, phase)?
+        {
+            result = result.with_updated_node(updated);
+        }
+        Ok(result)
+    }
 }
 
 /// Reads the output of a shared CTE for one reference.
@@ -523,6 +584,8 @@ pub struct SharedCteScanExec {
     reference: usize,
     /// The columns of the shared CTE that the reference reads, or `None` for all columns.
     projection: Option<Vec<usize>>,
+    /// Consumer-local predicate intercepted at this reference when not fully pushed into the CTE.
+    predicate: Option<Arc<dyn PhysicalExpr>>,
     /// The restrictions of the rows that the reference reads, which the optimizer applies
     /// only inside the plan of the CTE, when that plan is in the place of the reference.
     restrictions: Vec<SharedCteRestriction>,
@@ -579,6 +642,7 @@ impl SharedCteScanExec {
             reference: 0,
             statistics: Arc::new(output),
             projection,
+            predicate: None,
             restrictions: vec![],
             properties,
         }
@@ -586,6 +650,17 @@ impl SharedCteScanExec {
 
     pub fn cte(&self) -> &Arc<SharedCte> {
         &self.cte
+    }
+
+    pub fn predicate(&self) -> Option<&Arc<dyn PhysicalExpr>> {
+        self.predicate.as_ref()
+    }
+
+    pub fn with_predicate(&self, predicate: Option<Arc<dyn PhysicalExpr>>) -> Self {
+        Self {
+            predicate,
+            ..self.clone()
+        }
     }
 
     /// Returns the reference with the given number among the references of the shared
@@ -618,7 +693,10 @@ impl SharedCteScanExec {
         self.cte
             .plan
             .as_ref()
-            .map(|plan| project(Arc::clone(plan), self.projection()))
+            .map(|plan| {
+                let projected = project(Arc::clone(plan), self.projection())?;
+                filter_plan(projected, self.predicate())
+            })
             .transpose()
     }
 
@@ -644,6 +722,9 @@ impl DisplayAs for SharedCteScanExec {
         if let Some(projection) = &self.projection {
             write!(f, ", projection={projection:?}")?;
         }
+        if let Some(predicate) = &self.predicate {
+            write!(f, ", predicate={predicate}")?;
+        }
         Ok(())
     }
 }
@@ -663,9 +744,9 @@ impl ExecutionPlan for SharedCteScanExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
+        datafusion::physical_plan::apply_expression_roots(self.predicate.iter(), f)
     }
 
     #[expect(deprecated)]
@@ -698,6 +779,58 @@ impl ExecutionPlan for SharedCteScanExec {
         })
     }
 
+    fn handle_child_pushdown_result(
+        &self,
+        phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+        child_pushdown_result: datafusion::physical_plan::filter_pushdown::ChildPushdownResult,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<
+        datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<
+            Arc<dyn ExecutionPlan>,
+        >,
+    > {
+        use datafusion::physical_expr::conjunction;
+        use datafusion::physical_plan::filter_pushdown::{
+            FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
+        };
+        use sail_common_datafusion::input_file::expression_references_input_file_metadata;
+
+        use crate::filter_pushdown::is_volatile_expr;
+
+        if phase != FilterPushdownPhase::Post {
+            return Ok(FilterPushdownPropagation::all_unsupported(
+                child_pushdown_result,
+            ));
+        }
+
+        let mut results = Vec::with_capacity(child_pushdown_result.parent_filters.len());
+        let mut accepted = Vec::new();
+        for f in child_pushdown_result.parent_filters {
+            if !is_volatile_expr(&f.filter) && !expression_references_input_file_metadata(&f.filter)
+            {
+                accepted.push(f.filter);
+                results.push(PushedDown::Yes);
+            } else {
+                results.push(PushedDown::No);
+            }
+        }
+        if accepted.is_empty() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                results,
+            ));
+        }
+
+        let combined = match &self.predicate {
+            Some(existing) => conjunction(std::iter::once(Arc::clone(existing)).chain(accepted)),
+            None => conjunction(accepted),
+        };
+        let updated = Arc::new(self.with_predicate(Some(combined)));
+        Ok(
+            FilterPushdownPropagation::with_parent_pushdown_result(results)
+                .with_updated_node(updated),
+        )
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -721,23 +854,47 @@ impl ExecutionPlan for SharedCteScanExec {
         };
         let reader: TeeReader = tee.reader(self.reference)?;
         let projection = self.projection.clone();
+        let predicate = self.predicate.clone();
         let schema = self.schema();
-        let stream = reader.map(move |batch| {
-            let batch = batch?;
-            let columns = match &projection {
-                Some(projection) => projection
-                    .iter()
-                    .map(|&index| Arc::clone(batch.column(index)))
-                    .collect(),
-                None => batch.columns().to_vec(),
-            };
-            // The reference declares the schema of the CTE definition.
-            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-            Ok(RecordBatch::try_new_with_options(
-                Arc::clone(&schema),
-                columns,
-                &options,
-            )?)
+        let stream = reader.filter_map(move |batch| {
+            let result = (|| -> Result<Option<RecordBatch>> {
+                let batch = batch?;
+                let columns = match &projection {
+                    Some(projection) => projection
+                        .iter()
+                        .map(|&index| Arc::clone(batch.column(index)))
+                        .collect(),
+                    None => batch.columns().to_vec(),
+                };
+                // The reference declares the schema of the CTE definition.
+                let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+                let projected =
+                    RecordBatch::try_new_with_options(Arc::clone(&schema), columns, &options)?;
+                let Some(predicate) = &predicate else {
+                    return Ok(Some(projected));
+                };
+                if projected.num_rows() == 0 {
+                    return Ok(Some(projected));
+                }
+                let evaluated = predicate
+                    .evaluate(&projected)?
+                    .into_array(projected.num_rows())?;
+                let Some(mask) = evaluated
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::BooleanArray>()
+                else {
+                    return internal_err!(
+                        "SharedCteScanExec predicate did not evaluate to BooleanArray"
+                    );
+                };
+                let filtered = datafusion::arrow::compute::filter_record_batch(&projected, mask)?;
+                if filtered.num_rows() == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some(filtered))
+                }
+            })();
+            futures::future::ready(result.transpose())
         });
         Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
             self.schema(),
@@ -780,10 +937,10 @@ pub fn share_ctes(
             transform_up_with_samples(plan, &mut |plan| match plan
                 .downcast_ref::<SharedCteScanExec>()
             {
-                Some(scan) if scan.cte().id() == single.id() => Ok(Transformed::yes(project(
-                    Arc::clone(&body),
-                    scan.projection(),
-                )?)),
+                Some(scan) if scan.cte().id() == single.id() => {
+                    let projected = project(Arc::clone(&body), scan.projection())?;
+                    Ok(Transformed::yes(filter_plan(projected, scan.predicate())?))
+                }
                 _ => Ok(Transformed::no(plan)),
             })
         };
@@ -836,6 +993,466 @@ fn project(
         })
         .collect::<Vec<_>>();
     Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?))
+}
+
+fn filter_plan(
+    plan: Arc<dyn ExecutionPlan>,
+    predicate: Option<&Arc<dyn PhysicalExpr>>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    match predicate {
+        Some(predicate) => Ok(Arc::new(
+            datafusion::physical_plan::filter::FilterExec::try_new(Arc::clone(predicate), plan)?,
+        )),
+        None => Ok(plan),
+    }
+}
+
+#[derive(Clone)]
+struct CteConsumerRef {
+    reference: usize,
+    projection: Option<Vec<usize>>,
+    scan_conjuncts: Vec<Arc<dyn PhysicalExpr>>,
+    parent_filter_conjuncts: Vec<Arc<dyn PhysicalExpr>>,
+}
+
+fn plan_references_any_cte(
+    plan: &Arc<dyn ExecutionPlan>,
+    targets: &HashSet<*const SharedCte>,
+) -> Result<bool> {
+    let mut found = false;
+    apply_with_samples(plan, &mut |node| {
+        if let Some(scan) = node.downcast_ref::<SharedCteScanExec>()
+            && targets.contains(&Arc::as_ptr(scan.cte()))
+        {
+            found = true;
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+fn plan_contains_dynamic_filter(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+    use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+
+    let mut found = false;
+    plan.apply(|node| {
+        node.apply_expressions(&mut |expr| {
+            expr.apply(|e| {
+                if e.is::<DynamicFilterPhysicalExpr>() {
+                    found = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            Ok(if found {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })?;
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+fn collect_dynamic_expr_ids(expr: &Arc<dyn PhysicalExpr>, out: &mut HashSet<u64>) -> Result<()> {
+    use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+
+    expr.apply(|e| {
+        if let Some(df) = e.downcast_ref::<DynamicFilterPhysicalExpr>()
+            && let Some(id) = df.expression_id()
+        {
+            out.insert(id);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
+fn collect_cyclic_dynamic_expr_ids(
+    plan: &Arc<dyn ExecutionPlan>,
+    dependent_ctes: &HashSet<*const SharedCte>,
+    cyclic_ids: &mut HashSet<u64>,
+) -> Result<()> {
+    use datafusion::physical_plan::joins::HashJoinExec;
+
+    apply_with_samples(plan, &mut |node| {
+        if let Some(join) = node.downcast_ref::<HashJoinExec>()
+            && plan_references_any_cte(join.left(), dependent_ctes)?
+        {
+            node.apply_expressions(&mut |expr| {
+                collect_dynamic_expr_ids(expr, cyclic_ids)?;
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        Ok(())
+    })
+}
+
+fn collect_consumer_refs_in_plan(
+    plan: &Arc<dyn ExecutionPlan>,
+    target_cte: &Arc<SharedCte>,
+    parent_filter: Option<&datafusion::physical_plan::filter::FilterExec>,
+    in_sample: bool,
+    out: &mut Vec<(CteConsumerRef, bool)>,
+) -> Result<()> {
+    use datafusion::physical_expr::utils::split_conjunction;
+    use datafusion::physical_plan::filter::FilterExec;
+
+    if let Some(range) = plan.downcast_ref::<crate::range_repartition::RangeRepartitionExec>() {
+        let sample_plan = range.sample().plan();
+        collect_consumer_refs_in_plan(&sample_plan, target_cte, None, true, out)?;
+        collect_consumer_refs_in_plan(
+            range.sample().resample_input(),
+            target_cte,
+            None,
+            true,
+            out,
+        )?;
+    }
+
+    if let Some(scan) = plan.downcast_ref::<SharedCteScanExec>() {
+        if Arc::ptr_eq(scan.cte(), target_cte) {
+            let scan_conjuncts = scan
+                .predicate()
+                .map(|p| split_conjunction(p).into_iter().cloned().collect())
+                .unwrap_or_default();
+            let parent_filter_conjuncts = match parent_filter {
+                Some(filter) if filter.fetch().is_none() && !in_sample => {
+                    split_conjunction(filter.predicate())
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                }
+                _ => vec![],
+            };
+            out.push((
+                CteConsumerRef {
+                    reference: scan.reference,
+                    projection: scan.projection.clone(),
+                    scan_conjuncts,
+                    parent_filter_conjuncts,
+                },
+                in_sample,
+            ));
+        }
+        return Ok(());
+    }
+
+    let next_filter = if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        Some(filter)
+    } else if plan.children().len() == 1
+        && matches!(
+            plan.cardinality_effect(),
+            datafusion::physical_plan::execution_plan::CardinalityEffect::Equal
+        )
+        && plan.schema() == plan.children()[0].schema()
+    {
+        parent_filter
+    } else {
+        None
+    };
+    for child in plan.children() {
+        collect_consumer_refs_in_plan(child, target_cte, next_filter, in_sample, out)?;
+    }
+    Ok(())
+}
+
+fn remap_scan_expr_to_cte(
+    expr: &Arc<dyn PhysicalExpr>,
+    projection: Option<&[usize]>,
+    cte_schema: &SchemaRef,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    let mut valid = true;
+    let transformed = Arc::clone(expr).transform_up(|node| {
+        let Some(col) = node.downcast_ref::<Column>() else {
+            return Ok(Transformed::no(node));
+        };
+        let target_idx = match projection {
+            Some(proj) => match proj.get(col.index()) {
+                Some(&idx) => idx,
+                None => {
+                    valid = false;
+                    return Ok(Transformed::no(node));
+                }
+            },
+            None => col.index(),
+        };
+        let Some(field) = cte_schema.fields().get(target_idx) else {
+            valid = false;
+            return Ok(Transformed::no(node));
+        };
+        Ok(Transformed::yes(
+            Arc::new(Column::new(field.name(), target_idx)) as Arc<dyn PhysicalExpr>,
+        ))
+    })?;
+    Ok(valid.then_some(transformed.data))
+}
+
+fn expr_referenced_column_indices(expr: &Arc<dyn PhysicalExpr>) -> Result<HashSet<usize>> {
+    let mut cols = HashSet::new();
+    expr.apply(|node| {
+        if let Some(col) = node.downcast_ref::<Column>() {
+            cols.insert(col.index());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(cols)
+}
+
+fn plan_already_contains_expr(
+    plan: &Arc<dyn ExecutionPlan>,
+    target: &Arc<dyn PhysicalExpr>,
+) -> Result<bool> {
+    use datafusion::physical_expr::utils::split_conjunction;
+
+    let mut found = false;
+    plan.apply(|node| {
+        node.apply_expressions(&mut |expr| {
+            for conjunct in split_conjunction(expr) {
+                if conjunct.as_ref() == target.as_ref() {
+                    found = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+fn propagate_consumer_filters_to_ctes(
+    shared: &SharedCteExec,
+    config: &datafusion::config::ConfigOptions,
+    phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::conjunction;
+    use datafusion::physical_expr::expressions::{BinaryExpr, DynamicFilterPhysicalExpr};
+    use datafusion::physical_plan::filter_pushdown::PushedDown;
+    use sail_common_datafusion::input_file::expression_references_input_file_metadata;
+
+    use crate::filter_pushdown::is_volatile_expr;
+
+    if shared.ctes.is_empty() {
+        return Ok(None);
+    }
+
+    let mut new_input = Arc::clone(&shared.input);
+    let mut new_ctes = shared.ctes.clone();
+    let mut any_changed = false;
+
+    for idx in (0..new_ctes.len()).rev() {
+        let target_cte = Arc::clone(&new_ctes[idx].0);
+        let cte_plan = Arc::clone(&new_ctes[idx].1);
+        let cte_schema = cte_plan.schema();
+
+        // Build transitive set of CTEs depending on `target_cte` (inclusive).
+        let mut dependent_ctes: HashSet<*const SharedCte> = HashSet::new();
+        dependent_ctes.insert(Arc::as_ptr(&target_cte));
+        for (later_cte, later_plan) in &new_ctes[idx + 1..] {
+            if plan_references_any_cte(later_plan, &dependent_ctes)? {
+                dependent_ctes.insert(Arc::as_ptr(later_cte));
+            }
+        }
+
+        // Identify any dynamic filter produced by a join whose build side depends on `target_cte`.
+        let mut cyclic_ids = HashSet::new();
+        collect_cyclic_dynamic_expr_ids(&new_input, &dependent_ctes, &mut cyclic_ids)?;
+        for (_, later_plan) in &new_ctes[idx + 1..] {
+            collect_cyclic_dynamic_expr_ids(later_plan, &dependent_ctes, &mut cyclic_ids)?;
+        }
+
+        // Collect all consumer references across `new_input` and downstream CTEs.
+        let mut consumers = Vec::new();
+        collect_consumer_refs_in_plan(&new_input, &target_cte, None, false, &mut consumers)?;
+        for (_, later_plan) in &new_ctes[idx + 1..] {
+            collect_consumer_refs_in_plan(later_plan, &target_cte, None, false, &mut consumers)?;
+        }
+
+        if consumers.is_empty() || consumers.iter().any(|(_, in_sample)| *in_sample) {
+            continue;
+        }
+
+        let is_safe_expr = |expr: &Arc<dyn PhysicalExpr>| -> Result<bool> {
+            if is_volatile_expr(expr) || expression_references_input_file_metadata(expr) {
+                return Ok(false);
+            }
+            let mut ids = HashSet::new();
+            collect_dynamic_expr_ids(expr, &mut ids)?;
+            Ok(ids.is_disjoint(&cyclic_ids))
+        };
+
+        if consumers.len() == 1 {
+            let consumer = &consumers[0].0;
+            let mut candidates = Vec::new();
+            let mut scan_candidate_indices = Vec::new();
+            for (scan_pos, expr) in consumer.scan_conjuncts.iter().enumerate() {
+                if !is_safe_expr(expr)? {
+                    continue;
+                }
+                if let Some(remapped) =
+                    remap_scan_expr_to_cte(expr, consumer.projection.as_deref(), &cte_schema)?
+                    && !plan_already_contains_expr(&cte_plan, &remapped)?
+                {
+                    candidates.push(remapped);
+                    scan_candidate_indices.push(Some(scan_pos));
+                }
+            }
+            for expr in &consumer.parent_filter_conjuncts {
+                if !is_safe_expr(expr)? {
+                    continue;
+                }
+                if let Some(remapped) =
+                    remap_scan_expr_to_cte(expr, consumer.projection.as_deref(), &cte_schema)?
+                    && !plan_already_contains_expr(&cte_plan, &remapped)?
+                {
+                    candidates.push(remapped);
+                    scan_candidate_indices.push(None);
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            let prop =
+                crate::filter_pushdown::push_down_filters(&cte_plan, candidates, config, phase)?;
+            if let Some(updated_cte_plan) = prop.updated_node {
+                new_ctes[idx].1 = updated_cte_plan;
+                any_changed = true;
+
+                // Strip conjuncts from the single SharedCteScanExec when absorbed by the CTE
+                // (exact `PushedDown::Yes`, or a `DynamicFilterPhysicalExpr` whose producer
+                // already enforces exactness downstream), making single-consumer CTEs pure passthrough.
+                let mut absorbed_scan_positions = HashSet::new();
+                for (support, maybe_scan_pos) in
+                    prop.filters.iter().zip(scan_candidate_indices.iter())
+                {
+                    if let Some(pos) = maybe_scan_pos
+                        && (matches!(support, PushedDown::Yes)
+                            || consumer.scan_conjuncts[*pos].is::<DynamicFilterPhysicalExpr>())
+                    {
+                        absorbed_scan_positions.insert(*pos);
+                    }
+                }
+                if !absorbed_scan_positions.is_empty() {
+                    let remaining: Vec<Arc<dyn PhysicalExpr>> = consumer
+                        .scan_conjuncts
+                        .iter()
+                        .enumerate()
+                        .filter(|&(pos, _)| !absorbed_scan_positions.contains(&pos))
+                        .map(|(_, c)| Arc::clone(c))
+                        .collect();
+                    let new_scan_pred = (!remaining.is_empty()).then(|| conjunction(remaining));
+                    let target_ref = consumer.reference;
+                    let clear_scan =
+                        |plan: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+                            plan.transform_up(|node| {
+                                if let Some(scan) = node.downcast_ref::<SharedCteScanExec>()
+                                    && Arc::ptr_eq(scan.cte(), &target_cte)
+                                    && scan.reference == target_ref
+                                {
+                                    return Ok(Transformed::yes(Arc::new(
+                                        scan.with_predicate(new_scan_pred.clone()),
+                                    )
+                                        as Arc<dyn ExecutionPlan>));
+                                }
+                                Ok(Transformed::no(node))
+                            })
+                            .map(|t| t.data)
+                        };
+                    new_input = clear_scan(new_input)?;
+                    for (_, later_plan) in &mut new_ctes[idx + 1..] {
+                        *later_plan = clear_scan(Arc::clone(later_plan))?;
+                    }
+                }
+            }
+        } else {
+            // Multi-consumer rule: only push a disjunction `(DF_1 OR DF_2 ...)` when EVERY
+            // consumer reference filters the SAME CTE column and has no producer dependency cycle.
+            let mut per_consumer_by_col: Vec<HashMap<usize, Vec<Arc<dyn PhysicalExpr>>>> =
+                Vec::with_capacity(consumers.len());
+            for (consumer, _) in &consumers {
+                let mut col_map: HashMap<usize, Vec<Arc<dyn PhysicalExpr>>> = HashMap::new();
+                for expr in consumer
+                    .scan_conjuncts
+                    .iter()
+                    .chain(consumer.parent_filter_conjuncts.iter())
+                {
+                    if !is_safe_expr(expr)? {
+                        continue;
+                    }
+                    let Some(remapped) =
+                        remap_scan_expr_to_cte(expr, consumer.projection.as_deref(), &cte_schema)?
+                    else {
+                        continue;
+                    };
+                    let cols = expr_referenced_column_indices(&remapped)?;
+                    if cols.len() == 1
+                        && let Some(&col_idx) = cols.iter().next()
+                    {
+                        col_map.entry(col_idx).or_default().push(remapped);
+                    }
+                }
+                per_consumer_by_col.push(col_map);
+            }
+
+            let mut disjunctions = Vec::new();
+            for col_idx in 0..cte_schema.fields().len() {
+                if per_consumer_by_col
+                    .iter()
+                    .all(|m| m.get(&col_idx).is_some_and(|v| !v.is_empty()))
+                {
+                    let mut branch_exprs = Vec::with_capacity(per_consumer_by_col.len());
+                    for m in &per_consumer_by_col {
+                        let exprs = &m[&col_idx];
+                        if !exprs.is_empty() {
+                            branch_exprs.push(conjunction(exprs.clone()));
+                        }
+                    }
+                    if branch_exprs.len() == per_consumer_by_col.len() {
+                        let mut iter = branch_exprs.into_iter();
+                        if let Some(first) = iter.next() {
+                            let disj = iter.fold(first, |acc, next| {
+                                Arc::new(BinaryExpr::new(acc, Operator::Or, next))
+                                    as Arc<dyn PhysicalExpr>
+                            });
+                            if !plan_already_contains_expr(&cte_plan, &disj)? {
+                                disjunctions.push(disj);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !disjunctions.is_empty() {
+                let prop = crate::filter_pushdown::push_down_filters(
+                    &cte_plan,
+                    disjunctions,
+                    config,
+                    phase,
+                )?;
+                if let Some(updated_cte_plan) = prop.updated_node {
+                    new_ctes[idx].1 = updated_cte_plan;
+                    any_changed = true;
+                }
+            }
+        }
+    }
+
+    if any_changed {
+        Ok(Some(Arc::new(SharedCteExec::new(new_input, new_ctes))))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Returns the statistics of a reference that reads the given columns of a shared CTE

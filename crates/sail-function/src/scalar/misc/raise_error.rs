@@ -66,7 +66,14 @@ impl ScalarUDFImpl for RaiseError {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
+        let ScalarFunctionArgs {
+            args, number_rows, ..
+        } = args;
+        if number_rows == 0 {
+            return Ok(ColumnarValue::Array(Arc::new(
+                datafusion::arrow::array::NullArray::new(0),
+            )));
+        }
         let Ok(arg) = args.one() else {
             return internal_err!("raise_error should only be called with one argument");
         };

@@ -7873,10 +7873,12 @@ dependencies = [
  "sail-system-store",
  "sail-telemetry",
  "secrecy",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
  "tonic",
+ "url",
  "uuid",
 ]
 

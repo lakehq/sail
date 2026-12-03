@@ -24,7 +24,7 @@ use sail_common_datafusion::scan::{
 };
 use sail_common_datafusion::schema_evolution::{
     FIELD_DEFAULT_METADATA_KEY, SchemaEvolutionCastColumnExpr, StructFieldMatching,
-    encode_field_default,
+    decode_field_default, encode_field_default,
 };
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +89,17 @@ impl IdentityPartitionDefaults {
             field.set_metadata(metadata);
         }
         Ok(field)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn decode_scalar(&self, field_id: i32) -> Result<Option<ScalarValue>> {
+        self.0
+            .get(&field_id)
+            .map(|encoded| decode_field_default(encoded))
+            .transpose()
     }
 
     fn schema(&self, schema: &Schema) -> Result<SchemaRef> {

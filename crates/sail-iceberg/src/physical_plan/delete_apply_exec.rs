@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_stream::try_stream;
 use async_trait::async_trait;
@@ -11,24 +11,36 @@ use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, ParquetRowSelection};
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, ParquetSource};
+use datafusion::datasource::physical_plan::{
+    FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
+};
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::context::TaskContext;
+use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, DynamicFilterTracking, InListExpr,
+    IsNotNullExpr, IsNullExpr, Literal, NotExpr,
+};
 use datafusion::physical_expr::projection::ProjectionExprs;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
+    FilterPushdownPropagation, PushedDown,
+};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     ExecutionPlanProperties, Partitioning, PlanProperties, ReplaceChildrenOptions,
-    SendableRecordBatchStream,
+    SendableRecordBatchStream, replace_children_if_necessary,
 };
 use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Result};
-use futures::stream::TryStreamExt;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
@@ -36,14 +48,19 @@ use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::schema::types::SchemaDescriptor;
 use roaring::RoaringTreemap;
 use sail_common_datafusion::input_file::{
-    InputFileMetadata, project_input_file_metadata_stream,
-    projection_references_input_file_metadata,
+    InputFileMetadata, expression_references_input_file_metadata,
+    project_input_file_metadata_stream, projection_references_input_file_metadata,
 };
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use url::Url;
 
+use crate::datasource::pruning::{
+    DataFilePruneMeta, is_iceberg_pruning_always_true, prune_iceberg_files_by_physical_predicate,
+};
+use crate::datasource::type_converter::iceberg_field_id;
 use crate::io::StoreContext;
 use crate::physical_plan::merge_metadata_exec::IcebergMergeMetadataExec;
+use crate::row_level_metadata::parquet_row_position_field;
 use crate::spec::delete_index::{EqualityDeleteFile, PositionDeleteFile};
 use crate::spec::{DataFileFormat, Schema as IcebergSchema};
 
@@ -132,7 +149,12 @@ fn select_live_parquet_rows(
         return Ok(None);
     };
     if !config.file_source.is::<ParquetSource>()
-        || config.file_source.filter().is_some()
+        || config.file_source.filter().is_some_and(|filter| {
+            matches!(
+                DynamicFilterTracking::classify(&filter),
+                DynamicFilterTracking::Watching(_)
+            )
+        })
         || config.limit.is_some()
     {
         return Ok(None);
@@ -164,6 +186,134 @@ fn select_live_parquet_rows(
     )))
 }
 
+/// When `select_live_parquet_rows` cannot materialize a `ParquetRowSelection` (e.g. unknown
+/// row count, >4096 fragmented runs, or an active `Watching` dynamic filter), ensure that any
+/// pushed `ParquetSource` predicate cannot shift `row_offset` relative to physical positions.
+///
+/// For a direct `DataSourceExec(ParquetSource)`, we attach Parquet's virtual `RowNumber` column
+/// and disable `RowFilter` (`with_pushdown_filters(false)`), keeping RowGroup statistics pruning
+/// active while reading exact physical row indices. For wrapped plans, we strip the inner
+/// `ParquetSource` filter so physical positions remain contiguous from 0. In both cases,
+/// `IcebergDeleteApplyExec` evaluates `self.predicate` after applying deletes.
+fn prepare_fallback_position_scan(
+    input: &Arc<dyn ExecutionPlan>,
+) -> Result<(Arc<dyn ExecutionPlan>, Option<usize>, bool)> {
+    let mut has_parquet_filter = false;
+    input.apply(|plan| {
+        if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
+            && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+            && config.file_source.is::<ParquetSource>()
+            && config.file_source.filter().is_some()
+        {
+            has_parquet_filter = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if !has_parquet_filter {
+        return Ok((Arc::clone(input), None, false));
+    }
+
+    if let Some(scan) = input.downcast_ref::<DataSourceExec>()
+        && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+        && let Some(parquet) = config.file_source.downcast_ref::<ParquetSource>()
+    {
+        let orig_table_schema = parquet.table_schema();
+        let pos_field = parquet_row_position_field(orig_table_schema.table_schema().as_ref());
+        let mut virtual_cols = orig_table_schema.virtual_columns().to_vec();
+        let pos_table_idx = orig_table_schema.table_schema().fields().len();
+        virtual_cols.push(pos_field);
+        let new_table_schema = TableSchema::builder(Arc::clone(orig_table_schema.file_schema()))
+            .with_table_partition_cols(orig_table_schema.table_partition_cols().to_vec())
+            .with_virtual_columns(virtual_cols)
+            .build();
+        let mut new_parquet = ParquetSource::new(new_table_schema.clone())
+            .with_table_parquet_options(parquet.table_parquet_options().clone());
+        if let Some(factory) = parquet.parquet_file_reader_factory() {
+            new_parquet = new_parquet.with_parquet_file_reader_factory(Arc::clone(factory));
+        }
+        if let Some(filter) = parquet.filter() {
+            new_parquet = new_parquet.with_predicate(filter);
+        }
+        new_parquet = new_parquet.with_pushdown_filters(false);
+
+        let mut proj_exprs = match parquet.projection() {
+            Some(proj) => proj.as_ref().to_vec(),
+            None => ProjectionExprs::from_indices(
+                &(0..pos_table_idx).collect::<Vec<_>>(),
+                orig_table_schema.table_schema(),
+            )
+            .as_ref()
+            .to_vec(),
+        };
+        let pos_output_idx = proj_exprs.len();
+        let pos_name = new_table_schema
+            .table_schema()
+            .field(pos_table_idx)
+            .name()
+            .clone();
+        proj_exprs.push(datafusion::physical_expr::projection::ProjectionExpr::new(
+            Arc::new(Column::new(&pos_name, pos_table_idx)),
+            pos_name,
+        ));
+        let Some(projected_source) =
+            new_parquet.try_pushdown_projection(&ProjectionExprs::new(proj_exprs))?
+        else {
+            let stripped = strip_parquet_filters_in_plan(input)?;
+            return Ok((stripped, None, true));
+        };
+
+        let new_stats = datafusion_common::Statistics::new_unknown(
+            projected_source.table_schema().table_schema(),
+        );
+        let new_config = FileScanConfigBuilder::from(config.clone())
+            .with_source(projected_source)
+            .with_statistics(new_stats)
+            .build();
+        let new_scan: Arc<dyn ExecutionPlan> =
+            Arc::new(scan.clone().with_data_source(Arc::new(new_config)));
+        return Ok((new_scan, Some(pos_output_idx), true));
+    }
+
+    let stripped = strip_parquet_filters_in_plan(input)?;
+    Ok((stripped, None, true))
+}
+
+fn strip_parquet_filters_in_plan(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
+        && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+        && let Some(parquet) = config.file_source.downcast_ref::<ParquetSource>()
+        && parquet.filter().is_some()
+    {
+        let mut clean_parquet = ParquetSource::new(parquet.table_schema().clone())
+            .with_table_parquet_options(parquet.table_parquet_options().clone());
+        if let Some(factory) = parquet.parquet_file_reader_factory() {
+            clean_parquet = clean_parquet.with_parquet_file_reader_factory(Arc::clone(factory));
+        }
+        let clean_source: Arc<dyn FileSource> = match parquet.projection() {
+            Some(proj) => clean_parquet
+                .try_pushdown_projection(proj)?
+                .unwrap_or_else(|| Arc::new(clean_parquet)),
+            None => Arc::new(clean_parquet),
+        };
+        let new_config = FileScanConfigBuilder::from(config.clone())
+            .with_source(clean_source)
+            .build();
+        return Ok(Arc::new(
+            scan.clone().with_data_source(Arc::new(new_config)),
+        ));
+    }
+    let children = plan.children();
+    if children.is_empty() {
+        return Ok(Arc::clone(plan));
+    }
+    let new_children = children
+        .into_iter()
+        .map(strip_parquet_filters_in_plan)
+        .collect::<Result<Vec<_>>>()?;
+    replace_children_if_necessary(Arc::clone(plan), new_children)
+}
+
 #[derive(Debug, Clone)]
 pub struct IcebergDeleteApplyExec {
     /// Child plan: a scan of a single data file.
@@ -184,6 +334,12 @@ pub struct IcebergDeleteApplyExec {
     iceberg_schema: IcebergSchema,
     output_schema: SchemaRef,
     input_file_projection: Option<ProjectionExprs>,
+    /// Optional manifest-level file bounds/partition metadata for Tier 1 skipping.
+    prune_meta: Option<DataFilePruneMeta>,
+    /// Optional pushed predicate over `self.input.schema()` for Tier 1 skipping and fallback filtering.
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Shared equality-delete cache across files in the same scan.
+    eq_delete_cache: Arc<EqualityDeleteCache>,
     /// Cached plan properties (derived from the child's schema).
     cache: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -231,9 +387,35 @@ impl IcebergDeleteApplyExec {
             iceberg_schema,
             output_schema,
             input_file_projection: None,
+            prune_meta: None,
+            predicate: None,
+            eq_delete_cache: Arc::new(EqualityDeleteCache::default()),
             cache,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    pub(crate) fn with_equality_delete_cache(mut self, cache: Arc<EqualityDeleteCache>) -> Self {
+        self.eq_delete_cache = cache;
+        self
+    }
+
+    pub fn prune_meta(&self) -> Option<&DataFilePruneMeta> {
+        self.prune_meta.as_ref()
+    }
+
+    pub fn with_prune_meta(mut self, prune_meta: Option<DataFilePruneMeta>) -> Self {
+        self.prune_meta = prune_meta;
+        self
+    }
+
+    pub fn predicate(&self) -> Option<&Arc<dyn PhysicalExpr>> {
+        self.predicate.as_ref()
+    }
+
+    pub fn with_predicate(mut self, predicate: Option<Arc<dyn PhysicalExpr>>) -> Self {
+        self.predicate = predicate;
+        self
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -346,9 +528,11 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         datafusion::physical_plan::apply_expression_roots(
-            self.input_file_projection
-                .iter()
-                .flat_map(|projection| projection.iter().map(|expression| &expression.expr)),
+            self.predicate.iter().chain(
+                self.input_file_projection
+                    .iter()
+                    .flat_map(|projection| projection.iter().map(|expression| &expression.expr)),
+            ),
             f,
         )
     }
@@ -423,6 +607,123 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
         Some(self.metrics.clone_inner())
     }
 
+    fn gather_filters_for_pushdown(
+        &self,
+        _phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<FilterDescription> {
+        if parent_filters.is_empty() || plan_contains_merge_metadata(&self.input)? {
+            return Ok(FilterDescription::new()
+                .with_child(ChildFilterDescription::all_unsupported(&parent_filters)));
+        }
+
+        let input_schema = self.input.schema();
+        let has_row_deletes =
+            !self.equality_deletes.is_empty() || !self.positional_deletes.is_empty();
+        let mut safe_self_filters = Vec::new();
+        for filter in &parent_filters {
+            if let Some(mapped) = map_and_validate_delete_apply_filter(
+                filter,
+                self.input_file_projection.as_ref(),
+                &input_schema,
+                &self.iceberg_schema,
+                has_row_deletes,
+            )? {
+                safe_self_filters.push(mapped);
+            }
+        }
+        Ok(FilterDescription::new().with_child(
+            ChildFilterDescription::all_unsupported(&parent_filters)
+                .with_self_filters(safe_self_filters),
+        ))
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        if child_pushdown_result.parent_filters.is_empty()
+            || plan_contains_merge_metadata(&self.input)?
+        {
+            return Ok(FilterPushdownPropagation::if_all(child_pushdown_result));
+        }
+
+        let input_schema = self.input.schema();
+        let has_row_deletes =
+            !self.equality_deletes.is_empty() || !self.positional_deletes.is_empty();
+        let existing_conjuncts: Vec<Arc<dyn PhysicalExpr>> = self
+            .predicate
+            .as_ref()
+            .map(|p| {
+                datafusion::physical_expr::utils::split_conjunction(p)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut accepted = Vec::new();
+        for item in &child_pushdown_result.parent_filters {
+            if !matches!(item.all(), PushedDown::Yes) {
+                // In Post phase, dynamic filters on ParquetSource may still report PushedDown::No
+                // or Yes depending on exactness; if mapped is valid for MoR, still record it for
+                // Tier 1 file + delete-file skipping!
+                let Some(mapped) = map_and_validate_delete_apply_filter(
+                    &item.filter,
+                    self.input_file_projection.as_ref(),
+                    &input_schema,
+                    &self.iceberg_schema,
+                    has_row_deletes,
+                )?
+                else {
+                    continue;
+                };
+                if !existing_conjuncts
+                    .iter()
+                    .chain(accepted.iter())
+                    .any(|e| e.as_ref() == mapped.as_ref())
+                {
+                    accepted.push(mapped);
+                }
+                continue;
+            }
+            if let Some(mapped) = map_and_validate_delete_apply_filter(
+                &item.filter,
+                self.input_file_projection.as_ref(),
+                &input_schema,
+                &self.iceberg_schema,
+                has_row_deletes,
+            )? && !existing_conjuncts
+                .iter()
+                .chain(accepted.iter())
+                .any(|e| e.as_ref() == mapped.as_ref())
+            {
+                accepted.push(mapped);
+            }
+        }
+
+        let propagation = FilterPushdownPropagation::if_all(child_pushdown_result);
+        if accepted.is_empty() {
+            return Ok(propagation);
+        }
+
+        let combined = match &self.predicate {
+            Some(existing) => datafusion::physical_expr::conjunction(
+                std::iter::once(Arc::clone(existing)).chain(accepted),
+            ),
+            None => datafusion::physical_expr::conjunction(accepted),
+        };
+        let mut updated = self.clone();
+        updated.predicate = Some(combined);
+        Ok(FilterPushdownPropagation {
+            filters: propagation.filters,
+            updated_node: Some(Arc::new(updated)),
+        })
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -446,14 +747,31 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
             MetricBuilder::new(&self.metrics).counter("position_delete_row_selections", partition);
         let fallbacks =
             MetricBuilder::new(&self.metrics).counter("position_delete_fallbacks", partition);
+        let rg_pruned =
+            MetricBuilder::new(&self.metrics).counter("parquet_row_groups_pruned", partition);
         let data_file_path = self.data_file_path.clone();
         let positional_deletes = self.positional_deletes.clone();
         let equality_deletes = self.equality_deletes.clone();
         let table_url = self.table_url.clone();
         let iceberg_schema = self.iceberg_schema.clone();
+        let prune_meta = self.prune_meta.clone();
+        let predicate = self.predicate.clone();
+        let eq_delete_cache = Arc::clone(&self.eq_delete_cache);
         let schema_for_adapter = Arc::clone(&data_schema);
 
         let stream = try_stream! {
+            // Tier 1: Zero-I/O whole-file + delete-file skip when manifest bounds/partition
+            // tuple disprove the static or dynamic predicate!
+            if let (Some(meta), Some(pred)) = (&prune_meta, &predicate)
+                && !is_iceberg_pruning_always_true(&data_schema, pred)
+            {
+                let keep =
+                    prune_iceberg_files_by_physical_predicate(&[Some(meta)], &data_schema, pred)?;
+                if keep == [false] {
+                    return;
+                }
+            }
+
             let parsed_table_url = Url::parse(&table_url)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             let base_store = context
@@ -478,29 +796,37 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
             .await?;
 
             // Materialize selections at the execution site, after worker decoding.
-            let input = if !deleted_positions.is_empty() {
+            let (input, fallback_pos_col, evaluate_post_filter) = if !deleted_positions.is_empty() {
                 if let Some(selected) = select_live_parquet_rows(&input, &deleted_positions)? {
                     selections.add(1);
                     deleted_positions.clear();
-                    selected
+                    (selected, None, false)
                 } else {
                     fallbacks.add(1);
-                    input
+                    prepare_fallback_position_scan(&input)?
                 }
             } else {
-                input
+                (input, None, false)
             };
 
             // Equality field IDs may differ between delete files, so each file is
-            // loaded and matched independently.
-            let loaded_equality_deletes =
-                load_equality_deletes(
-                    &store_ctx,
-                    &equality_deletes,
-                    &iceberg_schema,
-                    metadata_size_hint,
-                )
-                .await?;
+            // loaded and matched independently (with concurrent fetching and caching across files).
+            let fetch_concurrency: usize = context
+                .session_config()
+                .options()
+                .execution
+                .meta_fetch_concurrency
+                .into();
+            let loaded_equality_deletes = load_equality_deletes_cached(
+                &table_url,
+                &store_ctx,
+                &equality_deletes,
+                &iceberg_schema,
+                metadata_size_hint,
+                fetch_concurrency,
+                &eq_delete_cache,
+            )
+            .await?;
 
             let mut row_offset: u64 = 0;
             let mut stream = input.execute(0, Arc::clone(&context))?;
@@ -510,19 +836,52 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
                     continue;
                 }
                 let batch_row_count = batch.num_rows() as u64;
-                let mask = compute_delete_mask(
+                let mask = compute_delete_mask_with_positions(
                     &batch,
+                    fallback_pos_col,
                     row_offset,
                     &deleted_positions,
                     &loaded_equality_deletes,
                 )?;
                 row_offset += batch_row_count;
-                let filtered_batch = filter_record_batch(&batch, &mask)
+                let mut filtered_batch = filter_record_batch(&batch, &mask)
                     .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+                if let Some(pos_idx) = fallback_pos_col {
+                    let keep_cols: Vec<usize> = (0..pos_idx).collect();
+                    filtered_batch = filtered_batch
+                        .project(&keep_cols)
+                        .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+                }
+                if evaluate_post_filter
+                    && filtered_batch.num_rows() > 0
+                    && let Some(pred) = &predicate
+                {
+                    let pred_mask = pred
+                        .evaluate(&filtered_batch)?
+                        .into_array(filtered_batch.num_rows())?;
+                    if let Some(bool_mask) = pred_mask
+                        .as_any()
+                        .downcast_ref::<datafusion::arrow::array::BooleanArray>()
+                    {
+                        filtered_batch = filter_record_batch(&filtered_batch, bool_mask)
+                            .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+                    }
+                }
                 if filtered_batch.num_rows() > 0 {
                     yield filtered_batch;
                 }
             }
+            let _ = input.apply(|node| {
+                if let Some(m) = node.metrics()
+                    && let Some(datafusion::physical_plan::metrics::MetricValue::PruningMetrics {
+                        pruning_metrics,
+                        ..
+                    }) = m.sum_by_name("row_groups_pruned_statistics")
+                {
+                    rg_pruned.add(pruning_metrics.pruned());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
         };
 
         let filtered = Box::pin(RecordBatchStreamAdapter::new(
@@ -650,14 +1009,15 @@ struct LoadedEqualityDelete {
     deleted_rows: HashSet<OwnedRow>,
 }
 
-struct EqualityKeyField {
-    field_id: i32,
-    data_column_path: Vec<String>,
-    data_type: DataType,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct EqualityKeyField {
+    pub(crate) field_id: i32,
+    pub(crate) data_column_path: Vec<String>,
+    pub(crate) data_type: DataType,
 }
 
 /// Resolve the current data-column name and Arrow type for each equality field id.
-fn resolve_equality_key_fields(
+pub(crate) fn resolve_equality_key_fields(
     iceberg_schema: &IcebergSchema,
     equality_ids: &[i32],
 ) -> Result<Vec<EqualityKeyField>> {
@@ -704,17 +1064,84 @@ fn resolve_equality_key_fields(
     Ok(key_fields)
 }
 
-async fn load_equality_deletes(
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct EqualityDeleteCacheKey {
+    table_url: String,
+    path: String,
+    size: u64,
+    equality_ids: Vec<i32>,
+    key_signature: Vec<(Vec<String>, DataType)>,
+}
+
+/// Concurrent, deduplicated per-scan cache of decoded [`LoadedEqualityDelete`] sets so
+/// partition-level / unpartitioned equality-delete files are read and hashed at most once.
+#[derive(Default)]
+pub(crate) struct EqualityDeleteCache {
+    entries: Mutex<
+        HashMap<EqualityDeleteCacheKey, Arc<tokio::sync::OnceCell<Arc<LoadedEqualityDelete>>>>,
+    >,
+}
+
+impl fmt::Debug for EqualityDeleteCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EqualityDeleteCache")
+            .finish_non_exhaustive()
+    }
+}
+
+async fn load_single_equality_delete(
+    store_ctx: &StoreContext,
+    delete_file: &EqualityDeleteFile,
+    key_fields: Vec<EqualityKeyField>,
+    metadata_size_hint: Option<usize>,
+) -> Result<LoadedEqualityDelete> {
+    let sort_fields: Vec<SortField> = key_fields
+        .iter()
+        .map(|field| SortField::new(field.data_type.clone()))
+        .collect();
+    let converter = RowConverter::new(sort_fields)
+        .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+
+    let (store, path) = store_ctx.resolve(&delete_file.path)?;
+    let key_batches = read_equality_delete_keys(
+        Arc::clone(store),
+        &path,
+        delete_file.size,
+        &key_fields,
+        &delete_file.path,
+        metadata_size_hint,
+    )
+    .await?;
+    let mut deleted_rows = HashSet::new();
+    for key_columns in key_batches {
+        let rows = converter
+            .convert_columns(&key_columns)
+            .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+        for row_index in 0..rows.num_rows() {
+            deleted_rows.insert(rows.row(row_index).owned());
+        }
+    }
+    Ok(LoadedEqualityDelete {
+        key_fields,
+        converter,
+        deleted_rows,
+    })
+}
+
+async fn load_equality_deletes_cached(
+    table_url: &str,
     store_ctx: &StoreContext,
     delete_files: &[EqualityDeleteFile],
     iceberg_schema: &IcebergSchema,
     metadata_size_hint: Option<usize>,
-) -> Result<Vec<LoadedEqualityDelete>> {
+    concurrency: usize,
+    cache: &EqualityDeleteCache,
+) -> Result<Vec<Arc<LoadedEqualityDelete>>> {
     if delete_files.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut equality_deletes = Vec::with_capacity(delete_files.len());
+    let mut tasks = Vec::with_capacity(delete_files.len());
     for delete_file in delete_files {
         if delete_file.file_format != DataFileFormat::Parquet {
             return datafusion_common::exec_err!(
@@ -729,40 +1156,94 @@ async fn load_equality_deletes(
             )));
         }
         let key_fields = resolve_equality_key_fields(iceberg_schema, &delete_file.equality_ids)?;
-        let sort_fields: Vec<SortField> = key_fields
+        let key_signature: Vec<(Vec<String>, DataType)> = key_fields
             .iter()
-            .map(|field| SortField::new(field.data_type.clone()))
+            .map(|f| (f.data_column_path.clone(), f.data_type.clone()))
             .collect();
-        let converter = RowConverter::new(sort_fields)
-            .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
-
-        let (store, path) = store_ctx.resolve(&delete_file.path)?;
-        let key_batches = read_equality_delete_keys(
-            store.clone(),
-            &path,
-            delete_file.size,
-            &key_fields,
-            &delete_file.path,
-            metadata_size_hint,
-        )
-        .await?;
-        let mut deleted_rows = HashSet::new();
-        for key_columns in key_batches {
-            let rows = converter
-                .convert_columns(&key_columns)
-                .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
-            for row_index in 0..rows.num_rows() {
-                deleted_rows.insert(rows.row(row_index).owned());
-            }
-        }
-        equality_deletes.push(LoadedEqualityDelete {
-            key_fields,
-            converter,
-            deleted_rows,
+        let cache_key = EqualityDeleteCacheKey {
+            table_url: table_url.to_string(),
+            path: delete_file.path.clone(),
+            size: delete_file.size,
+            equality_ids: delete_file.equality_ids.clone(),
+            key_signature,
+        };
+        let cell = {
+            let mut guard = cache.entries.lock().map_err(|_| {
+                DataFusionError::Internal("EqualityDeleteCache mutex poisoned".into())
+            })?;
+            Arc::clone(
+                guard
+                    .entry(cache_key)
+                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+            )
+        };
+        let df_cloned = delete_file.clone();
+        tasks.push(async move {
+            let loaded = cell
+                .get_or_try_init(|| async move {
+                    load_single_equality_delete(
+                        store_ctx,
+                        &df_cloned,
+                        key_fields,
+                        metadata_size_hint,
+                    )
+                    .await
+                    .map(Arc::new)
+                })
+                .await?;
+            Ok::<Arc<LoadedEqualityDelete>, DataFusionError>(Arc::clone(loaded))
         });
     }
 
-    Ok(equality_deletes)
+    stream::iter(tasks)
+        .buffered(concurrency.max(1))
+        .try_collect()
+        .await
+}
+
+#[cfg(test)]
+async fn load_equality_deletes(
+    store_ctx: &StoreContext,
+    delete_files: &[EqualityDeleteFile],
+    iceberg_schema: &IcebergSchema,
+    metadata_size_hint: Option<usize>,
+) -> Result<Vec<LoadedEqualityDelete>> {
+    let cache = EqualityDeleteCache::default();
+    let loaded = load_equality_deletes_cached(
+        "test://table",
+        store_ctx,
+        delete_files,
+        iceberg_schema,
+        metadata_size_hint,
+        4,
+        &cache,
+    )
+    .await?;
+    loaded
+        .into_iter()
+        .map(|arc| {
+            let converter = RowConverter::new(
+                arc.key_fields
+                    .iter()
+                    .map(|f| SortField::new(f.data_type.clone()))
+                    .collect(),
+            )
+            .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+            Ok(LoadedEqualityDelete {
+                key_fields: arc
+                    .key_fields
+                    .iter()
+                    .map(|f| EqualityKeyField {
+                        field_id: f.field_id,
+                        data_column_path: f.data_column_path.clone(),
+                        data_type: f.data_type.clone(),
+                    })
+                    .collect(),
+                converter,
+                deleted_rows: arc.deleted_rows.clone(),
+            })
+        })
+        .collect()
 }
 
 fn equality_key_column(
@@ -946,35 +1427,77 @@ async fn read_parquet_all(
 }
 
 /// Compute a boolean mask where `true` keeps the row, `false` drops it.
+#[cfg(test)]
 fn compute_delete_mask(
     batch: &RecordBatch,
     row_offset: u64,
     deleted_positions: &RoaringTreemap,
     equality_deletes: &[LoadedEqualityDelete],
 ) -> Result<datafusion::arrow::array::BooleanArray> {
+    compute_delete_mask_with_positions(batch, None, row_offset, deleted_positions, equality_deletes)
+}
+
+fn compute_delete_mask_with_positions<T: std::borrow::Borrow<LoadedEqualityDelete>>(
+    batch: &RecordBatch,
+    position_col_idx: Option<usize>,
+    row_offset: u64,
+    deleted_positions: &RoaringTreemap,
+    equality_deletes: &[T],
+) -> Result<datafusion::arrow::array::BooleanArray> {
     let row_count = batch.num_rows();
     let mut keep_rows = vec![true; row_count];
 
-    let end_offset = row_offset + row_count as u64;
-    let mut positions = deleted_positions.iter();
-    positions.advance_to(row_offset);
-    for position in positions.take_while(|position| *position < end_offset) {
-        keep_rows[(position - row_offset) as usize] = false;
+    if !deleted_positions.is_empty() {
+        if let Some(pos_idx) = position_col_idx {
+            let positions = batch
+                .column(pos_idx)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Parquet row number column is not Int64".into())
+                })?;
+            for (row_idx, keep) in keep_rows.iter_mut().enumerate() {
+                let pos = positions.value(row_idx);
+                if pos >= 0 && deleted_positions.contains(pos as u64) {
+                    *keep = false;
+                }
+            }
+        } else {
+            let end_offset = row_offset + row_count as u64;
+            let mut positions = deleted_positions.iter();
+            positions.advance_to(row_offset);
+            for position in positions.take_while(|position| *position < end_offset) {
+                keep_rows[(position - row_offset) as usize] = false;
+            }
+        }
     }
 
-    // Equality deletes: convert data-batch rows once per key set and probe the set.
+    // Equality deletes: convert data-batch rows once per distinct key signature and probe each set.
+    let mut converted_cache: Vec<(&[EqualityKeyField], Vec<OwnedRow>)> = Vec::new();
     for equality_delete in equality_deletes {
-        let key_columns = project_equality_key_columns(batch, &equality_delete.key_fields)
-            .map_err(|error| {
-                DataFusionError::Internal(format!("equality-delete apply: {error}"))
-            })?;
-        let rows = equality_delete
-            .converter
-            .convert_columns(&key_columns)
-            .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
-        let key_rows = (0..row_count)
-            .map(|row_index| rows.row(row_index).owned())
-            .collect::<Vec<OwnedRow>>();
+        let equality_delete = equality_delete.borrow();
+        let cache_idx = if let Some(idx) = converted_cache
+            .iter()
+            .position(|(fields, _)| *fields == equality_delete.key_fields.as_slice())
+        {
+            idx
+        } else {
+            let key_columns = project_equality_key_columns(batch, &equality_delete.key_fields)
+                .map_err(|error| {
+                    DataFusionError::Internal(format!("equality-delete apply: {error}"))
+                })?;
+            let rows = equality_delete
+                .converter
+                .convert_columns(&key_columns)
+                .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+            let owned = (0..row_count)
+                .map(|row_index| rows.row(row_index).owned())
+                .collect::<Vec<OwnedRow>>();
+            let idx = converted_cache.len();
+            converted_cache.push((equality_delete.key_fields.as_slice(), owned));
+            idx
+        };
+        let key_rows = &converted_cache[cache_idx].1;
         for (row_index, keep_row) in keep_rows.iter_mut().enumerate() {
             if !*keep_row {
                 continue;
@@ -986,6 +1509,146 @@ fn compute_delete_mask(
     }
 
     Ok(datafusion::arrow::array::BooleanArray::from(keep_rows))
+}
+
+fn plan_contains_merge_metadata(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+    let mut found = false;
+    plan.apply(|node| {
+        if node.is::<IcebergMergeMetadataExec>() {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(found)
+}
+
+pub(crate) fn is_infallible_pruning_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let expr_ref = expr.as_ref();
+    if expr_ref.is::<Column>() || expr_ref.is::<Literal>() {
+        return true;
+    }
+    if let Some(bin) = expr_ref.downcast_ref::<BinaryExpr>() {
+        let safe_op = matches!(
+            bin.op(),
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+                | Operator::And
+                | Operator::Or
+        );
+        return safe_op
+            && is_infallible_pruning_expr(bin.left())
+            && is_infallible_pruning_expr(bin.right());
+    }
+    if let Some(not_expr) = expr_ref.downcast_ref::<NotExpr>() {
+        return is_infallible_pruning_expr(not_expr.arg());
+    }
+    if let Some(is_null) = expr_ref.downcast_ref::<IsNullExpr>() {
+        return is_infallible_pruning_expr(is_null.arg());
+    }
+    if let Some(is_not_null) = expr_ref.downcast_ref::<IsNotNullExpr>() {
+        return is_infallible_pruning_expr(is_not_null.arg());
+    }
+    if let Some(in_list) = expr_ref.downcast_ref::<InListExpr>() {
+        return is_infallible_pruning_expr(in_list.expr())
+            && in_list.list().iter().all(is_infallible_pruning_expr);
+    }
+    if let Some(dyn_expr) = expr_ref.downcast_ref::<DynamicFilterPhysicalExpr>() {
+        return dyn_expr
+            .children()
+            .into_iter()
+            .all(is_infallible_pruning_expr)
+            && dyn_expr
+                .current()
+                .map(|curr| is_infallible_pruning_expr(&curr))
+                .unwrap_or(false);
+    }
+    if format!("{expr:?}").starts_with("HashTableLookupExpr") {
+        return expr.children().into_iter().all(is_infallible_pruning_expr);
+    }
+    false
+}
+
+pub(crate) fn map_and_validate_delete_apply_filter(
+    filter: &Arc<dyn PhysicalExpr>,
+    input_file_projection: Option<&ProjectionExprs>,
+    input_schema: &SchemaRef,
+    iceberg_schema: &IcebergSchema,
+    has_row_deletes: bool,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    let is_volatile = filter.exists(|e| Ok(e.is_volatile_node())).unwrap_or(true);
+    if is_volatile || expression_references_input_file_metadata(filter) {
+        return Ok(None);
+    }
+
+    let mapped = if let Some(proj) = input_file_projection {
+        let mut invalid = false;
+        let rewritten = Arc::clone(filter)
+            .transform_up(|node| {
+                if let Some(col) = node.downcast_ref::<Column>() {
+                    let Some(pe) = proj.as_ref().get(col.index()) else {
+                        invalid = true;
+                        return Ok(Transformed::no(node));
+                    };
+                    if expression_references_input_file_metadata(&pe.expr) {
+                        invalid = true;
+                        return Ok(Transformed::no(node));
+                    }
+                    return Ok(Transformed::yes(Arc::clone(&pe.expr)));
+                }
+                Ok(Transformed::no(node))
+            })?
+            .data;
+        if invalid || expression_references_input_file_metadata(&rewritten) {
+            return Ok(None);
+        }
+        rewritten
+    } else {
+        Arc::clone(filter)
+    };
+
+    if has_row_deletes && !is_infallible_pruning_expr(&mapped) {
+        return Ok(None);
+    }
+
+    let mut valid_columns = true;
+    mapped.apply(|node| {
+        if let Some(col) = node.downcast_ref::<Column>() {
+            if col.index() >= input_schema.fields().len() {
+                valid_columns = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            let arrow_field = input_schema.field(col.index());
+            if arrow_field.name().starts_with("__sail_iceberg_equality_")
+                || col.name().starts_with("__sail_iceberg_equality_")
+            {
+                valid_columns = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            let Some(ice_field) = iceberg_schema.field_by_name(arrow_field.name()) else {
+                valid_columns = false;
+                return Ok(TreeNodeRecursion::Stop);
+            };
+            if let Ok(Some(fid)) = iceberg_field_id(arrow_field)
+                && fid != ice_field.id
+            {
+                valid_columns = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+
+    if !valid_columns {
+        return Ok(None);
+    }
+    Ok(Some(mapped))
 }
 
 #[cfg(test)]

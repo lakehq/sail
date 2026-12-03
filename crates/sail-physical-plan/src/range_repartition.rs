@@ -357,6 +357,49 @@ impl ExecutionPlan for RangeRepartitionExec {
         )?))
     }
 
+    fn gather_filters_for_pushdown(
+        &self,
+        phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<datafusion::physical_plan::filter_pushdown::FilterDescription> {
+        // Cycle-prevention rule: push Post-phase dynamic filters down to the main `input`
+        // subplan (`self.children()` == `[&self.input]`), while `self.sample` (`RangeSample`)
+        // is excluded so the sampling stage never waits on or depends on downstream dynamic
+        // filter producers that execute after range shuffle sampling.
+        match phase {
+            datafusion::physical_plan::filter_pushdown::FilterPushdownPhase::Pre => Ok(
+                datafusion::physical_plan::filter_pushdown::FilterDescription::all_unsupported(
+                    &parent_filters,
+                    &self.children(),
+                ),
+            ),
+            datafusion::physical_plan::filter_pushdown::FilterPushdownPhase::Post => {
+                datafusion::physical_plan::filter_pushdown::FilterDescription::from_children(
+                    parent_filters,
+                    &self.children(),
+                )
+            }
+        }
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+        child_pushdown_result: datafusion::physical_plan::filter_pushdown::ChildPushdownResult,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<
+        datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<
+            Arc<dyn ExecutionPlan>,
+        >,
+    > {
+        Ok(
+            datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation::if_all(
+                child_pushdown_result,
+            ),
+        )
+    }
+
     fn execute(
         &self,
         partition: usize,
