@@ -89,7 +89,7 @@ impl PlanResolver<'_> {
         let target_identifier = if target.lakehouse_table.is_some() {
             self.ctx
                 .extension::<CatalogManager>()?
-                .resolve_fully_qualified_object_name(table.parts())?
+                .resolve_fully_qualified_object_name(&target.table_name)?
         } else {
             parsed_target_identifier
         };

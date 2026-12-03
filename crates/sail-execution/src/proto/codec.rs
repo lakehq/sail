@@ -1959,6 +1959,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 dynamic_partition_overwrite,
                 removed_data_file_paths,
                 output,
+                target_branch,
+                stage_only,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1967,9 +1969,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
                 let snapshot_update_kind =
                     Self::try_decode_iceberg_snapshot_update_kind(snapshot_update_kind)?;
+                let commit_target = if stage_only {
+                    sail_iceberg::wap::SnapshotCommitTarget::StageOnly
+                } else if let Some(branch) = target_branch {
+                    sail_iceberg::wap::SnapshotCommitTarget::Branch(branch)
+                } else {
+                    sail_iceberg::wap::SnapshotCommitTarget::default()
+                };
 
                 let commit =
                     IcebergCommitExec::new(input, table_url, lakehouse_table, snapshot_update_kind)
+                        .with_commit_target(commit_target)
                         .with_expected_snapshot_id(
                             validate_read_snapshot.then_some(expected_snapshot_id),
                         )
@@ -3602,6 +3612,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 iceberg_commit_exec.input().clone(),
             )?;
             let expected_snapshot_id = iceberg_commit_exec.expected_snapshot_id();
+            let commit_target = iceberg_commit_exec.commit_target();
+            let (target_branch, stage_only) = match commit_target {
+                sail_iceberg::wap::SnapshotCommitTarget::StageOnly => (None, true),
+                sail_iceberg::wap::SnapshotCommitTarget::Branch(branch) => {
+                    (Some(branch.clone()), false)
+                }
+            };
             NodeKind::IcebergCommit(r#gen::IcebergCommitExecNode {
                 input,
                 table_url: iceberg_commit_exec.table_url().to_string(),
@@ -3616,6 +3633,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
                 table_replacement_json: iceberg_commit_exec.table_replacement().map(serde_json::to_string)
                     .transpose().map_err(|error| plan_datafusion_err!("failed to encode Iceberg replacement: {error}"))?,
+                target_branch,
+                stage_only,
                 output: Some(match iceberg_commit_exec.output() {
                     sail_iceberg::physical_plan::commit::commit_exec::CommitOutput::Command(output) =>
                         r#gen::iceberg_commit_exec_node::Output::CommandOutput(Self::encode_command_output(*output)),

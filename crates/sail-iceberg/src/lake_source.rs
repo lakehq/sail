@@ -29,7 +29,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureProvider;
 use sail_common_datafusion::lakerelation::{
     LakeRelation, LakeRelationAccess, LakeRelationProvider, LakeRelationResolution,
-    LakeRelationTimeTravel,
+    LakeRelationTimeTravel, LakeRelationWrite,
 };
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
@@ -157,31 +157,129 @@ impl DataSource for IcebergLakeSource {
     }
 }
 
+enum IcebergTableSelector<'a> {
+    Branch(&'a str),
+    Tag(&'a str),
+    SnapshotId(&'a str),
+    AtTimestamp(&'a str),
+}
+
+fn parse_iceberg_table_selector(name: &str) -> Option<IcebergTableSelector<'_>> {
+    if let Some(branch) = name.strip_prefix("branch_")
+        && !branch.is_empty()
+    {
+        return Some(IcebergTableSelector::Branch(branch));
+    }
+    if let Some(tag) = name.strip_prefix("tag_")
+        && !tag.is_empty()
+    {
+        return Some(IcebergTableSelector::Tag(tag));
+    }
+    if let Some(snapshot_id) = name.strip_prefix("snapshot_id_")
+        && !snapshot_id.is_empty()
+        && snapshot_id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(IcebergTableSelector::SnapshotId(snapshot_id));
+    }
+    if let Some(timestamp_ms) = name.strip_prefix("at_timestamp_")
+        && !timestamp_ms.is_empty()
+        && timestamp_ms.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(IcebergTableSelector::AtTimestamp(timestamp_ms));
+    }
+    None
+}
+
 #[async_trait]
 impl LakeRelationProvider for IcebergLakeSource {
     fn resolve_relation(&self, name: &str) -> LakeRelationResolution {
-        let Some(relation_type) = IcebergMetadataRelationType::parse(name) else {
-            return LakeRelationResolution::Unrecognized;
-        };
-        if relation_type.is_supported() {
-            LakeRelationResolution::Supported(LakeRelation::new(
-                relation_type.name(),
-                LakeRelationAccess::MetadataRead,
-                LakeRelationTimeTravel::Unsupported,
-            ))
-        } else {
-            LakeRelationResolution::Unsupported {
-                reason: relation_type.unsupported_reason(),
+        if let Some(relation_type) = IcebergMetadataRelationType::parse(name) {
+            return if relation_type.is_supported() {
+                LakeRelationResolution::Supported(LakeRelation::new(
+                    relation_type.name(),
+                    LakeRelationAccess::MetadataRead,
+                    LakeRelationTimeTravel::Unsupported,
+                ))
+            } else {
+                LakeRelationResolution::Unsupported {
+                    reason: relation_type.unsupported_reason(),
+                }
+            };
+        }
+        match parse_iceberg_table_selector(name) {
+            Some(IcebergTableSelector::Branch(branch)) => {
+                LakeRelationResolution::Supported(
+                    LakeRelation::new(
+                        name,
+                        LakeRelationAccess::DataRead,
+                        LakeRelationTimeTravel::Unsupported,
+                    )
+                    .with_time_travel_error("Can't time travel in branch")
+                    .with_write(LakeRelationWrite::Options(vec![(
+                        "branch".to_string(),
+                        branch.to_string(),
+                    )])),
+                )
             }
+            Some(
+                IcebergTableSelector::Tag(_)
+                | IcebergTableSelector::SnapshotId(_)
+                | IcebergTableSelector::AtTimestamp(_),
+            ) => LakeRelationResolution::Supported(
+                LakeRelation::new(
+                    name,
+                    LakeRelationAccess::DataRead,
+                    LakeRelationTimeTravel::Unsupported,
+                )
+                .with_time_travel_error(
+                    "Can't time travel using selector and Spark time travel spec at the same time",
+                )
+                .with_selects_table_version(true)
+                .with_write(LakeRelationWrite::Disallowed {
+                    reason: "Cannot write to table with time travel".to_string(),
+                }),
+            ),
+            None => LakeRelationResolution::Unrecognized,
         }
     }
 
     async fn create_relation(
         &self,
         ctx: &dyn Session,
-        info: SourceInfo,
+        mut info: SourceInfo,
         relation: LakeRelation,
     ) -> Result<Arc<dyn TableSource>> {
+        if let Some(selector) = parse_iceberg_table_selector(relation.name()) {
+            let selector_option = match selector {
+                IcebergTableSelector::Branch(branch) => ("branch".to_string(), branch.to_string()),
+                IcebergTableSelector::Tag(tag) => ("tag".to_string(), tag.to_string()),
+                IcebergTableSelector::SnapshotId(snapshot_id) => {
+                    ("snapshotId".to_string(), snapshot_id.to_string())
+                }
+                IcebergTableSelector::AtTimestamp(timestamp_ms) => {
+                    let millis = timestamp_ms.parse::<i64>().map_err(|_| {
+                        DataFusionError::Plan(format!(
+                            "Invalid Iceberg timestamp selector: {}",
+                            relation.name()
+                        ))
+                    })?;
+                    let dt = chrono::DateTime::from_timestamp_millis(millis).ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "Invalid Iceberg timestamp selector: {}",
+                            relation.name()
+                        ))
+                    })?;
+                    (
+                        "timestampAsOf".to_string(),
+                        dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    )
+                }
+            };
+            info.options.push(OptionLayer::OptionList {
+                items: vec![selector_option],
+            });
+            return self.create_source(ctx, info).await;
+        }
         let relation_type =
             IcebergMetadataRelationType::parse(relation.name()).ok_or_else(|| {
                 DataFusionError::Plan(format!(
@@ -971,11 +1069,24 @@ pub(crate) async fn plan_iceberg_write(
         .as_ref()
         .map(IcebergLakeSource::partition_columns_from_metadata)
         .transpose()?;
+    let resolved_write_target = if replacement.is_some() {
+        crate::wap::ResolvedWriteTarget {
+            commit_target: crate::wap::SnapshotCommitTarget::default(),
+            wap_id: None,
+        }
+    } else {
+        crate::wap::resolve_write_target(
+            ctx,
+            table.as_ref().map(Table::metadata),
+            &table_properties,
+            iceberg_options.branch.as_deref(),
+        )?
+    };
     let expected_snapshot_id = table.as_ref().map(|table| {
-        table
-            .metadata()
-            .current_snapshot()
-            .map(Snapshot::snapshot_id)
+        crate::wap::planned_expected_snapshot_id(
+            table.metadata(),
+            &resolved_write_target.commit_target,
+        )
     });
     validate_scoped_overwrite_table(&mode, table.is_some())?;
     let removed_data_file_paths = if let PhysicalSinkMode::OverwriteIf {
@@ -988,7 +1099,13 @@ pub(crate) async fn plan_iceberg_write(
                 "Iceberg predicate overwrite requires an existing table".to_string(),
             )
         })?;
-        let read_options = IcebergReadOptions::resolve(ctx, vec![])?;
+        let mut read_options = IcebergReadOptions::resolve(ctx, vec![])?;
+        if let Some(branch) = resolved_write_target.commit_target.branch_name()
+            && (branch == crate::spec::snapshots::MAIN_BRANCH
+                || table.metadata().refs.contains_key(branch))
+        {
+            read_options.branch = Some(branch.to_string());
+        }
         table
             .new_scan(&read_options)?
             .predicate_overwrite_paths(ctx, &condition.expr)
@@ -1036,6 +1153,11 @@ pub(crate) async fn plan_iceberg_write(
     let mut options = IcebergWriterExecOptions::from(iceberg_options);
     options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
     options.table_properties = table_properties;
+    if let Some(wap_id) = resolved_write_target.wap_id {
+        options
+            .snapshot_properties
+            .insert(crate::wap::STAGED_WAP_ID_PROP.to_string(), wap_id);
+    }
     // A deferred coordinator commit must use the execution-time access session rather than the
     // planning session serialized into worker commit metadata.
     options.lakehouse_table = if defer_commit { None } else { lakehouse_table };
@@ -1149,6 +1271,7 @@ pub(crate) async fn plan_iceberg_write(
         ctx,
     )
     .with_output(output)
+    .with_commit_target(resolved_write_target.commit_target)
     .with_table_replacement(replacement);
     if preserve_input_partitions {
         builder = builder.preserve_input_partitions();
@@ -1274,8 +1397,9 @@ impl IcebergLakeSource {
 }
 
 async fn build_iceberg_scan(ctx: &dyn Session, info: SourceInfo) -> Result<Arc<IcebergScan>> {
-    let (table, iceberg_options) =
+    let (table, mut iceberg_options) =
         load_iceberg_read_table(ctx, info, IcebergReadPurpose::DataScan).await?;
+    crate::wap::apply_wap_read_branch(ctx, table.metadata(), &mut iceberg_options)?;
     Ok(Arc::new(table.new_scan(&iceberg_options)?))
 }
 
@@ -1807,6 +1931,61 @@ mod tests {
         );
         assert_eq!(
             relation_provider.resolve_relation("unknown_relation"),
+            LakeRelationResolution::Unrecognized
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_selector_relations_resolve_branches_tags_and_time_travel() -> Result<()> {
+        let relation_provider = IcebergLakeSource;
+
+        assert_eq!(
+            relation_provider.resolve_relation("branch_audit"),
+            LakeRelationResolution::Supported(
+                LakeRelation::new(
+                    "branch_audit",
+                    LakeRelationAccess::DataRead,
+                    LakeRelationTimeTravel::Unsupported,
+                )
+                .with_time_travel_error("Can't time travel in branch")
+                .with_write(LakeRelationWrite::Options(vec![(
+                    "branch".to_string(),
+                    "audit".to_string(),
+                )])),
+            )
+        );
+        assert_eq!(
+            relation_provider.resolve_relation("tag_v1"),
+            LakeRelationResolution::Supported(
+                LakeRelation::new(
+                    "tag_v1",
+                    LakeRelationAccess::DataRead,
+                    LakeRelationTimeTravel::Unsupported,
+                )
+                .with_time_travel_error(
+                    "Can't time travel using selector and Spark time travel spec at the same time",
+                )
+                .with_selects_table_version(true)
+                .with_write(LakeRelationWrite::Disallowed {
+                    reason: "Cannot write to table with time travel".to_string(),
+                }),
+            )
+        );
+        assert!(matches!(
+            relation_provider.resolve_relation("snapshot_id_12345"),
+            LakeRelationResolution::Supported(_)
+        ));
+        assert!(matches!(
+            relation_provider.resolve_relation("at_timestamp_1700000000000"),
+            LakeRelationResolution::Supported(_)
+        ));
+        assert_eq!(
+            relation_provider.resolve_relation("branch_"),
+            LakeRelationResolution::Unrecognized
+        );
+        assert_eq!(
+            relation_provider.resolve_relation("snapshot_id_not_numeric"),
             LakeRelationResolution::Unrecognized
         );
         Ok(())

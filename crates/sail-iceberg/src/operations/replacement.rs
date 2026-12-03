@@ -1776,6 +1776,7 @@ mod tests {
                     table_properties: vec![],
                     lakehouse_table: None,
                     snapshot_update_kind: SnapshotUpdateKind::FullOverwrite,
+                    commit_target: Default::default(),
                     schema: None,
                     partition_spec: None,
                 };
@@ -2022,6 +2023,7 @@ mod tests {
                 table_properties: vec![],
                 lakehouse_table: None,
                 snapshot_update_kind: SnapshotUpdateKind::FastAppend,
+                commit_target: Default::default(),
                 schema: None,
                 partition_spec: None,
             };

@@ -97,7 +97,8 @@ async fn plan_iceberg_merge_on_read(
         return Ok(plan);
     }
     let partition_columns = IcebergLakeSource::partition_columns_from_metadata(&table)?;
-    let writer_options = resolve_row_level_writer_options(session, node)?;
+    let (writer_options, commit_target) =
+        resolve_row_level_writer_options(session, node, table.metadata())?;
 
     let merge_projection = IcebergMergeRowProjection::try_new(write_plan.schema())?;
     let data_rows_schema = merge_projection.data_schema();
@@ -109,6 +110,12 @@ async fn plan_iceberg_merge_on_read(
         &PhysicalSinkMode::Append,
         data_rows_schema.as_ref(),
     )?;
+    let commit_expected_snapshot_id = apply_row_level_expected_snapshot_requirements(
+        table.metadata(),
+        &commit_target,
+        node.expected_snapshot_id(),
+        &mut write_context.requirements,
+    );
     write_context.operation =
         crate::operation_metrics::IcebergOperation::from_row_level(node.command());
     let writer: Arc<dyn ExecutionPlan> = Arc::new(IcebergWriterExec::new_merge(
@@ -129,7 +136,8 @@ async fn plan_iceberg_merge_on_read(
             row_level_snapshot_update_kind(node),
         )
         .with_output(node.output())
-        .with_expected_snapshot_id(node.expected_snapshot_id()),
+        .with_commit_target(commit_target)
+        .with_expected_snapshot_id(commit_expected_snapshot_id),
     ))
 }
 
@@ -162,7 +170,8 @@ async fn plan_iceberg_copy_on_write(
         return Ok(plan);
     }
     let partition_columns = IcebergLakeSource::partition_columns_from_metadata(&table)?;
-    let writer_options = resolve_row_level_writer_options(session, node)?;
+    let (mut writer_options, commit_target) =
+        resolve_row_level_writer_options(session, node, table.metadata())?;
     let distribution_key = match node.command() {
         RowLevelCommand::Truncate | RowLevelCommand::Delete => "write.delete.distribution-mode",
         RowLevelCommand::Update => "write.update.distribution-mode",
@@ -175,7 +184,6 @@ async fn plan_iceberg_copy_on_write(
         .or_else(|| table.metadata().properties.get("write.distribution-mode"))
         .map(String::as_str)
         .unwrap_or("hash");
-    let mut writer_options = writer_options;
     writer_options.copy_on_write_partitioning = match mode.to_ascii_lowercase().as_str() {
         "none" => false,
         "hash" => true,
@@ -195,6 +203,12 @@ async fn plan_iceberg_copy_on_write(
         &PhysicalSinkMode::Append,
         data_schema.as_ref(),
     )?;
+    let commit_expected_snapshot_id = apply_row_level_expected_snapshot_requirements(
+        table.metadata(),
+        &commit_target,
+        node.expected_snapshot_id(),
+        &mut write_context.requirements,
+    );
     write_context.operation =
         crate::operation_metrics::IcebergOperation::from_row_level(node.command());
     let writer = Arc::new(IcebergWriterExec::new_copy_on_write(
@@ -212,7 +226,8 @@ async fn plan_iceberg_copy_on_write(
             row_level_snapshot_update_kind(node),
         )
         .with_output(node.output())
-        .with_expected_snapshot_id(node.expected_snapshot_id()),
+        .with_commit_target(commit_target)
+        .with_expected_snapshot_id(commit_expected_snapshot_id),
     ))
 }
 
@@ -266,13 +281,14 @@ async fn plan_metadata_delete(
         };
         paths
     };
-    let writer_options = resolve_row_level_writer_options(session, node)?;
+    let (writer_options, commit_target) =
+        resolve_row_level_writer_options(session, node, table.metadata())?;
     let partition_columns = IcebergLakeSource::partition_columns_from_metadata(table)?;
     let schema = table.metadata().current_schema().ok_or_else(|| {
         datafusion_common::plan_datafusion_err!("Iceberg table metadata is missing current schema")
     })?;
     let schema = crate::datasource::type_converter::iceberg_schema_to_arrow(schema)?;
-    let write_context = prepare_iceberg_write_context(
+    let mut write_context = prepare_iceberg_write_context(
         table_url,
         Some(table.metadata()),
         &writer_options,
@@ -280,6 +296,12 @@ async fn plan_metadata_delete(
         &PhysicalSinkMode::Append,
         &schema,
     )?;
+    let commit_expected_snapshot_id = apply_row_level_expected_snapshot_requirements(
+        table.metadata(),
+        &commit_target,
+        node.expected_snapshot_id(),
+        &mut write_context.requirements,
+    );
     let batch = encode_commit_meta(CommitMeta {
         table_uri: table_url.to_string(),
         removed_data_file_paths: paths,
@@ -305,7 +327,8 @@ async fn plan_metadata_delete(
             },
         )
         .with_output(node.output())
-        .with_expected_snapshot_id(node.expected_snapshot_id()),
+        .with_commit_target(commit_target)
+        .with_expected_snapshot_id(commit_expected_snapshot_id),
     )))
 }
 
@@ -323,15 +346,51 @@ fn ensure_current_row_level_mode(table: &Table, node: &RowLevelWriteNode) -> Res
 fn resolve_row_level_writer_options(
     session: &dyn Session,
     node: &RowLevelWriteNode,
-) -> Result<IcebergWriterExecOptions> {
+    table_meta: &crate::spec::TableMetadata,
+) -> Result<(IcebergWriterExecOptions, crate::wap::SnapshotCommitTarget)> {
     let (clean_options, table_properties) =
         split_iceberg_write_options_and_table_properties(node.target_options().to_vec())?;
     let variant_presence =
         IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
     let iceberg_options = IcebergWriteOptions::resolve(session, clean_options)?;
+    let resolved_target = crate::wap::resolve_write_target(
+        session,
+        Some(table_meta),
+        &table_properties,
+        iceberg_options.branch.as_deref(),
+    )?;
     let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
     writer_options.apply_variant_shredding_option_presence(variant_presence);
     writer_options.table_properties = table_properties;
     writer_options.lakehouse_table = node.target_lakehouse_table().cloned();
-    Ok(writer_options)
+    if let Some(wap_id) = resolved_target.wap_id {
+        writer_options
+            .snapshot_properties
+            .insert(crate::wap::STAGED_WAP_ID_PROP.to_string(), wap_id);
+    }
+    Ok((writer_options, resolved_target.commit_target))
+}
+
+fn apply_row_level_expected_snapshot_requirements(
+    table_meta: &crate::spec::TableMetadata,
+    commit_target: &crate::wap::SnapshotCommitTarget,
+    node_expected_snapshot_id: Option<Option<i64>>,
+    requirements: &mut Vec<crate::spec::TableRequirement>,
+) -> Option<Option<i64>> {
+    if let crate::wap::SnapshotCommitTarget::Branch(branch) = commit_target
+        && branch != crate::spec::snapshots::MAIN_BRANCH
+        && !table_meta.refs.contains_key(branch)
+    {
+        if let Some(main_snapshot_id) = node_expected_snapshot_id {
+            let main_req = crate::spec::TableRequirement::RefSnapshotIdMatch {
+                r#ref: crate::spec::snapshots::MAIN_BRANCH.to_string(),
+                snapshot_id: main_snapshot_id,
+            };
+            if !requirements.contains(&main_req) {
+                requirements.push(main_req);
+            }
+        }
+        return Some(None);
+    }
+    node_expected_snapshot_id
 }

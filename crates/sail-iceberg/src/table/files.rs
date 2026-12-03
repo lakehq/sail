@@ -19,6 +19,7 @@ use crate::spec::{
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum SnapshotScope {
     Current,
+    Snapshot(i64),
     All,
 }
 
@@ -75,6 +76,11 @@ pub(crate) async fn scan_manifests_with_budget(
 ) -> Result<Vec<ManifestFile>> {
     let snapshots = match scope.snapshots {
         SnapshotScope::Current => metadata.current_snapshot().into_iter().collect::<Vec<_>>(),
+        SnapshotScope::Snapshot(snapshot_id) => metadata
+            .snapshots
+            .iter()
+            .filter(|snapshot| snapshot.snapshot_id() == snapshot_id)
+            .collect(),
         SnapshotScope::All => metadata.snapshots.iter().collect(),
     };
     let mut paths = HashSet::new();
@@ -172,9 +178,26 @@ pub(crate) async fn collect_live_files<T: Send>(
     concurrency: usize,
     select: impl Fn(DataFile) -> Result<Option<T>> + Sync,
 ) -> Result<Vec<T>> {
-    collect_live_entries(store, metadata, concurrency, |entry| {
+    collect_live_entries_with_scope(store, metadata, SnapshotScope::Current, concurrency, |entry| {
         select(entry.data_file)
     })
+    .await
+}
+
+pub(crate) async fn collect_live_files_for_snapshot<T: Send>(
+    store: &StoreContext,
+    metadata: &TableMetadata,
+    snapshot_id: i64,
+    concurrency: usize,
+    select: impl Fn(DataFile) -> Result<Option<T>> + Sync,
+) -> Result<Vec<T>> {
+    collect_live_entries_with_scope(
+        store,
+        metadata,
+        SnapshotScope::Snapshot(snapshot_id),
+        concurrency,
+        |entry| select(entry.data_file),
+    )
     .await
 }
 
@@ -184,11 +207,22 @@ pub(crate) async fn collect_live_entries<T: Send>(
     concurrency: usize,
     select: impl Fn(ManifestEntry) -> Result<Option<T>> + Sync,
 ) -> Result<Vec<T>> {
+    collect_live_entries_with_scope(store, metadata, SnapshotScope::Current, concurrency, select)
+        .await
+}
+
+async fn collect_live_entries_with_scope<T: Send>(
+    store: &StoreContext,
+    metadata: &TableMetadata,
+    snapshots: SnapshotScope,
+    concurrency: usize,
+    select: impl Fn(ManifestEntry) -> Result<Option<T>> + Sync,
+) -> Result<Vec<T>> {
     let manifests = scan_manifests(
         store,
         metadata,
         &ManifestScope {
-            snapshots: SnapshotScope::Current,
+            snapshots,
             content: None,
         },
     )
