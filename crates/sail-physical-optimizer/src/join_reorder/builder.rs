@@ -907,8 +907,23 @@ impl GraphBuilder {
             return None;
         }
 
-        let intervals =
-            Self::eval_column_intervals(expr, col.name(), domain_min, domain_max, discrete)?;
+        let has_known_ndv =
+            matches!(stats.distinct_count, Precision::Exact(v) | Precision::Inexact(v) if v > 0);
+        let intervals = Self::eval_column_intervals(
+            expr,
+            col.name(),
+            domain_min,
+            domain_max,
+            discrete,
+            has_known_ndv,
+        )?;
+        // Defer singleton point intervals (including those formed by intersecting inequalities
+        // like `f >= 1.0 AND f <= 1.0`) when continuous (zero interval width) or when explicit
+        // `distinct_count` is available so point matches are not underestimated to ~0.
+        if (has_known_ndv || !discrete) && intervals.iter().any(|(lo, hi)| (hi - lo).abs() == 0.0) {
+            return None;
+        }
+
         let width = if discrete {
             (domain_max - domain_min + 1.0).max(1.0)
         } else {
@@ -941,11 +956,12 @@ impl GraphBuilder {
         domain_min: f64,
         domain_max: f64,
         discrete: bool,
+        has_known_ndv: bool,
     ) -> Option<Vec<(f64, f64)>> {
         const MAX_INTERVALS: usize = 64;
 
         if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
-            if in_list.negated() {
+            if in_list.negated() || has_known_ndv {
                 return None;
             }
             let col = in_list.expr().downcast_ref::<Column>()?;
@@ -978,6 +994,7 @@ impl GraphBuilder {
                     domain_min,
                     domain_max,
                     discrete,
+                    has_known_ndv,
                 )?;
                 let right = Self::eval_column_intervals(
                     bin.right(),
@@ -985,6 +1002,7 @@ impl GraphBuilder {
                     domain_min,
                     domain_max,
                     discrete,
+                    has_known_ndv,
                 )?;
                 let mut intersected = Vec::new();
                 for &(l_lo, l_hi) in &left {
@@ -1006,6 +1024,7 @@ impl GraphBuilder {
                     domain_min,
                     domain_max,
                     discrete,
+                    has_known_ndv,
                 )?;
                 let right = Self::eval_column_intervals(
                     bin.right(),
@@ -1013,6 +1032,7 @@ impl GraphBuilder {
                     domain_min,
                     domain_max,
                     discrete,
+                    has_known_ndv,
                 )?;
                 combined.extend(right);
                 let merged = Self::normalize_intervals(combined, discrete);
@@ -1029,9 +1049,9 @@ impl GraphBuilder {
                 }
                 let step = if discrete { 1.0 } else { 0.0 };
                 let (lo, hi) = match op {
-                    Operator::Eq if discrete => (v, v),
-                    // Continuous equality leaves would form zero-width intervals and underestimate
-                    // nonempty predicates to 0.0; defer to distinct-count / fallback estimation.
+                    Operator::Eq if discrete && !has_known_ndv => (v, v),
+                    // Defer equality leaves when continuous or when `distinct_count` is known so
+                    // they retain distinct-count / fallback estimation instead of span division.
                     Operator::Eq => return None,
                     Operator::Lt => (domain_min, v - step),
                     Operator::LtEq => (domain_min, v),
@@ -1152,6 +1172,18 @@ impl GraphBuilder {
             }
         }
 
+        let bounds = match (&stats.min_value, &stats.max_value) {
+            (Precision::Exact(min), Precision::Exact(max))
+            | (Precision::Inexact(min), Precision::Inexact(max))
+            | (Precision::Exact(min), Precision::Inexact(max))
+            | (Precision::Inexact(min), Precision::Exact(max))
+                if !min.is_null() && !max.is_null() && min <= max =>
+            {
+                Some((min, max))
+            }
+            _ => None,
+        };
+
         let ndv = match stats.distinct_count {
             Precision::Exact(v) | Precision::Inexact(v) => v as f64,
             Precision::Absent => 0.0,
@@ -1160,13 +1192,7 @@ impl GraphBuilder {
         let discrete_bounds = if has_ndv {
             None
         } else {
-            let (min_val, max_val) = match (&stats.min_value, &stats.max_value) {
-                (Precision::Exact(min), Precision::Exact(max))
-                | (Precision::Inexact(min), Precision::Inexact(max))
-                | (Precision::Exact(min), Precision::Inexact(max))
-                | (Precision::Inexact(min), Precision::Exact(max)) => (min, max),
-                _ => return None,
-            };
+            let (min_val, max_val) = bounds?;
             let (min_f, max_f, true) = Self::scalar_domain_bounds(min_val, max_val)? else {
                 return None;
             };
@@ -1179,8 +1205,17 @@ impl GraphBuilder {
         let mut non_null_literals = HashSet::with_capacity(in_list.list().len());
         for expr in in_list.list() {
             let lit = expr.downcast_ref::<Literal>()?;
-            if !lit.value().is_null() {
-                non_null_literals.insert(lit.value());
+            let val = lit.value();
+            if !val.is_null() {
+                if let Some((min_val, max_val)) = bounds {
+                    if val.data_type() != min_val.data_type() {
+                        return None;
+                    }
+                    if val < min_val || val > max_val {
+                        continue;
+                    }
+                }
+                non_null_literals.insert(val);
             }
         }
 
@@ -1194,21 +1229,9 @@ impl GraphBuilder {
             return Some(sel.clamp(0.0, 1.0));
         }
 
-        let (expected_type, min_f, max_f) = discrete_bounds?;
+        let (_, min_f, max_f) = discrete_bounds?;
         let width = (max_f - min_f + 1.0).max(1.0);
-        let mut in_range = 0usize;
-        for val in non_null_literals {
-            if val.data_type() != expected_type {
-                return None;
-            }
-            let (v, true) = Self::scalar_to_domain_f64(val)? else {
-                return None;
-            };
-            if v >= min_f && v <= max_f {
-                in_range += 1;
-            }
-        }
-        let match_frac = (in_range as f64 / width).clamp(0.0, 1.0);
+        let match_frac = (non_null_literals.len() as f64 / width).clamp(0.0, 1.0);
         let sel = if in_list.negated() {
             1.0 - match_frac
         } else {
@@ -1226,17 +1249,13 @@ impl GraphBuilder {
         let col_idx = schema.index_of(col.name()).ok()?;
         let stats = input_stats.column_statistics.get(col_idx)?;
 
-        // Prefer distinct_count for equality predicates.
-        if op == Operator::Eq {
-            let ndv = match stats.distinct_count {
-                Precision::Exact(v) => v as f64,
-                Precision::Inexact(v) => v as f64,
-                Precision::Absent => 0.0,
-            };
-            if ndv.is_finite() && ndv > 0.0 {
-                return Some((1.0 / ndv).clamp(0.0, 1.0));
+        let ndv_sel = match stats.distinct_count {
+            Precision::Exact(v) | Precision::Inexact(v) if v > 0 => {
+                let ndv = v as f64;
+                ndv.is_finite().then(|| (1.0 / ndv).clamp(0.0, 1.0))
             }
-        }
+            _ => None,
+        };
 
         // Best-effort range reasoning from min/max for numeric/decimal/date scalars.
         let (min_val, max_val) = match (&stats.min_value, &stats.max_value) {
@@ -1244,12 +1263,28 @@ impl GraphBuilder {
             | (Precision::Inexact(min), Precision::Inexact(max))
             | (Precision::Exact(min), Precision::Inexact(max))
             | (Precision::Inexact(min), Precision::Exact(max)) => (min, max),
-            _ => return None,
+            _ => {
+                return if op == Operator::Eq { ndv_sel } else { None };
+            }
         };
         if lit.value().data_type() != min_val.data_type() {
-            return None;
+            return if op == Operator::Eq { ndv_sel } else { None };
         }
-        let (min, max, discrete) = Self::scalar_domain_bounds(min_val, max_val)?;
+        let Some((min, max, discrete)) = Self::scalar_domain_bounds(min_val, max_val) else {
+            // Non-numeric types (e.g. strings) with min/max still check out-of-bounds equality
+            // before using `distinct_count`.
+            if op == Operator::Eq {
+                if !min_val.is_null()
+                    && !max_val.is_null()
+                    && min_val <= max_val
+                    && (lit.value() < min_val || lit.value() > max_val)
+                {
+                    return Some(0.0);
+                }
+                return ndv_sel;
+            }
+            return None;
+        };
         let (v, lit_discrete) = Self::scalar_to_domain_f64(lit.value())?;
         if discrete != lit_discrete
             || !(min.is_finite() && max.is_finite() && v.is_finite())
@@ -1258,20 +1293,41 @@ impl GraphBuilder {
             return None;
         }
 
+        if op == Operator::Eq {
+            if v < min || v > max {
+                return Some(0.0);
+            }
+            if let Some(sel) = ndv_sel {
+                return Some(sel);
+            }
+        }
+
         if discrete {
             let width = (max - min + 1.0).max(1.0);
             let frac = match op {
-                Operator::Eq => {
-                    if v < min || v > max {
-                        0.0
+                Operator::Eq => 1.0 / width,
+                Operator::Lt => ((v - min) / width).clamp(0.0, 1.0),
+                Operator::LtEq => {
+                    let raw = (((v - min) + 1.0) / width).clamp(0.0, 1.0);
+                    if v >= min
+                        && let Some(sel) = ndv_sel
+                    {
+                        raw.max(sel)
                     } else {
-                        1.0 / width
+                        raw
                     }
                 }
-                Operator::Lt => ((v - min) / width).clamp(0.0, 1.0),
-                Operator::LtEq => (((v - min) + 1.0) / width).clamp(0.0, 1.0),
                 Operator::Gt => ((max - v) / width).clamp(0.0, 1.0),
-                Operator::GtEq => (((max - v) + 1.0) / width).clamp(0.0, 1.0),
+                Operator::GtEq => {
+                    let raw = (((max - v) + 1.0) / width).clamp(0.0, 1.0);
+                    if v <= max
+                        && let Some(sel) = ndv_sel
+                    {
+                        raw.max(sel)
+                    } else {
+                        raw
+                    }
+                }
                 _ => return None,
             };
             Some(frac.clamp(0.0, 1.0))
@@ -1291,10 +1347,39 @@ impl GraphBuilder {
                 };
             }
             let frac = match op {
-                Operator::Eq if v < min || v > max => 0.0,
-                Operator::Eq => return None,
-                Operator::Lt | Operator::LtEq => ((v - min) / span).clamp(0.0, 1.0),
-                Operator::Gt | Operator::GtEq => ((max - v) / span).clamp(0.0, 1.0),
+                Operator::Eq => return ndv_sel,
+                Operator::Lt => {
+                    if v <= min {
+                        0.0
+                    } else {
+                        ((v - min) / span).clamp(0.0, 1.0)
+                    }
+                }
+                Operator::LtEq => {
+                    if v < min {
+                        0.0
+                    } else if (v - min).abs() == 0.0 {
+                        return ndv_sel;
+                    } else {
+                        ((v - min) / span).clamp(0.0, 1.0)
+                    }
+                }
+                Operator::Gt => {
+                    if v >= max {
+                        0.0
+                    } else {
+                        ((max - v) / span).clamp(0.0, 1.0)
+                    }
+                }
+                Operator::GtEq => {
+                    if v > max {
+                        0.0
+                    } else if (v - max).abs() == 0.0 {
+                        return ndv_sel;
+                    } else {
+                        ((max - v) / span).clamp(0.0, 1.0)
+                    }
+                }
                 _ => return None,
             };
             Some(frac.clamp(0.0, 1.0))
@@ -2657,6 +2742,101 @@ mod tests {
             (not_in_dups_sel - 0.8).abs() < 1e-9,
             "not_in_dups_sel={not_in_dups_sel}"
         );
+
+        // Sparse discrete column (`min = 0, max = 1_000_000_000, distinct_count = 2`):
+        // `k = 0 AND k >= 0` must preserve `1 / NDV = 0.5` rather than `1 / 1_000_000_001`.
+        float_stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int32(Some(0)));
+        float_stats.column_statistics[1].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(1_000_000_000)));
+        float_stats.column_statistics[1].distinct_count = Precision::Exact(2);
+        let sparse_compound: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 1)),
+                Operator::Eq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 1)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+            )),
+        ));
+        let sparse_sel =
+            builder.estimate_filter_selectivity(&sparse_compound, &float_schema, &float_stats, 20);
+        assert!(
+            (sparse_sel - 0.5).abs() < 1e-9,
+            "sparse_sel={sparse_sel}, expected=0.5"
+        );
+
+        // Intersected inequalities forming a singleton (`f >= 1.0 AND f <= 1.0` on [0, 10]) and
+        // inclusive endpoint predicates (`f <= 0.0`, `f >= 10.0`) must not collapse to 0.0.
+        let float_singleton_and: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+        ));
+        let singleton_sel = builder.estimate_filter_selectivity(
+            &float_singleton_and,
+            &float_schema,
+            &float_stats,
+            20,
+        );
+        assert!(singleton_sel > 0.0, "singleton_sel={singleton_sel}");
+
+        let float_le_min: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("f", 0)),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+        ));
+        let float_ge_max: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("f", 0)),
+            Operator::GtEq,
+            Arc::new(Literal::new(ScalarValue::Float64(Some(10.0)))),
+        ));
+        assert!(
+            (builder.estimate_filter_selectivity(&float_le_min, &float_schema, &float_stats, 20)
+                - 0.2)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (builder.estimate_filter_selectivity(&float_ge_max, &float_schema, &float_stats, 20)
+                - 0.2)
+                .abs()
+                < 1e-9
+        );
+
+        // Out-of-bounds literals in `NOT IN` (`k NOT IN (101..110)` when `k` is in [1, 10], NDV=10)
+        // must be excluded before computing match fraction, yielding selectivity 1.0 instead of 0.0.
+        float_stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int32(Some(1)));
+        float_stats.column_statistics[1].max_value = Precision::Exact(ScalarValue::Int32(Some(10)));
+        float_stats.column_statistics[1].distinct_count = Precision::Exact(10);
+        let out_of_range_not_in = datafusion::physical_expr::expressions::in_list(
+            Arc::new(Column::new("k", 1)),
+            (101..=110)
+                .map(|v| {
+                    Arc::new(Literal::new(ScalarValue::Int32(Some(v)))) as Arc<dyn PhysicalExpr>
+                })
+                .collect(),
+            &true,
+            &float_schema,
+        )?;
+        let oor_sel = builder.estimate_filter_selectivity(
+            &out_of_range_not_in,
+            &float_schema,
+            &float_stats,
+            20,
+        );
+        assert!((oor_sel - 1.0).abs() < 1e-9, "oor_sel={oor_sel}");
 
         Ok(())
     }

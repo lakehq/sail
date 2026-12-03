@@ -174,57 +174,47 @@ impl PlanEnumerator {
     /// status codes in TPC-DS Q85, or `store ⋈ customer_address` on `zip` in Q24) can materialize
     /// a large many-to-many intermediate result before the anchor join filters both sides.
     fn is_unanchored_equi_chord(&self, left: JoinSet, right: JoinSet, parent: JoinSet) -> bool {
-        let mut reachable = JoinSet::new();
-        for edge in &self.query_graph.edges {
-            for (col_a, col_b) in &edge.equi_pairs {
-                let a = JoinSet::from_bits(1u64 << col_a.relation_id);
-                let b = JoinSet::from_bits(1u64 << col_b.relation_id);
-                if !left.is_disjoint(&a) && parent.is_disjoint(&b) {
-                    reachable |= b;
-                }
-                if !left.is_disjoint(&b) && parent.is_disjoint(&a) {
-                    reachable |= a;
-                }
-            }
-        }
-
-        if reachable.is_empty() {
-            return false;
-        }
-
-        loop {
-            let prev = reachable;
-            for edge in &self.query_graph.edges {
-                for (col_a, col_b) in &edge.equi_pairs {
-                    let a = JoinSet::from_bits(1u64 << col_a.relation_id);
-                    let b = JoinSet::from_bits(1u64 << col_b.relation_id);
-                    if parent.is_disjoint(&a) && parent.is_disjoint(&b) {
-                        if !reachable.is_disjoint(&a) {
-                            reachable |= b;
-                        }
-                        if !reachable.is_disjoint(&b) {
-                            reachable |= a;
+        let mut remaining_anchors = self.anchor_relations - parent;
+        while let Some(seed_rel) = remaining_anchors.iter().next() {
+            let mut comp = JoinSet::from_bits(1u64 << seed_rel);
+            loop {
+                let prev = comp;
+                for edge in &self.query_graph.edges {
+                    for (col_a, col_b) in &edge.equi_pairs {
+                        let a = JoinSet::from_bits(1u64 << col_a.relation_id);
+                        let b = JoinSet::from_bits(1u64 << col_b.relation_id);
+                        if parent.is_disjoint(&a) && parent.is_disjoint(&b) {
+                            if !comp.is_disjoint(&a) {
+                                comp |= b;
+                            }
+                            if !comp.is_disjoint(&b) {
+                                comp |= a;
+                            }
                         }
                     }
                 }
+                if comp == prev {
+                    break;
+                }
             }
-            if reachable == prev {
-                break;
+            remaining_anchors -= comp;
+
+            let touches_side = |side: JoinSet| {
+                self.query_graph.edges.iter().any(|edge| {
+                    edge.equi_pairs.iter().any(|(col_a, col_b)| {
+                        let a = JoinSet::from_bits(1u64 << col_a.relation_id);
+                        let b = JoinSet::from_bits(1u64 << col_b.relation_id);
+                        (!comp.is_disjoint(&a) && !side.is_disjoint(&b))
+                            || (!comp.is_disjoint(&b) && !side.is_disjoint(&a))
+                    })
+                })
+            };
+            if touches_side(left) && touches_side(right) {
+                return true;
             }
         }
 
-        if reachable.is_disjoint(&self.anchor_relations) {
-            return false;
-        }
-
-        self.query_graph.edges.iter().any(|edge| {
-            edge.equi_pairs.iter().any(|(col_a, col_b)| {
-                let a = JoinSet::from_bits(1u64 << col_a.relation_id);
-                let b = JoinSet::from_bits(1u64 << col_b.relation_id);
-                (!reachable.is_disjoint(&a) && !right.is_disjoint(&b))
-                    || (!reachable.is_disjoint(&b) && !right.is_disjoint(&a))
-            })
-        })
+        false
     }
 
     /// Visit every distinct non-empty union of the neighbor hypernodes.
@@ -1368,6 +1358,29 @@ mod tests {
             JoinSet::new_singleton(3)?,
             JoinSet::new_singleton(4)?,
             JoinSet::from_iter([3, 4])?,
+        ));
+
+        // Disconnected external components: `0 (anchor) - 1 (L) - 2 (X) - 5 (R)` plus chord `1 - 5`.
+        // Outside {1, 5}, component {0} only touches 1 while unanchored component {2} connects 1 and 5;
+        // neither `1 | 5` nor `5 | 1` may treat `1 - 5` as an anchored chord.
+        let mut split_graph =
+            create_graph_with_custom_distinct_stats(&cardinalities, &distinct_stats)?;
+        let _s01 = add_equi_join_edge(&mut split_graph, 0, 1)?;
+        let _s12 = add_equi_join_edge(&mut split_graph, 1, 2)?;
+        let _s25 = add_equi_join_edge(&mut split_graph, 2, 5)?;
+        let _s15 = add_equi_join_edge(&mut split_graph, 1, 5)?;
+        let _s03 = add_equi_join_edge(&mut split_graph, 0, 3)?;
+        let _s04 = add_equi_join_edge(&mut split_graph, 0, 4)?;
+        let split_enum = PlanEnumerator::new(split_graph, JoinReorderOptions::default());
+        assert!(!split_enum.is_unanchored_equi_chord(
+            JoinSet::new_singleton(1)?,
+            JoinSet::new_singleton(5)?,
+            JoinSet::from_iter([1, 5])?,
+        ));
+        assert!(!split_enum.is_unanchored_equi_chord(
+            JoinSet::new_singleton(5)?,
+            JoinSet::new_singleton(1)?,
+            JoinSet::from_iter([1, 5])?,
         ));
         Ok(())
     }
