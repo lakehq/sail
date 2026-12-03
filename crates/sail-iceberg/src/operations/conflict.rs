@@ -83,11 +83,10 @@ impl CommitRetryPolicy {
         self.num_retries.saturating_add(1)
     }
 
-    pub(crate) fn can_retry(&self, attempt: usize, started: Instant) -> bool {
-        if attempt >= self.max_attempts() {
-            return false;
-        }
-        started.elapsed() < Duration::from_millis(self.total_timeout_ms)
+    pub(crate) fn remaining_timeout(&self, started: Instant) -> Option<Duration> {
+        Duration::from_millis(self.total_timeout_ms)
+            .checked_sub(started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
     }
 
     pub(crate) fn backoff_duration(&self, attempt: usize) -> Duration {
@@ -105,8 +104,18 @@ impl CommitRetryPolicy {
         Duration::from_millis(delay_ms)
     }
 
-    pub(crate) async fn sleep_before_retry(&self, attempt: usize) {
-        let duration = self.backoff_duration(attempt);
+    /// Wait for the retry backoff bounded by the remaining total timeout budget.
+    ///
+    /// Returns `true` if another attempt is still within both the retry count and total timeout
+    /// budget after waiting, or `false` if retrying must stop.
+    pub(crate) async fn wait_for_retry(&self, attempt: usize, started: Instant) -> bool {
+        if attempt >= self.max_attempts() {
+            return false;
+        }
+        let Some(remaining) = self.remaining_timeout(started) else {
+            return false;
+        };
+        let duration = self.backoff_duration(attempt).min(remaining);
         if !duration.is_zero() {
             if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::time::sleep(duration).await;
@@ -114,6 +123,7 @@ impl CommitRetryPolicy {
                 std::thread::sleep(duration);
             }
         }
+        self.remaining_timeout(started).is_some()
     }
 }
 
@@ -751,6 +761,43 @@ mod tests {
         };
         assert_eq!(policy.backoff_duration(1), Duration::ZERO);
         assert_eq!(policy.backoff_duration(5), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn retry_policy_bounds_backoff_by_remaining_timeout_and_stops_when_expired() {
+        let policy = CommitRetryPolicy {
+            num_retries: 5,
+            min_wait_ms: 5_000,
+            max_wait_ms: 5_000,
+            total_timeout_ms: 40,
+        };
+        let started = Instant::now();
+        // Even if backoff is large, wait_for_retry must not sleep past total_timeout_ms
+        // and must return false once the budget is exhausted.
+        let mut allowed = true;
+        for attempt in 1..=policy.num_retries {
+            if !policy.wait_for_retry(attempt, started).await {
+                allowed = false;
+                break;
+            }
+        }
+        assert!(!allowed, "retry must stop once total_timeout_ms expires");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "sleep was not bounded by remaining timeout: {:?}",
+            started.elapsed()
+        );
+
+        // Zero timeout immediately denies retry without sleeping.
+        let expired = CommitRetryPolicy {
+            num_retries: 5,
+            min_wait_ms: 1_000,
+            max_wait_ms: 1_000,
+            total_timeout_ms: 0,
+        };
+        let now = Instant::now();
+        assert!(!expired.wait_for_retry(1, now).await);
+        assert!(now.elapsed() < Duration::from_millis(100));
     }
 
     #[tokio::test]

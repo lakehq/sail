@@ -61,9 +61,15 @@ def test_concurrent_dynamic_partition_overwrite_disjoint_path_table(remote: str,
 
 
 def test_concurrent_dynamic_partition_overwrite_same_partition_conflicts(remote: str, tmp_path: Path) -> None:
-    """Concurrent dynamic overwrites targeting the same partition must detect a conflict."""
-    writers = 4
+    """Concurrent dynamic overwrites targeting the same partition must deterministically detect a conflict."""
+    import time
+    from pathlib import Path as StdPath
+
+    from pyspark.sql.types import LongType
+
     location = str(tmp_path / "concurrent_dynamic_same_part")
+    gate_arrived = str(tmp_path / "gate_arrived")
+    gate_release = str(tmp_path / "gate_release")
 
     setup = _new_session(remote, dynamic_overwrite=True)
     try:
@@ -71,29 +77,57 @@ def test_concurrent_dynamic_partition_overwrite_same_partition_conflicts(remote:
     finally:
         setup.stop()
 
-    def write(writer_id: int) -> str | None:
+    def gated_slow_write() -> None:
         session = _new_session(remote, dynamic_overwrite=True)
         try:
-            df = session.range(2000).withColumn("writer", F.lit(writer_id)).withColumn("part", F.lit("shared"))
-            df.select("id", "part").write.format("iceberg").mode("overwrite").save(location)
-            return None
-        except Exception as error:  # noqa: BLE001
-            return str(error)
+            @F.udf(LongType())
+            def gate_udf(val: int) -> int:
+                arrived_path = StdPath(gate_arrived)
+                release_path = StdPath(gate_release)
+                arrived_path.write_text("arrived", encoding="utf-8")
+                deadline = time.monotonic() + 30.0
+                while not release_path.exists():
+                    if time.monotonic() > deadline:
+                        msg = "timed out waiting for release gate"
+                        raise TimeoutError(msg)
+                    time.sleep(0.02)
+                return val
+
+            # The UDF executes after Iceberg write planning has captured the base snapshot,
+            # guaranteeing that this writer overlaps with the fast commit below.
+            df = session.range(1).select(gate_udf(F.col("id")).alias("id"), F.lit("shared").alias("part"))
+            df.write.format("iceberg").mode("overwrite").save(location)
         finally:
             session.stop()
 
-    with ThreadPoolExecutor(max_workers=writers) as pool:
-        results = list(pool.map(write, range(writers)))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        slow_future = pool.submit(gated_slow_write)
+        try:
+            arrived_path = StdPath(gate_arrived)
+            deadline = time.monotonic() + 30.0
+            while not arrived_path.exists():
+                if slow_future.done():
+                    slow_future.result()
+                    pytest.fail("slow writer finished before reaching the execution gate")
+                if time.monotonic() > deadline:
+                    pytest.fail("timed out waiting for slow writer to reach the execution gate")
+                time.sleep(0.02)
 
-    successes = [r for r in results if r is None]
-    failures = [r for r in results if r is not None]
-    assert len(successes) >= 1
-    assert len(failures) >= 1, "Expected at least one conflict when overwriting the same partition concurrently"
-    assert all("conflict" in err.lower() for err in failures), failures
+            # Fast writer commits a new snapshot touching the same partition while slow writer is paused.
+            fast = _new_session(remote, dynamic_overwrite=True)
+            try:
+                fast.range(200).withColumn("part", F.lit("shared")).write.format("iceberg").mode("overwrite").save(location)
+            finally:
+                fast.stop()
+        finally:
+            StdPath(gate_release).write_text("release", encoding="utf-8")
+
+        with pytest.raises(Exception, match="(?i)conflict"):
+            slow_future.result(timeout=30)
 
     check = _new_session(remote)
     try:
-        assert check.read.format("iceberg").load(location).count() == 2000
+        assert check.read.format("iceberg").load(location).count() == 200
     finally:
         check.stop()
 

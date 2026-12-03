@@ -1168,10 +1168,9 @@ impl ExecutionPlan for IcebergCommitExec {
                         existing_for_next,
                         attempt
                     );
-                    if !retry_policy.can_retry(attempt, started) {
+                    if !retry_policy.wait_for_retry(attempt, started).await {
                         return Err(commit_conflict_error(attempt));
                     }
-                    retry_policy.sleep_before_retry(attempt).await;
                     continue;
                 }
 
@@ -1333,10 +1332,9 @@ impl ExecutionPlan for IcebergCommitExec {
                         CatalogCommitOutcome::Conflict => {
                             prepared_snapshot.publication_did_not_happen();
                             prepared_snapshot.cleanup().await;
-                            if !retry_policy.can_retry(attempt, started) {
+                            if !retry_policy.wait_for_retry(attempt, started).await {
                                 return Err(commit_conflict_error(attempt));
                             }
-                            retry_policy.sleep_before_retry(attempt).await;
                             continue;
                         }
                     }
@@ -1372,10 +1370,9 @@ impl ExecutionPlan for IcebergCommitExec {
                     MetadataWriteOutcome::Conflict => {
                         prepared_snapshot.publication_did_not_happen();
                         prepared_snapshot.cleanup().await;
-                        if !retry_policy.can_retry(attempt, started) {
+                        if !retry_policy.wait_for_retry(attempt, started).await {
                             return Err(commit_conflict_error(attempt));
                         }
-                        retry_policy.sleep_before_retry(attempt).await;
                         continue;
                     }
                 }
@@ -1406,10 +1403,9 @@ impl ExecutionPlan for IcebergCommitExec {
                                     prepared_metadata.path()
                                 );
                             }
-                            if !retry_policy.can_retry(attempt, started) {
+                            if !retry_policy.wait_for_retry(attempt, started).await {
                                 return Err(commit_conflict_error(attempt));
                             }
-                            retry_policy.sleep_before_retry(attempt).await;
                             continue;
                         }
                         Err(error) => {
