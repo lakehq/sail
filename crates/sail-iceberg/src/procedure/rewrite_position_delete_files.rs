@@ -304,7 +304,7 @@ async fn stage_object_now(
     store: &StoreContext,
     cleanup: &Mutex<TrackedCleanup>,
     path: &str,
-    bytes: Vec<u8>,
+    payload: impl Into<object_store::PutPayload>,
     guard: StagedBytesGuard,
 ) -> Result<()> {
     let (base, object_path) = store.resolve(path)?;
@@ -316,7 +316,7 @@ async fn stage_object_now(
     let result = base
         .put_opts(
             &object_path,
-            bytes.into(),
+            payload.into(),
             object_store::PutOptions {
                 mode: object_store::PutMode::Create,
                 ..Default::default()
@@ -436,23 +436,24 @@ impl Drop for StagedBytesGuard {
     }
 }
 
-/// Budget-aware in-memory Parquet sink that reserves each flushed chunk against both the shared
-/// staged output budget and the coordinator memory tracker before appending to its byte buffer.
+/// Budget-aware chunked Parquet sink that reserves each flushed `Bytes` chunk against both the
+/// shared staged output budget and the coordinator memory tracker without copying into a growing
+/// contiguous `Vec<u8>`.
 struct BudgetedParquetBuffer {
-    bytes: Vec<u8>,
+    chunks: Vec<Bytes>,
     guard: StagedBytesGuard,
 }
 
 impl BudgetedParquetBuffer {
     fn new(budget: Arc<SharedStagedBudget>) -> Self {
         Self {
-            bytes: Vec::new(),
+            chunks: Vec::new(),
             guard: StagedBytesGuard::empty(budget),
         }
     }
 
-    fn into_parts(self) -> (Vec<u8>, StagedBytesGuard) {
-        (self.bytes, self.guard)
+    fn into_parts(self) -> (object_store::PutPayload, StagedBytesGuard) {
+        (object_store::PutPayload::from_iter(self.chunks), self.guard)
     }
 }
 
@@ -462,7 +463,7 @@ impl AsyncFileWriter for BudgetedParquetBuffer {
             self.guard
                 .try_grow(bs.len())
                 .map_err(|error| ParquetError::External(Box::new(error)))?;
-            self.bytes.extend_from_slice(&bs);
+            self.chunks.push(bs);
             Ok(())
         })
     }
@@ -2675,9 +2676,9 @@ async fn finish_v2_delete_parquet(
     partition: &[Option<Literal>],
     writer: ArrowParquetWriter<BudgetedParquetBuffer>,
     single_referenced: Option<(&str, i64, i64)>,
-) -> Result<(String, Vec<u8>, DataFile, StagedBytesGuard)> {
+) -> Result<(String, object_store::PutPayload, DataFile, StagedBytesGuard)> {
     let (buffer, meta) = writer.close().await.map_err(DataFusionError::Execution)?;
-    let (bytes, guard) = buffer.into_parts();
+    let (payload, guard) = buffer.into_parts();
     let relative_path = write_location::parquet_file_name("delete");
     let delete_file_path = write_location::manifest_file_path(data_url, &relative_path);
     let mut delete_file =
@@ -2718,7 +2719,7 @@ async fn finish_v2_delete_parquet(
     }
 
     let _ = SAIL_PARQUET_CREATED_BY;
-    Ok((delete_file_path, bytes, delete_file, guard))
+    Ok((delete_file_path, payload, delete_file, guard))
 }
 
 fn position_delete_arrow_schema() -> Schema {
@@ -3332,8 +3333,8 @@ mod tests {
             .schema();
         let ctx = TaskContext::default();
 
-        // 1. Entry budget of 2 allows reading the 1-entry delete manifest, then MUST fail when
-        //    reading the 2-entry pre-counted data manifest!
+        // 1. Entry budget of 4 allows reading the 2-entry manifest list + 1-entry delete manifest
+        //    (3 entries total), then MUST fail when reading the 2-entry pre-counted data manifest!
         let tracker_ok = CoordinatorMemoryTracker::new(ctx.memory_pool(), MAX_MATERIALIZED_BYTES);
         let budget_err = op
             .prepare_with_limits(
@@ -3342,7 +3343,7 @@ mod tests {
                 &table_url,
                 &table_meta,
                 out_schema.clone(),
-                ManifestReadBudget::new(MAX_INPUT_BYTES, 2),
+                ManifestReadBudget::new(MAX_INPUT_BYTES, 4),
                 tracker_ok,
                 MAX_OUTPUT_BYTES,
             )
