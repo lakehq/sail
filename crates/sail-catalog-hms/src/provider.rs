@@ -731,7 +731,11 @@ impl HmsCatalogProvider {
         self.get_table(database, &table_name_owned).await
     }
 
-    async fn fetch_hms_table(&self, database: &Namespace, name: &str) -> CatalogResult<Table> {
+    pub(crate) async fn fetch_hms_table(
+        &self,
+        database: &Namespace,
+        name: &str,
+    ) -> CatalogResult<Table> {
         let db_name = validate_namespace(database)?;
         let table_name = name.to_string();
 
@@ -1308,6 +1312,16 @@ impl CatalogProvider for HmsCatalogProvider {
                     if let Some(comment) = column.comment {
                         column.metadata.entry("comment".into()).or_insert(comment);
                     }
+                    if let Some(default) = column.default {
+                        column
+                            .metadata
+                            .entry(
+                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                    .as_str()
+                                    .into(),
+                            )
+                            .or_insert(default);
+                    }
                     (
                         column.name,
                         column.data_type,
@@ -1353,18 +1367,37 @@ impl CatalogProvider for HmsCatalogProvider {
             .into_iter()
             .map(|(name, data_type, nullable, metadata)| {
                 let comment = metadata.get("comment").cloned();
+                let default = metadata
+                    .get(
+                        sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                            .as_str(),
+                    )
+                    .cloned();
                 CreateTableColumnOptions {
                     name,
                     data_type,
                     nullable,
                     comment,
-                    default: None,
+                    default,
                     generated_always_as: None,
                     identity: None,
                     metadata,
                 }
             })
             .collect();
+        let new_metadata_location =
+            sail_common_datafusion::catalog::managed::metadata_location_value(
+                replacement
+                    .properties
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+            .ok_or_else(|| {
+                CatalogError::InvalidArgument(
+                    "Missing target metadata location for Iceberg replacement".into(),
+                )
+            })?
+            .to_string();
 
         if replacement.existing {
             let expected = expected_metadata_location.ok_or_else(|| {
@@ -1374,9 +1407,11 @@ impl CatalogProvider for HmsCatalogProvider {
             })?;
             managed_table::replace_table_with_lock(
                 self,
+                &database,
                 &db_name,
                 table,
                 &expected,
+                &new_metadata_location,
                 columns,
                 &replacement.location,
                 replacement.properties,
@@ -1408,10 +1443,32 @@ impl CatalogProvider for HmsCatalogProvider {
                 .await
             {
                 Ok(_) => Ok(()),
-                Err(CatalogError::AlreadyExists(_, _)) => Err(CatalogError::Conflict(format!(
-                    "Table '{db_name}.{table}' was concurrently created"
-                ))),
-                Err(error) => Err(error),
+                Err(error) => match self.fetch_hms_table(&database, table).await {
+                    Ok(existing) => {
+                        let current = existing.parameters.as_ref().and_then(|parameters| {
+                            sail_common_datafusion::catalog::managed::metadata_location_value(
+                                parameters
+                                    .iter()
+                                    .map(|(key, value)| (key.as_str(), value.as_str())),
+                            )
+                            .map(ToString::to_string)
+                        });
+                        if current.as_deref() == Some(new_metadata_location.as_str()) {
+                            Ok(())
+                        } else {
+                            Err(CatalogError::Conflict(format!(
+                                "Table '{db_name}.{table}' was concurrently created"
+                            )))
+                        }
+                    }
+                    Err(CatalogError::NotFound(_, _)) => Err(error),
+                    Err(readback_error) => Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Could not confirm HMS table creation for '{db_name}.{table}': create failed ({error}) and readback failed ({readback_error})"
+                        )
+                        .into(),
+                    )),
+                },
             }
         }
     }

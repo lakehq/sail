@@ -620,7 +620,7 @@ async fn commit_metadata_location_cas_replacement(
             Ok(())
         }
         Err(error) => {
-            if !matches!(error, CatalogError::CommitStateUnknown(_)) {
+            if is_definitely_unpublished_catalog_error(&error) {
                 snapshot.publication_did_not_happen();
                 let _ = store.prefixed.delete(publication.path()).await;
                 snapshot.cleanup().await;
@@ -628,6 +628,24 @@ async fn commit_metadata_location_cas_replacement(
             Err(replacement_catalog_error(error))
         }
     }
+}
+
+fn is_definitely_unpublished_catalog_error(error: &CatalogError) -> bool {
+    matches!(
+        error,
+        CatalogError::Conflict(_)
+            | CatalogError::CommitRejected(_)
+            | CatalogError::StaleMetadata(_)
+            | CatalogError::NotFound(_, _)
+            | CatalogError::AlreadyExists(_, _)
+            | CatalogError::InvalidArgument(_)
+            | CatalogError::NotSupported(_)
+            | CatalogError::UnsupportedCapability(_)
+            | CatalogError::Unauthorized(_)
+            | CatalogError::Forbidden(_)
+            | CatalogError::AuthExpired(_)
+            | CatalogError::ReadOnly(_)
+    )
 }
 
 // [CREDIT]: https://github.com/apache/iceberg/blob/2234c549de60/core/src/main/java/org/apache/iceberg/UpdateRequirements.java#L40-L205
@@ -1095,26 +1113,67 @@ pub(crate) async fn commit_empty_replacement(
     catalog: TableReplacement,
 ) -> Result<()> {
     use datafusion::arrow::datatypes::Field;
+    use sail_common_datafusion::column_features::ColumnFeatureKey;
 
     use crate::catalog_support::commit::{CatalogCommitOutcome, IcebergCatalogCommitCoordinator};
+    use crate::datasource::type_converter::{
+        ICEBERG_FIELD_INITIAL_DEFAULT, ICEBERG_FIELD_WRITE_DEFAULT,
+    };
+    use crate::spec::Literal;
 
     let table_url =
         crate::lake_source::IcebergLakeSource::parse_table_url(vec![catalog.location.clone()])
             .await?;
-    let input_schema = ArrowSchema::new(
-        catalog
-            .columns
-            .iter()
-            .map(|(name, data_type, nullable, metadata)| {
-                Field::new(name, data_type.clone(), *nullable).with_metadata(
-                    metadata
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect::<HashMap<_, _>>(),
-                )
-            })
-            .collect::<Vec<_>>(),
-    );
+    let fields = catalog
+        .columns
+        .iter()
+        .map(|(name, data_type, nullable, metadata)| {
+            let mut field_metadata = metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<HashMap<_, _>>();
+            let field =
+                Field::new(name, data_type.clone(), *nullable).with_metadata(field_metadata.clone());
+            if let Some(default) = field_metadata.get(ColumnFeatureKey::CurrentDefault.as_str()) {
+                let single = arrow_schema_to_iceberg(&ArrowSchema::new(vec![field.clone()]))?;
+                let field_type = single
+                    .fields()
+                    .first()
+                    .map(|nested| nested.field_type.as_ref())
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "Failed to resolve Iceberg type for column '{name}'"
+                        ))
+                    })?;
+                let literal = Literal::try_from_str(default, field_type)
+                    .map_err(|error| {
+                        DataFusionError::Plan(format!(
+                            "Failed to convert default value to Iceberg literal for column '{name}': {error}"
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "column '{name}' has NULL/null default; null defaults are not supported here"
+                        ))
+                    })?;
+                let json = literal.try_into_json(field_type).map_err(|error| {
+                    DataFusionError::Plan(format!(
+                        "Failed to serialize default literal for column '{name}': {error}"
+                    ))
+                })?;
+                let serialized = serde_json::to_string(&json).map_err(|error| {
+                    DataFusionError::Plan(format!(
+                        "Failed to encode default literal JSON for column '{name}': {error}"
+                    ))
+                })?;
+                field_metadata.insert(ICEBERG_FIELD_INITIAL_DEFAULT.to_string(), serialized.clone());
+                field_metadata.insert(ICEBERG_FIELD_WRITE_DEFAULT.to_string(), serialized);
+                return Ok(Field::new(name, data_type.clone(), *nullable).with_metadata(field_metadata));
+            }
+            Ok(field)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let input_schema = ArrowSchema::new(fields);
 
     match &catalog.authority {
         ReplacementAuthority::IcebergRestStagedCreate {
@@ -1275,7 +1334,7 @@ pub(crate) async fn commit_empty_replacement(
             {
                 Ok(()) => Ok(()),
                 Err(error) => {
-                    if !matches!(error, CatalogError::CommitStateUnknown(_)) {
+                    if is_definitely_unpublished_catalog_error(&error) {
                         let _ = store.prefixed.delete(publication.path()).await;
                     }
                     Err(replacement_catalog_error(error))
@@ -2782,7 +2841,7 @@ mod tests {
         conflict_catalog.location = url.to_string();
         conflict_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
             metadata_location: Some(loc2.clone()),
-            execution,
+            execution: execution.clone(),
         };
         let replacement3 = prepare_replacement(
             &url,
@@ -2802,6 +2861,33 @@ mod tests {
         assert_eq!(
             after_conflict_count, before_conflict_count,
             "definite conflict must clean up unpublished metadata and snapshot files"
+        );
+
+        // 4. Uncertain External error must NOT delete newly written metadata or snapshot files
+        *provider.next_result.lock().expect("lock") = Some(Err(CatalogError::External(
+            "lost response after mutation".into(),
+        )));
+        let mut uncertain_catalog = catalog(true);
+        uncertain_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
+        uncertain_catalog.location = url.to_string();
+        uncertain_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+            metadata_location: Some(loc2.clone()),
+            execution: execution.clone(),
+        };
+        let replacement4 = prepare_replacement(
+            &url,
+            uncertain_catalog,
+            Some(metadata2_path.to_string()),
+            Some(&metadata2),
+            &schema1,
+        )?;
+        let _ = commit_replacement(&task, &url, &context, replacement4, &commit1)
+            .await
+            .expect_err("uncertain failure should return error");
+        let after_uncertain_count = store.list(None).try_collect::<Vec<_>>().await?.len();
+        assert!(
+            after_uncertain_count > before_conflict_count,
+            "uncertain External error must not delete newly written metadata or snapshot files"
         );
         Ok(())
     }

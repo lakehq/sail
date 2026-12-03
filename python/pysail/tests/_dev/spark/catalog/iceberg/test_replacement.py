@@ -979,11 +979,19 @@ def test_rest_empty_create_or_replace_table_without_as_select(spark, iceberg_res
     spark.sql(f"INSERT INTO {name} VALUES (42, 'after')").collect()
     assert spark.sql(f"SELECT k, p FROM {name}").collect() == [(42, "after")]
 
-    # 3. REPLACE TABLE (cols) on an existing table clears data again
-    spark.sql(f"REPLACE TABLE {name} (z INT) USING iceberg").collect()
+    # 3. REPLACE TABLE (cols) on an existing table clears data again and preserves column defaults
+    spark.sql(f"REPLACE TABLE {name} (z INT DEFAULT 7) USING iceberg TBLPROPERTIES ('format-version' = '3')").collect()
     replaced_again = _load_table(iceberg_rest_endpoint, table)["metadata"]
     assert replaced_again["table-uuid"] == created["table-uuid"]
+    assert replaced_again["format-version"] == 3
     assert _current_schema_field_names(replaced_again) == ["z"]
+    current_schema = next(
+        schema
+        for schema in replaced_again["schemas"]
+        if schema["schema-id"] == replaced_again["current-schema-id"]
+    )
+    assert current_schema["fields"][0]["initial-default"] == 7
+    assert current_schema["fields"][0]["write-default"] == 7
     assert spark.sql(f"SELECT z FROM {name}").collect() == []
 
     # 4. REPLACE TABLE (cols) on a missing table fails

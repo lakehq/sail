@@ -909,6 +909,16 @@ impl CatalogProvider for GlueCatalogProvider {
                     if let Some(comment) = column.comment {
                         column.metadata.entry("comment".into()).or_insert(comment);
                     }
+                    if let Some(default) = column.default {
+                        column
+                            .metadata
+                            .entry(
+                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                    .as_str()
+                                    .into(),
+                            )
+                            .or_insert(default);
+                    }
                     (
                         column.name,
                         column.data_type,
@@ -955,18 +965,37 @@ impl CatalogProvider for GlueCatalogProvider {
             .into_iter()
             .map(|(name, data_type, nullable, metadata)| {
                 let comment = metadata.get("comment").cloned();
+                let default = metadata
+                    .get(
+                        sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                            .as_str(),
+                    )
+                    .cloned();
                 CreateTableColumnOptions {
                     name,
                     data_type,
                     nullable,
                     comment,
-                    default: None,
+                    default,
                     generated_always_as: None,
                     identity: None,
                     metadata,
                 }
             })
             .collect();
+        let new_metadata_location =
+            sail_common_datafusion::catalog::managed::metadata_location_value(
+                replacement
+                    .properties
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+            .ok_or_else(|| {
+                CatalogError::InvalidArgument(
+                    "Missing target metadata location for Iceberg replacement".into(),
+                )
+            })?
+            .to_string();
         let comment = replacement
             .properties
             .iter()
@@ -1044,16 +1073,58 @@ impl CatalogProvider for GlueCatalogProvider {
                 Ok(_) => Ok(()),
                 Err(sdk_err) => {
                     let service_err = sdk_err.into_service_error();
-                    if service_err.is_entity_not_found_exception()
-                        || service_err.is_concurrent_modification_exception()
-                    {
-                        Err(CatalogError::Conflict(format!(
-                            "Concurrent Glue replacement for table '{database_name}.{table}': {service_err}"
-                        )))
-                    } else {
-                        Err(CatalogError::External(format!(
-                            "Failed to replace Glue table: {service_err}"
-                        )))
+                    let readback = client
+                        .get_table()
+                        .set_catalog_id(self.catalog_id())
+                        .database_name(&database_name)
+                        .name(table)
+                        .send()
+                        .await;
+                    match readback {
+                        Ok(output) => {
+                            let observed = output.table().and_then(|tbl| {
+                                tbl.parameters().and_then(|parameters| {
+                                    sail_common_datafusion::catalog::managed::metadata_location_value(
+                                        parameters
+                                            .iter()
+                                            .map(|(key, value)| (key.as_str(), value.as_str())),
+                                    )
+                                    .map(ToString::to_string)
+                                })
+                            });
+                            if observed.as_deref() == Some(new_metadata_location.as_str()) {
+                                Ok(())
+                            } else if observed.as_deref() == Some(expected.as_str()) {
+                                if service_err.is_concurrent_modification_exception() {
+                                    Err(CatalogError::Conflict(format!(
+                                        "Concurrent Glue replacement for table '{database_name}.{table}': {service_err}"
+                                    )))
+                                } else {
+                                    Err(CatalogError::External(format!(
+                                        "Failed to replace Glue table: {service_err}"
+                                    )))
+                                }
+                            } else {
+                                Err(CatalogError::Conflict(format!(
+                                    "Concurrent Glue replacement for table '{database_name}.{table}': {service_err}"
+                                )))
+                            }
+                        }
+                        Err(readback_err)
+                            if readback_err
+                                .as_service_error()
+                                .is_some_and(|e| e.is_entity_not_found_exception()) =>
+                        {
+                            Err(CatalogError::Conflict(format!(
+                                "Concurrent Glue replacement for table '{database_name}.{table}': {service_err}"
+                            )))
+                        }
+                        Err(readback_err) => Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Could not confirm Glue replacement for '{database_name}.{table}': update failed ({service_err}) and readback failed ({readback_err})"
+                            )
+                            .into(),
+                        )),
                     }
                 }
             }
@@ -1069,14 +1140,48 @@ impl CatalogProvider for GlueCatalogProvider {
                 Ok(_) => Ok(()),
                 Err(sdk_err) => {
                     let service_err = sdk_err.into_service_error();
-                    if service_err.is_already_exists_exception() {
-                        Err(CatalogError::Conflict(format!(
-                            "Table '{database_name}.{table}' was concurrently created"
-                        )))
-                    } else {
-                        Err(CatalogError::External(format!(
-                            "Failed to create Glue Iceberg table: {service_err}"
-                        )))
+                    let readback = client
+                        .get_table()
+                        .set_catalog_id(self.catalog_id())
+                        .database_name(&database_name)
+                        .name(table)
+                        .send()
+                        .await;
+                    match readback {
+                        Ok(output) => {
+                            let observed = output.table().and_then(|tbl| {
+                                tbl.parameters().and_then(|parameters| {
+                                    sail_common_datafusion::catalog::managed::metadata_location_value(
+                                        parameters
+                                            .iter()
+                                            .map(|(key, value)| (key.as_str(), value.as_str())),
+                                    )
+                                    .map(ToString::to_string)
+                                })
+                            });
+                            if observed.as_deref() == Some(new_metadata_location.as_str()) {
+                                Ok(())
+                            } else {
+                                Err(CatalogError::Conflict(format!(
+                                    "Table '{database_name}.{table}' was concurrently created"
+                                )))
+                            }
+                        }
+                        Err(readback_err)
+                            if readback_err
+                                .as_service_error()
+                                .is_some_and(|e| e.is_entity_not_found_exception()) =>
+                        {
+                            Err(CatalogError::External(format!(
+                                "Failed to create Glue Iceberg table: {service_err}"
+                            )))
+                        }
+                        Err(readback_err) => Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Could not confirm Glue table creation for '{database_name}.{table}': create failed ({service_err}) and readback failed ({readback_err})"
+                            )
+                            .into(),
+                        )),
                     }
                 }
             }

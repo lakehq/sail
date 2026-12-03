@@ -1803,7 +1803,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 if !options.mode.replace_requires_existing() =>
             {
                 let version = requested_iceberg_format_version(&property_updates)?;
-                let fields = columns_to_nested_fields(&options.columns, version)?;
+                let schema_version = if options
+                    .columns
+                    .iter()
+                    .any(|column| column.default.is_some())
+                {
+                    version.max(FormatVersion::V3)
+                } else {
+                    version
+                };
+                let fields = columns_to_nested_fields(&options.columns, schema_version)?;
                 let (names, _) = sail_iceberg::spec::SchemaBuilder::build_name_indexes(
                     &StructType::new(fields.clone()),
                 );
@@ -1919,6 +1928,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 .map(|mut column| {
                     if let Some(comment) = column.comment {
                         column.metadata.entry("comment".into()).or_insert(comment);
+                    }
+                    if let Some(default) = column.default {
+                        column
+                            .metadata
+                            .entry(
+                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                    .as_str()
+                                    .into(),
+                            )
+                            .or_insert(default);
                     }
                     (
                         column.name,

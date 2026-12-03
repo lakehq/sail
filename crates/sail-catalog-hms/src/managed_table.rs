@@ -95,15 +95,18 @@ pub(crate) async fn alter_table_with_lock(
 
 pub(crate) async fn replace_table_with_lock(
     provider: &HmsCatalogProvider,
+    database: &sail_catalog::provider::Namespace,
     db_name: &str,
     table_name: &str,
     expected_metadata_location: &str,
+    new_metadata_location: &str,
     columns: Vec<CreateTableColumnOptions>,
     location: &str,
     properties: Vec<(String, String)>,
 ) -> CatalogResult<()> {
     let (_, client) = provider.current_client().await?;
     let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let mut alter_attempted = false;
     let result = async {
         let mut hms_table = match HmsCatalogProvider::get_table_with_client(
             &client,
@@ -152,14 +155,48 @@ pub(crate) async fn replace_table_with_lock(
         );
         parameters.insert("EXTERNAL".to_string(), "TRUE".to_string());
         hms_table.parameters = Some(parameters);
+        alter_attempted = true;
         HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
     }
     .await;
-    let unlock_result = release_table_lock(&client, db_name, table_name, lock_id).await;
-    match (result, unlock_result) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
+    let _ = release_table_lock(&client, db_name, table_name, lock_id).await;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if !alter_attempted => Err(error),
+        Err(error) => {
+            // Reconcile the catalog pointer before declaring non-publication.
+            match provider.fetch_hms_table(database, table_name).await {
+                Ok(table) => {
+                    let current = table.parameters.as_ref().and_then(|parameters| {
+                        metadata_location_value(
+                            parameters
+                                .iter()
+                                .map(|(key, value)| (key.as_str(), value.as_str())),
+                        )
+                        .map(ToString::to_string)
+                    });
+                    if current.as_deref() == Some(new_metadata_location) {
+                        Ok(())
+                    } else if current.as_deref() == Some(expected_metadata_location) {
+                        Err(error)
+                    } else {
+                        Err(CatalogError::Conflict(format!(
+                            "HMS replacement for '{db_name}.{table_name}' failed after concurrent update (current metadata location: '{}'): {error}",
+                            current.unwrap_or_else(|| "<none>".to_string())
+                        )))
+                    }
+                }
+                Err(CatalogError::NotFound(_, _)) => Err(CatalogError::Conflict(format!(
+                    "HMS replacement for '{db_name}.{table_name}' failed because the table was dropped: {error}"
+                ))),
+                Err(readback_error) => Err(CatalogError::CommitStateUnknown(
+                    format!(
+                        "Could not confirm HMS replacement for '{db_name}.{table_name}': alter failed ({error}) and readback failed ({readback_error})"
+                    )
+                    .into(),
+                )),
+            }
+        }
     }
 }
 

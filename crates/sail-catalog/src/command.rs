@@ -405,8 +405,14 @@ impl CatalogCommand {
                                     sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
                                 )
                             });
-                        if is_rest || existing_table.is_some() {
+                        if is_rest {
                             stage_options.location = None;
+                        } else if let Some(TableKind::Table {
+                            location: Some(existing_location),
+                            ..
+                        }) = existing_table.as_ref().map(|status| &status.kind)
+                        {
+                            stage_options.location = Some(existing_location.clone());
                         }
                     }
                     let replacement = manager
@@ -424,10 +430,7 @@ impl CatalogCommand {
                         let lake_source = registry.get_lake_source("iceberg").map_err(|e| {
                             CatalogError::External(format!("unknown lake source 'iceberg': {e}"))
                         })?;
-                        lake_source
-                            .replace_empty_table(ctx, replacement)
-                            .await
-                            .map_err(|e| CatalogError::External(e.to_string()))?;
+                        lake_source.replace_empty_table(ctx, replacement).await?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                 }
