@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -955,6 +955,9 @@ impl GraphBuilder {
             let mut raw = Vec::new();
             for item in in_list.list() {
                 let lit = item.downcast_ref::<Literal>()?;
+                if lit.value().is_null() {
+                    continue;
+                }
                 let (v, true) = Self::scalar_to_domain_f64(lit.value())? else {
                     return None;
                 };
@@ -1026,7 +1029,10 @@ impl GraphBuilder {
                 }
                 let step = if discrete { 1.0 } else { 0.0 };
                 let (lo, hi) = match op {
-                    Operator::Eq => (v, v),
+                    Operator::Eq if discrete => (v, v),
+                    // Continuous equality leaves would form zero-width intervals and underestimate
+                    // nonempty predicates to 0.0; defer to distinct-count / fallback estimation.
+                    Operator::Eq => return None,
                     Operator::Lt => (domain_min, v - step),
                     Operator::LtEq => (domain_min, v),
                     Operator::Gt => (v + step, domain_max),
@@ -1098,7 +1104,7 @@ impl GraphBuilder {
             ScalarValue::UInt32(Some(v)) => Some((*v as f64, true)),
             ScalarValue::UInt64(Some(v)) => Some((*v as f64, true)),
             ScalarValue::Date32(Some(v)) => Some((*v as f64, true)),
-            ScalarValue::Decimal128(Some(v), _, _) => Some((*v as f64, true)),
+            ScalarValue::Decimal128(Some(v), _, scale) => Some((*v as f64, *scale == 0)),
             ScalarValue::Float32(Some(v)) => Some((*v as f64, false)),
             ScalarValue::Float64(Some(v)) => Some((*v, false)),
             _ => None,
@@ -1132,11 +1138,17 @@ impl GraphBuilder {
         let col_idx = schema.index_of(col.name()).ok()?;
         let stats = input_stats.column_statistics.get(col_idx)?;
 
-        let mut non_null_literals = Vec::with_capacity(in_list.list().len());
-        for expr in in_list.list() {
-            let lit = expr.downcast_ref::<Literal>()?;
-            if !lit.value().is_null() && !non_null_literals.contains(&lit.value()) {
-                non_null_literals.push(lit.value());
+        if in_list.negated() {
+            let mut has_null = false;
+            for expr in in_list.list() {
+                let lit = expr.downcast_ref::<Literal>()?;
+                if lit.value().is_null() {
+                    has_null = true;
+                }
+            }
+            if has_null {
+                // SQL three-valued logic: `x NOT IN (..., NULL)` never evaluates to TRUE.
+                return Some(0.0);
             }
         }
 
@@ -1144,7 +1156,35 @@ impl GraphBuilder {
             Precision::Exact(v) | Precision::Inexact(v) => v as f64,
             Precision::Absent => 0.0,
         };
-        if ndv.is_finite() && ndv > 0.0 {
+        let has_ndv = ndv.is_finite() && ndv > 0.0;
+        let discrete_bounds = if has_ndv {
+            None
+        } else {
+            let (min_val, max_val) = match (&stats.min_value, &stats.max_value) {
+                (Precision::Exact(min), Precision::Exact(max))
+                | (Precision::Inexact(min), Precision::Inexact(max))
+                | (Precision::Exact(min), Precision::Inexact(max))
+                | (Precision::Inexact(min), Precision::Exact(max)) => (min, max),
+                _ => return None,
+            };
+            let (min_f, max_f, true) = Self::scalar_domain_bounds(min_val, max_val)? else {
+                return None;
+            };
+            if !(min_f.is_finite() && max_f.is_finite()) || max_f < min_f {
+                return None;
+            }
+            Some((min_val.data_type(), min_f, max_f))
+        };
+
+        let mut non_null_literals = HashSet::with_capacity(in_list.list().len());
+        for expr in in_list.list() {
+            let lit = expr.downcast_ref::<Literal>()?;
+            if !lit.value().is_null() {
+                non_null_literals.insert(lit.value());
+            }
+        }
+
+        if has_ndv {
             let match_frac = (non_null_literals.len() as f64 / ndv).clamp(0.0, 1.0);
             let sel = if in_list.negated() {
                 1.0 - match_frac
@@ -1154,23 +1194,11 @@ impl GraphBuilder {
             return Some(sel.clamp(0.0, 1.0));
         }
 
-        let (min_val, max_val) = match (&stats.min_value, &stats.max_value) {
-            (Precision::Exact(min), Precision::Exact(max))
-            | (Precision::Inexact(min), Precision::Inexact(max))
-            | (Precision::Exact(min), Precision::Inexact(max))
-            | (Precision::Inexact(min), Precision::Exact(max)) => (min, max),
-            _ => return None,
-        };
-        let (min_f, max_f, true) = Self::scalar_domain_bounds(min_val, max_val)? else {
-            return None;
-        };
-        if !(min_f.is_finite() && max_f.is_finite()) || max_f < min_f {
-            return None;
-        }
+        let (expected_type, min_f, max_f) = discrete_bounds?;
         let width = (max_f - min_f + 1.0).max(1.0);
         let mut in_range = 0usize;
         for val in non_null_literals {
-            if val.data_type() != min_val.data_type() {
+            if val.data_type() != expected_type {
                 return None;
             }
             let (v, true) = Self::scalar_to_domain_f64(val)? else {
@@ -1263,6 +1291,7 @@ impl GraphBuilder {
                 };
             }
             let frac = match op {
+                Operator::Eq if v < min || v > max => 0.0,
                 Operator::Eq => return None,
                 Operator::Lt | Operator::LtEq => ((v - min) / span).clamp(0.0, 1.0),
                 Operator::Gt | Operator::GtEq => ((max - v) / span).clamp(0.0, 1.0),
@@ -2504,13 +2533,13 @@ mod tests {
             dec_between("profit", 0, 5_000, 25_000),
         ));
         let profit_sel = builder.estimate_filter_selectivity(&profit_or, &schema, &stats, 20);
-        let expected_profit = 25_001.0 / 2_000_001.0;
+        let expected_profit = 25_000.0 / 2_000_000.0;
         assert!(
             (profit_sel - expected_profit).abs() < 1e-6,
             "profit_sel={profit_sel}, expected={expected_profit}"
         );
 
-        // Combined with price ([100, 150] OR [50, 100] OR [150, 200] => [50.00, 200.00] => 15,001 / 30,001)
+        // Combined with price ([100, 150] OR [50, 100] OR [150, 200] => [50.00, 200.00] => 15,000 / 30,000)
         let price_or: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             Arc::new(BinaryExpr::new(
                 dec_between("price", 1, 10_000, 15_000),
@@ -2523,7 +2552,7 @@ mod tests {
         let ws_pred: Arc<dyn PhysicalExpr> =
             Arc::new(BinaryExpr::new(profit_or, Operator::And, price_or));
         let ws_sel = builder.estimate_filter_selectivity(&ws_pred, &schema, &stats, 20);
-        let expected_ws = expected_profit * (15_001.0 / 30_001.0);
+        let expected_ws = expected_profit * (15_000.0 / 30_000.0);
         assert!(
             (ws_sel - expected_ws).abs() < 1e-6,
             "ws_sel={ws_sel}, expected={expected_ws}"
@@ -2561,6 +2590,72 @@ mod tests {
         assert!(
             (partial_sel - expected_partial).abs() < 1e-9,
             "partial_sel={partial_sel}, expected={expected_partial}"
+        );
+
+        // Floating-point compound equality (`f = 1.0 AND f >= 0.0`) must NOT collapse to 0.0
+        // zero-width interval; it must use distinct_count (or fallback when absent).
+        let float_schema = Arc::new(Schema::new(vec![
+            Field::new("f", DataType::Float64, true),
+            Field::new("k", DataType::Int32, true),
+        ]));
+        let mut float_stats = datafusion::common::Statistics::new_unknown(&float_schema);
+        float_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Float64(Some(0.0)));
+        float_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Float64(Some(10.0)));
+        float_stats.column_statistics[0].distinct_count = Precision::Exact(5);
+        float_stats.column_statistics[1].distinct_count = Precision::Exact(10);
+
+        let float_compound: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::Eq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+            )),
+        ));
+        let float_sel =
+            builder.estimate_filter_selectivity(&float_compound, &float_schema, &float_stats, 20);
+        assert!(
+            (float_sel - 0.2).abs() < 1e-9,
+            "float_sel={float_sel}, expected=0.2"
+        );
+
+        // `k NOT IN (1, NULL)` must evaluate to 0.0 selectivity under SQL three-valued logic.
+        let not_in_with_null = datafusion::physical_expr::expressions::in_list(
+            Arc::new(Column::new("k", 1)),
+            vec![
+                Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+                Arc::new(Literal::new(ScalarValue::Int32(None))),
+            ],
+            &true,
+            &float_schema,
+        )?;
+        let not_in_null_sel =
+            builder.estimate_filter_selectivity(&not_in_with_null, &float_schema, &float_stats, 20);
+        assert_eq!(not_in_null_sel, 0.0);
+
+        // Duplicate non-null literals in `k NOT IN (1, 1, 2)` deduplicate to 2 out of NDV=10 => 0.8.
+        let not_in_dups = datafusion::physical_expr::expressions::in_list(
+            Arc::new(Column::new("k", 1)),
+            vec![
+                Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+                Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+                Arc::new(Literal::new(ScalarValue::Int32(Some(2)))),
+            ],
+            &true,
+            &float_schema,
+        )?;
+        let not_in_dups_sel =
+            builder.estimate_filter_selectivity(&not_in_dups, &float_schema, &float_stats, 20);
+        assert!(
+            (not_in_dups_sel - 0.8).abs() < 1e-9,
+            "not_in_dups_sel={not_in_dups_sel}"
         );
 
         Ok(())

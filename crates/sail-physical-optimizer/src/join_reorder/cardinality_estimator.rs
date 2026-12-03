@@ -56,6 +56,41 @@ impl EquivalenceSet {
     }
 }
 
+/// Disjoint-set tracker over dense equi-join column IDs so cycle handling only skips column
+/// equalities that are genuinely implied by already-enforced edges.
+struct ColumnUnionFind {
+    parent: Vec<usize>,
+}
+
+impl ColumnUnionFind {
+    fn new(size: usize) -> Self {
+        Self {
+            parent: (0..size).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let next = self.parent[x];
+            self.parent[x] = self.parent[next];
+            x = next;
+        }
+        x
+    }
+
+    /// Unions `a` and `b`, returning `true` iff they were not already equivalent.
+    fn union(&mut self, a: usize, b: usize) -> bool {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            false
+        } else {
+            self.parent[rb] = ra;
+            true
+        }
+    }
+}
+
 /// Cardinality estimator.
 pub struct CardinalityEstimator {
     graph: QueryGraph,
@@ -65,6 +100,8 @@ pub struct CardinalityEstimator {
     equivalence_sets: Vec<EquivalenceSet>,
     /// Fast lookup from stable column -> equivalence set index.
     column_to_equiv_set: HashMap<StableColumn, usize>,
+    /// Dense ID per stable column participating in equi-join predicates.
+    column_to_dense_id: HashMap<StableColumn, usize>,
     /// Mapping from (relation_id, column_index) to initial distinct_count
     initial_distinct_counts: HashMap<StableColumn, f64>,
 }
@@ -76,6 +113,7 @@ impl CardinalityEstimator {
             cardinality_cache: HashMap::new(),
             equivalence_sets: vec![],
             column_to_equiv_set: HashMap::new(),
+            column_to_dense_id: HashMap::new(),
             initial_distinct_counts: HashMap::new(),
         };
 
@@ -141,16 +179,20 @@ impl CardinalityEstimator {
             self.estimate_tdom_for_set(set);
         }
 
-        // Build a lookup map for fast edge selectivity estimation.
+        // Build lookup maps for fast edge selectivity and column-equality tracking.
         let mut column_to_equiv_set = HashMap::new();
+        let mut column_to_dense_id = HashMap::new();
         for (idx, set) in sets.iter().enumerate() {
             for col in &set.columns {
                 column_to_equiv_set.insert(col.clone(), idx);
+                let next_id = column_to_dense_id.len();
+                column_to_dense_id.entry(col.clone()).or_insert(next_id);
             }
         }
 
         self.equivalence_sets = sets;
         self.column_to_equiv_set = column_to_equiv_set;
+        self.column_to_dense_id = column_to_dense_id;
     }
 
     /// Merge two columns into equivalence sets using Union-Find like logic.
@@ -366,7 +408,7 @@ impl CardinalityEstimator {
             .iter()
             .filter_map(|id| JoinSet::new_singleton(id).ok())
             .collect();
-        let mut used_equiv_sets = BTreeSet::new();
+        let mut uf = ColumnUnionFind::new(self.column_to_dense_id.len());
         let mut denominator = 1.0;
 
         for edge in contained_edges {
@@ -379,13 +421,14 @@ impl CardinalityEstimator {
                 .count()
                 > 1;
 
-            let edge_sets = self.edge_equiv_sets(edge);
+            let active_sets = self.collect_new_edge_equiv_sets(edge, &mut uf);
             if touches_multiple_components {
-                let tdom = self.get_tdom_for_edge(edge);
-                if tdom > 1.0 {
-                    denominator *= tdom;
+                if !active_sets.is_empty() {
+                    let tdom = self.get_tdom_for_equiv_sets(edge, &active_sets);
+                    if tdom > 1.0 {
+                        denominator *= tdom;
+                    }
                 }
-                used_equiv_sets.extend(edge_sets);
 
                 let mut merged = JoinSet::new();
                 components.retain(|comp| {
@@ -398,16 +441,15 @@ impl CardinalityEstimator {
                 });
                 components.push(merged);
             } else {
-                // Cycle-closing edge: ignore equivalence sets already enforced by the spanning
-                // forest, and cap unstats'd residual cycle equalities so triangles without NDV
-                // stats cannot collapse intermediate row counts by an extra table cardinality.
-                let unseen: BTreeSet<usize> =
-                    edge_sets.difference(&used_equiv_sets).copied().collect();
-                if unseen.is_empty() {
+                // Cycle-closing edge: skip only column equalities already transitively implied by
+                // prior edges in `join_set`, and cap unstats'd residual cycle equalities so
+                // triangles without NDV stats cannot collapse intermediate row counts by an extra
+                // table cardinality.
+                if active_sets.is_empty() {
                     continue;
                 }
-                let tdom = self.get_tdom_for_equiv_sets(edge, &unseen);
-                let all_known = unseen.iter().all(|&idx| {
+                let tdom = self.get_tdom_for_equiv_sets(edge, &active_sets);
+                let all_known = active_sets.iter().all(|&idx| {
                     self.equivalence_sets
                         .get(idx)
                         .is_some_and(|set| set.has_known_stats)
@@ -420,7 +462,6 @@ impl CardinalityEstimator {
                 if effective_tdom > 1.0 {
                     denominator *= effective_tdom;
                 }
-                used_equiv_sets.extend(unseen);
             }
         }
 
@@ -436,17 +477,58 @@ impl CardinalityEstimator {
             .collect()
     }
 
-    fn edge_equiv_sets(&self, edge: &JoinEdge) -> BTreeSet<usize> {
-        let mut used_equiv_sets = BTreeSet::new();
+    fn edge_equiv_sets(&self, edge: &JoinEdge) -> Vec<usize> {
+        let mut used = BTreeSet::new();
         for (left_col, right_col) in &edge.equi_pairs {
             if let Some(idx) = self.column_to_equiv_set.get(left_col) {
-                used_equiv_sets.insert(*idx);
+                used.insert(*idx);
             }
             if let Some(idx) = self.column_to_equiv_set.get(right_col) {
-                used_equiv_sets.insert(*idx);
+                used.insert(*idx);
             }
         }
-        used_equiv_sets
+        used.into_iter().collect()
+    }
+
+    /// Record `edge`'s equi-join column pairs in `uf` and return the equivalence-set indices for
+    /// pairs that were not already transitively enforced.
+    fn collect_new_edge_equiv_sets(&self, edge: &JoinEdge, uf: &mut ColumnUnionFind) -> Vec<usize> {
+        let mut active = Vec::with_capacity(edge.equi_pairs.len());
+        for (left_col, right_col) in &edge.equi_pairs {
+            let (Some(&u), Some(&v)) = (
+                self.column_to_dense_id.get(left_col),
+                self.column_to_dense_id.get(right_col),
+            ) else {
+                continue;
+            };
+            if uf.union(u, v)
+                && let Some(&set_idx) = self
+                    .column_to_equiv_set
+                    .get(left_col)
+                    .or_else(|| self.column_to_equiv_set.get(right_col))
+            {
+                active.push(set_idx);
+            }
+        }
+        active
+    }
+
+    fn record_internal_equalities(&self, subplan: JoinSet, uf: &mut ColumnUnionFind) {
+        if subplan.cardinality() <= 1 {
+            return;
+        }
+        for edge in &self.graph.edges {
+            if !edge.equi_pairs.is_empty() && edge.join_set.is_subset(&subplan) {
+                for (left_col, right_col) in &edge.equi_pairs {
+                    if let (Some(&u), Some(&v)) = (
+                        self.column_to_dense_id.get(left_col),
+                        self.column_to_dense_id.get(right_col),
+                    ) {
+                        let _ = uf.union(u, v);
+                    }
+                }
+            }
+        }
     }
 
     fn edge_has_known_distinct_stats(&self, edge: &JoinEdge) -> bool {
@@ -459,7 +541,7 @@ impl CardinalityEstimator {
             })
     }
 
-    fn get_tdom_for_equiv_sets(&self, edge: &JoinEdge, used_equiv_sets: &BTreeSet<usize>) -> f64 {
+    fn get_tdom_for_equiv_sets(&self, edge: &JoinEdge, used_equiv_sets: &[usize]) -> f64 {
         let min_base_card = edge
             .join_set
             .iter()
@@ -514,6 +596,8 @@ impl CardinalityEstimator {
     /// Estimate join cardinality for a specific split (used by PlanEnumerator).
     pub fn estimate_join_cardinality(
         &self,
+        left_set: JoinSet,
+        right_set: JoinSet,
         left_card: f64,
         right_card: f64,
         connecting_edge_indices: &[usize],
@@ -550,9 +634,9 @@ impl CardinalityEstimator {
             // Multiple equi-edges connecting two connected subplans simultaneously means this join
             // closes one or more cycles (since `GraphBuilder` already merges conjuncts between the
             // same endpoint pair into a single edge). Apply full `1 / TDom` to the primary spanning
-            // edge, deduplicate shared equivalence sets (transitive equalities), and cap extra
-            // cycle-closing edges that lack distinct-count stats so cyclic triangles do not divide
-            // intermediate cardinality by an extra full table size.
+            // edge, skip only column equalities already transitively enforced within `left_set` or
+            // `right_set`, and cap extra cycle-closing edges that lack distinct-count stats so
+            // cyclic triangles do not divide intermediate cardinality by an extra full table size.
             equi_indices.sort_by(|&a, &b| {
                 let edge_a = &self.graph.edges[a];
                 let edge_b = &self.graph.edges[b];
@@ -565,26 +649,27 @@ impl CardinalityEstimator {
                     .then_with(|| a.cmp(&b))
             });
 
-            let mut seen_equiv_sets = BTreeSet::new();
-            for (pos, index) in equi_indices.into_iter().enumerate() {
+            let mut uf = ColumnUnionFind::new(self.column_to_dense_id.len());
+            self.record_internal_equalities(left_set, &mut uf);
+            self.record_internal_equalities(right_set, &mut uf);
+
+            let mut applied_primary = false;
+            for index in equi_indices {
                 let edge = &self.graph.edges[index];
-                let edge_sets = self.edge_equiv_sets(edge);
-                if pos == 0 {
-                    let tdom = self.get_tdom_for_edge(edge);
+                let active_sets = self.collect_new_edge_equiv_sets(edge, &mut uf);
+                if active_sets.is_empty() {
+                    continue;
+                }
+                let tdom = self.get_tdom_for_equiv_sets(edge, &active_sets);
+                if !applied_primary {
                     if tdom > 1.0 {
                         selectivity *= 1.0 / tdom;
                     } else {
                         selectivity *= HEURISTIC_FILTER_SELECTIVITY;
                     }
-                    seen_equiv_sets.extend(edge_sets);
+                    applied_primary = true;
                 } else {
-                    let unseen: BTreeSet<usize> =
-                        edge_sets.difference(&seen_equiv_sets).copied().collect();
-                    if unseen.is_empty() {
-                        continue;
-                    }
-                    let tdom = self.get_tdom_for_equiv_sets(edge, &unseen);
-                    let all_known = unseen.iter().all(|&idx| {
+                    let all_known = active_sets.iter().all(|&idx| {
                         self.equivalence_sets
                             .get(idx)
                             .is_some_and(|set| set.has_known_stats)
@@ -600,7 +685,6 @@ impl CardinalityEstimator {
                         base_sel.max(HEURISTIC_FILTER_SELECTIVITY)
                     };
                     selectivity *= cycle_sel;
-                    seen_equiv_sets.extend(unseen);
                 }
             }
         }
@@ -707,7 +791,13 @@ mod tests {
         ))?;
 
         let estimator = CardinalityEstimator::new(graph);
-        let out = estimator.estimate_join_cardinality(1_000_000.0, 1_000_000.0, &[0]);
+        let out = estimator.estimate_join_cardinality(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            1_000_000.0,
+            1_000_000.0,
+            &[0],
+        );
 
         // For theta joins, we should not estimate an unrealistically tiny output.
         // A safe lower bound is that it's at least 1% of the cross product.
@@ -1040,7 +1130,13 @@ mod tests {
         assert!((estimator.get_tdom_for_edge(edges[0]) - 2_000_000.0).abs() < 1e-9);
 
         // This preserves the dimension-side filtering benefit in join output estimation.
-        let join_card = estimator.estimate_join_cardinality(400_000.0, 60_000_000.0, &[0]);
+        let join_card = estimator.estimate_join_cardinality(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            400_000.0,
+            60_000_000.0,
+            &[0],
+        );
         assert!((join_card - 12_000_000.0).abs() < 1e-6);
 
         Ok(())
@@ -1470,12 +1566,36 @@ mod tests {
         let set_card = estimator.estimate_cardinality(all)?;
 
         // Order A: (wr ⋈ cd1) ⋈ cd2
-        let wr_cd1 = estimator.estimate_join_cardinality(216_000_000.0, 384_160.0, &[0]);
-        let via_wr_cd1 = estimator.estimate_join_cardinality(wr_cd1, 1_920_800.0, &[1, 2]);
+        let wr_cd1 = estimator.estimate_join_cardinality(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            216_000_000.0,
+            384_160.0,
+            &[0],
+        );
+        let via_wr_cd1 = estimator.estimate_join_cardinality(
+            JoinSet::from_iter([0, 1])?,
+            JoinSet::new_singleton(2)?,
+            wr_cd1,
+            1_920_800.0,
+            &[1, 2],
+        );
 
         // Order B: (cd1 ⋈ cd2) ⋈ wr
-        let cd1_cd2 = estimator.estimate_join_cardinality(384_160.0, 1_920_800.0, &[2]);
-        let via_cd1_cd2 = estimator.estimate_join_cardinality(cd1_cd2, 216_000_000.0, &[0, 1]);
+        let cd1_cd2 = estimator.estimate_join_cardinality(
+            JoinSet::new_singleton(1)?,
+            JoinSet::new_singleton(2)?,
+            384_160.0,
+            1_920_800.0,
+            &[2],
+        );
+        let via_cd1_cd2 = estimator.estimate_join_cardinality(
+            JoinSet::from_iter([1, 2])?,
+            JoinSet::new_singleton(0)?,
+            cd1_cd2,
+            216_000_000.0,
+            &[0, 1],
+        );
 
         // Must NOT collapse to 22.5 rows; should be 4,320,000 across all paths.
         assert!((set_card - 4_320_000.0).abs() < 1e-3, "set_card={set_card}");
@@ -1534,15 +1654,109 @@ mod tests {
         }
 
         let mut estimator = CardinalityEstimator::new(graph);
-        let r01 = estimator.estimate_join_cardinality(1_000.0, 1_000.0, &[0]);
+        let r01 = estimator.estimate_join_cardinality(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            1_000.0,
+            1_000.0,
+            &[0],
+        );
         assert!((r01 - 10_000.0).abs() < 1e-6);
 
         // Joining {0, 1} with {2} via both (1=2) and (0=2) should divide by 100 once (-> 100,000),
         // not twice (-> 1,000).
-        let r012 = estimator.estimate_join_cardinality(r01, 1_000.0, &[1, 2]);
+        let r012 = estimator.estimate_join_cardinality(
+            JoinSet::from_iter([0, 1])?,
+            JoinSet::new_singleton(2)?,
+            r01,
+            1_000.0,
+            &[1, 2],
+        );
         let set_012 = estimator.estimate_cardinality(JoinSet::from_iter([0, 1, 2])?)?;
         assert!((r012 - 100_000.0).abs() < 1e-6, "r012={r012}");
         assert!((set_012 - 100_000.0).abs() < 1e-6, "set_012={set_012}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_non_enforced_child_equalities_in_same_equiv_set_are_not_skipped() -> Result<()> {
+        // A.id = B.id (edge 0), A.k = C.k (edge 1), B.k = C.k (edge 2).
+        // Even though {A.k, B.k, C.k} share one global EquivalenceSet, joining {A, B} (which only
+        // enforced A.id = B.id) with {C} must still enforce BOTH A.k = C.k and B.k = C.k.
+        let mut graph = QueryGraph::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("k", DataType::Int32, false),
+        ]));
+        for id in 0..3 {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.column_statistics[0].distinct_count = Precision::Exact(10);
+            stats.column_statistics[1].distinct_count = Precision::Exact(10);
+            graph.add_relation(RelationNode::new(
+                Arc::new(EmptyExec::new(schema.clone())),
+                id,
+                100.0,
+                100.0,
+                stats,
+            ));
+        }
+        let dummy_eq = || -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("c", 0)),
+                Operator::Eq,
+                Arc::new(Column::new("c", 0)),
+            ))
+        };
+        let sc = |rel: usize, col: usize| StableColumn {
+            relation_id: rel,
+            column_index: col,
+            name: format!("R{rel}.C{col}"),
+        };
+        // Edge 0: A.id = B.id
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            dummy_eq(),
+            JoinType::Inner,
+            vec![(sc(0, 0), sc(1, 0))],
+        ))?;
+        // Edge 1: A.k = C.k
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(2)?,
+            dummy_eq(),
+            JoinType::Inner,
+            vec![(sc(0, 1), sc(2, 1))],
+        ))?;
+        // Edge 2: B.k = C.k
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(1)?,
+            JoinSet::new_singleton(2)?,
+            dummy_eq(),
+            JoinType::Inner,
+            vec![(sc(1, 1), sc(2, 1))],
+        ))?;
+
+        let mut estimator = CardinalityEstimator::new(graph);
+        let ab = estimator.estimate_join_cardinality(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            100.0,
+            100.0,
+            &[0],
+        );
+        assert!((ab - 1_000.0).abs() < 1e-6, "ab={ab}");
+
+        let abc = estimator.estimate_join_cardinality(
+            JoinSet::from_iter([0, 1])?,
+            JoinSet::new_singleton(2)?,
+            ab,
+            100.0,
+            &[1, 2],
+        );
+        let set_abc = estimator.estimate_cardinality(JoinSet::from_iter([0, 1, 2])?)?;
+        assert!((abc - 1_000.0).abs() < 1e-6, "abc={abc}");
+        assert!((set_abc - 1_000.0).abs() < 1e-6, "set_abc={set_abc}");
         Ok(())
     }
 }

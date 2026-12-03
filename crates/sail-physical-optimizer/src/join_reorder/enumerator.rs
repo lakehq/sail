@@ -580,6 +580,8 @@ impl PlanEnumerator {
 
         // Estimate join cardinality and cost
         let new_cardinality = self.cardinality_estimator.estimate_join_cardinality(
+            left,
+            right,
             left_plan.cardinality,
             right_plan.cardinality,
             edge_indices,
@@ -729,6 +731,8 @@ impl PlanEnumerator {
                 }
 
                 let new_cardinality = self.cardinality_estimator.estimate_join_cardinality(
+                    current_set,
+                    next_set,
                     current_plan.cardinality,
                     next_plan.cardinality,
                     &edge_indices,
