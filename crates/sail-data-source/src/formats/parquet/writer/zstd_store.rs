@@ -1,0 +1,2040 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Thread-local Zstandard page compression for [`super::encoder::ColumnEncoder`].
+//!
+//! `parquet-rs` allocates an independent C-heap `ZSTD_CCtx` inside every open
+//! `ArrowColumnWriter` using `Compression::ZSTD(_)`. Across wide or multi-file
+//! writes, thousands of simultaneously open leaf writers retain gigabytes of
+//! duplicate compressor workspaces (`~0.73 MiB` per leaf at default level 3 and
+//! `18–642 MiB` per leaf at levels `19..=22`).
+//!
+//! [`ZstdPageStoreFactory`] strips `Compression::ZSTD(level)` leaves to
+//! `Compression::UNCOMPRESSED` on the `ArrowWriterOptions` copy of
+//! `WriterProperties`, compresses finished pages in [`ZstdPageStore::put`]
+//! through one `thread_local!` `zstd::zstd_safe::CCtx<'static>` per worker
+//! thread (evicting contexts above `2 MiB` immediately after each call), and
+//! splices finalized chunks into [`SerializedRowGroupWriter::append_column`].
+//! Note that C `libzstd` produces bit-identical frames across `CCtx` reuse at
+//! levels `<= 4` (including default level `3`) and `13..=22`, while levels
+//! `5..=12` advance `ms->hashSalt` across frames on a reused `CCtx` (producing
+//! equally valid lossless RFC-8878 frames and identical Parquet metadata).
+// TODO(apache/arrow-rs#12250): Remove ZstdPageStore once upstream parquet-rs shares ZSTD_CCtx per thread.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::parquet::arrow::ArrowSchemaConverter;
+use datafusion::parquet::arrow::arrow_writer::{
+    ArrowColumnChunk, ArrowColumnWriter, ArrowLeafColumn, ArrowRowGroupWriterFactory,
+    ArrowWriterOptions, InMemoryPageStore, PageKey, PageStore, PageStoreArgs, PageStoreFactory,
+};
+use datafusion::parquet::basic::{Compression, ZstdLevel};
+use datafusion::parquet::column::writer::ColumnCloseResult;
+use datafusion::parquet::errors::{ParquetError, Result};
+use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::parquet::file::reader::{ChunkReader, Length};
+use datafusion::parquet::file::writer::SerializedRowGroupWriter;
+use zstd::zstd_safe::{self, CCtx, CParameter, ResetDirective};
+
+/// Upper bound on the C-heap size of a cached thread-local `ZSTD_CCtx` or
+/// scratch output buffer. Contexts for ultra levels (`19..=22`) or multi-MiB
+/// pages exceed this bound and are freed immediately after compressing a page.
+const MAX_CACHED_ZSTD_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum nesting depth permitted when skipping unknown or statistics Thrift
+/// structs inside a `PageHeader`, matching `parquet-rs`'s `DEFAULT_SKIP_DEPTH`.
+const MAX_THRIFT_SKIP_DEPTH: u8 = 64;
+
+#[derive(Default)]
+struct CachedZstd {
+    cctx: Option<CCtx<'static>>,
+    scratch: Vec<u8>,
+}
+
+thread_local! {
+    static ZSTD_TLS: RefCell<CachedZstd> = RefCell::new(CachedZstd::default());
+}
+
+fn zstd_err(code: zstd_safe::ErrorCode) -> ParquetError {
+    ParquetError::General(format!("zstd error: {}", zstd_safe::get_error_name(code)))
+}
+
+fn compress_with_tls<R>(
+    src: &[u8],
+    level: i32,
+    consume: impl FnOnce(&[u8]) -> Result<R>,
+) -> Result<R> {
+    let run = |cached: &mut CachedZstd| -> Result<R> {
+        let cctx = match &mut cached.cctx {
+            Some(cctx) => cctx,
+            slot @ None => {
+                let created = CCtx::try_create().ok_or_else(|| {
+                    ParquetError::General("failed to allocate ZSTD_CCtx".to_string())
+                })?;
+                slot.insert(created)
+            }
+        };
+        cctx.set_parameter(CParameter::CompressionLevel(level))
+            .map_err(zstd_err)?;
+        cached.scratch.clear();
+        let bound = zstd_safe::compress_bound(src.len());
+        cached
+            .scratch
+            .try_reserve(bound)
+            .map_err(|e| ParquetError::General(format!("failed to reserve Zstd buffer: {e}")))?;
+        let compress_res = cctx.compress2(&mut cached.scratch, src);
+        if compress_res.is_err() {
+            let _ = cctx.reset(ResetDirective::SessionOnly);
+        }
+        let written = compress_res.map_err(zstd_err)?;
+        let compressed = cached.scratch.get(..written).ok_or_else(|| {
+            ParquetError::General("Zstd output length exceeded scratch buffer".to_string())
+        })?;
+        let out = consume(compressed);
+        if cctx.sizeof() > MAX_CACHED_ZSTD_BYTES {
+            cached.cctx = None;
+        }
+        if cached.scratch.capacity() > MAX_CACHED_ZSTD_BYTES {
+            cached.scratch = Vec::new();
+        }
+        out
+    };
+    ZSTD_TLS.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut cached) => run(&mut cached),
+        Err(_) => run(&mut CachedZstd::default()),
+    })
+}
+
+#[cfg(test)]
+fn reset_thread_local_zstd_cctx() {
+    ZSTD_TLS.with(|cell| {
+        if let Ok(mut cached) = cell.try_borrow_mut() {
+            *cached = CachedZstd::default();
+        }
+    });
+}
+
+#[cfg(test)]
+fn cached_zstd_context_bytes() -> usize {
+    ZSTD_TLS.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|cached| cached.cctx.as_ref().map(CCtx::sizeof))
+            .unwrap_or(0)
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ZstdLeafSpec {
+    level: ZstdLevel,
+    v2_ratio_threshold: f64,
+}
+
+/// Strips `Compression::ZSTD(_)` leaves on `props` to `Compression::UNCOMPRESSED`
+/// and builds the [`ArrowWriterOptions`] and [`ZstdPageStoreFactory`] used by
+/// [`super::encoder::ColumnEncoder`]. Returns `None` for the factory when no leaf
+/// column uses Zstandard.
+pub(super) fn configure_zstd_page_store(
+    schema: &SchemaRef,
+    props: WriterProperties,
+    skip_arrow_metadata: bool,
+) -> (ArrowWriterOptions, Option<Arc<ZstdPageStoreFactory>>) {
+    let base_options = |props: WriterProperties| {
+        ArrowWriterOptions::new()
+            .with_properties(props)
+            .with_skip_arrow_metadata(skip_arrow_metadata)
+    };
+    let Ok(parquet_schema) = ArrowSchemaConverter::new()
+        .with_coerce_types(props.coerce_types())
+        .convert(schema)
+    else {
+        return (base_options(props), None);
+    };
+    let mut specs = Vec::with_capacity(parquet_schema.num_columns());
+    let mut has_zstd = false;
+    for col in parquet_schema.columns() {
+        if let Compression::ZSTD(level) = props.compression(col.path()) {
+            has_zstd = true;
+            specs.push(Some(ZstdLeafSpec {
+                level,
+                v2_ratio_threshold: props
+                    .column_data_page_v2_compression_ratio_threshold(col.path()),
+            }));
+        } else {
+            specs.push(None);
+        }
+    }
+    if !has_zstd {
+        return (
+            base_options(props).with_parquet_schema(parquet_schema),
+            None,
+        );
+    }
+    let mut builder = props.into_builder();
+    for (col, spec) in parquet_schema.columns().iter().zip(&specs) {
+        if spec.is_some() {
+            builder = builder.set_column_compression(col.path().clone(), Compression::UNCOMPRESSED);
+        }
+    }
+    let factory = Arc::new(ZstdPageStoreFactory {
+        specs,
+        created: Mutex::new(Vec::new()),
+    });
+    let store_factory = Arc::clone(&factory) as Arc<dyn PageStoreFactory>;
+    let options = base_options(builder.build())
+        .with_parquet_schema(parquet_schema)
+        .with_page_store_factory(store_factory);
+    (options, Some(factory))
+}
+
+#[derive(Debug)]
+pub(super) struct ZstdPageStoreFactory {
+    specs: Vec<Option<ZstdLeafSpec>>,
+    created: Mutex<Vec<Option<ZstdChunkHandle>>>,
+}
+
+impl ZstdPageStoreFactory {
+    fn prepare_row_group(&self) -> Result<()> {
+        let mut created = self.created.lock().map_err(|_| {
+            ParquetError::General("Zstd page store factory lock poisoned".to_string())
+        })?;
+        created.clear();
+        created.reserve(self.specs.len());
+        Ok(())
+    }
+
+    fn take_row_group_handles(
+        &self,
+        expected_leaves: usize,
+    ) -> Result<Vec<Option<ZstdChunkHandle>>> {
+        let mut created = self.created.lock().map_err(|_| {
+            ParquetError::General("Zstd page store factory lock poisoned".to_string())
+        })?;
+        let handles = std::mem::take(&mut *created);
+        if handles.len() != expected_leaves {
+            return Err(ParquetError::General(format!(
+                "Zstd page store handle count mismatch: expected {expected_leaves}, got {}",
+                handles.len()
+            )));
+        }
+        Ok(handles)
+    }
+}
+
+impl PageStoreFactory for ZstdPageStoreFactory {
+    fn create(&self, args: &PageStoreArgs<'_>) -> Result<Box<dyn PageStore>> {
+        let index = args.column_index();
+        let spec = self.specs.get(index).copied().ok_or_else(|| {
+            ParquetError::General(format!("Zstd leaf index {index} out of bounds"))
+        })?;
+        let mut created = self.created.lock().map_err(|_| {
+            ParquetError::General("Zstd page store factory lock poisoned".to_string())
+        })?;
+        if created.len() != index {
+            return Err(ParquetError::General(format!(
+                "Zstd leaf creation order mismatch: expected {}, got {index}",
+                created.len()
+            )));
+        }
+        match spec {
+            Some(spec) => {
+                let deposit = Arc::new(Mutex::new(None));
+                created.push(Some(ZstdChunkHandle(Arc::clone(&deposit))));
+                Ok(Box::new(ZstdPageStore {
+                    state: Some(ZstdChunkState::new(spec)),
+                    deposit,
+                }))
+            }
+            None => {
+                created.push(None);
+                Ok(Box::new(InMemoryPageStore::default()))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ZstdChunkHandle(Arc<Mutex<Option<ZstdChunkState>>>);
+
+impl ZstdChunkHandle {
+    fn finalize(self, mut chunk: ArrowColumnChunk) -> Result<ZstdColumnChunk> {
+        let src = chunk.close_mut();
+        let close = ColumnCloseResult {
+            bytes_written: src.bytes_written,
+            rows_written: src.rows_written,
+            metadata: src.metadata.clone(),
+            bloom_filter: src.bloom_filter.take(),
+            column_index: src.column_index.take(),
+            offset_index: src.offset_index.take(),
+        };
+        // Dropping `chunk` drops `ZstdPageStore`, depositing its `ZstdChunkState`
+        // and releasing the second `Arc` reference so `Arc::try_unwrap` succeeds.
+        drop(chunk);
+        let mutex = Arc::try_unwrap(self.0).map_err(|_| {
+            ParquetError::General("Zstd page store deposit is still shared".to_string())
+        })?;
+        let state = mutex
+            .into_inner()
+            .map_err(|_| {
+                ParquetError::General("Zstd page store deposit lock poisoned".to_string())
+            })?
+            .ok_or_else(|| {
+                ParquetError::General("Zstd page store did not deposit chunk state".to_string())
+            })?;
+        state.finalize(close)
+    }
+}
+
+/// Pairs an [`ArrowColumnWriter`] with its optional [`ZstdChunkHandle`].
+pub(super) struct LeafWriter {
+    writer: ArrowColumnWriter,
+    zstd: Option<ZstdChunkHandle>,
+}
+
+impl LeafWriter {
+    pub(super) fn create_row_group(
+        row_group_factory: &ArrowRowGroupWriterFactory,
+        row_group_index: usize,
+        zstd_factory: Option<&ZstdPageStoreFactory>,
+    ) -> Result<Vec<Self>> {
+        if let Some(factory) = zstd_factory {
+            factory.prepare_row_group()?;
+        }
+        let writers = row_group_factory.create_column_writers(row_group_index)?;
+        match zstd_factory {
+            Some(factory) => {
+                let handles = factory.take_row_group_handles(writers.len())?;
+                Ok(writers
+                    .into_iter()
+                    .zip(handles)
+                    .map(|(writer, zstd)| Self { writer, zstd })
+                    .collect())
+            }
+            None => Ok(writers
+                .into_iter()
+                .map(|writer| Self { writer, zstd: None })
+                .collect()),
+        }
+    }
+
+    pub(super) fn write(&mut self, leaf: &ArrowLeafColumn) -> Result<()> {
+        self.writer.write(leaf)
+    }
+
+    pub(super) fn memory_size(&self) -> usize {
+        self.writer.memory_size()
+    }
+
+    pub(super) fn close(self) -> Result<EncodedColumnChunk> {
+        let chunk = self.writer.close()?;
+        match self.zstd {
+            None => Ok(EncodedColumnChunk::Arrow(chunk)),
+            Some(handle) => handle.finalize(chunk).map(EncodedColumnChunk::Zstd),
+        }
+    }
+}
+
+/// Completed column chunk ready to be spliced into a [`SerializedRowGroupWriter`].
+pub(super) enum EncodedColumnChunk {
+    Arrow(ArrowColumnChunk),
+    Zstd(ZstdColumnChunk),
+}
+
+impl EncodedColumnChunk {
+    pub(super) fn bytes_written(&self) -> usize {
+        match self {
+            Self::Arrow(chunk) => chunk.close().bytes_written as usize,
+            Self::Zstd(chunk) => chunk.close.bytes_written as usize,
+        }
+    }
+
+    pub(super) fn append_to_row_group<W: Write + Send>(
+        self,
+        writer: &mut SerializedRowGroupWriter<'_, W>,
+    ) -> Result<()> {
+        match self {
+            Self::Arrow(chunk) => chunk.append_to_row_group(writer),
+            Self::Zstd(chunk) => writer.append_column(&chunk.reader, chunk.close),
+        }
+    }
+}
+
+pub(super) struct ZstdColumnChunk {
+    reader: DrainChunkReader,
+    close: ColumnCloseResult,
+}
+
+struct DrainChunkReader {
+    blobs: Mutex<VecDeque<Bytes>>,
+    total_len: u64,
+}
+
+struct DrainReader {
+    blobs: VecDeque<Bytes>,
+    current: Bytes,
+}
+
+impl Read for DrainReader {
+    fn read(&mut self, mut out: &mut [u8]) -> std::io::Result<usize> {
+        let mut written = 0;
+        while !out.is_empty() {
+            while self.current.is_empty() {
+                let Some(next) = self.blobs.pop_front() else {
+                    return Ok(written);
+                };
+                self.current = next;
+            }
+            let count = out.len().min(self.current.len());
+            out[..count].copy_from_slice(&self.current[..count]);
+            out = &mut out[count..];
+            if count == self.current.len() {
+                self.current = Bytes::new();
+            } else {
+                self.current = self.current.slice(count..);
+            }
+            written += count;
+        }
+        Ok(written)
+    }
+}
+
+impl Length for DrainChunkReader {
+    fn len(&self) -> u64 {
+        self.total_len
+    }
+}
+
+impl ChunkReader for DrainChunkReader {
+    type T = DrainReader;
+
+    fn get_read(&self, start: u64) -> Result<Self::T> {
+        if start > self.total_len {
+            return Err(ParquetError::EOF(format!(
+                "Start offset {start} exceeds Zstd column chunk length {}",
+                self.total_len
+            )));
+        }
+        let mut guard = self
+            .blobs
+            .lock()
+            .map_err(|_| ParquetError::General("Zstd chunk reader lock poisoned".to_string()))?;
+        let mut blobs = std::mem::take(&mut *guard);
+        let mut skip = start;
+        let mut current = Bytes::new();
+        while skip > 0 {
+            let Some(blob) = blobs.pop_front() else {
+                return Err(ParquetError::EOF(
+                    "Unexpected EOF while positioning Zstd chunk reader".to_string(),
+                ));
+            };
+            if (blob.len() as u64) <= skip {
+                skip -= blob.len() as u64;
+            } else {
+                let offset = usize::try_from(skip).map_err(|_| {
+                    ParquetError::General("Zstd chunk reader skip overflow".to_string())
+                })?;
+                current = blob.slice(offset..);
+                skip = 0;
+            }
+        }
+        Ok(DrainReader { blobs, current })
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> Result<Bytes> {
+        let mut reader = self.get_read(start)?.take(length as u64);
+        let mut buf = Vec::with_capacity(length);
+        let read = reader.read_to_end(&mut buf)?;
+        if read != length {
+            return Err(ParquetError::EOF(format!(
+                "Expected to read {length} bytes from Zstd chunk reader, read {read}"
+            )));
+        }
+        Ok(Bytes::from(buf))
+    }
+}
+
+struct ZstdPageStore {
+    state: Option<ZstdChunkState>,
+    deposit: Arc<Mutex<Option<ZstdChunkState>>>,
+}
+
+impl Drop for ZstdPageStore {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.deposit.lock() {
+            *slot = self.state.take();
+        }
+    }
+}
+
+impl PageStore for ZstdPageStore {
+    fn put(&mut self, value: Bytes) -> Result<PageKey> {
+        let state = self.state.as_mut().ok_or_else(|| {
+            ParquetError::General("ZstdPageStore state already taken".to_string())
+        })?;
+        state.put(value)
+    }
+
+    fn take(&mut self, _key: PageKey) -> Result<Bytes> {
+        Err(ParquetError::General(
+            "ZstdPageStore chunks must be spliced via SerializedRowGroupWriter::append_column"
+                .to_string(),
+        ))
+    }
+
+    fn memory_size(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| s.resident_bytes)
+    }
+}
+
+#[derive(Debug)]
+struct ZstdChunkState {
+    spec: ZstdLeafSpec,
+    next_key: u64,
+    pending_header: Option<(Bytes, ParsedPageHeader)>,
+    dict_blobs: Vec<Bytes>,
+    dict_compressed_bytes: u64,
+    data_blobs: Vec<Bytes>,
+    data_page_compressed_sizes: Vec<usize>,
+    total_compressed_bytes: u64,
+    total_uncompressed_bytes: u64,
+    resident_bytes: usize,
+}
+
+impl ZstdChunkState {
+    fn new(spec: ZstdLeafSpec) -> Self {
+        Self {
+            spec,
+            next_key: 0,
+            pending_header: None,
+            dict_blobs: Vec::new(),
+            dict_compressed_bytes: 0,
+            data_blobs: Vec::new(),
+            data_page_compressed_sizes: Vec::new(),
+            total_compressed_bytes: 0,
+            total_uncompressed_bytes: 0,
+            resident_bytes: 0,
+        }
+    }
+
+    fn mint_key(&mut self) -> PageKey {
+        let key = PageKey::new(self.next_key);
+        self.next_key += 1;
+        key
+    }
+
+    fn put(&mut self, value: Bytes) -> Result<PageKey> {
+        if let Some((header_bytes, parsed)) = self.pending_header.take() {
+            self.resident_bytes = self.resident_bytes.saturating_sub(header_bytes.len());
+            if value.len() != parsed.uncompressed_size {
+                return Err(ParquetError::General(format!(
+                    "PageHeader uncompressed_page_size ({}) does not match data blob length ({})",
+                    parsed.uncompressed_size,
+                    value.len()
+                )));
+            }
+            self.compress_and_store(header_bytes, parsed, value)?;
+            return Ok(self.mint_key());
+        }
+
+        let parsed = parse_uncompressed_page_header(&value)?;
+        if parsed.header_end == value.len() {
+            self.resident_bytes += value.len();
+            self.pending_header = Some((value, parsed));
+            Ok(self.mint_key())
+        } else if parsed
+            .header_end
+            .checked_add(parsed.uncompressed_size)
+            .is_some_and(|total| total == value.len())
+        {
+            let header_bytes = value.slice(..parsed.header_end);
+            let data_bytes = value.slice(parsed.header_end..);
+            self.compress_and_store(header_bytes, parsed, data_bytes)?;
+            Ok(self.mint_key())
+        } else {
+            Err(ParquetError::General(format!(
+                "Unexpected PageStore blob length {} (header_end={}, uncompressed_page_size={})",
+                value.len(),
+                parsed.header_end,
+                parsed.uncompressed_size
+            )))
+        }
+    }
+
+    fn compress_and_store(
+        &mut self,
+        header: Bytes,
+        parsed: ParsedPageHeader,
+        data: Bytes,
+    ) -> Result<()> {
+        let level = self.spec.level.compression_level();
+        let (new_header, new_data) = match parsed.kind {
+            ParsedPageKind::DataPageV1 | ParsedPageKind::DictionaryPage => {
+                let new_data = compress_with_tls(&data, level, |compressed| {
+                    Ok(Bytes::copy_from_slice(compressed))
+                })?;
+                let new_header = rewrite_page_header(&header, &parsed, new_data.len(), None)?;
+                (new_header, new_data)
+            }
+            ParsedPageKind::DataPageV2 {
+                levels_byte_len,
+                is_compressed_offset,
+            } => {
+                let values = data.get(levels_byte_len..).ok_or_else(|| {
+                    ParquetError::General("DataPageV2 levels exceed page payload".to_string())
+                })?;
+                let threshold = self.spec.v2_ratio_threshold;
+                let uncompressed_size = parsed.uncompressed_size;
+                let maybe_compressed = compress_with_tls(values, level, |compressed| {
+                    // Match `parquet-60.2.0/src/column/writer/mod.rs:1610` exactly:
+                    // compare `compressed_values_size` against whole-page `uncompressed_size`.
+                    if (compressed.len() as f64) >= (uncompressed_size as f64) * threshold {
+                        Ok(None)
+                    } else {
+                        let total_len =
+                            levels_byte_len
+                                .checked_add(compressed.len())
+                                .ok_or_else(|| {
+                                    ParquetError::General(
+                                        "DataPageV2 compressed size overflow".to_string(),
+                                    )
+                                })?;
+                        let mut buf = Vec::with_capacity(total_len);
+                        buf.extend_from_slice(&data[..levels_byte_len]);
+                        buf.extend_from_slice(compressed);
+                        Ok(Some(Bytes::from(buf)))
+                    }
+                })?;
+                match maybe_compressed {
+                    None => (header, data),
+                    Some(new_data) => {
+                        let new_header = rewrite_page_header(
+                            &header,
+                            &parsed,
+                            new_data.len(),
+                            Some(is_compressed_offset),
+                        )?;
+                        (new_header, new_data)
+                    }
+                }
+            }
+        };
+
+        let page_compressed = new_header
+            .len()
+            .checked_add(new_data.len())
+            .ok_or_else(|| {
+                ParquetError::General("Page total compressed size overflow".to_string())
+            })?;
+        let page_uncompressed = parsed
+            .uncompressed_size
+            .checked_add(new_header.len())
+            .ok_or_else(|| {
+                ParquetError::General("Page total uncompressed size overflow".to_string())
+            })?;
+
+        self.resident_bytes = self.resident_bytes.saturating_add(page_compressed);
+        self.total_compressed_bytes = self
+            .total_compressed_bytes
+            .checked_add(page_compressed as u64)
+            .ok_or_else(|| ParquetError::General("Chunk compressed size overflow".to_string()))?;
+        self.total_uncompressed_bytes = self
+            .total_uncompressed_bytes
+            .checked_add(page_uncompressed as u64)
+            .ok_or_else(|| ParquetError::General("Chunk uncompressed size overflow".to_string()))?;
+
+        let target = if matches!(parsed.kind, ParsedPageKind::DictionaryPage) {
+            if !self.dict_blobs.is_empty() {
+                return Err(ParquetError::General(
+                    "Multiple dictionary pages in a single column chunk".to_string(),
+                ));
+            }
+            self.dict_compressed_bytes = page_compressed as u64;
+            &mut self.dict_blobs
+        } else {
+            self.data_page_compressed_sizes.push(page_compressed);
+            &mut self.data_blobs
+        };
+        if !new_header.is_empty() {
+            target.push(new_header);
+        }
+        if !new_data.is_empty() {
+            target.push(new_data);
+        }
+        Ok(())
+    }
+
+    fn finalize(self, mut close: ColumnCloseResult) -> Result<ZstdColumnChunk> {
+        if self.pending_header.is_some() {
+            return Err(ParquetError::General(
+                "Dangling PageHeader without payload in ZstdPageStore".to_string(),
+            ));
+        }
+        let dict_bytes = i64::try_from(self.dict_compressed_bytes)
+            .map_err(|_| ParquetError::General("Dictionary page offset overflow".to_string()))?;
+        let total_compressed = i64::try_from(self.total_compressed_bytes)
+            .map_err(|_| ParquetError::General("Total compressed size overflow".to_string()))?;
+        let total_uncompressed = i64::try_from(self.total_uncompressed_bytes)
+            .map_err(|_| ParquetError::General("Total uncompressed size overflow".to_string()))?;
+
+        close.bytes_written = self.total_compressed_bytes;
+        close.metadata = close
+            .metadata
+            .into_builder()
+            .set_compression(Compression::ZSTD(self.spec.level))
+            .set_total_compressed_size(total_compressed)
+            .set_total_uncompressed_size(total_uncompressed)
+            .set_dictionary_page_offset((dict_bytes > 0).then_some(0))
+            .set_data_page_offset(dict_bytes)
+            .build()?;
+
+        if let Some(offset_index) = close.offset_index.as_mut() {
+            if offset_index.page_locations.len() != self.data_page_compressed_sizes.len() {
+                return Err(ParquetError::General(format!(
+                    "OffsetIndex page count ({}) does not match ZstdPageStore data page count ({})",
+                    offset_index.page_locations.len(),
+                    self.data_page_compressed_sizes.len()
+                )));
+            }
+            let mut offset = dict_bytes;
+            for (location, &page_size) in offset_index
+                .page_locations
+                .iter_mut()
+                .zip(&self.data_page_compressed_sizes)
+            {
+                let page_size_i32 = i32::try_from(page_size).map_err(|_| {
+                    ParquetError::General(format!("OffsetIndex page size overflow: {page_size}"))
+                })?;
+                location.offset = offset;
+                location.compressed_page_size = page_size_i32;
+                offset = offset
+                    .checked_add(i64::from(page_size_i32))
+                    .ok_or_else(|| {
+                        ParquetError::General("OffsetIndex offset overflow".to_string())
+                    })?;
+            }
+        }
+
+        let mut blobs = VecDeque::with_capacity(self.dict_blobs.len() + self.data_blobs.len());
+        blobs.extend(self.dict_blobs);
+        blobs.extend(self.data_blobs);
+
+        Ok(ZstdColumnChunk {
+            reader: DrainChunkReader {
+                blobs: Mutex::new(blobs),
+                total_len: self.total_compressed_bytes,
+            },
+            close,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedPageKind {
+    DataPageV1,
+    DictionaryPage,
+    DataPageV2 {
+        levels_byte_len: usize,
+        is_compressed_offset: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedPageHeader {
+    kind: ParsedPageKind,
+    uncompressed_size: usize,
+    compressed_val_start: usize,
+    compressed_val_end: usize,
+    header_end: usize,
+}
+
+fn rewrite_page_header(
+    header: &[u8],
+    parsed: &ParsedPageHeader,
+    compressed_len: usize,
+    v2_flip_compressed_offset: Option<usize>,
+) -> Result<Bytes> {
+    let compressed_page_size = i32::try_from(compressed_len).map_err(|_| {
+        ParquetError::General(format!("Page compressed size overflow: {compressed_len}"))
+    })?;
+    let mut out = Vec::with_capacity(header.len() + 4);
+    out.extend_from_slice(&header[..parsed.compressed_val_start]);
+    write_zig_zag_i32(compressed_page_size, &mut out);
+    match v2_flip_compressed_offset {
+        None => out.extend_from_slice(&header[parsed.compressed_val_end..]),
+        Some(flip_offset) => {
+            out.extend_from_slice(&header[parsed.compressed_val_end..flip_offset]);
+            // Field 7 (`is_compressed`): flip `0x12` (`BooleanFalse`) -> `0x11` (`BooleanTrue`).
+            out.push(0x11);
+            out.extend_from_slice(&header[flip_offset + 1..]);
+        }
+    }
+    Ok(Bytes::from(out))
+}
+
+fn write_zig_zag_i32(val: i32, out: &mut Vec<u8>) {
+    let wide = i64::from(val);
+    let mut v = ((wide << 1) ^ (wide >> 63)) as u64;
+    while v > 0x7f {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+struct ThriftCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ThriftCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_byte(&mut self) -> Result<u8> {
+        let byte = *self.buf.get(self.pos).ok_or_else(|| {
+            ParquetError::General("Unexpected EOF in Thrift PageHeader".to_string())
+        })?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn skip_bytes(&mut self, n: usize) -> Result<()> {
+        let end = self.pos.checked_add(n).ok_or_else(|| {
+            ParquetError::General("Thrift skip length overflow in PageHeader".to_string())
+        })?;
+        if end > self.buf.len() {
+            return Err(ParquetError::General(
+                "Unexpected EOF while skipping bytes in Thrift PageHeader".to_string(),
+            ));
+        }
+        self.pos = end;
+        Ok(())
+    }
+
+    fn read_vlq(&mut self) -> Result<u64> {
+        let first = self.read_byte()?;
+        if first & 0x80 == 0 {
+            return Ok(u64::from(first));
+        }
+        let mut acc = u64::from(first & 0x7f);
+        let mut shift = 7u32;
+        loop {
+            if shift >= 64 {
+                return Err(ParquetError::General(
+                    "Thrift varint overflow in PageHeader".to_string(),
+                ));
+            }
+            let byte = self.read_byte()?;
+            if shift == 63 && byte > 1 {
+                return Err(ParquetError::General(
+                    "Thrift varint overflow in PageHeader".to_string(),
+                ));
+            }
+            acc |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(acc);
+            }
+            shift += 7;
+        }
+    }
+
+    fn read_zig_zag_i64(&mut self) -> Result<i64> {
+        let val = self.read_vlq()?;
+        Ok(((val >> 1) as i64) ^ -((val & 1) as i64))
+    }
+
+    fn read_i16(&mut self) -> Result<i16> {
+        i16::try_from(self.read_zig_zag_i64()?)
+            .map_err(|_| ParquetError::General("Thrift i16 overflow in PageHeader".to_string()))
+    }
+
+    fn read_i32(&mut self) -> Result<i32> {
+        i32::try_from(self.read_zig_zag_i64()?)
+            .map_err(|_| ParquetError::General("Thrift i32 overflow in PageHeader".to_string()))
+    }
+
+    fn read_length(&mut self, kind: &str) -> Result<usize> {
+        let len_i32 = i32::try_from(self.read_vlq()?).map_err(|_| {
+            ParquetError::General(format!("Thrift {kind} length overflow in PageHeader"))
+        })?;
+        usize::try_from(len_i32).map_err(|_| {
+            ParquetError::General(format!("Thrift {kind} length overflow in PageHeader"))
+        })
+    }
+
+    fn read_field_begin(&mut self, last_field_id: i16) -> Result<(u8, i16)> {
+        let raw = self.read_byte()?;
+        let field_type = raw & 0x0f;
+        if field_type == 0 {
+            return Ok((0, 0));
+        }
+        let delta = (raw >> 4) & 0x0f;
+        let id = if delta != 0 {
+            last_field_id.checked_add(i16::from(delta)).ok_or_else(|| {
+                ParquetError::General("Thrift field delta overflow in PageHeader".to_string())
+            })?
+        } else {
+            self.read_i16()?
+        };
+        Ok((field_type, id))
+    }
+
+    fn skip_field(&mut self, field_type: u8, depth: u8) -> Result<()> {
+        if depth == 0 {
+            return Err(ParquetError::General(
+                "Exceeded maximum Thrift nesting depth in PageHeader".to_string(),
+            ));
+        }
+        match field_type {
+            1 | 2 => Ok(()),
+            3 => self.skip_bytes(1),
+            4..=6 => self.read_vlq().map(|_| ()),
+            7 => self.skip_bytes(8),
+            8 => {
+                let len = self.read_length("binary")?;
+                self.skip_bytes(len)
+            }
+            9 | 10 => {
+                let header = self.read_byte()?;
+                if header == 0 {
+                    return Ok(());
+                }
+                let elem_type = header & 0x0f;
+                let high = header >> 4;
+                let count = if high != 0x0f {
+                    usize::from(high)
+                } else {
+                    self.read_length("list")?
+                };
+                self.skip_collection_elements(elem_type, count, depth - 1)
+            }
+            11 => {
+                let count = self.read_length("map")?;
+                if count > 0 {
+                    let kv = self.read_byte()?;
+                    let key_type = kv >> 4;
+                    let val_type = kv & 0x0f;
+                    for _ in 0..count {
+                        self.skip_collection_elements(key_type, 1, depth - 1)?;
+                        self.skip_collection_elements(val_type, 1, depth - 1)?;
+                    }
+                }
+                Ok(())
+            }
+            12 => {
+                let mut last_id = 0i16;
+                loop {
+                    let (nested_type, nested_id) = self.read_field_begin(last_id)?;
+                    if nested_type == 0 {
+                        return Ok(());
+                    }
+                    self.skip_field(nested_type, depth - 1)?;
+                    last_id = nested_id;
+                }
+            }
+            13 => self.skip_bytes(16),
+            other => Err(ParquetError::General(format!(
+                "Invalid Thrift field type {other} in PageHeader"
+            ))),
+        }
+    }
+
+    fn skip_collection_elements(&mut self, elem_type: u8, count: usize, depth: u8) -> Result<()> {
+        if count > 0 && depth == 0 {
+            return Err(ParquetError::General(
+                "Exceeded maximum Thrift collection depth in PageHeader".to_string(),
+            ));
+        }
+        match elem_type {
+            // Collection booleans occupy 1 byte per element on the wire.
+            1 | 2 => self.skip_bytes(count),
+            3..=13 => {
+                for _ in 0..count {
+                    self.skip_field(elem_type, depth)?;
+                }
+                Ok(())
+            }
+            other => Err(ParquetError::General(format!(
+                "Invalid Thrift collection element type {other} in PageHeader"
+            ))),
+        }
+    }
+}
+
+/// Fail-closed Thrift Compact parser for uncompressed `PageHeader` blobs emitted
+/// by `ArrowPageWriter::write_page`.
+fn parse_uncompressed_page_header(buf: &[u8]) -> Result<ParsedPageHeader> {
+    let mut cur = ThriftCursor::new(buf);
+
+    // Field 1: `required PageType type` (`0x15` = delta 1, I32).
+    if cur.read_byte()? != 0x15 {
+        return Err(ParquetError::General(
+            "Unexpected PageHeader field 1 header".to_string(),
+        ));
+    }
+    let page_type = cur.read_i32()?;
+
+    // Field 2: `required i32 uncompressed_page_size` (`0x15` = delta 1, I32).
+    if cur.read_byte()? != 0x15 {
+        return Err(ParquetError::General(
+            "Unexpected PageHeader field 2 header".to_string(),
+        ));
+    }
+    let uncompressed_i32 = cur.read_i32()?;
+    let uncompressed_size = usize::try_from(uncompressed_i32).map_err(|_| {
+        ParquetError::General(format!(
+            "Negative PageHeader uncompressed_page_size: {uncompressed_i32}"
+        ))
+    })?;
+
+    // Field 3: `required i32 compressed_page_size` (`0x15` = delta 1, I32).
+    if cur.read_byte()? != 0x15 {
+        return Err(ParquetError::General(
+            "Unexpected PageHeader field 3 header".to_string(),
+        ));
+    }
+    let compressed_val_start = cur.pos;
+    let compressed_i32 = cur.read_i32()?;
+    let compressed_val_end = cur.pos;
+    if compressed_i32 != uncompressed_i32 {
+        return Err(ParquetError::General(format!(
+            "Expected uncompressed PageHeader (compressed_page_size {compressed_i32} != uncompressed_page_size {uncompressed_i32})"
+        )));
+    }
+
+    // Sub-header struct directly follows Field 3 (`crc` Field 4 must be absent).
+    let sub_header_tag = cur.read_byte()?;
+    let kind = match (page_type, sub_header_tag) {
+        // Field 5 (`DataPageHeader`): delta = 5 - 3 = 2, Struct (12) -> `0x2c`.
+        (0, 0x2c) => {
+            cur.skip_field(12, MAX_THRIFT_SKIP_DEPTH)?;
+            ParsedPageKind::DataPageV1
+        }
+        // Field 7 (`DictionaryPageHeader`): delta = 7 - 3 = 4, Struct (12) -> `0x4c`.
+        (2, 0x4c) => {
+            cur.skip_field(12, MAX_THRIFT_SKIP_DEPTH)?;
+            ParsedPageKind::DictionaryPage
+        }
+        // Field 8 (`DataPageHeaderV2`): delta = 8 - 3 = 5, Struct (12) -> `0x5c`.
+        (3, 0x5c) => parse_data_page_header_v2(&mut cur, uncompressed_size)?,
+        _ => {
+            return Err(ParquetError::General(format!(
+                "Unsupported or unexpected PageHeader layout (page_type={page_type}, tag=0x{sub_header_tag:02x})"
+            )));
+        }
+    };
+
+    // Outer `PageHeader` stop byte (`0x00`).
+    let stop = cur.read_byte()?;
+    if stop != 0x00 {
+        return Err(ParquetError::General(format!(
+            "Expected outer PageHeader stop byte 0x00, got 0x{stop:02x}"
+        )));
+    }
+
+    Ok(ParsedPageHeader {
+        kind,
+        uncompressed_size,
+        compressed_val_start,
+        compressed_val_end,
+        header_end: cur.pos,
+    })
+}
+
+fn parse_data_page_header_v2(
+    cur: &mut ThriftCursor<'_>,
+    uncompressed_size: usize,
+) -> Result<ParsedPageKind> {
+    let mut last_id = 0i16;
+    let mut def_len: Option<usize> = None;
+    let mut rep_len: Option<usize> = None;
+    let mut is_compressed_offset: Option<usize> = None;
+
+    loop {
+        let field_pos = cur.pos;
+        let raw_tag = cur.buf.get(field_pos).copied();
+        let (field_type, field_id) = cur.read_field_begin(last_id)?;
+        if field_type == 0 {
+            break;
+        }
+        match field_id {
+            1..=4 if field_type == 5 => {
+                let _ = cur.read_i32()?;
+            }
+            5 if field_type == 5 => {
+                let val = cur.read_i32()?;
+                def_len = Some(usize::try_from(val).map_err(|_| {
+                    ParquetError::General(format!(
+                        "Negative DataPageHeaderV2 definition_levels_byte_length: {val}"
+                    ))
+                })?);
+            }
+            6 if field_type == 5 => {
+                let val = cur.read_i32()?;
+                rep_len = Some(usize::try_from(val).map_err(|_| {
+                    ParquetError::General(format!(
+                        "Negative DataPageHeaderV2 repetition_levels_byte_length: {val}"
+                    ))
+                })?);
+            }
+            7 => {
+                // Uncompressed V2 pages from `ArrowColumnWriter` encode Field 7 after Field 6
+                // as `0x12` (`delta = 1`, `FieldType::BooleanFalse = 2`).
+                if raw_tag != Some(0x12) {
+                    return Err(ParquetError::General(format!(
+                        "Expected uncompressed DataPageHeaderV2 field 7 tag 0x12, got {raw_tag:02x?}"
+                    )));
+                }
+                is_compressed_offset = Some(field_pos);
+            }
+            8.. => {
+                cur.skip_field(field_type, MAX_THRIFT_SKIP_DEPTH)?;
+            }
+            _ => {
+                return Err(ParquetError::General(format!(
+                    "Unexpected DataPageHeaderV2 field (id={field_id}, type={field_type})"
+                )));
+            }
+        }
+        last_id = field_id;
+    }
+
+    let (Some(def_len), Some(rep_len), Some(is_compressed_offset)) =
+        (def_len, rep_len, is_compressed_offset)
+    else {
+        return Err(ParquetError::General(
+            "Missing required levels/compression fields in DataPageHeaderV2".to_string(),
+        ));
+    };
+    let levels_byte_len = rep_len.checked_add(def_len).ok_or_else(|| {
+        ParquetError::General("DataPageHeaderV2 levels byte length overflow".to_string())
+    })?;
+    if levels_byte_len > uncompressed_size {
+        return Err(ParquetError::General(format!(
+            "DataPageHeaderV2 levels length ({levels_byte_len}) exceeds uncompressed_page_size ({uncompressed_size})"
+        )));
+    }
+    Ok(ParsedPageKind::DataPageV2 {
+        levels_byte_len,
+        is_compressed_offset,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use datafusion::arrow::array::{
+        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
+        DictionaryArray, DurationMicrosecondArray, DurationMillisecondArray,
+        DurationNanosecondArray, DurationSecondArray, FixedSizeBinaryArray, FixedSizeListArray,
+        Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+        IntervalDayTimeArray, IntervalYearMonthArray, LargeBinaryArray, LargeListArray,
+        LargeListViewArray, LargeStringArray, ListArray, ListViewArray, MapBuilder, NullArray,
+        PrimitiveArray, RecordBatch, RunArray, StringArray, StringBuilder, StringViewArray,
+        StructArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+        Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+        UInt64Array,
+    };
+    use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    use datafusion::arrow::compute::{cast, concat_batches};
+    use datafusion::arrow::datatypes::{
+        ArrowPrimitiveType, DataType, Field, Fields, Float16Type, Int32Type, IntervalDayTime,
+        Schema, SchemaRef,
+    };
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::parquet::arrow::arrow_reader::{
+        ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+    };
+    use datafusion::parquet::arrow::arrow_writer::ArrowWriterOptions;
+    use datafusion::parquet::basic::{Compression, Encoding, ZstdLevel};
+    use datafusion::parquet::file::metadata::PageIndexPolicy;
+    use datafusion::parquet::file::properties::{
+        BloomFilterPosition, CdcOptions, EnabledStatistics, WriterProperties, WriterVersion,
+    };
+    use datafusion::parquet::schema::types::ColumnPath;
+    use datafusion_common::Result;
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+
+    use super::*;
+    use crate::formats::parquet::writer::encoder::logical_size;
+    use crate::formats::parquet::writer::resources::EncodeLimits;
+    use crate::formats::parquet::writer::tests::default_file_writer;
+
+    fn native_arrow_writer_bytes(
+        schema: &SchemaRef,
+        batches: &[RecordBatch],
+        props: WriterProperties,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let options = ArrowWriterOptions::new()
+            .with_properties(props)
+            .with_skip_arrow_metadata(false);
+        let mut writer = ArrowWriter::try_new_with_options(&mut out, Arc::clone(schema), options)?;
+        for batch in batches {
+            writer.write(batch)?;
+        }
+        writer.close()?;
+        Ok(out)
+    }
+
+    async fn sail_file_writer_bytes(
+        schema: &SchemaRef,
+        batches: &[RecordBatch],
+        props: WriterProperties,
+        limits: Arc<EncodeLimits>,
+    ) -> Result<Vec<u8>> {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let mut writer =
+            default_file_writer(Arc::clone(&store), Arc::clone(schema), props, limits)?;
+        for batch in batches {
+            writer.write(batch).await?;
+        }
+        let staged = writer.close().await?;
+        Ok(store.get(&staged.location).await?.bytes().await?.to_vec())
+    }
+
+    async fn assert_byte_identical(
+        schema: &SchemaRef,
+        batches: &[RecordBatch],
+        props: WriterProperties,
+        limits: Arc<EncodeLimits>,
+    ) -> Result<Vec<u8>> {
+        reset_thread_local_zstd_cctx();
+        let native = native_arrow_writer_bytes(schema, batches, props.clone())?;
+        reset_thread_local_zstd_cctx();
+        let sail = sail_file_writer_bytes(schema, batches, props, limits).await?;
+        assert_eq!(native, sail);
+        // Also verify full page-index + data round-trip readability.
+        let reader_opts =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(sail.clone()),
+            reader_opts,
+        )?;
+        let out_schema = Arc::clone(builder.schema());
+        let decoded: Vec<RecordBatch> = builder.build()?.collect::<std::result::Result<_, _>>()?;
+        if batches.is_empty() || batches.iter().all(|b| b.num_rows() == 0) {
+            assert!(decoded.is_empty());
+        } else {
+            let merged = concat_batches(&out_schema, &decoded)?;
+            let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(merged.num_rows(), total_rows);
+        }
+        Ok(sail)
+    }
+
+    fn compressible_and_random_batch(rows: usize) -> Result<(SchemaRef, RecordBatch)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, true),
+            Field::new("dict_str", DataType::Utf8, true),
+            Field::new("rand_bin", DataType::Binary, true),
+            Field::new(
+                "nested_list",
+                DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+                true,
+            ),
+        ]));
+        let mut rng = 0x517c_c1b7_2722_0a95_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let seq: ArrayRef = Arc::new(Int64Array::from_iter((0..rows).map(|i| {
+            if i % 7 == 0 {
+                None
+            } else {
+                Some((i / 4) as i64)
+            }
+        })));
+        let dict_str: ArrayRef = Arc::new(StringArray::from_iter((0..rows).map(|i| {
+            if i % 11 == 0 {
+                None
+            } else {
+                Some(format!("bucket-{:02}", i % 8))
+            }
+        })));
+        let rand_vecs: Vec<Option<Vec<u8>>> = (0..rows)
+            .map(|i| {
+                if i % 13 == 0 {
+                    None
+                } else {
+                    let mut v = Vec::with_capacity(64);
+                    for _ in 0..8 {
+                        v.extend_from_slice(&next_u64().to_le_bytes());
+                    }
+                    Some(v)
+                }
+            })
+            .collect();
+        let rand_bin: ArrayRef = Arc::new(BinaryArray::from_iter(
+            rand_vecs.iter().map(|opt| opt.as_deref()),
+        ));
+        let list: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..rows).map(|i| {
+                if i % 5 == 0 {
+                    None
+                } else {
+                    Some(vec![Some(i as i32), None, Some((i * 3) as i32)])
+                }
+            }),
+        ));
+
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![seq, dict_str, rand_bin, list])?;
+        Ok((schema, batch))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_byte_identical_matrix_versions_stats_indexes_bloom() -> Result<()> {
+        let (schema, batch) = compressible_and_random_batch(2048)?;
+        let batches = [batch];
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            for dict_enabled in [true, false] {
+                for stats in [
+                    EnabledStatistics::None,
+                    EnabledStatistics::Chunk,
+                    EnabledStatistics::Page,
+                ] {
+                    for page_header_stats in [false, true] {
+                        for offset_index_disabled in [false, true] {
+                            for bloom_pos in [
+                                None,
+                                Some(BloomFilterPosition::AfterRowGroup),
+                                Some(BloomFilterPosition::End),
+                            ] {
+                                let mut builder = WriterProperties::builder()
+                                    .set_writer_version(version)
+                                    .set_compression(Compression::ZSTD(ZstdLevel::default()))
+                                    .set_dictionary_enabled(dict_enabled)
+                                    .set_statistics_enabled(stats)
+                                    .set_write_page_header_statistics(page_header_stats)
+                                    .set_offset_index_disabled(offset_index_disabled)
+                                    .set_data_page_row_count_limit(512)
+                                    .set_write_batch_size(256)
+                                    .set_max_row_group_row_count(Some(1024));
+                                if let Some(pos) = bloom_pos {
+                                    builder = builder
+                                        .set_bloom_filter_enabled(true)
+                                        .set_bloom_filter_position(pos);
+                                }
+                                assert_byte_identical(
+                                    &schema,
+                                    &batches,
+                                    builder.build(),
+                                    EncodeLimits::new(),
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_byte_identical_v2_ratio_threshold_and_mid_chunk_dict_fallback() -> Result<()> {
+        // 1. V2 compression ratio threshold with custom values (0.5 and 1.0) on nullable nested data.
+        let (schema, batch) = compressible_and_random_batch(1536)?;
+        for threshold in [0.5, 0.9, 1.0] {
+            let props = WriterProperties::builder()
+                .set_writer_version(WriterVersion::PARQUET_2_0)
+                .set_compression(Compression::ZSTD(ZstdLevel::default()))
+                .set_dictionary_enabled(false)
+                .set_data_page_v2_compression_ratio_threshold(threshold)
+                .set_data_page_row_count_limit(512)
+                .set_write_batch_size(256)
+                .build();
+            assert_byte_identical(
+                &schema,
+                std::slice::from_ref(&batch),
+                props,
+                EncodeLimits::new(),
+            )
+            .await?;
+        }
+
+        // 2. Mid-chunk dictionary fallback (`dictionary_page_size_limit = 64`):
+        // First 64 rows have 2 short strings -> flushes a RLE_DICTIONARY data page (< 64B dict).
+        // Next 64 rows have long distinct strings -> exceeds 64B dict limit -> triggers `dict_fallback()`
+        // so one column chunk contains DICTIONARY_PAGE + RLE_DICTIONARY page + PLAIN fallback page.
+        let fb_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        let values: Vec<Option<String>> = (0..128)
+            .map(|i| {
+                if i < 64 {
+                    Some(if i % 2 == 0 {
+                        "aa".to_string()
+                    } else {
+                        "bb".to_string()
+                    })
+                } else {
+                    Some(format!("unique-fallback-string-payload-{i:06}"))
+                }
+            })
+            .collect();
+        let fb_batch = RecordBatch::try_new(
+            Arc::clone(&fb_schema),
+            vec![Arc::new(StringArray::from(values)) as ArrayRef],
+        )?;
+
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(Compression::ZSTD(ZstdLevel::default()))
+                .set_dictionary_enabled(true)
+                .set_dictionary_page_size_limit(64)
+                .set_data_page_row_count_limit(32)
+                .set_write_batch_size(16)
+                .build();
+            let bytes = assert_byte_identical(
+                &fb_schema,
+                std::slice::from_ref(&fb_batch),
+                props,
+                EncodeLimits::new(),
+            )
+            .await?;
+            let meta = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))?
+                .metadata()
+                .clone();
+            let col_meta = meta.row_group(0).column(0);
+            assert!(col_meta.dictionary_page_offset().is_some());
+            assert!(col_meta.encodings().any(|e| e == Encoding::RLE_DICTIONARY));
+            assert!(col_meta.encodings().any(|e| e == Encoding::PLAIN));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_byte_identical_zstd_levels_and_ultra_context_eviction() -> Result<()> {
+        let single_schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Utf8,
+            true,
+        )]));
+        // 1. Multi-page chunk (`4096` rows across 4 pages of `1024` rows) across fast..ultra levels.
+        let values: Vec<Option<String>> = (0..4096)
+            .map(|i| Some(format!("compressible-row-payload-{:04}-{}", i % 64, i)))
+            .collect();
+        let multi_page_batch = RecordBatch::try_new(
+            Arc::clone(&single_schema),
+            vec![Arc::new(StringArray::from(values)) as ArrayRef],
+        )?;
+
+        for level_num in [-3, 1, 3, 9, 19, 22] {
+            let level = ZstdLevel::try_new(level_num)?;
+            let props = WriterProperties::builder()
+                .set_compression(Compression::ZSTD(level))
+                .set_dictionary_enabled(false)
+                .set_data_page_row_count_limit(1024)
+                .set_write_batch_size(512)
+                .build();
+            assert_byte_identical(
+                &single_schema,
+                std::slice::from_ref(&multi_page_batch),
+                props,
+                EncodeLimits::new(),
+            )
+            .await?;
+        }
+
+        // 2. Single ~640 KiB page (`> 256 KiB` so `libzstd` uses `windowLog = 20` rather than
+        // clamping to `<= 17`): levels `>= 9` allocate `10.5..17.3 MiB > MAX_CACHED_ZSTD_BYTES`
+        // and must be evicted immediately (`0 B` retained), while levels `<= 3` stay cached.
+        let large_page_prefix = "x".repeat(288);
+        let large_values: Vec<Option<String>> = (0..2048)
+            .map(|i| Some(format!("{large_page_prefix}-{:04}-{i:06}", i % 64)))
+            .collect();
+        let large_page_batch = RecordBatch::try_new(
+            Arc::clone(&single_schema),
+            vec![Arc::new(StringArray::from(large_values)) as ArrayRef],
+        )?;
+
+        for level_num in [-3, 1, 3, 9, 19, 22] {
+            let level = ZstdLevel::try_new(level_num)?;
+            let props = WriterProperties::builder()
+                .set_compression(Compression::ZSTD(level))
+                .set_dictionary_enabled(false)
+                .set_data_page_row_count_limit(4096)
+                .set_write_batch_size(512)
+                .build();
+            assert_byte_identical(
+                &single_schema,
+                std::slice::from_ref(&large_page_batch),
+                props,
+                EncodeLimits::new(),
+            )
+            .await?;
+            let cached = cached_zstd_context_bytes();
+            if level_num >= 9 {
+                assert_eq!(cached, 0, "level {level_num} context was not evicted");
+            } else {
+                assert!(
+                    cached > 0 && cached <= MAX_CACHED_ZSTD_BYTES,
+                    "level {level_num} unexpected cached context size: {cached}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_byte_identical_mixed_codecs_zero_rows_multi_row_group_and_slabs() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c_snappy", DataType::Int64, true),
+            Field::new("c_zstd3", DataType::Utf8, true),
+            Field::new("c_zstd19", DataType::Binary, true),
+            Field::new("c_uncompressed", DataType::Float64, false),
+        ]));
+        let build_props = || -> Result<WriterProperties> {
+            Ok(WriterProperties::builder()
+                .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
+                .set_column_compression(ColumnPath::from("c_snappy"), Compression::SNAPPY)
+                .set_column_compression(
+                    ColumnPath::from("c_zstd19"),
+                    Compression::ZSTD(ZstdLevel::try_new(19)?),
+                )
+                .set_column_compression(
+                    ColumnPath::from("c_uncompressed"),
+                    Compression::UNCOMPRESSED,
+                )
+                .set_max_row_group_row_count(Some(2048))
+                .set_data_page_row_count_limit(512)
+                .set_write_batch_size(512)
+                .build())
+        };
+
+        // 0-row file (no batches and empty batch).
+        assert_byte_identical(&schema, &[], build_props()?, EncodeLimits::new()).await?;
+        let empty = RecordBatch::new_empty(Arc::clone(&schema));
+        assert_byte_identical(&schema, &[empty], build_props()?, EncodeLimits::new()).await?;
+
+        // Multi-row-group + multi-slab write: 6 batches of 1024 rows (`6144` rows -> 3 row groups
+        // of 2048 rows, 2 batches per row group, aligned to `write_batch_size = 512`).
+        let mut batches = Vec::with_capacity(6);
+        for b in 0..6usize {
+            let base = b * 1024;
+            let range = base..(base + 1024);
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter(range.clone().map(|i| Some(i as i64))))
+                        as ArrayRef,
+                    Arc::new(StringArray::from_iter(
+                        range.clone().map(|i| Some(format!("val-{:02}", i % 32))),
+                    )) as ArrayRef,
+                    Arc::new(BinaryArray::from_iter_values(
+                        range.clone().map(|i| format!("bin-{i:05}").into_bytes()),
+                    )) as ArrayRef,
+                    Arc::new(Float64Array::from_iter_values(
+                        range.map(|i| (i as f64) * 0.25),
+                    )) as ArrayRef,
+                ],
+            )?;
+            batches.push(batch);
+        }
+        let one_batch_bytes: usize = batches[0]
+            .columns()
+            .iter()
+            .map(|col| logical_size(col.as_ref()))
+            .sum();
+
+        // Both single-slab-per-row-group and 2-slabs-per-row-group must be byte-for-byte identical.
+        for limits in [
+            EncodeLimits::new(),
+            EncodeLimits::with_slab_bytes(one_batch_bytes),
+        ] {
+            let bytes = assert_byte_identical(&schema, &batches, build_props()?, limits).await?;
+            let meta = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))?
+                .metadata()
+                .clone();
+            assert_eq!(meta.num_row_groups(), 3);
+        }
+
+        // Also verify unaligned slab slicing (`12 KiB`) preserves all 6144 rows, 3 row groups,
+        // and per-column compression codecs (`SNAPPY`, `ZSTD(3)`, `ZSTD(19)`, `UNCOMPRESSED`).
+        let full_batch = concat_batches(&schema, &batches)?;
+        let unaligned_bytes = sail_file_writer_bytes(
+            &schema,
+            std::slice::from_ref(&full_batch),
+            build_props()?,
+            EncodeLimits::with_slab_bytes(12 * 1024),
+        )
+        .await?;
+        let reader_opts =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(unaligned_bytes),
+            reader_opts,
+        )?;
+        let meta = builder.metadata().clone();
+        assert_eq!(meta.num_row_groups(), 3);
+        for rg_idx in 0..3 {
+            let rg = meta.row_group(rg_idx);
+            assert_eq!(rg.column(0).compression(), Compression::SNAPPY);
+            assert!(matches!(rg.column(1).compression(), Compression::ZSTD(_)));
+            assert!(matches!(rg.column(2).compression(), Compression::ZSTD(_)));
+            assert_eq!(rg.column(3).compression(), Compression::UNCOMPRESSED);
+        }
+        let decoded: Vec<RecordBatch> = builder.build()?.collect::<std::result::Result<_, _>>()?;
+        let merged = concat_batches(&schema, &decoded)?;
+        assert_eq!(merged, full_batch);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_byte_identical_all_supported_arrow_types_and_cdc() -> Result<()> {
+        let n = 8usize;
+        let struct_fields = Fields::from(vec![
+            Field::new("sf_int", DataType::Int32, true),
+            Field::new("sf_str", DataType::Utf8, true),
+        ]);
+        let struct_arr = StructArray::try_new(
+            struct_fields,
+            vec![
+                Arc::new(Int32Array::from_iter((0..n).map(|i| Some(i as i32)))) as ArrayRef,
+                Arc::new(StringArray::from_iter(
+                    (0..n).map(|i| (i % 2 == 0).then(|| format!("s{i}"))),
+                )) as ArrayRef,
+            ],
+            Some(NullBuffer::from_iter((0..n).map(|i| i != 3))),
+        )?;
+
+        let list_item = Arc::new(Field::new("item", DataType::Int64, true));
+        let list_arr = ListArray::try_new(
+            Arc::clone(&list_item),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 2, 2, 5, 6, 8, 8, 10, 12])),
+            Arc::new(Int64Array::from_iter(
+                (0..12).map(|i| (i % 4 != 0).then_some(i as i64)),
+            )) as ArrayRef,
+            Some(NullBuffer::from_iter((0..n).map(|i| i != 1))),
+        )?;
+
+        let large_list_arr = LargeListArray::try_new(
+            Arc::clone(&list_item),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i64, 1, 3, 3, 5, 6, 7, 8, 10])),
+            Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef,
+            None,
+        )?;
+
+        let fsl_item = Arc::new(Field::new("item", DataType::Float32, true));
+        let fsl_arr = FixedSizeListArray::try_new(
+            Arc::clone(&fsl_item),
+            2,
+            Arc::new(Float32Array::from_iter_values(
+                (0..(n * 2)).map(|i| i as f32),
+            )) as ArrayRef,
+            None,
+        )?;
+
+        let lv_item = Arc::new(Field::new("item", DataType::Utf8, true));
+        let lv_arr = ListViewArray::try_new(
+            Arc::clone(&lv_item),
+            ScalarBuffer::from(vec![0, 2, 3, 3, 5, 6, 7, 8]),
+            ScalarBuffer::from(vec![2, 1, 0, 2, 1, 1, 1, 2]),
+            Arc::new(StringArray::from_iter_values(
+                (0..10).map(|i| format!("lv{i}")),
+            )) as ArrayRef,
+            None,
+        )?;
+
+        let llv_arr = LargeListViewArray::try_new(
+            Arc::clone(&lv_item),
+            ScalarBuffer::from(vec![0i64, 1, 2, 3, 4, 5, 6, 7]),
+            ScalarBuffer::from(vec![1i64, 1, 1, 1, 1, 1, 1, 1]),
+            Arc::new(StringArray::from_iter_values(
+                (0..8).map(|i| format!("llv{i}")),
+            )) as ArrayRef,
+            None,
+        )?;
+
+        let mut map_builder = MapBuilder::new(None, StringBuilder::new(), Int32Array::builder(16));
+        for i in 0..n {
+            map_builder.keys().append_value(format!("k{i}"));
+            map_builder.values().append_value(i as i32);
+            map_builder.append(true)?;
+        }
+        let map_arr = map_builder.finish();
+
+        let dict_str_arr = DictionaryArray::<Int32Type>::from_iter(
+            (0..n).map(|i| Some(if i % 2 == 0 { "alpha" } else { "beta" })),
+        );
+        let ree_arr = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![3, 6, 8]),
+            &StringArray::from(vec![Some("run-a"), None, Some("run-b")]),
+        )?;
+
+        let base_i64: ArrayRef = Arc::new(Int64Array::from_iter_values((0..n).map(|i| i as i64)));
+        let dec32 = cast(&base_i64, &DataType::Decimal32(7, 2))?;
+        let dec64 = cast(&base_i64, &DataType::Decimal64(15, 3))?;
+        let dec128 = cast(&base_i64, &DataType::Decimal128(28, 4))?;
+        let dec256 = cast(&base_i64, &DataType::Decimal256(50, 5))?;
+        let dict_int = cast(
+            &base_i64,
+            &DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64)),
+        )?;
+
+        let fsb = FixedSizeBinaryArray::try_from_iter((0..n).map(|i| [i as u8; 8]))?;
+
+        let columns: Vec<(&str, ArrayRef, bool)> = vec![
+            ("c_null", Arc::new(NullArray::new(n)), true),
+            (
+                "c_bool",
+                Arc::new(BooleanArray::from_iter((0..n).map(|i| Some(i % 2 == 0)))),
+                true,
+            ),
+            (
+                "c_i8",
+                Arc::new(Int8Array::from_iter_values((0..n).map(|i| i as i8))),
+                false,
+            ),
+            (
+                "c_i16",
+                Arc::new(Int16Array::from_iter_values((0..n).map(|i| i as i16))),
+                false,
+            ),
+            (
+                "c_i32",
+                Arc::new(Int32Array::from_iter_values((0..n).map(|i| i as i32))),
+                false,
+            ),
+            (
+                "c_i64",
+                Arc::new(Int64Array::from_iter_values((0..n).map(|i| i as i64))),
+                false,
+            ),
+            (
+                "c_u8",
+                Arc::new(UInt8Array::from_iter_values((0..n).map(|i| i as u8))),
+                false,
+            ),
+            (
+                "c_u16",
+                Arc::new(UInt16Array::from_iter_values((0..n).map(|i| i as u16))),
+                false,
+            ),
+            (
+                "c_u32",
+                Arc::new(UInt32Array::from_iter_values((0..n).map(|i| i as u32))),
+                false,
+            ),
+            (
+                "c_u64",
+                Arc::new(UInt64Array::from_iter_values((0..n).map(|i| i as u64))),
+                false,
+            ),
+            (
+                "c_f16",
+                Arc::new(PrimitiveArray::<Float16Type>::from_iter_values((0..n).map(
+                    |i| <Float16Type as ArrowPrimitiveType>::Native::from_f32(i as f32),
+                ))),
+                false,
+            ),
+            (
+                "c_f32",
+                Arc::new(Float32Array::from_iter_values((0..n).map(|i| i as f32))),
+                false,
+            ),
+            (
+                "c_f64",
+                Arc::new(Float64Array::from_iter_values((0..n).map(|i| i as f64))),
+                false,
+            ),
+            ("c_dec32", dec32, false),
+            ("c_dec64", dec64, false),
+            ("c_dec128", dec128, false),
+            ("c_dec256", dec256, false),
+            ("c_dict_int", dict_int, false),
+            (
+                "c_date32",
+                Arc::new(Date32Array::from_iter_values((0..n).map(|i| i as i32))),
+                false,
+            ),
+            (
+                "c_date64",
+                Arc::new(Date64Array::from_iter_values(
+                    (0..n).map(|i| (i as i64) * 86_400_000),
+                )),
+                false,
+            ),
+            (
+                "c_t32s",
+                Arc::new(Time32SecondArray::from_iter_values(
+                    (0..n).map(|i| i as i32),
+                )),
+                false,
+            ),
+            (
+                "c_t32ms",
+                Arc::new(Time32MillisecondArray::from_iter_values(
+                    (0..n).map(|i| i as i32),
+                )),
+                false,
+            ),
+            (
+                "c_t64us",
+                Arc::new(Time64MicrosecondArray::from_iter_values(
+                    (0..n).map(|i| i as i64),
+                )),
+                false,
+            ),
+            (
+                "c_t64ns",
+                Arc::new(Time64NanosecondArray::from_iter_values(
+                    (0..n).map(|i| i as i64),
+                )),
+                false,
+            ),
+            (
+                "c_ts_s",
+                Arc::new(
+                    TimestampSecondArray::from_iter_values((0..n).map(|i| i as i64))
+                        .with_timezone("UTC"),
+                ),
+                false,
+            ),
+            (
+                "c_ts_ms",
+                Arc::new(TimestampMillisecondArray::from_iter_values(
+                    (0..n).map(|i| i as i64),
+                )),
+                false,
+            ),
+            (
+                "c_ts_us",
+                Arc::new(TimestampMicrosecondArray::from_iter_values(
+                    (0..n).map(|i| i as i64),
+                )),
+                false,
+            ),
+            (
+                "c_ts_ns",
+                Arc::new(TimestampNanosecondArray::from_iter_values(
+                    (0..n).map(|i| i as i64),
+                )),
+                false,
+            ),
+            (
+                "c_dur_s",
+                Arc::new(DurationSecondArray::from_iter_values(
+                    (0..n).map(|i| i as i64),
+                )),
+                false,
+            ),
+            (
+                "c_dur_ms",
+                Arc::new(DurationMillisecondArray::from_iter_values(
+                    (0..n).map(|i| i as i64),
+                )),
+                false,
+            ),
+            (
+                "c_dur_us",
+                Arc::new(DurationMicrosecondArray::from_iter_values(
+                    (0..n).map(|i| i as i64),
+                )),
+                false,
+            ),
+            (
+                "c_dur_ns",
+                Arc::new(DurationNanosecondArray::from_iter_values(
+                    (0..n).map(|i| i as i64),
+                )),
+                false,
+            ),
+            (
+                "c_iv_ym",
+                Arc::new(IntervalYearMonthArray::from_iter_values(
+                    (0..n).map(|i| i as i32),
+                )),
+                false,
+            ),
+            (
+                "c_iv_dt",
+                Arc::new(IntervalDayTimeArray::from_iter_values(
+                    (0..n).map(|i| IntervalDayTime::new(i as i32, (i * 10) as i32)),
+                )),
+                false,
+            ),
+            (
+                "c_utf8",
+                Arc::new(StringArray::from_iter_values(
+                    (0..n).map(|i| format!("str-{i}")),
+                )),
+                false,
+            ),
+            (
+                "c_large_utf8",
+                Arc::new(LargeStringArray::from_iter_values(
+                    (0..n).map(|i| format!("lstr-{i}")),
+                )),
+                false,
+            ),
+            (
+                "c_utf8_view",
+                Arc::new(StringViewArray::from_iter_values(
+                    (0..n).map(|i| format!("long-string-view-payload-{i:04}")),
+                )),
+                false,
+            ),
+            (
+                "c_bin",
+                Arc::new(BinaryArray::from_iter_values(
+                    (0..n).map(|i| vec![i as u8; 4]),
+                )),
+                false,
+            ),
+            (
+                "c_large_bin",
+                Arc::new(LargeBinaryArray::from_iter_values(
+                    (0..n).map(|i| vec![i as u8; 6]),
+                )),
+                false,
+            ),
+            (
+                "c_bin_view",
+                Arc::new(BinaryViewArray::from_iter_values(
+                    (0..n).map(|i| vec![i as u8; 20]),
+                )),
+                false,
+            ),
+            ("c_fsb", Arc::new(fsb), false),
+            ("c_dict_str", Arc::new(dict_str_arr), true),
+            ("c_ree", Arc::new(ree_arr), true),
+            ("c_struct", Arc::new(struct_arr), true),
+            ("c_list", Arc::new(list_arr), true),
+            ("c_large_list", Arc::new(large_list_arr), false),
+            ("c_fsl", Arc::new(fsl_arr), false),
+            ("c_list_view", Arc::new(lv_arr), false),
+            ("c_large_list_view", Arc::new(llv_arr), false),
+            ("c_map", Arc::new(map_arr), false),
+        ];
+
+        let fields: Vec<Field> = columns
+            .iter()
+            .map(|(name, arr, nullable)| Field::new(*name, arr.data_type().clone(), *nullable))
+            .collect();
+        let arrays: Vec<ArrayRef> = columns.into_iter().map(|(_, arr, _)| arr).collect();
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
+
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(Compression::ZSTD(ZstdLevel::default()))
+                .build();
+            assert_byte_identical(
+                &schema,
+                std::slice::from_ref(&batch),
+                props,
+                EncodeLimits::new(),
+            )
+            .await?;
+        }
+
+        // Also verify CDC (`FileEncoder::Arrow` path) produces byte-identical Zstd output.
+        let cdc_props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_content_defined_chunking(Some(CdcOptions {
+                min_chunk_size: 4096,
+                max_chunk_size: 16384,
+                norm_level: 0,
+            }))
+            .build();
+        assert_byte_identical(
+            &schema,
+            std::slice::from_ref(&batch),
+            cdc_props,
+            EncodeLimits::new(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_page_header_scanner_fails_closed_on_malformed_inputs() {
+        // 1. Empty or truncated buffer.
+        assert!(parse_uncompressed_page_header(&[]).is_err());
+        assert!(parse_uncompressed_page_header(&[0x15, 0x00]).is_err());
+
+        // 2. Valid minimal DATA_PAGE header: type=0, uncomp=10 (zigzag 20=0x14), comp=10 (0x14),
+        //    DataPageHeader (0x2c): f1=1(0x15,0x02), f2=0(0x15,0x00), f3=0(0x15,0x00), f4=0(0x15,0x00), stop(0x00),
+        //    outer stop(0x00).
+        let valid_v1 = [
+            0x15, 0x00, 0x15, 0x14, 0x15, 0x14, 0x2c, 0x15, 0x02, 0x15, 0x00, 0x15, 0x00, 0x15,
+            0x00, 0x00, 0x00,
+        ];
+        let parsed = parse_uncompressed_page_header(&valid_v1);
+        assert!(parsed.is_ok());
+
+        // 3. Mismatched compressed != uncompressed size -> rejected.
+        let mut mismatch = valid_v1;
+        mismatch[5] = 0x12;
+        assert!(parse_uncompressed_page_header(&mismatch).is_err());
+
+        // 4. CRC field 4 present (`0x15` after field 3 instead of `0x2c`) -> rejected.
+        let crc_present = [
+            0x15, 0x00, 0x15, 0x14, 0x15, 0x14, 0x15, 0x00, 0x1c, 0x00, 0x00,
+        ];
+        assert!(parse_uncompressed_page_header(&crc_present).is_err());
+
+        // 5. Trailing garbage instead of outer 0x00 stop byte -> rejected.
+        let mut bad_stop = valid_v1;
+        bad_stop[16] = 0x15;
+        assert!(parse_uncompressed_page_header(&bad_stop).is_err());
+
+        // 6. V2 header with `is_compressed = true` (`0x11` instead of `0x12`) -> rejected.
+        let v2_already_compressed = [
+            0x15, 0x06, 0x15, 0x14, 0x15, 0x14, 0x5c, 0x15, 0x02, 0x15, 0x00, 0x15, 0x02, 0x15,
+            0x00, 0x15, 0x04, 0x15, 0x04, 0x11, 0x00, 0x00,
+        ];
+        assert!(parse_uncompressed_page_header(&v2_already_compressed).is_err());
+
+        // 7. V2 header where `def_len + rep_len > uncompressed_page_size` -> rejected.
+        let v2_overflow_levels = [
+            0x15, 0x06, 0x15, 0x04, 0x15, 0x04, 0x5c, 0x15, 0x02, 0x15, 0x00, 0x15, 0x02, 0x15,
+            0x00, 0x15, 0x10, 0x15, 0x10, 0x12, 0x00, 0x00,
+        ];
+        assert!(parse_uncompressed_page_header(&v2_overflow_levels).is_err());
+    }
+
+    #[test]
+    fn test_drain_chunk_reader_releases_blobs_monotonically() -> Result<()> {
+        let b0 = Bytes::from(vec![1u8; 4096]);
+        let b1 = Bytes::from(vec![2u8; 4096]);
+        let w0 = b0.clone();
+        let w1 = b1.clone();
+        let mut blobs = VecDeque::new();
+        blobs.push_back(b0);
+        blobs.push_back(b1);
+        let reader = DrainChunkReader {
+            blobs: Mutex::new(blobs),
+            total_len: 8192,
+        };
+        assert_eq!(reader.len(), 8192);
+        let mut stream = reader.get_read(0)?;
+        let mut buf = [0u8; 4096];
+        assert_eq!(stream.read(&mut buf)?, 4096);
+        assert!(buf.iter().all(|&b| b == 1));
+        // `b0` was popped and emptied; `w0` is now the sole owner (`try_into_mut` succeeds).
+        assert!(w0.try_into_mut().is_ok());
+        assert!(w1.clone().try_into_mut().is_err());
+
+        assert_eq!(stream.read(&mut buf)?, 4096);
+        assert!(buf.iter().all(|&b| b == 2));
+        assert!(w1.try_into_mut().is_ok());
+        assert_eq!(stream.read(&mut buf)?, 0);
+        Ok(())
+    }
+}

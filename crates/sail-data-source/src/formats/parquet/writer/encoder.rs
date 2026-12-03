@@ -14,11 +14,7 @@ use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use datafusion::parquet::arrow::ArrowWriter;
-use datafusion::parquet::arrow::arrow_writer::{
-    ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory, ArrowWriterOptions,
-    compute_leaves,
-};
-use datafusion::parquet::basic::Compression;
+use datafusion::parquet::arrow::arrow_writer::{ArrowRowGroupWriterFactory, compute_leaves};
 use datafusion::parquet::errors::{ParquetError, Result};
 use datafusion::parquet::file::properties::{DEFAULT_WRITE_BATCH_SIZE, WriterProperties};
 use datafusion::parquet::file::writer::SerializedFileWriter;
@@ -29,6 +25,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
 use crate::formats::parquet::writer::resources::{ActiveFile, EncodeResources, Waiting};
+use crate::formats::parquet::writer::zstd_store::{
+    EncodedColumnChunk, LeafWriter, ZstdPageStoreFactory, configure_zstd_page_store,
+};
 use crate::listing::staging::{Publish, StagedUpload, upload_error};
 
 /// The size of the encoded data of a file that is kept in memory
@@ -52,11 +51,6 @@ const SMALL_BATCH_ROWS: usize = DEFAULT_WRITE_BATCH_SIZE;
 /// row at most twice while retaining fewer than `2 * SMALL_BATCH_COUNT` batches.
 const SMALL_BATCH_COUNT: usize = 32;
 const _: () = assert!(SMALL_BATCH_COUNT * SMALL_BATCH_COUNT == SMALL_BATCH_ROWS);
-
-/// Approximate C-heap size of the `zstd::bulk::Compressor` allocated lazily on
-/// the first compressed page of an open Zstandard leaf column writer and omitted
-/// from `ArrowColumnWriter::memory_size()`.
-const ZSTD_COMPRESSOR_BYTES: usize = 768 * 1024;
 
 /// Encodes a Parquet file by slicing row groups into slabs and running one
 /// job per top-level column per slab on the Tokio runtime, chaining column
@@ -106,8 +100,8 @@ pub(super) struct ColumnEncoder {
     row_group_bytes: usize,
     /// The number of leaf columns of each top-level column.
     leaf_counts: Vec<usize>,
-    /// For each top-level column, whether each leaf column uses Zstandard compression.
-    zstd_leaves: Vec<Arc<[bool]>>,
+    /// Shared page-store factory for leaf columns compressed via thread-local Zstandard.
+    zstd_factory: Option<Arc<ZstdPageStoreFactory>>,
     /// Counts this file among active files while it holds an unflushed row group.
     active: Option<ActiveFile>,
     /// The size of the rows that the file has received,
@@ -191,7 +185,7 @@ struct RowGroup {
 /// The leaf columns of a top-level column of a row group.
 enum ColumnState {
     /// The column writers have encoded all rows that they have received.
-    Idle(Vec<ArrowColumnWriter>),
+    Idle(Vec<LeafWriter>),
     /// The last job of the column.
     Running(Job),
 }
@@ -200,9 +194,9 @@ enum ColumnState {
 enum ColumnOutput {
     /// The column writers, when the row group receives more rows, and the turn
     /// of the job to encode, when the next job of the column has started.
-    Open(Vec<ArrowColumnWriter>, Option<OwnedSemaphorePermit>),
+    Open(Vec<LeafWriter>, Option<OwnedSemaphorePermit>),
     /// The encoded leaf columns.
-    Closed(Vec<ArrowColumnChunk>),
+    Closed(Vec<EncodedColumnChunk>),
 }
 
 /// A task that is canceled when this is dropped.
@@ -243,7 +237,7 @@ impl ColumnState {
 
     /// The column writers, after the jobs of the column have ended,
     /// and the turn to encode that the last job has passed on.
-    async fn writers(self) -> Result<(Vec<ArrowColumnWriter>, Option<OwnedSemaphorePermit>)> {
+    async fn writers(self) -> Result<(Vec<LeafWriter>, Option<OwnedSemaphorePermit>)> {
         match self {
             Self::Idle(writers) => Ok((writers, None)),
             Self::Running(job) => match job.join().await? {
@@ -264,8 +258,6 @@ struct JobContext {
     memory: Arc<[AtomicUsize]>,
     /// The index of the top-level column of the job.
     index: usize,
-    /// Whether each leaf column of this top-level column uses Zstandard compression.
-    zstd_leaves: Arc<[bool]>,
     /// The size of the values that the jobs of the file have received and
     /// not encoded, and the part of it that this job has received.
     queued: Arc<AtomicUsize>,
@@ -293,30 +285,19 @@ impl ColumnEncoder {
         // The buffer grows with the data of the file, so that a small file
         // does not have a buffer of the size of the threshold.
         let buffer = SharedBuffer::new(0);
-        let options = ArrowWriterOptions::new()
-            .with_properties(props)
-            .with_skip_arrow_metadata(skip_arrow_metadata);
+        let (options, zstd_factory) =
+            configure_zstd_page_store(&schema, props, skip_arrow_metadata);
         let writer =
             ArrowWriter::try_new_with_options(buffer.clone(), Arc::clone(&schema), options)?;
         let (writer, row_group_writer_factory) = writer.into_serialized_writer()?;
         let mut leaf_counts = vec![0; schema.fields().len()];
-        let mut zstd_leaves = vec![vec![]; schema.fields().len()];
         let schema_descr = writer.schema_descr();
-        let writer_props = writer.properties();
         for leaf in 0..schema_descr.num_columns() {
             let column = schema_descr.get_column_root_idx(leaf);
             if let Some(count) = leaf_counts.get_mut(column) {
                 *count += 1;
             }
-            if let Some(leaves) = zstd_leaves.get_mut(column) {
-                let is_zstd = matches!(
-                    writer_props.compression(schema_descr.column(leaf).path()),
-                    Compression::ZSTD(_)
-                );
-                leaves.push(is_zstd);
-            }
         }
-        let zstd_leaves = zstd_leaves.into_iter().map(Arc::from).collect();
         let slab_bytes = resources.slab_bytes(schema.fields().len()).max(1);
         let row_group_column_bytes = vec![0; schema.fields().len()];
         Ok(Self {
@@ -340,7 +321,7 @@ impl ColumnEncoder {
             row_group_column_bytes,
             row_group_bytes: 0,
             leaf_counts,
-            zstd_leaves,
+            zstd_factory,
             active: None,
             input_bytes: 0,
             resources,
@@ -658,10 +639,12 @@ impl ColumnEncoder {
         match &mut self.open {
             Some(open) => Ok(open),
             open @ None => {
-                let mut writers = self
-                    .row_group_writer_factory
-                    .create_column_writers(self.started)?
-                    .into_iter();
+                let mut writers = LeafWriter::create_row_group(
+                    &self.row_group_writer_factory,
+                    self.started,
+                    self.zstd_factory.as_deref(),
+                )?
+                .into_iter();
                 self.started += 1;
                 let columns: Vec<_> = self
                     .leaf_counts
@@ -695,7 +678,6 @@ impl ColumnEncoder {
         let schema = Arc::clone(&self.schema);
         self.queued.fetch_add(slab.bytes(), Ordering::Relaxed);
         let queued = Arc::clone(&self.queued);
-        let zstd_leaves = self.zstd_leaves.clone();
         let open = self.open()?;
         open.rows += slab.rows;
         let mut column_bytes = slab.column_bytes.into_iter();
@@ -721,10 +703,6 @@ impl ColumnEncoder {
                 stop: Arc::clone(&stop),
                 memory: Arc::clone(&open.memory),
                 index,
-                zstd_leaves: zstd_leaves
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::from([])),
                 queued: Arc::clone(&queued),
                 bytes: column_bytes.next().unwrap_or(0),
                 followed: Arc::clone(&followed),
@@ -853,7 +831,7 @@ impl ColumnEncoder {
     }
 
     /// Adds the columns of a row group to the file.
-    async fn append(&mut self, chunks: Vec<ArrowColumnChunk>) -> Result<()> {
+    async fn append(&mut self, chunks: Vec<EncodedColumnChunk>) -> Result<()> {
         let mut row_group_writer = self.writer.next_row_group()?;
         for chunk in chunks {
             {
@@ -926,18 +904,7 @@ async fn encode_column(
         context.queued.fetch_sub(context.bytes, Ordering::Relaxed);
     };
     if !last {
-        let size = writers
-            .iter()
-            .zip(context.zstd_leaves.iter())
-            .map(|(writer, &is_zstd)| {
-                let zstd = if is_zstd && writer.get_estimated_total_bytes() > 0 {
-                    ZSTD_COMPRESSOR_BYTES
-                } else {
-                    0
-                };
-                writer.memory_size() + zstd
-            })
-            .sum();
+        let size = writers.iter().map(LeafWriter::memory_size).sum();
         report(size);
         let turn = context.followed.load(Ordering::Acquire).then_some(turn);
         return Ok(ColumnOutput::Open(writers, turn));
@@ -946,15 +913,10 @@ async fn encode_column(
         let _timer = context.resources.elapsed_compute().timer();
         writers
             .into_iter()
-            .map(|writer| writer.close())
+            .map(LeafWriter::close)
             .collect::<Result<Vec<_>>>()?
     };
-    report(
-        chunks
-            .iter()
-            .map(|chunk| chunk.close().bytes_written as usize)
-            .sum(),
-    );
+    report(chunks.iter().map(EncodedColumnChunk::bytes_written).sum());
     Ok(ColumnOutput::Closed(chunks))
 }
 
@@ -1018,11 +980,7 @@ fn combine(batches: &[RecordBatch]) -> Option<RecordBatch> {
 }
 
 /// Writes the leaf columns of an array of a top-level column to their column writers.
-fn encode_array(
-    field: &FieldRef,
-    array: &ArrayRef,
-    writers: &mut [ArrowColumnWriter],
-) -> Result<()> {
+fn encode_array(field: &FieldRef, array: &ArrayRef, writers: &mut [LeafWriter]) -> Result<()> {
     let leaves = compute_leaves(field.as_ref(), array)?;
     if leaves.len() != writers.len() {
         return Err(ParquetError::ArrowError(format!(
