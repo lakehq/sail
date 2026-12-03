@@ -241,6 +241,7 @@ pub(crate) async fn commit_snapshot_operation(
             metadata.ensure_required_format_fields();
         }
         let mut expiration: Option<Expiration> = None;
+        let mut staged_delete_files = None;
         let prepared = match &mut operation {
             ProcedureCommitOperation::Stats(operation) => {
                 operation
@@ -310,7 +311,7 @@ pub(crate) async fn commit_snapshot_operation(
                 }
             }
             ProcedureCommitOperation::RewritePositionDeleteFiles(operation) => {
-                operation
+                let prepared = operation
                     .prepare(
                         ctx,
                         &store_context,
@@ -318,7 +319,9 @@ pub(crate) async fn commit_snapshot_operation(
                         &metadata,
                         output_schema.clone(),
                     )
-                    .await?
+                    .await?;
+                staged_delete_files = Some(prepared.staged_files);
+                prepared.operation
             }
         };
         if !prepared.changed {
@@ -350,11 +353,8 @@ pub(crate) async fn commit_snapshot_operation(
                 store_context.statistics_object(ctx, path)
             })
             .await?
-        } else if matches!(
-            &operation,
-            ProcedureCommitOperation::RewritePositionDeleteFiles(_)
-        ) {
-            stage_files(&store_context, &prepared.staged_files, |path| {
+        } else if let Some(files) = staged_delete_files.take() {
+            stage_owned_files(&store_context, files, |path| {
                 let (store, object_path) = store_context.resolve(path)?;
                 Ok((store.clone(), object_path))
             })
@@ -757,6 +757,36 @@ async fn stage_files(
             )
             .await
         {
+            Ok(_) => cleanup.register_at(base, path),
+            Err(error) => {
+                cleanup.cleanup().await;
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(cleanup)
+}
+
+async fn stage_owned_files<G>(
+    store: &StoreContext,
+    files: Vec<(String, Vec<u8>, G)>,
+    resolve: impl Fn(&str) -> Result<(std::sync::Arc<dyn object_store::ObjectStore>, Path)>,
+) -> Result<CreatedPathCleanup> {
+    let mut cleanup = CreatedPathCleanup::new(store.clone());
+    for (path, bytes, guard) in files {
+        let (base, path) = resolve(&path)?;
+        let result = base
+            .put_opts(
+                &path,
+                bytes.into(),
+                object_store::PutOptions {
+                    mode: object_store::PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await;
+        drop(guard);
+        match result {
             Ok(_) => cleanup.register_at(base, path),
             Err(error) => {
                 cleanup.cleanup().await;

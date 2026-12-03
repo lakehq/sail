@@ -152,6 +152,18 @@ impl MemoryGuard {
         Self { tracker, bytes: 0 }
     }
 
+    fn try_grow(&mut self, delta: usize) -> Result<()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let next = self.bytes.checked_add(delta).ok_or_else(|| {
+            DataFusionError::Execution("Coordinator memory reservation overflow".into())
+        })?;
+        self.tracker.try_grow(delta)?;
+        self.bytes = next;
+        Ok(())
+    }
+
     fn try_resize(&mut self, target_bytes: usize) -> Result<()> {
         if target_bytes > self.bytes {
             let delta = target_bytes - self.bytes;
@@ -245,9 +257,94 @@ impl SharedStagedBudget {
     }
 }
 
-struct StagedBytesGuard {
+pub(crate) struct StagedBytesGuard {
     budget: Arc<SharedStagedBudget>,
     bytes: usize,
+}
+
+pub(crate) struct PreparedPositionDeleteRewrite {
+    pub(crate) operation: PreparedSnapshotOperation,
+    pub(crate) staged_files: Vec<(String, Vec<u8>, StagedBytesGuard)>,
+}
+
+fn estimate_literal_bytes(lit: &Literal) -> usize {
+    match lit {
+        Literal::Null => 0,
+        Literal::Primitive(PrimitiveLiteral::String(s)) => s.len(),
+        Literal::Primitive(PrimitiveLiteral::Binary(b)) => b.len(),
+        Literal::Primitive(_) => 0,
+        Literal::Struct(fields) => fields
+            .iter()
+            .map(|(name, inner)| {
+                name.len()
+                    .saturating_add(inner.as_ref().map_or(0, estimate_literal_bytes))
+                    .saturating_add(std::mem::size_of::<(String, Option<Literal>)>())
+            })
+            .sum(),
+        Literal::List(items) => items
+            .iter()
+            .map(|item| {
+                item.as_ref()
+                    .map_or(0, estimate_literal_bytes)
+                    .saturating_add(std::mem::size_of::<Option<Literal>>())
+            })
+            .sum(),
+        Literal::Map(entries) => entries
+            .iter()
+            .map(|(k, v)| {
+                estimate_literal_bytes(k)
+                    .saturating_add(v.as_ref().map_or(0, estimate_literal_bytes))
+                    .saturating_add(std::mem::size_of::<(Literal, Option<Literal>)>())
+            })
+            .sum(),
+    }
+}
+
+fn estimate_data_file_bytes(df: &DataFile) -> usize {
+    let mut bytes = std::mem::size_of::<DataFile>()
+        .saturating_add(df.file_path.len())
+        .saturating_add(df.referenced_data_file.as_ref().map_or(0, String::len))
+        .saturating_add(df.key_metadata.as_ref().map_or(0, Vec::len))
+        .saturating_add(df.split_offsets.len().saturating_mul(8))
+        .saturating_add(df.equality_ids.len().saturating_mul(4))
+        .saturating_add(
+            df.column_sizes
+                .len()
+                .saturating_add(df.value_counts.len())
+                .saturating_add(df.null_value_counts.len())
+                .saturating_add(df.nan_value_counts.len())
+                .saturating_mul(24),
+        );
+    for value in &df.partition {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<Option<Literal>>())
+            .saturating_add(value.as_ref().map_or(0, estimate_literal_bytes));
+    }
+    for datum in df.lower_bounds.values().chain(df.upper_bounds.values()) {
+        bytes = bytes.saturating_add(std::mem::size_of::<(i32, Datum)>());
+        match &datum.literal {
+            PrimitiveLiteral::String(s) => bytes = bytes.saturating_add(s.len()),
+            PrimitiveLiteral::Binary(b) => bytes = bytes.saturating_add(b.len()),
+            _ => {}
+        }
+    }
+    bytes
+}
+
+fn estimate_manifest_entry_bytes(entry: &ManifestEntry) -> usize {
+    std::mem::size_of::<ManifestEntry>().saturating_add(estimate_data_file_bytes(&entry.data_file))
+}
+
+fn estimate_candidate_bytes(candidate: &CandidateDeleteEntry) -> usize {
+    std::mem::size_of::<CandidateDeleteEntry>()
+        .saturating_add(candidate.key.manifest_path.len())
+        .saturating_add(estimate_data_file_bytes(&candidate.data_file))
+}
+
+fn estimate_live_data_file_bytes(file_path: &str) -> usize {
+    std::mem::size_of::<(String, LiveDataFile)>()
+        .saturating_add(file_path.len())
+        .saturating_add(32)
 }
 
 impl StagedBytesGuard {
@@ -553,7 +650,7 @@ impl RewritePositionDeleteFiles {
         table_url: &Url,
         metadata: &TableMetadata,
         output_schema: SchemaRef,
-    ) -> Result<PreparedSnapshotOperation> {
+    ) -> Result<PreparedPositionDeleteRewrite> {
         let tracker = CoordinatorMemoryTracker::new(ctx.memory_pool(), MAX_MATERIALIZED_BYTES);
         self.prepare_with_limits(
             ctx,
@@ -579,16 +676,19 @@ impl RewritePositionDeleteFiles {
         mut read_budget: ManifestReadBudget,
         memory_tracker: Arc<CoordinatorMemoryTracker>,
         max_output_bytes: usize,
-    ) -> Result<PreparedSnapshotOperation> {
+    ) -> Result<PreparedPositionDeleteRewrite> {
         let custom_snapshot_properties = session_snapshot_properties(ctx.session_config())
             .map_err(|error| DataFusionError::Plan(error.to_string()))?;
-        let empty = || -> Result<PreparedSnapshotOperation> {
-            Ok(PreparedSnapshotOperation {
-                changed: false,
-                requirements: vec![],
-                updates: vec![],
+        let empty = || -> Result<PreparedPositionDeleteRewrite> {
+            Ok(PreparedPositionDeleteRewrite {
+                operation: PreparedSnapshotOperation {
+                    changed: false,
+                    requirements: vec![],
+                    updates: vec![],
+                    staged_files: vec![],
+                    output: build_output(output_schema.clone(), 0, 0, 0, 0)?,
+                },
                 staged_files: vec![],
-                output: build_output(output_schema.clone(), 0, 0, 0, 0)?,
             })
         };
 
@@ -611,7 +711,6 @@ impl RewritePositionDeleteFiles {
             validate_v2_delete_format(&metadata.properties)?;
             PositionDeleteGranularity::from_properties(&metadata.properties)?
         };
-        let parquet_properties = delete_parquet_properties(&metadata.properties)?;
         let data_url =
             write_location::resolve_data_location_from_properties(&metadata.properties, table_url)?;
 
@@ -648,6 +747,7 @@ impl RewritePositionDeleteFiles {
         }
 
         let mut loaded_delete_manifests = Vec::with_capacity(delete_manifests.len());
+        let mut manifests_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
         let mut untouched_delete_manifests = Vec::new();
         let mut source_schema_by_spec: HashMap<i32, (Arc<IcebergSchema>, i32)> = HashMap::new();
         let mut matching_candidates = Vec::new();
@@ -655,6 +755,7 @@ impl RewritePositionDeleteFiles {
             HashMap::new();
         let mut all_live_legacy_by_partition: HashMap<PartitionKey, Vec<CandidateDeleteEntry>> =
             HashMap::new();
+        let mut candidates_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
 
         for mut descriptor in delete_manifests {
             let spec = specs_by_id
@@ -676,6 +777,10 @@ impl RewritePositionDeleteFiles {
                 if missing_counts(&descriptor) {
                     let (_, entries, _) =
                         read_entries(store, &descriptor, &mut read_budget).await?;
+                    let mut temp_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
+                    let entry_bytes: usize =
+                        entries.iter().map(estimate_manifest_entry_bytes).sum();
+                    temp_guard.try_grow(entry_bytes)?;
                     populate_counts(&mut descriptor, &entries)?;
                 }
                 untouched_delete_manifests.push(descriptor);
@@ -683,6 +788,9 @@ impl RewritePositionDeleteFiles {
             }
             let (mut manifest_metadata, entries, _) =
                 read_entries(store, &descriptor, &mut read_budget).await?;
+            let manifest_entries_bytes: usize =
+                entries.iter().map(estimate_manifest_entry_bytes).sum();
+            manifests_guard.try_grow(manifest_entries_bytes)?;
             if missing_counts(&descriptor) {
                 populate_counts(&mut descriptor, &entries)?;
             }
@@ -721,11 +829,13 @@ impl RewritePositionDeleteFiles {
                     size_bytes,
                     data_sequence_number: seq,
                 };
+                let candidate_bytes = estimate_candidate_bytes(&candidate);
                 if candidate.data_file.is_deletion_vector() {
                     let pkey = PartitionKey::new(
                         candidate.data_file.partition_spec_id,
                         &candidate.data_file.partition,
                     );
+                    candidates_guard.try_grow(candidate_bytes)?;
                     all_live_puffin_by_partition
                         .entry(pkey)
                         .or_default()
@@ -735,6 +845,7 @@ impl RewritePositionDeleteFiles {
                         candidate.data_file.partition_spec_id,
                         &candidate.data_file.partition,
                     );
+                    candidates_guard.try_grow(candidate_bytes)?;
                     all_live_legacy_by_partition
                         .entry(pkey)
                         .or_default()
@@ -749,10 +860,16 @@ impl RewritePositionDeleteFiles {
                         pred.partition(spec, &entry.data_file.partition).may_match()
                     })
                 {
+                    candidates_guard.try_grow(candidate_bytes)?;
                     matching_candidates.push(candidate);
                 }
             }
-            loaded_delete_manifests.push((descriptor, manifest_metadata, entries));
+            loaded_delete_manifests.push((
+                descriptor,
+                manifest_metadata,
+                entries,
+                manifest_entries_bytes,
+            ));
         }
 
         if matching_candidates.is_empty() {
@@ -763,6 +880,14 @@ impl RewritePositionDeleteFiles {
         if planned_groups.is_empty() {
             return empty();
         }
+        let retained_candidate_bytes: usize = planned_groups
+            .iter()
+            .flat_map(|group| group.entries.iter())
+            .chain(all_live_puffin_by_partition.values().flatten())
+            .chain(all_live_legacy_by_partition.values().flatten())
+            .map(estimate_candidate_bytes)
+            .sum();
+        candidates_guard.try_resize(retained_candidate_bytes)?;
 
         let affected_partitions: HashSet<PartitionKey> = planned_groups
             .iter()
@@ -775,6 +900,7 @@ impl RewritePositionDeleteFiles {
         // missing counts and indexing live data files for affected partitions in a single pass.
         let mut live_data_files: HashMap<PartitionKey, HashMap<String, LiveDataFile>> =
             HashMap::new();
+        let mut live_data_files_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
         for descriptor in &mut data_manifests {
             let needs_counts = missing_counts(descriptor);
             let manifest_may_match = match (
@@ -793,6 +919,9 @@ impl RewritePositionDeleteFiles {
                 continue;
             }
             let (_, entries, _) = read_entries(store, descriptor, &mut read_budget).await?;
+            let mut data_manifest_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
+            let manifest_bytes: usize = entries.iter().map(estimate_manifest_entry_bytes).sum();
+            data_manifest_guard.try_grow(manifest_bytes)?;
             if needs_counts {
                 populate_counts(descriptor, &entries)?;
             }
@@ -811,7 +940,12 @@ impl RewritePositionDeleteFiles {
                         continue;
                     }
                     let seq = entry.sequence_number.unwrap_or(0);
-                    live_data_files.entry(pkey).or_default().insert(
+                    let entry_bytes = estimate_live_data_file_bytes(&entry.data_file.file_path);
+                    let partition_map = live_data_files.entry(pkey).or_default();
+                    if !partition_map.contains_key(&entry.data_file.file_path) {
+                        live_data_files_guard.try_grow(entry_bytes)?;
+                    }
+                    partition_map.insert(
                         entry.data_file.file_path,
                         LiveDataFile {
                             sequence_number: seq,
@@ -820,6 +954,7 @@ impl RewritePositionDeleteFiles {
                     );
                 }
             }
+            drop(data_manifest_guard);
         }
 
         let format_version = metadata.format_version;
@@ -828,8 +963,7 @@ impl RewritePositionDeleteFiles {
         let mut replaced_keys: HashSet<DeleteEntryKey> = HashSet::new();
         let mut rewritten_files_count: usize = 0;
         let mut rewritten_bytes_count: u64 = 0;
-        let mut staged_files: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut staged_guards: Vec<StagedBytesGuard> = Vec::new();
+        let mut staged_files: Vec<(String, Vec<u8>, StagedBytesGuard)> = Vec::new();
         let mut added_entries: Vec<AddedDeleteEntry> = Vec::new();
         let mut changed_partitions: HashSet<PartitionKey> = HashSet::new();
 
@@ -1063,8 +1197,7 @@ impl RewritePositionDeleteFiles {
                     encoder_guard.try_resize(encoder.buffered_bytes())?;
                     if let Some(puffin_file) = rolled {
                         let guard = staged_budget.try_reserve(puffin_file.bytes.len())?;
-                        staged_guards.push(guard);
-                        staged_files.push((puffin_file.file_path, puffin_file.bytes));
+                        staged_files.push((puffin_file.file_path, puffin_file.bytes, guard));
                         for df in puffin_file.entries {
                             let ref_path = df.referenced_data_file.as_deref().unwrap_or_default();
                             let data_sequence_number =
@@ -1081,8 +1214,7 @@ impl RewritePositionDeleteFiles {
                 drop(encoder_guard);
                 if let Some(puffin_file) = final_puffin {
                     let guard = staged_budget.try_reserve(puffin_file.bytes.len())?;
-                    staged_guards.push(guard);
-                    staged_files.push((puffin_file.file_path, puffin_file.bytes));
+                    staged_files.push((puffin_file.file_path, puffin_file.bytes, guard));
                     for df in puffin_file.entries {
                         let ref_path = df.referenced_data_file.as_deref().unwrap_or_default();
                         let data_sequence_number =
@@ -1098,6 +1230,7 @@ impl RewritePositionDeleteFiles {
             // Stream V2 groups incrementally: each in-flight group collects its positions,
             // encodes its Parquet delete files lazily chunk-by-chunk, and immediately drops
             // its position bitmaps before the next group begins.
+            let parquet_properties = delete_parquet_properties(&metadata.properties)?;
             let write_max_file_size = options.write_max_file_size;
             let group_futures: Vec<_> = planned_groups
                 .into_iter()
@@ -1149,8 +1282,7 @@ impl RewritePositionDeleteFiles {
                 )?;
                 changed_partitions.insert(group.partition_key);
                 for (file_path, bytes, df, guard) in group_written {
-                    staged_guards.push(guard);
-                    staged_files.push((file_path, bytes));
+                    staged_files.push((file_path, bytes, guard));
                     added_entries.push(AddedDeleteEntry {
                         data_file: df,
                         data_sequence_number: group.max_data_sequence_number,
@@ -1158,6 +1290,11 @@ impl RewritePositionDeleteFiles {
                 }
             }
         }
+        drop(all_live_puffin_by_partition);
+        drop(all_live_legacy_by_partition);
+        drop(candidates_guard);
+        drop(live_data_files);
+        drop(live_data_files_guard);
 
         let added_files_count = added_entries.len();
         let added_bytes_count = added_entries.iter().try_fold(0u64, |acc, item| {
@@ -1183,7 +1320,9 @@ impl RewritePositionDeleteFiles {
         let mut removed_position_deletes: u64 = 0;
         let mut final_delete_manifests: Vec<ManifestFile> = untouched_delete_manifests;
 
-        for (descriptor, manifest_metadata, entries) in loaded_delete_manifests {
+        for (descriptor, manifest_metadata, entries, manifest_entries_bytes) in
+            loaded_delete_manifests
+        {
             let has_replaced = entries.iter().enumerate().any(|(ordinal, entry)| {
                 EntrySelection::live().matches(entry)
                     && replaced_keys.contains(&DeleteEntryKey {
@@ -1192,6 +1331,8 @@ impl RewritePositionDeleteFiles {
                     })
             });
             if !has_replaced {
+                drop(entries);
+                manifests_guard.shrink_by(manifest_entries_bytes);
                 final_delete_manifests.push(descriptor);
                 continue;
             }
@@ -1227,10 +1368,11 @@ impl RewritePositionDeleteFiles {
                         .map_err(DataFusionError::Execution)?;
                 }
             }
+            manifests_guard.shrink_by(manifest_entries_bytes);
             let bytes = writer
                 .to_avro_bytes_v2()
                 .map_err(DataFusionError::Execution)?;
-            staged_guards.push(staged_budget.try_reserve(bytes.len())?);
+            let guard = staged_budget.try_reserve(bytes.len())?;
             let path = format!("metadata/delete-m-{}.avro", uuid::Uuid::new_v4());
             let mut new_descriptor = writer
                 .into_manifest_file(
@@ -1240,9 +1382,10 @@ impl RewritePositionDeleteFiles {
                 )
                 .map_err(DataFusionError::Execution)?;
             new_descriptor.manifest_length = bytes.len() as i64;
-            staged_files.push((path, bytes));
+            staged_files.push((path, bytes, guard));
             final_delete_manifests.push(new_descriptor);
         }
+        drop(manifests_guard);
 
         let mut added_by_spec: BTreeMap<i32, Vec<AddedDeleteEntry>> = BTreeMap::new();
         for item in added_entries {
@@ -1292,7 +1435,7 @@ impl RewritePositionDeleteFiles {
             let bytes = writer
                 .to_avro_bytes_v2()
                 .map_err(DataFusionError::Execution)?;
-            staged_guards.push(staged_budget.try_reserve(bytes.len())?);
+            let guard = staged_budget.try_reserve(bytes.len())?;
             let path = format!("metadata/delete-m-{}.avro", uuid::Uuid::new_v4());
             let mut new_descriptor = writer
                 .into_manifest_file(
@@ -1302,7 +1445,7 @@ impl RewritePositionDeleteFiles {
                 )
                 .map_err(DataFusionError::Execution)?;
             new_descriptor.manifest_length = bytes.len() as i64;
-            staged_files.push((path, bytes));
+            staged_files.push((path, bytes, guard));
             final_delete_manifests.push(new_descriptor);
         }
 
@@ -1358,9 +1501,8 @@ impl RewritePositionDeleteFiles {
                 staged_budget.remaining(),
             )
             .map_err(DataFusionError::Execution)?;
-        staged_guards.push(staged_budget.try_reserve(list_bytes.len())?);
-        staged_files.push((list_path.clone(), list_bytes));
-        drop(staged_guards);
+        let list_guard = staged_budget.try_reserve(list_bytes.len())?;
+        staged_files.push((list_path.clone(), list_bytes, list_guard));
 
         let mut snapshot = SnapshotBuilder::new()
             .with_snapshot_id(snapshot_id)
@@ -1401,18 +1543,21 @@ impl RewritePositionDeleteFiles {
             },
         ];
 
-        Ok(PreparedSnapshotOperation {
-            changed: true,
-            requirements,
-            updates,
+        Ok(PreparedPositionDeleteRewrite {
+            operation: PreparedSnapshotOperation {
+                changed: true,
+                requirements,
+                updates,
+                staged_files: vec![],
+                output: build_output(
+                    output_schema,
+                    rewritten_files_count,
+                    added_files_count,
+                    rewritten_bytes_count,
+                    added_bytes_count,
+                )?,
+            },
             staged_files,
-            output: build_output(
-                output_schema,
-                rewritten_files_count,
-                added_files_count,
-                rewritten_bytes_count,
-                added_bytes_count,
-            )?,
         })
     }
 }
@@ -2990,8 +3135,16 @@ mod tests {
             )
             .await
             .expect("normal prepare");
-        assert!(prepared.changed);
+        assert!(prepared.operation.changed);
         assert!(tracker.peak_bytes() > 0);
+        let staged_total: usize = prepared
+            .staged_files
+            .iter()
+            .map(|(_, bytes, _)| bytes.len())
+            .sum();
+        assert!(staged_total > 0);
+        assert_eq!(tracker.state.lock().expect("lock").1, staged_total);
+        drop(prepared);
         assert_eq!(tracker.state.lock().expect("lock").1, 0);
     }
 
@@ -3315,7 +3468,8 @@ mod tests {
             )
             .await
             .expect("excluded p=2 manifests must be pruned without reading");
-        assert!(prepared.changed);
+        assert!(prepared.operation.changed);
+        drop(prepared);
         assert_eq!(tracker.state.lock().expect("lock").1, 0);
     }
 
@@ -3615,7 +3769,10 @@ mod tests {
             partition_specs: vec![spec],
             default_spec_id: 0,
             last_partition_id: 1000,
-            properties: HashMap::new(),
+            properties: HashMap::from([(
+                PARQUET_COMPRESSION_CODEC_PROPERTY.to_string(),
+                "brotli".to_string(),
+            )]),
             current_snapshot_id: Some(10),
             snapshots: vec![snapshot],
             snapshot_log: vec![],
@@ -3649,9 +3806,9 @@ mod tests {
                 MAX_OUTPUT_BYTES,
             )
             .await
-            .expect("v3 rewrite");
+            .expect("v3 rewrite must ignore unsupported Parquet codec properties");
         assert!(
-            !prepared.changed,
+            !prepared.operation.changed,
             "native Puffin DVs in partition B must not be rewritten when partition A's legacy file is below min-input-files"
         );
     }
