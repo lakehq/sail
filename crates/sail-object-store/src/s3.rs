@@ -2,6 +2,7 @@
 
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use aws_config::identity::IdentityCache;
@@ -18,11 +19,15 @@ use aws_smithy_runtime_api::client::runtime_components::{
 };
 use aws_smithy_types::config_bag::ConfigBag;
 use datafusion_common::plan_datafusion_err;
-use log::debug;
-use object_store::aws::{
-    AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential, resolve_bucket_region,
+use log::{debug, warn};
+use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpRequestBody,
+    ReqwestConnector,
 };
-use object_store::{ClientOptions, CredentialProvider};
+use object_store::{BackoffConfig, ClientOptions, CredentialProvider, RetryConfig};
+use rand::RngExt;
+use reqwest::{Method, StatusCode};
 use tokio::sync::OnceCell;
 use url::Url;
 
@@ -104,9 +109,91 @@ impl CredentialProvider for S3CredentialProvider {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum BucketRegionError {
+    #[error("Bucket '{bucket}' not found")]
+    BucketNotFound { bucket: String },
+
+    #[error(
+        "Failed to resolve region for bucket '{bucket}' from {endpoint} after {retries} retries: {source}"
+    )]
+    ResolveRegion {
+        bucket: String,
+        endpoint: String,
+        retries: usize,
+        source: HttpError,
+    },
+
+    #[error(
+        "Failed to resolve region for bucket '{bucket}' from {endpoint} after {retries} retries: server returned status {status}"
+    )]
+    HttpStatus {
+        bucket: String,
+        endpoint: String,
+        status: StatusCode,
+        retries: usize,
+    },
+
+    #[error("Failed to parse the region for bucket '{bucket}' from {endpoint} (status {status})")]
+    RegionParse {
+        bucket: String,
+        endpoint: String,
+        status: StatusCode,
+    },
+
+    #[error("Invalid bucket region endpoint '{endpoint}': {source}")]
+    InvalidEndpoint {
+        endpoint: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+impl From<BucketRegionError> for object_store::Error {
+    fn from(source: BucketRegionError) -> Self {
+        Self::Generic {
+            store: "S3",
+            source: Box::new(source),
+        }
+    }
+}
+
+/// Exponential backoff with decorrelated jitter matching `object_store`.
+struct Backoff {
+    init_backoff: f64,
+    next_backoff_secs: f64,
+    max_backoff_secs: f64,
+    base: f64,
+}
+
+impl Backoff {
+    fn new(config: &BackoffConfig) -> Self {
+        let init_backoff = config.init_backoff.as_secs_f64();
+        let max_backoff_secs = config.max_backoff.as_secs_f64();
+        Self {
+            init_backoff,
+            next_backoff_secs: init_backoff.min(max_backoff_secs),
+            max_backoff_secs,
+            base: config.base,
+        }
+    }
+
+    fn next(&mut self) -> Duration {
+        let upper = self.next_backoff_secs * self.base;
+        let rand_backoff = if upper > self.init_backoff {
+            rand::rng().random_range(self.init_backoff..upper)
+        } else {
+            self.init_backoff
+        };
+        let next_backoff = self.max_backoff_secs.min(rand_backoff);
+        Duration::from_secs_f64(std::mem::replace(&mut self.next_backoff_secs, next_backoff))
+    }
+}
+
 pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
     debug!("Creating S3 object store for url: {url}");
     let mut builder = AmazonS3Builder::from_env();
+    let client_options = client_options_from_env();
+    let has_env_endpoint = has_custom_endpoint(&builder);
     let config = DEFAULT_AWS_CONFIG
         .get_or_init(|| aws_config::defaults(BehaviorVersion::latest()).load())
         .await;
@@ -128,27 +215,259 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
                 "S3 bucket name must be specified in url: {url}"
             )),
         })?;
-    let region = builder.get_config_value(&AmazonS3ConfigKey::Region);
-    debug!("S3 object store bucket: {bucket} region from builder: {region:?}");
+    let region = builder
+        .get_config_value(&AmazonS3ConfigKey::Region)
+        .filter(|r| !r.is_empty());
+    let configured_region = region.clone().or_else(|| {
+        config
+            .region()
+            .map(|r| r.to_string())
+            .filter(|r| !r.is_empty())
+    });
+    let virtual_hosted_style = builder
+        .get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest)
+        .as_deref()
+        == Some("true");
+    debug!(
+        "S3 object store bucket: {bucket} region from builder: {region:?} configured region: {configured_region:?}"
+    );
 
     if should_resolve_bucket_region(&builder, url)? {
-        debug!("Resolving S3 bucket region for url: {url} bucket: {bucket}");
-        let region = resolve_bucket_region(bucket.as_str(), &ClientOptions::default()).await?;
-        debug!("S3 object store bucket: {bucket} resolved region: {region}");
+        let region = resolve_s3_bucket_region(
+            url,
+            bucket.as_str(),
+            configured_region.as_deref(),
+            virtual_hosted_style,
+            &client_options,
+            &RetryConfig::default(),
+        )
+        .await?;
         builder = builder.with_region(region);
-    } else if region.is_none_or(|r| r.is_empty()) {
-        let region = match config.region() {
-            Some(region) if !region.as_ref().is_empty() => region.to_string(),
-            _ => {
-                debug!("Resolving S3 bucket region for url: {url} bucket: {bucket}");
-                resolve_bucket_region(bucket.as_str(), &ClientOptions::default()).await?
-            }
-        };
-        debug!("S3 object store bucket: {bucket} resolved region: {region}");
-        builder = builder.with_region(region);
+    } else if region.is_none() {
+        if let Some(configured_region) = configured_region {
+            debug!("S3 object store bucket: {bucket} using configured region: {configured_region}");
+            builder = builder.with_region(configured_region);
+        } else if !has_env_endpoint && url.scheme() != "oss" {
+            let region = resolve_s3_bucket_region(
+                url,
+                bucket.as_str(),
+                None,
+                virtual_hosted_style,
+                &client_options,
+                &RetryConfig::default(),
+            )
+            .await?;
+            builder = builder.with_region(region);
+        }
     }
 
     builder.build()
+}
+
+fn client_options_from_env() -> ClientOptions {
+    parse_client_options(
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    )
+}
+
+fn parse_client_options<I, K, V>(vars: I) -> ClientOptions
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let mut options = ClientOptions::new();
+    for (key, value) in vars {
+        let key = key.as_ref();
+        if key.starts_with("AWS_")
+            && let Ok(AmazonS3ConfigKey::Client(config_key)) = key.to_ascii_lowercase().parse()
+        {
+            options = options.with_config(config_key, value.as_ref());
+        }
+    }
+    options
+}
+
+fn has_custom_endpoint(builder: &AmazonS3Builder) -> bool {
+    builder
+        .get_config_value(&AmazonS3ConfigKey::Endpoint)
+        .is_some_and(|endpoint| !endpoint.is_empty())
+        || builder
+            .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+            .is_some_and(|endpoint| !endpoint.is_empty())
+}
+
+fn bucket_region_endpoint(
+    bucket: &str,
+    configured_region: Option<&str>,
+    virtual_hosted_style: bool,
+) -> String {
+    // S3 wildcard TLS certificates (*.s3[.<region>].amazonaws.com) only cover one DNS label.
+    // Dotted bucket names therefore always use path-style requests.
+    let use_virtual_hosted = virtual_hosted_style && !bucket.contains('.');
+    match (configured_region, use_virtual_hosted) {
+        (Some(region), true) => format!("https://{bucket}.s3.{region}.amazonaws.com"),
+        (Some(region), false) => format!("https://s3.{region}.amazonaws.com/{bucket}"),
+        (None, true) => format!("https://{bucket}.s3.amazonaws.com"),
+        (None, false) => format!("https://s3.amazonaws.com/{bucket}"),
+    }
+}
+
+async fn resolve_s3_bucket_region(
+    url: &Url,
+    bucket: &str,
+    configured_region: Option<&str>,
+    virtual_hosted_style: bool,
+    client_options: &ClientOptions,
+    retry_config: &RetryConfig,
+) -> object_store::Result<String> {
+    let client = ReqwestConnector::default().connect(client_options)?;
+    resolve_bucket_region_with_fallback(
+        &client,
+        url,
+        bucket,
+        configured_region,
+        virtual_hosted_style,
+        retry_config,
+    )
+    .await
+}
+
+async fn resolve_bucket_region_with_fallback(
+    client: &HttpClient,
+    url: &Url,
+    bucket: &str,
+    configured_region: Option<&str>,
+    virtual_hosted_style: bool,
+    retry_config: &RetryConfig,
+) -> object_store::Result<String> {
+    let endpoint = bucket_region_endpoint(bucket, configured_region, virtual_hosted_style);
+    debug!("Resolving S3 bucket region for url: {url} bucket: {bucket} via endpoint: {endpoint}");
+    match resolve_bucket_region_with_client(client, bucket, &endpoint, retry_config).await {
+        Ok(region) => {
+            debug!("S3 object store bucket: {bucket} resolved region: {region}");
+            Ok(region)
+        }
+        Err(err) => {
+            if let Some(fallback_region) = configured_region {
+                warn!(
+                    "Failed to resolve S3 bucket region for url: {url} bucket: {bucket} via endpoint: {endpoint}: {err}. Falling back to configured region: {fallback_region}"
+                );
+                Ok(fallback_region.to_string())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn resolve_bucket_region_with_client(
+    client: &HttpClient,
+    bucket: &str,
+    endpoint: &str,
+    retry_config: &RetryConfig,
+) -> object_store::Result<String> {
+    let mut template = HttpRequest::new(HttpRequestBody::empty());
+    *template.method_mut() = Method::HEAD;
+    *template.uri_mut() =
+        endpoint
+            .parse()
+            .map_err(|source| BucketRegionError::InvalidEndpoint {
+                endpoint: endpoint.to_string(),
+                source: Box::new(source),
+            })?;
+    let mut backoff = Backoff::new(&retry_config.backoff);
+    let mut retries = 0;
+    let start = Instant::now();
+
+    loop {
+        let request = template.clone();
+
+        match client.execute(request).await {
+            Ok(response) => {
+                let status = response.status();
+                if status == StatusCode::NOT_FOUND {
+                    return Err(BucketRegionError::BucketNotFound {
+                        bucket: bucket.to_string(),
+                    }
+                    .into());
+                }
+
+                let is_retryable = status.is_server_error()
+                    || status == StatusCode::TOO_MANY_REQUESTS
+                    || status == StatusCode::REQUEST_TIMEOUT;
+
+                if !is_retryable {
+                    if let Some(region) = response
+                        .headers()
+                        .get("x-amz-bucket-region")
+                        .and_then(|x| x.to_str().ok())
+                        .filter(|r| !r.is_empty())
+                    {
+                        return Ok(region.to_string());
+                    }
+                    return Err(BucketRegionError::RegionParse {
+                        bucket: bucket.to_string(),
+                        endpoint: endpoint.to_string(),
+                        status,
+                    }
+                    .into());
+                }
+
+                if retries >= retry_config.max_retries
+                    || start.elapsed() > retry_config.retry_timeout
+                {
+                    return Err(BucketRegionError::HttpStatus {
+                        bucket: bucket.to_string(),
+                        endpoint: endpoint.to_string(),
+                        status,
+                        retries,
+                    }
+                    .into());
+                }
+
+                retries += 1;
+                let sleep = backoff.next();
+                debug!(
+                    "Retrying S3 bucket region lookup for bucket: {bucket} via endpoint: {endpoint} after status {status}, backing off for {sleep:?}, retry {retries} of {}",
+                    retry_config.max_retries
+                );
+                tokio::time::sleep(sleep).await;
+            }
+            Err(err) => {
+                let is_retryable = matches!(
+                    err.kind(),
+                    HttpErrorKind::Connect
+                        | HttpErrorKind::Request
+                        | HttpErrorKind::Timeout
+                        | HttpErrorKind::Interrupted
+                );
+
+                if !is_retryable
+                    || retries >= retry_config.max_retries
+                    || start.elapsed() > retry_config.retry_timeout
+                {
+                    return Err(BucketRegionError::ResolveRegion {
+                        bucket: bucket.to_string(),
+                        endpoint: endpoint.to_string(),
+                        retries,
+                        source: err,
+                    }
+                    .into());
+                }
+
+                retries += 1;
+                let sleep = backoff.next();
+                debug!(
+                    "Retrying S3 bucket region lookup for bucket: {bucket} via endpoint: {endpoint} after transport error {:?}: {err}, backing off for {sleep:?}, retry {retries} of {}",
+                    err.kind(),
+                    retry_config.max_retries
+                );
+                tokio::time::sleep(sleep).await;
+            }
+        }
+    }
 }
 
 /// Discover ordinary AWS bucket regions without overriding explicit URL or endpoint settings.
@@ -156,7 +475,7 @@ fn should_resolve_bucket_region(
     builder: &AmazonS3Builder,
     url: &Url,
 ) -> object_store::Result<bool> {
-    // Parse without environment settings to distinguish a URL's region from the
+    // Parse without environment settings to distinguish a URL region from the
     // process default, which may belong to compute rather than this bucket.
     let url_builder = parse_s3_url(AmazonS3Builder::new(), url)?;
     Ok(url.scheme() != "oss"
@@ -166,9 +485,7 @@ fn should_resolve_bucket_region(
         && url_builder
             .get_config_value(&AmazonS3ConfigKey::Endpoint)
             .is_none()
-        && builder
-            .get_config_value(&AmazonS3ConfigKey::Endpoint)
-            .is_none_or(|endpoint| endpoint.is_empty())
+        && !has_custom_endpoint(builder)
         && builder
             .get_config_value(&AmazonS3ConfigKey::S3Express)
             .as_deref()
@@ -296,7 +613,82 @@ pub fn parse_s3_url(
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use object_store::ClientConfigKey;
+    use object_store::client::{HttpResponse, HttpResponseBody, HttpService};
+
     use super::*;
+
+    type MockAction = Box<dyn FnMut(&HttpRequest) -> Result<HttpResponse, HttpError> + Send>;
+
+    #[derive(Clone)]
+    struct MockHttpService {
+        actions: Arc<Mutex<VecDeque<MockAction>>>,
+        requests: Arc<Mutex<Vec<(Method, String)>>>,
+    }
+
+    impl std::fmt::Debug for MockHttpService {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MockHttpService").finish()
+        }
+    }
+
+    impl MockHttpService {
+        fn new(actions: Vec<MockAction>) -> Self {
+            Self {
+                actions: Arc::new(Mutex::new(actions.into())),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn recorded_requests(&self) -> Vec<(Method, String)> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl HttpService for MockHttpService {
+        async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((req.method().clone(), req.uri().to_string()));
+            let mut action = self.actions.lock().unwrap().pop_front().unwrap();
+            action(&req)
+        }
+    }
+
+    fn response_with_region(status: StatusCode, region: Option<&str>) -> MockAction {
+        let region = region.map(ToString::to_string);
+        Box::new(move |_| {
+            let mut response = HttpResponse::new(HttpResponseBody::from(Vec::new()));
+            *response.status_mut() = status;
+            if let Some(region) = &region {
+                response
+                    .headers_mut()
+                    .insert("x-amz-bucket-region", region.parse().unwrap());
+            }
+            Ok(response)
+        })
+    }
+
+    fn transport_error(kind: HttpErrorKind, message: &'static str) -> MockAction {
+        Box::new(move |_| Err(HttpError::new(kind, std::io::Error::other(message))))
+    }
+
+    fn fast_retry_config(max_retries: usize) -> RetryConfig {
+        RetryConfig {
+            backoff: BackoffConfig {
+                init_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                base: 2.0,
+            },
+            max_retries,
+            retry_timeout: Duration::from_secs(10),
+        }
+    }
 
     /// Bucket discovery ignores process regions while preserving explicit storage settings.
     #[test]
@@ -341,6 +733,221 @@ mod tests {
         )
         .unwrap();
         assert!(!should_resolve_bucket_region(&builder, &url).unwrap());
+
+        let builder = parse_s3_url(
+            AmazonS3Builder::new()
+                .with_region("us-east-1")
+                .with_config(AmazonS3ConfigKey::S3Endpoint, "http://localhost:9000"),
+            &url,
+        )
+        .unwrap();
+        assert!(!should_resolve_bucket_region(&builder, &url).unwrap());
+    }
+
+    #[test]
+    fn bucket_region_endpoint_targets_regional_or_global_endpoint() {
+        assert_eq!(
+            bucket_region_endpoint("my-bucket", Some("eu-west-1"), false),
+            "https://s3.eu-west-1.amazonaws.com/my-bucket"
+        );
+        assert_eq!(
+            bucket_region_endpoint("my-bucket", Some("eu-west-1"), true),
+            "https://my-bucket.s3.eu-west-1.amazonaws.com"
+        );
+        assert_eq!(
+            bucket_region_endpoint("my.dotted.bucket", Some("eu-west-1"), true),
+            "https://s3.eu-west-1.amazonaws.com/my.dotted.bucket"
+        );
+        assert_eq!(
+            bucket_region_endpoint("my-bucket", None, false),
+            "https://s3.amazonaws.com/my-bucket"
+        );
+        assert_eq!(
+            bucket_region_endpoint("my-bucket", None, true),
+            "https://my-bucket.s3.amazonaws.com"
+        );
+        assert_eq!(
+            bucket_region_endpoint("my.dotted.bucket", None, true),
+            "https://s3.amazonaws.com/my.dotted.bucket"
+        );
+    }
+
+    #[test]
+    fn parse_client_options_applies_aws_client_env_vars() {
+        let options = parse_client_options([
+            ("AWS_CONNECT_TIMEOUT", "12s"),
+            ("AWS_TIMEOUT", "45s"),
+            ("AWS_PROXY_URL", "http://proxy.internal:8080"),
+            ("AWS_PROXY_EXCLUDES", "localhost"),
+            ("AWS_ALLOW_HTTP", "true"),
+            ("AWS_ALLOW_INVALID_CERTIFICATES", "true"),
+            ("AWS_REGION", "us-east-1"),
+            ("TIMEOUT", "1s"),
+        ]);
+
+        assert_eq!(
+            options.get_config_value(&ClientConfigKey::ConnectTimeout),
+            Some("12s".to_string())
+        );
+        assert_eq!(
+            options.get_config_value(&ClientConfigKey::Timeout),
+            Some("45s".to_string())
+        );
+        assert_eq!(
+            options.get_config_value(&ClientConfigKey::ProxyUrl),
+            Some("http://proxy.internal:8080".to_string())
+        );
+        assert_eq!(
+            options.get_config_value(&ClientConfigKey::ProxyExcludes),
+            Some("localhost".to_string())
+        );
+        assert_eq!(
+            options.get_config_value(&ClientConfigKey::AllowHttp),
+            Some("true".to_string())
+        );
+        assert_eq!(
+            options.get_config_value(&ClientConfigKey::AllowInvalidCertificates),
+            Some("true".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_bucket_region_retries_transient_errors_against_regional_endpoint() {
+        let mock = MockHttpService::new(vec![
+            transport_error(HttpErrorKind::Connect, "connect reset"),
+            transport_error(HttpErrorKind::Timeout, "connect timeout"),
+            response_with_region(StatusCode::SERVICE_UNAVAILABLE, None),
+            response_with_region(StatusCode::TOO_MANY_REQUESTS, None),
+            response_with_region(StatusCode::MOVED_PERMANENTLY, Some("ap-south-1")),
+        ]);
+        let client = HttpClient::new(mock.clone());
+        let url = Url::parse("s3://cross-region-bucket/data").unwrap();
+
+        let region = resolve_bucket_region_with_fallback(
+            &client,
+            &url,
+            "cross-region-bucket",
+            Some("us-east-1"),
+            false,
+            &fast_retry_config(5),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(region, "ap-south-1");
+        let requests = mock.recorded_requests();
+        assert_eq!(requests.len(), 5);
+        for (method, uri) in requests {
+            assert_eq!(method, Method::HEAD);
+            assert_eq!(
+                uri,
+                "https://s3.us-east-1.amazonaws.com/cross-region-bucket"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_bucket_region_accepts_403_with_region_header() {
+        let mock = MockHttpService::new(vec![response_with_region(
+            StatusCode::FORBIDDEN,
+            Some("eu-west-1"),
+        )]);
+        let client = HttpClient::new(mock.clone());
+        let url = Url::parse("s3://private-bucket/data").unwrap();
+
+        let region = resolve_bucket_region_with_fallback(
+            &client,
+            &url,
+            "private-bucket",
+            Some("eu-west-1"),
+            false,
+            &fast_retry_config(3),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(region, "eu-west-1");
+        assert_eq!(
+            mock.recorded_requests(),
+            vec![(
+                Method::HEAD,
+                "https://s3.eu-west-1.amazonaws.com/private-bucket".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_bucket_region_does_not_retry_non_retryable_errors() {
+        for action in [
+            response_with_region(StatusCode::NOT_FOUND, None),
+            response_with_region(StatusCode::FORBIDDEN, None),
+            transport_error(HttpErrorKind::Decode, "decode error"),
+        ] {
+            let mock = MockHttpService::new(vec![action]);
+            let client = HttpClient::new(mock.clone());
+            let url = Url::parse("s3://missing-bucket/data").unwrap();
+
+            let result = resolve_bucket_region_with_fallback(
+                &client,
+                &url,
+                "missing-bucket",
+                None,
+                false,
+                &fast_retry_config(3),
+            )
+            .await;
+
+            assert!(result.is_err());
+            assert_eq!(mock.recorded_requests().len(), 1);
+            assert_eq!(
+                mock.recorded_requests()[0].1,
+                "https://s3.amazonaws.com/missing-bucket"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_bucket_region_falls_back_to_configured_region_on_failure() {
+        // Non-retryable response without region header falls back immediately.
+        let mock = MockHttpService::new(vec![response_with_region(StatusCode::FORBIDDEN, None)]);
+        let client = HttpClient::new(mock.clone());
+        let url = Url::parse("s3://my-bucket/data").unwrap();
+
+        let region = resolve_bucket_region_with_fallback(
+            &client,
+            &url,
+            "my-bucket",
+            Some("eu-west-1"),
+            false,
+            &fast_retry_config(3),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(region, "eu-west-1");
+        assert_eq!(mock.recorded_requests().len(), 1);
+
+        // Exhausted retries on transient errors also fall back to the configured region.
+        let mock = MockHttpService::new(vec![
+            transport_error(HttpErrorKind::Timeout, "timeout 1"),
+            transport_error(HttpErrorKind::Timeout, "timeout 2"),
+            transport_error(HttpErrorKind::Timeout, "timeout 3"),
+        ]);
+        let client = HttpClient::new(mock.clone());
+
+        let region = resolve_bucket_region_with_fallback(
+            &client,
+            &url,
+            "my-bucket",
+            Some("eu-west-1"),
+            false,
+            &fast_retry_config(2),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(region, "eu-west-1");
+        assert_eq!(mock.recorded_requests().len(), 3);
     }
 
     #[test]
