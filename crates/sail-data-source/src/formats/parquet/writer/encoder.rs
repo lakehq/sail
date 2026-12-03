@@ -12,7 +12,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::concat_batches;
-use datafusion::arrow::datatypes::{DataType, FieldRef, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, FieldRef, SchemaRef, UnionMode};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::arrow::arrow_writer::{ArrowRowGroupWriterFactory, compute_leaves};
 use datafusion::parquet::errors::{ParquetError, Result};
@@ -100,6 +100,12 @@ pub(super) struct ColumnEncoder {
     row_group_bytes: usize,
     /// The number of leaf columns of each top-level column.
     leaf_counts: Vec<usize>,
+    /// Whether each top-level column contains an Arrow type whose [`logical_size`]
+    /// is sub-additive due to shared backing buffers (`Dictionary`, `RunEndEncoded`,
+    /// `ListView`, `LargeListView`, or dense `Union`).
+    shared_backing: Vec<bool>,
+    /// Whether any top-level column has [`Self::shared_backing`] set.
+    any_shared_backing: bool,
     /// Shared page-store factory for leaf columns compressed via thread-local Zstandard.
     zstd_factory: Option<Arc<ZstdPageStoreFactory>>,
     /// Counts this file among active files while it holds an unflushed row group.
@@ -300,6 +306,12 @@ impl ColumnEncoder {
         }
         let slab_bytes = resources.slab_bytes(schema.fields().len()).max(1);
         let row_group_column_bytes = vec![0; schema.fields().len()];
+        let shared_backing: Vec<bool> = schema
+            .fields()
+            .iter()
+            .map(|field| has_shared_backing(field.data_type()))
+            .collect();
+        let any_shared_backing = shared_backing.iter().any(|&x| x);
         Ok(Self {
             writer,
             buffer,
@@ -321,6 +333,8 @@ impl ColumnEncoder {
             row_group_column_bytes,
             row_group_bytes: 0,
             leaf_counts,
+            shared_backing,
+            any_shared_backing,
             zstd_factory,
             active: None,
             input_bytes: 0,
@@ -414,6 +428,13 @@ impl ColumnEncoder {
                     self.seal().await?;
                 }
             }
+            let shared_slab_rows = self.any_shared_backing.then(|| {
+                if bytes > self.slab_bytes {
+                    ((rows as u128 * self.slab_bytes as u128) / (bytes as u128)).max(1) as usize
+                } else {
+                    rows
+                }
+            });
             let rg_fit = self.fit_in_row_group(rows, &column_bytes, bytes);
             if rg_fit == 0 && self.row_group_rows() > 0 {
                 self.flush_small().await?;
@@ -426,7 +447,11 @@ impl ColumnEncoder {
                 column_bytes = column_sizes(&piece);
                 bytes = column_bytes.iter().sum();
                 while rows > 1 {
-                    let refined = self.fit_in_row_group(rows, &column_bytes, bytes);
+                    let refined = if self.any_shared_backing {
+                        self.fit_in_row_group_additive(rows, &column_bytes)
+                    } else {
+                        self.fit_in_row_group(rows, &column_bytes, bytes)
+                    };
                     if (refined == 0 && self.row_group_rows() > 0)
                         || (refined as u128) * 4 >= (rows as u128) * 3
                     {
@@ -450,7 +475,9 @@ impl ColumnEncoder {
                 self.add_small(piece, column_bytes).await?;
                 continue;
             }
-            let consumed = self.add_slabs(piece, column_bytes, bytes).await?;
+            let consumed = self
+                .add_slabs(piece, column_bytes, bytes, shared_slab_rows)
+                .await?;
             rest = rest.slice(consumed, rest.num_rows() - consumed);
         }
         Ok(())
@@ -536,6 +563,25 @@ impl ColumnEncoder {
         )
     }
 
+    /// Like [`Self::fit_in_row_group`], but considers only additive columns so
+    /// front-loaded skew refinement never collapses sub-additive shared-backing columns.
+    fn fit_in_row_group_additive(&self, rows: usize, column_bytes: &[usize]) -> usize {
+        let additive_bytes: usize = column_bytes
+            .iter()
+            .zip(&self.shared_backing)
+            .filter_map(|(&b, &shared)| (!shared).then_some(b))
+            .sum();
+        if additive_bytes == 0 {
+            return rows;
+        }
+        let additive_col_bytes: Vec<usize> = column_bytes
+            .iter()
+            .zip(&self.shared_backing)
+            .map(|(&b, &shared)| if shared { 0 } else { b })
+            .collect();
+        self.fit_in_row_group(rows, &additive_col_bytes, additive_bytes)
+    }
+
     /// The number of rows that the row group that receives rows has.
     fn row_group_rows(&self) -> usize {
         self.open.as_ref().map_or(0, |x| x.rows) + self.pending.rows + self.small.rows
@@ -549,12 +595,33 @@ impl ColumnEncoder {
         mut piece: RecordBatch,
         column_bytes: Vec<usize>,
         bytes: usize,
+        shared_slab_rows: Option<usize>,
     ) -> Result<usize> {
         let total_rows = piece.num_rows();
         if bytes <= self.slab_bytes || total_rows <= 1 {
             self.add(piece, column_bytes).await?;
             return Ok(total_rows);
         }
+        if let Some(slab_rows) = shared_slab_rows {
+            if total_rows <= slab_rows {
+                self.add(piece, column_bytes).await?;
+                return Ok(total_rows);
+            }
+            let mut consumed = 0;
+            while piece.num_rows() > 0 {
+                let rows = piece.num_rows().min(slab_rows);
+                let slab = piece.slice(0, rows);
+                let col_bytes = column_sizes(&slab);
+                piece = piece.slice(rows, piece.num_rows() - rows);
+                consumed += rows;
+                self.add(slab, col_bytes).await?;
+                if self.row_group_rows() == 0 {
+                    break;
+                }
+            }
+            return Ok(consumed);
+        }
+        // Additive columns: exact rem_bytes tracking + front-loaded skew refinement.
         let mut consumed = 0;
         let mut rem_bytes = bytes;
         while piece.num_rows() > 0 {
@@ -967,6 +1034,29 @@ fn has_dictionary(batch: &RecordBatch) -> bool {
         .columns()
         .iter()
         .any(|column| contains_dictionary(column.data_type()))
+}
+
+/// Returns whether `data_type` contains an Arrow type whose [`logical_size`]
+/// is sub-additive across slices due to shared backing buffers.
+pub(super) fn has_shared_backing(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, _)
+        | DataType::RunEndEncoded(_, _)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_) => true,
+        DataType::Union(fields, mode) => {
+            matches!(mode, UnionMode::Dense)
+                || fields
+                    .iter()
+                    .any(|(_, f)| has_shared_backing(f.data_type()))
+        }
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => has_shared_backing(f.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| has_shared_backing(f.data_type())),
+        _ => false,
+    }
 }
 
 /// Combines the batches into one batch, or returns nothing if there is

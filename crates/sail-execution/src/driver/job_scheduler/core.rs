@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Utc;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
@@ -13,7 +14,7 @@ use indexmap::{IndexMap, IndexSet};
 use log::{debug, warn};
 use sail_common::actor::ActorContext;
 use sail_common_datafusion::error::CommonErrorCause;
-use sail_data_source::listing::commit::AbortedWriteCleanup;
+use sail_data_source::listing::commit::{AbortedWriteCleanup, FileWriteCommitExec};
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
@@ -30,6 +31,7 @@ use crate::id::{JobId, TaskKey, TaskKeyDisplay, TaskStreamKey};
 use crate::job_graph::{
     InputMode, JobGraph, OutputDistribution, OutputMode, Stage, StageInput, TaskPlacement,
 };
+use crate::plan::StageInputExec;
 use crate::proto::{
     encode_remote_partitioning, encode_remote_physical_expr, encode_remote_physical_plan,
 };
@@ -60,7 +62,6 @@ impl JobScheduler {
             "job {job_id} execution plan\n{}",
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
-        let (context, abort_cleanups) = AbortedWriteCleanup::from_plan(&plan, &context)?;
         let graph = JobGraph::try_new(
             plan,
             crate::job_graph::JobGraphOptions {
@@ -68,6 +69,7 @@ impl JobScheduler {
             },
         )?;
         debug!("job {job_id} job graph \n{graph}");
+        let (context, abort_cleanups) = Self::register_abort_cleanups(&graph, &context)?;
 
         let (output, stream) =
             build_job_output(ctx, job_id, graph.schema().clone(), self.shutdown.clone());
@@ -102,6 +104,44 @@ impl JobScheduler {
         }
 
         Ok((job_id, stream))
+    }
+
+    fn is_persisted_commit_input(
+        graph: &JobGraph,
+        stage_idx: usize,
+        write: &FileWriteCommitExec,
+    ) -> bool {
+        let stage = &graph.stages()[stage_idx];
+        let mut persisted = false;
+        let _ = write.input().apply(|node| {
+            if let Some(placeholder) = node.downcast_ref::<StageInputExec<usize>>()
+                && let Some(input) = stage.inputs.get(*placeholder.input())
+                && let Some(producer) = graph.stages().get(input.stage)
+                && (!matches!(producer.mode, OutputMode::Pipelined)
+                    || graph.reads_after_range_split_points(input.stage, stage_idx))
+            {
+                persisted = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        persisted
+    }
+
+    fn register_abort_cleanups(
+        graph: &JobGraph,
+        context: &Arc<TaskContext>,
+    ) -> ExecutionResult<(Arc<TaskContext>, Vec<AbortedWriteCleanup>)> {
+        let mut writes = Vec::new();
+        for (s, stage) in graph.stages().iter().enumerate() {
+            stage.plan.apply(|node| {
+                if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
+                    writes.push((write, Self::is_persisted_commit_input(graph, s, write)));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        Ok(AbortedWriteCleanup::from_writes(writes, context)?)
     }
 
     pub fn update_task(
@@ -843,7 +883,7 @@ impl JobScheduler {
         }
         job.abort_cleanups
             .iter()
-            .filter(|cleanup| cleanup.initial_sweep_done() && cleanup.mark_aborted())
+            .filter(|cleanup| cleanup.needs_late_sweep())
             .cloned()
             .collect()
     }
@@ -2557,6 +2597,90 @@ pub(super) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(list_paths().await?, expected_remaining);
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_persisted_commit_input_by_shuffle_backend() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::num::NonZeroUsize;
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use object_store::path::Path as ObjectPath;
+        use sail_celeborn::common::{CompressionCodec, PartitionSplitMode};
+        use sail_data_source::listing::commit::FileWriteCommitExec;
+        use uuid::Uuid;
+
+        use super::JobScheduler;
+        use crate::job_graph::{JobGraph, JobGraphOptions};
+        use crate::shuffle::{ShuffleBackendKind, ShuffleCompression};
+
+        let store_url = ObjectStoreUrl::parse("memory://test/")?;
+        let table_path = ObjectPath::from("tbl");
+        let backends = [
+            (
+                "flight",
+                ShuffleBackendKind::Flight {
+                    compression: ShuffleCompression::None,
+                    connection_count: NonZeroUsize::MIN,
+                    initial_stream_window_size: None,
+                    initial_connection_window_size: None,
+                },
+                false,
+            ),
+            (
+                "storage",
+                ShuffleBackendKind::Storage {
+                    path: None,
+                    max_file_size: 1024 * 1024,
+                    compression: ShuffleCompression::None,
+                },
+                true,
+            ),
+            (
+                "celeborn",
+                ShuffleBackendKind::Celeborn {
+                    master_endpoints: vec![],
+                    compression: CompressionCodec::None,
+                    heartbeat_interval_secs: 10,
+                    endpoint_overrides: vec![],
+                    partition_split_threshold: 0,
+                    partition_split_mode: PartitionSplitMode::Soft,
+                },
+                true,
+            ),
+        ];
+
+        for (label, shuffle_backend, expected) in backends {
+            let source = MemorySourceConfig::try_new_exec(
+                &[vec![], vec![]],
+                Arc::new(Schema::empty()),
+                None,
+            )?;
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(FileWriteCommitExec::new(
+                Arc::new(CoalescePartitionsExec::new(source)),
+                store_url.clone(),
+                table_path.clone(),
+                Uuid::new_v4(),
+            ));
+            let graph = JobGraph::try_new(plan, JobGraphOptions { shuffle_backend })?;
+            let mut found = Vec::new();
+            for (s, stage) in graph.stages().iter().enumerate() {
+                stage.plan.apply(|node| {
+                    if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
+                        found.push(JobScheduler::is_persisted_commit_input(&graph, s, write));
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+            assert_eq!(found, vec![expected], "{label}");
+        }
         Ok(())
     }
 }

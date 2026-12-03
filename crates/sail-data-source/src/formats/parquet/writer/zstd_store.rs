@@ -198,10 +198,14 @@ pub(super) struct ZstdPageStoreFactory {
 }
 
 impl ZstdPageStoreFactory {
+    fn lock_created(&self) -> Result<std::sync::MutexGuard<'_, Vec<Option<ZstdChunkHandle>>>> {
+        self.created
+            .lock()
+            .map_err(|_| ParquetError::General("Zstd page store factory lock poisoned".to_string()))
+    }
+
     fn prepare_row_group(&self) -> Result<()> {
-        let mut created = self.created.lock().map_err(|_| {
-            ParquetError::General("Zstd page store factory lock poisoned".to_string())
-        })?;
+        let mut created = self.lock_created()?;
         created.clear();
         created.reserve(self.specs.len());
         Ok(())
@@ -211,9 +215,7 @@ impl ZstdPageStoreFactory {
         &self,
         expected_leaves: usize,
     ) -> Result<Vec<Option<ZstdChunkHandle>>> {
-        let mut created = self.created.lock().map_err(|_| {
-            ParquetError::General("Zstd page store factory lock poisoned".to_string())
-        })?;
+        let mut created = self.lock_created()?;
         let handles = std::mem::take(&mut *created);
         if handles.len() != expected_leaves {
             return Err(ParquetError::General(format!(
@@ -231,9 +233,7 @@ impl PageStoreFactory for ZstdPageStoreFactory {
         let spec = self.specs.get(index).copied().ok_or_else(|| {
             ParquetError::General(format!("Zstd leaf index {index} out of bounds"))
         })?;
-        let mut created = self.created.lock().map_err(|_| {
-            ParquetError::General("Zstd page store factory lock poisoned".to_string())
-        })?;
+        let mut created = self.lock_created()?;
         if created.len() != index {
             return Err(ParquetError::General(format!(
                 "Zstd leaf creation order mismatch: expected {}, got {index}",

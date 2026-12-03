@@ -77,7 +77,7 @@ use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use uuid::Uuid;
 
 use crate::formats::parquet::write::plan_writer_input;
-use crate::formats::parquet::writer::encoder::{logical_size, row_group_fit};
+use crate::formats::parquet::writer::encoder::{has_shared_backing, logical_size, row_group_fit};
 use crate::formats::parquet::writer::exec::ParquetWriteExec;
 use crate::formats::parquet::writer::file::{MAX_UPLOAD_CONCURRENCY, ParquetFileWriter};
 use crate::formats::parquet::writer::resources::{EncodeLimits, EncodeResources};
@@ -262,15 +262,6 @@ async fn run_task_for_metric(
 
 type TaskStream = BoxStream<'static, Result<RecordBatch>>;
 
-fn task_stream(
-    task: ParquetWriteTask,
-    input: SendableRecordBatchStream,
-    reservation: MemoryReservation,
-    metrics: ParquetWriteMetrics,
-) -> TaskStream {
-    write_partition(task, input, reservation, metrics).boxed()
-}
-
 fn task_stream_with_pool(
     task: ParquetWriteTask,
     input: SendableRecordBatchStream,
@@ -278,12 +269,13 @@ fn task_stream_with_pool(
 ) -> (TaskStream, ExecutionPlanMetricsSet) {
     let metrics = ExecutionPlanMetricsSet::new();
     let partition = task.partition;
-    let stream = task_stream(
+    let stream = write_partition(
         task,
         input,
         MemoryConsumer::new("test").register(pool),
         ParquetWriteMetrics::new(&metrics, partition),
-    );
+    )
+    .boxed();
     (stream, metrics)
 }
 
@@ -293,15 +285,20 @@ fn alive_tasks() -> usize {
         .num_alive_tasks()
 }
 
+fn decode_writer_batches(batches: &[RecordBatch]) -> Result<(WriterOutputs, Vec<StagedFile>)> {
+    let mut outputs = WriterOutputs::default();
+    let mut files = Vec::new();
+    for batch in batches {
+        outputs.add_batch(&Path::from("table"), batch, &mut files)?;
+    }
+    Ok((outputs, files))
+}
+
 /// Reads the output batches of a single writer task to completion and returns
 /// its decoded staged files.
 async fn read_files(output: TaskStream) -> Result<Vec<StagedFile>> {
     let batches: Vec<_> = output.try_collect().await?;
-    let mut outputs = WriterOutputs::default();
-    let mut files = Vec::new();
-    for batch in &batches {
-        outputs.add_batch(&Path::from("table"), batch, &mut files)?;
-    }
+    let (outputs, files) = decode_writer_batches(&batches)?;
     let (total_rows, any_retried) = outputs.single_partition_summary()?;
     let count = files.iter().map(|file| file.num_rows).sum();
     assert_eq!((total_rows, any_retried), (count, false));
@@ -4003,11 +4000,7 @@ async fn test_write_that_is_attempted_again_publishes_one_attempt() -> Result<()
             task_context_with_extension(&ctx.task_ctx(), Arc::new(TaskAttemptNumber(0))),
         )
         .await?;
-        let mut first_outputs = WriterOutputs::default();
-        let mut first_files = Vec::new();
-        for batch in &first_batches {
-            first_outputs.add_batch(&Path::from("table"), batch, &mut first_files)?;
-        }
+        let (first_outputs, first_files) = decode_writer_batches(&first_batches)?;
         assert_eq!(first_outputs.finish()?, (12, false));
         assert_eq!(first_files.len(), 2);
         let staged = match mode {
@@ -4665,9 +4658,7 @@ async fn test_task_emits_its_staged_files_and_keeps_them_after_emission() -> Res
         drop(stream);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         wait_for_staged(&store, mode, 2).await?;
-        let mut outputs = WriterOutputs::default();
-        let mut staged = Vec::new();
-        outputs.add_batch(&Path::from("table"), &batch, &mut staged)?;
+        let (outputs, staged) = decode_writer_batches(std::slice::from_ref(&batch))?;
         assert_eq!(outputs.single_partition_summary()?, (21, false));
         assert_eq!(
             staged
@@ -4709,11 +4700,7 @@ async fn test_task_streams_multi_batch_staged_files_and_aborts_unemitted_tail_on
             .collect::<Vec<_>>(),
         vec![WRITER_OUTPUT_BATCH_ROWS, 5]
     );
-    let mut outputs = WriterOutputs::default();
-    let mut decoded = Vec::new();
-    for b in &batches {
-        outputs.add_batch(&Path::from("table"), b, &mut decoded)?;
-    }
+    let (outputs, decoded) = decode_writer_batches(&batches)?;
     assert_eq!(
         outputs.single_partition_summary()?,
         (total_files as u64, false)
@@ -4759,11 +4746,7 @@ async fn test_task_sets_retried_from_task_attempt() -> Result<()> {
                 test_stream(&schema, vec![int_batch(&schema, rows.clone())?])
             };
             let batches: Vec<_> = write_stream(task, input).try_collect().await?;
-            let mut outputs = WriterOutputs::default();
-            let mut files = Vec::new();
-            for b in &batches {
-                outputs.add_batch(&Path::from("table"), b, &mut files)?;
-            }
+            let (outputs, _files) = decode_writer_batches(&batches)?;
             assert_eq!(
                 outputs.single_partition_summary()?,
                 (rows.count() as u64, expected_retried)
@@ -5009,7 +4992,7 @@ async fn test_partitioned_task_stages_the_files_of_all_directories() -> Result<(
             let task = fault_partition_task(&store, mode, max_open_files, clustered);
             let input = test_stream(&schema, batches.clone());
             let staged = read_files(write_stream(task, input)).await?;
-            // The commit message has the files of all directories, also the files that
+            // The task output has the files of all directories, including the files that
             // were completed while the task was writing other files, and none is visible.
             let rows = file_rows(&staged);
             assert_eq!(rows.len(), 40, "{case}");
@@ -9037,6 +9020,270 @@ async fn test_partition_sorting_columns_guarded_by_clustering() -> Result<()> {
         per_file_vals.push(vals);
     }
     assert_eq!(per_file_vals, vec![vec![100, 200], vec![1, 2]]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sub_additive_shared_backing_slab_and_row_group_sizing() -> Result<()> {
+    const KB: usize = 1024;
+    const MB: usize = 1024 * KB;
+
+    let read_meta_and_count = |bytes: Bytes| -> Result<(Arc<ParquetMetaData>, usize)> {
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?.with_batch_size(256);
+        let metadata = Arc::clone(builder.metadata());
+        let mut total_rows = 0usize;
+        for batch in builder.build()? {
+            total_rows += batch?.num_rows();
+        }
+        Ok((metadata, total_rows))
+    };
+
+    // 1. `has_shared_backing` classifies direct and nested shared-backing Arrow types.
+    assert!(has_shared_backing(&DataType::Dictionary(
+        Box::new(DataType::Int32),
+        Box::new(DataType::Utf8),
+    )));
+    assert!(has_shared_backing(&DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+        Arc::new(Field::new("values", DataType::Utf8, true)),
+    )));
+    assert!(has_shared_backing(&DataType::ListView(Arc::new(
+        Field::new("item", DataType::Utf8, true),
+    ))));
+    assert!(has_shared_backing(&DataType::LargeListView(Arc::new(
+        Field::new("item", DataType::Utf8, true),
+    ))));
+    assert!(has_shared_backing(&DataType::Union(
+        UnionFields::from_fields(vec![Field::new("a", DataType::Int32, true)]),
+        UnionMode::Dense,
+    )));
+    assert!(!has_shared_backing(&DataType::Union(
+        UnionFields::from_fields(vec![Field::new("a", DataType::Int32, true)]),
+        UnionMode::Sparse,
+    )));
+    assert!(has_shared_backing(&DataType::Struct(
+        vec![Field::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        )]
+        .into(),
+    )));
+    assert!(has_shared_backing(&DataType::List(Arc::new(Field::new(
+        "item",
+        DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Utf8, true)),
+        ),
+        true,
+    )))));
+    assert!(has_shared_backing(&DataType::Map(
+        Arc::new(Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new(
+                        "value",
+                        DataType::ListView(Arc::new(Field::new("item", DataType::Utf8, true))),
+                        true,
+                    ),
+                ]
+                .into(),
+            ),
+            false,
+        )),
+        false,
+    )));
+    assert!(!has_shared_backing(&DataType::Utf8));
+    assert!(!has_shared_backing(&DataType::Utf8View));
+
+    // 2. `RunEndEncoded(Int32, Utf8)` (100 runs x 300 KiB = 30 MiB, 8,192 rows = 2.46 GiB > i32::MAX,
+    //    default RG limits): must slice uniformly without draining `rem_bytes` into a mega-slab
+    //    that overflows Arrow `StringArray` i32 offsets.
+    let ree_run_ends =
+        Int32Array::from_iter_values((0..100).map(|i| if i < 99 { (i + 1) * 82 } else { 8_192 }));
+    let ree_vals = StringArray::from_iter_values(
+        (0..100).map(|i| format!("{i:04}-{}", "R".repeat(300 * KB - 5))),
+    );
+    let ree_arr: ArrayRef = Arc::new(RunArray::try_new(&ree_run_ends, &ree_vals)?);
+    let ree_schema = Arc::new(Schema::new(vec![Field::new(
+        "r",
+        ree_arr.data_type().clone(),
+        false,
+    )]));
+    let ree_batch = RecordBatch::try_new(Arc::clone(&ree_schema), vec![ree_arr])?;
+    let store_ree: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_ree = test_task(Arc::clone(&store_ree), 0);
+    task_ree.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    run_task(task_ree, &ree_schema, vec![ree_batch]).await?;
+    let (meta_ree, rows_ree) =
+        read_meta_and_count(read_bytes(store_ree.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    assert_eq!(meta_ree.file_metadata().num_rows(), 8_192);
+    assert_eq!(rows_ree, 8_192);
+    assert!(
+        (4..=25).contains(&meta_ree.num_row_groups()),
+        "unexpected REE RG count: {}",
+        meta_ree.num_row_groups()
+    );
+
+    // 3. `Dictionary(Int32, Utf8)`:
+    //    (a) Default RG limits on 32,768 rows (4 x 8,192-row batches, 10 MiB dict) must fan out
+    //        across multiple bounded RGs instead of packing all rows into 1 mega-RG.
+    //    (b) Small `max_row_group_bytes` (4 MiB and 3 MiB) on 20,000 rows (5 MiB dict > 2 * slab_bytes)
+    //        must NOT shatter into 200+ tiny row groups.
+    let dict10_vals = StringArray::from_iter_values(
+        (0..100).map(|i| format!("{i:04}-{}", "D".repeat(100 * KB - 5))),
+    );
+    let dict10_keys = Int32Array::from_iter_values((0..32_768).map(|i| i % 100));
+    let dict10_arr: ArrayRef = Arc::new(DictionaryArray::try_new(
+        dict10_keys,
+        Arc::new(dict10_vals),
+    )?);
+    let dict_schema = Arc::new(Schema::new(vec![Field::new(
+        "d",
+        dict10_arr.data_type().clone(),
+        false,
+    )]));
+    let dict_batches_32k: Vec<RecordBatch> = (0..32_768)
+        .step_by(8_192)
+        .map(|off| {
+            RecordBatch::try_new(Arc::clone(&dict_schema), vec![dict10_arr.slice(off, 8_192)])
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let store_dict_def: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_dict_def = test_task(Arc::clone(&store_dict_def), 0);
+    task_dict_def.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    run_task(task_dict_def, &dict_schema, dict_batches_32k).await?;
+    let (meta_dict_def, rows_dict_def) = read_meta_and_count(
+        read_bytes(store_dict_def.as_ref(), &file_name(0, 0, ".parquet")).await?,
+    )?;
+    assert_eq!(meta_dict_def.file_metadata().num_rows(), 32_768);
+    assert_eq!(rows_dict_def, 32_768);
+    assert!(
+        (4..=20).contains(&meta_dict_def.num_row_groups()),
+        "unexpected default Dict RG count: {}",
+        meta_dict_def.num_row_groups()
+    );
+
+    let dict5_vals = StringArray::from_iter_values(
+        (0..100).map(|i| format!("{i:04}-{}", "D".repeat(50 * KB - 5))),
+    );
+    let dict5_keys = Int32Array::from_iter_values((0..20_000).map(|i| i % 100));
+    let dict5_arr: ArrayRef = Arc::new(DictionaryArray::try_new(dict5_keys, Arc::new(dict5_vals))?);
+    let dict5_batch = RecordBatch::try_new(Arc::clone(&dict_schema), vec![dict5_arr])?;
+    for rg_mb in [4usize, 3] {
+        let store_dict_rg: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task_dict_rg = test_task(Arc::clone(&store_dict_rg), 0);
+        task_dict_rg.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+        task_dict_rg.options.global.max_row_group_bytes = Some((rg_mb * MB).to_string().parse()?);
+        run_task(task_dict_rg, &dict_schema, vec![dict5_batch.clone()]).await?;
+        let (meta_dict_rg, rows_dict_rg) = read_meta_and_count(
+            read_bytes(store_dict_rg.as_ref(), &file_name(0, 0, ".parquet")).await?,
+        )?;
+        assert_eq!(meta_dict_rg.file_metadata().num_rows(), 20_000);
+        assert_eq!(rows_dict_rg, 20_000);
+        assert!(
+            meta_dict_rg.num_row_groups() <= 40,
+            "Dict rg={rg_mb} MiB shattered into {} RGs",
+            meta_dict_rg.num_row_groups()
+        );
+    }
+
+    // 4. `RunEndEncoded` (10 MiB, `rg = 4 MiB`) and `ListView(Utf8)` (5 MiB, `rg = 2 MiB`):
+    //    must stay within bounded RG counts without shattering.
+    let ree10_run_ends = Int32Array::from_iter_values((0..250).map(|i| (i + 1) * 80));
+    let ree10_vals = StringArray::from_iter_values(
+        (0..250).map(|i| format!("{i:04}-{}", "E".repeat(40 * KB - 5))),
+    );
+    let ree10_arr: ArrayRef = Arc::new(RunArray::try_new(&ree10_run_ends, &ree10_vals)?);
+    let ree10_batch = RecordBatch::try_new(Arc::clone(&ree_schema), vec![ree10_arr])?;
+    let store_ree10: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_ree10 = test_task(Arc::clone(&store_ree10), 0);
+    task_ree10.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task_ree10.options.global.max_row_group_bytes = Some((4 * MB).to_string().parse()?);
+    run_task(task_ree10, &ree_schema, vec![ree10_batch]).await?;
+    let (meta_ree10, rows_ree10) =
+        read_meta_and_count(read_bytes(store_ree10.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    assert_eq!(meta_ree10.file_metadata().num_rows(), 20_000);
+    assert_eq!(rows_ree10, 20_000);
+    assert!(
+        meta_ree10.num_row_groups() <= 60,
+        "REE 10 MiB rg=4 MiB shattered into {} RGs",
+        meta_ree10.num_row_groups()
+    );
+
+    let lv_vals = StringArray::from_iter_values(
+        (0..500).map(|i| format!("{i:04}-{}", "L".repeat(10 * KB - 5))),
+    );
+    let lv_offsets = ScalarBuffer::from_iter((0..1_000i32).map(|i| (i * 7) % 480));
+    let lv_sizes = ScalarBuffer::from_iter(std::iter::repeat_n(20i32, 1_000));
+    let lv_field = Arc::new(Field::new("item", DataType::Utf8, true));
+    let lv_arr: ArrayRef = Arc::new(ListViewArray::try_new(
+        Arc::clone(&lv_field),
+        lv_offsets,
+        lv_sizes,
+        Arc::new(lv_vals),
+        None,
+    )?);
+    let lv_schema = Arc::new(Schema::new(vec![Field::new(
+        "lv",
+        lv_arr.data_type().clone(),
+        false,
+    )]));
+    let lv_batch = RecordBatch::try_new(Arc::clone(&lv_schema), vec![lv_arr])?;
+    let store_lv: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_lv = test_task(Arc::clone(&store_lv), 0);
+    task_lv.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task_lv.options.global.max_row_group_bytes = Some((2 * MB).to_string().parse()?);
+    run_task(task_lv, &lv_schema, vec![lv_batch]).await?;
+    let (meta_lv, rows_lv) =
+        read_meta_and_count(read_bytes(store_lv.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    assert_eq!(meta_lv.file_metadata().num_rows(), 1_000);
+    assert_eq!(rows_lv, 1_000);
+    assert!(
+        meta_lv.num_row_groups() <= 40,
+        "ListView 5 MiB rg=2 MiB shattered into {} RGs",
+        meta_lv.num_row_groups()
+    );
+
+    // 5. Mixed schema (`Dictionary` + front-loaded skewed `Utf8` `[100K, 5M, 48 x 100K]` under
+    //    `rg = 2 MiB`): additive-only refinement still seals cleanly around the 5 MiB row.
+    let small_dict_vals = StringArray::from(vec!["alpha", "beta", "gamma", "delta"]);
+    let small_dict_keys = Int32Array::from_iter_values((0..50).map(|i| i % 4));
+    let small_dict: ArrayRef = Arc::new(DictionaryArray::try_new(
+        small_dict_keys,
+        Arc::new(small_dict_vals),
+    )?);
+    let s100k = "a".repeat(100 * KB);
+    let s5m = "b".repeat(5 * MB);
+    let mut skewed_vals = Vec::with_capacity(50);
+    skewed_vals.push(s100k.as_str());
+    skewed_vals.push(s5m.as_str());
+    skewed_vals.resize(50, s100k.as_str());
+    let skewed_utf8: ArrayRef = Arc::new(StringArray::from(skewed_vals));
+    let mixed_schema = Arc::new(Schema::new(vec![
+        Field::new("d", small_dict.data_type().clone(), false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let mixed_batch =
+        RecordBatch::try_new(Arc::clone(&mixed_schema), vec![small_dict, skewed_utf8])?;
+    let store_mixed: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_mixed = test_task(Arc::clone(&store_mixed), 0);
+    task_mixed.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task_mixed.options.global.dictionary_enabled = Some(false);
+    task_mixed.options.global.max_row_group_bytes = Some((2 * MB).to_string().parse()?);
+    run_task(task_mixed, &mixed_schema, vec![mixed_batch]).await?;
+    let (meta_mixed, data_mixed) =
+        read_parquet(read_bytes(store_mixed.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    let mixed_rg_rows: Vec<i64> = meta_mixed
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows())
+        .collect();
+    assert_eq!(data_mixed.num_rows(), 50);
+    assert_eq!(mixed_rg_rows, vec![1, 1, 20, 20, 8], "{mixed_rg_rows:?}");
 
     Ok(())
 }

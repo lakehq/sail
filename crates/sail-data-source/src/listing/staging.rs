@@ -33,10 +33,16 @@
 //! batch, and it removes its unemitted files when it fails or is canceled
 //! before that. Once emitted, the files belong to the commit operator, which
 //! publishes them when all writer partitions succeed and removes any files it
-//! received when the commit fails or is canceled before publication. When a
-//! distributed write retries a task or ends without completing on a rename
-//! store, the table directory is also listed to delete any leftover objects
-//! named `_staged-<write id>-<random id>`.
+//! received when the commit fails or is canceled before publication. On
+//! blocking/persisted shuffles (where the commit stage sits in a separate retry
+//! region from the writer stage), a failed or canceled commit attempt leaves
+//! upstream staged files intact so a commit-stage retry can publish them, while
+//! recording received multipart uploads in the write gate; if the job itself
+//! fails or is canceled before publication, `AbortedWriteCleanup` sweeps any
+//! leftover `_staged-<write id>-<random id>` objects on rename stores and aborts
+//! any recorded multipart uploads. When a distributed write retries a writer
+//! task on a rename store, the table directory is also listed after publication
+//! to delete any leftover `_staged-<write id>-<random id>` objects.
 //!
 //! Two cases leave something behind that no reader can see. If the driver
 //! process is killed before cleanup runs, the staged objects of the write stay

@@ -1065,7 +1065,11 @@ mod tests {
                 .is_ok()
         );
         assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
-        assert!(output.aborted.contains_key(&OutputPartition::from(&stream_key())));
+        assert!(
+            output
+                .aborted
+                .contains_key(&OutputPartition::from(&stream_key()))
+        );
 
         // Attempt 2 replaces aborted Attempt 1 and produces the batch.
         assert!(

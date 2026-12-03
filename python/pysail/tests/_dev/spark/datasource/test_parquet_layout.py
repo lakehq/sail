@@ -1239,3 +1239,95 @@ def test_parquet_row_group_sizing_with_large_rows_and_shifting_column_skew(spark
     assert sum(rg_rows) == 4200
     assert len(rg_rows) == 4, rg_rows
     assert all(r <= 1400 for r in rg_rows), rg_rows
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Checks Sail Parquet sizing on sub-additive Arrow types")
+def test_parquet_sub_additive_arrow_types_sizing_and_readback(spark, tmp_path):
+    # 1. RunEndEncoded(Int32, Utf8) under default settings must slice uniformly instead of
+    #    dumping a mega-slab that overflows Arrow StringArray i32 offsets.
+    ree_src = tmp_path / "ree_src"
+    ree_src.mkdir()
+    run_ends = pa.array([(i + 1) * 164 if i < 99 else 16_384 for i in range(100)], type=pa.int32())
+    ree_vals = pa.array([f"{i:04d}-" + ("R" * (300 * 1024 - 5)) for i in range(100)], type=pa.string())
+    ree_tbl = pa.table({"r": pa.RunEndEncodedArray.from_arrays(run_ends, ree_vals)})
+    with pa.OSFile(str(ree_src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, ree_tbl.schema) as writer:
+        writer.write_table(ree_tbl)
+    ree_out = tmp_path / "ree_out"
+    spark.read.format("arrow").load(str(ree_src)).write.parquet(str(ree_out))
+    ree_metas = [pq.read_metadata(ree_out / f) for f in data_files(ree_out)]
+    assert sum(m.num_rows for m in ree_metas) == 16_384
+    assert 8 <= sum(m.num_row_groups for m in ree_metas) <= 60
+
+    # 2. Dictionary(Int32, Utf8) with small max_row_group_bytes must not shatter into tiny RGs.
+    dict_src = tmp_path / "dict_src"
+    dict_src.mkdir()
+    dict_vals = pa.array([f"{i:04d}-" + ("D" * (100 * 1024 - 5)) for i in range(100)], type=pa.string())
+    dict_indices = pa.array([i % 100 for i in range(40_000)], type=pa.int32())
+    dict_tbl = pa.table({"d": pa.DictionaryArray.from_arrays(dict_indices, dict_vals)})
+    with pa.OSFile(str(dict_src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, dict_tbl.schema) as writer:
+        writer.write_table(dict_tbl)
+    dict_out = tmp_path / "dict_out"
+    spark.sql("SET datafusion.execution.batch_size = 40000")
+    try:
+        (
+            spark.read.format("arrow")
+            .load(str(dict_src))
+            .write.option("compression", "lz4_raw")
+            .option("max_row_group_bytes", str(8 * 1024 * 1024))
+            .parquet(str(dict_out))
+        )
+    finally:
+        spark.sql("RESET datafusion.execution.batch_size")
+    dict_metas = [pq.read_metadata(dict_out / f) for f in data_files(dict_out)]
+    assert sum(m.num_rows for m in dict_metas) == 40_000
+    assert all(m.num_row_groups <= 55 for m in dict_metas), [m.num_row_groups for m in dict_metas]
+
+    # 3. ListView(Utf8) with reused backing values and small max_row_group_bytes must not shatter.
+    lv_src = tmp_path / "lv_src"
+    lv_src.mkdir()
+    lv_vals = pa.array([f"{i:04d}-" + ("L" * (20 * 1024 - 5)) for i in range(1_000)], type=pa.string())
+    lv_offsets = pa.array([(i * 7) % 980 for i in range(2_000)], type=pa.int32())
+    lv_sizes = pa.array([20] * 2_000, type=pa.int32())
+    lv_arr = pa.ListViewArray.from_arrays(lv_offsets, lv_sizes, lv_vals)
+    lv_tbl = pa.table({"lv": lv_arr})
+    with pa.OSFile(str(lv_src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, lv_tbl.schema) as writer:
+        writer.write_table(lv_tbl)
+    lv_out = tmp_path / "lv_out"
+    (
+        spark.read.format("arrow")
+        .load(str(lv_src))
+        .write.option("compression", "lz4_raw")
+        .option("max_row_group_bytes", str(8 * 1024 * 1024))
+        .parquet(str(lv_out))
+    )
+    lv_metas = [pq.read_metadata(lv_out / f) for f in data_files(lv_out)]
+    assert sum(m.num_rows for m in lv_metas) == 2_000
+    assert all(m.num_row_groups <= 60 for m in lv_metas), [m.num_row_groups for m in lv_metas]
+
+    # 4. Mixed Dictionary + front-loaded skewed Utf8 still refines cleanly around a 5 MiB row.
+    mixed_src = tmp_path / "mixed_src"
+    mixed_src.mkdir()
+    small_dict = pa.DictionaryArray.from_arrays(
+        pa.array([i % 4 for i in range(50)], type=pa.int32()),
+        pa.array(["alpha", "beta", "gamma", "delta"], type=pa.string()),
+    )
+    s100k = "a" * (100 * 1024)
+    s5m = "b" * (5 * 1024 * 1024)
+    skewed_utf8 = pa.array([s100k, s5m] + [s100k] * 48, type=pa.string())
+    mixed_tbl = pa.table({"d": small_dict, "s": skewed_utf8})
+    with pa.OSFile(str(mixed_src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, mixed_tbl.schema) as writer:
+        writer.write_table(mixed_tbl)
+    mixed_out = tmp_path / "mixed_out"
+    (
+        spark.read.format("arrow")
+        .load(str(mixed_src))
+        .coalesce(1)
+        .write.option("compression", "lz4_raw")
+        .option("dictionary_enabled", "false")
+        .option("max_row_group_bytes", str(2 * 1024 * 1024))
+        .parquet(str(mixed_out))
+    )
+    (mixed_file,) = data_files(mixed_out)
+    mixed_meta = pq.read_metadata(mixed_out / mixed_file)
+    mixed_rgs = [mixed_meta.row_group(i).num_rows for i in range(mixed_meta.num_row_groups)]
+    assert mixed_rgs == [1, 1, 20, 20, 8], mixed_rgs

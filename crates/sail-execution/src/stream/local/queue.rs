@@ -95,7 +95,7 @@ pub(crate) struct QueueLimit {
 
 /// How the writer of a task ended its queues.
 #[derive(Debug, Clone)]
-pub(crate) enum QueueEnd<E> {
+enum QueueEnd<E> {
     Finished,
     Aborted(Option<E>),
 }

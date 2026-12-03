@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use datafusion::arrow::array::{
@@ -11,7 +11,7 @@ use datafusion::arrow::array::{
     RecordBatch, StringBuilder, UInt64Array, new_null_array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
@@ -48,10 +48,6 @@ pub(crate) const WRITER_OUTPUT_BATCH_ROWS: usize = 8_192;
 /// Maximum variable-length byte payload (`location` + `upload_id` + `parts`) in a single
 /// `RecordBatch` emitted by a writer task.
 pub(crate) const WRITER_OUTPUT_BATCH_BYTES: usize = 4 * 1024 * 1024;
-
-const COMMIT_GATE_STAGING: u8 = 0;
-const COMMIT_GATE_PUBLISHING: u8 = 1;
-const COMMIT_GATE_ABORTED: u8 = 2;
 
 fn relative_location<'a>(table_path: &Path, location: &'a Path) -> Result<&'a str> {
     let raw = location.as_ref();
@@ -920,31 +916,93 @@ fn commit_state_unknown(message: impl Into<String>, source: DataFusionError) -> 
     )))
 }
 
-#[derive(Debug)]
-struct WriteCommitGates(HashMap<Uuid, Arc<AtomicU8>>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitGatePhase {
+    Staging,
+    Publishing,
+    Aborted,
+}
 
-impl WriteCommitGates {
-    fn begin_publish(context: &TaskContext, write_id: &Uuid) -> Result<()> {
-        let Some(gates) = context.session_config().get_extension::<Self>() else {
-            return Ok(());
-        };
-        let Some(gate) = gates.0.get(write_id) else {
-            return Ok(());
-        };
-        match gate.compare_exchange(
-            COMMIT_GATE_STAGING,
-            COMMIT_GATE_PUBLISHING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => Ok(()),
-            Err(COMMIT_GATE_ABORTED) => Err(NonRetryableError::wrap(exec_datafusion_err!(
+#[derive(Debug)]
+struct WriteCommitGateState {
+    phase: CommitGatePhase,
+    /// Staged multipart uploads `(location, upload_id)` received by failed or
+    /// canceled commit attempts on a persisted input, aborted only if the job
+    /// itself fails or is canceled before publication starts.
+    deferred_multipart: HashSet<(Path, String)>,
+}
+
+#[derive(Debug)]
+struct WriteCommitGate {
+    write_id: Uuid,
+    /// Whether this commit reads from a blocking upstream stage in a separate
+    /// retry region whose staged files must survive a commit-stage attempt retry.
+    persisted_input: bool,
+    state: Mutex<WriteCommitGateState>,
+}
+
+impl WriteCommitGate {
+    fn new(write_id: Uuid, persisted_input: bool) -> Self {
+        Self {
+            write_id,
+            persisted_input,
+            state: Mutex::new(WriteCommitGateState {
+                phase: CommitGatePhase::Staging,
+                deferred_multipart: HashSet::new(),
+            }),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, WriteCommitGateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn begin_publish(&self) -> Result<()> {
+        let mut state = self.state();
+        match state.phase {
+            CommitGatePhase::Staging => {
+                state.phase = CommitGatePhase::Publishing;
+                state.deferred_multipart.clear();
+                Ok(())
+            }
+            CommitGatePhase::Aborted => Err(NonRetryableError::wrap(exec_datafusion_err!(
                 "the write is canceled"
             ))),
-            Err(_) => Err(NonRetryableError::wrap(internal_datafusion_err!(
-                "write {write_id} has already started publishing"
+            CommitGatePhase::Publishing => Err(NonRetryableError::wrap(internal_datafusion_err!(
+                "write {} has already started publishing",
+                self.write_id
             ))),
         }
+    }
+
+    /// Handles staged files from an abandoned commit attempt on a persisted input.
+    /// Returns files to remove immediately only when the job has already aborted.
+    fn record_abandoned(&self, files: Vec<StagedFile>) -> Vec<StagedFile> {
+        let mut state = self.state();
+        match state.phase {
+            CommitGatePhase::Staging => {
+                for file in files {
+                    if let Publish::Multipart { upload_id, .. } = file.publish {
+                        state.deferred_multipart.insert((file.location, upload_id));
+                    }
+                }
+                Vec::new()
+            }
+            CommitGatePhase::Publishing => Vec::new(),
+            CommitGatePhase::Aborted => files,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WriteCommitGates(HashMap<Uuid, Arc<WriteCommitGate>>);
+
+impl WriteCommitGates {
+    fn for_write(context: &TaskContext, write_id: &Uuid) -> Option<Arc<WriteCommitGate>> {
+        context
+            .session_config()
+            .get_extension::<Self>()
+            .and_then(|gates| gates.0.get(write_id).cloned())
     }
 }
 
@@ -1017,51 +1075,48 @@ impl InProcessStagedFiles {
             .map(|ext| ext.0.clone())
             .unwrap_or_default();
         map.insert(write_id, shared.clone());
-        let context = task_context_with_extension(context, Arc::new(Self(map)));
-        let context = task_context_with_extension(&context, Arc::new(EagerShuffleRead));
-        (context, shared)
+        (
+            task_context_with_extension(context, Arc::new(Self(map))),
+            shared,
+        )
     }
 }
 
-/// Removes leftover `_staged-<write_id>-*` objects on rename-based stores when
-/// a distributed write job fails or is canceled before [`FileWriteCommitExec`] publishes.
+/// Removes leftover `_staged-<write_id>-*` objects on rename-based stores and
+/// deferred multipart uploads on persisted-input writes when a distributed write
+/// job fails or is canceled before [`FileWriteCommitExec`] publishes.
 #[derive(Debug, Clone)]
 pub struct AbortedWriteCleanup {
-    store: Arc<dyn ObjectStore>,
+    publisher: Publisher,
     table_path: Path,
     write_id: Uuid,
-    gate: Arc<AtomicU8>,
+    gate: Arc<WriteCommitGate>,
     initial_sweep_done: Arc<AtomicBool>,
 }
 
 impl AbortedWriteCleanup {
-    /// Extracts rename-store cleanup targets for any [`FileWriteCommitExec`] nodes in `plan`,
-    /// attaching shared publish gates to the returned [`TaskContext`] when non-empty.
-    pub fn from_plan(
-        plan: &Arc<dyn ExecutionPlan>,
+    /// Registers aborted-write cleanup targets and shared publish gates for the
+    /// given `(commit, persisted_input)` pairs.
+    pub fn from_writes<'a>(
+        writes: impl IntoIterator<Item = (&'a FileWriteCommitExec, bool)>,
         context: &Arc<TaskContext>,
     ) -> Result<(Arc<TaskContext>, Vec<Self>)> {
         let mut cleanups = Vec::new();
         let mut gates = HashMap::new();
-        plan.apply(|node| {
-            if let Some(write) = node.downcast_ref::<FileWriteCommitExec>()
-                && let Publisher::Rename { store } =
-                    Publisher::try_new(context, &write.object_store_url)?
-            {
-                let gate = gates
-                    .entry(write.write_id)
-                    .or_insert_with(|| Arc::new(AtomicU8::new(COMMIT_GATE_STAGING)))
-                    .clone();
-                cleanups.push(Self {
-                    store,
-                    table_path: write.table_path.clone(),
-                    write_id: write.write_id,
-                    gate,
-                    initial_sweep_done: Arc::new(AtomicBool::new(false)),
-                });
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        for (write, persisted_input) in writes {
+            let publisher = Publisher::try_new(context, &write.object_store_url)?;
+            let gate = gates
+                .entry(write.write_id)
+                .or_insert_with(|| Arc::new(WriteCommitGate::new(write.write_id, persisted_input)))
+                .clone();
+            cleanups.push(Self {
+                publisher,
+                table_path: write.table_path.clone(),
+                write_id: write.write_id,
+                gate,
+                initial_sweep_done: Arc::new(AtomicBool::new(false)),
+            });
+        }
         let context = if cleanups.is_empty() {
             Arc::clone(context)
         } else {
@@ -1070,42 +1125,85 @@ impl AbortedWriteCleanup {
         Ok((context, cleanups))
     }
 
-    /// Returns whether the initial post-`CloseJob` directory sweep has started.
-    pub fn initial_sweep_done(&self) -> bool {
-        self.initial_sweep_done.load(Ordering::Acquire)
-    }
-
     /// Atomically marks the write as aborted unless publication has already started.
-    /// Returns `true` when leftover staged objects should be swept.
+    /// Returns `true` when post-close cleanup work is needed (always for rename stores,
+    /// and for multipart stores when earlier commit attempts recorded deferred aborts).
     pub fn mark_aborted(&self) -> bool {
-        matches!(
-            self.gate.compare_exchange(
-                COMMIT_GATE_STAGING,
-                COMMIT_GATE_ABORTED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ),
-            Ok(_) | Err(COMMIT_GATE_ABORTED)
-        )
+        let mut state = self.gate.state();
+        match state.phase {
+            CommitGatePhase::Staging => {
+                state.phase = CommitGatePhase::Aborted;
+            }
+            CommitGatePhase::Aborted => {}
+            CommitGatePhase::Publishing => return false,
+        }
+        matches!(self.publisher, Publisher::Rename { .. }) || !state.deferred_multipart.is_empty()
     }
 
-    /// Spawns a detached task that removes leftover `_staged-<write_id>-*` objects
-    /// of this write from `table_path` unless publication has already started.
+    /// Returns whether a late terminal worker status should trigger another
+    /// rename-store directory sweep after the initial post-`CloseJob` sweep started.
+    pub fn needs_late_sweep(&self) -> bool {
+        matches!(self.publisher, Publisher::Rename { .. })
+            && self.initial_sweep_done.load(Ordering::Acquire)
+    }
+
+    /// Spawns a detached task that cleans up leftover staged objects or deferred
+    /// multipart uploads unless publication has already started.
     pub fn run(&self) -> BoxFuture<'static, ()> {
-        if !self.mark_aborted() {
-            return std::future::ready(()).boxed();
-        }
-        self.initial_sweep_done.store(true, Ordering::Release);
-        let store = Arc::clone(&self.store);
+        let deferred = {
+            let mut state = self.gate.state();
+            match state.phase {
+                CommitGatePhase::Staging => {
+                    state.phase = CommitGatePhase::Aborted;
+                }
+                CommitGatePhase::Aborted => {}
+                CommitGatePhase::Publishing => return std::future::ready(()).boxed(),
+            }
+            std::mem::take(&mut state.deferred_multipart)
+        };
+        let publisher = self.publisher.clone();
         let table_path = self.table_path.clone();
         let write_id = self.write_id;
-        async move {
-            let _ = tokio::spawn(async move {
-                remove_leftover_objects(&store, &table_path, &write_id).await;
-            })
-            .await;
+        match publisher {
+            Publisher::Rename { store } => {
+                self.initial_sweep_done.store(true, Ordering::Release);
+                async move {
+                    let _ = tokio::spawn(async move {
+                        remove_leftover_objects(&store, &table_path, &write_id).await;
+                    })
+                    .await;
+                }
+                .boxed()
+            }
+            Publisher::Multipart { .. } => {
+                if deferred.is_empty() {
+                    return std::future::ready(()).boxed();
+                }
+                let files: Vec<StagedFile> = deferred
+                    .into_iter()
+                    .map(|(location, upload_id)| StagedFile {
+                        location,
+                        size: 0,
+                        num_rows: 0,
+                        publish: Publish::Multipart {
+                            upload_id,
+                            parts: Vec::new(),
+                        },
+                    })
+                    .collect();
+                async move {
+                    let _ = tokio::spawn(async move {
+                        log::warn!(
+                            "removing {} staged files of the write {write_id} to {table_path}, which are not published",
+                            files.len()
+                        );
+                        publisher.abort_all(&table_path, &write_id, &files).await;
+                    })
+                    .await;
+                }
+                .boxed()
+            }
         }
-        .boxed()
     }
 }
 
@@ -1113,15 +1211,21 @@ struct CommitAbandonGuard {
     commit: WriteCommit,
     files: Vec<StagedFile>,
     in_process: InProcessWriteFiles,
+    gate: Option<Arc<WriteCommitGate>>,
     armed: bool,
 }
 
 impl CommitAbandonGuard {
-    fn new(commit: WriteCommit, in_process: InProcessWriteFiles) -> Self {
+    fn new(
+        commit: WriteCommit,
+        in_process: InProcessWriteFiles,
+        gate: Option<Arc<WriteCommitGate>>,
+    ) -> Self {
         Self {
             commit,
             files: Vec::new(),
             in_process,
+            gate,
             armed: true,
         }
     }
@@ -1144,7 +1248,10 @@ impl CommitAbandonGuard {
                 }
             }
         }
-        files
+        match &self.gate {
+            Some(gate) if gate.persisted_input => gate.record_abandoned(files),
+            _ => files,
+        }
     }
 }
 
@@ -1371,14 +1478,16 @@ impl ExecutionPlan for FileWriteCommitExec {
             );
         }
         let commit = self.write_commit(&context)?;
+        let gate = WriteCommitGates::for_write(&context, &commit.write_id);
         let (input_context, in_process) = InProcessStagedFiles::attach(&context, commit.write_id);
+        let input_context = task_context_with_extension(&input_context, Arc::new(EagerShuffleRead));
         let input = self.input.execute(0, input_context)?;
         let schema = self.schema();
         let output = stream::once(async move {
             // Declare `guard` before `input` so `input` drops first on cancellation
             // or error, stopping any in-process writer tasks before `guard` aborts
             // already-received staged files.
-            let mut guard = CommitAbandonGuard::new(commit.clone(), in_process);
+            let mut guard = CommitAbandonGuard::new(commit.clone(), in_process, gate.clone());
             let mut input = input;
             let mut outputs = WriterOutputs::default();
             let mut read_error = None;
@@ -1399,22 +1508,18 @@ impl ExecutionPlan for FileWriteCommitExec {
                 }
             }
             drop(input);
-            if let Some(e) = read_error {
-                let files = guard.take_abandoned();
-                if !files.is_empty() {
-                    commit.remove(files).await;
-                }
-                return Err(e);
-            }
-            let (count, any_retried) = match outputs.finish().and_then(|res| {
-                WriteCommitGates::begin_publish(&context, &commit.write_id).map(|()| res)
-            }) {
+            let (count, any_retried) = match read_error.map_or_else(
+                || {
+                    outputs.finish().and_then(|res| match &gate {
+                        Some(gate) => gate.begin_publish().map(|()| res),
+                        None => Ok(res),
+                    })
+                },
+                Err,
+            ) {
                 Ok(res) => res,
                 Err(e) => {
-                    let files = guard.take_abandoned();
-                    if !files.is_empty() {
-                        commit.remove(files).await;
-                    }
+                    commit.remove(guard.take_abandoned()).await;
                     return Err(e);
                 }
             };
@@ -1861,8 +1966,9 @@ mod tests {
             assert_eq!(write.store.open_uploads(), Vec::<String>::new());
         }
 
-        // `AbortedWriteCleanup` sweeps only own `write_id` `_staged-*` objects on `Rename` stores,
-        // is empty on `Multipart` stores, and coordinates atomically with `WriteCommitGates`.
+        // `AbortedWriteCleanup` registers gates for both `Rename` and `Multipart` stores,
+        // sweeps only own `write_id` `_staged-*` objects on `Rename` stores, and coordinates
+        // atomically with `WriteCommitGates`.
         for mode in Mode::ALL {
             let write = TestWrite::new(mode);
             write.put("table/_SUCCESS").await?;
@@ -1883,14 +1989,31 @@ mod tests {
                 .await?;
 
             let input = TestInput::new(vec![], End::Ends);
-            let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_exec(&input, false)?);
+            let exec = commit_exec(&input, false)?;
             let base_ctx = write.context()?;
-            let (_ctx, cleanups) = AbortedWriteCleanup::from_plan(&plan, &base_ctx)?;
+            let (gated_ctx, cleanups) =
+                AbortedWriteCleanup::from_writes([(&exec, false)], &base_ctx)?;
+            assert_eq!(cleanups.len(), 1);
             match mode {
-                Mode::Multipart => assert!(cleanups.is_empty()),
-                Mode::Rename => {
-                    assert_eq!(cleanups.len(), 1);
+                Mode::Multipart => {
+                    // Without deferred multipart uploads, `mark_aborted()` transitions the
+                    // gate to `Aborted` (blocking late publish) and reports no sweep work.
+                    assert!(!cleanups[0].mark_aborted());
+                    assert!(!cleanups[0].needs_late_sweep());
                     cleanups[0].run().await;
+                    assert!(!cleanups[0].needs_late_sweep());
+                    let gate = WriteCommitGates::for_write(&gated_ctx, &WRITE_ID)
+                        .ok_or_else(|| internal_datafusion_err!("missing write commit gate"))?;
+                    assert!(matches!(
+                        gate.begin_publish(),
+                        Err(e) if e.to_string().contains("the write is canceled")
+                    ));
+                }
+                Mode::Rename => {
+                    assert!(cleanups[0].mark_aborted());
+                    assert!(!cleanups[0].needs_late_sweep());
+                    cleanups[0].run().await;
+                    assert!(cleanups[0].needs_late_sweep());
                     // Idempotent re-sweep on late task status also succeeds cleanly.
                     cleanups[0].run().await;
                     write
@@ -1911,29 +2034,41 @@ mod tests {
             }
         }
 
-        // Gate check 1: once `begin_publish` wins, `AbortedWriteCleanup::run()` is a no-op.
-        let write = TestWrite::new(Mode::Rename);
-        let staged = write.stage("table/a.parquet").await?;
-        let input = TestInput::new(vec![vec![staged]], End::Ends);
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_exec(&input, false)?);
-        let (gated_ctx, cleanups) = AbortedWriteCleanup::from_plan(&plan, &write.context()?)?;
-        WriteCommitGates::begin_publish(&gated_ctx, &WRITE_ID)?;
-        cleanups[0].run().await;
-        assert_eq!(write.store.objects().await?, vec!["table/_staged-*"]);
+        // Gate check 1: once `begin_publish` wins, `AbortedWriteCleanup::run()` is a no-op
+        // on both `Rename` and `Multipart` stores.
+        for mode in Mode::ALL {
+            let write = TestWrite::new(mode);
+            let staged = write.stage("table/a.parquet").await?;
+            let input = TestInput::new(vec![vec![staged]], End::Ends);
+            let exec = commit_exec(&input, false)?;
+            let (gated_ctx, cleanups) =
+                AbortedWriteCleanup::from_writes([(&exec, false)], &write.context()?)?;
+            let gate = WriteCommitGates::for_write(&gated_ctx, &WRITE_ID)
+                .ok_or_else(|| internal_datafusion_err!("missing write commit gate"))?;
+            gate.begin_publish()?;
+            assert!(!cleanups[0].mark_aborted());
+            cleanups[0].run().await;
+            assert!(!cleanups[0].needs_late_sweep());
+            assert_eq!(write.store.objects().await?, write.staged_objects(1));
+            assert_eq!(write.store.open_uploads().len(), write.staged_uploads(1));
+        }
 
         // Gate check 2: once `AbortedWriteCleanup::run()` wins, `begin_publish` rejects publication
         // and `FileWriteCommitExec` removes received staged files without publishing.
-        let write = TestWrite::new(Mode::Rename);
-        let staged = write.stage("table/a.parquet").await?;
-        let input = TestInput::new(vec![vec![staged]], End::Ends);
-        let exec = commit_exec(&input, false)?;
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(exec.clone());
-        let (gated_ctx, cleanups) = AbortedWriteCleanup::from_plan(&plan, &write.context()?)?;
-        cleanups[0].run().await;
-        let result = count(exec.execute(0, gated_ctx)?).await;
-        assert!(matches!(&result, Err(e) if e.to_string().contains("the write is canceled")));
-        write.store.wait_for(&[]).await?;
-        assert_eq!(write.store.count("RENAME"), 0);
+        for mode in Mode::ALL {
+            let write = TestWrite::new(mode);
+            let staged = write.stage("table/a.parquet").await?;
+            let input = TestInput::new(vec![vec![staged]], End::Ends);
+            let exec = commit_exec(&input, false)?;
+            let (gated_ctx, cleanups) =
+                AbortedWriteCleanup::from_writes([(&exec, false)], &write.context()?)?;
+            cleanups[0].run().await;
+            let result = count(exec.execute(0, gated_ctx)?).await;
+            assert!(matches!(&result, Err(e) if e.to_string().contains("the write is canceled")));
+            write.store.wait_for(&[]).await?;
+            assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+            assert_eq!(write.store.count(mode.publish_request()), 0);
+        }
 
         Ok(())
     }
@@ -3143,7 +3278,7 @@ mod tests {
             let commit = write.write_commit(false);
             let ctx = write.context()?;
             let (input_ctx, in_process) = InProcessStagedFiles::attach(&ctx, commit.write_id);
-            let mut guard = CommitAbandonGuard::new(commit.clone(), in_process);
+            let mut guard = CommitAbandonGuard::new(commit.clone(), in_process, None);
             let writer_registry = InProcessStagedFiles::for_write(&input_ctx, &commit.write_id)
                 .ok_or_else(|| internal_datafusion_err!("missing in-process registry"))?;
 
@@ -3176,6 +3311,143 @@ mod tests {
                 .await;
             write.store.wait_for(&[]).await?;
             assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_persisted_input_retry_preserves_staged_files_and_commits() -> Result<()> {
+        for mode in Mode::ALL {
+            for failure in [End::Fails, End::Waits] {
+                let write = TestWrite::new(mode);
+                let a = write.stage("table/a.parquet").await?;
+                let b = write.stage("table/b.parquet").await?;
+                write.store.clear_requests();
+
+                // Attempt 0 receives batch 0 (`a`) then fails (or is dropped mid-read).
+                // On a persisted input while the job is still `Staging`, staged files
+                // must remain intact with zero DELETE/ABORT requests so attempt 1 can commit.
+                let attempt0_input = TestInput::new(vec![vec![a.clone()]], failure);
+                let attempt0_exec = commit_exec(&attempt0_input, false)?;
+                let (gated_ctx, _cleanups) =
+                    AbortedWriteCleanup::from_writes([(&attempt0_exec, true)], &write.context()?)?;
+
+                match failure {
+                    End::Fails => {
+                        let result = count(attempt0_exec.execute(0, Arc::clone(&gated_ctx))?).await;
+                        assert!(
+                            matches!(&result, Err(e) if e.to_string().contains("writer failure")),
+                            "{mode:?}: {result:?}"
+                        );
+                    }
+                    End::Waits => {
+                        let mut stream = attempt0_exec.execute(0, Arc::clone(&gated_ctx))?;
+                        let waiting = tokio::time::timeout(
+                            std::time::Duration::from_millis(50),
+                            stream.next(),
+                        );
+                        assert!(waiting.await.is_err());
+                        drop(stream);
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    _ => {}
+                }
+
+                assert_eq!(write.store.count(mode.abort_request()), 0, "{mode:?}");
+                assert_eq!(write.store.objects().await?, write.staged_objects(2));
+                assert_eq!(write.store.open_uploads().len(), write.staged_uploads(2));
+
+                // Attempt 1 reads all batches from the persisted shuffle and publishes cleanly.
+                let attempt1_input = TestInput::new(vec![vec![a], vec![b]], End::Ends);
+                let attempt1_exec = commit_exec(&attempt1_input, false)?;
+                let counts = count(attempt1_exec.execute(0, gated_ctx)?).await?;
+                assert_eq!(counts, vec![20]);
+                assert_eq!(
+                    write.store.objects().await?,
+                    vec!["table/_SUCCESS", "table/a.parquet", "table/b.parquet"],
+                    "{mode:?}"
+                );
+                assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+                assert_eq!(write.store.count(mode.abort_request()), 0, "{mode:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_persisted_input_job_abort_cleans_up_staged_and_deferred_multipart() -> Result<()>
+    {
+        for mode in Mode::ALL {
+            let write = TestWrite::new(mode);
+            let old = ["table/_SUCCESS", "table/old.parquet"];
+            for path in old {
+                write.put(path).await?;
+            }
+            let a = write.stage("table/a.parquet").await?;
+            let b = write.stage("table/b.parquet").await?;
+            write.store.clear_requests();
+
+            // Attempt 0 receives `a` and `b` then fails with a retryable error.
+            let attempt0_input = TestInput::new(vec![vec![a], vec![b]], End::Fails);
+            let exec = commit_exec(&attempt0_input, true)?;
+            let (gated_ctx, cleanups) =
+                AbortedWriteCleanup::from_writes([(&exec, true)], &write.context()?)?;
+            assert!(count(exec.execute(0, gated_ctx)?).await.is_err());
+            assert_eq!(write.store.count(mode.abort_request()), 0, "{mode:?}");
+
+            // Job retries are exhausted: `mark_aborted()` reports cleanup work for BOTH
+            // `Rename` and `Multipart` (since `deferred_multipart` recorded `a` and `b`),
+            // and `run()` removes all staged files while leaving old table content intact.
+            assert!(cleanups[0].mark_aborted(), "{mode:?}");
+            cleanups[0].run().await;
+            write.store.wait_for(&old).await?;
+            assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+            // A second `run()` on `Multipart` is a no-op (deferred set already drained).
+            if mode == Mode::Multipart {
+                assert!(!cleanups[0].mark_aborted());
+                assert!(!cleanups[0].needs_late_sweep());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_persisted_input_cancel_race_after_mark_aborted_cleans_up_immediately()
+    -> Result<()> {
+        for mode in Mode::ALL {
+            for termination in [End::Fails, End::Waits] {
+                let write = TestWrite::new(mode);
+                let a = write.stage("table/a.parquet").await?;
+                let input = TestInput::new(vec![vec![a]], termination);
+                let exec = commit_exec(&input, false)?;
+                let (gated_ctx, cleanups) =
+                    AbortedWriteCleanup::from_writes([(&exec, true)], &write.context()?)?;
+
+                match termination {
+                    End::Fails => {
+                        // `mark_aborted()` transitions the gate before attempt 0 finishes failing.
+                        let _ = cleanups[0].mark_aborted();
+                        assert!(count(exec.execute(0, gated_ctx)?).await.is_err());
+                    }
+                    End::Waits => {
+                        // Attempt 0 receives `a` and is still running when `mark_aborted()` runs;
+                        // dropping the canceled attempt must immediately remove `a`.
+                        let mut stream = exec.execute(0, gated_ctx)?;
+                        let waiting = tokio::time::timeout(
+                            std::time::Duration::from_millis(50),
+                            stream.next(),
+                        );
+                        assert!(waiting.await.is_err());
+                        let _ = cleanups[0].mark_aborted();
+                        drop(stream);
+                    }
+                    _ => {}
+                }
+
+                write.store.wait_for(&[]).await?;
+                assert_eq!(write.store.open_uploads(), Vec::<String>::new());
+                assert_eq!(write.store.count(mode.publish_request()), 0);
+            }
         }
         Ok(())
     }
