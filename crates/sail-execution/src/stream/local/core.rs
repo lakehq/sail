@@ -12,7 +12,9 @@ use sail_common::process_memory::available_memory;
 use sail_common_datafusion::error::CommonErrorCause;
 
 use crate::error::{ExecutionError, ExecutionResult};
-use crate::id::{JobId, TaskKey, TaskStreamKey, TaskStreamKeyDisplay, TaskStreamKeySet};
+use crate::id::{
+    JobId, TaskKey, TaskKeyDisplay, TaskStreamKey, TaskStreamKeyDisplay, TaskStreamKeySet,
+};
 use crate::stream::error::TaskStreamError;
 use crate::stream::local::memory::MemoryStream;
 use crate::stream::local::options::LocalStreamManagerOptions;
@@ -74,14 +76,96 @@ fn process_stream_memory(ceiling: usize) -> Arc<StreamMemory> {
     memory.clone()
 }
 
+fn is_stream_task_pending(pending_tasks: &HashMap<TaskKey, usize>, key: &TaskStreamKey) -> bool {
+    pending_tasks
+        .get(&TaskKey::from(key.clone()))
+        .is_some_and(|&channels| key.channel < channels)
+}
+
+fn for_each_pending_stream_mut(
+    streams: &mut HashMap<TaskStreamKey, LocalStreamState>,
+    key: &TaskKey,
+    channels: usize,
+    mut f: impl FnMut(&TaskStreamKey, &mut LocalStreamState),
+) {
+    if streams.is_empty() || channels == 0 {
+        return;
+    }
+    if channels <= streams.len() {
+        for channel in 0..channels {
+            let stream_key = key.task_stream_key(channel);
+            if let Some(value) = streams.get_mut(&stream_key) {
+                f(&stream_key, value);
+            }
+        }
+    } else {
+        for (stream_key, value) in streams.iter_mut() {
+            if stream_key.job_id == key.job_id
+                && stream_key.stage == key.stage
+                && stream_key.partition == key.partition
+                && stream_key.attempt == key.attempt
+                && stream_key.channel < channels
+            {
+                f(stream_key, value);
+            }
+        }
+    }
+}
+
 impl LocalStreamManager {
     pub fn new(options: LocalStreamManagerOptions) -> Self {
         Self {
             memory: process_stream_memory(process_ceiling(options.task_stream_memory_limit)),
             options,
             streams: HashMap::new(),
+            pending_tasks: HashMap::new(),
             cleaned: HashSet::new(),
         }
+    }
+
+    pub fn register_task(&mut self, key: TaskKey, channels: usize) {
+        self.pending_tasks.insert(key, channels);
+    }
+
+    pub fn is_task_pending(&self, key: &TaskKey) -> bool {
+        self.pending_tasks.contains_key(key)
+    }
+
+    pub fn unregister_task(&mut self, ctx: &mut ActorContext<TaskRunnerActor>, key: &TaskKey) {
+        let Some(channels) = self.pending_tasks.remove(key) else {
+            return;
+        };
+        let timeout = self.options.task_stream_creation_timeout;
+        for_each_pending_stream_mut(&mut self.streams, key, channels, |stream_key, value| {
+            if let LocalStreamState::Pending { waiters, probes } = value
+                && waiters.iter().any(|waiter| !waiter.is_closed())
+            {
+                *probes += 1;
+                ctx.send_with_delay(
+                    TaskRunnerMessage::ProbePendingLocalStream {
+                        key: stream_key.clone(),
+                        probe: *probes,
+                    },
+                    timeout,
+                );
+            }
+        });
+    }
+
+    pub fn fail_task_if_pending(&mut self, key: &TaskKey, cause: CommonErrorCause) {
+        let Some(channels) = self.pending_tasks.remove(key) else {
+            return;
+        };
+        for_each_pending_stream_mut(&mut self.streams, key, channels, |_, value| {
+            if let LocalStreamState::Pending { waiters, .. } = value {
+                for waiter in waiters.drain(..) {
+                    let _ = waiter.send(Err(TaskStreamError::from(cause.clone())));
+                }
+                *value = LocalStreamState::Failed {
+                    cause: cause.clone(),
+                };
+            }
+        });
     }
 
     /// Creates the streams for all channels of a task.
@@ -94,6 +178,14 @@ impl LocalStreamManager {
         bounded: bool,
         schema: SchemaRef,
     ) -> ExecutionResult<Box<dyn TaskStreamSink>> {
+        if let Some(&registered) = self.pending_tasks.get(key)
+            && registered != channels
+        {
+            return Err(ExecutionError::InternalError(format!(
+                "local stream channel count mismatch for {}: expected {registered}, got {channels}",
+                TaskKeyDisplay(key)
+            )));
+        }
         let keys = (0..channels)
             .map(|channel| key.task_stream_key(channel))
             .collect::<Vec<_>>();
@@ -115,6 +207,7 @@ impl LocalStreamManager {
                 Some(LocalStreamState::Pending { .. }) | None => {}
             }
         }
+        self.pending_tasks.remove(key);
         let waiters = keys
             .iter()
             .map(|key| match self.streams.remove(key) {
@@ -159,13 +252,15 @@ impl LocalStreamManager {
                     // earlier readers have left. The earlier probes are then ignored.
                     if waiters.iter().all(|waiter| waiter.is_closed()) {
                         *probes += 1;
-                        ctx.send_with_delay(
-                            TaskRunnerMessage::ProbePendingLocalStream {
-                                key: key.clone(),
-                                probe: *probes,
-                            },
-                            self.options.task_stream_creation_timeout,
-                        );
+                        if !is_stream_task_pending(&self.pending_tasks, key) {
+                            ctx.send_with_delay(
+                                TaskRunnerMessage::ProbePendingLocalStream {
+                                    key: key.clone(),
+                                    probe: *probes,
+                                },
+                                self.options.task_stream_creation_timeout,
+                            );
+                        }
                     }
                     let (waiter, source) = MemoryStream::pending();
                     waiters.push(waiter);
@@ -179,17 +274,24 @@ impl LocalStreamManager {
             },
             Entry::Vacant(entry) => {
                 let (waiter, source) = MemoryStream::pending();
-                entry.insert(LocalStreamState::Pending {
-                    waiters: vec![waiter],
-                    probes: 1,
-                });
-                ctx.send_with_delay(
-                    TaskRunnerMessage::ProbePendingLocalStream {
-                        key: key.clone(),
-                        probe: 1,
-                    },
-                    self.options.task_stream_creation_timeout,
-                );
+                if is_stream_task_pending(&self.pending_tasks, key) {
+                    entry.insert(LocalStreamState::Pending {
+                        waiters: vec![waiter],
+                        probes: 0,
+                    });
+                } else {
+                    entry.insert(LocalStreamState::Pending {
+                        waiters: vec![waiter],
+                        probes: 1,
+                    });
+                    ctx.send_with_delay(
+                        TaskRunnerMessage::ProbePendingLocalStream {
+                            key: key.clone(),
+                            probe: 1,
+                        },
+                        self.options.task_stream_creation_timeout,
+                    );
+                }
                 Ok(source)
             }
         }
@@ -265,12 +367,16 @@ impl LocalStreamManager {
             self.cleaned.insert((job_id, stage));
         } else {
             self.streams.retain(|key, _| key.job_id != job_id);
+            self.pending_tasks.retain(|key, _| key.job_id != job_id);
             self.cleaned.retain(|(id, _)| *id != job_id);
         }
     }
 
     /// Fails a stream that is not created yet, for the given probe of the stream.
     pub fn fail_stream_if_pending(&mut self, key: &TaskStreamKey, probe: usize) {
+        if is_stream_task_pending(&self.pending_tasks, key) {
+            return;
+        }
         let Some(value) = self.streams.get_mut(key) else {
             return;
         };

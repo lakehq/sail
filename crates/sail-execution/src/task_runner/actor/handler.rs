@@ -17,10 +17,12 @@ use tokio::sync::oneshot;
 
 use crate::driver::{DriverMessage, TaskStatus};
 use crate::error::{ExecutionError, ExecutionResult};
-use crate::id::{JobId, TaskAttempt, TaskKey, TaskStreamKey, TaskStreamKeySet, WorkerId};
+use crate::id::{
+    JobId, TaskAttempt, TaskKey, TaskKeyDisplay, TaskStreamKey, TaskStreamKeySet, WorkerId,
+};
 use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamChannelSink, TaskStreamSink};
-use crate::task::definition::TaskDefinition;
+use crate::task::definition::{TaskDefinition, TaskOutputLocator};
 use crate::task_runner::monitor::TaskMonitor;
 use crate::task_runner::preparation::TaskPreparation;
 use crate::task_runner::{TaskBatchContext, TaskRunnerActor, TaskRunnerPlacement};
@@ -92,6 +94,14 @@ impl TaskRunnerActor {
         self.tasks.record_batch(job_id, stage, &tasks);
         for task in tasks {
             let key = task.task_key(job_id, stage);
+            if matches!(
+                definition.output.locator,
+                TaskOutputLocator::Pipelined { .. }
+            ) {
+                self.extensions
+                    .local_streams
+                    .register_task(key.clone(), definition.output.channels());
+            }
             // Each message must fit in one status report of the task.
             let commit_messages = Arc::new(TaskCommitMessages::with_limit(
                 GRPC_MAX_MESSAGE_LENGTH_DEFAULT - TASK_STATUS_REPORT_RESERVE,
@@ -117,11 +127,17 @@ impl TaskRunnerActor {
         Ok(())
     }
 
-    pub(super) fn handle_stop_task(&mut self, key: TaskKey) -> ActorAction {
+    pub(super) fn handle_stop_task(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        key: TaskKey,
+    ) -> ActorAction {
         self.tasks.cancel(&key);
         if let Some(signal) = self.signals.remove(&key) {
             let _ = signal.send(());
         }
+        self.deferred_running.remove(&key);
+        self.extensions.local_streams.unregister_task(ctx, &key);
         ActorAction::Continue
     }
 
@@ -147,6 +163,7 @@ impl TaskRunnerActor {
         self.job_contexts.remove(&job_id);
         self.extensions.local_streams.remove_streams(job_id, None);
         self.signals.retain(|key, _| key.job_id != job_id);
+        self.deferred_running.retain(|key| key.job_id != job_id);
         ActorAction::Continue
     }
 
@@ -159,8 +176,36 @@ impl TaskRunnerActor {
         cause: Option<CommonErrorCause>,
         commit_messages: Vec<Vec<u8>>,
     ) -> ActorAction {
+        if matches!(status, TaskStatus::Running)
+            && message.is_none()
+            && cause.is_none()
+            && commit_messages.is_empty()
+        {
+            if self.tasks.is_canceled(&key) || self.tasks.is_job_closed(key.job_id) {
+                return ActorAction::Continue;
+            }
+            if self.extensions.local_streams.is_task_pending(&key) {
+                self.deferred_running.insert(key);
+                return ActorAction::Continue;
+            }
+        }
         if !matches!(status, TaskStatus::Running) {
             self.signals.remove(&key);
+            self.deferred_running.remove(&key);
+            if matches!(status, TaskStatus::Failed) && !self.tasks.is_canceled(&key) {
+                let fail_cause = cause.clone().unwrap_or_else(|| {
+                    CommonErrorCause::Execution(
+                        message
+                            .clone()
+                            .unwrap_or_else(|| format!("{} failed", TaskKeyDisplay(&key))),
+                    )
+                });
+                self.extensions
+                    .local_streams
+                    .fail_task_if_pending(&key, fail_cause);
+            } else {
+                self.extensions.local_streams.unregister_task(ctx, &key);
+            }
         }
         let mut reports =
             commit_message_reports(commit_messages, TASK_STATUS_REPORT_COMMIT_MESSAGES);
@@ -301,6 +346,7 @@ impl TaskRunnerActor {
 
     pub(super) fn handle_create_local_stream(
         &mut self,
+        ctx: &mut ActorContext<Self>,
         key: TaskKey,
         channels: usize,
         replicas: usize,
@@ -314,12 +360,20 @@ impl TaskRunnerActor {
             )));
             return ActorAction::Continue;
         }
-        let _ = result.send(
-            self.extensions
-                .local_streams
-                .create_stream(&key, channels, replicas, bounded, schema),
-        );
-        ActorAction::Continue
+        let output = self
+            .extensions
+            .local_streams
+            .create_stream(&key, channels, replicas, bounded, schema);
+        let deferred = self.deferred_running.remove(&key);
+        let action = if output.is_ok() && deferred {
+            self.handle_report_task_status(ctx, key, TaskStatus::Running, None, None, vec![])
+        } else {
+            ActorAction::Continue
+        };
+        if !matches!(action, ActorAction::Stop) {
+            let _ = result.send(output);
+        }
+        action
     }
 
     pub(super) fn handle_create_storage_stream(
@@ -522,6 +576,9 @@ impl TaskRunnerActor {
         job_id: JobId,
         stage: Option<usize>,
     ) -> ActorAction {
+        if stage.is_none() {
+            self.deferred_running.retain(|key| key.job_id != job_id);
+        }
         self.extensions.local_streams.remove_streams(job_id, stage);
         ActorAction::Continue
     }

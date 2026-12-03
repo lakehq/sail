@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub use options::LocalStreamManagerOptions;
 use sail_common_datafusion::error::CommonErrorCause;
 
-use crate::id::{JobId, TaskStreamKey};
+use crate::id::{JobId, TaskKey, TaskStreamKey};
 
 pub struct LocalStreamManager {
     options: LocalStreamManagerOptions,
@@ -19,6 +19,9 @@ pub struct LocalStreamManager {
     /// that they can hold before tasks wait for the readers of their output.
     memory: Arc<queue::StreamMemory>,
     streams: HashMap<TaskStreamKey, LocalStreamState>,
+    /// Admitted pipelined tasks that have not yet created their local streams,
+    /// mapped to their expected output channel counts.
+    pending_tasks: HashMap<TaskKey, usize>,
     /// The stages whose streams have been removed.
     cleaned: HashSet<(JobId, usize)>,
 }
