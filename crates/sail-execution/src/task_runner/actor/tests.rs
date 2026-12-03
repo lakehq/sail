@@ -518,3 +518,983 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
     assert!(runner.job_contexts.is_empty());
     Ok(())
 }
+
+fn run_paused_single_blocking_thread<F, Fut>(f: F) -> Result<(), TestError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), TestError>>,
+{
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .start_paused(true)
+        .build()?;
+    runtime.block_on(f())
+}
+
+/// Occupies the runtime's sole blocking thread so `TaskPreparation::spawn_blocking`
+/// stays deterministically queued until released. Always unblocks on drop.
+struct BlockingGate {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BlockingGate {
+    async fn acquire() -> Result<Self, TestError> {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let handle = tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.await?;
+        Ok(Self {
+            release: Some(release_tx),
+            handle: Some(handle),
+        })
+    }
+
+    async fn release(mut self) -> Result<(), TestError> {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.await?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BlockingGate {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn yield_tasks() {
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn task_context_with_shuffle() -> Arc<TaskContext> {
+    use datafusion::prelude::SessionConfig;
+    use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
+    use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
+
+    let config = SessionConfig::new()
+        .with_extension(Arc::new(RepartitionBufferConfig::new(16)))
+        .with_extension(Arc::new(ShuffleWriteConfig::new(1024 * 1024)));
+    SessionContext::new_with_config(config).task_ctx()
+}
+
+fn encode_memory_plan(
+    partitions: &[Vec<RecordBatch>],
+    schema: SchemaRef,
+) -> Result<Arc<[u8]>, TestError> {
+    use datafusion::datasource::memory::MemorySourceConfig;
+
+    use crate::proto::{RemoteExecutionCodec, encode_remote_physical_plan};
+
+    let plan = MemorySourceConfig::try_new_exec(partitions, schema, None)?;
+    let bytes = encode_remote_physical_plan(&RemoteExecutionCodec, plan)?;
+    Ok(Arc::from(bytes))
+}
+
+fn pipelined_definition(plan: Arc<[u8]>, channels: usize) -> Arc<TaskDefinition> {
+    Arc::new(TaskDefinition {
+        plan,
+        inputs: vec![],
+        output: TaskOutput {
+            distribution: TaskOutputDistribution::RoundRobinBatch { channels },
+            locator: TaskOutputLocator::Pipelined {
+                replicas: 1,
+                bounded: false,
+            },
+        },
+    })
+}
+
+fn blocking_definition(plan: Arc<[u8]>, channels: usize) -> Arc<TaskDefinition> {
+    Arc::new(TaskDefinition {
+        plan,
+        inputs: vec![],
+        output: TaskOutput {
+            distribution: TaskOutputDistribution::RoundRobinBatch { channels },
+            locator: TaskOutputLocator::Blocking,
+        },
+    })
+}
+
+async fn run_task_batch(
+    runner: &ActorHandle<TaskRunnerActor>,
+    job_id: JobId,
+    stage: usize,
+    tasks: Vec<TaskAttempt>,
+    definition: Arc<TaskDefinition>,
+    context: Arc<TaskContext>,
+) -> Result<ExecutionResult<()>, TestError> {
+    let (result, rx) = oneshot::channel();
+    runner
+        .send(TaskRunnerMessage::RunTaskBatch {
+            job_id,
+            stage,
+            tasks,
+            definition,
+            context: TaskBatchContext::Driver(context),
+            peers: vec![],
+            result,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(rx.await?)
+}
+
+fn worker_sequence(runner: &TaskRunnerActor) -> Result<u64, TestError> {
+    match &runner.placement {
+        TaskRunnerPlacement::Worker { sequence, .. } => Ok(*sequence),
+        TaskRunnerPlacement::Driver { .. } => Err("expected worker placement".into()),
+    }
+}
+
+#[test]
+fn admitted_pipelined_task_delayed_in_preparation_survives_creation_timeout()
+-> Result<(), TestError> {
+    run_paused_single_blocking_thread(|| async {
+        let mut system = ActorSystem::new();
+        let runner = task_runner(&mut system, "delayed-prep-survives")?;
+        let plan = encode_memory_plan(&[vec![batch(10)?], vec![batch(20)?]], schema())?;
+        let definition = pipelined_definition(plan, 1);
+        let context = task_context_with_shuffle();
+
+        // Hold the sole blocking thread before any task preparation runs.
+        let gate = BlockingGate::acquire().await?;
+
+        // Partition 0 fetched BEFORE `RunTaskBatch`.
+        let mut source_before = fetch(&runner, keys(&[0], &[0])).await??;
+
+        run_task_batch(
+            &runner,
+            JobId::from(1),
+            0,
+            vec![
+                TaskAttempt {
+                    partition: 0,
+                    attempt: 0,
+                },
+                TaskAttempt {
+                    partition: 1,
+                    attempt: 0,
+                },
+            ],
+            definition,
+            context,
+        )
+        .await??;
+
+        // Partition 1 fetched AFTER `RunTaskBatch`.
+        let mut source_after = fetch(&runner, keys(&[1], &[0])).await??;
+
+        // Advance well past `task_stream_creation_timeout` (1s) while blocked in preparation.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        yield_tasks().await;
+        assert!(futures::poll!(source_before.next()).is_pending());
+        assert!(futures::poll!(source_after.next()).is_pending());
+
+        // Release preparation and verify both readers receive exact batches and clean EOF.
+        gate.release().await?;
+        let batch0 = source_before
+            .next()
+            .await
+            .ok_or("missing batch for partition 0")??;
+        assert_eq!(value(&batch0), 10);
+        assert!(source_before.next().await.is_none());
+
+        let batch1 = source_after
+            .next()
+            .await
+            .ok_or("missing batch for partition 1")??;
+        assert_eq!(value(&batch1), 20);
+        assert!(source_after.next().await.is_none());
+        Ok(())
+    })
+}
+
+#[test]
+fn unadmitted_stream_still_times_out_at_creation_timeout() -> Result<(), TestError> {
+    run_paused_single_blocking_thread(|| async {
+        let mut system = ActorSystem::new();
+        let runner = task_runner(&mut system, "unadmitted-timeout")?;
+
+        let start = tokio::time::Instant::now();
+        let mut source = fetch(&runner, keys(&[0], &[0])).await??;
+        let Some(Err(error)) = source.next().await else {
+            return Err("unadmitted stream must fail on creation timeout".into());
+        };
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        assert!(
+            error
+                .to_string()
+                .contains("local stream is not created within the expected time")
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn early_preparation_failure_wakes_pending_reader_immediately_and_skips_running()
+-> Result<(), TestError> {
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+    use prost::Message;
+    use sail_common_datafusion::error::CommonErrorCause;
+
+    use crate::driver::TaskStatus;
+
+    run_paused_single_blocking_thread(|| async {
+        // Part A: Full async `TaskRunnerActor` + `TaskPreparation` failure before `CreateLocalStream`.
+        let mut system = ActorSystem::new();
+        let runner = task_runner(&mut system, "early-prep-failure-async")?;
+        let empty_plan: Arc<[u8]> = Arc::from(PhysicalPlanNode::default().encode_to_vec());
+        let definition = pipelined_definition(empty_plan.clone(), 1);
+        let context = task_context_with_shuffle();
+
+        let gate = BlockingGate::acquire().await?;
+        run_task_batch(
+            &runner,
+            JobId::from(1),
+            0,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            definition,
+            context,
+        )
+        .await??;
+
+        // Fetch after admission: no creation-timeout timer is scheduled.
+        let mut source = fetch(&runner, keys(&[0], &[0])).await??;
+        let start = tokio::time::Instant::now();
+        gate.release().await?;
+
+        let Some(Err(error)) = source.next().await else {
+            return Err("early preparation failure must wake pending reader with error".into());
+        };
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let message = error.to_string();
+        assert!(
+            !message.contains("local stream is not created within the expected time"),
+            "unexpected timeout error: {message}"
+        );
+        assert!(source.next().await.is_none());
+
+        // Part B: Direct `TaskRunnerActor` verification that `Running` is never reported
+        // and only `Failed` is forwarded while waking the pending reader immediately.
+        let worker_ctx = task_context_with_shuffle();
+        let mut direct = TaskRunnerActor::new(worker_components(
+            &mut system,
+            "early-prep-failure-direct",
+            Arc::clone(&worker_ctx),
+        )?);
+        let dummy = task_runner(&mut system, "early-prep-failure-dummy")?;
+        let mut ctx = ActorContext::new(&dummy);
+        let key = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        let session = Arc::new(JobSession::capture(&ConfigOptions::default())?);
+        direct.handle_run_task_batch(
+            &mut ctx,
+            key.job_id,
+            key.stage,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            pipelined_definition(empty_plan, 1),
+            TaskBatchContext::Worker(session),
+            vec![],
+        )?;
+        let mut reader = direct
+            .extensions
+            .local_streams
+            .fetch_stream(&mut ctx, &key.task_stream_key(0))?;
+        let seq_before = worker_sequence(&direct)?;
+
+        direct.handle_report_task_status(
+            &mut ctx,
+            key.clone(),
+            TaskStatus::Running,
+            None,
+            None,
+            vec![],
+        );
+        assert_eq!(worker_sequence(&direct)?, seq_before);
+        assert!(direct.deferred_running.contains(&key));
+
+        let start = tokio::time::Instant::now();
+        direct.handle_report_task_status(
+            &mut ctx,
+            key.clone(),
+            TaskStatus::Failed,
+            Some("prep failed".into()),
+            Some(CommonErrorCause::CommitStateUnknown("ambiguous".into())),
+            vec![],
+        );
+        // Only the single `Failed` report was forwarded; `Running` was never sent.
+        assert_eq!(worker_sequence(&direct)?, seq_before + 1);
+        assert!(!direct.deferred_running.contains(&key));
+        assert!(!direct.extensions.local_streams.is_task_pending(&key));
+
+        let Some(Err(error)) = reader.next().await else {
+            return Err("pending reader must wake immediately on TaskStatus::Failed".into());
+        };
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let extracted = CommonErrorCause::from(error);
+        assert!(matches!(
+            extracted,
+            CommonErrorCause::CommitStateUnknown(ref m) if m == "ambiguous"
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn stop_task_during_preparation_and_before_running_report_allows_clean_retry()
+-> Result<(), TestError> {
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+    use prost::Message;
+
+    use crate::driver::TaskStatus;
+
+    run_paused_single_blocking_thread(|| async {
+        let mut system = ActorSystem::new();
+
+        // Part A: `StopTask` racing BEFORE `TaskMonitor::run` sends `Running`.
+        let worker_ctx = task_context_with_shuffle();
+        let mut direct = TaskRunnerActor::new(worker_components(
+            &mut system,
+            "stop-before-running-direct",
+            Arc::clone(&worker_ctx),
+        )?);
+        let dummy = task_runner(&mut system, "stop-before-running-dummy")?;
+        let mut ctx = ActorContext::new(&dummy);
+        let key0 = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        let empty_plan: Arc<[u8]> = Arc::from(PhysicalPlanNode::default().encode_to_vec());
+        let session = Arc::new(JobSession::capture(&ConfigOptions::default())?);
+        direct.handle_run_task_batch(
+            &mut ctx,
+            key0.job_id,
+            key0.stage,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            pipelined_definition(empty_plan, 1),
+            TaskBatchContext::Worker(session),
+            vec![],
+        )?;
+        let mut direct_reader = direct
+            .extensions
+            .local_streams
+            .fetch_stream(&mut ctx, &key0.task_stream_key(0))?;
+        let seq_before = worker_sequence(&direct)?;
+
+        direct.handle_stop_task(&mut ctx, key0.clone());
+        assert!(!direct.extensions.local_streams.is_task_pending(&key0));
+        assert!(!direct.deferred_running.contains(&key0));
+
+        // Late `Running` report after `StopTask` must be dropped, not forwarded or deferred.
+        direct.handle_report_task_status(
+            &mut ctx,
+            key0.clone(),
+            TaskStatus::Running,
+            None,
+            None,
+            vec![],
+        );
+        assert_eq!(worker_sequence(&direct)?, seq_before);
+        assert!(!direct.deferred_running.contains(&key0));
+
+        // Subsequent `Canceled` report must not inject a `"task canceled"` error into the stream.
+        direct.handle_report_task_status(
+            &mut ctx,
+            key0,
+            TaskStatus::Canceled,
+            Some("task canceled".into()),
+            None,
+            vec![],
+        );
+        assert!(futures::poll!(direct_reader.next()).is_pending());
+
+        // Part B: Full async `TaskRunnerActor`: `StopTask` during preparation re-arms the
+        // orphaned waiter cleanly (invalidating stale pre-admission probe) and retry attempt 1 succeeds.
+        let runner = task_runner(&mut system, "stop-during-prep-async")?;
+        let plan = encode_memory_plan(&[vec![batch(77)?]], schema())?;
+        let definition = pipelined_definition(plan, 1);
+        let context = task_context_with_shuffle();
+
+        let gate = BlockingGate::acquire().await?;
+
+        // Fetch attempt 0 pre-admission (schedules probe 1 at t = 1000ms).
+        let mut source0 = fetch(&runner, keys(&[0], &[0])).await??;
+        run_task_batch(
+            &runner,
+            JobId::from(1),
+            0,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            definition.clone(),
+            context.clone(),
+        )
+        .await??;
+
+        tokio::time::advance(Duration::from_millis(600)).await;
+        yield_tasks().await;
+        runner
+            .send(TaskRunnerMessage::StopTask {
+                key: TaskKey {
+                    job_id: JobId::from(1),
+                    stage: 0,
+                    partition: 0,
+                    attempt: 0,
+                },
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        yield_tasks().await;
+        // No `"task canceled"` injected into stream.
+        assert!(futures::poll!(source0.next()).is_pending());
+
+        // Advance past stale pre-admission probe 1 (t = 1100ms > 1000ms): still pending!
+        tokio::time::advance(Duration::from_millis(500)).await;
+        yield_tasks().await;
+        assert!(futures::poll!(source0.next()).is_pending());
+
+        // Advance past re-armed probe 2 (t = 1700ms > 1600ms): fails with creation timeout.
+        tokio::time::advance(Duration::from_millis(600)).await;
+        yield_tasks().await;
+        let Some(Err(error)) = source0.next().await else {
+            return Err("orphaned attempt 0 waiter must time out at re-armed probe".into());
+        };
+        let message = error.to_string();
+        assert!(message.contains("local stream is not created within the expected time"));
+        assert!(!message.contains("task canceled"));
+
+        // Retry attempt 1 succeeds once preparation unblocks.
+        let retry_keys = TaskStreamKeySet {
+            job_id: JobId::from(1),
+            stage: 0,
+            tasks: vec![(0, 1)],
+            channels: vec![0],
+            release: false,
+        };
+        run_task_batch(
+            &runner,
+            JobId::from(1),
+            0,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 1,
+            }],
+            definition,
+            context,
+        )
+        .await??;
+        let mut source1 = fetch(&runner, retry_keys).await??;
+        gate.release().await?;
+
+        let delivered = source1
+            .next()
+            .await
+            .ok_or("missing batch for retry attempt 1")??;
+        assert_eq!(value(&delivered), 77);
+        assert!(source1.next().await.is_none());
+        Ok(())
+    })
+}
+
+#[test]
+fn blocking_task_forwards_running_status_immediately_without_deferral() -> Result<(), TestError> {
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+    use prost::Message;
+
+    use crate::driver::TaskStatus;
+
+    run_paused_single_blocking_thread(|| async {
+        let mut system = ActorSystem::new();
+        let worker_ctx = task_context_with_shuffle();
+        let mut runner = TaskRunnerActor::new(worker_components(
+            &mut system,
+            "blocking-immediate-running",
+            Arc::clone(&worker_ctx),
+        )?);
+        let dummy = task_runner(&mut system, "blocking-immediate-dummy")?;
+        let mut ctx = ActorContext::new(&dummy);
+        let key = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        let empty_plan: Arc<[u8]> = Arc::from(PhysicalPlanNode::default().encode_to_vec());
+        let session = Arc::new(JobSession::capture(&ConfigOptions::default())?);
+
+        runner.handle_run_task_batch(
+            &mut ctx,
+            key.job_id,
+            key.stage,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            blocking_definition(empty_plan, 1),
+            TaskBatchContext::Worker(session),
+            vec![],
+        )?;
+        assert!(!runner.extensions.local_streams.is_task_pending(&key));
+
+        let seq_before = worker_sequence(&runner)?;
+        runner.handle_report_task_status(
+            &mut ctx,
+            key.clone(),
+            TaskStatus::Running,
+            None,
+            None,
+            vec![],
+        );
+        assert_eq!(worker_sequence(&runner)?, seq_before + 1);
+        assert!(!runner.deferred_running.contains(&key));
+        Ok(())
+    })
+}
+
+#[test]
+fn pre_admission_timeout_on_channel_zero_suppresses_running_and_fails_channel_one()
+-> Result<(), TestError> {
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+    use prost::Message;
+    use sail_common_datafusion::error::CommonErrorCause;
+
+    use crate::driver::TaskStatus;
+
+    run_paused_single_blocking_thread(|| async {
+        let mut system = ActorSystem::new();
+        let worker_ctx = task_context_with_shuffle();
+        let mut runner = TaskRunnerActor::new(worker_components(
+            &mut system,
+            "preadmission-ch0-timeout",
+            Arc::clone(&worker_ctx),
+        )?);
+        let dummy = task_runner(&mut system, "preadmission-ch0-dummy")?;
+        let mut ctx = ActorContext::new(&dummy);
+        let key = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+
+        // Pre-admission fetches on channels 0 and 1; channel 0 times out before `RunTaskBatch`.
+        let mut ch0 = runner
+            .extensions
+            .local_streams
+            .fetch_stream(&mut ctx, &key.task_stream_key(0))?;
+        let mut ch1 = runner
+            .extensions
+            .local_streams
+            .fetch_stream(&mut ctx, &key.task_stream_key(1))?;
+        runner.handle_probe_pending_local_stream(key.task_stream_key(0), 1);
+        assert!(matches!(ch0.next().await, Some(Err(_))));
+        assert!(futures::poll!(ch1.next()).is_pending());
+
+        // Late `RunTaskBatch` arrives and defers `Running`.
+        let empty_plan: Arc<[u8]> = Arc::from(PhysicalPlanNode::default().encode_to_vec());
+        let session = Arc::new(JobSession::capture(&ConfigOptions::default())?);
+        runner.handle_run_task_batch(
+            &mut ctx,
+            key.job_id,
+            key.stage,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            pipelined_definition(empty_plan, 2),
+            TaskBatchContext::Worker(session),
+            vec![],
+        )?;
+        assert!(runner.extensions.local_streams.is_task_pending(&key));
+
+        let seq_before = worker_sequence(&runner)?;
+        runner.handle_report_task_status(
+            &mut ctx,
+            key.clone(),
+            TaskStatus::Running,
+            None,
+            None,
+            vec![],
+        );
+        assert_eq!(worker_sequence(&runner)?, seq_before);
+        assert!(runner.deferred_running.contains(&key));
+
+        // `CreateLocalStream` fails due to channel 0 already being `Failed`.
+        // `Running` must NOT be sent, `deferred_running` must be cleared, and `pending_tasks` must stay intact.
+        let (tx, rx) = oneshot::channel();
+        runner.handle_create_local_stream(&mut ctx, key.clone(), 2, 1, false, schema(), tx);
+        assert!(rx.await?.is_err());
+        assert_eq!(worker_sequence(&runner)?, seq_before);
+        assert!(!runner.deferred_running.contains(&key));
+        assert!(runner.extensions.local_streams.is_task_pending(&key));
+
+        // Subsequent `Failed` report wakes still-`Pending` channel 1 immediately.
+        let start = tokio::time::Instant::now();
+        runner.handle_report_task_status(
+            &mut ctx,
+            key.clone(),
+            TaskStatus::Failed,
+            Some("create stream failed".into()),
+            Some(CommonErrorCause::Execution("create stream failed".into())),
+            vec![],
+        );
+        assert_eq!(worker_sequence(&runner)?, seq_before + 1);
+        assert!(!runner.extensions.local_streams.is_task_pending(&key));
+        let Some(Err(error)) = ch1.next().await else {
+            return Err("channel 1 must wake immediately on TaskStatus::Failed".into());
+        };
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(error.to_string().contains("create stream failed"));
+        Ok(())
+    })
+}
+
+#[test]
+fn rejected_or_replayed_task_batches_do_not_mutate_pending_or_deferred_state()
+-> Result<(), TestError> {
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+    use prost::Message;
+
+    run_paused_single_blocking_thread(|| async {
+        let mut system = ActorSystem::new();
+        let worker_ctx = task_context_with_shuffle();
+        let mut runner = TaskRunnerActor::new(worker_components(
+            &mut system,
+            "rejected-replayed-batches",
+            Arc::clone(&worker_ctx),
+        )?);
+        let dummy = task_runner(&mut system, "rejected-replayed-dummy")?;
+        let mut ctx = ActorContext::new(&dummy);
+        let session = Arc::new(JobSession::capture(&ConfigOptions::default())?);
+        let valid_plan: Arc<[u8]> = Arc::from(PhysicalPlanNode::default().encode_to_vec());
+
+        // 1. Invalid physical plan bytes.
+        let invalid_key = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        assert!(
+            runner
+                .handle_run_task_batch(
+                    &mut ctx,
+                    invalid_key.job_id,
+                    invalid_key.stage,
+                    vec![TaskAttempt {
+                        partition: 0,
+                        attempt: 0,
+                    }],
+                    pipelined_definition(Arc::from(vec![0xff]), 1),
+                    TaskBatchContext::Worker(Arc::clone(&session)),
+                    vec![],
+                )
+                .is_err()
+        );
+        assert!(
+            !runner
+                .extensions
+                .local_streams
+                .is_task_pending(&invalid_key)
+        );
+        assert!(runner.deferred_running.is_empty());
+
+        // 2. Empty batch.
+        runner.handle_run_task_batch(
+            &mut ctx,
+            JobId::from(1),
+            0,
+            vec![],
+            pipelined_definition(Arc::clone(&valid_plan), 1),
+            TaskBatchContext::Worker(Arc::clone(&session)),
+            vec![],
+        )?;
+        assert!(runner.deferred_running.is_empty());
+
+        // 3. Canceled batch.
+        let canceled_key = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 1,
+            attempt: 0,
+        };
+        runner.handle_stop_task(&mut ctx, canceled_key.clone());
+        assert!(
+            runner
+                .handle_run_task_batch(
+                    &mut ctx,
+                    canceled_key.job_id,
+                    canceled_key.stage,
+                    vec![TaskAttempt {
+                        partition: 1,
+                        attempt: 0,
+                    }],
+                    pipelined_definition(Arc::clone(&valid_plan), 1),
+                    TaskBatchContext::Worker(Arc::clone(&session)),
+                    vec![],
+                )
+                .is_err()
+        );
+        assert!(
+            !runner
+                .extensions
+                .local_streams
+                .is_task_pending(&canceled_key)
+        );
+        assert!(runner.deferred_running.is_empty());
+
+        // 4. Closed job batch.
+        let closed_key = TaskKey {
+            job_id: JobId::from(2),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        runner.handle_close_job(closed_key.job_id);
+        assert!(
+            runner
+                .handle_run_task_batch(
+                    &mut ctx,
+                    closed_key.job_id,
+                    closed_key.stage,
+                    vec![TaskAttempt {
+                        partition: 0,
+                        attempt: 0,
+                    }],
+                    pipelined_definition(Arc::clone(&valid_plan), 1),
+                    TaskBatchContext::Worker(Arc::clone(&session)),
+                    vec![],
+                )
+                .is_err()
+        );
+        assert!(!runner.extensions.local_streams.is_task_pending(&closed_key));
+        assert!(runner.deferred_running.is_empty());
+
+        // 5. Replay of an already-admitted batch whose stream was already created.
+        let replay_key = TaskKey {
+            job_id: JobId::from(3),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        runner.handle_run_task_batch(
+            &mut ctx,
+            replay_key.job_id,
+            replay_key.stage,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            pipelined_definition(Arc::clone(&valid_plan), 1),
+            TaskBatchContext::Worker(Arc::clone(&session)),
+            vec![],
+        )?;
+        let (tx, rx) = oneshot::channel();
+        runner.handle_create_local_stream(&mut ctx, replay_key.clone(), 1, 1, false, schema(), tx);
+        let _sink = rx.await??;
+        assert!(!runner.extensions.local_streams.is_task_pending(&replay_key));
+
+        // Replaying the exact same batch returns Ok(()) without re-registering `pending_tasks`.
+        runner.handle_run_task_batch(
+            &mut ctx,
+            replay_key.job_id,
+            replay_key.stage,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            pipelined_definition(valid_plan, 1),
+            TaskBatchContext::Worker(session),
+            vec![],
+        )?;
+        assert!(!runner.extensions.local_streams.is_task_pending(&replay_key));
+        assert!(runner.deferred_running.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn job_local_stream_cleanup_and_close_job_clear_pending_and_deferred_running()
+-> Result<(), TestError> {
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+    use prost::Message;
+
+    use crate::driver::TaskStatus;
+
+    run_paused_single_blocking_thread(|| async {
+        let mut system = ActorSystem::new();
+        let worker_ctx = task_context_with_shuffle();
+        let mut runner = TaskRunnerActor::new(worker_components(
+            &mut system,
+            "cleanup-and-close",
+            Arc::clone(&worker_ctx),
+        )?);
+        let dummy = task_runner(&mut system, "cleanup-and-close-dummy")?;
+        let mut ctx = ActorContext::new(&dummy);
+        let session = Arc::new(JobSession::capture(&ConfigOptions::default())?);
+        let valid_plan: Arc<[u8]> = Arc::from(PhysicalPlanNode::default().encode_to_vec());
+
+        let key1 = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        let key2 = TaskKey {
+            job_id: JobId::from(2),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+
+        for key in [&key1, &key2] {
+            runner.handle_run_task_batch(
+                &mut ctx,
+                key.job_id,
+                key.stage,
+                vec![TaskAttempt {
+                    partition: 0,
+                    attempt: 0,
+                }],
+                pipelined_definition(Arc::clone(&valid_plan), 1),
+                TaskBatchContext::Worker(Arc::clone(&session)),
+                vec![],
+            )?;
+            runner.handle_report_task_status(
+                &mut ctx,
+                key.clone(),
+                TaskStatus::Running,
+                None,
+                None,
+                vec![],
+            );
+            assert!(runner.extensions.local_streams.is_task_pending(key));
+            assert!(runner.deferred_running.contains(key));
+        }
+
+        // Stage-level cleanup preserves both `pending_tasks` and `deferred_running`.
+        runner.handle_clean_up_local_streams(JobId::from(1), Some(0));
+        assert!(runner.extensions.local_streams.is_task_pending(&key1));
+        assert!(runner.deferred_running.contains(&key1));
+
+        // Job-level `CleanUpLocalStreams(job1, None)` clears both for job 1, leaving job 2 intact.
+        runner.handle_clean_up_local_streams(JobId::from(1), None);
+        assert!(!runner.extensions.local_streams.is_task_pending(&key1));
+        assert!(!runner.deferred_running.contains(&key1));
+        assert!(runner.extensions.local_streams.is_task_pending(&key2));
+        assert!(runner.deferred_running.contains(&key2));
+
+        // `CloseJob(job2)` clears both for job 2.
+        runner.handle_close_job(JobId::from(2));
+        assert!(!runner.extensions.local_streams.is_task_pending(&key2));
+        assert!(!runner.deferred_running.contains(&key2));
+        Ok(())
+    })
+}
+
+#[test]
+fn waiter_turnover_race_with_real_timers_fires_only_rearmed_probe() -> Result<(), TestError> {
+    run_paused_single_blocking_thread(|| async {
+        let mut system = ActorSystem::new();
+        let runner = task_runner(&mut system, "waiter-turnover-real-timers")?;
+        let plan = encode_memory_plan(&[vec![batch(1)?]], schema())?;
+        let definition = pipelined_definition(plan, 1);
+        let context = task_context_with_shuffle();
+
+        let gate = BlockingGate::acquire().await?;
+
+        // t = 0: Waiter 1 arrives before admission (schedules probe 1 for t = 1000ms).
+        let start = tokio::time::Instant::now();
+        let waiter1 = fetch(&runner, keys(&[0], &[0])).await??;
+
+        run_task_batch(
+            &runner,
+            JobId::from(1),
+            0,
+            vec![TaskAttempt {
+                partition: 0,
+                attempt: 0,
+            }],
+            definition,
+            context,
+        )
+        .await??;
+
+        // Waiter 1 drops and waiter 2 joins while task is pending (probes -> 2, no timer).
+        drop(waiter1);
+        let mut waiter2 = fetch(&runner, keys(&[0], &[0])).await??;
+
+        // t = 400ms: `StopTask` unregisters task -> schedules probe 3 for t = 1400ms.
+        tokio::time::advance(Duration::from_millis(400)).await;
+        yield_tasks().await;
+        runner
+            .send(TaskRunnerMessage::StopTask {
+                key: TaskKey {
+                    job_id: JobId::from(1),
+                    stage: 0,
+                    partition: 0,
+                    attempt: 0,
+                },
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        yield_tasks().await;
+
+        // t = 1100ms (past stale probe 1 at t = 1000ms): waiter 2 must still be waiting!
+        tokio::time::advance(Duration::from_millis(700)).await;
+        yield_tasks().await;
+        assert!(futures::poll!(waiter2.next()).is_pending());
+
+        // t = 1399ms (just before re-armed probe 3 at t = 1400ms): still waiting.
+        // Note: `BlockingGate` holds a `spawn_blocking` task, which inhibits Tokio's
+        // paused-clock auto-advance, so advance time explicitly.
+        tokio::time::advance(Duration::from_millis(299)).await;
+        yield_tasks().await;
+        assert!(futures::poll!(waiter2.next()).is_pending());
+
+        // t = 1400ms: re-armed probe 3 fires at the exact full timeout from `StopTask`.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        yield_tasks().await;
+        let Some(Err(error)) = waiter2.next().await else {
+            return Err("waiter 2 must time out at probe 3".into());
+        };
+        assert_eq!(start.elapsed(), Duration::from_millis(1400));
+        assert!(
+            error
+                .to_string()
+                .contains("local stream is not created within the expected time")
+        );
+
+        gate.release().await?;
+        Ok(())
+    })
+}

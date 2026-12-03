@@ -370,3 +370,404 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
     assert_eq!(count.load(Ordering::SeqCst), 1000);
     Ok(())
 }
+
+#[test]
+fn delayed_run_task_batch_preserves_arrow_types_and_channel_partitioning() -> Result<(), TestError>
+{
+    use datafusion::arrow::array::{
+        Decimal256Array, ListViewArray, MapArray, NullArray, RecordBatchOptions, RunArray,
+        StringViewArray, StructArray, UInt64Array, UnionArray,
+    };
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use datafusion::arrow::datatypes::{UnionFields, i256};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use sail_common::actor::ActorSystem;
+    use sail_common::config::{AppConfig, SystemCatalogStore};
+    use sail_common::runtime::RuntimeHandle;
+    use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
+    use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
+
+    use crate::driver::job_scheduler::event_reporter;
+    use crate::driver::{DriverActor, DriverComponents, DriverOptions};
+    use crate::id::{DriverId, TaskAttempt};
+    use crate::proto::{RemoteExecutionCodec, encode_remote_physical_plan};
+    use crate::stream::local::LocalStreamManager;
+    use crate::task::definition::{
+        TaskDefinition, TaskOutput, TaskOutputDistribution, TaskOutputLocator,
+    };
+    use crate::task_runner::{
+        TaskBatchContext, TaskRunnerActor, TaskRunnerComponents, TaskRunnerExtensions,
+        TaskRunnerMessage, TaskRunnerPlacement,
+    };
+    use crate::worker_manager::LocalWorkerManager;
+
+    struct BlockingGate {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        handle: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl BlockingGate {
+        async fn acquire() -> Result<Self, TestError> {
+            let (started_tx, started_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let handle = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            });
+            started_rx.await?;
+            Ok(Self {
+                release: Some(release_tx),
+                handle: Some(handle),
+            })
+        }
+
+        async fn release(mut self) -> Result<(), TestError> {
+            if let Some(tx) = self.release.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                handle.await?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for BlockingGate {
+        fn drop(&mut self) {
+            if let Some(tx) = self.release.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .start_paused(true)
+        .build()?;
+
+    runtime.block_on(async {
+        let mut config = AppConfig::load()?;
+        config.cluster.task_stream_creation_timeout_secs = 1;
+        config.catalog.system.store = SystemCatalogStore::Memory;
+        config.telemetry.export_traces = false;
+        config.telemetry.export_metrics = false;
+        config.telemetry.export_logs = false;
+        let reporter = event_reporter(&config)?;
+        let handle = tokio::runtime::Handle::current();
+        let rt_handle = RuntimeHandle::new(handle.clone(), handle);
+        let options = DriverOptions::try_new(
+            &config,
+            rt_handle.clone(),
+            "arrow-types-delayed".into(),
+            DriverId::from(1),
+            0,
+        )?;
+        let local_streams = LocalStreamManager::new((&options).into());
+        let mut system = ActorSystem::new();
+        let driver = system.spawn::<DriverActor>((
+            options,
+            DriverComponents {
+                worker_manager: Box::new(LocalWorkerManager::new(rt_handle, SessionContext::new())),
+                event_reporter: reporter,
+            },
+        ));
+        let runner = system.spawn::<TaskRunnerActor>(TaskRunnerComponents {
+            session_id: "arrow-types-delayed".into(),
+            extensions: TaskRunnerExtensions {
+                local_streams,
+                storage_streams: None,
+                celeborn_streams: None,
+            },
+            placement: TaskRunnerPlacement::Driver { driver },
+        });
+
+        let session_config = SessionConfig::new()
+            .with_extension(Arc::new(RepartitionBufferConfig::new(16)))
+            .with_extension(Arc::new(ShuffleWriteConfig::new(1024 * 1024)));
+        let task_ctx = SessionContext::new_with_config(session_config).task_ctx();
+
+        // Part A: Rich Arrow types routed via `ShufflePartitioning::Channel(2)`.
+        let utf8_view = Arc::new(StringViewArray::from(vec![
+            Some("short"),
+            Some("a-much-longer-string-view-payload"),
+        ])) as ArrayRef;
+        let dict_array: DictionaryArray<Int32Type> = ["alpha", "beta"].into_iter().collect();
+        let dict_col = Arc::new(dict_array) as ArrayRef;
+        let list_item = Arc::new(Field::new_list_field(DataType::Int32, true));
+        let list_view = Arc::new(ListViewArray::try_new(
+            Arc::clone(&list_item),
+            vec![0i32, 2i32].into(),
+            vec![2i32, 1i32].into(),
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
+            None,
+        )?) as ArrayRef;
+        let struct_col = Arc::new(StructArray::try_new(
+            vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("b", DataType::Utf8, true),
+            ]
+            .into(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("s1"), None])) as ArrayRef,
+            ],
+            None,
+        )?) as ArrayRef;
+        let map_entries = StructArray::try_new(
+            vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::Int32, true),
+            ]
+            .into(),
+            vec![
+                Arc::new(StringArray::from(vec!["k0", "k1"])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![Some(100), Some(200)])) as ArrayRef,
+            ],
+            None,
+        )?;
+        let map_col = Arc::new(MapArray::try_new(
+            Arc::new(Field::new(
+                "entries",
+                map_entries.data_type().clone(),
+                false,
+            )),
+            OffsetBuffer::from_lengths([1, 1]),
+            map_entries,
+            None,
+            false,
+        )?) as ArrayRef;
+        let union_fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("i", DataType::Int64, true),
+                Field::new("s", DataType::Utf8View, true),
+            ],
+        )?;
+        let union_col = Arc::new(UnionArray::try_new(
+            union_fields,
+            vec![0i8, 1i8].into(),
+            Some(vec![0i32, 0i32].into()),
+            vec![
+                Arc::new(Int64Array::from(vec![99i64])) as ArrayRef,
+                Arc::new(StringViewArray::from(vec!["u-view"])) as ArrayRef,
+            ],
+        )?) as ArrayRef;
+        let run_ends = Int32Array::from(vec![1, 2]);
+        let run_values = StringViewArray::from(vec!["run-a", "run-b"]);
+        let ree_col = Arc::new(RunArray::<Int32Type>::try_new(&run_ends, &run_values)?) as ArrayRef;
+        let dec256_col = Arc::new(
+            Decimal256Array::from_iter_values([i256::from_i128(12345), i256::from_i128(-67890)])
+                .with_precision_and_scale(40, 4)?,
+        ) as ArrayRef;
+        let null_col = Arc::new(NullArray::new(2)) as ArrayRef;
+        let channel_col = Arc::new(UInt64Array::from(vec![0u64, 1u64])) as ArrayRef;
+
+        let payload_fields = vec![
+            Field::new("utf8_view", utf8_view.data_type().clone(), true),
+            Field::new("dict", dict_col.data_type().clone(), true),
+            Field::new("list_view", list_view.data_type().clone(), false),
+            Field::new("struct_col", struct_col.data_type().clone(), false),
+            Field::new("map_col", map_col.data_type().clone(), false),
+            Field::new("union_col", union_col.data_type().clone(), false),
+            Field::new("ree_col", ree_col.data_type().clone(), false),
+            Field::new("dec256_col", dec256_col.data_type().clone(), false),
+            Field::new("null_col", DataType::Null, true),
+        ];
+        let payload_schema = Arc::new(Schema::new(payload_fields.clone()));
+        let mut input_fields = payload_fields;
+        input_fields.push(Field::new("__channel", DataType::UInt64, false));
+        let input_schema = Arc::new(Schema::new(input_fields));
+
+        let payload_columns = vec![
+            utf8_view, dict_col, list_view, struct_col, map_col, union_col, ree_col, dec256_col,
+            null_col,
+        ];
+        let expected_payload =
+            RecordBatch::try_new(Arc::clone(&payload_schema), payload_columns.clone())?;
+        let mut input_columns = payload_columns;
+        input_columns.push(channel_col);
+        let input_batch = RecordBatch::try_new(Arc::clone(&input_schema), input_columns)?;
+
+        let plan = MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None)?;
+        let encoded_plan = Arc::from(encode_remote_physical_plan(&RemoteExecutionCodec, plan)?);
+
+        let gate = BlockingGate::acquire().await?;
+
+        // Fetch channel 0 before `RunTaskBatch`.
+        let (tx0, rx0) = oneshot::channel();
+        runner
+            .send(TaskRunnerMessage::FetchLocalStreams {
+                keys: TaskStreamKey {
+                    job_id: JobId::from(1),
+                    stage: 0,
+                    partition: 0,
+                    attempt: 0,
+                    channel: 0,
+                }
+                .into(),
+                result: tx0,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let source0 = rx0.await??;
+
+        let (run_tx, run_rx) = oneshot::channel();
+        runner
+            .send(TaskRunnerMessage::RunTaskBatch {
+                job_id: JobId::from(1),
+                stage: 0,
+                tasks: vec![TaskAttempt {
+                    partition: 0,
+                    attempt: 0,
+                }],
+                definition: Arc::new(TaskDefinition {
+                    plan: encoded_plan,
+                    inputs: vec![],
+                    output: TaskOutput {
+                        distribution: TaskOutputDistribution::Channel { channels: 2 },
+                        locator: TaskOutputLocator::Pipelined {
+                            replicas: 1,
+                            bounded: false,
+                        },
+                    },
+                }),
+                context: TaskBatchContext::Driver(Arc::clone(&task_ctx)),
+                peers: vec![],
+                result: run_tx,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        run_rx.await??;
+
+        // Fetch channel 1 after `RunTaskBatch`.
+        let (tx1, rx1) = oneshot::channel();
+        runner
+            .send(TaskRunnerMessage::FetchLocalStreams {
+                keys: TaskStreamKey {
+                    job_id: JobId::from(1),
+                    stage: 0,
+                    partition: 0,
+                    attempt: 0,
+                    channel: 1,
+                }
+                .into(),
+                result: tx1,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let source1 = rx1.await??;
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        gate.release().await?;
+
+        for (channel_idx, source) in [source0, source1].into_iter().enumerate() {
+            let encoded =
+                encode_task_stream(source, ShuffleCompression::None).map_err(|e| e.to_string())?;
+            let decoded: Vec<RecordBatch> =
+                decode_task_stream(encoded, Arc::clone(&payload_schema))
+                    .try_collect()
+                    .await?;
+            assert_eq!(decoded.len(), 1);
+            let actual = &decoded[0];
+            assert_eq!(actual.schema(), payload_schema);
+            assert_eq!(actual.num_rows(), 1);
+
+            let expected_row = expected_payload.slice(channel_idx, 1);
+            for col_idx in 0..payload_schema.fields().len() {
+                let actual_col = actual.column(col_idx);
+                let expected_col = expected_row.column(col_idx);
+                if let DataType::Dictionary(_, value_type) = actual_col.data_type() {
+                    let actual_vals = cast(actual_col, value_type)?;
+                    let expected_vals = cast(expected_col, value_type)?;
+                    assert_eq!(actual_vals.as_ref(), expected_vals.as_ref());
+                } else {
+                    assert_eq!(actual_col.as_ref(), expected_col.as_ref());
+                }
+            }
+        }
+
+        // Part B: 0-column `Schema::empty()` batch delayed past creation timeout.
+        let empty_schema = Arc::new(Schema::empty());
+        let empty_batch = RecordBatch::try_new_with_options(
+            Arc::clone(&empty_schema),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(3)),
+        )?;
+        let empty_plan = MemorySourceConfig::try_new_exec(
+            &[vec![empty_batch]],
+            Arc::clone(&empty_schema),
+            None,
+        )?;
+        let encoded_empty_plan = Arc::from(encode_remote_physical_plan(
+            &RemoteExecutionCodec,
+            empty_plan,
+        )?);
+
+        let gate_empty = BlockingGate::acquire().await?;
+        let (tx_empty, rx_empty) = oneshot::channel();
+        runner
+            .send(TaskRunnerMessage::FetchLocalStreams {
+                keys: TaskStreamKey {
+                    job_id: JobId::from(2),
+                    stage: 0,
+                    partition: 0,
+                    attempt: 0,
+                    channel: 0,
+                }
+                .into(),
+                result: tx_empty,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let source_empty = rx_empty.await??;
+
+        let (run_empty_tx, run_empty_rx) = oneshot::channel();
+        runner
+            .send(TaskRunnerMessage::RunTaskBatch {
+                job_id: JobId::from(2),
+                stage: 0,
+                tasks: vec![TaskAttempt {
+                    partition: 0,
+                    attempt: 0,
+                }],
+                definition: Arc::new(TaskDefinition {
+                    plan: encoded_empty_plan,
+                    inputs: vec![],
+                    output: TaskOutput {
+                        distribution: TaskOutputDistribution::RoundRobinBatch { channels: 1 },
+                        locator: TaskOutputLocator::Pipelined {
+                            replicas: 1,
+                            bounded: false,
+                        },
+                    },
+                }),
+                context: TaskBatchContext::Driver(task_ctx),
+                peers: vec![],
+                result: run_empty_tx,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        run_empty_rx.await??;
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        gate_empty.release().await?;
+
+        let encoded = encode_task_stream(source_empty, ShuffleCompression::None)
+            .map_err(|e| e.to_string())?;
+        let decoded: Vec<RecordBatch> = decode_task_stream(encoded, Arc::clone(&empty_schema))
+            .try_collect()
+            .await?;
+        let total_rows: usize = decoded.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 3);
+        assert!(decoded.iter().all(|b| b.schema() == empty_schema));
+        Ok(())
+    })
+}
