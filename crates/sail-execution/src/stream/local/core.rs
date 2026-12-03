@@ -83,21 +83,18 @@ fn is_stream_task_pending(tasks: &HashMap<TaskKey, LocalTaskState>, key: &TaskSt
     )
 }
 
-fn failed_stream_task_cause<'a>(
-    tasks: &'a HashMap<TaskKey, LocalTaskState>,
-    key: &TaskStreamKey,
-) -> Option<&'a CommonErrorCause> {
-    match tasks.get(&TaskKey::from(key.clone())) {
-        Some(LocalTaskState::Failed { channels, cause }) if key.channel < *channels => Some(cause),
-        _ => None,
-    }
+fn is_stream_task_failed(tasks: &HashMap<TaskKey, LocalTaskState>, key: &TaskStreamKey) -> bool {
+    matches!(
+        tasks.get(&TaskKey::from(key.clone())),
+        Some(LocalTaskState::Failed { channels, .. }) if key.channel < *channels
+    )
 }
 
-fn for_each_task_stream_mut(
+fn retain_task_streams(
     streams: &mut HashMap<TaskStreamKey, LocalStreamState>,
     key: &TaskKey,
     channels: usize,
-    mut f: impl FnMut(&TaskStreamKey, &mut LocalStreamState),
+    mut f: impl FnMut(&TaskStreamKey, &mut LocalStreamState) -> bool,
 ) {
     if streams.is_empty() || channels == 0 {
         return;
@@ -105,21 +102,25 @@ fn for_each_task_stream_mut(
     if channels <= streams.len() {
         for channel in 0..channels {
             let stream_key = key.task_stream_key(channel);
-            if let Some(value) = streams.get_mut(&stream_key) {
-                f(&stream_key, value);
+            if let Entry::Occupied(mut entry) = streams.entry(stream_key.clone())
+                && !f(&stream_key, entry.get_mut())
+            {
+                entry.remove();
             }
         }
     } else {
-        for (stream_key, value) in streams.iter_mut() {
+        streams.retain(|stream_key, value| {
             if stream_key.job_id == key.job_id
                 && stream_key.stage == key.stage
                 && stream_key.partition == key.partition
                 && stream_key.attempt == key.attempt
                 && stream_key.channel < channels
             {
-                f(stream_key, value);
+                f(stream_key, value)
+            } else {
+                true
             }
-        }
+        });
     }
 }
 
@@ -164,13 +165,14 @@ impl LocalStreamManager {
         let channels = *channels;
         self.tasks.remove(key);
         let timeout = self.options.task_stream_creation_timeout;
-        for_each_task_stream_mut(&mut self.streams, key, channels, |stream_key, value| {
+        retain_task_streams(&mut self.streams, key, channels, |stream_key, value| {
             if let LocalStreamState::Pending { waiters, probes } = value
                 && waiters.iter().any(|waiter| !waiter.is_closed())
             {
                 *probes += 1;
                 schedule_probe(ctx, stream_key, *probes, timeout);
             }
+            true
         });
     }
 
@@ -186,41 +188,17 @@ impl LocalStreamManager {
             entry.remove();
             return;
         }
-        if !self.streams.is_empty() {
-            let wake_if_pending = |value: &mut LocalStreamState| -> bool {
-                if let LocalStreamState::Pending { waiters, .. } = value {
-                    for waiter in waiters.drain(..) {
-                        let _ = waiter.send(Err(TaskStreamError::from(cause.clone())));
-                    }
-                    true
-                } else {
-                    false
+        let cause = TaskStreamError::bound_cause(&cause);
+        retain_task_streams(&mut self.streams, key, channels, |_, value| {
+            if let LocalStreamState::Pending { waiters, .. } = value {
+                for waiter in waiters.drain(..) {
+                    let _ = waiter.send(Err(TaskStreamError::from(cause.clone())));
                 }
-            };
-            if channels <= self.streams.len() {
-                for channel in 0..channels {
-                    if let Entry::Occupied(mut stream_entry) =
-                        self.streams.entry(key.task_stream_key(channel))
-                        && wake_if_pending(stream_entry.get_mut())
-                    {
-                        stream_entry.remove();
-                    }
-                }
+                false
             } else {
-                self.streams.retain(|stream_key, value| {
-                    if stream_key.job_id == key.job_id
-                        && stream_key.stage == key.stage
-                        && stream_key.partition == key.partition
-                        && stream_key.attempt == key.attempt
-                        && stream_key.channel < channels
-                    {
-                        !wake_if_pending(value)
-                    } else {
-                        true
-                    }
-                });
+                true
             }
-        }
+        });
         entry.insert(LocalTaskState::Failed { channels, cause });
     }
 
@@ -412,7 +390,7 @@ impl LocalStreamManager {
                 LocalStreamState::Failed { .. } => {}
             },
             Entry::Vacant(entry) => {
-                if failed_stream_task_cause(&self.tasks, entry.key()).is_some() {
+                if is_stream_task_failed(&self.tasks, entry.key()) {
                     return;
                 }
                 // The reader of this source has left.
@@ -485,9 +463,11 @@ mod tests {
     use sail_common::actor::ActorSystem;
     use sail_common::config::AppConfig;
     use sail_common::runtime::RuntimeHandle;
+    use sail_common_datafusion::error::PythonErrorCause;
     use sail_python_udf::error::PyErrExtractor;
 
     use super::*;
+    use crate::stream::error::MAX_STATUS_CAUSE_JSON_BYTES;
     use crate::stream::writer::TaskStreamWriteState;
     use crate::test_utils::test_task_runner;
     use crate::worker::WorkerOptions;
@@ -1078,35 +1058,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_streams_retains_pending_tasks_on_stage_cleanup_and_purges_on_job_cleanup()
-    -> TestResult {
-        let mut manager = manager()?;
-        let job1_key = TaskKey {
-            job_id: JobId::from(1),
-            stage: 0,
-            partition: 0,
-            attempt: 0,
-        };
-        let job2_key = TaskKey {
-            job_id: JobId::from(2),
-            stage: 0,
-            partition: 0,
-            attempt: 0,
-        };
-        manager.register_task(job1_key.clone(), 2);
-        manager.register_task(job2_key.clone(), 2);
-
-        manager.remove_streams(JobId::from(1), Some(0));
-        assert!(manager.is_task_pending(&job1_key));
-        assert!(manager.is_task_pending(&job2_key));
-
-        manager.remove_streams(JobId::from(1), None);
-        assert!(!manager.is_task_pending(&job1_key));
-        assert!(manager.is_task_pending(&job2_key));
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn waiter_turnover_race_invalidates_stale_probes_and_rearms_on_unregister() -> TestResult
     {
         let mut system = ActorSystem::new();
@@ -1413,14 +1364,21 @@ mod tests {
             partition: 0,
             attempt: 0,
         };
-        let job2_stage0_failed = TaskKey {
+        let job2_stage0_pending = TaskKey {
             job_id: JobId::from(2),
             stage: 0,
             partition: 0,
             attempt: 0,
         };
+        let job2_stage0_failed = TaskKey {
+            job_id: JobId::from(2),
+            stage: 0,
+            partition: 1,
+            attempt: 0,
+        };
 
         manager.register_task(job1_stage0_pending.clone(), 2);
+        manager.register_task(job2_stage0_pending.clone(), 2);
         for failed_key in [
             &job1_stage0_failed,
             &job1_stage1_failed,
@@ -1434,9 +1392,10 @@ mod tests {
         }
 
         // Stage cleanup for (job 1, stage 0) purges `Failed` in that stage while retaining
-        // `Pending` in that stage and `Failed` in other stages/jobs.
+        // `Pending` in that stage and `Pending`/`Failed` in other stages/jobs.
         manager.remove_streams(JobId::from(1), Some(0));
         assert!(manager.is_task_pending(&job1_stage0_pending));
+        assert!(manager.is_task_pending(&job2_stage0_pending));
         assert!(!manager.tasks.contains_key(&job1_stage0_failed));
         assert!(manager.tasks.contains_key(&job1_stage1_failed));
         assert!(manager.tasks.contains_key(&job2_stage0_failed));
@@ -1455,7 +1414,129 @@ mod tests {
         manager.remove_streams(JobId::from(1), None);
         assert!(!manager.tasks.contains_key(&job1_stage0_pending));
         assert!(!manager.tasks.contains_key(&job1_stage1_failed));
+        assert!(manager.is_task_pending(&job2_stage0_pending));
         assert!(manager.tasks.contains_key(&job2_stage0_failed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fail_task_if_pending_bounds_huge_cause_once_for_waiting_and_late_readers() -> TestResult
+    {
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
+        let mut manager = manager()?;
+
+        // 1. Huge Python cause (512 KiB summary + 10,000-frame traceback).
+        let py_key = task_key(0);
+        let py_ch0 = py_key.task_stream_key(0);
+        let py_ch1 = py_key.task_stream_key(1);
+        manager.register_task(py_key.clone(), 2);
+        let mut waiting_py = manager.fetch_stream(&mut ctx, &py_ch0)?;
+
+        let mut frames = Vec::with_capacity(10_000);
+        frames.push("Traceback (most recent call last):\n".to_string());
+        for i in 1..9_999 {
+            frames.push(format!("  File \"udf.py\", line {i}, in run\n"));
+        }
+        frames.push("RuntimeError: final python failure\n".to_string());
+        let huge_py = CommonErrorCause::Python(PythonErrorCause {
+            summary: format!("HEAD_PY:{}:TAIL_PY", "x".repeat(512 * 1024)),
+            traceback: Some(frames),
+        });
+        manager.fail_task_if_pending(&py_key, huge_py);
+
+        let Some(LocalTaskState::Failed {
+            cause: stored_py, ..
+        }) = manager.tasks.get(&py_key)
+        else {
+            return Err("expected failed task state for huge Python cause".into());
+        };
+        let stored_py_json = serde_json::to_string(stored_py)?;
+        assert!(stored_py_json.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+
+        let Some(Err(waiting_err)) = waiting_py.next().await else {
+            return Err("waiting reader must wake with bounded Python cause".into());
+        };
+        let waiting_cause = CommonErrorCause::from(waiting_err);
+        assert_eq!(serde_json::to_string(&waiting_cause)?, stored_py_json);
+
+        let Err(ExecutionError::RemoteError(RemoteError { cause: late_cause })) =
+            manager.fetch_stream(&mut ctx, &py_ch1)
+        else {
+            return Err("late reader must fail with bounded Python cause".into());
+        };
+        assert_eq!(serde_json::to_string(&late_cause)?, stored_py_json);
+
+        for cause in [waiting_cause, late_cause] {
+            let CommonErrorCause::Python(PythonErrorCause {
+                summary,
+                traceback: Some(tb),
+            }) = cause
+            else {
+                return Err("expected Python cause with traceback".into());
+            };
+            assert!(summary.starts_with("HEAD_PY:"));
+            assert!(summary.contains("\n[truncated]\n"));
+            assert!(summary.ends_with(":TAIL_PY"));
+            assert_eq!(
+                tb.first().map(String::as_str),
+                Some("Traceback (most recent call last):\n")
+            );
+            assert_eq!(
+                tb.last().map(String::as_str),
+                Some("RuntimeError: final python failure\n")
+            );
+            assert!(tb.iter().any(|frame| frame == "\n[truncated]\n"));
+        }
+
+        // 2. Huge non-retryable cause preserves exact variant, retryability, and head/tail.
+        let commit_key = task_key(1);
+        manager.register_task(commit_key.clone(), 2);
+        let mut waiting_commit = manager.fetch_stream(&mut ctx, &commit_key.task_stream_key(0))?;
+        let huge_commit = CommonErrorCause::CommitStateUnknown(format!(
+            "HEAD_COMMIT:{}:TAIL_COMMIT",
+            "c".repeat(512 * 1024)
+        ));
+        manager.fail_task_if_pending(&commit_key, huge_commit);
+
+        let Some(Err(waiting_err)) = waiting_commit.next().await else {
+            return Err("waiting reader must wake with bounded CommitStateUnknown".into());
+        };
+        let waiting_commit_cause = CommonErrorCause::from(waiting_err);
+        let Err(ExecutionError::RemoteError(RemoteError {
+            cause: late_commit_cause,
+        })) = manager.fetch_stream(&mut ctx, &commit_key.task_stream_key(1))
+        else {
+            return Err("late reader must fail with bounded CommitStateUnknown".into());
+        };
+        for cause in [waiting_commit_cause, late_commit_cause] {
+            assert!(serde_json::to_string(&cause)?.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+            assert!(!cause.is_retryable());
+            assert!(matches!(
+                cause,
+                CommonErrorCause::CommitStateUnknown(message)
+                    if message.starts_with("HEAD_COMMIT:")
+                        && message.contains("\n[truncated]\n")
+                        && message.ends_with(":TAIL_COMMIT")
+            ));
+        }
+
+        // 3. Normal small cause remains untouched verbatim.
+        let small_key = task_key(2);
+        manager.register_task(small_key.clone(), 1);
+        let small = CommonErrorCause::Python(PythonErrorCause {
+            summary: "ValueError: small".into(),
+            traceback: Some(vec!["ValueError: small\n".into()]),
+        });
+        let expected_small_json = serde_json::to_string(&small)?;
+        manager.fail_task_if_pending(&small_key, small);
+        let Err(ExecutionError::RemoteError(RemoteError {
+            cause: actual_small,
+        })) = manager.fetch_stream(&mut ctx, &small_key.task_stream_key(0))
+        else {
+            return Err("late reader must fail with untouched small cause".into());
+        };
+        assert_eq!(serde_json::to_string(&actual_small)?, expected_small_json);
         Ok(())
     }
 }

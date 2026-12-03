@@ -11,13 +11,14 @@ use sail_python_udf::error::PyErrExtractor;
 use tonic::{Code, Status};
 use tonic_types::{ErrorDetails, StatusExt};
 
-/// Maximum serialized JSON size for a [`CommonErrorCause`] stored in `grpc-status-details-bin`.
+/// Maximum serialized JSON size for a [`CommonErrorCause`] propagated across task streams
+/// (both Flight `grpc-status-details-bin` headers/trailers and fanned-out local-stream failures).
 ///
 /// Internal Flight clients cap `http2_max_header_list_size` at 1 MiB (`CLIENT_MAX_HEADER_LIST_SIZE`).
 /// Bounding the JSON payload to 64 KiB keeps the base64-encoded protobuf `grpc-status-details-bin`
 /// header/trailer under ~90 KiB, leaving more than 11x headroom so large errors never close the
-/// shared HTTP/2 connection.
-const MAX_STATUS_CAUSE_JSON_BYTES: usize = 64 * 1024;
+/// shared HTTP/2 connection, and prevents in-process failure fan-out from amplifying large errors.
+pub(crate) const MAX_STATUS_CAUSE_JSON_BYTES: usize = 64 * 1024;
 const TRUNCATED_MARKER: &str = "\n[truncated]\n";
 /// Minimum per-element JSON framing overhead (`"",`) for a traceback frame.
 const JSON_FRAME_OVERHEAD: usize = 3;
@@ -189,11 +190,11 @@ fn truncate_cause(cause: &CommonErrorCause, budget: usize) -> CommonErrorCause {
     }
 }
 
-fn serialize_bounded_cause(cause: &CommonErrorCause) -> Option<String> {
+fn bound_cause_inner(cause: &CommonErrorCause) -> Option<(Option<CommonErrorCause>, String)> {
     if let Ok(json) = serde_json::to_string(cause)
         && json.len() <= MAX_STATUS_CAUSE_JSON_BYTES
     {
-        return Some(json);
+        return Some((None, json));
     }
 
     let mut budget = MAX_STATUS_CAUSE_JSON_BYTES * 3 / 4;
@@ -202,7 +203,7 @@ fn serialize_bounded_cause(cause: &CommonErrorCause) -> Option<String> {
         if let Ok(json) = serde_json::to_string(&bounded)
             && json.len() <= MAX_STATUS_CAUSE_JSON_BYTES
         {
-            return Some(json);
+            return Some((Some(bounded), json));
         }
         if budget == 0 {
             return None;
@@ -253,9 +254,17 @@ impl TaskStreamError {
         None
     }
 
+    pub(crate) fn bound_cause(cause: &CommonErrorCause) -> CommonErrorCause {
+        match bound_cause_inner(cause) {
+            Some((Some(bounded), _)) => bounded,
+            Some((None, _)) => cause.clone(),
+            None => truncate_cause(cause, 0),
+        }
+    }
+
     pub fn status_from_cause(cause: &CommonErrorCause) -> Status {
         let mut metadata = HashMap::new();
-        if let Some(cause) = serialize_bounded_cause(cause) {
+        if let Some((_, cause)) = bound_cause_inner(cause) {
             metadata.insert("cause".into(), cause);
         }
 
@@ -506,6 +515,31 @@ mod tests {
                     && message.ends_with(":TAIL_REPLAN")
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn bound_cause_preserves_small_causes_and_is_idempotent_on_huge_causes() -> TestResult {
+        let small = CommonErrorCause::InvalidArgument("small error".into());
+        let bounded_small = TaskStreamError::bound_cause(&small);
+        assert_eq!(
+            serde_json::to_string(&bounded_small)?,
+            serde_json::to_string(&small)?
+        );
+
+        let huge = CommonErrorCause::Python(PythonErrorCause {
+            summary: format!("HEAD_B:{}:TAIL_B", "x".repeat(512 * 1024)),
+            traceback: Some(vec![
+                "Traceback (most recent call last):\n".into(),
+                format!("  File \"udf.py\", line 1: {}\n", "y".repeat(512 * 1024)),
+                "ValueError: boom\n".into(),
+            ]),
+        });
+        let bounded = TaskStreamError::bound_cause(&huge);
+        let bounded_json = serde_json::to_string(&bounded)?;
+        assert!(bounded_json.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+        let bounded_again = TaskStreamError::bound_cause(&bounded);
+        assert_eq!(serde_json::to_string(&bounded_again)?, bounded_json);
         Ok(())
     }
 }

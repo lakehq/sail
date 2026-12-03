@@ -661,21 +661,107 @@ impl TaskStreamFetcher<TaskStreamKeySet> for LocalStreamManagerFetcher {
     }
 }
 
+struct LocalStreamFlightHarness {
+    client: TaskStreamFlightClient,
+    _server: AbortOnDropHandle<Result<(), String>>,
+    state: Arc<Mutex<(LocalStreamManager, ActorContext<TaskRunnerActor>)>>,
+    _system: ActorSystem,
+}
+
+impl LocalStreamFlightHarness {
+    async fn new(name: &'static str) -> Result<Self, TestError> {
+        let mut system = ActorSystem::new();
+        let runner = test_task_runner(&mut system, name)?;
+        let ctx = ActorContext::new(&runner);
+        let (config, runtime) = test_config_and_runtime()?;
+        let options =
+            DriverOptions::try_new(&config, runtime, name.to_string(), DriverId::from(1), 0)?;
+        let manager = LocalStreamManager::new((&options).into());
+        let state = Arc::new(Mutex::new((manager, ctx)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
+            Box::new(LocalStreamManagerFetcher {
+                state: Arc::clone(&state),
+            }),
+            ShuffleCompression::None,
+        );
+        let service = FlightServiceServer::new(server);
+        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+            ServerBuilder::new(name, server_options())
+                .add_service(service, None)
+                .await
+                .serve(listener, std::future::pending())
+                .await
+                .map_err(|e| e.to_string())
+        }));
+
+        let client_options = ClientOptions {
+            enable_tls: false,
+            host: address.ip().to_string(),
+            port: address.port(),
+            flight_connection_count: NonZeroUsize::MIN,
+            flight_initial_stream_window_size: None,
+            flight_initial_connection_window_size: None,
+        };
+        let client = TaskStreamFlightClient::new(client_options, TaskStreamOwner::Worker);
+
+        Ok(Self {
+            client,
+            _server,
+            state,
+            _system: system,
+        })
+    }
+
+    fn with_state<R>(
+        &self,
+        f: impl FnOnce(&mut LocalStreamManager, &mut ActorContext<TaskRunnerActor>) -> R,
+    ) -> R {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (manager, ctx) = &mut *guard;
+        f(manager, ctx)
+    }
+}
+
+fn local_task_key(partition: usize) -> TaskKey {
+    TaskKey {
+        job_id: JobId::from(1),
+        stage: 0,
+        partition,
+        attempt: 0,
+    }
+}
+
+fn local_stream_keys(partition: usize, channel: usize) -> TaskStreamKeySet {
+    TaskStreamKeySet::from(local_task_key(partition).task_stream_key(channel))
+}
+
+fn int_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]))
+}
+
+fn int_batch(schema: &SchemaRef, value: i32) -> Result<RecordBatch, TestError> {
+    Ok(RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![Arc::new(Int32Array::from(vec![value]))],
+    )?)
+}
+
+fn extract_ints(batch: &RecordBatch) -> Result<Vec<i32>, TestError> {
+    let array = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or("expected int32 column")?;
+    Ok(array.values().to_vec())
+}
+
 #[tokio::test]
 async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_errors()
 -> Result<(), TestError> {
-    let mut system = ActorSystem::new();
-    let runner = test_task_runner(&mut system, "flight-remote-error")?;
-    let mut ctx = ActorContext::new(&runner);
-    let (config, runtime) = test_config_and_runtime()?;
-    let options = DriverOptions::try_new(
-        &config,
-        runtime,
-        "flight-remote-error".to_string(),
-        DriverId::from(1),
-        0,
-    )?;
-    let mut manager = LocalStreamManager::new((&options).into());
+    let harness = LocalStreamFlightHarness::new("flight-remote-error").await?;
 
     let cases: Vec<(usize, CommonErrorCause)> = vec![
         (
@@ -699,59 +785,26 @@ async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_
         (3, CommonErrorCause::InvalidArgument("bad partition".into())),
     ];
 
-    for (partition, cause) in cases {
-        let key = TaskKey {
-            job_id: JobId::from(1),
-            stage: 0,
-            partition,
-            attempt: 0,
-        };
-        manager.register_task(key.clone(), 1);
-        let _waiter = manager.fetch_stream(&mut ctx, &key.task_stream_key(0))?;
-        manager.fail_task_if_pending(&key, cause);
-    }
+    harness.with_state(|manager, ctx| -> Result<(), TestError> {
+        for (partition, cause) in cases {
+            let key = local_task_key(partition);
+            manager.register_task(key.clone(), 1);
+            let _waiter = manager.fetch_stream(ctx, &key.task_stream_key(0))?;
+            manager.fail_task_if_pending(&key, cause);
+        }
+        Ok(())
+    })?;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let state = Arc::new(Mutex::new((manager, ctx)));
-    let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
-        Box::new(LocalStreamManagerFetcher { state }),
-        ShuffleCompression::None,
-    );
-    let service = FlightServiceServer::new(server);
-    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
-        ServerBuilder::new("test-remote-error", server_options())
-            .add_service(service, None)
-            .await
-            .serve(listener, std::future::pending())
-            .await
-            .map_err(|e| e.to_string())
-    }));
-
-    let client_options = ClientOptions {
-        enable_tls: false,
-        host: address.ip().to_string(),
-        port: address.port(),
-        flight_connection_count: NonZeroUsize::MIN,
-        flight_initial_stream_window_size: None,
-        flight_initial_connection_window_size: None,
-    };
-    let client = TaskStreamFlightClient::new(client_options, TaskStreamOwner::Worker);
     let schema = Arc::new(Schema::empty());
 
     let fetch_failed = |partition: usize| {
-        let client = client.clone();
+        let client = harness.client.clone();
         let schema = Arc::clone(&schema);
         async move {
-            let keys = TaskStreamKey {
-                job_id: JobId::from(1),
-                stage: 0,
-                partition,
-                attempt: 0,
-                channel: 0,
-            }
-            .into();
-            match client.fetch_task_streams(keys, schema).await {
+            match client
+                .fetch_task_streams(local_stream_keys(partition, 0), schema)
+                .await
+            {
                 Err(err) => Ok(err),
                 Ok(_) => Err::<_, TestError>(
                     format!("expected failed stream error for partition {partition}").into(),
@@ -817,7 +870,11 @@ async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_
         channels: vec![],
         release: false,
     };
-    let Err(status_err) = client.fetch_task_streams(invalid_keys, schema).await else {
+    let Err(status_err) = harness
+        .client
+        .fetch_task_streams(invalid_keys, schema)
+        .await
+    else {
         return Err("expected invalid ticket to fail with TonicStatusError".into());
     };
     assert!(matches!(
@@ -831,26 +888,7 @@ async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_
 #[tokio::test]
 async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_connection_healthy()
 -> Result<(), TestError> {
-    let mut system = ActorSystem::new();
-    let runner = test_task_runner(&mut system, "flight-huge-error")?;
-    let mut ctx = ActorContext::new(&runner);
-    let (config, runtime) = test_config_and_runtime()?;
-    let options = DriverOptions::try_new(
-        &config,
-        runtime,
-        "flight-huge-error".to_string(),
-        DriverId::from(1),
-        0,
-    )?;
-    let mut manager = LocalStreamManager::new((&options).into());
-
-    let task_key = |partition| TaskKey {
-        job_id: JobId::from(1),
-        stage: 0,
-        partition,
-        attempt: 0,
-    };
-    let stream_keys = |partition| TaskStreamKeySet::from(task_key(partition).task_stream_key(0));
+    let harness = LocalStreamFlightHarness::new("flight-huge-error").await?;
 
     let huge_python_utf8 = || {
         let mut frames = Vec::with_capacity(20_000);
@@ -886,81 +924,40 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
         ))
     };
 
-    // Partitions 0..=3 fail before client `do_get` (refetching reader path via HTTP/2 headers).
-    for (partition, cause) in [
-        (0, huge_python_utf8()),
-        (1, huge_python_nul()),
-        (2, huge_commit_unknown()),
-        (3, huge_commit_replan()),
-    ] {
-        let key = task_key(partition);
-        manager.register_task(key.clone(), 1);
-        let _waiter = manager.fetch_stream(&mut ctx, &key.task_stream_key(0))?;
-        manager.fail_task_if_pending(&key, cause);
-    }
-    // Partitions 4..=5 fail while readers are waiting (streaming path via HTTP/2 trailers).
-    // Partitions 6..=7 are healthy streams sharing the exact same single HTTP/2 connection.
-    for partition in 4..=7 {
-        manager.register_task(task_key(partition), 1);
-    }
+    harness.with_state(|manager, ctx| -> Result<(), TestError> {
+        // Partitions 0..=3 fail before client `do_get` (refetching reader path via HTTP/2 headers).
+        for (partition, cause) in [
+            (0, huge_python_utf8()),
+            (1, huge_python_nul()),
+            (2, huge_commit_unknown()),
+            (3, huge_commit_replan()),
+        ] {
+            let key = local_task_key(partition);
+            manager.register_task(key.clone(), 1);
+            let _waiter = manager.fetch_stream(ctx, &key.task_stream_key(0))?;
+            manager.fail_task_if_pending(&key, cause);
+        }
+        // Partitions 4..=5 fail while readers are waiting (streaming path via HTTP/2 trailers).
+        // Partitions 6..=7 are healthy streams sharing the exact same single HTTP/2 connection.
+        for partition in 4..=7 {
+            manager.register_task(local_task_key(partition), 1);
+        }
+        Ok(())
+    })?;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let state = Arc::new(Mutex::new((manager, ctx)));
-    let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
-        Box::new(LocalStreamManagerFetcher {
-            state: Arc::clone(&state),
-        }),
-        ShuffleCompression::None,
-    );
-    let service = FlightServiceServer::new(server);
-    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
-        ServerBuilder::new("test-huge-error", server_options())
-            .add_service(service, None)
-            .await
-            .serve(listener, std::future::pending())
-            .await
-            .map_err(|e| e.to_string())
-    }));
-
-    let client_options = ClientOptions {
-        enable_tls: false,
-        host: address.ip().to_string(),
-        port: address.port(),
-        flight_connection_count: NonZeroUsize::MIN,
-        flight_initial_stream_window_size: None,
-        flight_initial_connection_window_size: None,
-    };
-    let client = TaskStreamFlightClient::new(client_options, TaskStreamOwner::Worker);
     let empty_schema = Arc::new(Schema::empty());
-    let int_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
-    let int_batch = |value: i32| -> Result<RecordBatch, TestError> {
-        Ok(RecordBatch::try_new(
-            Arc::clone(&int_schema),
-            vec![Arc::new(Int32Array::from(vec![value]))],
-        )?)
-    };
-    let extract_ints = |batch: &RecordBatch| -> Result<Vec<i32>, TestError> {
-        let array = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .ok_or("expected int32 column")?;
-        Ok(array.values().to_vec())
-    };
+    let int_schema = int_schema();
 
     // Open a concurrent healthy stream on the single HTTP/2 connection and read its first batch
     // so the connection and stream are provably active before any huge error is sent.
-    let mut concurrent_healthy = client
-        .fetch_task_streams(stream_keys(6), Arc::clone(&int_schema))
+    let mut concurrent_healthy = harness
+        .client
+        .fetch_task_streams(local_stream_keys(6, 0), Arc::clone(&int_schema))
         .await?;
-    let mut sink6 = {
-        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .0
-            .create_stream(&task_key(6), 1, 1, false, Arc::clone(&int_schema))?
-    };
-    sink6.write(vec![Some(int_batch(42)?)]).await?;
+    let mut sink6 = harness.with_state(|manager, _| {
+        manager.create_stream(&local_task_key(6), 1, 1, false, Arc::clone(&int_schema))
+    })?;
+    sink6.write(vec![Some(int_batch(&int_schema, 42)?)]).await?;
     let first_batch = concurrent_healthy
         .next()
         .await
@@ -969,11 +966,13 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
 
     // Open waiting readers for partitions 4 and 5 so `do_get` returns 200 OK and errors flow via
     // HTTP/2 trailers through `encode_task_stream` -> `decode_task_stream`.
-    let waiting_py = client
-        .fetch_task_streams(stream_keys(4), Arc::clone(&empty_schema))
+    let waiting_py = harness
+        .client
+        .fetch_task_streams(local_stream_keys(4, 0), Arc::clone(&empty_schema))
         .await?;
-    let waiting_commit = client
-        .fetch_task_streams(stream_keys(5), Arc::clone(&empty_schema))
+    let waiting_commit = harness
+        .client
+        .fetch_task_streams(local_stream_keys(5, 0), Arc::clone(&empty_schema))
         .await?;
 
     let assert_truncated_python_utf8 = |cause: CommonErrorCause| -> Result<(), TestError> {
@@ -1000,16 +999,18 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
     };
 
     // Refetching reader path (`do_get` error headers) for partitions 0..=3.
-    let Err(ExecutionError::RemoteError(RemoteError { cause })) = client
-        .fetch_task_streams(stream_keys(0), Arc::clone(&empty_schema))
+    let Err(ExecutionError::RemoteError(RemoteError { cause })) = harness
+        .client
+        .fetch_task_streams(local_stream_keys(0, 0), Arc::clone(&empty_schema))
         .await
     else {
         return Err("expected RemoteError for huge UTF-8 Python cause".into());
     };
     assert_truncated_python_utf8(cause)?;
 
-    let Err(ExecutionError::RemoteError(RemoteError { cause })) = client
-        .fetch_task_streams(stream_keys(1), Arc::clone(&empty_schema))
+    let Err(ExecutionError::RemoteError(RemoteError { cause })) = harness
+        .client
+        .fetch_task_streams(local_stream_keys(1, 0), Arc::clone(&empty_schema))
         .await
     else {
         return Err("expected RemoteError for huge NUL Python cause".into());
@@ -1028,8 +1029,9 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
             && frames[0].ends_with(":FRAME_TAIL\n")
     ));
 
-    let Err(ExecutionError::RemoteError(RemoteError { cause })) = client
-        .fetch_task_streams(stream_keys(2), Arc::clone(&empty_schema))
+    let Err(ExecutionError::RemoteError(RemoteError { cause })) = harness
+        .client
+        .fetch_task_streams(local_stream_keys(2, 0), Arc::clone(&empty_schema))
         .await
     else {
         return Err("expected RemoteError for huge CommitStateUnknown cause".into());
@@ -1043,8 +1045,9 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
                 && message.ends_with(":TAIL_UNKNOWN")
     ));
 
-    let Err(ExecutionError::RemoteError(RemoteError { cause })) = client
-        .fetch_task_streams(stream_keys(3), Arc::clone(&empty_schema))
+    let Err(ExecutionError::RemoteError(RemoteError { cause })) = harness
+        .client
+        .fetch_task_streams(local_stream_keys(3, 0), Arc::clone(&empty_schema))
         .await
     else {
         return Err("expected RemoteError for huge CommitRequiresReplanning cause".into());
@@ -1059,15 +1062,10 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
     ));
 
     // Waiting reader path (`encode_task_stream` -> HTTP/2 trailers -> `decode_task_stream`).
-    {
-        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .0
-            .fail_task_if_pending(&task_key(4), huge_python_utf8());
-        guard
-            .0
-            .fail_task_if_pending(&task_key(5), huge_commit_unknown());
-    }
+    harness.with_state(|manager, _| {
+        manager.fail_task_if_pending(&local_task_key(4), huge_python_utf8());
+        manager.fail_task_if_pending(&local_task_key(5), huge_commit_unknown());
+    });
     let Err(err) = waiting_py.try_collect::<Vec<RecordBatch>>().await else {
         return Err("expected waiting Python stream to fail".into());
     };
@@ -1101,23 +1099,21 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
     assert_truncated_python_utf8(CommonErrorCause::from(err))?;
 
     // The concurrent healthy stream on the same shared HTTP/2 connection must still complete.
-    sink6.write(vec![Some(int_batch(99)?)]).await?;
+    sink6.write(vec![Some(int_batch(&int_schema, 99)?)]).await?;
     sink6.commit().await?;
     let remaining: Vec<RecordBatch> = concurrent_healthy.try_collect().await?;
     assert_eq!(remaining.len(), 1);
     assert_eq!(extract_ints(&remaining[0])?, vec![99]);
 
     // A subsequent healthy Flight `do_get` on the same client must also succeed cleanly.
-    let mut sink7 = {
-        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .0
-            .create_stream(&task_key(7), 1, 1, false, Arc::clone(&int_schema))?
-    };
-    sink7.write(vec![Some(int_batch(7)?)]).await?;
+    let mut sink7 = harness.with_state(|manager, _| {
+        manager.create_stream(&local_task_key(7), 1, 1, false, Arc::clone(&int_schema))
+    })?;
+    sink7.write(vec![Some(int_batch(&int_schema, 7)?)]).await?;
     sink7.commit().await?;
-    let batches: Vec<RecordBatch> = client
-        .fetch_task_streams(stream_keys(7), Arc::clone(&int_schema))
+    let batches: Vec<RecordBatch> = harness
+        .client
+        .fetch_task_streams(local_stream_keys(7, 0), Arc::clone(&int_schema))
         .await?
         .try_collect()
         .await?;
@@ -1130,109 +1126,47 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
 #[tokio::test]
 async fn flight_do_get_on_unfetched_failed_task_channel_returns_bounded_cause_without_tearing_down_connection()
 -> Result<(), TestError> {
-    let mut system = ActorSystem::new();
-    let runner = test_task_runner(&mut system, "flight-unfetched-failed-task")?;
-    let ctx = ActorContext::new(&runner);
-    let (config, runtime) = test_config_and_runtime()?;
-    let options = DriverOptions::try_new(
-        &config,
-        runtime,
-        "flight-unfetched-failed-task".to_string(),
-        DriverId::from(1),
-        0,
-    )?;
-    let mut manager = LocalStreamManager::new((&options).into());
+    let harness = LocalStreamFlightHarness::new("flight-unfetched-failed-task").await?;
 
-    let task_key = |partition| TaskKey {
-        job_id: JobId::from(1),
-        stage: 0,
-        partition,
-        attempt: 0,
-    };
-    let stream_keys =
-        |partition, channel| TaskStreamKeySet::from(task_key(partition).task_stream_key(channel));
+    harness.with_state(|manager, _| {
+        // Partition 0: 2-channel task fails with ZERO prior fetches and a >500 KiB structured cause.
+        let huge_unknown = CommonErrorCause::CommitStateUnknown(format!(
+            "UNFETCHED_HEAD:{}:UNFETCHED_TAIL",
+            "x".repeat(600 * 1024)
+        ));
+        manager.register_task(local_task_key(0), 2);
+        manager.fail_task_if_pending(&local_task_key(0), huge_unknown);
 
-    // Partition 0: 2-channel task fails with ZERO prior fetches and a >500 KiB structured cause.
-    let huge_unknown = CommonErrorCause::CommitStateUnknown(format!(
-        "UNFETCHED_HEAD:{}:UNFETCHED_TAIL",
-        "x".repeat(600 * 1024)
-    ));
-    manager.register_task(task_key(0), 2);
-    manager.fail_task_if_pending(&task_key(0), huge_unknown);
+        // Partition 1: 1-channel task fails with ZERO prior fetches and a >500 KiB Python cause.
+        let huge_python = CommonErrorCause::Python(PythonErrorCause {
+            summary: format!("PY_HEAD:{}:PY_TAIL", "y".repeat(600 * 1024)),
+            traceback: Some(vec![
+                "Traceback (most recent call last):\n".to_string(),
+                format!("  File \"udf.py\", line 1: {}\n", "z".repeat(600 * 1024)),
+                "RuntimeError: boom\n".to_string(),
+            ]),
+        });
+        manager.register_task(local_task_key(1), 1);
+        manager.fail_task_if_pending(&local_task_key(1), huge_python);
 
-    // Partition 1: 1-channel task fails with ZERO prior fetches and a >500 KiB Python cause.
-    let huge_python = CommonErrorCause::Python(PythonErrorCause {
-        summary: format!("PY_HEAD:{}:PY_TAIL", "y".repeat(600 * 1024)),
-        traceback: Some(vec![
-            "Traceback (most recent call last):\n".to_string(),
-            format!("  File \"udf.py\", line 1: {}\n", "z".repeat(600 * 1024)),
-            "RuntimeError: boom\n".to_string(),
-        ]),
+        // Partitions 2..=3: healthy streams sharing the exact same single HTTP/2 connection.
+        for partition in [2, 3] {
+            manager.register_task(local_task_key(partition), 1);
+        }
     });
-    manager.register_task(task_key(1), 1);
-    manager.fail_task_if_pending(&task_key(1), huge_python);
 
-    // Partitions 2..=3: healthy streams sharing the exact same single HTTP/2 connection.
-    for partition in [2, 3] {
-        manager.register_task(task_key(partition), 1);
-    }
-
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let state = Arc::new(Mutex::new((manager, ctx)));
-    let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
-        Box::new(LocalStreamManagerFetcher {
-            state: Arc::clone(&state),
-        }),
-        ShuffleCompression::None,
-    );
-    let service = FlightServiceServer::new(server);
-    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
-        ServerBuilder::new("test-unfetched-failed-task", server_options())
-            .add_service(service, None)
-            .await
-            .serve(listener, std::future::pending())
-            .await
-            .map_err(|e| e.to_string())
-    }));
-
-    let client_options = ClientOptions {
-        enable_tls: false,
-        host: address.ip().to_string(),
-        port: address.port(),
-        flight_connection_count: NonZeroUsize::MIN,
-        flight_initial_stream_window_size: None,
-        flight_initial_connection_window_size: None,
-    };
-    let client = TaskStreamFlightClient::new(client_options, TaskStreamOwner::Worker);
     let empty_schema = Arc::new(Schema::empty());
-    let int_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
-    let int_batch = |value: i32| -> Result<RecordBatch, TestError> {
-        Ok(RecordBatch::try_new(
-            Arc::clone(&int_schema),
-            vec![Arc::new(Int32Array::from(vec![value]))],
-        )?)
-    };
-    let extract_ints = |batch: &RecordBatch| -> Result<Vec<i32>, TestError> {
-        let array = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .ok_or("expected int32 column")?;
-        Ok(array.values().to_vec())
-    };
+    let int_schema = int_schema();
 
     // Establish an active healthy stream on the single HTTP/2 connection first.
-    let mut concurrent_healthy = client
-        .fetch_task_streams(stream_keys(2, 0), Arc::clone(&int_schema))
+    let mut concurrent_healthy = harness
+        .client
+        .fetch_task_streams(local_stream_keys(2, 0), Arc::clone(&int_schema))
         .await?;
-    let mut sink2 = {
-        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .0
-            .create_stream(&task_key(2), 1, 1, false, Arc::clone(&int_schema))?
-    };
-    sink2.write(vec![Some(int_batch(11)?)]).await?;
+    let mut sink2 = harness.with_state(|manager, _| {
+        manager.create_stream(&local_task_key(2), 1, 1, false, Arc::clone(&int_schema))
+    })?;
+    sink2.write(vec![Some(int_batch(&int_schema, 11)?)]).await?;
     let first_batch = concurrent_healthy
         .next()
         .await
@@ -1240,8 +1174,9 @@ async fn flight_do_get_on_unfetched_failed_task_channel_returns_bounded_cause_wi
     assert_eq!(extract_ints(&first_batch)?, vec![11]);
 
     // Fetch unseen channel 1 of never-fetched partition 0.
-    let Err(ExecutionError::RemoteError(RemoteError { cause })) = client
-        .fetch_task_streams(stream_keys(0, 1), Arc::clone(&empty_schema))
+    let Err(ExecutionError::RemoteError(RemoteError { cause })) = harness
+        .client
+        .fetch_task_streams(local_stream_keys(0, 1), Arc::clone(&empty_schema))
         .await
     else {
         return Err("expected RemoteError for unseen channel 1 of failed task".into());
@@ -1256,8 +1191,9 @@ async fn flight_do_get_on_unfetched_failed_task_channel_returns_bounded_cause_wi
     ));
 
     // Fetch unseen channel 0 of never-fetched partition 1.
-    let Err(ExecutionError::RemoteError(RemoteError { cause })) = client
-        .fetch_task_streams(stream_keys(1, 0), Arc::clone(&empty_schema))
+    let Err(ExecutionError::RemoteError(RemoteError { cause })) = harness
+        .client
+        .fetch_task_streams(local_stream_keys(1, 0), Arc::clone(&empty_schema))
         .await
     else {
         return Err("expected RemoteError for never-fetched failed Python task".into());
@@ -1276,22 +1212,20 @@ async fn flight_do_get_on_unfetched_failed_task_channel_returns_bounded_cause_wi
     ));
 
     // Both the concurrent healthy stream and a subsequent healthy `do_get` must succeed cleanly.
-    sink2.write(vec![Some(int_batch(22)?)]).await?;
+    sink2.write(vec![Some(int_batch(&int_schema, 22)?)]).await?;
     sink2.commit().await?;
     let remaining: Vec<RecordBatch> = concurrent_healthy.try_collect().await?;
     assert_eq!(remaining.len(), 1);
     assert_eq!(extract_ints(&remaining[0])?, vec![22]);
 
-    let mut sink3 = {
-        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .0
-            .create_stream(&task_key(3), 1, 1, false, Arc::clone(&int_schema))?
-    };
-    sink3.write(vec![Some(int_batch(33)?)]).await?;
+    let mut sink3 = harness.with_state(|manager, _| {
+        manager.create_stream(&local_task_key(3), 1, 1, false, Arc::clone(&int_schema))
+    })?;
+    sink3.write(vec![Some(int_batch(&int_schema, 33)?)]).await?;
     sink3.commit().await?;
-    let batches: Vec<RecordBatch> = client
-        .fetch_task_streams(stream_keys(3, 0), Arc::clone(&int_schema))
+    let batches: Vec<RecordBatch> = harness
+        .client
+        .fetch_task_streams(local_stream_keys(3, 0), Arc::clone(&int_schema))
         .await?
         .try_collect()
         .await?;
