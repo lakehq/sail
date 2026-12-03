@@ -5,9 +5,12 @@ use std::sync::PoisonError;
 use datafusion::common::DataFusionError;
 use prost::{DecodeError, EncodeError, UnknownEnumValue};
 use sail_common::actor::ActorSendError;
+use sail_common_datafusion::error::RemoteError;
 use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio::task::JoinError;
+
+use crate::stream::error::TaskStreamError;
 
 pub type ExecutionResult<T> = Result<T, ExecutionError>;
 
@@ -29,6 +32,8 @@ pub enum ExecutionError {
     TonicStatusError(#[from] tonic::Status),
     #[error("error in Kubernetes: {0}")]
     KubernetesError(#[from] kube::Error),
+    #[error("{0}")]
+    RemoteError(#[from] RemoteError),
     #[error("internal error: {0}")]
     InternalError(String),
 }
@@ -85,6 +90,7 @@ impl From<ExecutionError> for tonic::Status {
     fn from(e: ExecutionError) -> tonic::Status {
         match e {
             ExecutionError::TonicStatusError(e) => e,
+            ExecutionError::RemoteError(e) => TaskStreamError::from(e.cause).into(),
             x => tonic::Status::internal(x.to_string()),
         }
     }

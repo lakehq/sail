@@ -143,6 +143,9 @@ impl From<ExecutionError> for SparkError {
             ExecutionError::FlightTransportError(e) => SparkError::InternalError(e.to_string()),
             ExecutionError::TonicStatusError(e) => SparkError::InternalError(e.to_string()),
             ExecutionError::KubernetesError(e) => SparkError::InternalError(e.to_string()),
+            ExecutionError::RemoteError(e) => {
+                SparkError::DataFusionError(DataFusionError::External(Box::new(e)))
+            }
             ExecutionError::InternalError(e) => SparkError::InternalError(e),
         }
     }

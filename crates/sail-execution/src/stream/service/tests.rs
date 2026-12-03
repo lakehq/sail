@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -17,11 +17,14 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
     DataType, Field, Int32Type, Schema, SchemaRef, UnionFields, i256,
 };
+use datafusion::common::DataFusionError;
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
-use sail_common::actor::ActorSystem;
+use sail_common::actor::{ActorContext, ActorSystem};
 use sail_common::server::ServerBuilder;
+use sail_common_datafusion::error::{CommonErrorCause, PythonErrorCause, RemoteError};
+use sail_python_udf::error::PyErrExtractor;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -31,11 +34,13 @@ use tonic::codegen::http::Request;
 use tonic::server::NamedService;
 use tower::Service;
 
-use crate::error::ExecutionResult;
-use crate::id::{JobId, TaskAttempt, TaskKey, TaskStreamKey, TaskStreamKeySet};
+use crate::driver::DriverOptions;
+use crate::error::{ExecutionError, ExecutionResult};
+use crate::id::{DriverId, JobId, TaskAttempt, TaskKey, TaskStreamKey, TaskStreamKeySet};
 use crate::rpc::{ClientOptions, server_options};
 use crate::shuffle::ShuffleCompression;
 use crate::stream::r#gen::TaskStreamTicket;
+use crate::stream::local::LocalStreamManager;
 use crate::stream::local::memory::MemoryStream;
 use crate::stream::local::queue::StreamMemory;
 use crate::stream::reader::TaskStreamSource;
@@ -48,10 +53,11 @@ use crate::stream::service::{
 use crate::task::definition::{
     TaskDefinition, TaskOutput, TaskOutputDistribution, TaskOutputLocator,
 };
+use crate::task_runner::TaskRunnerActor;
 use crate::test_utils::{
     BlockingGate, TestError, encode_memory_plan, fetch_local_streams,
-    run_paused_single_blocking_thread, run_task_batch, task_context_with_shuffle, test_task_runner,
-    yield_tasks,
+    run_paused_single_blocking_thread, run_task_batch, task_context_with_shuffle,
+    test_config_and_runtime, test_task_runner, yield_tasks,
 };
 
 #[test]
@@ -634,4 +640,215 @@ fn delayed_run_task_batch_preserves_empty_schema_batch() -> Result<(), TestError
         assert!(decoded.iter().all(|b| b.schema() == empty_schema));
         Ok(())
     })
+}
+
+struct LocalStreamManagerFetcher {
+    state: Arc<Mutex<(LocalStreamManager, ActorContext<TaskRunnerActor>)>>,
+}
+
+#[tonic::async_trait]
+impl TaskStreamFetcher<TaskStreamKeySet> for LocalStreamManagerFetcher {
+    async fn fetch(
+        &self,
+        keys: TaskStreamKeySet,
+        sender: oneshot::Sender<ExecutionResult<TaskStreamSource>>,
+    ) -> ExecutionResult<()> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (manager, ctx) = &mut *guard;
+        let _ = sender.send(manager.fetch_streams(ctx, &keys));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_errors()
+-> Result<(), TestError> {
+    let mut system = ActorSystem::new();
+    let runner = test_task_runner(&mut system, "flight-remote-error")?;
+    let mut ctx = ActorContext::new(&runner);
+    let (config, runtime) = test_config_and_runtime()?;
+    let options = DriverOptions::try_new(
+        &config,
+        runtime,
+        "flight-remote-error".to_string(),
+        DriverId::from(1),
+        0,
+    )?;
+    let mut manager = LocalStreamManager::new((&options).into());
+
+    let cases: Vec<(usize, CommonErrorCause)> = vec![
+        (
+            0,
+            CommonErrorCause::CommitStateUnknown("ambiguous commit".into()),
+        ),
+        (
+            1,
+            CommonErrorCause::CommitRequiresReplanning("stale plan".into()),
+        ),
+        (
+            2,
+            CommonErrorCause::Python(PythonErrorCause {
+                summary: "ZeroDivisionError: division by zero".into(),
+                traceback: Some(vec![
+                    "File \"udf.py\", line 1".into(),
+                    "ZeroDivisionError: division by zero".into(),
+                ]),
+            }),
+        ),
+        (3, CommonErrorCause::InvalidArgument("bad partition".into())),
+    ];
+
+    for (partition, cause) in cases {
+        let key = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition,
+            attempt: 0,
+        };
+        manager.register_task(key.clone(), 1);
+        let _waiter = manager.fetch_stream(&mut ctx, &key.task_stream_key(0))?;
+        manager.fail_task_if_pending(&key, cause);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let state = Arc::new(Mutex::new((manager, ctx)));
+    let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
+        Box::new(LocalStreamManagerFetcher { state }),
+        ShuffleCompression::None,
+    );
+    let service = FlightServiceServer::new(server);
+    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+        ServerBuilder::new("test-remote-error", server_options())
+            .add_service(service, None)
+            .await
+            .serve(listener, std::future::pending())
+            .await
+            .map_err(|e| e.to_string())
+    }));
+
+    let client_options = ClientOptions {
+        enable_tls: false,
+        host: address.ip().to_string(),
+        port: address.port(),
+        flight_connection_count: NonZeroUsize::MIN,
+        flight_initial_stream_window_size: None,
+        flight_initial_connection_window_size: None,
+    };
+    let client = TaskStreamFlightClient::new(client_options, TaskStreamOwner::Worker);
+    let schema = Arc::new(Schema::empty());
+
+    let fetch_failed = |partition: usize| {
+        let client = client.clone();
+        let schema = Arc::clone(&schema);
+        async move {
+            let keys = TaskStreamKey {
+                job_id: JobId::from(1),
+                stage: 0,
+                partition,
+                attempt: 0,
+                channel: 0,
+            }
+            .into();
+            match client.fetch_task_streams(keys, schema).await {
+                Err(err) => Ok(err),
+                Ok(_) => Err::<_, TestError>(
+                    format!("expected failed stream error for partition {partition}").into(),
+                ),
+            }
+        }
+    };
+
+    // 1. Non-retryable `CommitStateUnknown` survives real Flight `do_get`.
+    let err = fetch_failed(0).await?;
+    assert!(matches!(
+        &err,
+        ExecutionError::RemoteError(RemoteError {
+            cause: CommonErrorCause::CommitStateUnknown(message)
+        }) if message == "ambiguous commit"
+    ));
+    let cause = CommonErrorCause::new::<PyErrExtractor>(&DataFusionError::External(Box::new(err)));
+    assert!(!cause.is_retryable());
+    assert!(matches!(
+        cause,
+        CommonErrorCause::CommitStateUnknown(ref message) if message == "ambiguous commit"
+    ));
+
+    // 2. Non-retryable `CommitRequiresReplanning` survives real Flight `do_get`.
+    let err = fetch_failed(1).await?;
+    assert!(matches!(
+        &err,
+        ExecutionError::RemoteError(RemoteError {
+            cause: CommonErrorCause::CommitRequiresReplanning(message)
+        }) if message == "stale plan"
+    ));
+    let cause = CommonErrorCause::new::<PyErrExtractor>(&DataFusionError::External(Box::new(err)));
+    assert!(!cause.is_retryable());
+    assert!(matches!(
+        cause,
+        CommonErrorCause::CommitRequiresReplanning(ref message) if message == "stale plan"
+    ));
+
+    // 3. Structured `Python { summary, traceback }` survives real Flight `do_get`.
+    let err = fetch_failed(2).await?;
+    assert!(matches!(
+        &err,
+        ExecutionError::RemoteError(RemoteError {
+            cause: CommonErrorCause::Python(PythonErrorCause {
+                summary,
+                traceback: Some(frames),
+            })
+        }) if summary == "ZeroDivisionError: division by zero"
+            && frames.as_slice()
+                == [
+                    "File \"udf.py\", line 1",
+                    "ZeroDivisionError: division by zero",
+                ]
+    ));
+    let cause = CommonErrorCause::new::<PyErrExtractor>(&DataFusionError::External(Box::new(err)));
+    assert!(matches!(
+        cause,
+        CommonErrorCause::Python(PythonErrorCause {
+            ref summary,
+            traceback: Some(ref frames),
+        }) if summary == "ZeroDivisionError: division by zero"
+            && frames.as_slice()
+                == [
+                    "File \"udf.py\", line 1",
+                    "ZeroDivisionError: division by zero",
+                ]
+    ));
+
+    // 4. `InvalidArgument` survives real Flight `do_get`.
+    let err = fetch_failed(3).await?;
+    assert!(matches!(
+        &err,
+        ExecutionError::RemoteError(RemoteError {
+            cause: CommonErrorCause::InvalidArgument(message)
+        }) if message == "bad partition"
+    ));
+    let cause = CommonErrorCause::new::<PyErrExtractor>(&DataFusionError::External(Box::new(err)));
+    assert!(matches!(
+        cause,
+        CommonErrorCause::InvalidArgument(ref message) if message == "bad partition"
+    ));
+
+    // 5. Non-task-stream gRPC errors (e.g. invalid ticket -> `Status::invalid_argument`)
+    // remain `ExecutionError::TonicStatusError`.
+    let invalid_keys = TaskStreamKeySet {
+        job_id: JobId::from(1),
+        stage: 0,
+        tasks: vec![],
+        channels: vec![],
+        release: false,
+    };
+    let Err(status_err) = client.fetch_task_streams(invalid_keys, schema).await else {
+        return Err("expected invalid ticket to fail with TonicStatusError".into());
+    };
+    assert!(matches!(
+        status_err,
+        ExecutionError::TonicStatusError(status) if status.code() == tonic::Code::InvalidArgument
+    ));
+
+    Ok(())
 }

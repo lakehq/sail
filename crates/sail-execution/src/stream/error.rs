@@ -37,8 +37,8 @@ impl std::error::Error for TaskStreamError {
     }
 }
 
-impl From<Status> for TaskStreamError {
-    fn from(status: Status) -> Self {
+impl TaskStreamError {
+    pub fn cause_from_status(status: &Status) -> Option<CommonErrorCause> {
         if status.code() == Code::Internal {
             let details = status.get_error_details();
             if let Some(info) = details.error_info()
@@ -49,10 +49,19 @@ impl From<Status> for TaskStreamError {
                 )
                 && let Ok(cause) = serde_json::from_str::<CommonErrorCause>(cause)
             {
-                return cause.into();
+                return Some(cause);
             }
         }
-        Self::Unknown(status.message().to_string())
+        None
+    }
+}
+
+impl From<Status> for TaskStreamError {
+    fn from(status: Status) -> Self {
+        match Self::cause_from_status(&status) {
+            Some(cause) => cause.into(),
+            None => Self::Unknown(status.message().to_string()),
+        }
     }
 }
 

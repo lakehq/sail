@@ -9,7 +9,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use log::info;
 use sail_common::actor::ActorContext;
 use sail_common::process_memory::available_memory;
-use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::error::{CommonErrorCause, RemoteError};
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{
@@ -274,11 +274,11 @@ impl LocalStreamManager {
                     waiters.push(waiter);
                     Ok(source)
                 }
-                LocalStreamState::Failed { cause } => Err(ExecutionError::InternalError(format!(
-                    "local stream creation has failed for {}: {}",
-                    TaskStreamKeyDisplay(key),
-                    TaskStreamError::from(cause.clone())
-                ))),
+                LocalStreamState::Failed { cause } => {
+                    Err(ExecutionError::RemoteError(RemoteError {
+                        cause: cause.clone(),
+                    }))
+                }
             },
             Entry::Vacant(entry) => {
                 let (waiter, source) = MemoryStream::pending();
@@ -404,11 +404,13 @@ mod tests {
     use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
     use datafusion::arrow::datatypes::Schema;
     use datafusion::arrow::error::ArrowError;
+    use datafusion::common::DataFusionError;
     use datafusion::prelude::SessionContext;
     use futures::{FutureExt, StreamExt};
     use sail_common::actor::ActorSystem;
     use sail_common::config::AppConfig;
     use sail_common::runtime::RuntimeHandle;
+    use sail_python_udf::error::PyErrExtractor;
 
     use super::*;
     use crate::stream::writer::TaskStreamWriteState;
@@ -853,8 +855,53 @@ mod tests {
                 cause: CommonErrorCause::CommitStateUnknown(message)
             }) if message == "ambiguous commit"
         ));
-        let fetch_err = manager.fetch_stream(&mut ctx, &sk0);
-        assert!(matches!(fetch_err, Err(ExecutionError::InternalError(_))));
+        let Err(fetch_err) = manager.fetch_stream(&mut ctx, &sk0) else {
+            return Err("late fetch_stream on failed stream must return Err".into());
+        };
+        assert!(matches!(
+            &fetch_err,
+            ExecutionError::RemoteError(RemoteError {
+                cause: CommonErrorCause::CommitStateUnknown(message)
+            }) if message == "ambiguous commit"
+        ));
+        let extracted = CommonErrorCause::new::<PyErrExtractor>(&fetch_err);
+        assert!(!extracted.is_retryable());
+        assert!(matches!(
+            extracted,
+            CommonErrorCause::CommitStateUnknown(ref message) if message == "ambiguous commit"
+        ));
+        let wrapped = DataFusionError::External(Box::new(fetch_err));
+        let extracted = CommonErrorCause::new::<PyErrExtractor>(&wrapped);
+        assert!(!extracted.is_retryable());
+        assert!(matches!(
+            extracted,
+            CommonErrorCause::CommitStateUnknown(ref message) if message == "ambiguous commit"
+        ));
+
+        // Multi-stream `fetch_streams` returns the exact `RemoteError` while still releasing
+        // healthy sibling streams so their writers observe `Closed`.
+        let sibling_key = task_key(4);
+        let mut sibling_sink = manager.create_stream(&sibling_key, 1, 1, false, schema.clone())?;
+        let multi_keys = TaskStreamKeySet {
+            job_id: JobId::from(1),
+            stage: 0,
+            tasks: vec![(0, 0), (4, 0)],
+            channels: vec![0],
+            release: false,
+        };
+        let Err(multi_err) = manager.fetch_streams(&mut ctx, &multi_keys) else {
+            return Err("fetch_streams with a failed stream must return Err".into());
+        };
+        assert!(matches!(
+            multi_err,
+            ExecutionError::RemoteError(RemoteError {
+                cause: CommonErrorCause::CommitStateUnknown(ref message)
+            }) if message == "ambiguous commit"
+        ));
+        assert_eq!(
+            sibling_sink.write(vec![Some(batch()?)]).await?,
+            TaskStreamWriteState::Closed
+        );
 
         // Also handles `channels = usize::MAX` without hanging.
         let huge_key = task_key(3);
