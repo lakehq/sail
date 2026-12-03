@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
-import hashlib
-import json
+import datetime
 import os
 import re
 import struct
 import sys
-import tarfile
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import yaml
 
 import pysail
 from pysail.testing.spark.utils.plan import normalize_plan_text
@@ -19,11 +23,62 @@ from pysail.testing.spark.utils.plan import normalize_plan_text
 PARQUET_MAGIC = b"PAR1"
 FSCTL_SET_SPARSE = 0x000900C4
 SPARSE_CHECK_MIN_LOGICAL_BYTES = 16 * 1024 * 1024
+EPOCH_DATE = datetime.date(1970, 1, 1)
 
-DEFAULT_SF3000_SPARSE_ARCHIVE = Path(__file__).resolve().parent / "data" / "tpcds_sf3000_sparse.tar.xz"
+DEFAULT_SF3000_METADATA_YAML = Path(__file__).resolve().parent / "data" / "tpcds_sf3000_metadata.yaml"
 
 _FILE_GROUPS_RE = re.compile(r"file_groups=\{(\d+\s+groups?):\s*(\[.*?\])\}(?=,|\s|$)")
 _PARQUET_SLICE_RE = re.compile(r"([^,\[\]\s/\\]+\.parquet)(:\d+\.\.\d+)?")
+_DECIMAL_TYPE_RE = re.compile(r"^decimal128\(\s*(\d+)\s*,\s*(-?\d+)\s*\)$")
+
+# Thrift Compact Protocol type markers (https://github.com/apache/parquet-format)
+_FT_STOP = 0
+_FT_BOOL_TRUE = 1
+_FT_BOOL_FALSE = 2
+_FT_I16 = 4
+_FT_I32 = 5
+_FT_I64 = 6
+_FT_BINARY = 8
+_FT_LIST = 9
+_FT_STRUCT = 12
+
+_ET_I32 = 5
+_ET_BINARY = 8
+_ET_STRUCT = 12
+
+_VARINT_CONT_BIT = 0x80
+_THRIFT_MAX_INLINE_DELTA = 15
+_THRIFT_MAX_INLINE_LIST_LEN = 15
+_MAX_INT32_DECIMAL_PRECISION = 9
+_MAX_INT64_DECIMAL_PRECISION = 18
+_MAX_I16_ORDINAL = 32767
+
+# Parquet Thrift enum values
+_PT_INT32 = 1
+_PT_INT64 = 2
+_PT_BYTE_ARRAY = 6
+
+_CT_UTF8 = 0
+_CT_DECIMAL = 5
+_CT_DATE = 6
+
+_REP_REQUIRED = 0
+_REP_OPTIONAL = 1
+
+_ENC_PLAIN = 0
+_ENC_RLE = 3
+_ENC_RLE_DICTIONARY = 8
+
+_CODEC_MAP = {
+    "UNCOMPRESSED": 0,
+    "SNAPPY": 1,
+    "GZIP": 2,
+    "LZO": 3,
+    "BROTLI": 4,
+    "LZ4": 5,
+    "ZSTD": 6,
+    "LZ4_RAW": 7,
+}
 
 
 class SparseFileUnsupportedError(RuntimeError):
@@ -35,6 +90,469 @@ class SparseTpcdsDataset:
     scale_factor: float
     directory: Path
     tables: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _ParsedColumnSpec:
+    name: str
+    arrow_field: pa.Field
+    physical_type: int
+    nullable: bool
+    field_id: int
+    converted_type: int | None
+    scale: int | None
+    precision: int | None
+    logical_type_bytes: bytes | None
+
+
+@dataclass(frozen=True)
+class _CompiledColumnTemplate:
+    compressed_size: int
+    uncompressed_size: int
+    dict_bytes: int | None
+    prefix_bytes: bytes
+    suffix_bytes: bytes
+
+
+@dataclass(frozen=True)
+class _CompiledRowGroupTemplate:
+    num_rows: int
+    total_uncompressed_size: int
+    total_compressed_size: int
+    columns: tuple[_CompiledColumnTemplate, ...]
+
+
+def _uvarint(n: int) -> bytes:
+    if n < _VARINT_CONT_BIT:
+        return bytes((n,))
+    out = bytearray()
+    while n >= _VARINT_CONT_BIT:
+        out.append((n & 0x7F) | _VARINT_CONT_BIT)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def _zigzag_varint(val: int) -> bytes:
+    zz = (val << 1) ^ (-1 if val < 0 else 0)
+    return _uvarint(zz)
+
+
+def _field_header(field_type: int, field_id: int, last_field_id: int) -> bytes:
+    delta = field_id - last_field_id
+    if 1 <= delta <= _THRIFT_MAX_INLINE_DELTA:
+        return bytes(((delta << 4) | field_type,))
+    return bytes((field_type,)) + _zigzag_varint(field_id)
+
+
+def _list_header(elem_type: int, size: int) -> bytes:
+    if size < _THRIFT_MAX_INLINE_LIST_LEN:
+        return bytes(((size << 4) | elem_type,))
+    return bytes((0xF0 | elem_type,)) + _uvarint(size)
+
+
+def _binary(data: bytes) -> bytes:
+    return _uvarint(len(data)) + data
+
+
+def _parse_column_spec(raw_col: dict[str, Any]) -> _ParsedColumnSpec:
+    name = str(raw_col["name"])
+    type_str = str(raw_col["type"]).strip()
+    nullable = bool(raw_col["nullable"])
+    field_id = int(raw_col["field_id"])
+    field_meta = {"PARQUET:field_id": str(field_id)}
+
+    if type_str == "int32":
+        return _ParsedColumnSpec(
+            name=name,
+            arrow_field=pa.field(name, pa.int32(), nullable=nullable, metadata=field_meta),
+            physical_type=_PT_INT32,
+            nullable=nullable,
+            field_id=field_id,
+            converted_type=None,
+            scale=None,
+            precision=None,
+            logical_type_bytes=None,
+        )
+    if type_str == "int64":
+        return _ParsedColumnSpec(
+            name=name,
+            arrow_field=pa.field(name, pa.int64(), nullable=nullable, metadata=field_meta),
+            physical_type=_PT_INT64,
+            nullable=nullable,
+            field_id=field_id,
+            converted_type=None,
+            scale=None,
+            precision=None,
+            logical_type_bytes=None,
+        )
+    if type_str == "date32":
+        return _ParsedColumnSpec(
+            name=name,
+            arrow_field=pa.field(name, pa.date32(), nullable=nullable, metadata=field_meta),
+            physical_type=_PT_INT32,
+            nullable=nullable,
+            field_id=field_id,
+            converted_type=_CT_DATE,
+            scale=None,
+            precision=None,
+            # LogicalType union field 6 (Date = empty struct) + union stop
+            logical_type_bytes=b"\x6c\x00\x00",
+        )
+    if type_str in ("string_view", "utf8"):
+        pa_type = pa.string_view() if type_str == "string_view" else pa.string()
+        return _ParsedColumnSpec(
+            name=name,
+            arrow_field=pa.field(name, pa_type, nullable=nullable, metadata=field_meta),
+            physical_type=_PT_BYTE_ARRAY,
+            nullable=nullable,
+            field_id=field_id,
+            converted_type=_CT_UTF8,
+            scale=None,
+            precision=None,
+            # LogicalType union field 1 (String = empty struct) + union stop
+            logical_type_bytes=b"\x1c\x00\x00",
+        )
+    if (m := _DECIMAL_TYPE_RE.match(type_str)) is not None:
+        precision = int(m.group(1))
+        scale = int(m.group(2))
+        if precision <= _MAX_INT32_DECIMAL_PRECISION:
+            phys_type = _PT_INT32
+        elif precision <= _MAX_INT64_DECIMAL_PRECISION:
+            phys_type = _PT_INT64
+        else:
+            msg = f"Decimal precision > 18 not supported in compact INT64 representation: {type_str}"
+            raise ValueError(msg)
+        # LogicalType union field 5: DecimalType { 1: i32 scale, 2: i32 precision }
+        decimal_logical = (
+            b"\x5c"
+            + _field_header(_FT_I32, 1, 0)
+            + _zigzag_varint(scale)
+            + _field_header(_FT_I32, 2, 1)
+            + _zigzag_varint(precision)
+            + b"\x00\x00"
+        )
+        return _ParsedColumnSpec(
+            name=name,
+            arrow_field=pa.field(name, pa.decimal128(precision, scale), nullable=nullable, metadata=field_meta),
+            physical_type=phys_type,
+            nullable=nullable,
+            field_id=field_id,
+            converted_type=_CT_DECIMAL,
+            scale=scale,
+            precision=precision,
+            logical_type_bytes=decimal_logical,
+        )
+
+    msg = f"Unsupported column type in sparse metadata YAML: {type_str!r}"
+    raise ValueError(msg)
+
+
+def _encode_stat_value(col: _ParsedColumnSpec, raw_val: Any) -> bytes | None:
+    if raw_val is None:
+        return None
+    if col.converted_type == _CT_DATE:
+        days = (datetime.date.fromisoformat(str(raw_val)) - EPOCH_DATE).days
+        return struct.pack("<i", days)
+    if col.converted_type == _CT_DECIMAL:
+        assert col.scale is not None
+        scaled = int((Decimal(str(raw_val)) * (Decimal(10) ** col.scale)).to_integral_exact())
+        fmt = "<i" if col.physical_type == _PT_INT32 else "<q"
+        return struct.pack(fmt, scaled)
+    if col.physical_type == _PT_INT32:
+        return struct.pack("<i", int(raw_val))
+    if col.physical_type == _PT_INT64:
+        return struct.pack("<q", int(raw_val))
+    if col.physical_type == _PT_BYTE_ARRAY:
+        return str(raw_val).encode("utf-8")
+    msg = f"Unsupported physical type for statistics: {col.physical_type}"
+    raise ValueError(msg)
+
+
+def _encode_schema_elements(columns: list[_ParsedColumnSpec]) -> bytes:
+    buf = bytearray()
+    buf.extend(_list_header(_ET_STRUCT, 1 + len(columns)))
+
+    # Root SchemaElement: field 4 (name = "arrow_schema"), field 5 (num_children)
+    buf.extend(_field_header(_FT_BINARY, 4, 0))
+    buf.extend(_binary(b"arrow_schema"))
+    buf.extend(_field_header(_FT_I32, 5, 4))
+    buf.extend(_zigzag_varint(len(columns)))
+    buf.append(_FT_STOP)
+
+    for col in columns:
+        last_id = 0
+        buf.extend(_field_header(_FT_I32, 1, last_id))
+        buf.extend(_zigzag_varint(col.physical_type))
+        last_id = 1
+
+        rep = _REP_OPTIONAL if col.nullable else _REP_REQUIRED
+        buf.extend(_field_header(_FT_I32, 3, last_id))
+        buf.extend(_zigzag_varint(rep))
+        last_id = 3
+
+        buf.extend(_field_header(_FT_BINARY, 4, last_id))
+        buf.extend(_binary(col.name.encode("utf-8")))
+        last_id = 4
+
+        if col.converted_type is not None:
+            buf.extend(_field_header(_FT_I32, 6, last_id))
+            buf.extend(_zigzag_varint(col.converted_type))
+            last_id = 6
+
+        if col.scale is not None:
+            buf.extend(_field_header(_FT_I32, 7, last_id))
+            buf.extend(_zigzag_varint(col.scale))
+            last_id = 7
+
+        if col.precision is not None:
+            buf.extend(_field_header(_FT_I32, 8, last_id))
+            buf.extend(_zigzag_varint(col.precision))
+            last_id = 8
+
+        buf.extend(_field_header(_FT_I32, 9, last_id))
+        buf.extend(_zigzag_varint(col.field_id))
+        last_id = 9
+
+        if col.logical_type_bytes is not None:
+            buf.extend(_field_header(_FT_STRUCT, 10, last_id))
+            buf.extend(col.logical_type_bytes)
+
+        buf.append(_FT_STOP)
+
+    return bytes(buf)
+
+
+def _encode_statistics(
+    col: _ParsedColumnSpec,
+    *,
+    nulls: int | None,
+    distinct: int | None,
+    min_bytes: bytes | None,
+    max_bytes: bytes | None,
+) -> bytes:
+    buf = bytearray()
+    last_id = 0
+
+    # Backwards-compatible min/max fields (1: max, 2: min) for numeric/UTF8 types
+    if max_bytes is not None and col.converted_type != _CT_DECIMAL:
+        buf.extend(_field_header(_FT_BINARY, 1, last_id))
+        buf.extend(_binary(max_bytes))
+        last_id = 1
+    if min_bytes is not None and col.converted_type != _CT_DECIMAL:
+        buf.extend(_field_header(_FT_BINARY, 2, last_id))
+        buf.extend(_binary(min_bytes))
+        last_id = 2
+
+    if nulls is not None:
+        buf.extend(_field_header(_FT_I64, 3, last_id))
+        buf.extend(_zigzag_varint(nulls))
+        last_id = 3
+
+    if distinct is not None:
+        buf.extend(_field_header(_FT_I64, 4, last_id))
+        buf.extend(_zigzag_varint(distinct))
+        last_id = 4
+
+    if max_bytes is not None:
+        buf.extend(_field_header(_FT_BINARY, 5, last_id))
+        buf.extend(_binary(max_bytes))
+        last_id = 5
+
+    if min_bytes is not None:
+        buf.extend(_field_header(_FT_BINARY, 6, last_id))
+        buf.extend(_binary(min_bytes))
+        last_id = 6
+
+    buf.extend(_field_header(_FT_BOOL_TRUE if max_bytes is not None else _FT_BOOL_FALSE, 7, last_id))
+    last_id = 7
+    buf.extend(_field_header(_FT_BOOL_TRUE if min_bytes is not None else _FT_BOOL_FALSE, 8, last_id))
+    buf.append(_FT_STOP)
+    return bytes(buf)
+
+
+def _compile_rg_template(
+    raw_tpl: dict[str, Any],
+    columns: list[_ParsedColumnSpec],
+    codec_id: int,
+) -> _CompiledRowGroupTemplate:
+    rg_rows = int(raw_tpl["rows"])
+    col_map = raw_tpl["columns"]
+    compiled_cols: list[_CompiledColumnTemplate] = []
+
+    for col in columns:
+        st_entry = col_map[col.name]
+        comp_sz = max(1, int(st_entry["compressed"])) if rg_rows > 0 else max(0, int(st_entry["compressed"]))
+        uncomp_sz = int(st_entry["uncompressed"])
+        raw_dict = st_entry.get("dict_bytes")
+        dict_bytes = max(0, min(int(raw_dict), comp_sz)) if raw_dict is not None else None
+
+        encodings = [_ENC_PLAIN, _ENC_RLE, _ENC_RLE_DICTIONARY] if col.nullable else [_ENC_PLAIN, _ENC_RLE_DICTIONARY]
+
+        # Pre-encode ColumnChunk header + ColumnMetaData fields 1..7 + field 9 header
+        prefix = bytearray()
+        # ColumnChunk field 2: file_offset = 0; field 3: meta_data struct
+        prefix.extend(_field_header(_FT_I64, 2, 0))
+        prefix.extend(_zigzag_varint(0))
+        prefix.extend(_field_header(_FT_STRUCT, 3, 2))
+        # ColumnMetaData field 1: type
+        prefix.extend(_field_header(_FT_I32, 1, 0))
+        prefix.extend(_zigzag_varint(col.physical_type))
+        # ColumnMetaData field 2: encodings
+        prefix.extend(_field_header(_FT_LIST, 2, 1))
+        prefix.extend(_list_header(_ET_I32, len(encodings)))
+        for enc in encodings:
+            prefix.extend(_zigzag_varint(enc))
+        # ColumnMetaData field 3: path_in_schema
+        prefix.extend(_field_header(_FT_LIST, 3, 2))
+        prefix.extend(_list_header(_ET_BINARY, 1))
+        prefix.extend(_binary(col.name.encode("utf-8")))
+        # ColumnMetaData field 4: codec
+        prefix.extend(_field_header(_FT_I32, 4, 3))
+        prefix.extend(_zigzag_varint(codec_id))
+        # ColumnMetaData field 5: num_values
+        prefix.extend(_field_header(_FT_I64, 5, 4))
+        prefix.extend(_zigzag_varint(rg_rows))
+        # ColumnMetaData field 6: total_uncompressed_size
+        prefix.extend(_field_header(_FT_I64, 6, 5))
+        prefix.extend(_zigzag_varint(uncomp_sz))
+        # ColumnMetaData field 7: total_compressed_size
+        prefix.extend(_field_header(_FT_I64, 7, 6))
+        prefix.extend(_zigzag_varint(comp_sz))
+        # ColumnMetaData field 9 header: data_page_offset (value appended per row group)
+        prefix.extend(_field_header(_FT_I64, 9, 7))
+
+        min_b = _encode_stat_value(col, st_entry.get("min"))
+        max_b = _encode_stat_value(col, st_entry.get("max"))
+        nulls = int(st_entry["nulls"]) if st_entry.get("nulls") is not None else None
+        distinct = int(st_entry["distinct"]) if st_entry.get("distinct") is not None else None
+        stats_bytes = _encode_statistics(col, nulls=nulls, distinct=distinct, min_bytes=min_b, max_bytes=max_b)
+
+        last_before_stats = 11 if dict_bytes is not None else 9
+        suffix = bytearray()
+        suffix.extend(_field_header(_FT_STRUCT, 12, last_before_stats))
+        suffix.extend(stats_bytes)
+        # End ColumnMetaData + End ColumnChunk
+        suffix.append(_FT_STOP)
+        suffix.append(_FT_STOP)
+
+        compiled_cols.append(
+            _CompiledColumnTemplate(
+                compressed_size=comp_sz,
+                uncompressed_size=uncomp_sz,
+                dict_bytes=dict_bytes,
+                prefix_bytes=bytes(prefix),
+                suffix_bytes=bytes(suffix),
+            )
+        )
+
+    return _CompiledRowGroupTemplate(
+        num_rows=rg_rows,
+        total_uncompressed_size=sum(c.uncompressed_size for c in compiled_cols),
+        total_compressed_size=sum(c.compressed_size for c in compiled_cols),
+        columns=tuple(compiled_cols),
+    )
+
+
+def synthesize_parquet_footer(table_spec: dict[str, Any], *, compression: str = "ZSTD") -> tuple[int, bytes]:
+    """Synthesize `(data_end_offset, footer_bytes)` from a human-readable table metadata spec."""
+    codec_id = _CODEC_MAP[compression.upper()]
+    columns = [_parse_column_spec(c) for c in table_spec["columns"]]
+    num_row_groups = int(table_spec["row_groups"])
+    expected_rows = int(table_spec["rows"])
+
+    raw_templates = sorted(table_spec["templates"], key=lambda item: int(item["chunk_index"]))
+    compiled_by_idx: dict[int, _CompiledRowGroupTemplate] = {}
+    ordered_compiled: list[_CompiledRowGroupTemplate] = []
+    for raw_tpl in raw_templates:
+        compiled = _compile_rg_template(raw_tpl, columns, codec_id)
+        compiled_by_idx[int(raw_tpl["chunk_index"])] = compiled
+        ordered_compiled.append(compiled)
+
+    interior = ordered_compiled[:-1] if len(ordered_compiled) > 1 else ordered_compiled
+    write_ordinal = num_row_groups <= _MAX_I16_ORDINAL
+    col_list_hdr = _field_header(_FT_LIST, 1, 0) + _list_header(_ET_STRUCT, len(columns))
+    dict_field_hdr = _field_header(_FT_I64, 11, 9)
+
+    buf = bytearray()
+    # FileMetaData field 1: version = 1
+    buf.extend(_field_header(_FT_I32, 1, 0))
+    buf.extend(_zigzag_varint(1))
+    # FileMetaData field 2: schema
+    buf.extend(_field_header(_FT_LIST, 2, 1))
+    buf.extend(_encode_schema_elements(columns))
+    # FileMetaData field 3: num_rows
+    buf.extend(_field_header(_FT_I64, 3, 2))
+    buf.extend(_zigzag_varint(expected_rows))
+    # FileMetaData field 4: row_groups
+    buf.extend(_field_header(_FT_LIST, 4, 3))
+    buf.extend(_list_header(_ET_STRUCT, num_row_groups))
+
+    byte_cursor = len(PARQUET_MAGIC)
+    total_rows = 0
+    for chunk_idx in range(num_row_groups):
+        tpl = compiled_by_idx.get(chunk_idx) or interior[chunk_idx % len(interior)]
+        rg_offset = byte_cursor
+        total_rows += tpl.num_rows
+
+        buf.extend(col_list_hdr)
+        for col_tpl in tpl.columns:
+            buf.extend(col_tpl.prefix_bytes)
+            if col_tpl.dict_bytes is not None:
+                dict_off = byte_cursor
+                data_off = byte_cursor + col_tpl.dict_bytes
+                buf.extend(_zigzag_varint(data_off))
+                buf.extend(dict_field_hdr)
+                buf.extend(_zigzag_varint(dict_off))
+            else:
+                buf.extend(_zigzag_varint(byte_cursor))
+            buf.extend(col_tpl.suffix_bytes)
+            byte_cursor += col_tpl.compressed_size
+
+        # RowGroup fields: 2 (total_byte_size), 3 (num_rows), 5 (file_offset), 6 (total_compressed_size), 7 (ordinal)
+        buf.extend(_field_header(_FT_I64, 2, 1))
+        buf.extend(_zigzag_varint(tpl.total_uncompressed_size))
+        buf.extend(_field_header(_FT_I64, 3, 2))
+        buf.extend(_zigzag_varint(tpl.num_rows))
+        buf.extend(_field_header(_FT_I64, 5, 3))
+        buf.extend(_zigzag_varint(rg_offset))
+        buf.extend(_field_header(_FT_I64, 6, 5))
+        buf.extend(_zigzag_varint(tpl.total_compressed_size))
+        if write_ordinal:
+            buf.extend(_field_header(_FT_I16, 7, 6))
+            buf.extend(_zigzag_varint(chunk_idx))
+        buf.append(_FT_STOP)
+
+    if total_rows != expected_rows:
+        msg = f"Synthesized row count {total_rows} != expected {expected_rows}"
+        raise ValueError(msg)
+
+    # FileMetaData field 5: key_value_metadata = [KeyValue("ARROW:schema", base64_ipc)]
+    arrow_schema = pa.schema([c.arrow_field for c in columns])
+    arrow_b64 = base64.standard_b64encode(arrow_schema.serialize().to_pybytes())
+    buf.extend(_field_header(_FT_LIST, 5, 4))
+    buf.extend(_list_header(_ET_STRUCT, 1))
+    buf.extend(_field_header(_FT_BINARY, 1, 0))
+    buf.extend(_binary(b"ARROW:schema"))
+    buf.extend(_field_header(_FT_BINARY, 2, 1))
+    buf.extend(_binary(arrow_b64))
+    buf.append(_FT_STOP)
+
+    # FileMetaData field 6: created_by
+    buf.extend(_field_header(_FT_BINARY, 6, 5))
+    buf.extend(_binary(b"sail-tpcds-sparse-synthesizer"))
+
+    # FileMetaData field 7: column_orders (TypeDefinedOrder per leaf column)
+    buf.extend(_field_header(_FT_LIST, 7, 6))
+    buf.extend(_list_header(_ET_STRUCT, len(columns)))
+    buf.extend(b"\x1c\x00\x00" * len(columns))
+
+    # End FileMetaData + 4-byte footer length + PAR1 magic
+    buf.append(_FT_STOP)
+    metadata_len = len(buf)
+    buf.extend(struct.pack("<I", metadata_len))
+    buf.extend(PARQUET_MAGIC)
+    return byte_cursor, bytes(buf)
 
 
 def _mark_windows_handle_sparse(file_obj) -> None:
@@ -73,10 +591,11 @@ def _verify_sparse_parquet_stat(path: Path, *, logical_bytes: int) -> None:
             raise SparseFileUnsupportedError(msg)
 
 
-def _write_sparse_parquet_file(path: Path, *, logical_bytes: int, footer: bytes) -> None:
+def _write_sparse_parquet_file(path: Path, *, footer_offset: int, footer: bytes) -> None:
     footer_len = len(footer)
-    if logical_bytes < len(PARQUET_MAGIC) + footer_len:
-        msg = f"Invalid sparse Parquet size for {path.name}: logical_bytes={logical_bytes}, footer_len={footer_len}"
+    logical_bytes = footer_offset + footer_len
+    if footer_offset < len(PARQUET_MAGIC):
+        msg = f"Invalid footer offset for {path.name}: {footer_offset}"
         raise ValueError(msg)
     if footer[-4:] != PARQUET_MAGIC:
         msg = f"Invalid Parquet footer magic for {path.name}"
@@ -91,7 +610,7 @@ def _write_sparse_parquet_file(path: Path, *, logical_bytes: int, footer: bytes)
             if sys.platform == "win32":
                 _mark_windows_handle_sparse(f)
             f.write(PARQUET_MAGIC)
-            f.seek(logical_bytes - footer_len)
+            f.seek(footer_offset)
             f.write(footer)
 
         _verify_sparse_parquet_stat(path, logical_bytes=logical_bytes)
@@ -101,45 +620,35 @@ def _write_sparse_parquet_file(path: Path, *, logical_bytes: int, footer: bytes)
         raise
 
 
+def load_sparse_tpcds_catalog(metadata_yaml_path: Path = DEFAULT_SF3000_METADATA_YAML) -> dict[str, Any]:
+    """Load the human-readable YAML metadata catalog using the fastest available SafeLoader."""
+    loader_cls = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    with metadata_yaml_path.open("r", encoding="utf-8") as f:
+        data = yaml.load(f, Loader=loader_cls)  # noqa: S506
+    if not isinstance(data, dict) or "tables" not in data:
+        msg = f"Invalid sparse TPC-DS metadata catalog: {metadata_yaml_path}"
+        raise ValueError(msg)
+    return data
+
+
 def materialize_sparse_tpcds_dataset(
     output_dir: Path,
-    archive_path: Path = DEFAULT_SF3000_SPARSE_ARCHIVE,
+    metadata_yaml_path: Path = DEFAULT_SF3000_METADATA_YAML,
 ) -> SparseTpcdsDataset:
-    """Materialize sparse footer-only TPC-DS Parquet files from a compressed .tar.xz archive."""
+    """Synthesize sparse footer-only TPC-DS Parquet files from a human-readable YAML catalog."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive_path, mode="r:xz") as tar:
-        manifest_member = tar.extractfile("manifest.json")
-        if manifest_member is None:
-            msg = f"Archive {archive_path} is missing manifest.json"
-            raise ValueError(msg)
-        manifest = json.loads(manifest_member.read().decode("utf-8"))
+    catalog = load_sparse_tpcds_catalog(metadata_yaml_path)
+    compression = str(catalog.get("compression", "ZSTD"))
 
-        table_names: list[str] = []
-        for entry in manifest["tables"]:
-            table = str(entry["table"])
-            logical_bytes = int(entry["logical_bytes"])
-            expected_footer_len = int(entry["footer_bytes"])
-            expected_sha256 = str(entry["footer_sha256"])
-            footer_member_path = str(entry["footer_path"])
-
-            footer_file = tar.extractfile(footer_member_path)
-            if footer_file is None:
-                msg = f"Archive {archive_path} is missing {footer_member_path}"
-                raise ValueError(msg)
-            footer = footer_file.read()
-            if len(footer) != expected_footer_len:
-                msg = f"Footer byte length mismatch for {table}: {len(footer)} != {expected_footer_len}"
-                raise ValueError(msg)
-            if hashlib.sha256(footer).hexdigest() != expected_sha256:
-                msg = f"Footer SHA-256 mismatch for {table}"
-                raise ValueError(msg)
-
-            out_file = output_dir / f"{table}.parquet"
-            _write_sparse_parquet_file(out_file, logical_bytes=logical_bytes, footer=footer)
-            table_names.append(table)
+    table_names: list[str] = []
+    for table_name, table_spec in catalog["tables"].items():
+        footer_offset, footer_bytes = synthesize_parquet_footer(table_spec, compression=compression)
+        out_file = output_dir / f"{table_name}.parquet"
+        _write_sparse_parquet_file(out_file, footer_offset=footer_offset, footer=footer_bytes)
+        table_names.append(str(table_name))
 
     return SparseTpcdsDataset(
-        scale_factor=float(manifest["scale_factor"]),
+        scale_factor=float(catalog["scale_factor"]),
         directory=output_dir,
         tables=tuple(table_names),
     )

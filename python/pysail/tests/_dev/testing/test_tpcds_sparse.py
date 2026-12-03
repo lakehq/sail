@@ -2,25 +2,27 @@
 
 from __future__ import annotations
 
-import json
-import tarfile
+import datetime
+from decimal import Decimal
 
 import pyarrow.parquet as pq
 import pytest
 
 from pysail.testing._dev.spark.tpcds import (
-    DEFAULT_SF3000_SPARSE_ARCHIVE,
+    DEFAULT_SF3000_METADATA_YAML,
     PARQUET_MAGIC,
     SparseFileUnsupportedError,
     collapse_plan_file_groups,
     format_sparse_plan_snapshot,
+    load_sparse_tpcds_catalog,
     materialize_sparse_tpcds_dataset,
     read_tpcds_sql_statements,
     summarize_physical_plan,
+    synthesize_parquet_footer,
 )
 
 
-def test_materialize_sf3000_sparse_dataset_preserves_parquet_footers(tmp_path):
+def test_materialize_sf3000_sparse_dataset_from_readable_yaml(tmp_path):
     try:
         dataset = materialize_sparse_tpcds_dataset(tmp_path)
     except SparseFileUnsupportedError as err:
@@ -29,21 +31,15 @@ def test_materialize_sf3000_sparse_dataset_preserves_parquet_footers(tmp_path):
     assert dataset.scale_factor == 3000.0
     assert len(dataset.tables) == 25
 
-    with tarfile.open(DEFAULT_SF3000_SPARSE_ARCHIVE, mode="r:xz") as tar:
-        manifest_file = tar.extractfile("manifest.json")
-        assert manifest_file is not None
-        manifest = json.loads(manifest_file.read().decode("utf-8"))
-
-    total_logical = 0
+    catalog = load_sparse_tpcds_catalog(DEFAULT_SF3000_METADATA_YAML)
+    total_rows = 0
     total_allocated = 0
-    for entry in manifest["tables"]:
-        table = entry["table"]
+    for table, spec in catalog["tables"].items():
         parquet_file = tmp_path / f"{table}.parquet"
         assert parquet_file.is_file()
 
         st = parquet_file.stat()
-        assert st.st_size == entry["logical_bytes"]
-        total_logical += st.st_size
+        assert st.st_size > len(PARQUET_MAGIC)
         if hasattr(st, "st_blocks"):
             total_allocated += st.st_blocks * 512
 
@@ -52,13 +48,86 @@ def test_materialize_sf3000_sparse_dataset_preserves_parquet_footers(tmp_path):
             f.seek(st.st_size - 4)
             assert f.read(4) == PARQUET_MAGIC
 
-        metadata = pq.read_metadata(parquet_file)
-        assert metadata.num_rows == entry["rows"]
-        assert metadata.num_row_groups == entry["row_groups"]
+        pf = pq.ParquetFile(parquet_file)
+        metadata = pf.metadata
+        assert metadata.num_rows == spec["rows"]
+        assert metadata.num_row_groups == spec["row_groups"]
+        assert len(pf.schema_arrow) == len(spec["columns"])
+        total_rows += metadata.num_rows
 
-    assert total_logical == manifest["total_logical_bytes"]
+    assert total_rows == catalog["total_output_rows"]
     if total_allocated > 0:
         assert total_allocated < 128 * 1024 * 1024
+
+
+def test_synthesize_parquet_footer_encodes_typed_statistics_and_distinct_count(tmp_path):
+    custom_spec = {
+        "rows": 100,
+        "row_groups": 2,
+        "columns": [
+            {"name": "k_id", "type": "int32", "nullable": False, "field_id": 1},
+            {"name": "state", "type": "string_view", "nullable": True, "field_id": 2},
+            {"name": "sold_date", "type": "date32", "nullable": True, "field_id": 3},
+            {"name": "price", "type": "decimal128(7, 2)", "nullable": True, "field_id": 4},
+            {"name": "big_cost", "type": "decimal128(15, 2)", "nullable": True, "field_id": 5},
+        ],
+        "templates": [
+            {
+                "chunk_index": 0,
+                "rows": 50,
+                "columns": {
+                    "k_id": {"compressed": 200, "uncompressed": 200, "dict_bytes": 40, "nulls": 0, "min": 1, "max": 50},
+                    "state": {
+                        "compressed": 120,
+                        "uncompressed": 300,
+                        "dict_bytes": 30,
+                        "nulls": 5,
+                        "distinct": 12,
+                        "min": "AL",
+                        "max": "WY",
+                    },
+                    "sold_date": {
+                        "compressed": 100,
+                        "uncompressed": 200,
+                        "nulls": 0,
+                        "min": "2000-01-01",
+                        "max": "2000-12-31",
+                    },
+                    "price": {"compressed": 150, "uncompressed": 200, "nulls": 2, "min": "0.50", "max": "199.95"},
+                    "big_cost": {
+                        "compressed": 300,
+                        "uncompressed": 400,
+                        "nulls": 0,
+                        "min": "-1000.25",
+                        "max": "999999.99",
+                    },
+                },
+            }
+        ],
+    }
+    footer_offset, footer_bytes = synthesize_parquet_footer(custom_spec)
+    out = tmp_path / "custom.parquet"
+    with out.open("wb") as f:
+        f.write(PARQUET_MAGIC)
+        f.seek(footer_offset)
+        f.write(footer_bytes)
+
+    pf = pq.ParquetFile(out)
+    assert pf.metadata.num_rows == 100
+    assert pf.metadata.num_row_groups == 2
+    rg0 = pf.metadata.row_group(0)
+    assert rg0.column(0).statistics.min == 1
+    assert rg0.column(0).statistics.max == 50
+    assert rg0.column(1).statistics.min == "AL"
+    assert rg0.column(1).statistics.max == "WY"
+    assert rg0.column(1).statistics.null_count == 5
+    assert rg0.column(1).statistics.distinct_count == 12
+    assert rg0.column(2).statistics.min == datetime.date(2000, 1, 1)
+    assert rg0.column(2).statistics.max == datetime.date(2000, 12, 31)
+    assert rg0.column(3).statistics.min == Decimal("0.50")
+    assert rg0.column(3).statistics.max == Decimal("199.95")
+    assert rg0.column(4).statistics.min == Decimal("-1000.25")
+    assert rg0.column(4).statistics.max == Decimal("999999.99")
 
 
 def test_collapse_plan_file_groups_handles_unsplit_and_ranged_layouts():
