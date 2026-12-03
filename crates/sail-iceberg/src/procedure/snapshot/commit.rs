@@ -355,13 +355,8 @@ pub(crate) async fn commit_snapshot_operation(
             ProcedureCommitOperation::RewritePositionDeleteFiles(_)
         ) {
             stage_files(&store_context, &prepared.staged_files, |path| {
-                if let Some(url) = crate::utils::parse_absolute_url(path) {
-                    let object_path = store_context.statistics_uri_path(&url, path)?;
-                    Ok((store_context.base.clone(), object_path))
-                } else {
-                    let (store, object_path) = store_context.resolve(path)?;
-                    Ok((store.clone(), object_path))
-                }
+                let (store, object_path) = store_context.resolve(path)?;
+                Ok((store.clone(), object_path))
             })
             .await?
         } else {

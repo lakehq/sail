@@ -578,3 +578,77 @@ def test_local_cluster_rewrite_position_delete_files(tmp_path):
             assert [r.id for r in spark.table(name).orderBy("id").collect()] == [3, 5]
         finally:
             spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_escaped_local_path_and_dropped_partition_column_evolution(spark, tmp_path):
+    # 1. Table location containing literal percent-escaped characters (`table%3Aone`) must stage
+    #    and resolve rewritten delete files at the exact same literal object-store path.
+    escaped_name = "pos_del_escaped_location"
+    escaped_dir = tmp_path / "table%3Aone"
+    escaped_uri = f"file://{escaped_dir.as_posix()}"
+    spark.sql(f"""
+        CREATE TABLE {escaped_name} (id BIGINT, v STRING) USING iceberg
+        LOCATION '{escape_sql_string_literal(escaped_uri)}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'merge-on-read',
+            'write.delete.granularity' = 'partition'
+        )
+    """)
+    try:
+        spark.sql(
+            f"INSERT INTO {escaped_name} SELECT /*+ COALESCE(1) */ * FROM VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')"
+        )
+        spark.sql(f"DELETE FROM {escaped_name} WHERE id = 1")
+        spark.sql(f"DELETE FROM {escaped_name} WHERE id = 2")
+        rewritten_cnt, added_cnt, _, _ = _call_rewrite_pos_deletes(
+            spark, escaped_name, "options => map('rewrite-all', 'true')"
+        )
+        assert (rewritten_cnt, added_cnt) == (2, 1)
+        assert [r.id for r in spark.table(escaped_name).orderBy("id").collect()] == [3, 4]
+        # Verify a subsequent rewrite can also read back the newly staged delete file at the escaped path!
+        spark.sql(f"DELETE FROM {escaped_name} WHERE id = 3")
+        rewritten_cnt2, added_cnt2, _, _ = _call_rewrite_pos_deletes(
+            spark, escaped_name, "options => map('rewrite-all', 'true')"
+        )
+        assert (rewritten_cnt2, added_cnt2) == (2, 1)
+        assert [r.id for r in spark.table(escaped_name).orderBy("id").collect()] == [4]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {escaped_name}")
+
+    # 2. Historical partition spec whose source column was subsequently dropped from the table schema
+    #    (`DROP PARTITION FIELD p` followed by `DROP COLUMN p`) must still rewrite using a compatible
+    #    historical manifest schema.
+    dropped_name = "pos_del_dropped_part_col"
+    dropped_path = tmp_path / dropped_name
+    spark.sql(f"""
+        CREATE TABLE {dropped_name} (id BIGINT, p INT, v STRING) USING iceberg
+        PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(dropped_path))}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'merge-on-read',
+            'write.delete.granularity' = 'partition'
+        )
+    """)
+    try:
+        spark.sql(
+            f"INSERT INTO {dropped_name} SELECT /*+ COALESCE(1) */ * FROM VALUES (1, 7, 'a'), (2, 7, 'b'), (3, 7, 'c')"
+        )
+        spark.sql(f"DELETE FROM {dropped_name} WHERE p = 7 AND id = 1")
+        spark.sql(f"DELETE FROM {dropped_name} WHERE p = 7 AND id = 2")
+
+        spark.sql(f"ALTER TABLE {dropped_name} DROP PARTITION FIELD p")
+        spark.sql(f"ALTER TABLE {dropped_name} DROP COLUMN p")
+        spark.sql(f"INSERT INTO {dropped_name} SELECT /*+ COALESCE(1) */ * FROM VALUES (4, 'd')")
+
+        rewritten_cnt, added_cnt, _, _ = _call_rewrite_pos_deletes(
+            spark, dropped_name, "options => map('rewrite-all', 'true')"
+        )
+        assert (rewritten_cnt, added_cnt) == (2, 1)
+        assert [(r.id, r.v) for r in spark.table(dropped_name).orderBy("id").collect()] == [
+            (3, "c"),
+            (4, "d"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dropped_name}")
