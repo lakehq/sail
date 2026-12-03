@@ -245,7 +245,7 @@ pub(crate) fn coerce_batch_to_schema(
     )?)
 }
 
-/// Wraps the input of the writer in [`WriterInputExec`] so `ResolveWriterInputs`
+/// Wraps the input of the writer in [`WriterInputExec`] so `PreserveQueryOrder`
 /// decides how the rows are divided among tasks after join selection and filter
 /// pushdown, and right before `EnsureRequirements`.
 pub(crate) fn plan_writer_input(

@@ -74,12 +74,13 @@ use sail_logical_plan::streaming::limit::StreamLimitNode;
 use sail_logical_plan::streaming::source_adapter::StreamSourceAdapterNode;
 use sail_logical_plan::streaming::source_wrapper::StreamSourceWrapperNode;
 use sail_logical_plan::tail::TailNode;
-use sail_physical_optimizer::{SharedCteQueryPartitions, SharedCteRestrictions};
+use sail_physical_optimizer::SharedCteRestrictions;
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
+use sail_physical_plan::partition_layout::has_layout_or_sort_on_spine;
 use sail_physical_plan::range::RangeExec;
 use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
 use sail_physical_plan::range_sample::RangePartitionSampleExec;
@@ -92,7 +93,7 @@ use sail_physical_plan::schema_pivot::SchemaPivotExec;
 use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};
 use sail_physical_plan::shared_cte::blocking::{ctes_read_without_holding, holds_output};
 use sail_physical_plan::shared_cte::{
-    SharedCteRestriction, ctes_read_again, shared_cte_restrictions,
+    SharedCte, SharedCteRestriction, ctes_read_again, shared_cte_restrictions,
 };
 use sail_physical_plan::show_string::ShowStringExec;
 use sail_physical_plan::spark_partition_id::SparkPartitionIdExec;
@@ -101,7 +102,6 @@ use sail_physical_plan::streaming::filter::StreamFilterExec;
 use sail_physical_plan::streaming::limit::StreamLimitExec;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
 use sail_physical_plan::tail::TailExec;
-use sail_physical_plan::writer_input::has_query_partitions;
 use sail_plan::catalog::CatalogCommandNode;
 use sail_plan::procedure::LakeProcedureNode;
 use sail_plan::shared_cte::SharedCteBody;
@@ -131,15 +131,8 @@ impl QueryPlanner for ExtensionQueryPlanner {
         let mut shared_ctes = SharedCtePlanner::default();
         let mut bodies = vec![];
         for body in shared_cte_bodies(logical_plan)? {
-            let (plan, query_partitions) = self
-                .plan_shared_cte(body.plan(), session, &shared_ctes)
-                .await?;
-            shared_ctes.add(
-                &body,
-                body.name().to_string(),
-                Arc::clone(&plan),
-                query_partitions,
-            )?;
+            let plan = self.plan(body.plan(), session, &shared_ctes).await?;
+            shared_ctes.add(&body, body.name().to_string(), Arc::clone(&plan))?;
             bodies.push((body, plan));
         }
         let plan = self.plan(logical_plan, session, &shared_ctes).await?;
@@ -202,30 +195,38 @@ fn decline_shared_ctes(
     declined
 }
 
-impl ExtensionQueryPlanner {
-    async fn plan_shared_cte(
-        &self,
-        logical_plan: &LogicalPlan,
-        session: &dyn Session,
-        shared_ctes: &SharedCtePlanner,
-    ) -> datafusion::common::Result<(Arc<dyn ExecutionPlan>, bool)> {
-        let Some(state) = session.as_any().downcast_ref::<SessionState>() else {
-            let plan = self.plan(logical_plan, session, shared_ctes).await?;
-            let query_partitions = has_query_partitions(&plan);
-            return Ok((plan, query_partitions));
-        };
-        let probe = SharedCteQueryPartitions::new();
-        let mut state = state.clone();
-        state
-            .config_mut()
-            .options_mut()
-            .extensions
-            .insert(probe.clone());
-        let plan = self.plan(logical_plan, &state, shared_ctes).await?;
-        let query_partitions = probe.get().unwrap_or_else(|| has_query_partitions(&plan));
-        Ok((plan, query_partitions))
+fn preserves_cte_contract(cte: &SharedCte, restricted: &Arc<dyn ExecutionPlan>) -> bool {
+    let same_partitioning =
+        restricted.output_partitioning().to_string() == cte.partitioning().to_string();
+    if (cte.has_query_partitions() || cte.has_layout_or_sort()) && !same_partitioning {
+        return false;
     }
+    if cte.has_layout_or_sort()
+        && !cte.has_query_partitions()
+        && !has_layout_or_sort_on_spine(restricted)
+    {
+        return false;
+    }
+    if let Some(cte_eq) = cte.equivalence_properties()
+        && !cte_eq.oeq_class().is_empty()
+    {
+        if !same_partitioning {
+            return false;
+        }
+        let rest_eq = restricted.equivalence_properties();
+        for ord in cte_eq.oeq_class().iter() {
+            if !rest_eq
+                .ordering_satisfy(ord.iter().cloned())
+                .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
 
+impl ExtensionQueryPlanner {
     /// Plans again each shared CTE whose references all read only the rows of the keys
     /// of filtered join inputs (see [`SharedCteRestriction`]), so that it computes only
     /// the rows of the keys of all its references. The plan of a CTE remains as it is
@@ -250,6 +251,9 @@ impl ExtensionQueryPlanner {
             if let Some(restricted) = self
                 .plan_restricted(body, references, session, shared_ctes)
                 .await?
+                && shared_ctes
+                    .cte(id)
+                    .is_none_or(|cte| preserves_cte_contract(cte, &restricted))
             {
                 shared_ctes.replace(id, Arc::clone(&restricted));
                 *plan = restricted;

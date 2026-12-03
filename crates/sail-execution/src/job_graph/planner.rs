@@ -11,7 +11,6 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -52,7 +51,10 @@ use sail_physical_plan::range_split::{
 use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::scalar_subquery::reads_scalar_subquery;
-use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec};
+use sail_physical_plan::shared_cte::{
+    SharedCte, SharedCteExec, SharedCteScanExec, project_shared_cte_input,
+    sanitize_stage_safe_equivalence_properties,
+};
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_graph::{
@@ -434,8 +436,25 @@ fn ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(
         }
 
         if join.null_aware {
-            // NULL and empty-input decisions require the entire probe side, and workers
-            // cannot share DataFusion's probe flags or build-side match bitmap.
+            if join.join_type == JoinType::RightAnti {
+                // `NotIn::ProbeRows` (`RightAnti` + `CollectLeft`) broadcasts the 1-partition
+                // subquery (`left`) to every worker and decides `NOT IN` per probe row with no
+                // state shared across probe partitions. Ensure `left` has 1 partition and keep
+                // `right`'s probe parallelism and per-partition ordering intact.
+                if join.left.output_partitioning().partition_count() > 1 {
+                    let children = vec![
+                        Arc::new(CoalescePartitionsExec::new(Arc::clone(&join.left)))
+                            as Arc<dyn ExecutionPlan>,
+                        Arc::clone(&join.right),
+                    ];
+                    return Ok(Transformed::yes(replace_children_if_necessary(
+                        plan, children,
+                    )?));
+                }
+                return Ok(Transformed::no(plan));
+            }
+            // Build-driven `LeftAnti` / `LeftMark` `null_aware` joins share probe flags and
+            // the build-side match bitmap across probe partitions; run in a single task.
             let children = join
                 .children()
                 .into_iter()
@@ -1231,39 +1250,49 @@ fn create_shared_cte_input(
         (_, ShuffleBackendKind::Celeborn { .. }) => InputMode::Shuffle,
         _ => InputMode::Rescale { partitions },
     };
-    let mut properties = stage_properties_with_unknown_partitioning(graph, *stage, partitions);
+    let mut properties = if preserved && (!matches!(mode, InputMode::Shuffle) || partitions <= 1) {
+        let stage_plan = &graph.stages[*stage].plan;
+        Arc::new(PlanProperties::new(
+            sanitize_stage_safe_equivalence_properties(stage_plan.equivalence_properties().clone()),
+            Partitioning::UnknownPartitioning(partitions),
+            stage_plan.pipeline_behavior(),
+            stage_plan.boundedness(),
+        ))
+    } else {
+        stage_properties_with_unknown_partitioning(graph, *stage, partitions)
+    };
     if preserved && let Some(expected) = expected {
         properties = Arc::new(properties.as_ref().clone().with_partitioning(expected));
     }
     let input = stage_input_exec(*stage, mode, properties);
-    let input = match projection {
-        Some(projection) => {
-            let schema = input.schema();
-            let expressions = projection
-                .iter()
-                .map(|&index| {
-                    let name = schema.field(index).name();
-                    ProjectionExpr::new(Arc::new(Column::new(name, index)), name.clone())
-                })
-                .collect::<Vec<_>>();
-            Arc::new(ProjectionExec::try_new(expressions, input)?) as Arc<dyn ExecutionPlan>
-        }
-        None => input,
+    let input = project_shared_cte_input(input, projection.as_deref(), &reference.schema())?;
+    let mut subtree = if preserved {
+        PlannedSubtree::without_pending_scalar_subquery_expr(input)
+    } else {
+        let partitioning = match partitioning {
+            Partitioning::UnknownPartitioning(partitions) => {
+                Partitioning::RoundRobinBatch(*partitions)
+            }
+            partitioning => partitioning.clone(),
+        };
+        plan_job_graph_stages(
+            Arc::new(RepartitionExec::try_new(input, partitioning)?),
+            usage,
+            graph,
+            DriverStageHandling::CreateStage,
+            scalar_context,
+        )?
     };
-    if preserved {
-        return Ok(PlannedSubtree::without_pending_scalar_subquery_expr(input));
+    if let Some(ord) = reference.properties().output_ordering()
+        && !subtree
+            .plan
+            .equivalence_properties()
+            .ordering_satisfy(ord.iter().cloned())?
+    {
+        subtree.plan =
+            Arc::new(SortExec::new(ord.clone(), subtree.plan).with_preserve_partitioning(true));
     }
-    let partitioning = match partitioning {
-        Partitioning::UnknownPartitioning(partitions) => Partitioning::RoundRobinBatch(*partitions),
-        partitioning => partitioning.clone(),
-    };
-    plan_job_graph_stages(
-        Arc::new(RepartitionExec::try_new(input, partitioning)?),
-        usage,
-        graph,
-        DriverStageHandling::CreateStage,
-        scalar_context,
-    )
+    Ok(subtree)
 }
 
 fn build_barrier_job_graph(
@@ -4353,5 +4382,99 @@ mod tests {
         );
         let others = &stages[..stages.len() - 1];
         assert_eq!(others.iter().flatten().collect::<Vec<_>>(), [&(true, true)]);
+    }
+
+    #[test]
+    fn test_null_aware_right_anti_preserves_probe_parallelism_while_left_anti_coalesces() {
+        let probe_4 = Arc::new(
+            RepartitionExec::try_new(empty_plan(), Partitioning::RoundRobinBatch(4)).unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let build_2 = Arc::new(
+            RepartitionExec::try_new(empty_plan(), Partitioning::RoundRobinBatch(2)).unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let key = col("id", &schema()).unwrap();
+
+        let right_anti = Arc::new(
+            HashJoinExec::try_new(
+                Arc::clone(&build_2),
+                Arc::clone(&probe_4),
+                vec![(Arc::clone(&key), Arc::clone(&key))],
+                None,
+                &JoinType::RightAnti,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                true,
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let graph_right = JobGraph::try_new(right_anti, flight_shuffle_options()).unwrap();
+        let last_right = graph_right.stages.last().unwrap();
+        assert_eq!(last_right.plan.output_partitioning().partition_count(), 4);
+
+        let left_anti = Arc::new(
+            HashJoinExec::try_new(
+                build_2,
+                probe_4,
+                vec![(Arc::clone(&key), key)],
+                None,
+                &JoinType::LeftAnti,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                true,
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let graph_left = JobGraph::try_new(left_anti, flight_shuffle_options()).unwrap();
+        let last_left = graph_left.stages.last().unwrap();
+        assert_eq!(last_left.plan.output_partitioning().partition_count(), 1);
+    }
+
+    #[test]
+    fn test_shared_cte_stage_input_propagates_equivalence_properties() {
+        use datafusion::common::Statistics;
+        use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec};
+
+        let base = Arc::new(
+            RepartitionExec::try_new(empty_plan(), Partitioning::RoundRobinBatch(2)).unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let ord = LexOrdering::new([PhysicalSortExpr::new_default(col("id", &schema()).unwrap())])
+            .unwrap();
+        let sorted_cte_body: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord.clone(), base).with_preserve_partitioning(true));
+        let cte = Arc::new(
+            SharedCte::new(
+                0,
+                "c".to_string(),
+                sorted_cte_body.output_partitioning().clone(),
+            )
+            .with_plan(Arc::clone(&sorted_cte_body)),
+        );
+        let stats = Statistics::new_unknown(&schema());
+        let scan0: Arc<dyn ExecutionPlan> = Arc::new(
+            SharedCteScanExec::new(Arc::clone(&cte), schema(), &stats, None).with_reference(0),
+        );
+        let scan1: Arc<dyn ExecutionPlan> = Arc::new(
+            SharedCteScanExec::new(Arc::clone(&cte), schema(), &stats, None).with_reference(1),
+        );
+        let union = UnionExec::try_new(vec![scan0, scan1]).unwrap();
+        let merge: Arc<dyn ExecutionPlan> =
+            Arc::new(SortPreservingMergeExec::new(ord.clone(), union));
+        let root: Arc<dyn ExecutionPlan> =
+            Arc::new(SharedCteExec::new(merge, vec![(cte, sorted_cte_body)]));
+
+        let graph = JobGraph::try_new(root, flight_shuffle_options()).unwrap();
+        let consumer_stage = graph.stages.last().unwrap();
+        assert_eq!(consumer_stage.plan.output_ordering(), Some(&ord));
+        let text = displayable(consumer_stage.plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            !text.contains("SortExec"),
+            "Flight CTE stage preserves per-partition ordering without extra SortExec:\n{text}"
+        );
     }
 }
