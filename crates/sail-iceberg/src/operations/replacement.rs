@@ -2536,6 +2536,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::expect_used)]
     async fn metadata_location_cas_replacement_creates_replaces_and_cleans_up_on_conflict()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Mutex;

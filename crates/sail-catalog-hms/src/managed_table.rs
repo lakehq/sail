@@ -93,17 +93,31 @@ pub(crate) async fn alter_table_with_lock(
     }
 }
 
+pub(crate) struct HmsTableReplacement<'a> {
+    pub database: &'a sail_catalog::provider::Namespace,
+    pub db_name: &'a str,
+    pub table_name: &'a str,
+    pub expected_metadata_location: &'a str,
+    pub new_metadata_location: &'a str,
+    pub columns: Vec<CreateTableColumnOptions>,
+    pub location: &'a str,
+    pub properties: Vec<(String, String)>,
+}
+
 pub(crate) async fn replace_table_with_lock(
     provider: &HmsCatalogProvider,
-    database: &sail_catalog::provider::Namespace,
-    db_name: &str,
-    table_name: &str,
-    expected_metadata_location: &str,
-    new_metadata_location: &str,
-    columns: Vec<CreateTableColumnOptions>,
-    location: &str,
-    properties: Vec<(String, String)>,
+    replacement: HmsTableReplacement<'_>,
 ) -> CatalogResult<()> {
+    let HmsTableReplacement {
+        database,
+        db_name,
+        table_name,
+        expected_metadata_location,
+        new_metadata_location,
+        columns,
+        location,
+        properties,
+    } = replacement;
     let (_, client) = provider.current_client().await?;
     let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
     let mut alter_attempted = false;

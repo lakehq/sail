@@ -504,7 +504,8 @@ mod tests {
     }
 
     #[test]
-    fn build_iceberg_table_input_sets_iceberg_markers_and_comment() {
+    fn build_iceberg_table_input_sets_iceberg_markers_and_comment()
+    -> Result<(), Box<dyn std::error::Error>> {
         let input = build_iceberg_table_input(
             "orders",
             vec![CreateTableColumnOptions {
@@ -529,12 +530,11 @@ mod tests {
                     "s3://warehouse/db/orders/metadata/00000-old.metadata.json".into(),
                 ),
             ],
-        )
-        .expect("build_iceberg_table_input");
+        )?;
         assert_eq!(input.name(), "orders");
         assert_eq!(input.description(), Some("orders table"));
         assert_eq!(input.table_type(), Some("EXTERNAL_TABLE"));
-        let params = input.parameters().expect("parameters");
+        let params = input.parameters().ok_or("missing parameters")?;
         assert_eq!(
             params.get(ICEBERG_TABLE_TYPE_KEY).map(String::as_str),
             Some(ICEBERG_TABLE_TYPE_VALUE)
@@ -552,5 +552,6 @@ mod tests {
             params.get("previous_metadata_location").map(String::as_str),
             Some("s3://warehouse/db/orders/metadata/00000-old.metadata.json")
         );
+        Ok(())
     }
 }

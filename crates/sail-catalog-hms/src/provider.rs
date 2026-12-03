@@ -1407,14 +1407,16 @@ impl CatalogProvider for HmsCatalogProvider {
             })?;
             managed_table::replace_table_with_lock(
                 self,
-                &database,
-                &db_name,
-                table,
-                &expected,
-                &new_metadata_location,
-                columns,
-                &replacement.location,
-                replacement.properties,
+                managed_table::HmsTableReplacement {
+                    database: &database,
+                    db_name: &db_name,
+                    table_name: table,
+                    expected_metadata_location: &expected,
+                    new_metadata_location: &new_metadata_location,
+                    columns,
+                    location: &replacement.location,
+                    properties: replacement.properties,
+                },
             )
             .await
         } else {

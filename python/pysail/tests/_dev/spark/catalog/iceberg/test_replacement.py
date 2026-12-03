@@ -986,9 +986,7 @@ def test_rest_empty_create_or_replace_table_without_as_select(spark, iceberg_res
     assert replaced_again["format-version"] == 3
     assert _current_schema_field_names(replaced_again) == ["z"]
     current_schema = next(
-        schema
-        for schema in replaced_again["schemas"]
-        if schema["schema-id"] == replaced_again["current-schema-id"]
+        schema for schema in replaced_again["schemas"] if schema["schema-id"] == replaced_again["current-schema-id"]
     )
     assert current_schema["fields"][0]["initial-default"] == 7
     assert current_schema["fields"][0]["write-default"] == 7
