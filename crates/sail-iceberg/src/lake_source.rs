@@ -1075,6 +1075,12 @@ pub(crate) async fn plan_iceberg_write(
             commit_target: crate::wap::SnapshotCommitTarget::default(),
             wap_id: None,
         }
+    } else if defer_commit {
+        // Deferred maintenance writers (e.g. rewrite_data_files) commit through their procedure.
+        crate::wap::ResolvedWriteTarget {
+            commit_target: crate::wap::SnapshotCommitTarget::default(),
+            wap_id: None,
+        }
     } else {
         crate::wap::resolve_write_target(
             ctx,

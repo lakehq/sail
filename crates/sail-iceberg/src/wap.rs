@@ -85,14 +85,14 @@ impl SessionWapConfig {
             return Ok(Self::default());
         };
         let values = service.get_options(&[SPARK_WAP_BRANCH, SPARK_WAP_ID])?;
-        let normalize = |opt: Option<String>| {
-            opt.map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        };
-        Ok(Self {
-            wap_branch: normalize(values.first().cloned().flatten()),
-            wap_id: normalize(values.get(1).cloned().flatten()),
-        })
+        let wap_branch = values
+            .first()
+            .cloned()
+            .flatten()
+            .filter(|value| !value.is_empty());
+        // Preserve `spark.wap.id` verbatim: Spark stages any non-null WAP ID without trimming.
+        let wap_id = values.get(1).cloned().flatten();
+        Ok(Self { wap_branch, wap_id })
     }
 
     pub(crate) fn validate_not_both_set(&self) -> Result<()> {

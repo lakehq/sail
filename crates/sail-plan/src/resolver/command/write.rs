@@ -991,6 +991,14 @@ impl PlanResolver<'_> {
                             "failed to resolve data source `{format}` for table `{table:?}`: {e}",
                         ))
                     })?;
+                    let mut source_options = vec![OptionLayer::TablePropertyList {
+                        items: properties.to_vec(),
+                    }];
+                    if !write_options.is_empty() {
+                        source_options.push(OptionLayer::OptionList {
+                            items: write_options.clone(),
+                        });
+                    }
                     let info = SourceInfo {
                         paths: location.iter().cloned().collect(),
                         lakehouse_table: write_precondition_lakehouse_table.clone(),
@@ -999,9 +1007,7 @@ impl PlanResolver<'_> {
                         partition_by: vec![],
                         bucket_by: None,
                         sort_order: vec![],
-                        options: vec![OptionLayer::TablePropertyList {
-                            items: properties.to_vec(),
-                        }],
+                        options: source_options,
                         read_case_sensitive: self.config.case_sensitive,
                         snapshot_pins: state.existing_lake_snapshot_pins(),
                     };
