@@ -19,6 +19,7 @@ use aws_smithy_runtime_api::client::runtime_components::{
 };
 use aws_smithy_types::config_bag::ConfigBag;
 use datafusion_common::plan_datafusion_err;
+use futures::TryFutureExt;
 use log::debug;
 use object_store::aws::{
     AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential, resolve_bucket_region,
@@ -166,7 +167,10 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
 async fn resolve_bucket_region_with_retry(bucket: &str) -> object_store::Result<String> {
     let options = ClientOptions::default();
     BUCKET_REGION_RETRY_STRATEGY
-        .run(|| resolve_bucket_region(bucket, &options))
+        .run(|| {
+            resolve_bucket_region(bucket, &options)
+                .inspect_err(|e| debug!("S3 bucket region discovery failed: {e:?}"))
+        })
         .await
 }
 
