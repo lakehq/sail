@@ -188,11 +188,17 @@ impl LocalStreamManager {
             entry.remove();
             return;
         }
-        let cause = TaskStreamError::bound_cause(&cause);
+        let cause = TaskStreamError::bound_cause(cause);
+        let mut error = None;
         retain_task_streams(&mut self.streams, key, channels, |_, value| {
             if let LocalStreamState::Pending { waiters, .. } = value {
                 for waiter in waiters.drain(..) {
-                    let _ = waiter.send(Err(TaskStreamError::from(cause.clone())));
+                    if !waiter.is_closed() {
+                        let err = error
+                            .get_or_insert_with(|| TaskStreamError::from(cause.clone()))
+                            .clone();
+                        let _ = waiter.send(Err(err));
+                    }
                 }
                 false
             } else {
@@ -442,8 +448,14 @@ impl LocalStreamManager {
             }
             let message = "local stream is not created within the expected time".to_string();
             let cause = CommonErrorCause::Execution(message);
+            let mut error = None;
             for waiter in waiters.drain(..) {
-                let _ = waiter.send(Err(TaskStreamError::from(cause.clone())));
+                if !waiter.is_closed() {
+                    let err = error
+                        .get_or_insert_with(|| TaskStreamError::from(cause.clone()))
+                        .clone();
+                    let _ = waiter.send(Err(err));
+                }
             }
             *value = LocalStreamState::Failed { cause };
         }
@@ -1537,6 +1549,82 @@ mod tests {
             return Err("late reader must fail with untouched small cause".into());
         };
         assert_eq!(serde_json::to_string(&actual_small)?, expected_small_json);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fail_task_if_pending_shares_single_error_arc_across_live_waiters_and_skips_closed()
+    -> TestResult {
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
+        let mut manager = manager()?;
+
+        let key = task_key(10);
+        manager.register_task(key.clone(), 4);
+        let mut live_ch0_a = manager.fetch_stream(&mut ctx, &key.task_stream_key(0))?;
+        let mut live_ch0_b = manager.fetch_stream(&mut ctx, &key.task_stream_key(0))?;
+        let mut live_ch1 = manager.fetch_stream(&mut ctx, &key.task_stream_key(1))?;
+        let closed_ch1 = manager.fetch_stream(&mut ctx, &key.task_stream_key(1))?;
+        let closed_ch2 = manager.fetch_stream(&mut ctx, &key.task_stream_key(2))?;
+        drop(closed_ch1);
+        drop(closed_ch2);
+
+        let huge =
+            CommonErrorCause::Execution(format!("HEAD_ARC:{}:TAIL_ARC", "\0".repeat(256 * 1024)));
+        manager.fail_task_if_pending(&key, huge);
+
+        let Some(Err(TaskStreamError::External(err_a))) = live_ch0_a.next().await else {
+            return Err("live_ch0_a must wake with external error".into());
+        };
+        let Some(Err(TaskStreamError::External(err_b))) = live_ch0_b.next().await else {
+            return Err("live_ch0_b must wake with external error".into());
+        };
+        let Some(Err(TaskStreamError::External(err_c))) = live_ch1.next().await else {
+            return Err("live_ch1 must wake with external error".into());
+        };
+        assert!(Arc::ptr_eq(&err_a, &err_b));
+        assert!(Arc::ptr_eq(&err_b, &err_c));
+
+        let Err(ExecutionError::RemoteError(RemoteError { cause: late_cause })) =
+            manager.fetch_stream(&mut ctx, &key.task_stream_key(3))
+        else {
+            return Err("late fetch on channel 3 must return bounded RemoteError".into());
+        };
+        assert!(serde_json::to_string(&late_cause)?.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+        assert!(matches!(
+            late_cause,
+            CommonErrorCause::Execution(message)
+                if message.starts_with("HEAD_ARC:")
+                    && message.contains("\n[truncated]\n")
+                    && message.ends_with(":TAIL_ARC")
+        ));
+
+        // Task with only closed waiters still retains the bounded cause for late fetches.
+        let closed_only_key = task_key(11);
+        manager.register_task(closed_only_key.clone(), 2);
+        let closed_only = manager.fetch_stream(&mut ctx, &closed_only_key.task_stream_key(0))?;
+        drop(closed_only);
+        manager.fail_task_if_pending(
+            &closed_only_key,
+            CommonErrorCause::Execution(format!(
+                "HEAD_CLOSED:{}:TAIL_CLOSED",
+                "z".repeat(256 * 1024)
+            )),
+        );
+        let Err(ExecutionError::RemoteError(RemoteError {
+            cause: closed_only_cause,
+        })) = manager.fetch_stream(&mut ctx, &closed_only_key.task_stream_key(1))
+        else {
+            return Err("late fetch after closed-only waiters must return bounded cause".into());
+        };
+        assert!(serde_json::to_string(&closed_only_cause)?.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+        assert!(matches!(
+            closed_only_cause,
+            CommonErrorCause::Execution(message)
+                if message.starts_with("HEAD_CLOSED:")
+                    && message.contains("\n[truncated]\n")
+                    && message.ends_with(":TAIL_CLOSED")
+        ));
         Ok(())
     }
 }

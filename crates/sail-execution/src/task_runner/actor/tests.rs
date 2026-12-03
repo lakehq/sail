@@ -316,6 +316,15 @@ fn worker_components(
     name: &str,
     context: Arc<TaskContext>,
 ) -> Result<TaskRunnerComponents, TestError> {
+    worker_components_with_driver_port(system, name, context, 1)
+}
+
+fn worker_components_with_driver_port(
+    system: &mut ActorSystem,
+    name: &str,
+    context: Arc<TaskContext>,
+    port: u16,
+) -> Result<TaskRunnerComponents, TestError> {
     let (config, runtime) = test_config_and_runtime()?;
     let worker_options = WorkerOptions::new(&config, runtime, SessionContext::new());
     let local_streams = LocalStreamManager::new((&worker_options).into());
@@ -324,7 +333,7 @@ fn worker_components(
         ClientOptions {
             enable_tls: false,
             host: "127.0.0.1".to_string(),
-            port: 1,
+            port,
             flight_connection_count: std::num::NonZeroUsize::MIN,
             flight_initial_stream_window_size: None,
             flight_initial_connection_window_size: None,
@@ -512,11 +521,16 @@ struct DirectWorkerHarness {
 
 impl DirectWorkerHarness {
     fn new(name: &str) -> Result<Self, TestError> {
+        Self::with_driver_port(name, 1)
+    }
+
+    fn with_driver_port(name: &str, port: u16) -> Result<Self, TestError> {
         let mut system = ActorSystem::new();
-        let runner = TaskRunnerActor::new(worker_components(
+        let runner = TaskRunnerActor::new(worker_components_with_driver_port(
             &mut system,
             name,
             task_context_with_shuffle(),
+            port,
         )?);
         let handle = task_runner(&mut system, &format!("{name}-handle"))?;
         let ctx = ActorContext::new(&handle);
@@ -1352,4 +1366,164 @@ fn early_preparation_failure_retains_cause_for_unfetched_channels_after_late_sto
         }
         Ok(())
     })
+}
+
+#[tokio::test]
+async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver()
+-> Result<(), TestError> {
+    use std::sync::Mutex;
+
+    use sail_common::config::GRPC_MAX_MESSAGE_LENGTH_DEFAULT;
+    use sail_common::server::ServerBuilder;
+    use tokio::net::TcpListener;
+    use tokio_util::task::AbortOnDropHandle;
+    use tonic::codec::CompressionEncoding;
+    use tonic::{Request, Response, Status};
+
+    use crate::driver::r#gen::driver_service_server::{DriverService, DriverServiceServer};
+    use crate::driver::r#gen::{
+        RegisterWorkerRequest, RegisterWorkerResponse, ReportMetricsRequest, ReportMetricsResponse,
+        ReportTaskStatusRequest, ReportTaskStatusResponse, ReportWorkerHeartbeatRequest,
+        ReportWorkerHeartbeatResponse, ReportWorkerKnownPeersRequest,
+        ReportWorkerKnownPeersResponse,
+    };
+    use crate::rpc::server_options;
+    use crate::stream::error::{MAX_STATUS_CAUSE_JSON_BYTES, MAX_STATUS_MESSAGE_BYTES};
+
+    struct CapturingDriverService {
+        tx: Mutex<Option<oneshot::Sender<ReportTaskStatusRequest>>>,
+    }
+
+    #[tonic::async_trait]
+    impl DriverService for CapturingDriverService {
+        async fn register_worker(
+            &self,
+            _request: Request<RegisterWorkerRequest>,
+        ) -> Result<Response<RegisterWorkerResponse>, Status> {
+            Ok(Response::new(RegisterWorkerResponse {}))
+        }
+
+        async fn report_worker_heartbeat(
+            &self,
+            _request: Request<ReportWorkerHeartbeatRequest>,
+        ) -> Result<Response<ReportWorkerHeartbeatResponse>, Status> {
+            Ok(Response::new(ReportWorkerHeartbeatResponse {}))
+        }
+
+        async fn report_worker_known_peers(
+            &self,
+            _request: Request<ReportWorkerKnownPeersRequest>,
+        ) -> Result<Response<ReportWorkerKnownPeersResponse>, Status> {
+            Ok(Response::new(ReportWorkerKnownPeersResponse {}))
+        }
+
+        async fn report_task_status(
+            &self,
+            request: Request<ReportTaskStatusRequest>,
+        ) -> Result<Response<ReportTaskStatusResponse>, Status> {
+            if let Some(tx) = self
+                .tx
+                .lock()
+                .map_err(|_| Status::internal("poisoned"))?
+                .take()
+            {
+                let _ = tx.send(request.into_inner());
+            }
+            Ok(Response::new(ReportTaskStatusResponse {}))
+        }
+
+        async fn report_metrics(
+            &self,
+            _request: Request<ReportMetricsRequest>,
+        ) -> Result<Response<ReportMetricsResponse>, Status> {
+            Ok(Response::new(ReportMetricsResponse {}))
+        }
+    }
+
+    with_timeout(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (tx, rx) = oneshot::channel();
+        let service = DriverServiceServer::new(CapturingDriverService {
+            tx: Mutex::new(Some(tx)),
+        })
+        .max_decoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)
+        .accept_compressed(CompressionEncoding::Gzip)
+        .accept_compressed(CompressionEncoding::Zstd)
+        .send_compressed(CompressionEncoding::Gzip)
+        .send_compressed(CompressionEncoding::Zstd);
+        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+            ServerBuilder::new("test-driver-capture", server_options())
+                .add_service(service, None)
+                .await
+                .serve(listener, std::future::pending())
+                .await
+                .map_err(|e| e.to_string())
+        }));
+
+        let mut direct =
+            DirectWorkerHarness::with_driver_port("report-status-bounds-driver-rpc", port)?;
+        let key = task_key(1, 0);
+        direct.admit(&key, pipelined_definition(empty_plan(), 2))?;
+        let mut ch0 = direct
+            .runner
+            .extensions
+            .local_streams
+            .fetch_stream(&mut direct.ctx, &key.task_stream_key(0))?;
+
+        let raw_message = format!("HEAD_MSG:{}:TAIL_MSG", "\0".repeat(1024 * 1024));
+        let raw_cause = CommonErrorCause::CommitStateUnknown(format!(
+            "HEAD_CAUSE:{}:TAIL_CAUSE",
+            "\0".repeat(1024 * 1024)
+        ));
+        direct.runner.handle_report_task_status(
+            &mut direct.ctx,
+            key.clone(),
+            TaskStatus::Failed,
+            Some(raw_message),
+            Some(raw_cause),
+            vec![],
+        );
+
+        let request = rx.await?;
+        let captured_message = request
+            .message
+            .ok_or("expected captured ReportTaskStatusRequest message")?;
+        assert!(captured_message.len() <= MAX_STATUS_MESSAGE_BYTES);
+        assert!(captured_message.starts_with("HEAD_MSG:"));
+        assert!(captured_message.contains("\n[truncated]\n"));
+        assert!(captured_message.ends_with(":TAIL_MSG"));
+
+        let captured_cause_json = request
+            .cause
+            .ok_or("expected captured ReportTaskStatusRequest cause")?;
+        assert!(captured_cause_json.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+        let captured_cause: CommonErrorCause = serde_json::from_str(&captured_cause_json)?;
+        assert!(!captured_cause.is_retryable());
+        assert!(matches!(
+            captured_cause,
+            CommonErrorCause::CommitStateUnknown(ref text)
+                if text.starts_with("HEAD_CAUSE:")
+                    && text.contains("\n[truncated]\n")
+                    && text.ends_with(":TAIL_CAUSE")
+        ));
+
+        let Some(Err(ch0_err)) = ch0.next().await else {
+            return Err("channel 0 waiter must wake immediately on TaskStatus::Failed".into());
+        };
+        let ch0_cause = CommonErrorCause::from(ch0_err);
+        assert_eq!(serde_json::to_string(&ch0_cause)?, captured_cause_json);
+
+        let Err(ExecutionError::RemoteError(RemoteError { cause: ch1_cause })) = direct
+            .runner
+            .extensions
+            .local_streams
+            .fetch_stream(&mut direct.ctx, &key.task_stream_key(1))
+        else {
+            return Err("late fetch of channel 1 must return bounded RemoteError".into());
+        };
+        assert_eq!(serde_json::to_string(&ch1_cause)?, captured_cause_json);
+        Ok(())
+    })
+    .await
 }

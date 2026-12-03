@@ -20,6 +20,7 @@ use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{
     JobId, TaskAttempt, TaskKey, TaskKeyDisplay, TaskStreamKey, TaskStreamKeySet, WorkerId,
 };
+use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamChannelSink, TaskStreamSink};
 use crate::task::definition::{TaskDefinition, TaskOutputLocator};
@@ -189,33 +190,35 @@ impl TaskRunnerActor {
                 return ActorAction::Continue;
             }
         }
-        if !matches!(status, TaskStatus::Running) {
+        let message = message.map(TaskStreamError::bound_message);
+        let cause = cause.map(TaskStreamError::bound_cause);
+        let is_terminal = !matches!(status, TaskStatus::Running);
+        let fail_cause = if is_terminal {
             self.signals.remove(&key);
             self.deferred_running.remove(&key);
-            if matches!(status, TaskStatus::Failed)
+            (matches!(status, TaskStatus::Failed)
                 && !self.tasks.is_canceled(&key)
-                && self.extensions.local_streams.is_task_pending(&key)
-            {
-                let fail_cause = cause.clone().unwrap_or_else(|| {
+                && self.extensions.local_streams.is_task_pending(&key))
+            .then(|| {
+                cause.clone().unwrap_or_else(|| {
                     CommonErrorCause::Execution(
                         message
                             .clone()
                             .unwrap_or_else(|| format!("{} failed", TaskKeyDisplay(&key))),
                     )
-                });
-                self.extensions
-                    .local_streams
-                    .fail_task_if_pending(&key, fail_cause);
-            } else {
-                self.extensions.local_streams.unregister_task(ctx, &key);
-            }
-        }
+                })
+            })
+        } else {
+            None
+        };
         let mut reports =
             commit_message_reports(commit_messages, TASK_STATUS_REPORT_COMMIT_MESSAGES);
         let last = reports.pop().unwrap_or_default();
+        let mut action = ActorAction::Continue;
         match &mut self.placement {
             TaskRunnerPlacement::Driver { driver } => {
                 let driver = driver.clone();
+                let key = key.clone();
                 ctx.spawn(async move {
                     for commit_messages in reports {
                         if driver
@@ -253,87 +256,93 @@ impl TaskRunnerActor {
                 ..
             } => {
                 let seq = *sequence;
-                let count = match u64::try_from(reports.len())
+                match u64::try_from(reports.len())
                     .ok()
                     .and_then(|n| n.checked_add(1))
+                    .and_then(|count| seq.checked_add(count).map(|next| (count, next)))
                 {
-                    Some(n) => n,
-                    None => {
-                        error!("sequence number overflow");
-                        return ActorAction::Stop;
-                    }
-                };
-                *sequence = match seq.checked_add(count) {
-                    Some(s) => s,
-                    None => {
-                        error!("sequence number overflow");
-                        return ActorAction::Stop;
-                    }
-                };
-                let driver = driver.core.clone();
-                let worker = worker.clone();
-                let retry_strategy = retry_strategy.clone();
-                ctx.spawn(async move {
-                    // Send intermediate commit-message chunks sequentially with
-                    // `Running` status before the final status of the attempt,
-                    // so every message is recorded before the attempt ends.
-                    for (i, commit_messages) in reports.into_iter().enumerate() {
-                        let chunk_seq = seq + i as u64;
-                        let output = retry_strategy
-                            .run(|| {
-                                let driver = driver.clone();
-                                let key = key.clone();
-                                let commit_messages = commit_messages.clone();
-                                async move {
-                                    driver
-                                        .report_task_status(
-                                            key,
-                                            TaskStatus::Running,
-                                            None,
-                                            None,
-                                            commit_messages,
-                                            chunk_seq,
-                                        )
-                                        .await
+                    Some((count, next_seq)) => {
+                        *sequence = next_seq;
+                        let driver = driver.core.clone();
+                        let worker = worker.clone();
+                        let retry_strategy = retry_strategy.clone();
+                        let key = key.clone();
+                        ctx.spawn(async move {
+                            // Send intermediate commit-message chunks sequentially with
+                            // `Running` status before the final status of the attempt,
+                            // so every message is recorded before the attempt ends.
+                            for (i, commit_messages) in reports.into_iter().enumerate() {
+                                let chunk_seq = seq + i as u64;
+                                let output = retry_strategy
+                                    .run(|| {
+                                        let driver = driver.clone();
+                                        let key = key.clone();
+                                        let commit_messages = commit_messages.clone();
+                                        async move {
+                                            driver
+                                                .report_task_status(
+                                                    key,
+                                                    TaskStatus::Running,
+                                                    None,
+                                                    None,
+                                                    commit_messages,
+                                                    chunk_seq,
+                                                )
+                                                .await
+                                        }
+                                    })
+                                    .await;
+                                if let Err(error) = output {
+                                    error!("failed to report task status with retries: {error}");
+                                    let _ = worker.send(WorkerMessage::Shutdown).await;
+                                    return;
                                 }
-                            })
-                            .await;
-                        if let Err(error) = output {
-                            error!("failed to report task status with retries: {error}");
-                            let _ = worker.send(WorkerMessage::Shutdown).await;
-                            return;
-                        }
-                    }
-                    let last_seq = seq + (count - 1);
-                    let output = retry_strategy
-                        .run(|| {
-                            let driver = driver.clone();
-                            let key = key.clone();
-                            let message = message.clone();
-                            let cause = cause.clone();
-                            let commit_messages = last.clone();
-                            async move {
-                                driver
-                                    .report_task_status(
-                                        key,
-                                        status,
-                                        message,
-                                        cause,
-                                        commit_messages,
-                                        last_seq,
-                                    )
-                                    .await
                             }
-                        })
-                        .await;
-                    if let Err(error) = output {
-                        error!("failed to report task status with retries: {error}");
-                        let _ = worker.send(WorkerMessage::Shutdown).await;
+                            let last_seq = seq + (count - 1);
+                            let output = retry_strategy
+                                .run(|| {
+                                    let driver = driver.clone();
+                                    let key = key.clone();
+                                    let message = message.clone();
+                                    let cause = cause.clone();
+                                    let commit_messages = last.clone();
+                                    async move {
+                                        driver
+                                            .report_task_status(
+                                                key,
+                                                status,
+                                                message,
+                                                cause,
+                                                commit_messages,
+                                                last_seq,
+                                            )
+                                            .await
+                                    }
+                                })
+                                .await;
+                            if let Err(error) = output {
+                                error!("failed to report task status with retries: {error}");
+                                let _ = worker.send(WorkerMessage::Shutdown).await;
+                            }
+                        });
                     }
-                });
+                    None => {
+                        error!("sequence number overflow");
+                        action = ActorAction::Stop;
+                    }
+                }
             }
         }
-        ActorAction::Continue
+        if is_terminal {
+            if let Some(fail_cause) = fail_cause {
+                self.extensions
+                    .local_streams
+                    .fail_task_if_pending(&key, fail_cause);
+            } else {
+                self.extensions.local_streams.unregister_task(ctx, &key);
+            }
+        }
+        action
     }
 
     pub(super) fn handle_probe_pending_local_stream(
