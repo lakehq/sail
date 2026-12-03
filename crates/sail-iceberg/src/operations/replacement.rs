@@ -784,7 +784,10 @@ pub(crate) fn rest_table_changes(
             updates: properties,
         });
     }
-    if !create && base.refs.contains_key(MAIN_BRANCH) {
+    if !create
+        && (base.refs.contains_key(MAIN_BRANCH)
+            || base.current_snapshot_id.is_some_and(|id| id >= 0))
+    {
         updates.push(TableUpdate::RemoveSnapshotRef {
             ref_name: MAIN_BRANCH.into(),
         });

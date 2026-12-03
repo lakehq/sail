@@ -32,6 +32,17 @@ use tokio::sync::OnceCell;
 use crate::data_type::{arrow_to_glue_type, glue_type_to_arrow};
 use crate::{hive, iceberg, managed_table};
 
+fn normalize_location_for_comparison(location: &str) -> String {
+    let trimmed = location.trim().trim_end_matches('/');
+    if let Some(path) = trimmed.strip_prefix("file://") {
+        format!("file://{}", path.trim_end_matches('/'))
+    } else if trimmed.starts_with('/') {
+        format!("file://{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Configuration for AWS Glue Data Catalog.
 #[derive(Debug, Clone, Default)]
 pub struct GlueCatalogConfig {
@@ -816,7 +827,8 @@ impl CatalogProvider for GlueCatalogProvider {
                         )
                     })?;
                 if options.location.as_ref().is_some_and(|location| {
-                    location.trim_end_matches('/') != existing_location.trim_end_matches('/')
+                    normalize_location_for_comparison(location)
+                        != normalize_location_for_comparison(&existing_location)
                 }) {
                     return Err(CatalogError::NotSupported(
                         "relocating an Iceberg table during replacement".into(),

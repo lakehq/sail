@@ -900,6 +900,17 @@ impl HmsCatalogProvider {
     }
 }
 
+fn normalize_location_for_comparison(location: &str) -> String {
+    let trimmed = location.trim().trim_end_matches('/');
+    if let Some(path) = trimmed.strip_prefix("file://") {
+        format!("file://{}", path.trim_end_matches('/'))
+    } else if trimmed.starts_with('/') {
+        format!("file://{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn validate_create_table_options(
     options: &CreateTableOptions,
     allow_iceberg_replace: bool,
@@ -1225,7 +1236,8 @@ impl CatalogProvider for HmsCatalogProvider {
                     CatalogError::InvalidArgument("Existing Iceberg table has no location".into())
                 })?;
                 if options.location.as_ref().is_some_and(|location| {
-                    location.trim_end_matches('/') != existing_location.trim_end_matches('/')
+                    normalize_location_for_comparison(location)
+                        != normalize_location_for_comparison(&existing_location)
                 }) {
                     return Err(CatalogError::NotSupported(
                         "relocating an Iceberg table during replacement".into(),
