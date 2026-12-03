@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reading an S3 bucket must discover its region whatever region is configured."""
+"""Reading an S3 bucket must work whatever region is configured."""
 
 from __future__ import annotations
 
@@ -25,15 +25,22 @@ _GENESIS_BLOCK = (0, "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a
 _REGIONS = {
     # The process caches the region that the AWS SDK loads when Sail first reads S3, so this case
     # comes first. If no test has read S3 before and there is no AWS profile, there is no region
-    # and Sail asks the global endpoint. Otherwise Sail first asks the endpoint of the cached region.
+    # and Sail asks the global endpoint before the first request. Otherwise Sail sends the first
+    # request to the cached region.
     "no-region": None,
-    # S3 rejects requests for the bucket in this region, so the read succeeds only if Sail
-    # discovers the region of the bucket.
+    # S3 redirects requests for the bucket in this region, so the read succeeds only if Sail
+    # follows the region that S3 reports.
     "another-region": "us-east-1",
     "same-region": "us-east-2",
-    # The S3 endpoint of this region does not exist, so the read succeeds only if Sail discovers
-    # the region of the bucket from the global endpoint.
+    # S3 rejects requests for the bucket in an opt-in region with a status of 400.
+    "opt-in-region": "af-south-1",
+    # The S3 endpoint of this region does not exist, so the read succeeds only if Sail asks
+    # the global endpoint for the region of the bucket.
     "unresolvable-region": "us-east-9",
+    # S3 reports no such bucket in these partitions, so the read succeeds only if Sail then
+    # uses the bucket of the same name in the commercial partition.
+    "govcloud-region": "us-gov-west-1",
+    "eusc-region": "eusc-de-east-1",
 }
 
 
