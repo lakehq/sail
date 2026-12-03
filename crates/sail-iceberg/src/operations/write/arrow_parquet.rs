@@ -159,8 +159,8 @@ impl<W: AsyncFileWriter> ArrowParquetWriter<W> {
             .saturating_add(self.writer.in_progress_size()) as u64
     }
 
-    pub fn in_progress_size(&self) -> usize {
-        self.writer.in_progress_size()
+    pub fn memory_size(&self) -> usize {
+        self.writer.memory_size()
     }
 
     pub async fn close(mut self) -> Result<(W, ParquetFileMeta), String> {
