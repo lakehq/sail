@@ -2,16 +2,20 @@
 
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, FixedSizeBinaryBuilder, downcast_integer_array,
 };
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{
-    DECIMAL128_MAX_PRECISION, DataType, Decimal256Type, Field, Float64Type, Int8Type, Int16Type,
-    Int32Type, Int64Type, IntervalUnit, TimeUnit,
+    DECIMAL128_MAX_PRECISION, DataType, Decimal256Type, Field, FieldRef, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type, IntervalUnit, Schema, SchemaRef, TimeUnit,
 };
+use datafusion::arrow::ipc::{Field as FbField, Type as FbType, root_as_message};
 use datafusion_common::{Result, internal_err, plan_err};
 
+use crate::data_type::{contains_dictionary, map_dictionaries};
 use crate::schema_evolution::{StructFieldMatching, find_matching_struct_field};
 use crate::uuid::is_uuid_field;
 
@@ -397,5 +401,356 @@ fn is_parquet_byte_array(data_type: &DataType) -> bool {
         DataType::Dictionary(_, values) => is_parquet_byte_array(values),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => true,
         _ => data_type.is_string(),
+    }
+}
+
+/// Rewrites a dictionary type recorded in a Parquet `ARROW:schema` hint so
+/// `parquet`'s Arrow reader only receives dictionary hints for string/binary
+/// columns with `>= 32`-bit keys, unwrapping all other dictionary hints to
+/// their value type.
+pub fn recorded_dictionary(keys: &DataType, values: DataType) -> DataType {
+    match values {
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => {
+            let keys = match keys {
+                DataType::Int8 | DataType::Int16 => DataType::Int32,
+                DataType::UInt8 | DataType::UInt16 => DataType::UInt32,
+                other => other.clone(),
+            };
+            DataType::Dictionary(Box::new(keys), Box::new(values))
+        }
+        other => other,
+    }
+}
+
+/// Returns `true` if a base64-encoded `ARROW:schema` IPC payload contains any
+/// dictionary field requiring sanitization (or cannot be inspected in place,
+/// deferring parse errors to `parquet_to_arrow_schema`).
+///
+/// Walks the FlatBuffer `Field` tree directly over the decoded bytes without
+/// allocating `Schema`, `Field`, `String`, or metadata maps on ordinary files.
+pub fn arrow_schema_ipc_needs_sanitization(encoded: &str) -> bool {
+    let Ok(bytes) = BASE64_STANDARD.decode(encoded) else {
+        return true;
+    };
+    let slice = if bytes.len() > 8 && bytes[..4] == [255u8; 4] {
+        &bytes[8..]
+    } else {
+        bytes.as_slice()
+    };
+    let Ok(message) = root_as_message(slice) else {
+        return true;
+    };
+    let Some(fb_schema) = message.header_as_schema() else {
+        return true;
+    };
+    fb_schema
+        .fields()
+        .is_some_and(|fields| fields.iter().any(fb_field_needs_sanitization))
+}
+
+fn fb_field_needs_sanitization(field: FbField<'_>) -> bool {
+    if let Some(dict) = field.dictionary() {
+        let valid_key = dict
+            .indexType()
+            .is_some_and(|int| matches!(int.bitWidth(), 32 | 64));
+        let valid_value = matches!(
+            field.type_type(),
+            FbType::Utf8
+                | FbType::LargeUtf8
+                | FbType::Utf8View
+                | FbType::Binary
+                | FbType::LargeBinary
+                | FbType::BinaryView
+        );
+        if !valid_key || !valid_value {
+            return true;
+        }
+    }
+    field
+        .children()
+        .is_some_and(|children| children.iter().any(fb_field_needs_sanitization))
+}
+
+/// Returns `Some(sanitized_schema)` if `schema` contains any `Dictionary` type
+/// whose `recorded_dictionary` form differs from `schema`, or `None` with zero
+/// field clones when `schema` has no dictionary columns (or all dictionaries
+/// already satisfy `recorded_dictionary`).
+pub fn sanitize_parquet_arrow_schema(schema: &Schema) -> Option<SchemaRef> {
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| contains_dictionary(f.data_type()))
+    {
+        return None;
+    }
+    let mut changed = false;
+    let fields: Vec<FieldRef> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if !contains_dictionary(field.data_type()) {
+                return Arc::clone(field);
+            }
+            let sanitized = map_dictionaries(field.data_type(), &recorded_dictionary);
+            if &sanitized == field.data_type() {
+                Arc::clone(field)
+            } else {
+                changed = true;
+                Arc::new(field.as_ref().clone().with_data_type(sanitized))
+            }
+        })
+        .collect();
+    changed.then(|| Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use datafusion::arrow::datatypes::{UnionFields, UnionMode};
+    use datafusion::arrow::error::ArrowError;
+    use datafusion::parquet::arrow::encode_arrow_schema;
+
+    use super::*;
+
+    #[test]
+    fn test_recorded_dictionary_all_key_and_value_families() {
+        let byte_array_values = [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+        ];
+        let key_expectations = [
+            (DataType::Int8, DataType::Int32),
+            (DataType::Int16, DataType::Int32),
+            (DataType::Int32, DataType::Int32),
+            (DataType::Int64, DataType::Int64),
+            (DataType::UInt8, DataType::UInt32),
+            (DataType::UInt16, DataType::UInt32),
+            (DataType::UInt32, DataType::UInt32),
+            (DataType::UInt64, DataType::UInt64),
+        ];
+        for (k, expected_k) in &key_expectations {
+            for v in &byte_array_values {
+                let dt = DataType::Dictionary(Box::new(k.clone()), Box::new(v.clone()));
+                assert_eq!(
+                    map_dictionaries(&dt, &recorded_dictionary),
+                    DataType::Dictionary(Box::new(expected_k.clone()), Box::new(v.clone()))
+                );
+            }
+        }
+
+        let non_byte_array_values = [
+            DataType::Null,
+            DataType::Boolean,
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Decimal32(6, 2),
+            DataType::Decimal64(12, 2),
+            DataType::Decimal128(18, 4),
+            DataType::Decimal256(45, 5),
+            DataType::Date32,
+            DataType::Date64,
+            DataType::Time32(TimeUnit::Second),
+            DataType::Time32(TimeUnit::Millisecond),
+            DataType::Time64(TimeUnit::Microsecond),
+            DataType::Time64(TimeUnit::Nanosecond),
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            DataType::Duration(TimeUnit::Microsecond),
+            DataType::Interval(IntervalUnit::YearMonth),
+            DataType::Interval(IntervalUnit::DayTime),
+            DataType::Interval(IntervalUnit::MonthDayNano),
+            DataType::FixedSizeBinary(8),
+        ];
+        for (k, _) in &key_expectations {
+            for v in &non_byte_array_values {
+                let dt = DataType::Dictionary(Box::new(k.clone()), Box::new(v.clone()));
+                assert_eq!(map_dictionaries(&dt, &recorded_dictionary), *v);
+            }
+        }
+
+        let stacked_utf8 = DataType::Dictionary(
+            Box::new(DataType::Int8),
+            Box::new(DataType::Dictionary(
+                Box::new(DataType::Int8),
+                Box::new(DataType::Utf8),
+            )),
+        );
+        assert_eq!(
+            map_dictionaries(&stacked_utf8, &recorded_dictionary),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+        );
+        let stacked_u8_binary = DataType::Dictionary(
+            Box::new(DataType::Int8),
+            Box::new(DataType::Dictionary(
+                Box::new(DataType::UInt8),
+                Box::new(DataType::BinaryView),
+            )),
+        );
+        assert_eq!(
+            map_dictionaries(&stacked_u8_binary, &recorded_dictionary),
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::BinaryView))
+        );
+        let stacked_int = DataType::Dictionary(
+            Box::new(DataType::Int8),
+            Box::new(DataType::Dictionary(
+                Box::new(DataType::UInt16),
+                Box::new(DataType::Int64),
+            )),
+        );
+        assert_eq!(
+            map_dictionaries(&stacked_int, &recorded_dictionary),
+            DataType::Int64
+        );
+    }
+
+    #[test]
+    fn test_sanitize_parquet_arrow_schema_zero_alloc_and_nested() -> Result<(), ArrowError> {
+        let plain_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]);
+        assert!(sanitize_parquet_arrow_schema(&plain_schema).is_none());
+
+        let valid_dict_schema = Schema::new(vec![
+            Field::new(
+                "s",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new(
+                "b",
+                DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::BinaryView)),
+                true,
+            ),
+            Field::new(
+                "nested",
+                DataType::Struct(
+                    vec![Field::new(
+                        "x",
+                        DataType::Dictionary(
+                            Box::new(DataType::Int64),
+                            Box::new(DataType::LargeUtf8),
+                        ),
+                        true,
+                    )]
+                    .into(),
+                ),
+                true,
+            ),
+        ]);
+        assert!(sanitize_parquet_arrow_schema(&valid_dict_schema).is_none());
+
+        let mut schema_meta = HashMap::new();
+        schema_meta.insert("table".to_string(), "t1".to_string());
+        let mut field_meta = HashMap::new();
+        field_meta.insert("PARQUET:field_id".to_string(), "42".to_string());
+
+        let untouched_field = Arc::new(Field::new("keep", DataType::Int64, false));
+        let valid_dict_field = Arc::new(Field::new(
+            "keep_dict",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        ));
+        let narrow_dict =
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8View));
+        let widened_dict =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View));
+        let bool_dict =
+            DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Boolean));
+
+        let union_in = DataType::Union(
+            UnionFields::try_new(
+                vec![0, 3],
+                vec![
+                    Field::new("u_s", narrow_dict.clone(), true),
+                    Field::new("u_b", bool_dict.clone(), true),
+                ],
+            )?,
+            UnionMode::Dense,
+        );
+        let union_out = DataType::Union(
+            UnionFields::try_new(
+                vec![0, 3],
+                vec![
+                    Field::new("u_s", widened_dict.clone(), true),
+                    Field::new("u_b", DataType::Boolean, true),
+                ],
+            )?,
+            UnionMode::Dense,
+        );
+
+        let schema = Schema::new_with_metadata(
+            vec![
+                Arc::clone(&untouched_field),
+                Arc::clone(&valid_dict_field),
+                Arc::new(
+                    Field::new("narrow", narrow_dict.clone(), true)
+                        .with_metadata(field_meta.clone()),
+                ),
+                Arc::new(Field::new(
+                    "ree",
+                    DataType::RunEndEncoded(
+                        Arc::new(Field::new("run_ends", DataType::Int16, false)),
+                        Arc::new(Field::new("values", bool_dict, true)),
+                    ),
+                    true,
+                )),
+                Arc::new(Field::new("union", union_in, false)),
+            ],
+            schema_meta.clone(),
+        );
+
+        let sanitized = sanitize_parquet_arrow_schema(&schema);
+        assert!(sanitized.is_some());
+        if let Some(sanitized) = sanitized {
+            assert_eq!(sanitized.metadata(), &schema_meta);
+            assert!(Arc::ptr_eq(&sanitized.fields()[0], &untouched_field));
+            assert!(Arc::ptr_eq(&sanitized.fields()[1], &valid_dict_field));
+            assert_eq!(sanitized.field(2).data_type(), &widened_dict);
+            assert_eq!(sanitized.field(2).metadata(), &field_meta);
+            assert_eq!(
+                sanitized.field(3).data_type(),
+                &DataType::RunEndEncoded(
+                    Arc::new(Field::new("run_ends", DataType::Int16, false)),
+                    Arc::new(Field::new("values", DataType::Boolean, true)),
+                )
+            );
+            assert_eq!(sanitized.field(4).data_type(), &union_out);
+        }
+
+        // Verify FlatBuffer pre-check agrees with sanitize_parquet_arrow_schema.
+        assert!(!arrow_schema_ipc_needs_sanitization(&encode_arrow_schema(
+            &plain_schema
+        )));
+        assert!(!arrow_schema_ipc_needs_sanitization(&encode_arrow_schema(
+            &valid_dict_schema
+        )));
+        assert!(arrow_schema_ipc_needs_sanitization(&encode_arrow_schema(
+            &schema
+        )));
+        assert!(arrow_schema_ipc_needs_sanitization("not-valid-base64!!!"));
+        assert!(arrow_schema_ipc_needs_sanitization(
+            &BASE64_STANDARD.encode(b"bad-flatbuffer")
+        ));
+        Ok(())
     }
 }

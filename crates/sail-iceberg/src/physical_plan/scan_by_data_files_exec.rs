@@ -37,7 +37,9 @@ use sail_cache::scope::scoped_file_metadata_cache;
 use sail_common_datafusion::input_file::{
     InputFileMetadataSource, projection_references_input_file_metadata,
 };
-use sail_common_datafusion::scan::{load_parquet_scan_metadata, with_parquet_options};
+use sail_common_datafusion::scan::{
+    SanitizingParquetFileReaderFactory, load_parquet_scan_metadata, with_parquet_options,
+};
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
     StructFieldMatching,
@@ -264,15 +266,17 @@ impl ScanByDataFilesState {
             table_reference: None,
         };
         let object_store_url = self.object_store_url()?;
-        let reader = Arc::new(CachedParquetFileReaderFactory::new(
-            store,
-            scoped_file_metadata_cache(
-                self.context
-                    .runtime_env()
-                    .cache_manager
-                    .get_file_metadata_cache(),
-                &object_store_url,
-                &self.context.session_id(),
+        let reader = Arc::new(SanitizingParquetFileReaderFactory(
+            CachedParquetFileReaderFactory::new(
+                store,
+                scoped_file_metadata_cache(
+                    self.context
+                        .runtime_env()
+                        .cache_manager
+                        .get_file_metadata_cache(),
+                    &object_store_url,
+                    &self.context.session_id(),
+                ),
             ),
         ));
         let source = with_parquet_options(
@@ -566,9 +570,8 @@ impl ScanByDataFilesState {
                 .into(),
         )
         .await?;
-        let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(
-            object_store,
-            metadata_cache,
+        let reader_factory = Arc::new(SanitizingParquetFileReaderFactory(
+            CachedParquetFileReaderFactory::new(object_store, metadata_cache),
         ));
         let mut parquet_source =
             with_parquet_options(ParquetSource::new(Arc::clone(file_schema)), parquet_options)

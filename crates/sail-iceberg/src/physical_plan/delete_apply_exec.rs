@@ -31,7 +31,7 @@ use datafusion_common::{DataFusionError, Result};
 use futures::stream::TryStreamExt;
 use object_store::path::Path as ObjectPath;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, RowSelection, RowSelector};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::schema::types::SchemaDescriptor;
 use roaring::RoaringTreemap;
@@ -894,9 +894,12 @@ async fn read_equality_delete_keys(
     metadata_size_hint: Option<usize>,
 ) -> Result<Vec<Vec<ArrayRef>>> {
     let reader = ObjectStoreParquetReader::new(store, path.clone(), size, metadata_size_hint);
-    let builder = ParquetRecordBatchStreamBuilder::new(reader)
-        .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let builder = ParquetRecordBatchStreamBuilder::new_with_options(
+        reader,
+        ArrowReaderOptions::new().with_skip_arrow_metadata(true),
+    )
+    .await
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let projection = EqualityDeleteProjection::try_new(builder.parquet_schema(), key_fields)
         .map_err(|error| {
             DataFusionError::Internal(format!("equality delete file {display_path}: {error}"))
@@ -932,9 +935,12 @@ async fn read_parquet_all(
     metadata_size_hint: Option<usize>,
 ) -> Result<Vec<RecordBatch>> {
     let reader = ObjectStoreParquetReader::new(store, path.clone(), size, metadata_size_hint);
-    let builder = ParquetRecordBatchStreamBuilder::new(reader)
-        .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let builder = ParquetRecordBatchStreamBuilder::new_with_options(
+        reader,
+        ArrowReaderOptions::new().with_skip_arrow_metadata(true),
+    )
+    .await
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let stream = builder
         .build()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;

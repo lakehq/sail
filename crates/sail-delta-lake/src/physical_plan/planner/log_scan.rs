@@ -27,7 +27,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use sail_cache::scope::scoped_file_metadata_cache;
-use sail_common_datafusion::scan::with_parquet_options;
+use sail_common_datafusion::scan::{SanitizingParquetFileReaderFactory, with_parquet_options};
 use sail_common_datafusion::schema::{clear_metadata, mark_partially_present_fields_nullable};
 
 use super::context::PlannerContext;
@@ -511,9 +511,8 @@ pub async fn build_delta_log_datasource_scans_with_options(
             .metadata_size_hint;
         let mut source =
             with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
-                .with_parquet_file_reader_factory(Arc::new(CachedParquetFileReaderFactory::new(
-                    Arc::clone(&store),
-                    metadata_cache,
+                .with_parquet_file_reader_factory(Arc::new(SanitizingParquetFileReaderFactory(
+                    CachedParquetFileReaderFactory::new(Arc::clone(&store), metadata_cache),
                 )));
         if let Some(predicate) = &options.parquet_predicate {
             source = source.with_predicate(Arc::clone(predicate));

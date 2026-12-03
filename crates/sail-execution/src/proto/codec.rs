@@ -784,7 +784,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             ),
                         )
                     } else {
-                        Arc::new(cached_reader)
+                        Arc::new(
+                            sail_common_datafusion::scan::SanitizingParquetFileReaderFactory(
+                                cached_reader,
+                            ),
+                        )
                     };
                 let mut source = with_parquet_options(ParquetSource::new(table_schema), options)
                     .with_parquet_file_reader_factory(reader_factory);

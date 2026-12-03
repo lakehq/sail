@@ -4,20 +4,32 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::config::TableParquetOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
+use datafusion::datasource::physical_plan::parquet::{
+    CachedParquetFileReaderFactory, ParquetFileReaderFactory,
+};
 use datafusion::datasource::physical_plan::{FileGroup, ParquetSource};
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::object_store::path::Path as ObjectPath;
 use datafusion::object_store::{ObjectStore, ObjectStoreExt};
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
+use datafusion::parquet::arrow::{
+    ARROW_SCHEMA_META_KEY, encode_arrow_schema, parquet_to_arrow_schema,
+};
 use datafusion::parquet::errors::{ParquetError, Result as ParquetResult};
-use datafusion::parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataReader};
+use datafusion::parquet::file::metadata::{
+    FileMetaData, ParquetMetaData, ParquetMetaDataBuilder, ParquetMetaDataReader,
+};
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::{DataFusionError, Result};
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryFutureExt, TryStreamExt};
+
+use crate::parquet_schema::{arrow_schema_ipc_needs_sanitization, sanitize_parquet_arrow_schema};
 
 fn parquet_object_store_error(error: object_store::Error) -> ParquetError {
     ParquetError::External(Box::new(error))
@@ -80,10 +92,99 @@ impl AsyncFileReader for ObjectStoreParquetReader {
                 .with_arrow_reader_options(options)
                 .load_and_finish(self, file_size)
                 .await?;
-            Ok(Arc::new(metadata))
+            sanitize_parquet_metadata(Arc::new(metadata))
         }
         .boxed()
     }
+}
+
+/// Reader factory that sanitizes narrow or non-byte-array dictionary hints in
+/// `ARROW:schema` at execution time when a scan left `file.arrow_schema` unset
+/// (such as row-level delete, CoW rewrite, or checkpoint scans).
+#[derive(Debug)]
+pub struct SanitizingParquetFileReaderFactory(pub CachedParquetFileReaderFactory);
+
+impl ParquetFileReaderFactory for SanitizingParquetFileReaderFactory {
+    fn create_reader(
+        &self,
+        partition_index: usize,
+        file: PartitionedFile,
+        metadata_size_hint: Option<usize>,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> Result<Box<dyn AsyncFileReader + Send>> {
+        let already_sanitized = file.arrow_schema.is_some();
+        let inner = self
+            .0
+            .create_reader(partition_index, file, metadata_size_hint, metrics)?;
+        if already_sanitized {
+            return Ok(inner);
+        }
+        Ok(Box::new(SanitizingParquetReader { inner }))
+    }
+}
+
+struct SanitizingParquetReader {
+    inner: Box<dyn AsyncFileReader + Send>,
+}
+
+impl AsyncFileReader for SanitizingParquetReader {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
+        self.inner.get_bytes(range)
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
+        self.inner.get_byte_ranges(ranges)
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
+        Box::pin(async move {
+            let metadata = self.inner.get_metadata(options).await?;
+            sanitize_parquet_metadata(metadata)
+        })
+    }
+}
+
+fn file_meta_needs_arrow_schema_sanitization(file_meta: &FileMetaData) -> bool {
+    file_meta.key_value_metadata().is_some_and(|kv| {
+        kv.iter().any(|entry| {
+            entry.key == ARROW_SCHEMA_META_KEY
+                && entry
+                    .value
+                    .as_deref()
+                    .is_some_and(arrow_schema_ipc_needs_sanitization)
+        })
+    })
+}
+
+fn sanitize_parquet_metadata(
+    metadata: Arc<ParquetMetaData>,
+) -> ParquetResult<Arc<ParquetMetaData>> {
+    let file_meta = metadata.file_metadata();
+    if !file_meta_needs_arrow_schema_sanitization(file_meta) {
+        return Ok(metadata);
+    }
+    let schema = parquet_to_arrow_schema(file_meta.schema_descr(), file_meta.key_value_metadata())?;
+    let Some(sanitized) = sanitize_parquet_arrow_schema(&schema) else {
+        return Ok(metadata);
+    };
+    let encoded = encode_arrow_schema(&sanitized);
+    let mut kv = file_meta.key_value_metadata().cloned().unwrap_or_default();
+    for entry in &mut kv {
+        if entry.key == ARROW_SCHEMA_META_KEY {
+            entry.value = Some(encoded.clone());
+        }
+    }
+    Ok(Arc::new(
+        ParquetMetaDataBuilder::new_from_metadata((*metadata).clone())
+            .set_key_value_metadata(Some(kv))
+            .build(),
+    ))
 }
 
 /// Sets the Parquet options and applies their metadata size hint to the source.
@@ -130,9 +231,24 @@ pub async fn load_parquet_scan_metadata(
         metadata_cache,
         metadata_size_hint,
         concurrency,
-        |_, _| Ok(()),
+        |file, file_meta| {
+            if file.arrow_schema.is_none()
+                && let Some(schema) = sanitize_parquet_file_arrow_schema(file_meta)?
+            {
+                file.arrow_schema = Some(schema);
+            }
+            Ok(())
+        },
     )
     .await
+}
+
+fn sanitize_parquet_file_arrow_schema(file_meta: &FileMetaData) -> Result<Option<SchemaRef>> {
+    if !file_meta_needs_arrow_schema_sanitization(file_meta) {
+        return Ok(None);
+    }
+    let schema = parquet_to_arrow_schema(file_meta.schema_descr(), file_meta.key_value_metadata())?;
+    Ok(sanitize_parquet_arrow_schema(&schema))
 }
 
 /// Validate scan columns while the footer is available for partition planning.
@@ -298,18 +414,22 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn metadata_loads_are_concurrent_and_preserve_groups() -> Result<()> {
+    fn write_raw_id_parquet(values: &[i64]) -> Result<Vec<u8>> {
         let schema = Arc::new(parse_message_type("message test { REQUIRED INT64 id; }")?);
         let mut writer = SerializedFileWriter::new(Vec::new(), schema, Default::default())?;
         let mut row_group = writer.next_row_group()?;
         let mut column = row_group.next_column()?.expect("id column");
         column
             .typed::<Int64Type>()
-            .write_batch(&[1, 2, 3], None, None)?;
+            .write_batch(values, None, None)?;
         column.close()?;
         row_group.close()?;
-        let data = writer.into_inner()?;
+        Ok(writer.into_inner()?)
+    }
+
+    #[tokio::test]
+    async fn metadata_loads_are_concurrent_and_preserve_groups() -> Result<()> {
+        let data = write_raw_id_parquet(&[1, 2, 3])?;
         let metadata_size_hint = data.len();
         let payload = PutPayload::from(data);
 
@@ -401,6 +521,288 @@ mod tests {
             assert_eq!(metadata.row_groups[0].num_rows, 3);
             assert!(cache.get(file.path()).is_some());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn load_parquet_scan_metadata_sanitizes_dictionary_arrow_schema() -> Result<()> {
+        use datafusion::arrow::array::{
+            ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, Float16Array,
+            Int8Array, Int32Array, Int64Array, IntervalYearMonthArray, RecordBatch, StringArray,
+            StructArray, UInt8Array, UInt32Array,
+        };
+        use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, Schema};
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::SessionContext;
+        use datafusion_datasource::TableSchema;
+        use half::f16;
+
+        use crate::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cache =
+            CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+
+        // 1. Plain Parquet file without ARROW:schema -> arrow_schema remains None.
+        let raw_bytes = write_raw_id_parquet(&[1, 2])?;
+        let no_arrow_path = Path::from("no_arrow.parquet");
+        store
+            .put(&no_arrow_path, PutPayload::from(raw_bytes))
+            .await?;
+
+        // 2. String/binary dictionary file with >= 32-bit keys -> arrow_schema remains None.
+        let valid_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "s",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new(
+                "b",
+                DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Binary)),
+                true,
+            ),
+        ]));
+        let valid_batch = RecordBatch::try_new(
+            Arc::clone(&valid_schema),
+            vec![
+                Arc::new(DictionaryArray::try_new(
+                    Int32Array::from(vec![0, 1]),
+                    Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+                )?),
+                Arc::new(DictionaryArray::try_new(
+                    UInt32Array::from(vec![0, 1]),
+                    Arc::new(BinaryArray::from(vec![b"x".as_slice(), b"y".as_slice()])) as ArrayRef,
+                )?),
+            ],
+        )?;
+        let mut valid_buf = Vec::new();
+        {
+            let mut w = ArrowWriter::try_new(&mut valid_buf, Arc::clone(&valid_schema), None)?;
+            w.write(&valid_batch)?;
+            w.close()?;
+        }
+        let valid_path = Path::from("valid_wide_dict.parquet");
+        store.put(&valid_path, PutPayload::from(valid_buf)).await?;
+
+        // 3. Narrow & non-byte-array dictionary file with 300 distinct values (> UInt8 max 256).
+        let dict_i8_utf8 = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        let narrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", dict_i8_utf8.clone(), true),
+            Field::new(
+                "b",
+                DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Binary)),
+                true,
+            ),
+            Field::new(
+                "flag",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Boolean)),
+                true,
+            ),
+            Field::new(
+                "num",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64)),
+                true,
+            ),
+            Field::new(
+                "f16",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Float16)),
+                true,
+            ),
+            Field::new(
+                "dec",
+                DataType::Dictionary(
+                    Box::new(DataType::Int8),
+                    Box::new(DataType::Decimal128(10, 2)),
+                ),
+                true,
+            ),
+            Field::new(
+                "iv",
+                DataType::Dictionary(
+                    Box::new(DataType::Int8),
+                    Box::new(DataType::Interval(IntervalUnit::YearMonth)),
+                ),
+                true,
+            ),
+            Field::new(
+                "nested",
+                DataType::Struct(vec![Field::new("x", dict_i8_utf8, true)].into()),
+                true,
+            ),
+        ]));
+
+        let make_batch = |batch_idx: i64| -> Result<RecordBatch> {
+            let n = 100usize;
+            let base = batch_idx * (n as i64);
+            let ids = Int64Array::from_iter_values(base..base + n as i64);
+            let i8_keys = Int8Array::from_iter_values((0..n).map(|i| i as i8));
+            let u8_keys = UInt8Array::from_iter_values((0..n).map(|i| i as u8));
+            let str_vals: ArrayRef = Arc::new(StringArray::from_iter_values(
+                (0..n).map(|i| format!("val_{}", base + i as i64)),
+            ));
+            let bin_vals: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+                (0..n).map(|i| format!("bin_{}", base + i as i64).into_bytes()),
+            ));
+            let bool_keys = Int8Array::from_iter_values((0..n).map(|i| (i % 2) as i8));
+            let bool_vals: ArrayRef = Arc::new(BooleanArray::from(vec![false, true]));
+            let int_vals: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                (0..n).map(|i| (base + i as i64) * 10),
+            ));
+            let f16_vals: ArrayRef = Arc::new(Float16Array::from_iter_values(
+                (0..n).map(|i| f16::from_f32(i as f32 * 0.5)),
+            ));
+            let dec_vals: ArrayRef = Arc::new(
+                Decimal128Array::from_iter_values((0..n).map(|i| (base + i as i64) as i128 * 100))
+                    .with_precision_and_scale(10, 2)?,
+            );
+            let iv_vals: ArrayRef = Arc::new(IntervalYearMonthArray::from_iter_values(
+                (0..n).map(|i| (base + i as i64) as i32),
+            ));
+            let s_dict: ArrayRef = Arc::new(DictionaryArray::try_new(
+                i8_keys.clone(),
+                Arc::clone(&str_vals),
+            )?);
+            let struct_col: ArrayRef = Arc::new(StructArray::try_new(
+                vec![Field::new(
+                    "x",
+                    DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                    true,
+                )]
+                .into(),
+                vec![Arc::clone(&s_dict)],
+                None,
+            )?);
+            Ok(RecordBatch::try_new(
+                Arc::clone(&narrow_schema),
+                vec![
+                    Arc::new(ids),
+                    s_dict,
+                    Arc::new(DictionaryArray::try_new(u8_keys, bin_vals)?),
+                    Arc::new(DictionaryArray::try_new(bool_keys, bool_vals)?),
+                    Arc::new(DictionaryArray::try_new(i8_keys.clone(), int_vals)?),
+                    Arc::new(DictionaryArray::try_new(i8_keys.clone(), f16_vals)?),
+                    Arc::new(DictionaryArray::try_new(i8_keys.clone(), dec_vals)?),
+                    Arc::new(DictionaryArray::try_new(i8_keys, iv_vals)?),
+                    struct_col,
+                ],
+            )?)
+        };
+
+        let mut narrow_buf = Vec::new();
+        {
+            let mut w = ArrowWriter::try_new(&mut narrow_buf, Arc::clone(&narrow_schema), None)?;
+            w.write(&make_batch(0)?)?;
+            w.write(&make_batch(1)?)?;
+            w.write(&make_batch(2)?)?;
+            w.close()?;
+        }
+        let narrow_path = Path::from("narrow_dicts.parquet");
+        store
+            .put(&narrow_path, PutPayload::from(narrow_buf))
+            .await?;
+
+        let prepopulated_schema = Arc::new(Schema::empty());
+        let mut prepopulated_file = PartitionedFile::from(store.head(&narrow_path).await?);
+        prepopulated_file.arrow_schema = Some(Arc::clone(&prepopulated_schema));
+
+        let groups = vec![FileGroup::new(vec![
+            PartitionedFile::from(store.head(&no_arrow_path).await?),
+            PartitionedFile::from(store.head(&valid_path).await?),
+            PartitionedFile::from(store.head(&narrow_path).await?),
+            prepopulated_file,
+        ])];
+        let loaded = load_parquet_scan_metadata(groups, &store, &cache, None, 4).await?;
+        let files = loaded[0].files();
+        assert!(files[0].arrow_schema.is_none());
+        assert!(files[1].arrow_schema.is_none());
+        let sanitized = files[2].arrow_schema.as_ref().expect("sanitized schema");
+        assert_eq!(
+            sanitized.field(1).data_type(),
+            &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+        );
+        assert_eq!(
+            sanitized.field(2).data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Binary))
+        );
+        assert_eq!(sanitized.field(3).data_type(), &DataType::Boolean);
+        assert_eq!(sanitized.field(4).data_type(), &DataType::Int64);
+        assert_eq!(sanitized.field(5).data_type(), &DataType::Float16);
+        assert_eq!(sanitized.field(6).data_type(), &DataType::Decimal128(10, 2));
+        assert_eq!(
+            sanitized.field(7).data_type(),
+            &DataType::Interval(IntervalUnit::YearMonth)
+        );
+        assert_eq!(
+            sanitized.field(8).data_type(),
+            &DataType::Struct(
+                vec![Field::new(
+                    "x",
+                    DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                    true,
+                )]
+                .into()
+            )
+        );
+        let preserved = files[3].arrow_schema.as_ref().expect("prepopulated schema");
+        assert!(Arc::ptr_eq(preserved, &prepopulated_schema));
+
+        // Execute end-to-end DataSourceExec scan over the 300-row sanitized file.
+        let logical_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("b", DataType::Binary, true),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("num", DataType::Int64, true),
+            Field::new("f16", DataType::Float16, true),
+            Field::new("dec", DataType::Decimal128(10, 2), true),
+            Field::new("iv", DataType::Interval(IntervalUnit::YearMonth), true),
+            Field::new(
+                "nested",
+                DataType::Struct(vec![Field::new("x", DataType::Utf8, true)].into()),
+                true,
+            ),
+        ]));
+        let ctx = SessionContext::new();
+        let url = ObjectStoreUrl::parse("memory://scan_dict_test/")?;
+        ctx.runtime_env()
+            .register_object_store(url.as_ref(), Arc::clone(&store));
+        let source = ParquetSource::new(TableSchema::from(Arc::clone(&logical_schema)))
+            .with_parquet_file_reader_factory(Arc::new(CachedParquetFileReaderFactory::new(
+                Arc::clone(&store),
+                Arc::clone(&cache),
+            )));
+        let scan_cfg = FileScanConfigBuilder::new(url.clone(), Arc::new(source))
+            .with_file_groups(vec![FileGroup::new(vec![files[2].clone()])])
+            .with_expr_adapter(Some(Arc::new(SchemaEvolutionPhysicalExprAdapterFactory {})))
+            .build();
+        let exec = DataSourceExec::from_data_source(scan_cfg);
+        let batches = collect(exec, ctx.task_ctx()).await?;
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 300);
+
+        // Also verify execution-time sanitization via SanitizingParquetFileReaderFactory
+        // when `file.arrow_schema` is None (as in Iceberg delete/rewrite scans).
+        let unprefetched = PartitionedFile::from(store.head(&narrow_path).await?);
+        assert!(unprefetched.arrow_schema.is_none());
+        let lazy_source = ParquetSource::new(TableSchema::from(logical_schema))
+            .with_parquet_file_reader_factory(Arc::new(SanitizingParquetFileReaderFactory(
+                CachedParquetFileReaderFactory::new(Arc::clone(&store), cache),
+            )));
+        let lazy_cfg = FileScanConfigBuilder::new(url, Arc::new(lazy_source))
+            .with_file_groups(vec![FileGroup::new(vec![unprefetched])])
+            .with_expr_adapter(Some(Arc::new(SchemaEvolutionPhysicalExprAdapterFactory {})))
+            .build();
+        let lazy_batches =
+            collect(DataSourceExec::from_data_source(lazy_cfg), ctx.task_ctx()).await?;
+        let lazy_rows: usize = lazy_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(lazy_rows, 300);
         Ok(())
     }
 }
