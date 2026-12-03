@@ -1145,13 +1145,7 @@ fn collect_consumer_refs_in_plan(
 
     let next_filter = if let Some(filter) = plan.downcast_ref::<FilterExec>() {
         Some(filter)
-    } else if plan.children().len() == 1
-        && matches!(
-            plan.cardinality_effect(),
-            datafusion::physical_plan::execution_plan::CardinalityEffect::Equal
-        )
-        && plan.schema() == plan.children()[0].schema()
-    {
+    } else if is_value_preserving_single_child(plan) {
         parent_filter
     } else {
         None
@@ -1160,6 +1154,39 @@ fn collect_consumer_refs_in_plan(
         collect_consumer_refs_in_plan(child, target_cte, next_filter, in_sample, out)?;
     }
     Ok(())
+}
+
+/// Returns `true` only for single-child operators guaranteed to preserve every column's
+/// value and index without filtering or mutating rows (e.g. exchanges, unbounded sorts,
+/// and pure identity projections). Value-changing projections like `a + 1 AS a` return `false`.
+fn is_value_preserving_single_child(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if plan.children().len() != 1 || plan.schema() != plan.children()[0].schema() {
+        return false;
+    }
+    if plan.is::<datafusion::physical_plan::repartition::RepartitionExec>()
+        || plan.is::<datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec>()
+        || plan.is::<crate::repartition::ExplicitRepartitionExec>()
+        || plan.is::<crate::coalesce::CoalesceExec>()
+        || plan.is::<crate::key_distribution::KeyDistributionExec>()
+        || plan.is::<crate::range_repartition::RangeRepartitionExec>()
+    {
+        return true;
+    }
+    if let Some(sort) = plan.downcast_ref::<datafusion::physical_plan::sorts::sort::SortExec>() {
+        return sort.fetch().is_none();
+    }
+    if let Some(spm) = plan.downcast_ref::<datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec>() {
+        return spm.fetch().is_none();
+    }
+    if let Some(proj) = plan.downcast_ref::<datafusion::physical_plan::projection::ProjectionExec>()
+    {
+        return proj.expr().iter().enumerate().all(|(idx, pe)| {
+            pe.expr
+                .downcast_ref::<Column>()
+                .is_some_and(|col| col.index() == idx)
+        });
+    }
+    false
 }
 
 fn remap_scan_expr_to_cte(
