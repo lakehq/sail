@@ -17,13 +17,15 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
-    CreateTableMetadataRequirement, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
-    DropDatabaseOptions, DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode,
-    Namespace, PartitionFileFormat,
+    CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
+    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+    DropViewOptions, LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat,
+    StageTableOptions, TablePublication,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
-    DatabaseStatus, TableColumnStatus, TableKind, TableStatus, identity_partition_fields,
+    DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableColumnStatus, TableKind,
+    TableReplacement, TableStatus, identity_partition_fields,
 };
 use tokio::sync::OnceCell;
 
@@ -724,7 +726,7 @@ impl CatalogProvider for GlueCatalogProvider {
         options: &CreateTableOptions,
     ) -> CatalogResult<CreateTableMetadataRequirement> {
         if options.format.eq_ignore_ascii_case("iceberg") {
-            iceberg::validate_iceberg_create_table_options(options)?;
+            iceberg::validate_iceberg_create_table_options(options, options.is_write_precondition)?;
         } else {
             hive::validate_hive_create_table_options(options)?;
         }
@@ -738,6 +740,346 @@ impl CatalogProvider for GlueCatalogProvider {
             })
         } else {
             Ok(CreateTableMetadataRequirement::None)
+        }
+    }
+
+    async fn stage_table_replacement(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: StageTableOptions,
+    ) -> CatalogResult<TableReplacement> {
+        let StageTableOptions::Definition(options) = options else {
+            return Err(CatalogError::UnsupportedCapability(
+                "file-table migration or shallow clone in the Glue catalog".into(),
+            ));
+        };
+        if !options.format.eq_ignore_ascii_case("iceberg")
+            || !(options.mode.is_replace() || options.mode == CreateTableMode::Create)
+            || options.bucket_by.is_some()
+            || !options.constraints.is_empty()
+        {
+            return Err(CatalogError::NotSupported(
+                "Glue Iceberg replacement options".into(),
+            ));
+        }
+        iceberg::validate_iceberg_create_table_options(&options, true)?;
+        let database_name = Self::database_name(database)?;
+        self.get_database(database).await?;
+        let client = self.get_client().await?;
+
+        let mut catalog_table = vec![self.name.clone()];
+        catalog_table.extend(Vec::<String>::from(database.clone()));
+        catalog_table.push(table.to_string());
+
+        let result = client
+            .get_table()
+            .set_catalog_id(self.catalog_id())
+            .database_name(&database_name)
+            .name(table)
+            .send()
+            .await;
+
+        let (existing, location, properties, metadata_location, execution) = match result {
+            Ok(output) => {
+                let glue_table = output
+                    .table()
+                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?;
+                if glue_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
+                    return Err(CatalogError::AlreadyExists(
+                        CatalogObject::View,
+                        table.to_string(),
+                    ));
+                }
+                if !options.mode.is_replace() {
+                    return Err(CatalogError::AlreadyExists(
+                        CatalogObject::Table,
+                        table.to_string(),
+                    ));
+                }
+                if !iceberg::is_iceberg_parameters(glue_table.parameters()) {
+                    return Err(CatalogError::NotSupported(
+                        "replacement requires the same lakehouse table format".into(),
+                    ));
+                }
+                let existing_location = glue_table
+                    .storage_descriptor()
+                    .and_then(|sd| sd.location())
+                    .map(ToString::to_string)
+                    .ok_or_else(|| {
+                        CatalogError::InvalidArgument(
+                            "Existing Iceberg table has no location".into(),
+                        )
+                    })?;
+                if options.location.as_ref().is_some_and(|location| {
+                    location.trim_end_matches('/') != existing_location.trim_end_matches('/')
+                }) {
+                    return Err(CatalogError::NotSupported(
+                        "relocating an Iceberg table during replacement".into(),
+                    ));
+                }
+                let existing_metadata_location = glue_table
+                    .parameters()
+                    .and_then(|parameters| {
+                        sail_common_datafusion::catalog::managed::metadata_location_value(
+                            parameters
+                                .iter()
+                                .map(|(key, value)| (key.as_str(), value.as_str())),
+                        )
+                        .map(ToString::to_string)
+                    })
+                    .ok_or_else(|| {
+                        CatalogError::InvalidArgument(
+                            "Existing Iceberg table has no metadata location".into(),
+                        )
+                    })?;
+                let status = self.table_to_status(database, glue_table)?;
+                let properties = match &status.kind {
+                    TableKind::Table { properties, .. } => properties.clone(),
+                    _ => vec![],
+                };
+                let execution = resolve_lakehouse_table_status(
+                    self.name.clone(),
+                    catalog_table.clone(),
+                    &status,
+                    LakehouseOperation::Write,
+                    &self.lakehouse_capabilities(),
+                )
+                .execution;
+                (
+                    true,
+                    existing_location,
+                    properties,
+                    Some(existing_metadata_location),
+                    execution,
+                )
+            }
+            Err(sdk_err) => {
+                let service_err = sdk_err.into_service_error();
+                if !service_err.is_entity_not_found_exception() {
+                    return Err(CatalogError::External(format!(
+                        "Failed to get table for replacement: {service_err}"
+                    )));
+                }
+                if options.mode.replace_requires_existing() {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Table,
+                        table.to_string(),
+                    ));
+                }
+                let location = options.location.clone().ok_or_else(|| {
+                    CatalogError::InvalidArgument(
+                        "Location is required for Iceberg tables".to_string(),
+                    )
+                })?;
+                let execution = sail_catalog::lakehouse::plan_lakehouse_create_from_requirement(
+                    self.name.clone(),
+                    catalog_table.clone(),
+                    &options,
+                    CreateTableMetadataRequirement::LakeSource {
+                        mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
+                    },
+                    &self.lakehouse_capabilities(),
+                )
+                .table
+                .execution
+                .for_operation(LakehouseOperation::Write);
+                (false, location, vec![], None, execution)
+            }
+        };
+
+        let mut property_updates = options.properties;
+        if let Some(comment) = options.comment {
+            property_updates.push(("comment".to_string(), comment));
+        }
+
+        Ok(TableReplacement {
+            migration_backup: None,
+            catalog_table,
+            authority: ReplacementAuthority::IcebergMetadataLocationCas {
+                metadata_location,
+                execution,
+            },
+            require_existing: options.mode.replace_requires_existing(),
+            existing,
+            columns: options
+                .columns
+                .into_iter()
+                .map(|mut column| {
+                    if let Some(comment) = column.comment {
+                        column.metadata.entry("comment".into()).or_insert(comment);
+                    }
+                    (
+                        column.name,
+                        column.data_type,
+                        column.nullable,
+                        column.metadata,
+                    )
+                })
+                .collect(),
+            location,
+            format: options.format,
+            partition_by: options.partition_by,
+            sort_by: options.sort_by,
+            properties,
+            property_updates,
+            is_external: options.is_external,
+        })
+    }
+
+    async fn publish_table_replacement(
+        &self,
+        replacement: TableReplacement,
+        publication: TablePublication,
+    ) -> CatalogResult<()> {
+        publication.await?;
+        let ReplacementAuthority::IcebergMetadataLocationCas {
+            metadata_location: expected_metadata_location,
+            ..
+        } = replacement.authority
+        else {
+            return Err(CatalogError::UnsupportedCapability(
+                "Glue replacement requires metadata-location CAS authority".into(),
+            ));
+        };
+        let [_, namespace @ .., table] = replacement.catalog_table.as_slice() else {
+            return Err(CatalogError::InvalidArgument(
+                "invalid replacement identity".into(),
+            ));
+        };
+        let database = Namespace::try_from(namespace)?;
+        let database_name = Self::database_name(&database)?;
+        let client = self.get_client().await?;
+        let columns: Vec<CreateTableColumnOptions> = replacement
+            .columns
+            .into_iter()
+            .map(|(name, data_type, nullable, metadata)| {
+                let comment = metadata.get("comment").cloned();
+                CreateTableColumnOptions {
+                    name,
+                    data_type,
+                    nullable,
+                    comment,
+                    default: None,
+                    generated_always_as: None,
+                    identity: None,
+                    metadata,
+                }
+            })
+            .collect();
+        let comment = replacement
+            .properties
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "comment")
+            .map(|(_, value)| value.clone());
+        let table_input = iceberg::build_iceberg_table_input(
+            table,
+            columns,
+            replacement.location,
+            comment,
+            replacement.properties,
+        )?;
+
+        if replacement.existing {
+            let expected = expected_metadata_location.ok_or_else(|| {
+                CatalogError::InvalidArgument(
+                    "Missing expected metadata location for existing Iceberg replacement".into(),
+                )
+            })?;
+            let result = client
+                .get_table()
+                .set_catalog_id(self.catalog_id())
+                .database_name(&database_name)
+                .name(table)
+                .send()
+                .await;
+            let table_value = match result {
+                Ok(output) => output
+                    .table()
+                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
+                    .clone(),
+                Err(sdk_err) => {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception() {
+                        return Err(CatalogError::Conflict(format!(
+                            "Cannot replace Iceberg table '{database_name}.{table}' because it was dropped"
+                        )));
+                    }
+                    return Err(CatalogError::External(format!(
+                        "Failed to get table for replacement: {service_err}"
+                    )));
+                }
+            };
+            if table_value.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
+                || !iceberg::is_iceberg_parameters(table_value.parameters())
+            {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot replace Iceberg table '{database_name}.{table}' because the catalog entry is no longer an Iceberg table"
+                )));
+            }
+            let current = table_value.parameters().and_then(|parameters| {
+                sail_common_datafusion::catalog::managed::metadata_location_value(
+                    parameters
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                )
+                .map(ToString::to_string)
+            });
+            if current.as_deref() != Some(expected.as_str()) {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot replace Iceberg table '{database_name}.{table}' because base metadata location '{expected}' does not match current Glue metadata location '{}'",
+                    current.unwrap_or_else(|| "<none>".to_string())
+                )));
+            }
+            let mut update_table = client
+                .update_table()
+                .set_catalog_id(self.catalog_id())
+                .database_name(&database_name)
+                .table_input(table_input);
+            if let Some(version_id) = table_value.version_id() {
+                update_table = update_table.version_id(version_id.to_string());
+            }
+            match update_table.send().await {
+                Ok(_) => Ok(()),
+                Err(sdk_err) => {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception()
+                        || service_err.is_concurrent_modification_exception()
+                    {
+                        Err(CatalogError::Conflict(format!(
+                            "Concurrent Glue replacement for table '{database_name}.{table}': {service_err}"
+                        )))
+                    } else {
+                        Err(CatalogError::External(format!(
+                            "Failed to replace Glue table: {service_err}"
+                        )))
+                    }
+                }
+            }
+        } else {
+            let result = client
+                .create_table()
+                .set_catalog_id(self.catalog_id())
+                .database_name(&database_name)
+                .table_input(table_input)
+                .send()
+                .await;
+            match result {
+                Ok(_) => Ok(()),
+                Err(sdk_err) => {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_already_exists_exception() {
+                        Err(CatalogError::Conflict(format!(
+                            "Table '{database_name}.{table}' was concurrently created"
+                        )))
+                    } else {
+                        Err(CatalogError::External(format!(
+                            "Failed to create Glue Iceberg table: {service_err}"
+                        )))
+                    }
+                }
+            }
         }
     }
 

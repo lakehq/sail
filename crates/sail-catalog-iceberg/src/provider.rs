@@ -1916,7 +1916,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             columns: options
                 .columns
                 .into_iter()
-                .map(|column| {
+                .map(|mut column| {
+                    if let Some(comment) = column.comment {
+                        column.metadata.entry("comment".into()).or_insert(comment);
+                    }
                     (
                         column.name,
                         column.data_type,

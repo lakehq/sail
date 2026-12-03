@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use sail_catalog::error::{CatalogError, CatalogResult};
-use sail_catalog::provider::AlterTableOptions;
+use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions};
+use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
 use sail_common_datafusion::catalog::managed::{
     metadata_location_update, metadata_location_value, previous_metadata_location_update,
 };
 use sail_common_hms::hms::{
     CheckLockRequest, DataOperationType, LockComponent, LockLevel, LockRequest, LockState,
-    LockType, Table, ThriftHiveMetastoreCheckLockException, ThriftHiveMetastoreClient,
-    ThriftHiveMetastoreLockException, ThriftHiveMetastoreUnlockException, UnlockRequest,
+    LockType, StorageDescriptor, Table, ThriftHiveMetastoreCheckLockException,
+    ThriftHiveMetastoreClient, ThriftHiveMetastoreLockException,
+    ThriftHiveMetastoreUnlockException, UnlockRequest,
 };
 use sail_thrift::MaybeException;
 
+use crate::convert::{build_columns, is_iceberg_table_parameters, is_view_table};
 use crate::provider::{HmsCatalogProvider, apply_alter_table_options};
 
 const HMS_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -78,6 +82,76 @@ pub(crate) async fn alter_table_with_lock(
         for options in options {
             apply_alter_table_options(&mut hms_table, db_name, table_name, options)?;
         }
+        HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
+    }
+    .await;
+    let unlock_result = release_table_lock(&client, db_name, table_name, lock_id).await;
+    match (result, unlock_result) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+pub(crate) async fn replace_table_with_lock(
+    provider: &HmsCatalogProvider,
+    db_name: &str,
+    table_name: &str,
+    expected_metadata_location: &str,
+    columns: Vec<CreateTableColumnOptions>,
+    location: &str,
+    properties: Vec<(String, String)>,
+) -> CatalogResult<()> {
+    let (_, client) = provider.current_client().await?;
+    let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let result = async {
+        let mut hms_table = match HmsCatalogProvider::get_table_with_client(
+            &client,
+            db_name,
+            table_name,
+            "Failed to fetch HMS table for locked replacement",
+        )
+        .await
+        {
+            Ok(table) => table,
+            Err(CatalogError::NotFound(_, _)) => {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot replace Iceberg table '{db_name}.{table_name}' because it was dropped"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        if is_view_table(&hms_table) || !is_iceberg_table_parameters(hms_table.parameters.as_ref())
+        {
+            return Err(CatalogError::Conflict(format!(
+                "Cannot replace Iceberg table '{db_name}.{table_name}' because the catalog entry is no longer an Iceberg table"
+            )));
+        }
+        let current = hms_table.parameters.as_ref().and_then(|parameters| {
+            metadata_location_value(
+                parameters
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+            .map(ToString::to_string)
+        });
+        if current.as_deref() != Some(expected_metadata_location) {
+            return Err(CatalogError::Conflict(format!(
+                "Cannot replace Iceberg table '{db_name}.{table_name}' because base metadata location '{expected_metadata_location}' does not match current HMS metadata location '{}'",
+                current.unwrap_or_else(|| "<none>".to_string())
+            )));
+        }
+        let (regular_columns, _) = build_columns(columns, &[])?;
+        let sd = hms_table.sd.get_or_insert_with(StorageDescriptor::default);
+        sd.cols = Some(regular_columns);
+        sd.location = Some(location.to_string());
+        let mut parameters: HashMap<String, String> = properties.into_iter().collect();
+        parameters.insert(
+            ICEBERG_TABLE_TYPE_KEY.to_string(),
+            ICEBERG_TABLE_TYPE_VALUE.to_string(),
+        );
+        parameters.insert("EXTERNAL".to_string(), "TRUE".to_string());
+        hms_table.parameters = Some(parameters);
         HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
     }
     .await;

@@ -944,3 +944,48 @@ def test_rest_partitioned_variant_replacement_upgrades_format_at_publication(
     spec = next(spec for spec in metadata["partition-specs"] if spec["spec-id"] == metadata["default-spec-id"])
     assert [field["name"] for field in spec["fields"]] == ["part"]
     assert spark.sql(f"SELECT to_json(v), part FROM {name} WHERE part = 7").collect() == [('{"n":1}', 7)]
+
+
+def test_rest_empty_create_or_replace_table_without_as_select(spark, iceberg_rest_endpoint):
+    table = "empty_replace_table"
+    name = f"{NAMESPACE}.{table}"
+
+    # 1. CREATE OR REPLACE TABLE (cols) on a non-existent table
+    spark.sql(f"CREATE OR REPLACE TABLE {name} (id INT NOT NULL, val STRING) USING iceberg").collect()
+    created = _load_table(iceberg_rest_endpoint, table)["metadata"]
+    assert _current_schema_field_names(created) == ["id", "val"]
+    assert created.get("snapshots", []) == []
+    assert spark.sql(f"SELECT id, val FROM {name}").collect() == []
+
+    # Insert a row so we can verify empty replacement clears current data while keeping history
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'before')").collect()
+    before_replace = _load_table(iceberg_rest_endpoint, table)["metadata"]
+    assert len(before_replace["snapshots"]) == 1
+    assert spark.sql(f"SELECT id, val FROM {name}").collect() == [(1, "before")]
+
+    # 2. CREATE OR REPLACE TABLE (cols) on an existing table with new schema, partitioning, and properties
+    spark.sql(
+        f"CREATE OR REPLACE TABLE {name} (k BIGINT NOT NULL, p STRING) USING iceberg "
+        f"PARTITIONED BY (p) TBLPROPERTIES ('custom.empty' = 'yes')"
+    ).collect()
+    replaced = _load_table(iceberg_rest_endpoint, table)["metadata"]
+    assert replaced["table-uuid"] == created["table-uuid"]
+    assert _current_schema_field_names(replaced) == ["k", "p"]
+    assert replaced["properties"].get("custom.empty") == "yes"
+    assert len(replaced["snapshots"]) == 1
+    assert spark.sql(f"SELECT k, p FROM {name}").collect() == []
+
+    # New inserts work on the replaced empty table
+    spark.sql(f"INSERT INTO {name} VALUES (42, 'after')").collect()
+    assert spark.sql(f"SELECT k, p FROM {name}").collect() == [(42, "after")]
+
+    # 3. REPLACE TABLE (cols) on an existing table clears data again
+    spark.sql(f"REPLACE TABLE {name} (z INT) USING iceberg").collect()
+    replaced_again = _load_table(iceberg_rest_endpoint, table)["metadata"]
+    assert replaced_again["table-uuid"] == created["table-uuid"]
+    assert _current_schema_field_names(replaced_again) == ["z"]
+    assert spark.sql(f"SELECT z FROM {name}").collect() == []
+
+    # 4. REPLACE TABLE (cols) on a missing table fails
+    with pytest.raises(PySparkException):
+        spark.sql(f"REPLACE TABLE {NAMESPACE}.missing_empty_replace (id INT) USING iceberg").collect()
