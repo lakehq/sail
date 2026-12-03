@@ -227,7 +227,7 @@ fn file_writer(
     )
 }
 
-fn default_file_writer(
+pub(super) fn default_file_writer(
     store: Arc<dyn ObjectStore>,
     schema: SchemaRef,
     props: WriterProperties,
@@ -8141,7 +8141,9 @@ async fn test_zstd_open_column_writer_memory_accounting() -> Result<()> {
     writer.write(&batch).await?;
     assert_eq!(limits.active_files(), 1);
     writer.wait_for_jobs().await?;
-    assert!(writer.flushable_size() >= 768 * 1024);
+    // Buffered compressed pages in `ZstdPageStore` are tracked without per-column `ZSTD_CCtx` inflation.
+    assert!(writer.flushable_size() > 0);
+    assert!(writer.flushable_size() < 768 * 1024);
     writer.flush().await?;
     assert_eq!(limits.active_files(), 0);
     assert_eq!(writer.flushable_size(), 0);
