@@ -39,7 +39,8 @@ use crate::delta_log::{
     resolve_commit_timestamp_from_actions,
 };
 pub(crate) use crate::delta_log::{
-    latest_replayable_version, load_replayed_table_header, load_replayed_table_state,
+    HeaderLoadMode, latest_replayable_version, load_replayed_table_header,
+    load_replayed_table_state,
 };
 use crate::spec::{
     Action, Add, CheckpointActionRow, CheckpointMetadata, CheckpointPolicy,
@@ -1546,8 +1547,8 @@ mod tests {
     };
     use crate::delta_log::segment_files::list_log_segment_files;
     use crate::delta_log::{
-        ReplayedTableHeader, StorageConfig, default_logstore, load_replayed_table_header,
-        load_replayed_table_state,
+        HeaderLoadMode, ReplayedTableHeader, StorageConfig, default_logstore,
+        load_replayed_table_header, load_replayed_table_state,
     };
     use crate::spec::{
         Action, Add, CheckpointActionRow, CheckpointMetadata, CommitInfo, DataType,
@@ -2479,9 +2480,15 @@ mod tests {
         };
         let table_url = Url::parse("memory:///").map_err(DeltaTableError::generic_err)?;
         let log_store = default_logstore(store.clone(), store, &table_url, &StorageConfig);
-        let header = load_replayed_table_header(2, log_store.as_ref(), Some(&base), None, false)
-            .await?
-            .ok_or_else(|| DeltaTableError::generic("checkpoint must produce a table header"))?;
+        let header = load_replayed_table_header(
+            2,
+            log_store.as_ref(),
+            Some(&base),
+            None,
+            HeaderLoadMode::AllowChecksumFastPath,
+        )
+        .await?
+        .ok_or_else(|| DeltaTableError::generic("checkpoint must produce a table header"))?;
 
         assert_eq!(header.version, 2);
         assert_eq!(header.protocol, protocol);
@@ -2578,9 +2585,15 @@ mod tests {
         let table_url = Url::parse("memory:///").map_err(DeltaTableError::generic_err)?;
         let log_store = default_logstore(store.clone(), store, &table_url, &StorageConfig);
         // An older hint is required to select the incremental checkpoint header branch.
-        let header = load_replayed_table_header(4, log_store.as_ref(), Some(&base), None, false)
-            .await?
-            .ok_or_else(|| DeltaTableError::generic("checkpoint must produce a table header"))?;
+        let header = load_replayed_table_header(
+            4,
+            log_store.as_ref(),
+            Some(&base),
+            None,
+            HeaderLoadMode::AllowChecksumFastPath,
+        )
+        .await?
+        .ok_or_else(|| DeltaTableError::generic("checkpoint must produce a table header"))?;
         assert_eq!(header.version, 4);
         assert_eq!(header.protocol, protocol);
         assert_eq!(header.metadata, metadata);

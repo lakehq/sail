@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -247,6 +249,56 @@ pub struct SourceInfo {
     /// reconcile a requested schema against files on read (e.g. Parquet); it is
     /// inert for formats that resolve their schema from metadata.
     pub read_case_sensitive: bool,
+    /// The table snapshots that the reads of the statement share, for a read of the data
+    /// of a table.
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+}
+
+/// Per-statement table snapshot pins, keyed by format-specific key and snapshot types,
+/// so that all reads (and self-reading writes) of a table in one statement share one snapshot.
+#[derive(Debug, Default)]
+pub struct LakeSnapshotPins {
+    snapshots: Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+}
+
+impl LakeSnapshotPins {
+    /// Returns the pinned snapshot for `key`, if one was recorded in this statement.
+    pub fn get<K, V>(&self, key: &K) -> Result<Option<Arc<V>>>
+    where
+        K: Eq + Hash + Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
+        let snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| plan_datafusion_err!("lake snapshot pins poisoned"))?;
+        let Some(map) = snapshots.get(&TypeId::of::<(K, V)>()) else {
+            return Ok(None);
+        };
+        let Some(map) = map.downcast_ref::<HashMap<K, Arc<V>>>() else {
+            return Ok(None);
+        };
+        Ok(map.get(key).cloned())
+    }
+
+    /// Records the pinned snapshot for `key` in this statement.
+    pub fn insert<K, V>(&self, key: K, snapshot: Arc<V>) -> Result<()>
+    where
+        K: Eq + Hash + Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
+        let mut snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| plan_datafusion_err!("lake snapshot pins poisoned"))?;
+        let map = snapshots
+            .entry(TypeId::of::<(K, V)>())
+            .or_insert_with(|| Box::new(HashMap::<K, Arc<V>>::new()));
+        if let Some(map) = map.downcast_mut::<HashMap<K, Arc<V>>>() {
+            map.insert(key, snapshot);
+        }
+        Ok(())
+    }
 }
 
 impl SourceInfo {
@@ -275,6 +327,9 @@ pub struct SinkInfo {
     pub options: Vec<OptionLayer>,
     /// Unified lakehouse catalog context for catalog-coordinated writes.
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    /// The table snapshots that the reads of the statement read, so that a write that reads
+    /// its own table writes on the snapshot that it read.
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
 }
 
 impl SinkInfo {
@@ -783,6 +838,38 @@ mod tests {
     }
 
     impl LakeSource for TestLakeSource {}
+
+    #[test]
+    fn lake_snapshot_pins_separate_keys_and_value_types() -> Result<()> {
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct TestKey(&'static str, bool);
+
+        let pins = LakeSnapshotPins::default();
+        let location = "memory:///d/";
+        pins.insert(TestKey(location, false), Arc::new(1_i64))?;
+        pins.insert(TestKey(location, true), Arc::new(2_i64))?;
+        pins.insert(TestKey(location, false), Arc::new("other".to_string()))?;
+        assert_eq!(
+            pins.get::<_, i64>(&TestKey(location, false))?.as_deref(),
+            Some(&1)
+        );
+        assert_eq!(
+            pins.get::<_, i64>(&TestKey(location, true))?.as_deref(),
+            Some(&2)
+        );
+        assert_eq!(
+            pins.get::<_, String>(&TestKey(location, false))?
+                .as_deref()
+                .map(String::as_str),
+            Some("other")
+        );
+        assert!(pins.get::<_, String>(&TestKey(location, true))?.is_none());
+        assert!(
+            pins.get::<_, i64>(&TestKey("memory:///e/", false))?
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn lake_source_registration_replaces_an_ordinary_source() -> Result<()> {
