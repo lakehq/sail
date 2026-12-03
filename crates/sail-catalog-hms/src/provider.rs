@@ -1182,6 +1182,10 @@ impl CatalogProvider for HmsCatalogProvider {
             || !(options.mode.is_replace() || options.mode == CreateTableMode::Create)
             || options.bucket_by.is_some()
             || !options.constraints.is_empty()
+            || options
+                .columns
+                .iter()
+                .any(|column| column.generated_always_as.is_some() || column.identity.is_some())
         {
             return Err(CatalogError::NotSupported(
                 "HMS Iceberg replacement options".into(),
@@ -1440,37 +1444,55 @@ impl CatalogProvider for HmsCatalogProvider {
                 comment,
                 replacement.properties,
             )?;
-            match self
-                .create_hms_table(&database, table, hms_table, false)
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(error) => match self.fetch_hms_table(&database, table).await {
-                    Ok(existing) => {
-                        let current = existing.parameters.as_ref().and_then(|parameters| {
-                            sail_common_datafusion::catalog::managed::metadata_location_value(
-                                parameters
-                                    .iter()
-                                    .map(|(key, value)| (key.as_str(), value.as_str())),
-                            )
-                            .map(ToString::to_string)
-                        });
-                        if current.as_deref() == Some(new_metadata_location.as_str()) {
-                            Ok(())
-                        } else {
-                            Err(CatalogError::Conflict(format!(
-                                "Table '{db_name}.{table}' was concurrently created"
-                            )))
+            // Execute create_table once without failover retry so AlreadyExists on the initial
+            // attempt is definitively a concurrent create and cannot be mistaken for our own commit.
+            let (_, client) = self.current_client().await?;
+            match client.create_table(hms_table).await {
+                Ok(sail_thrift::MaybeException::Ok(())) => Ok(()),
+                Ok(sail_thrift::MaybeException::Exception(
+                    ThriftHiveMetastoreCreateTableException::O1(_),
+                )) => Err(CatalogError::Conflict(format!(
+                    "Table '{db_name}.{table}' was concurrently created"
+                ))),
+                Ok(sail_thrift::MaybeException::Exception(err)) => Err(CatalogError::External(
+                    format!("Failed to create HMS table '{db_name}.{table}': {err:?}"),
+                )),
+                Err(err) => {
+                    let create_error = Self::hms_client_error(
+                        &format!("Failed to create HMS table '{db_name}.{table}'"),
+                        err,
+                    );
+                    match self.fetch_hms_table(&database, table).await {
+                        Ok(existing) => {
+                            let current = existing.parameters.as_ref().and_then(|parameters| {
+                                sail_common_datafusion::catalog::managed::metadata_location_value(
+                                    parameters
+                                        .iter()
+                                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                                )
+                                .map(ToString::to_string)
+                            });
+                            if current.as_deref() == Some(new_metadata_location.as_str()) {
+                                Ok(())
+                            } else {
+                                Err(CatalogError::CommitStateUnknown(
+                                    format!(
+                                        "Could not confirm HMS table creation for '{db_name}.{table}': create failed ({create_error}) and readback observed metadata location '{}'",
+                                        current.unwrap_or_else(|| "<none>".to_string())
+                                    )
+                                    .into(),
+                                ))
+                            }
                         }
+                        Err(CatalogError::NotFound(_, _)) => Err(create_error),
+                        Err(readback_error) => Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Could not confirm HMS table creation for '{db_name}.{table}': create failed ({create_error}) and readback failed ({readback_error})"
+                            )
+                            .into(),
+                        )),
                     }
-                    Err(CatalogError::NotFound(_, _)) => Err(error),
-                    Err(readback_error) => Err(CatalogError::CommitStateUnknown(
-                        format!(
-                            "Could not confirm HMS table creation for '{db_name}.{table}': create failed ({error}) and readback failed ({readback_error})"
-                        )
-                        .into(),
-                    )),
-                },
+                }
             }
         }
     }

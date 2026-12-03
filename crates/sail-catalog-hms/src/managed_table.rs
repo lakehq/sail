@@ -194,15 +194,21 @@ pub(crate) async fn replace_table_with_lock(
                     } else if current.as_deref() == Some(expected_metadata_location) {
                         Err(error)
                     } else {
-                        Err(CatalogError::Conflict(format!(
-                            "HMS replacement for '{db_name}.{table_name}' failed after concurrent update (current metadata location: '{}'): {error}",
-                            current.unwrap_or_else(|| "<none>".to_string())
-                        )))
+                        Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Could not confirm HMS replacement for '{db_name}.{table_name}' after alter error ({error}); observed metadata location '{}'",
+                                current.unwrap_or_else(|| "<none>".to_string())
+                            )
+                            .into(),
+                        ))
                     }
                 }
-                Err(CatalogError::NotFound(_, _)) => Err(CatalogError::Conflict(format!(
-                    "HMS replacement for '{db_name}.{table_name}' failed because the table was dropped: {error}"
-                ))),
+                Err(CatalogError::NotFound(_, _)) => Err(CatalogError::CommitStateUnknown(
+                    format!(
+                        "Could not confirm HMS replacement for '{db_name}.{table_name}': alter failed ({error}) and table was not found on readback"
+                    )
+                    .into(),
+                )),
                 Err(readback_error) => Err(CatalogError::CommitStateUnknown(
                     format!(
                         "Could not confirm HMS replacement for '{db_name}.{table_name}': alter failed ({error}) and readback failed ({readback_error})"

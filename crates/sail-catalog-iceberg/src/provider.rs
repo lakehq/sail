@@ -1778,6 +1778,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 || options.mode == sail_catalog::provider::CreateTableMode::Create)
             || options.bucket_by.is_some()
             || !options.constraints.is_empty()
+            || options
+                .columns
+                .iter()
+                .any(|column| column.generated_always_as.is_some() || column.identity.is_some())
         {
             return Err(CatalogError::NotSupported(
                 "Iceberg REST replacement options".into(),

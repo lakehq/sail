@@ -758,6 +758,10 @@ impl CatalogProvider for GlueCatalogProvider {
             || !(options.mode.is_replace() || options.mode == CreateTableMode::Create)
             || options.bucket_by.is_some()
             || !options.constraints.is_empty()
+            || options
+                .columns
+                .iter()
+                .any(|column| column.generated_always_as.is_some() || column.identity.is_some())
         {
             return Err(CatalogError::NotSupported(
                 "Glue Iceberg replacement options".into(),
@@ -1105,9 +1109,13 @@ impl CatalogProvider for GlueCatalogProvider {
                                     )))
                                 }
                             } else {
-                                Err(CatalogError::Conflict(format!(
-                                    "Concurrent Glue replacement for table '{database_name}.{table}': {service_err}"
-                                )))
+                                Err(CatalogError::CommitStateUnknown(
+                                    format!(
+                                        "Could not confirm Glue replacement for '{database_name}.{table}': update failed ({service_err}) and readback observed metadata location '{}'",
+                                        observed.unwrap_or_else(|| "<none>".to_string())
+                                    )
+                                    .into(),
+                                ))
                             }
                         }
                         Err(readback_err)
@@ -1115,9 +1123,12 @@ impl CatalogProvider for GlueCatalogProvider {
                                 .as_service_error()
                                 .is_some_and(|e| e.is_entity_not_found_exception()) =>
                         {
-                            Err(CatalogError::Conflict(format!(
-                                "Concurrent Glue replacement for table '{database_name}.{table}': {service_err}"
-                            )))
+                            Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Could not confirm Glue replacement for '{database_name}.{table}': update failed ({service_err}) and table was not found on readback"
+                                )
+                                .into(),
+                            ))
                         }
                         Err(readback_err) => Err(CatalogError::CommitStateUnknown(
                             format!(
@@ -1162,9 +1173,13 @@ impl CatalogProvider for GlueCatalogProvider {
                             if observed.as_deref() == Some(new_metadata_location.as_str()) {
                                 Ok(())
                             } else {
-                                Err(CatalogError::Conflict(format!(
-                                    "Table '{database_name}.{table}' was concurrently created"
-                                )))
+                                Err(CatalogError::CommitStateUnknown(
+                                    format!(
+                                        "Could not confirm Glue table creation for '{database_name}.{table}': create failed ({service_err}) and readback observed metadata location '{}'",
+                                        observed.unwrap_or_else(|| "<none>".to_string())
+                                    )
+                                    .into(),
+                                ))
                             }
                         }
                         Err(readback_err)

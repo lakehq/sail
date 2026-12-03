@@ -384,6 +384,24 @@ impl CatalogCommand {
             }
             CatalogCommand::CreateTable { table, options } => {
                 if options.format.eq_ignore_ascii_case("iceberg") && options.mode.is_replace() {
+                    if options
+                        .columns
+                        .iter()
+                        .any(|column| column.generated_always_as.is_some())
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "generated columns in Iceberg CREATE OR REPLACE TABLE".into(),
+                        ));
+                    }
+                    if options
+                        .columns
+                        .iter()
+                        .any(|column| column.identity.is_some())
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "identity columns in Iceberg CREATE OR REPLACE TABLE".into(),
+                        ));
+                    }
                     let mut stage_options = options.clone();
                     if !stage_options.is_external {
                         let existing_table = manager.get_table_or_view(&table).await.ok();
