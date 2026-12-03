@@ -143,14 +143,27 @@ impl CoordinatorMemoryTracker {
     }
 }
 
-struct MemoryGuard {
+pub(crate) struct MemoryGuard {
     tracker: Arc<CoordinatorMemoryTracker>,
     bytes: usize,
+}
+
+impl std::fmt::Debug for MemoryGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryGuard")
+            .field("bytes", &self.bytes)
+            .finish()
+    }
 }
 
 impl MemoryGuard {
     fn new(tracker: Arc<CoordinatorMemoryTracker>) -> Self {
         Self { tracker, bytes: 0 }
+    }
+
+    fn absorb(&mut self, mut other: MemoryGuard) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        other.bytes = 0;
     }
 
     fn try_grow(&mut self, delta: usize) -> Result<()> {
@@ -266,16 +279,40 @@ struct StagedBytesGuard {
 pub(crate) struct PreparedPositionDeleteRewrite {
     pub(crate) operation: PreparedSnapshotOperation,
     pub(crate) cleanup: CreatedPathCleanup,
+    pub(crate) cleanup_guard: MemoryGuard,
+}
+
+struct TrackedCleanup {
+    cleanup: CreatedPathCleanup,
+    guard: MemoryGuard,
+}
+
+impl TrackedCleanup {
+    fn new(store: StoreContext, tracker: Arc<CoordinatorMemoryTracker>) -> Self {
+        Self {
+            cleanup: CreatedPathCleanup::new(store),
+            guard: MemoryGuard::new(tracker),
+        }
+    }
+
+    fn take(&mut self, store: StoreContext, tracker: Arc<CoordinatorMemoryTracker>) -> Self {
+        std::mem::replace(self, Self::new(store, tracker))
+    }
 }
 
 async fn stage_object_now(
     store: &StoreContext,
-    cleanup: &Mutex<CreatedPathCleanup>,
+    cleanup: &Mutex<TrackedCleanup>,
     path: &str,
     bytes: Vec<u8>,
     guard: StagedBytesGuard,
 ) -> Result<()> {
     let (base, object_path) = store.resolve(path)?;
+    // Reserve cleanup registry metadata bytes before uploading so the registration cannot fail
+    // after the object has already been created.
+    let reg_bytes = object_path.as_ref().len().saturating_add(64);
+    let mut reg_guard = MemoryGuard::new(Arc::clone(&guard.budget.memory_tracker));
+    reg_guard.try_grow(reg_bytes)?;
     let result = base
         .put_opts(
             &object_path,
@@ -289,10 +326,11 @@ async fn stage_object_now(
     drop(guard);
     match result {
         Ok(_) => {
-            cleanup
+            let mut locked = cleanup
                 .lock()
-                .map_err(|_| DataFusionError::Internal("Poisoned cleanup mutex".into()))?
-                .register_at(base.clone(), object_path);
+                .map_err(|_| DataFusionError::Internal("Poisoned cleanup mutex".into()))?;
+            locked.guard.absorb(reg_guard);
+            locked.cleanup.register_at(base.clone(), object_path);
             Ok(())
         }
         Err(error) => Err(error.into()),
@@ -709,7 +747,10 @@ impl RewritePositionDeleteFiles {
         memory_tracker: Arc<CoordinatorMemoryTracker>,
         max_output_bytes: usize,
     ) -> Result<PreparedPositionDeleteRewrite> {
-        let cleanup = Arc::new(Mutex::new(CreatedPathCleanup::new(store.clone())));
+        let cleanup = Arc::new(Mutex::new(TrackedCleanup::new(
+            store.clone(),
+            Arc::clone(&memory_tracker),
+        )));
         match self
             .prepare_with_limits_inner(
                 ctx,
@@ -718,27 +759,33 @@ impl RewritePositionDeleteFiles {
                 metadata,
                 output_schema,
                 read_budget,
-                memory_tracker,
+                Arc::clone(&memory_tracker),
                 max_output_bytes,
                 &cleanup,
             )
             .await
         {
             Ok(operation) => {
-                let cleanup = {
+                let taken = {
                     let mut guard = cleanup
                         .lock()
                         .map_err(|_| DataFusionError::Internal("Poisoned cleanup mutex".into()))?;
-                    std::mem::replace(&mut *guard, CreatedPathCleanup::new(store.clone()))
+                    guard.take(store.clone(), Arc::clone(&memory_tracker))
                 };
-                Ok(PreparedPositionDeleteRewrite { operation, cleanup })
+                Ok(PreparedPositionDeleteRewrite {
+                    operation,
+                    cleanup: taken.cleanup,
+                    cleanup_guard: taken.guard,
+                })
             }
             Err(error) => {
-                let taken = cleanup.lock().ok().map(|mut guard| {
-                    std::mem::replace(&mut *guard, CreatedPathCleanup::new(store.clone()))
-                });
-                if let Some(mut cleanup) = taken {
-                    cleanup.cleanup().await;
+                let taken = cleanup
+                    .lock()
+                    .ok()
+                    .map(|mut guard| guard.take(store.clone(), Arc::clone(&memory_tracker)));
+                if let Some(mut tracked) = taken {
+                    tracked.cleanup.cleanup().await;
+                    drop(tracked.guard);
                 }
                 Err(error)
             }
@@ -756,7 +803,7 @@ impl RewritePositionDeleteFiles {
         mut read_budget: ManifestReadBudget,
         memory_tracker: Arc<CoordinatorMemoryTracker>,
         max_output_bytes: usize,
-        cleanup: &Arc<Mutex<CreatedPathCleanup>>,
+        cleanup: &Arc<Mutex<TrackedCleanup>>,
     ) -> Result<PreparedSnapshotOperation> {
         let custom_snapshot_properties = session_snapshot_properties(ctx.session_config())
             .map_err(|error| DataFusionError::Plan(error.to_string()))?;
@@ -1042,6 +1089,7 @@ impl RewritePositionDeleteFiles {
         let mut rewritten_files_count: usize = 0;
         let mut rewritten_bytes_count: u64 = 0;
         let mut added_entries: Vec<AddedDeleteEntry> = Vec::new();
+        let mut added_entries_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
         let mut changed_partitions: HashSet<PartitionKey> = HashSet::new();
 
         if metadata.format_version == FormatVersion::V3 {
@@ -1286,6 +1334,10 @@ impl RewritePositionDeleteFiles {
                             let ref_path = df.referenced_data_file.as_deref().unwrap_or_default();
                             let data_sequence_number =
                                 state.max_seq_by_file.get(ref_path).copied().unwrap_or(0);
+                            added_entries_guard.try_grow(
+                                estimate_data_file_bytes(&df)
+                                    .saturating_add(std::mem::size_of::<AddedDeleteEntry>()),
+                            )?;
                             added_entries.push(AddedDeleteEntry {
                                 data_file: df,
                                 data_sequence_number,
@@ -1310,6 +1362,10 @@ impl RewritePositionDeleteFiles {
                         let ref_path = df.referenced_data_file.as_deref().unwrap_or_default();
                         let data_sequence_number =
                             state.max_seq_by_file.get(ref_path).copied().unwrap_or(0);
+                        added_entries_guard.try_grow(
+                            estimate_data_file_bytes(&df)
+                                .saturating_add(std::mem::size_of::<AddedDeleteEntry>()),
+                        )?;
                         added_entries.push(AddedDeleteEntry {
                             data_file: df,
                             data_sequence_number,
@@ -1344,7 +1400,10 @@ impl RewritePositionDeleteFiles {
                         )
                         .await?;
                         let group_written = if tracked.is_empty() {
-                            Vec::new()
+                            (
+                                Vec::new(),
+                                MemoryGuard::new(Arc::clone(&staged_budget.memory_tracker)),
+                            )
                         } else {
                             encode_v2_position_delete_files(
                                 &store,
@@ -1367,7 +1426,9 @@ impl RewritePositionDeleteFiles {
 
             let mut group_stream =
                 futures::stream::iter(group_futures).buffered(options.max_concurrent_file_groups);
-            while let Some((group, group_written)) = group_stream.try_next().await? {
+            while let Some((group, (group_written, group_out_guard))) =
+                group_stream.try_next().await?
+            {
                 record_replaced_entries(
                     &group.entries,
                     &mut replaced_keys,
@@ -1375,6 +1436,7 @@ impl RewritePositionDeleteFiles {
                     &mut rewritten_bytes_count,
                 )?;
                 changed_partitions.insert(group.partition_key);
+                added_entries_guard.absorb(group_out_guard);
                 for df in group_written {
                     added_entries.push(AddedDeleteEntry {
                         data_file: df,
@@ -1461,7 +1523,6 @@ impl RewritePositionDeleteFiles {
                         .map_err(DataFusionError::Execution)?;
                 }
             }
-            manifests_guard.shrink_by(manifest_entries_bytes);
             let bytes = writer
                 .to_avro_bytes_with_limit(staged_budget.remaining())
                 .map_err(DataFusionError::Execution)?;
@@ -1474,6 +1535,7 @@ impl RewritePositionDeleteFiles {
                     snapshot_id,
                 )
                 .map_err(DataFusionError::Execution)?;
+            manifests_guard.shrink_by(manifest_entries_bytes);
             new_descriptor.manifest_length = bytes.len() as i64;
             stage_object_now(store, cleanup, &path, bytes, guard).await?;
             final_delete_manifests.push(new_descriptor);
@@ -1511,7 +1573,12 @@ impl RewritePositionDeleteFiles {
                 ManifestContentType::Deletes,
             );
             let mut writer = ManifestWriter::new(Some(snapshot_id), None, manifest_metadata);
+            let mut spec_entries_bytes: usize = 0;
             for item in entries {
+                spec_entries_bytes = spec_entries_bytes.saturating_add(
+                    estimate_data_file_bytes(&item.data_file)
+                        .saturating_add(std::mem::size_of::<AddedDeleteEntry>()),
+                );
                 if item.data_file.is_deletion_vector() {
                     added_dvs += 1;
                 } else {
@@ -1537,10 +1604,12 @@ impl RewritePositionDeleteFiles {
                     snapshot_id,
                 )
                 .map_err(DataFusionError::Execution)?;
+            added_entries_guard.shrink_by(spec_entries_bytes);
             new_descriptor.manifest_length = bytes.len() as i64;
             stage_object_now(store, cleanup, &path, bytes, guard).await?;
             final_delete_manifests.push(new_descriptor);
         }
+        drop(added_entries_guard);
 
         let (first_row_id, added_rows) = if metadata.format_version == FormatVersion::V3 {
             let start = metadata.next_row_id.unwrap_or(0);
@@ -2377,7 +2446,7 @@ fn string_value_at<'a>(array: &'a dyn Array, row: usize, file_path: &str) -> Res
 #[expect(clippy::too_many_arguments)]
 async fn encode_v2_position_delete_files(
     store: &StoreContext,
-    cleanup: &Mutex<CreatedPathCleanup>,
+    cleanup: &Mutex<TrackedCleanup>,
     data_url: &Url,
     spec_id: i32,
     partition: &[Option<Literal>],
@@ -2386,10 +2455,11 @@ async fn encode_v2_position_delete_files(
     write_max_file_size: u64,
     parquet_properties: &WriterProperties,
     staged_budget: &Arc<SharedStagedBudget>,
-) -> Result<Vec<DataFile>> {
+) -> Result<(Vec<DataFile>, MemoryGuard)> {
     let arrow_schema = Arc::new(position_delete_arrow_schema());
     let chunk_rows = (write_max_file_size / 32).clamp(64, 8192) as usize;
     let mut out = Vec::new();
+    let mut out_guard = MemoryGuard::new(Arc::clone(&staged_budget.memory_tracker));
     let (mut map_iter, mut map_guard) = tracked.into_parts();
 
     match granularity {
@@ -2460,6 +2530,10 @@ async fn encode_v2_position_delete_files(
                     )
                     .await?;
                     stage_object_now(store, cleanup, &file_path, bytes, guard).await?;
+                    out_guard.try_grow(
+                        estimate_data_file_bytes(&df)
+                            .saturating_add(std::mem::size_of::<AddedDeleteEntry>()),
+                    )?;
                     out.push(df);
                 }
                 map_guard.shrink_by(entry_bytes);
@@ -2583,12 +2657,16 @@ async fn encode_v2_position_delete_files(
                     finish_v2_delete_parquet(data_url, spec_id, partition, writer, single_ref)
                         .await?;
                 stage_object_now(store, cleanup, &file_path, bytes, guard).await?;
+                out_guard.try_grow(
+                    estimate_data_file_bytes(&df)
+                        .saturating_add(std::mem::size_of::<AddedDeleteEntry>()),
+                )?;
                 out.push(df);
             }
         }
     }
 
-    Ok(out)
+    Ok((out, out_guard))
 }
 
 async fn finish_v2_delete_parquet(
@@ -3091,8 +3169,11 @@ mod tests {
                 RoaringTreemap::from_iter(0..200),
             )
             .expect("union");
-        let mut setup_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
-        let mut written = encode_v2_position_delete_files(
+        let mut setup_cleanup = Mutex::new(TrackedCleanup::new(
+            store.clone(),
+            Arc::clone(&encode_tracker),
+        ));
+        let (mut written, _out_guard) = encode_v2_position_delete_files(
             &store,
             &setup_cleanup,
             &data_url,
@@ -3106,7 +3187,7 @@ mod tests {
         )
         .await
         .expect("encode delete parquet");
-        setup_cleanup.get_mut().expect("lock").disarm();
+        setup_cleanup.get_mut().expect("lock").cleanup.disarm();
         let del_df = written.remove(0);
 
         // Pre-counted data manifest with 2 live data entries.
@@ -3311,10 +3392,12 @@ mod tests {
             .expect("normal prepare");
         assert!(prepared.operation.changed);
         assert!(tracker.peak_bytes() > 0);
-        // Outputs are staged incrementally and their reservations released immediately upon upload.
-        assert_eq!(tracker.state.lock().expect("lock").1, 0);
+        // Cleanup registry reservation stays active while `prepared.cleanup` is alive, then drops to 0.
+        assert!(tracker.state.lock().expect("lock").1 > 0);
         let mut prepared = prepared;
         prepared.cleanup.disarm();
+        drop(prepared);
+        assert_eq!(tracker.state.lock().expect("lock").1, 0);
     }
 
     #[tokio::test]
@@ -3362,8 +3445,11 @@ mod tests {
                 RoaringTreemap::from_iter(0..10),
             )
             .expect("union");
-        let mut setup_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
-        let mut written = encode_v2_position_delete_files(
+        let mut setup_cleanup = Mutex::new(TrackedCleanup::new(
+            store.clone(),
+            Arc::clone(&encode_tracker),
+        ));
+        let (mut written, _out_guard) = encode_v2_position_delete_files(
             &store,
             &setup_cleanup,
             &data_url,
@@ -3377,7 +3463,7 @@ mod tests {
         )
         .await
         .expect("encode delete parquet");
-        setup_cleanup.get_mut().expect("lock").disarm();
+        setup_cleanup.get_mut().expect("lock").cleanup.disarm();
         let del_df_p1 = written.remove(0);
 
         let make_data_file = |path: String, partition: Vec<Option<Literal>>| DataFile {
@@ -3639,6 +3725,7 @@ mod tests {
         assert!(prepared.operation.changed);
         let mut prepared = prepared;
         prepared.cleanup.disarm();
+        drop(prepared);
         assert_eq!(tracker.state.lock().expect("lock").1, 0);
     }
 
@@ -3676,7 +3763,10 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
         let probe_tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
         let probe_budget = SharedStagedBudget::new(MAX_OUTPUT_BYTES, Arc::clone(&probe_tracker));
-        let mut probe_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
+        let mut probe_cleanup = Mutex::new(TrackedCleanup::new(
+            store.clone(),
+            Arc::clone(&probe_tracker),
+        ));
 
         let mut probe_map = TrackedPositionMap::new(Arc::clone(&probe_tracker));
         probe_map
@@ -3685,7 +3775,7 @@ mod tests {
                 RoaringTreemap::from_iter(0..200),
             )
             .expect("probe union");
-        let probe_out = encode_v2_position_delete_files(
+        let (probe_out, probe_out_guard) = encode_v2_position_delete_files(
             &store,
             &probe_cleanup,
             &data_url,
@@ -3699,15 +3789,17 @@ mod tests {
         )
         .await
         .expect("probe encode");
-        probe_cleanup.get_mut().expect("lock").disarm();
+        probe_cleanup.get_mut().expect("lock").cleanup.disarm();
         let single_file_len = probe_out[0].file_size_in_bytes as usize;
+        drop(probe_out_guard);
+        drop(probe_cleanup);
         assert_eq!(probe_tracker.state.lock().expect("lock").1, 0);
 
         // Shared limit allows 1 in-flight encoded Parquet file across concurrent groups, not 2.
         let shared_limit = single_file_len + (single_file_len / 2);
         let tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
         let shared_budget = SharedStagedBudget::new(shared_limit, Arc::clone(&tracker));
-        let cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
+        let cleanup = Mutex::new(TrackedCleanup::new(store.clone(), Arc::clone(&tracker)));
 
         // Hold an active in-flight reservation representing a peer concurrent encoder.
         let peer_guard = shared_budget
@@ -3738,6 +3830,7 @@ mod tests {
             "unexpected error: {err}"
         );
         drop(peer_guard);
+        drop(cleanup);
         assert_eq!(tracker.state.lock().expect("lock").1, 0);
         assert_eq!(*shared_budget.used.lock().expect("lock"), 0);
     }
@@ -3750,7 +3843,10 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
         let probe_tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
         let probe_budget = SharedStagedBudget::new(MAX_OUTPUT_BYTES, Arc::clone(&probe_tracker));
-        let mut probe_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
+        let mut probe_cleanup = Mutex::new(TrackedCleanup::new(
+            store.clone(),
+            Arc::clone(&probe_tracker),
+        ));
 
         let mut probe_map = TrackedPositionMap::new(Arc::clone(&probe_tracker));
         probe_map
@@ -3759,7 +3855,7 @@ mod tests {
                 RoaringTreemap::from_iter(0..200),
             )
             .expect("probe union");
-        let probe_out = encode_v2_position_delete_files(
+        let (probe_out, probe_out_guard) = encode_v2_position_delete_files(
             &store,
             &probe_cleanup,
             &data_url,
@@ -3773,15 +3869,17 @@ mod tests {
         )
         .await
         .expect("probe encode");
-        probe_cleanup.get_mut().expect("lock").disarm();
+        probe_cleanup.get_mut().expect("lock").cleanup.disarm();
         let single_file_len = probe_out[0].file_size_in_bytes as usize;
+        drop(probe_out_guard);
+        drop(probe_cleanup);
 
         // One single group with 3 target files produces 3 rolled Parquet files whose combined size
         // (3 * single_file_len) exceeds working_limit (1.5 * single_file_len).
         let working_limit = single_file_len + (single_file_len / 2);
         let tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
         let shared_budget = SharedStagedBudget::new(working_limit, Arc::clone(&tracker));
-        let mut cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
+        let mut cleanup = Mutex::new(TrackedCleanup::new(store.clone(), Arc::clone(&tracker)));
 
         let mut group_map = TrackedPositionMap::new(Arc::clone(&tracker));
         for idx in 0..3 {
@@ -3792,7 +3890,7 @@ mod tests {
                 )
                 .expect("group union");
         }
-        let written = encode_v2_position_delete_files(
+        let (written, out_guard) = encode_v2_position_delete_files(
             &store,
             &cleanup,
             &data_url,
@@ -3812,9 +3910,13 @@ mod tests {
             .map(|df| df.file_size_in_bytes as usize)
             .sum();
         assert!(total_written > working_limit);
-        assert_eq!(tracker.state.lock().expect("lock").1, 0);
+        // Retained output descriptors and cleanup paths remain charged until dropped.
+        assert!(tracker.state.lock().expect("lock").1 > 0);
         assert_eq!(*shared_budget.used.lock().expect("lock"), 0);
-        cleanup.get_mut().expect("lock").disarm();
+        cleanup.get_mut().expect("lock").cleanup.disarm();
+        drop(out_guard);
+        drop(cleanup);
+        assert_eq!(tracker.state.lock().expect("lock").1, 0);
     }
 
     #[tokio::test]
@@ -3826,7 +3928,7 @@ mod tests {
         let tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
         // Tiny 256-byte staged output limit: smaller than a single encoded Parquet file.
         let tiny_budget = SharedStagedBudget::new(256, Arc::clone(&tracker));
-        let cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
+        let cleanup = Mutex::new(TrackedCleanup::new(store.clone(), Arc::clone(&tracker)));
 
         let mut map = TrackedPositionMap::new(Arc::clone(&tracker));
         map.union_bitmap(
@@ -4202,8 +4304,11 @@ mod tests {
             tracked
                 .union_bitmap(&data_path, RoaringTreemap::from_iter(0..200))
                 .expect("union");
-            let mut setup_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
-            let mut written = encode_v2_position_delete_files(
+            let mut setup_cleanup = Mutex::new(TrackedCleanup::new(
+                store.clone(),
+                Arc::clone(&encode_tracker),
+            ));
+            let (mut written, _out_guard) = encode_v2_position_delete_files(
                 &store,
                 &setup_cleanup,
                 &data_url,
@@ -4217,7 +4322,7 @@ mod tests {
             )
             .await
             .expect("encode");
-            setup_cleanup.get_mut().expect("lock").disarm();
+            setup_cleanup.get_mut().expect("lock").cleanup.disarm();
             let del_df = written.remove(0);
             single_del_size = single_del_size.max(del_df.file_size_in_bytes as usize);
             del_writer.add_entry(ManifestEntry::new(
@@ -4346,9 +4451,11 @@ mod tests {
             .await
             .expect("incremental staging must allow total output > working_limit");
         assert!(prepared.operation.changed);
-        assert_eq!(tracker.state.lock().expect("lock").1, 0);
-        // Dropping without disarming must clean up all incrementally staged files.
+        // Dropping without disarming must clean up all incrementally staged files and release
+        // the cleanup registry reservation.
         prepared.cleanup.cleanup().await;
+        drop(prepared);
+        assert_eq!(tracker.state.lock().expect("lock").1, 0);
     }
 
     #[tokio::test]
@@ -4397,8 +4504,11 @@ mod tests {
                 RoaringTreemap::from_iter(0..50),
             )
             .expect("union");
-        let mut setup_cleanup = Mutex::new(CreatedPathCleanup::new(store.clone()));
-        let mut written = encode_v2_position_delete_files(
+        let mut setup_cleanup = Mutex::new(TrackedCleanup::new(
+            store.clone(),
+            Arc::clone(&encode_tracker),
+        ));
+        let (mut written, _out_guard) = encode_v2_position_delete_files(
             &store,
             &setup_cleanup,
             &data_url,
@@ -4412,7 +4522,7 @@ mod tests {
         )
         .await
         .expect("encode p1 del");
-        setup_cleanup.get_mut().expect("lock").disarm();
+        setup_cleanup.get_mut().expect("lock").cleanup.disarm();
         let del_df_p1 = written.remove(0);
 
         let mut data_writer = ManifestWriter::new(

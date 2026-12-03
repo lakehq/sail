@@ -242,6 +242,7 @@ pub(crate) async fn commit_snapshot_operation(
         }
         let mut expiration: Option<Expiration> = None;
         let mut staged_delete_cleanup: Option<CreatedPathCleanup> = None;
+        let mut _staged_delete_guard = None;
         let prepared = match &mut operation {
             ProcedureCommitOperation::Stats(operation) => {
                 operation
@@ -321,6 +322,7 @@ pub(crate) async fn commit_snapshot_operation(
                     )
                     .await?;
                 staged_delete_cleanup = Some(prepared.cleanup);
+                _staged_delete_guard = Some(prepared.cleanup_guard);
                 prepared.operation
             }
         };
