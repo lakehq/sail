@@ -468,7 +468,8 @@ mod tests {
     fn resolve_write_target_rejects_both_wap_id_and_branch() {
         let ctx = session_with(&[(SPARK_WAP_BRANCH, "wap"), (SPARK_WAP_ID, "id1")]);
         let meta = sample_metadata(true);
-        let err = resolve_write_target(&ctx, Some(&meta), &[], None).unwrap_err();
+        let err = resolve_write_target(&ctx, Some(&meta), &[], None)
+            .expect_err("setting both wap.id and wap.branch must fail");
         assert!(
             err.to_string()
                 .contains("Cannot set both WAP ID and branch, but got ID [id1] and branch [wap]")
@@ -495,21 +496,24 @@ mod tests {
         // instead of silently recreating it from main.
         let mut dropped_meta = meta.clone();
         dropped_meta.refs.remove("audit");
-        let err = target_snapshot(&dropped_meta, &resolved.commit_target).unwrap_err();
+        let err = target_snapshot(&dropped_meta, &resolved.commit_target)
+            .expect_err("dropped explicit branch must fail");
         assert!(
             err.to_string()
                 .contains("Cannot use branch (does not exist): audit")
         );
 
         // Non-existent explicit branch fails.
-        let err = resolve_write_target(&ctx, Some(&meta), &[], Some("missing")).unwrap_err();
+        let err = resolve_write_target(&ctx, Some(&meta), &[], Some("missing"))
+            .expect_err("missing explicit branch must fail");
         assert!(
             err.to_string()
                 .contains("Cannot use branch (does not exist): missing")
         );
 
         // Tag as explicit branch fails.
-        let err = resolve_write_target(&ctx, Some(&meta), &[], Some("v1")).unwrap_err();
+        let err = resolve_write_target(&ctx, Some(&meta), &[], Some("v1"))
+            .expect_err("tag as explicit branch must fail");
         assert!(err.to_string().contains("v1 is a tag, not a branch"));
     }
 
@@ -528,7 +532,8 @@ mod tests {
         );
 
         let tag_ctx = session_with(&[(SPARK_WAP_BRANCH, "v1")]);
-        let err = resolve_write_target(&tag_ctx, Some(&meta), &[], None).unwrap_err();
+        let err = resolve_write_target(&tag_ctx, Some(&meta), &[], None)
+            .expect_err("tag as wap branch must fail");
         assert!(err.to_string().contains("v1 is a tag, not a branch"));
     }
 
