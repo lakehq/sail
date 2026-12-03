@@ -31,8 +31,8 @@ use url::Url;
 static DEFAULT_AWS_CONFIG: OnceCell<SdkConfig> = OnceCell::const_new();
 
 /// The retry strategy for discovering the region of an S3 bucket.
-/// The discovery is a single HTTP request that the object store
-/// does not retry, unlike the requests of the S3 client.
+/// The discovery is a single HTTP request that `object_store` sends without retries,
+/// unlike the requests of its S3 client. Every error is retried, including a missing bucket.
 const BUCKET_REGION_RETRY_STRATEGY: RetryStrategy = RetryStrategy::ExponentialBackoff {
     max_count: 3,
     initial_delay: Duration::from_millis(500),
