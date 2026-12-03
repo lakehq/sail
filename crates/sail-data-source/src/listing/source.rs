@@ -214,6 +214,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         }
         let partition_directories_only = options.iter().any(|layer| matches!(layer, OptionLayer::TablePropertyList {items} if items.iter().any(|(key,value)|key == sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY && value == "true")));
         let path = read_option(&options, "basePath");
+        let partition_time_zone = read_option(&options, "timeZone").map(str::to_owned);
         let mut read_format = T::read(ctx, options.clone())?;
         let hadoop_paths = path.is_some() || recursive;
         let sampling =
@@ -402,6 +403,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only,
+            partition_time_zone,
             compression,
         })?;
         Ok(Arc::new(source))
@@ -465,6 +467,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only: false,
+            partition_time_zone: None,
             compression: CompressionTypeVariant::UNCOMPRESSED,
         })?
         .with_registered_read(RegisteredReadOptions {

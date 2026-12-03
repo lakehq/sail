@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use datafusion::arrow::array::{RecordBatch, Scalar, UInt32Array, new_empty_array};
+use datafusion::arrow::array::{RecordBatch, Scalar, UInt32Array};
 use datafusion::arrow::compute::kernels::cmp::not_distinct;
 use datafusion::arrow::compute::take_record_batch;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
@@ -24,7 +24,7 @@ use datafusion::physical_plan::{EmptyRecordBatchStream, ExecutionPlan};
 use datafusion_common::cast::as_uint32_array;
 use datafusion_common::{
     DataFusionError, Result, exec_datafusion_err, exec_err, internal_datafusion_err, internal_err,
-    not_impl_err, plan_err,
+    plan_err,
 };
 use futures::StreamExt;
 use object_store::path::Path;
@@ -35,7 +35,10 @@ use crate::formats::parquet::writer::resources::MIN_DYNAMIC_ROW_GROUP_BYTES;
 use crate::formats::parquet::writer::task::{
     ClosingFile, DirectoryWriter, FileFactory, try_reserve,
 };
-use crate::listing::partition_write::{has_valid_array_layout, partition_directory_values};
+use crate::listing::partition_write::{
+    append_partition_directory, check_partition_column as check_listing_partition_column,
+    partition_directory_values_for_field,
+};
 
 /// The values of the partition columns as they are written in the directory names.
 type PartitionKey = Vec<String>;
@@ -61,13 +64,14 @@ impl KeyRows {
 
 /// Splits batches by the values of the partition columns.
 pub(super) struct PartitionRouter {
-    /// The partition columns with their data types in the schema of the input.
-    columns: Vec<(String, DataType)>,
+    /// The partition columns in the schema of the input.
+    columns: Vec<FieldRef>,
     /// The indices of the partition columns in the input schema.
     column_indices: Vec<usize>,
     /// The indices of the columns that are written to the files.
     file_indices: Vec<usize>,
     file_schema: SchemaRef,
+    session_timezone: Option<Arc<str>>,
     converter: Option<RowConverter>,
 }
 
@@ -84,9 +88,9 @@ impl PartitionRouter {
         let columns = column_indices
             .iter()
             .map(|index| {
-                let field = input_schema.field(*index);
-                check_partition_column(field)?;
-                Ok((field.name().clone(), field.data_type().clone()))
+                let field = Arc::clone(&input_schema.fields()[*index]);
+                check_partition_column(&field)?;
+                Ok(field)
             })
             .collect::<Result<Vec<_>>>()?;
         let file_indices = input_schema
@@ -102,8 +106,14 @@ impl PartitionRouter {
             column_indices,
             file_indices,
             file_schema,
+            session_timezone: None,
             converter: None,
         })
+    }
+
+    pub(super) fn with_session_timezone(mut self, session_timezone: Option<&str>) -> Self {
+        self.session_timezone = session_timezone.map(Arc::from);
+        self
     }
 
     /// The schema of the files, which is the input schema without the partition columns.
@@ -259,7 +269,13 @@ impl PartitionRouter {
             .columns
             .iter()
             .zip(keys.columns())
-            .map(|((_, data_type), values)| partition_directory_values(data_type, values))
+            .map(|(field, values)| {
+                partition_directory_values_for_field(
+                    field,
+                    values,
+                    self.session_timezone.as_deref(),
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok((0..keys.num_rows())
             .map(|row| names.iter().map(|x| x.value(row).to_string()).collect())
@@ -279,12 +295,12 @@ impl PartitionRouter {
     }
 
     /// Returns the directory of the files for the partition key.
-    fn directory(&self, table_path: &Path, key: &PartitionKey) -> Path {
+    fn directory(&self, table_path: &Path, key: &PartitionKey) -> Result<Path> {
         self.columns
             .iter()
             .zip(key)
-            .fold(table_path.clone(), |path, ((column, _), value)| {
-                path.join(format!("{column}={value}"))
+            .try_fold(table_path.clone(), |path, (field, value)| {
+                append_partition_directory(path, field.name(), value)
             })
     }
 }
@@ -292,17 +308,7 @@ impl PartitionRouter {
 /// Checks that the values of the partition column can be written
 /// in the names of the partition directories.
 pub(super) fn check_partition_column(column: &Field) -> Result<()> {
-    let data_type = column.data_type();
-    if has_valid_array_layout(data_type)
-        && partition_directory_values(data_type, &new_empty_array(data_type)).is_ok()
-    {
-        Ok(())
-    } else {
-        not_impl_err!(
-            "Parquet write does not support the data type {data_type} of partition column {}",
-            column.name()
-        )
-    }
+    check_listing_partition_column(column, "Parquet")
 }
 
 /// Returns whether all rows of a non-empty batch are known to have the values
@@ -636,21 +642,21 @@ impl PartitionedWriter {
                 continue;
             }
             let rows = part.take(&data)?;
-            self.directory(part.key).write(factory, &rows).await?;
+            self.directory(part.key)?.write(factory, &rows).await?;
         }
         Ok(())
     }
 
     /// Returns the open directory of the partition key, which is opened if it is not open.
-    fn directory(&mut self, key: PartitionKey) -> &mut DirectoryWriter {
+    fn directory(&mut self, key: PartitionKey) -> Result<&mut DirectoryWriter> {
         match self.open.entry(key) {
-            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let directory = self.router.directory(&self.table_path, entry.key());
-                entry.insert(DirectoryWriter::starting_at(
+                let directory = self.router.directory(&self.table_path, entry.key())?;
+                Ok(entry.insert(DirectoryWriter::starting_at(
                     directory,
                     self.clustered_files,
-                ))
+                )))
             }
         }
     }
@@ -775,7 +781,8 @@ impl PartitionedWriter {
                             // The directory of the next rows is open as well.
                             self.start_close(&mut writer, factory, 1).await?;
                         }
-                        let directory = self.router.directory(&self.table_path, overflow.key(id)?);
+                        let directory =
+                            self.router.directory(&self.table_path, overflow.key(id)?)?;
                         &mut current.insert((id, DirectoryWriter::new(directory))).1
                     }
                 };

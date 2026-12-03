@@ -814,7 +814,11 @@ async fn write_files(
         let output = DirectoryWriter::new(task.table_path.clone());
         (TaskOutput::Directory(output), Arc::clone(&input_schema))
     } else {
-        let router = PartitionRouter::try_new(&input_schema, &task.partition_columns)?;
+        let session_tz = sail_common_datafusion::session::time_zone::spark_session_time_zone(
+            task.context.session_config().options(),
+        );
+        let router = PartitionRouter::try_new(&input_schema, &task.partition_columns)?
+            .with_session_timezone(session_tz);
         let schema = Arc::clone(router.file_schema());
         let output = PartitionedWriter::new(
             router,
