@@ -1,0 +1,10 @@
+[
+  {
+    "key": "spark.wap.branch",
+    "doc": "Target Iceberg branch for Write-Audit-Publish (WAP) reads and writes when table property 'write.wap.enabled' is true."
+  },
+  {
+    "key": "spark.wap.id",
+    "doc": "Write-Audit-Publish (WAP) snapshot identifier for staging Iceberg commits without advancing a branch when table property 'write.wap.enabled' is true."
+  }
+]
