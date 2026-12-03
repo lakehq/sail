@@ -2474,6 +2474,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 planned_table,
                 input,
                 rewrite_data_files,
+                predicate,
             }) => {
                 let call: sail_common_datafusion::lakeprocedure::LakeProcedureCall =
                     serde_json::from_str(&call).map_err(|e| {
@@ -2493,6 +2494,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     call,
                     &planned_table,
                     &rewrite_data_files,
+                    &predicate,
                     input,
                 )?;
                 procedure.validate()?;
@@ -3978,6 +3980,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })?;
             let planned_table = procedure_exec.serialized_table()?;
             let rewrite_data_files = procedure_exec.serialized_rewrite_data_files()?;
+            let predicate = procedure_exec.serialized_predicate()?;
             let input = procedure_exec
                 .input()
                 .map(|input| {
@@ -3994,6 +3997,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 planned_table,
                 input,
                 rewrite_data_files,
+                predicate,
             })
         } else if let Some(write) = node.downcast_ref::<HivePartitionWriteExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -7644,9 +7648,14 @@ mod tests {
                 arguments: vec![],
             },
         };
-        let implementation: Arc<dyn ExecutionPlan> = Arc::new(
-            IcebergProcedureExec::try_new_from_serialized_table(call.clone(), "")?,
-        );
+        let implementation: Arc<dyn ExecutionPlan> =
+            Arc::new(IcebergProcedureExec::try_new_from_serialized(
+                call.clone(),
+                "",
+                "",
+                r#"{"Constant":true}"#,
+                None,
+            )?);
         let plan: Arc<dyn ExecutionPlan> = Arc::new(LakeProcedureExec::try_new(
             call.clone(),
             implementation,
@@ -7662,7 +7671,14 @@ mod tests {
 
         assert_eq!(decoded.call(), &call);
         assert_eq!(decoded.schema(), procedure.schema());
-        assert!(decoded.input().is::<IcebergProcedureExec>());
+        let decoded_inner = decoded
+            .input()
+            .downcast_ref::<IcebergProcedureExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded inner is not IcebergProcedureExec"))?;
+        assert_eq!(
+            decoded_inner.serialized_predicate()?,
+            r#"{"Constant":true}"#
+        );
         assert_eq!(
             decoded.root_placement(),
             LakeProcedureRootPlacement::Distributed
