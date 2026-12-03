@@ -104,17 +104,35 @@ pub(crate) struct EncodedDeletionVectorFile {
     pub entries: Vec<DataFile>,
 }
 
-pub(crate) fn encode_deletion_vectors(
-    data_url: &Url,
-    vectors: Vec<DeletionVector>,
+pub(crate) struct DeletionVectorEncoder<'a> {
+    data_url: &'a Url,
     target_size: usize,
-) -> Result<Vec<EncodedDeletionVectorFile>> {
-    let mut bytes = PUFFIN_MAGIC.to_vec();
-    let mut blobs = Vec::new();
-    let mut entries = Vec::new();
-    let mut files = Vec::new();
-    let mut footer_size = 0;
-    for mut vector in vectors {
+    bytes: Vec<u8>,
+    blobs: Vec<serde_json::Value>,
+    entries: Vec<DataFile>,
+    footer_size: usize,
+}
+
+impl<'a> DeletionVectorEncoder<'a> {
+    pub(crate) fn new(data_url: &'a Url, target_size: usize) -> Self {
+        Self {
+            data_url,
+            target_size,
+            bytes: PUFFIN_MAGIC.to_vec(),
+            blobs: Vec::new(),
+            entries: Vec::new(),
+            footer_size: 0,
+        }
+    }
+
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        mut vector: DeletionVector,
+    ) -> Result<Option<EncodedDeletionVectorFile>> {
         let blob = encode_blob(&mut vector.positions)?;
         let size = blob.len() as i64;
         let mut descriptor = serde_json::json!({
@@ -122,7 +140,7 @@ pub(crate) fn encode_deletion_vectors(
             "fields": [2147483645],
             "snapshot-id": -1,
             "sequence-number": -1,
-            "offset": bytes.len(),
+            "offset": self.bytes.len(),
             "length": size,
             "properties": {
                 "referenced-data-file": vector.referenced_data_file,
@@ -133,21 +151,28 @@ pub(crate) fn encode_deletion_vectors(
             .map_err(|error| DataFusionError::External(Box::new(error)))?
             .len()
             + 1;
-        if !entries.is_empty()
-            && bytes.len() + blob.len() + footer_size + descriptor_size + 32 > target_size
+        let mut rolled = None;
+        if !self.entries.is_empty()
+            && self.bytes.len() + blob.len() + self.footer_size + descriptor_size + 32
+                > self.target_size
         {
-            files.push(finish_encoded_puffin(data_url, bytes, blobs, entries)?);
-            bytes = PUFFIN_MAGIC.to_vec();
-            blobs = Vec::new();
-            entries = Vec::new();
-            footer_size = 0;
-            descriptor["offset"] = serde_json::json!(bytes.len());
+            let prev_bytes = std::mem::replace(&mut self.bytes, PUFFIN_MAGIC.to_vec());
+            let prev_blobs = std::mem::take(&mut self.blobs);
+            let prev_entries = std::mem::take(&mut self.entries);
+            self.footer_size = 0;
+            rolled = Some(finish_encoded_puffin(
+                self.data_url,
+                prev_bytes,
+                prev_blobs,
+                prev_entries,
+            )?);
+            descriptor["offset"] = serde_json::json!(self.bytes.len());
         }
-        let offset = bytes.len() as i64;
-        bytes.extend_from_slice(&blob);
-        blobs.push(descriptor);
-        footer_size += descriptor_size;
-        entries.push(DataFile {
+        let offset = self.bytes.len() as i64;
+        self.bytes.extend_from_slice(&blob);
+        self.blobs.push(descriptor);
+        self.footer_size += descriptor_size;
+        self.entries.push(DataFile {
             content: DataContentType::PositionDeletes,
             file_path: String::new(),
             file_format: DataFileFormat::Puffin,
@@ -171,11 +196,20 @@ pub(crate) fn encode_deletion_vectors(
             sort_order_id: None,
             first_row_id: None,
         });
+        Ok(rolled)
     }
-    if !entries.is_empty() {
-        files.push(finish_encoded_puffin(data_url, bytes, blobs, entries)?);
+
+    pub(crate) fn finish(self) -> Result<Option<EncodedDeletionVectorFile>> {
+        if self.entries.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(finish_encoded_puffin(
+            self.data_url,
+            self.bytes,
+            self.blobs,
+            self.entries,
+        )?))
     }
-    Ok(files)
 }
 
 pub(crate) async fn write_deletion_vectors(
@@ -184,9 +218,21 @@ pub(crate) async fn write_deletion_vectors(
     vectors: Vec<DeletionVector>,
     target_size: usize,
 ) -> Result<Vec<DataFile>> {
-    let encoded = encode_deletion_vectors(data_url, vectors, target_size)?;
+    let mut encoder = DeletionVectorEncoder::new(data_url, target_size);
     let mut files = Vec::new();
-    for item in encoded {
+    for vector in vectors {
+        if let Some(item) = encoder.push(vector)? {
+            store_ctx
+                .prefixed
+                .put(
+                    &object_store::path::Path::from(item.relative_name.as_str()),
+                    Bytes::from(item.bytes).into(),
+                )
+                .await?;
+            files.extend(item.entries);
+        }
+    }
+    if let Some(item) = encoder.finish()? {
         store_ctx
             .prefixed
             .put(
