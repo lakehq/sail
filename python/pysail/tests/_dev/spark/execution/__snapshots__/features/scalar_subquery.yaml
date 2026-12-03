@@ -4011,10 +4011,10 @@ data:
       SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
         ProjectionExec: expr=[#0@0 as #3, #0@0 + scalar_subquery(<pending>) as #4]
           ProjectionExec: expr=[id@0 as #0]
-            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+            RangeExec: start=1, end=3, step=1, num_partitions=4, projection=[0]
       ProjectionExec: expr=[#1@0 as #2]
         ProjectionExec: expr=[id@0 as #1]
-          RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
+          RangeExec: start=0, end=0, step=1, num_partitions=4, projection=[0]
 
 
     initial_physical_plan_with_stats:
@@ -4022,10 +4022,10 @@ data:
       SortExec: expr=[#3@0 ASC], preserve_partitioning=[false], statistics=[Rows=Exact(2), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
         ProjectionExec: expr=[#0@0 as #3, #0@0 + scalar_subquery(<pending>) as #4], statistics=[Rows=Exact(2), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
           ProjectionExec: expr=[id@0 as #0], statistics=[Rows=Exact(2), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0))]]
-            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0], statistics=[Rows=Exact(2), Bytes=Absent, [(Col[0]: Null=Exact(0))]]
+            RangeExec: start=1, end=3, step=1, num_partitions=4, projection=[0], statistics=[Rows=Exact(2), Bytes=Absent, [(Col[0]: Null=Exact(0))]]
       ProjectionExec: expr=[#1@0 as #2], statistics=[Rows=Exact(0), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0))]]
         ProjectionExec: expr=[id@0 as #1], statistics=[Rows=Exact(0), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0))]]
-          RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0], statistics=[Rows=Exact(0), Bytes=Absent, [(Col[0]: Null=Exact(0))]]
+          RangeExec: start=0, end=0, step=1, num_partitions=4, projection=[0], statistics=[Rows=Exact(0), Bytes=Absent, [(Col[0]: Null=Exact(0))]]
 
 
     initial_physical_plan_with_schema:
@@ -4033,10 +4033,10 @@ data:
       SortExec: expr=[#3@0 ASC], preserve_partitioning=[false], schema=[#3:Int64, #4:Int64;N]
         ProjectionExec: expr=[#0@0 as #3, #0@0 + scalar_subquery(<pending>) as #4], schema=[#3:Int64, #4:Int64;N]
           ProjectionExec: expr=[id@0 as #0], schema=[#0:Int64]
-            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0], schema=[id:Int64]
+            RangeExec: start=1, end=3, step=1, num_partitions=4, projection=[0], schema=[id:Int64]
       ProjectionExec: expr=[#1@0 as #2], schema=[#2:Int64]
         ProjectionExec: expr=[id@0 as #1], schema=[#1:Int64]
-          RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0], schema=[id:Int64]
+          RangeExec: start=0, end=0, step=1, num_partitions=4, projection=[0], schema=[id:Int64]
 
 
     physical_plan after OutputRequirements:
@@ -4045,10 +4045,10 @@ data:
         SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
           ProjectionExec: expr=[#0@0 as #3, #0@0 + scalar_subquery(<pending>) as #4]
             ProjectionExec: expr=[id@0 as #0]
-              RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+              RangeExec: start=1, end=3, step=1, num_partitions=4, projection=[0]
       ProjectionExec: expr=[#1@0 as #2]
         ProjectionExec: expr=[id@0 as #1]
-          RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
+          RangeExec: start=0, end=0, step=1, num_partitions=4, projection=[0]
 
 
     physical_plan after aggregate_statistics:
@@ -4088,7 +4088,16 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
-    SAME TEXT AS ABOVE
+    ScalarSubqueryExec: subqueries=1
+      OutputRequirementExec: order_by=[(#3@0, asc)], dist_by=SinglePartition
+        SortPreservingMergeExec: [#3@0 ASC]
+          ProjectionExec: expr=[#0@0 as #3, #0@0 + scalar_subquery(<pending>) as #4]
+            ProjectionExec: expr=[id@0 as #0]
+              RangeExec: start=1, end=3, step=1, num_partitions=4, projection=[0]
+      ProjectionExec: expr=[#1@0 as #2]
+        ProjectionExec: expr=[id@0 as #1]
+          RangeExec: start=0, end=0, step=1, num_partitions=4, projection=[0]
+
 
     physical_plan after OptimizeScanPartitions:
     SAME TEXT AS ABOVE
@@ -4102,20 +4111,20 @@ data:
     physical_plan after ProjectionPushdown:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#3@0, asc)], dist_by=SinglePartition
-        SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
+        SortPreservingMergeExec: [#3@0 ASC]
           ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+            RangeExec: start=1, end=3, step=1, num_partitions=4, projection=[0]
       ProjectionExec: expr=[id@0 as #2]
-        RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
+        RangeExec: start=0, end=0, step=1, num_partitions=4, projection=[0]
 
 
     physical_plan after OutputRequirements:
     ScalarSubqueryExec: subqueries=1
-      SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
+      SortPreservingMergeExec: [#3@0 ASC]
         ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-          RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+          RangeExec: start=1, end=3, step=1, num_partitions=4, projection=[0]
       ProjectionExec: expr=[id@0 as #2]
-        RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
+        RangeExec: start=0, end=0, step=1, num_partitions=4, projection=[0]
 
 
     physical_plan after LimitAggregation:
@@ -4140,15 +4149,7 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureCooperative:
-    ScalarSubqueryExec: subqueries=1
-      SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
-        ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-          CooperativeExec
-            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
-      ProjectionExec: expr=[id@0 as #2]
-        CooperativeExec
-          RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
-
+    SAME TEXT AS ABOVE
 
     physical_plan after FilterPushdown(Post):
     SAME TEXT AS ABOVE
@@ -4177,51 +4178,53 @@ data:
     physical_plan:
     ProjectionExec: expr=[#3@0 as v, #4@1 as shifted]
       ScalarSubqueryExec: subqueries=1
-        SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
+        SortPreservingMergeExec: [#3@0 ASC]
           ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-            CooperativeExec
-              RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+            RangeExec: start=1, end=3, step=1, num_partitions=4, projection=[0]
         ProjectionExec: expr=[id@0 as #2]
-          CooperativeExec
-            RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
+          RangeExec: start=0, end=0, step=1, num_partitions=4, projection=[0]
 
 
     == Physical Plan ==
     ProjectionExec: expr=[#3@0 as v, #4@1 as shifted]
       ScalarSubqueryExec: subqueries=1
-        SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
+        SortPreservingMergeExec: [#3@0 ASC]
           ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-            CooperativeExec
-              RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+            RangeExec: start=1, end=3, step=1, num_partitions=4, projection=[0]
         ProjectionExec: expr=[id@0 as #2]
-          CooperativeExec
-            RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
+          RangeExec: start=0, end=0, step=1, num_partitions=4, projection=[0]
 
 
     == Distributed Plan ==
     === stage 0 ===
     inputs=[]
     mode=Pipelined
-    partitions=1
+    partitions=4
     distribution=RoundRobinBatch(channels=1)
     placement=Worker
     ProjectionExec: expr=[id@0 as #2]
-      CooperativeExec
-        RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
+      RangeExec: start=0, end=0, step=1, num_partitions=4, projection=[0]
 
     === stage 1 ===
     inputs=[StageInput(stage=0, mode=Broadcast)]
+    mode=Pipelined
+    partitions=4
+    distribution=RoundRobinBatch(channels=1)
+    placement=Worker
+    ScalarSubqueryExec: subqueries=1
+      ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
+        RangeExec: start=1, end=3, step=1, num_partitions=4, projection=[0]
+      StageInputExec: input=0, partitioning=UnknownPartitioning(1)
+
+    === stage 2 ===
+    inputs=[StageInput(stage=1, mode=Merge)]
     mode=Pipelined
     partitions=1
     distribution=RoundRobinBatch(channels=1)
     placement=Worker
     ProjectionExec: expr=[#3@0 as v, #4@1 as shifted]
-      ScalarSubqueryExec: subqueries=1
-        SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
-          ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-            CooperativeExec
-              RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
-        StageInputExec: input=0, partitioning=UnknownPartitioning(1)
+      SortPreservingMergeExec: [#3@0 ASC]
+        StageInputExec: input=0, partitioning=UnknownPartitioning(4)
 ---
 name: "test_empty_scalar_subquery_result"
 data:

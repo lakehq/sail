@@ -99,7 +99,10 @@ const TASK_PARTITIONS: usize = 4;
 
 fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask {
     ParquetWriteTask {
-        publisher: Publisher::Rename { store },
+        publisher: Publisher::Rename {
+            store,
+            local_fs_root: false,
+        },
         table_path: Path::from("table"),
         write_id: WRITE_ID,
         partition,

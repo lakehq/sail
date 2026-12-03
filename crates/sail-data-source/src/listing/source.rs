@@ -18,7 +18,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
-use object_store::{ObjectMeta, ObjectStore};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
     DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode, SourceInfo,
@@ -32,6 +32,7 @@ use uuid::Uuid;
 use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
 };
+use crate::listing::staging::is_not_a_directory;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
 use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
@@ -279,11 +280,10 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             }
             None => {
                 let format = T::name();
-                if hadoop_paths
-                    && matches!(format, "csv" | "json" | "parquet")
+                if matches!(format, "csv" | "json" | "parquet" | "avro" | "arrow")
                     && !sampled_files.iter().any(|sample| {
                         !sample.objects.is_empty()
-                            || (format != "parquet" && sample.has_listed_file)
+                            || (matches!(format, "csv" | "json") && sample.has_listed_file)
                     })
                 {
                     return plan_err!(
@@ -497,7 +497,9 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)
                     || (catalog_managed && listing_target_nonempty(ctx, &url).await?)
                 {
-                    return plan_err!("listing table path already exists: {path}");
+                    return plan_err!(
+                        "[PATH_ALREADY_EXISTS] Path {path} already exists. Set mode as \"overwrite\" to overwrite the existing path."
+                    );
                 }
                 false
             }
@@ -528,20 +530,32 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
 }
 
 async fn listing_target_exists(ctx: &dyn Session, url: &Url) -> Result<bool> {
-    // For file systems, treat the target as existing even if it is an empty directory.
+    // For file systems, treat the target as existing even if it is an empty directory,
+    // regular file, or symlink.
     if url.scheme() == "file"
         && let Ok(path) = url.to_file_path()
-        && path.exists()
     {
-        return Ok(true);
+        // `components().as_path()` strips non-root trailing separators so POSIX
+        // `exists()` / `symlink_metadata()` do not fail with `ENOTDIR` on regular files.
+        let path = path.components().as_path();
+        return Ok(path.exists() || path.symlink_metadata().is_ok());
     }
     listing_target_nonempty(ctx, url).await
 }
 
 async fn listing_target_nonempty(ctx: &dyn Session, url: &Url) -> Result<bool> {
-    let path = ListingTableUrl::try_new(url.clone(), None)?;
-    let store = ctx.runtime_env().object_store(&path)?;
-    Ok(store.list(Some(path.prefix())).try_next().await?.is_some())
+    let table_url = ListingTableUrl::try_new(url.clone(), None)?;
+    let store = ctx.runtime_env().object_store(&table_url)?;
+    let prefix = table_url.prefix();
+    if !prefix.as_ref().is_empty() && store.head(prefix).await.is_ok() {
+        return Ok(true);
+    }
+    let mut files = store.list(Some(prefix));
+    match files.try_next().await {
+        Ok(first) => Ok(first.is_some()),
+        Err(e) if is_not_a_directory(&e) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Builds a listing [`TableSchema`] whose file columns and partition columns

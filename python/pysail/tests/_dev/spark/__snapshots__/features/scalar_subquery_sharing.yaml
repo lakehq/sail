@@ -45,15 +45,17 @@ data:
         ProjectionExec: expr=[scalar_subquery(<pending>) as #10, scalar_subquery(<pending>) as #11, scalar_subquery(<pending>) as #12, scalar_subquery(<pending>) as #13]
           PlaceholderRowExec
         ProjectionExec: expr=[sum(range.#0)@0 as #1]
-          AggregateExec: mode=Single, gby=[], aggr=[sum(range.#0)]
-            ProjectionExec: expr=[id@0 as #0]
-              CooperativeExec
-                RangeExec: start=0, end=10, step=1, num_partitions=1, projection=[0]
+          AggregateExec: mode=Final, gby=[], aggr=[sum(range.#0)]
+            CoalescePartitionsExec
+              AggregateExec: mode=Partial, gby=[], aggr=[sum(range.#0)]
+                ProjectionExec: expr=[id@0 as #0]
+                  RangeExec: start=0, end=10, step=1, num_partitions=4, projection=[0]
         ProjectionExec: expr=[max(__auto_generated_subquery_name.#5)@0 as #6]
-          AggregateExec: mode=Single, gby=[], aggr=[max(__auto_generated_subquery_name.#5)]
-            ProjectionExec: expr=[id@0 as #5]
-              CooperativeExec
-                RangeExec: start=0, end=5, step=1, num_partitions=1, projection=[0]
+          AggregateExec: mode=Final, gby=[], aggr=[max(__auto_generated_subquery_name.#5)]
+            CoalescePartitionsExec
+              AggregateExec: mode=Partial, gby=[], aggr=[max(__auto_generated_subquery_name.#5)]
+                ProjectionExec: expr=[id@0 as #5]
+                  RangeExec: start=0, end=5, step=1, num_partitions=4, projection=[0]
 ---
 name: "test_scalar_subqueries_over_different_catalog_tables_with_the_same_schema_are_not_shared"
 data:

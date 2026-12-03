@@ -73,33 +73,31 @@ def test_ordered_collect_list_and_array_agg(ordered):
 
 
 @pytest.mark.parametrize(
-    ("direction", "expected"),
+    ("direction", "start", "end", "step", "expected"),
     [
-        ("ASC", [(0, [0, 3, 6, 9]), (1, [1, 4, 7, 10]), (2, [2, 5, 8, 11])]),
-        ("DESC", [(0, [9, 6, 3, 0]), (1, [10, 7, 4, 1]), (2, [11, 8, 5, 2])]),
+        ("ASC", 0, 12, 1, [(0, [0, 3, 6, 9]), (1, [1, 4, 7, 10]), (2, [2, 5, 8, 11])]),
+        ("DESC", 11, -1, -1, [(0, [9, 6, 3, 0]), (1, [10, 7, 4, 1]), (2, [11, 8, 5, 2])]),
     ],
 )
-def test_ordered_collect_list_over_pre_sorted_input(local_cluster_spark, direction, expected):
+def test_ordered_collect_list_over_pre_sorted_input(local_cluster_spark, direction, start, end, step, expected):
     spark = local_cluster_spark
     query = f"""
         SELECT id % 3 AS g, collect_list(id) WITHIN GROUP (ORDER BY id {direction}) AS ids
-        FROM range(0, 12, 1, 3)
+        FROM range({start}, {end}, {step}, 3)
         GROUP BY id % 3
     """  # noqa: S608
     df = spark.sql(query)
     assert sorted(rows(df)) == expected
 
-    # The partial aggregate reads input that is already sorted on the ORDER BY key, so
-    # DataFusion's `OptimizeAggregateOrder` marks the aggregate as pre-ordered
-    # (`with_beneficial_ordering(true)`) before the plan is sent to the workers.
+    # The partial aggregate reads input that is already sorted on the ORDER BY key
+    # directly from `RangeExec`, so DataFusion's `OptimizeAggregateOrder` marks the
+    # aggregate as pre-ordered (`with_beneficial_ordering(true)`) without inserting a
+    # `SortExec` before the plan is sent to the workers.
     plan = [line.strip() for line in df._explain_string().splitlines()]  # noqa: SLF001
     partial = next(i for i, line in enumerate(plan) if line.startswith("AggregateExec: mode=Partial"))
     assert "array_agg(" in plan[partial]
     below = [line for line in plan[partial + 1 :] if not line.startswith("ProjectionExec:")]
-    sort = "SortExec: expr=[id@0 ASC]" if direction == "ASC" else "SortExec: expr=[id@0 DESC NULLS LAST]"
-    assert below[0].startswith(sort)
-    assert "preserve_partitioning=[true]" in below[0]
-    assert below[1].startswith("RangeExec:")
+    assert below[0].startswith("RangeExec:")
 
 
 def test_grouped_collect_set(local_cluster_spark):

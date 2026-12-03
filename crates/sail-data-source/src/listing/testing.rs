@@ -199,6 +199,7 @@ impl FaultStore {
         match mode {
             Mode::Rename => Publisher::Rename {
                 store: self.clone(),
+                local_fs_root: false,
             },
             Mode::Multipart => Publisher::Multipart {
                 store: self.clone(),

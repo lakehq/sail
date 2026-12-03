@@ -213,17 +213,17 @@ Feature: Delta Lake File Layout
       Given statement
         """
         INSERT INTO delta_layout_skipping_numeric
-        SELECT id, CAST(id AS DOUBLE) AS value FROM range(1, 11)
+        SELECT id, CAST(id AS DOUBLE) AS value FROM range(1, 11, 1, 1)
         """
       Given statement
         """
         INSERT INTO delta_layout_skipping_numeric
-        SELECT id, CAST(id AS DOUBLE) AS value FROM range(100001, 100011)
+        SELECT id, CAST(id AS DOUBLE) AS value FROM range(100001, 100011, 1, 1)
         """
       Given statement
         """
         INSERT INTO delta_layout_skipping_numeric
-        SELECT id, CAST(id AS DOUBLE) AS value FROM range(200001, 200011)
+        SELECT id, CAST(id AS DOUBLE) AS value FROM range(200001, 200011, 1, 1)
         """
       Then data files in location count is 3
       When query
@@ -322,12 +322,12 @@ Feature: Delta Lake File Layout
       Given statement
         """
         INSERT INTO delta_layout_skipping_nulls
-        SELECT id, concat('value_', cast(id AS STRING)) AS optional_col FROM range(0, 10)
+        SELECT id, concat('value_', cast(id AS STRING)) AS optional_col FROM range(0, 10, 1, 1)
         """
       Given statement
         """
         INSERT INTO delta_layout_skipping_nulls
-        SELECT id + 10 AS id, CAST(NULL AS STRING) AS optional_col FROM range(0, 10)
+        SELECT id + 10 AS id, CAST(NULL AS STRING) AS optional_col FROM range(0, 10, 1, 1)
         """
       Given statement
         """
@@ -335,7 +335,7 @@ Feature: Delta Lake File Layout
         SELECT
           id + 20 AS id,
           CASE WHEN id % 2 = 0 THEN concat('value_', cast(id AS STRING)) ELSE CAST(NULL AS STRING) END AS optional_col
-        FROM range(0, 10)
+        FROM range(0, 10, 1, 1)
         """
       Then data files in location count is 3
       When query

@@ -10,7 +10,7 @@ Feature: Join reorder propagates selective dimension keys before fact joins
       INSERT OVERWRITE DIRECTORY {{ facts.sql }} USING parquet
       SELECT CASE WHEN id % 10 = 9 THEN NULL ELSE id % 10 END AS k,
              id AS ticket, CAST(1 AS BIGINT) AS amount
-      FROM range(100)
+      FROM range(0, 100, 1, 1)
       """
     Given statement template
       """

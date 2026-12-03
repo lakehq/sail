@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
 use datafusion::datasource::listing::ListingTableUrl;
-use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache};
+use datafusion::execution::cache::cache_manager::{
+    CachedFileMetadataEntry, FileMetadataCache, ListFilesCache,
+};
 use datafusion::execution::cache::{Cache, CacheEntryInfo};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use object_store::path::{Path, PathPart};
@@ -68,6 +70,25 @@ pub fn listing_table_ref(url: &ListingTableUrl, session_id: &str) -> TableRefere
 pub fn scoped_listing_url(url: &ListingTableUrl, session_id: &str) -> ListingTableUrl {
     url.clone()
         .with_table_ref(listing_table_ref(url, session_id))
+}
+
+/// Evicts cached file listings on `object_store_url` (within `session_id` for `memory`
+/// stores, or shared across sessions otherwise) whose path is an ancestor of, equal to,
+/// or a descendant of `prefix`.
+pub fn invalidate_listing_cache_prefix(
+    cache: &ListFilesCache,
+    object_store_url: &ObjectStoreUrl,
+    session_id: &str,
+    prefix: &Path,
+) {
+    let scope = TableReference::bare(cache_scope(object_store_url, session_id).as_ref());
+    let is_memory = object_store_url.as_str().starts_with("memory:");
+    for key in cache.list_entries().into_keys() {
+        let same_scope = key.table.as_ref() == Some(&scope) || (!is_memory && key.table.is_none());
+        if same_scope && (key.path.prefix_matches(prefix) || prefix.prefix_matches(&key.path)) {
+            cache.remove(&key);
+        }
+    }
 }
 
 /// Returns a view of the shared file metadata cache whose keys are scoped to one object store
@@ -294,6 +315,66 @@ mod tests {
             vec![path]
         );
         assert!(bucket_b.list_entries().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn invalidate_listing_cache_prefix_evicts_overlapping_prefixes_in_scope() -> Result<()> {
+        use datafusion::execution::cache::TableScopedPath;
+        use datafusion::execution::cache::cache_manager::CachedFileList;
+
+        use crate::file_listing_cache::MokaFileListingCache;
+
+        let cache = MokaFileListingCache::new(None, None);
+        let put = |url: &str, session: &str, path: &str| -> Result<TableScopedPath> {
+            let listing = ListingTableUrl::parse(format!("{url}/{path}/"))?;
+            let key = TableScopedPath {
+                table: Some(listing_table_ref(&listing, session)),
+                path: Path::from(path),
+            };
+            cache.put(&key, CachedFileList::new(vec![]));
+            Ok(key)
+        };
+
+        let s3_a = ObjectStoreUrl::parse("s3://bucket-a")?;
+        let memory = ObjectStoreUrl::parse("memory://")?;
+
+        let parent = put("s3://bucket-a", "s1", "warehouse/table")?;
+        let child = put("s3://bucket-a", "s1", "warehouse/table/p=1")?;
+        let sibling = put("s3://bucket-a", "s1", "warehouse/table_other")?;
+        let other_bucket = put("s3://bucket-b", "s1", "warehouse/table")?;
+        let mem_s1 = put("memory://", "s1", "warehouse/table")?;
+        let mem_s2 = put("memory://", "s2", "warehouse/table")?;
+        let unscoped = TableScopedPath {
+            table: None,
+            path: Path::from("warehouse/table/p=2"),
+        };
+        cache.put(&unscoped, CachedFileList::new(vec![]));
+
+        // Writing a child partition evicts the cached parent listing, leaving siblings and other
+        // buckets untouched.
+        invalidate_listing_cache_prefix(
+            &cache,
+            &s3_a,
+            "s2",
+            &Path::from("warehouse/table/p=2/sub"),
+        );
+        assert!(!cache.contains_key(&parent));
+        assert!(!cache.contains_key(&unscoped));
+        assert!(cache.contains_key(&child));
+        assert!(cache.contains_key(&sibling));
+        assert!(cache.contains_key(&other_bucket));
+
+        // Overwriting the parent table evicts cached child partition listings.
+        invalidate_listing_cache_prefix(&cache, &s3_a, "s1", &Path::from("warehouse/table"));
+        assert!(!cache.contains_key(&child));
+        assert!(cache.contains_key(&sibling));
+        assert!(cache.contains_key(&other_bucket));
+
+        // Memory-store invalidation stays isolated to the session.
+        invalidate_listing_cache_prefix(&cache, &memory, "s1", &Path::from("warehouse/table"));
+        assert!(!cache.contains_key(&mem_s1));
+        assert!(cache.contains_key(&mem_s2));
         Ok(())
     }
 }
