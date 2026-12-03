@@ -446,13 +446,7 @@ impl ExecutionPlan for IcebergManifestScanExec {
                                         .min();
                                     let future_min_seq = manifests[idx..]
                                         .iter()
-                                        .map(|m| {
-                                            if m.min_sequence_number > 0 {
-                                                m.min_sequence_number
-                                            } else {
-                                                m.sequence_number
-                                            }
-                                        })
+                                        .map(|m| m.min_sequence_number.min(m.sequence_number))
                                         .min();
                                     let min_data_seq = match (current_min_seq, future_min_seq) {
                                         (Some(a), Some(b)) => Some(a.min(b)),

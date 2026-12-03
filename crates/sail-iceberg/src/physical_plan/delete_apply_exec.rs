@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_stream::try_stream;
 use async_trait::async_trait;
@@ -19,6 +19,7 @@ use datafusion::datasource::physical_plan::{
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::context::TaskContext;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
@@ -825,6 +826,7 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
                 metadata_size_hint,
                 fetch_concurrency,
                 &eq_delete_cache,
+                context.memory_pool(),
             )
             .await?;
 
@@ -1007,6 +1009,10 @@ struct LoadedEqualityDelete {
     converter: RowConverter,
     /// Encoded rows from the equality-delete file.
     deleted_rows: HashSet<OwnedRow>,
+    /// Estimated heap footprint in bytes accounted in `_reservation`.
+    size_bytes: usize,
+    /// Query memory-pool reservation released automatically when this delete set is dropped.
+    _reservation: MemoryReservation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1064,6 +1070,8 @@ pub(crate) fn resolve_equality_key_fields(
     Ok(key_fields)
 }
 
+const DEFAULT_EQUALITY_DELETE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct EqualityDeleteCacheKey {
     table_url: String,
@@ -1073,20 +1081,198 @@ struct EqualityDeleteCacheKey {
     key_signature: Vec<(Vec<String>, DataType)>,
 }
 
-/// Concurrent, deduplicated per-scan cache of decoded [`LoadedEqualityDelete`] sets so
-/// partition-level / unpartitioned equality-delete files are read and hashed at most once.
+struct RetainedEqualityDelete {
+    value: Arc<LoadedEqualityDelete>,
+    bytes: usize,
+    last_used: u64,
+}
+
 #[derive(Default)]
+struct EqualityDeleteCacheState {
+    retained: HashMap<EqualityDeleteCacheKey, RetainedEqualityDelete>,
+    in_flight:
+        HashMap<EqualityDeleteCacheKey, Weak<tokio::sync::OnceCell<Arc<LoadedEqualityDelete>>>>,
+    retained_bytes: usize,
+    clock: u64,
+}
+
+enum CacheLookup {
+    Hit(Arc<LoadedEqualityDelete>),
+    InFlight(Arc<tokio::sync::OnceCell<Arc<LoadedEqualityDelete>>>),
+}
+
+/// Bounded, concurrent, deduplicated per-scan cache of decoded [`LoadedEqualityDelete`] sets.
+///
+/// Retained entries are bounded by `max_bytes` (with LRU eviction) and every decoded delete set
+/// reserves its memory in the query [`MemoryPool`] for the lifetime of its `Arc`. Concurrent
+/// requests for the same delete file deduplicate via a weak `OnceCell` registry so the file is
+/// fetched and hashed at most once while in-flight.
 pub(crate) struct EqualityDeleteCache {
-    entries: Mutex<
-        HashMap<EqualityDeleteCacheKey, Arc<tokio::sync::OnceCell<Arc<LoadedEqualityDelete>>>>,
-    >,
+    max_bytes: usize,
+    state: Mutex<EqualityDeleteCacheState>,
+}
+
+impl Default for EqualityDeleteCache {
+    fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_EQUALITY_DELETE_CACHE_MAX_BYTES)
+    }
+}
+
+impl EqualityDeleteCache {
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            state: Mutex::new(EqualityDeleteCacheState::default()),
+        }
+    }
+
+    fn lookup_or_register(&self, key: &EqualityDeleteCacheKey) -> Result<CacheLookup> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| DataFusionError::Internal("EqualityDeleteCache mutex poisoned".into()))?;
+        guard.clock = guard.clock.wrapping_add(1);
+        let tick = guard.clock;
+        if let Some(entry) = guard.retained.get_mut(key) {
+            entry.last_used = tick;
+            return Ok(CacheLookup::Hit(Arc::clone(&entry.value)));
+        }
+        if let Some(cell) = guard.in_flight.get(key).and_then(Weak::upgrade) {
+            return Ok(CacheLookup::InFlight(cell));
+        }
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        guard.in_flight.insert(key.clone(), Arc::downgrade(&cell));
+        Ok(CacheLookup::InFlight(cell))
+    }
+
+    fn insert_retained(
+        &self,
+        key: EqualityDeleteCacheKey,
+        loaded: Arc<LoadedEqualityDelete>,
+    ) -> Result<()> {
+        let bytes = loaded.size_bytes;
+        let mut evicted = Vec::new();
+        {
+            let mut guard = self.state.lock().map_err(|_| {
+                DataFusionError::Internal("EqualityDeleteCache mutex poisoned".into())
+            })?;
+            guard.in_flight.retain(|_, weak| weak.strong_count() > 0);
+            if bytes > self.max_bytes {
+                return Ok(());
+            }
+            if let Some(existing) = guard.retained.remove(&key) {
+                guard.retained_bytes = guard.retained_bytes.saturating_sub(existing.bytes);
+                evicted.push(existing.value);
+            }
+            while guard.retained_bytes.saturating_add(bytes) > self.max_bytes {
+                let Some(lru_key) = guard
+                    .retained
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(removed) = guard.retained.remove(&lru_key) {
+                    guard.retained_bytes = guard.retained_bytes.saturating_sub(removed.bytes);
+                    evicted.push(removed.value);
+                }
+            }
+            if guard.retained_bytes.saturating_add(bytes) <= self.max_bytes {
+                guard.clock = guard.clock.wrapping_add(1);
+                let tick = guard.clock;
+                guard.retained.insert(
+                    key,
+                    RetainedEqualityDelete {
+                        value: loaded,
+                        bytes,
+                        last_used: tick,
+                    },
+                );
+                guard.retained_bytes = guard.retained_bytes.saturating_add(bytes);
+            }
+        }
+        drop(evicted);
+        Ok(())
+    }
+
+    fn evict_one_lru(&self) -> Result<bool> {
+        let evicted = {
+            let mut guard = self.state.lock().map_err(|_| {
+                DataFusionError::Internal("EqualityDeleteCache mutex poisoned".into())
+            })?;
+            let Some(lru_key) = guard
+                .retained
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                return Ok(false);
+            };
+            guard.retained.remove(&lru_key).map(|removed| {
+                guard.retained_bytes = guard.retained_bytes.saturating_sub(removed.bytes);
+                removed.value
+            })
+        };
+        let had_entry = evicted.is_some();
+        drop(evicted);
+        Ok(had_entry)
+    }
+
+    #[cfg(test)]
+    fn retained_stats(&self) -> (usize, usize) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.retained.len(), guard.retained_bytes)
+    }
 }
 
 impl fmt::Debug for EqualityDeleteCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EqualityDeleteCache")
+            .field("max_bytes", &self.max_bytes)
             .finish_non_exhaustive()
     }
+}
+
+fn try_grow_with_eviction(
+    reservation: &mut MemoryReservation,
+    delta: usize,
+    cache: &EqualityDeleteCache,
+) -> Result<()> {
+    if delta == 0 {
+        return Ok(());
+    }
+    loop {
+        match reservation.try_grow(delta) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if !cache.evict_one_lru()? {
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+fn estimate_equality_delete_bytes(
+    deleted_rows: &HashSet<OwnedRow>,
+    row_payload_bytes: usize,
+    key_fields: &[EqualityKeyField],
+) -> usize {
+    let table_bytes = deleted_rows
+        .capacity()
+        .saturating_mul(std::mem::size_of::<OwnedRow>() + std::mem::size_of::<usize>());
+    let key_meta_bytes = key_fields
+        .iter()
+        .map(|f| {
+            std::mem::size_of::<EqualityKeyField>()
+                + f.data_column_path.iter().map(String::len).sum::<usize>()
+        })
+        .sum::<usize>();
+    table_bytes
+        .saturating_add(row_payload_bytes)
+        .saturating_add(key_meta_bytes)
+        .max(std::mem::size_of::<LoadedEqualityDelete>())
 }
 
 async fn load_single_equality_delete(
@@ -1094,6 +1280,8 @@ async fn load_single_equality_delete(
     delete_file: &EqualityDeleteFile,
     key_fields: Vec<EqualityKeyField>,
     metadata_size_hint: Option<usize>,
+    memory_pool: &Arc<dyn MemoryPool>,
+    cache: &EqualityDeleteCache,
 ) -> Result<LoadedEqualityDelete> {
     let sort_fields: Vec<SortField> = key_fields
         .iter()
@@ -1112,19 +1300,39 @@ async fn load_single_equality_delete(
         metadata_size_hint,
     )
     .await?;
+    let mut reservation = MemoryConsumer::new("IcebergEqualityDeleteSet").register(memory_pool);
     let mut deleted_rows = HashSet::new();
+    let mut row_payload_bytes = 0usize;
+    let mut reserved_bytes = 0usize;
     for key_columns in key_batches {
         let rows = converter
             .convert_columns(&key_columns)
             .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
         for row_index in 0..rows.num_rows() {
-            deleted_rows.insert(rows.row(row_index).owned());
+            let owned = rows.row(row_index).owned();
+            let row_len = owned.as_ref().len();
+            if deleted_rows.insert(owned) {
+                row_payload_bytes = row_payload_bytes.saturating_add(row_len);
+            }
         }
+        let estimated =
+            estimate_equality_delete_bytes(&deleted_rows, row_payload_bytes, &key_fields);
+        if estimated > reserved_bytes {
+            try_grow_with_eviction(&mut reservation, estimated - reserved_bytes, cache)?;
+            reserved_bytes = estimated;
+        }
+    }
+    let final_bytes = estimate_equality_delete_bytes(&deleted_rows, row_payload_bytes, &key_fields);
+    if final_bytes > reserved_bytes {
+        try_grow_with_eviction(&mut reservation, final_bytes - reserved_bytes, cache)?;
+        reserved_bytes = final_bytes;
     }
     Ok(LoadedEqualityDelete {
         key_fields,
         converter,
         deleted_rows,
+        size_bytes: reserved_bytes,
+        _reservation: reservation,
     })
 }
 
@@ -1136,6 +1344,7 @@ async fn load_equality_deletes_cached(
     metadata_size_hint: Option<usize>,
     concurrency: usize,
     cache: &EqualityDeleteCache,
+    memory_pool: &Arc<dyn MemoryPool>,
 ) -> Result<Vec<Arc<LoadedEqualityDelete>>> {
     if delete_files.is_empty() {
         return Ok(Vec::new());
@@ -1167,31 +1376,31 @@ async fn load_equality_deletes_cached(
             equality_ids: delete_file.equality_ids.clone(),
             key_signature,
         };
-        let cell = {
-            let mut guard = cache.entries.lock().map_err(|_| {
-                DataFusionError::Internal("EqualityDeleteCache mutex poisoned".into())
-            })?;
-            Arc::clone(
-                guard
-                    .entry(cache_key)
-                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
-            )
-        };
+        let lookup = cache.lookup_or_register(&cache_key)?;
         let df_cloned = delete_file.clone();
+        let pool = Arc::clone(memory_pool);
         tasks.push(async move {
-            let loaded = cell
-                .get_or_try_init(|| async move {
-                    load_single_equality_delete(
-                        store_ctx,
-                        &df_cloned,
-                        key_fields,
-                        metadata_size_hint,
-                    )
-                    .await
-                    .map(Arc::new)
-                })
-                .await?;
-            Ok::<Arc<LoadedEqualityDelete>, DataFusionError>(Arc::clone(loaded))
+            match lookup {
+                CacheLookup::Hit(loaded) => Ok(loaded),
+                CacheLookup::InFlight(cell) => {
+                    let loaded = cell
+                        .get_or_try_init(|| async move {
+                            load_single_equality_delete(
+                                store_ctx,
+                                &df_cloned,
+                                key_fields,
+                                metadata_size_hint,
+                                &pool,
+                                cache,
+                            )
+                            .await
+                            .map(Arc::new)
+                        })
+                        .await?;
+                    cache.insert_retained(cache_key, Arc::clone(loaded))?;
+                    Ok::<Arc<LoadedEqualityDelete>, DataFusionError>(Arc::clone(loaded))
+                }
+            }
         });
     }
 
@@ -1208,6 +1417,8 @@ async fn load_equality_deletes(
     iceberg_schema: &IcebergSchema,
     metadata_size_hint: Option<usize>,
 ) -> Result<Vec<LoadedEqualityDelete>> {
+    let pool: Arc<dyn MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
     let cache = EqualityDeleteCache::default();
     let loaded = load_equality_deletes_cached(
         "test://table",
@@ -1217,6 +1428,7 @@ async fn load_equality_deletes(
         metadata_size_hint,
         4,
         &cache,
+        &pool,
     )
     .await?;
     loaded
@@ -1241,6 +1453,8 @@ async fn load_equality_deletes(
                     .collect(),
                 converter,
                 deleted_rows: arc.deleted_rows.clone(),
+                size_bytes: arc.size_bytes,
+                _reservation: MemoryConsumer::new("test").register(&pool),
             })
         })
         .collect()
@@ -2300,10 +2514,14 @@ mod tests {
         for row_index in 0..delete_rows.num_rows() {
             deleted_rows.insert(delete_rows.row(row_index).owned());
         }
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
         let equality_deletes = vec![LoadedEqualityDelete {
             key_fields,
             converter,
             deleted_rows,
+            size_bytes: 0,
+            _reservation: MemoryConsumer::new("test").register(&pool),
         }];
 
         let mask =
@@ -2331,10 +2549,14 @@ mod tests {
             .unwrap();
         let mut deleted_rows = HashSet::new();
         deleted_rows.insert(delete_rows.row(0).owned());
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
         let equality_deletes = vec![LoadedEqualityDelete {
             key_fields,
             converter,
             deleted_rows,
+            size_bytes: 0,
+            _reservation: MemoryConsumer::new("test").register(&pool),
         }];
 
         let mask = compute_delete_mask(&batch, 0, &positions, &equality_deletes).unwrap();
@@ -2349,5 +2571,133 @@ mod tests {
         let batch = make_batch();
         let mask = compute_delete_mask(&batch, 0, &RoaringTreemap::new(), &[]).unwrap();
         assert!((0..mask.len()).all(|i| mask.value(i)));
+    }
+
+    #[tokio::test]
+    async fn equality_delete_cache_bounds_memory_and_deduplicates_concurrent_loads() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let table_url = Url::parse("memory:///eq_cache_test/").unwrap();
+        let store_ctx = StoreContext::new(store.clone(), &table_url).unwrap();
+        let ice_schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields([Arc::new(crate::spec::types::NestedField::required(
+                1,
+                "id",
+                crate::spec::types::Type::Primitive(crate::spec::types::PrimitiveType::Long),
+            ))])
+            .build()
+            .unwrap();
+        let eq_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new("id", DataType::Int64, false).with_metadata(
+                HashMap::from([(
+                    parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(),
+                    "1".to_string(),
+                )]),
+            ),
+        ]));
+
+        let mut delete_files = Vec::new();
+        for idx in 0..2i64 {
+            let ids: Vec<i64> = (idx * 100..(idx + 1) * 100).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&eq_schema),
+                vec![Arc::new(Int64Array::from(ids))],
+            )
+            .unwrap();
+            let mut buf = Vec::new();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut buf, Arc::clone(&eq_schema), None)
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let size = buf.len() as u64;
+            let rel = format!("data/eq-{idx}.parquet");
+            store_ctx
+                .prefixed
+                .put(&ObjectPath::from(rel.as_str()), buf.into())
+                .await
+                .unwrap();
+            delete_files.push(EqualityDeleteFile {
+                path: rel,
+                size,
+                file_format: DataFileFormat::Parquet,
+                equality_ids: vec![1],
+            });
+        }
+
+        // 1. Concurrent deduplication + memory reservation accounting.
+        let unbounded: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let cache = EqualityDeleteCache::default();
+        let (a, b) = tokio::try_join!(
+            load_equality_deletes_cached(
+                table_url.as_str(),
+                &store_ctx,
+                &delete_files[0..1],
+                &ice_schema,
+                None,
+                2,
+                &cache,
+                &unbounded,
+            ),
+            load_equality_deletes_cached(
+                table_url.as_str(),
+                &store_ctx,
+                &delete_files[0..1],
+                &ice_schema,
+                None,
+                2,
+                &cache,
+                &unbounded,
+            ),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&a[0], &b[0]));
+        let one_set_bytes = a[0].size_bytes;
+        assert!(one_set_bytes > 0);
+        drop(a);
+        drop(b);
+
+        // 2. Bounded cache + GreedyMemoryPool pressure evicts idle LRU entries so the second
+        //    delete file fits within a pool sized for ~1.5 delete sets, and releases all memory
+        //    once the cache is dropped.
+        let tight_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(one_set_bytes + one_set_bytes / 2));
+        let bounded_cache = EqualityDeleteCache::with_max_bytes(one_set_bytes);
+        let first = load_equality_deletes_cached(
+            table_url.as_str(),
+            &store_ctx,
+            &delete_files[0..1],
+            &ice_schema,
+            None,
+            1,
+            &bounded_cache,
+            &tight_pool,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounded_cache.retained_stats(), (1, one_set_bytes));
+        assert_eq!(tight_pool.reserved(), one_set_bytes);
+        drop(first);
+
+        let second = load_equality_deletes_cached(
+            table_url.as_str(),
+            &store_ctx,
+            &delete_files[1..2],
+            &ice_schema,
+            None,
+            1,
+            &bounded_cache,
+            &tight_pool,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounded_cache.retained_stats().0, 1);
+        assert!(bounded_cache.retained_stats().1 <= one_set_bytes);
+        drop(second);
+        drop(bounded_cache);
+        assert_eq!(tight_pool.reserved(), 0);
     }
 }

@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use datafusion::common::Result;
-use datafusion::common::assert_eq_or_internal_err;
 use datafusion::common::tree_node::TreeNode;
+use datafusion::common::{Result, assert_eq_or_internal_err};
 use datafusion::config::ConfigOptions;
 use datafusion::physical_expr::conjunction;
 use datafusion::physical_expr::expressions::{Column, DynamicFilterTracking};
