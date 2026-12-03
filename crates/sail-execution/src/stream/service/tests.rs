@@ -16,6 +16,10 @@ use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
 use sail_common::server::ServerBuilder;
+use sail_common_datafusion::error::{
+    CommonErrorCause, PythonErrorCause, RemoteError, StreamAbortedError,
+};
+use sail_python_udf::error::PyErrExtractor;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -29,6 +33,7 @@ use crate::error::ExecutionResult;
 use crate::id::{JobId, TaskKey, TaskStreamKey, TaskStreamKeySet};
 use crate::rpc::{ClientOptions, server_options};
 use crate::shuffle::ShuffleCompression;
+use crate::stream::error::TaskStreamError;
 use crate::stream::r#gen::TaskStreamTicket;
 use crate::stream::local::memory::MemoryStream;
 use crate::stream::local::queue::StreamMemory;
@@ -368,5 +373,234 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
         assert_eq!(result??, 0);
     }
     assert_eq!(count.load(Ordering::SeqCst), 1000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
+-> Result<(), TestError> {
+    struct AbortedFetcher(Option<RemoteError>);
+
+    #[tonic::async_trait]
+    impl TaskStreamFetcher<TaskStreamKeySet> for AbortedFetcher {
+        async fn fetch(
+            &self,
+            _key: TaskStreamKeySet,
+            sender: oneshot::Sender<ExecutionResult<TaskStreamSource>>,
+        ) -> ExecutionResult<()> {
+            let err = TaskStreamError::aborted(self.0.clone());
+            let _ = sender.send(Ok(Box::pin(futures::stream::iter([Err(err)]))));
+            Ok(())
+        }
+    }
+
+    for remote in [
+        None,
+        Some(RemoteError {
+            cause: CommonErrorCause::Python(PythonErrorCause {
+                summary: "ValueError: bad row".to_string(),
+                traceback: None,
+            }),
+        }),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
+            Box::new(AbortedFetcher(remote.clone())),
+            ShuffleCompression::None,
+        );
+        let service = FlightServiceServer::new(server);
+        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+            ServerBuilder::new("test", server_options())
+                .add_service(service, None)
+                .await
+                .serve(listener, std::future::pending())
+                .await
+                .map_err(|e| e.to_string())
+        }));
+        let options = ClientOptions {
+            enable_tls: false,
+            host: address.ip().to_string(),
+            port: address.port(),
+            flight_connection_count: NonZeroUsize::MIN,
+            flight_initial_stream_window_size: None,
+            flight_initial_connection_window_size: None,
+        };
+        let client = TaskStreamFlightClient::new(options, TaskStreamOwner::Worker);
+        let keys = TaskStreamKeySet::from(TaskStreamKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+            channel: 0,
+        });
+        let mut stream = client
+            .fetch_task_streams(keys, Arc::new(Schema::empty()))
+            .await?;
+        let next = stream.next().await;
+        match (&remote, next) {
+            (None, Some(Err(err @ TaskStreamError::Aborted(StreamAbortedError(None))))) => {
+                let df_err = datafusion::common::DataFusionError::External(Box::new(err));
+                assert!(matches!(
+                    CommonErrorCause::new::<PyErrExtractor>(&df_err),
+                    CommonErrorCause::StreamAborted(None)
+                ));
+            }
+            (
+                Some(_),
+                Some(Err(
+                    err @ TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
+                        cause: CommonErrorCause::Python(PythonErrorCause { .. }),
+                    }))),
+                )),
+            ) => {
+                let df_err = datafusion::common::DataFusionError::External(Box::new(err));
+                assert!(matches!(
+                    CommonErrorCause::new::<PyErrExtractor>(&df_err),
+                    CommonErrorCause::StreamAborted(Some(inner))
+                        if matches!(
+                            inner.as_ref(),
+                            CommonErrorCause::Python(PythonErrorCause { summary, .. })
+                                if summary == "ValueError: bad row"
+                        )
+                ));
+            }
+            other => return Err(format!("unexpected Flight abort item: {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn flight_resends_narrow_and_stacked_dictionaries_and_nested_element_containers()
+-> Result<(), TestError> {
+    use datafusion::arrow::array::{
+        BooleanArray, Int8Array, Int16Array, ListArray, RunArray, UnionArray,
+    };
+    use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    use datafusion::arrow::datatypes::{Int8Type, Int16Type, UnionFields, UnionMode};
+
+    let elem_list_ty = DataType::List(Arc::new(Field::new("element", DataType::Utf8, true)));
+    let dict_bool_ty = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Boolean));
+    let dict_list_ty =
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(elem_list_ty.clone()));
+    let stacked_dict_ty = DataType::Dictionary(
+        Box::new(DataType::Int8),
+        Box::new(DataType::Dictionary(
+            Box::new(DataType::Int8),
+            Box::new(DataType::Utf8),
+        )),
+    );
+    let ree_ty = DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int16, false)),
+        Arc::new(Field::new(
+            "values",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            true,
+        )),
+    );
+    let union_fields: UnionFields = [(
+        0i8,
+        Arc::new(Field::new(
+            "u",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            true,
+        )),
+    )]
+    .into_iter()
+    .collect();
+    let union_ty = DataType::Union(union_fields.clone(), UnionMode::Sparse);
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("db", dict_bool_ty, true),
+        Field::new("dl", dict_list_ty, true),
+        Field::new("sd", stacked_dict_ty, true),
+        Field::new("ree", ree_ty, true),
+        Field::new("un", union_ty, false),
+    ]));
+
+    let mk_batch = |tag: &str| -> Result<RecordBatch, TestError> {
+        let db = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), None, Some(1)]),
+            Arc::new(BooleanArray::from(vec![true, false])),
+        )?;
+        let list_vals = ListArray::new(
+            Arc::new(Field::new("element", DataType::Utf8, true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 1, 2])),
+            Arc::new(StringArray::from(vec![
+                format!("{tag}_0"),
+                format!("{tag}_1"),
+            ])),
+            None,
+        );
+        let dl = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(1), Some(0), None]),
+            Arc::new(list_vals),
+        )?;
+        let inner_sd = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), None, Some(1)]),
+            Arc::new(StringArray::from(vec![
+                format!("in_{tag}_a"),
+                format!("in_{tag}_b"),
+            ])),
+        )?;
+        let sd = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), Some(1), Some(2)]),
+            Arc::new(inner_sd),
+        )?;
+        let ree_vals = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), Some(1)]),
+            Arc::new(StringArray::from(vec![
+                format!("r_{tag}_0"),
+                format!("r_{tag}_1"),
+            ])),
+        )?;
+        let ree = RunArray::<Int16Type>::try_new(&Int16Array::from(vec![2i16, 3]), &ree_vals)?;
+        let u_child = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), Some(1), None]),
+            Arc::new(StringArray::from(vec![
+                format!("u_{tag}_0"),
+                format!("u_{tag}_1"),
+            ])),
+        )?;
+        let un = UnionArray::try_new(
+            union_fields.clone(),
+            ScalarBuffer::from(vec![0i8, 0, 0]),
+            None,
+            vec![Arc::new(u_child)],
+        )?;
+        Ok(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(db),
+                Arc::new(dl),
+                Arc::new(sd),
+                Arc::new(ree),
+                Arc::new(un),
+            ],
+        )?)
+    };
+
+    let b1 = mk_batch("t1")?;
+    let b2 = mk_batch("t2")?;
+    let source =
+        Box::pin(futures::stream::iter([Ok(b1.clone()), Ok(b2.clone())])) as TaskStreamSource;
+    let encoded =
+        encode_task_stream(source, ShuffleCompression::Zstd).map_err(|e| e.to_string())?;
+    let decoded: Vec<RecordBatch> = decode_task_stream(encoded, Arc::clone(&schema))
+        .try_collect()
+        .await?;
+    assert_eq!(decoded.len(), 2);
+    for (got, want) in decoded.iter().zip([&b1, &b2]) {
+        assert_eq!(got.schema(), schema);
+        assert_eq!(
+            cast(got.column(0), &DataType::Boolean)?.as_ref(),
+            cast(want.column(0), &DataType::Boolean)?.as_ref()
+        );
+        assert_eq!(
+            cast(got.column(2), &DataType::Utf8)?.as_ref(),
+            cast(want.column(2), &DataType::Utf8)?.as_ref()
+        );
+    }
     Ok(())
 }

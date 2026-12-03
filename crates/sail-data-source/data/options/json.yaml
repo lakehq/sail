@@ -646,3 +646,66 @@
         - option.use_unsafe_row
         - option.useUnsafeRow
       parser: crate::options::parsers::parse_string
+
+- key: max_open_files_per_task
+  description: |
+    (Writing) The maximum number of partition directories to which one write task writes
+    at the same time when writing partitioned data.
+    The value must be greater than `0`.
+    Defaults to the Sail configuration option `parquet.max_open_files_per_task`.
+  supported: true
+  rust_type: std::num::NonZeroUsize
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - max_open_files_per_task
+        - maxOpenFilesPerTask
+      parser: crate::options::parsers::parse_non_zero_usize
+
+- key: write_success_file
+  description: |
+    (Writing) Whether to write an empty file named `_SUCCESS` to the output directory
+    after all files of a write have been written.
+    The file is not written when the write fails.
+    Defaults to the Sail configuration option `parquet.write_success_file`.
+  supported: true
+  rust_type: bool
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - write_success_file
+        - writeSuccessFile
+        - mapreduce.fileoutputcommitter.marksuccessfuljobs
+      parser: crate::options::parsers::parse_bool
+    - type: table_property
+      keys:
+        - option.write_success_file
+        - option.writeSuccessFile
+        - option.mapreduce.fileoutputcommitter.marksuccessfuljobs
+      parser: crate::options::parsers::parse_bool
+
+- key: max_records_per_file
+  description: |
+    (Writing) The maximum number of rows in each JSON file.
+    When a file has this number of rows, the write task continues with a new file.
+    If the value is `0` or negative, there is no limit.
+    Defaults to the Sail configuration option `parquet.max_records_per_file`.
+  supported: true
+  rust_type: i64
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - max_records_per_file
+        - maxRecordsPerFile
+      parser: crate::options::parsers::parse_i64
+    - type: table_property
+      keys:
+        - option.max_records_per_file
+        - option.maxRecordsPerFile
+      parser: crate::options::parsers::parse_i64

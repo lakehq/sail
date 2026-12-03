@@ -4,6 +4,7 @@ pub mod error;
 pub mod formats;
 pub mod listing;
 pub mod options;
+pub mod remote_checkpoint;
 pub mod reuse;
 mod url;
 mod utils;

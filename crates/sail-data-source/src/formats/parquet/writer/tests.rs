@@ -7,12 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
-    FixedSizeBinaryArray, FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array,
-    Int64Builder, IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
-    LargeListArray, LargeListViewArray, ListArray, ListViewArray, MapArray, MapBuilder, NullArray,
-    PrimitiveArray, RecordBatch, RecordBatchOptions, RunArray, StringArray, StringBuilder,
-    StringViewArray, StructArray, UInt32Array, UnionArray, make_array, new_null_array,
+    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, Decimal128Array,
+    DictionaryArray, DurationNanosecondArray, FixedSizeBinaryArray, FixedSizeListArray,
+    Float32Array, Float64Array, Int32Array, Int64Array, Int64Builder, IntervalDayTimeArray,
+    IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeListArray, LargeListViewArray,
+    ListArray, ListViewArray, MapArray, MapBuilder, NullArray, PrimitiveArray, RecordBatch,
+    RecordBatchOptions, RunArray, StringArray, StringBuilder, StringViewArray, StructArray,
+    UInt32Array, UnionArray, make_array, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{SortOptions, can_cast_types, cast, concat, concat_batches, take};
@@ -24,7 +25,6 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::listing::helpers::pruned_partition_list;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -71,14 +71,12 @@ use sail_common_datafusion::data_type::{
     contains_dictionary, map_dictionaries, without_dictionaries,
 };
 use sail_common_datafusion::error::panic_message;
-use sail_common_datafusion::extension::{TaskCommitMessages, task_context_with_extension};
+use sail_common_datafusion::extension::{TaskAttemptNumber, task_context_with_extension};
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use uuid::Uuid;
 
-use crate::formats::parquet::write::plan_writer_input;
-use crate::formats::parquet::writer::encoder::{logical_size, row_group_byte_limit};
-use crate::formats::parquet::writer::exec::ParquetWriteExec;
+use crate::formats::parquet::writer::encoder::{logical_size, row_group_fit};
 use crate::formats::parquet::writer::file::{MAX_UPLOAD_CONCURRENCY, ParquetFileWriter};
 use crate::formats::parquet::writer::resources::{EncodeLimits, EncodeResources};
 use crate::formats::parquet::writer::schema::file_schema;
@@ -86,10 +84,13 @@ use crate::formats::parquet::writer::task::{
     ParquetWriteMetrics, ParquetWriteTask, write_partition,
 };
 use crate::listing::commit::{
-    FileWriteCommitExec, job_commit, staged_files, writer_output_batch, writer_output_schema,
+    FileWriteCommitExec, WRITER_OUTPUT_BATCH_ROWS, WriterOutputs, writer_output_schema,
 };
+use crate::listing::helpers::pruned_partition_list;
 use crate::listing::staging::{Publisher, StagedFile, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
+use crate::listing::writer::exec::FileWriteExec as ParquetWriteExec;
+use crate::listing::writer::{FormatFileWriter, plan_writer_input};
 
 const WRITE_ID: Uuid = Uuid::from_u128(0x0f1e2d3c_4b5a_4978_8a9b_acbdcedfe0f1);
 
@@ -98,11 +99,14 @@ const TASK_PARTITIONS: usize = 4;
 
 fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask {
     ParquetWriteTask {
-        publisher: Publisher::Rename { store },
+        publisher: Publisher::Rename {
+            store,
+            local_fs_root: false,
+        },
         table_path: Path::from("table"),
         write_id: WRITE_ID,
         partition,
-        partitions: TASK_PARTITIONS,
+        partitions: TASK_PARTITIONS.max(partition + 1),
         file_suffix: ".parquet".to_string(),
         partition_columns: vec![],
         options: TableParquetOptions::default(),
@@ -215,7 +219,7 @@ fn file_writer(
     part_size: usize,
     resources: Arc<EncodeResources>,
 ) -> Result<ParquetFileWriter> {
-    let upload = StagedUpload::direct(store, location.clone(), part_size);
+    let upload = StagedUpload::direct(store, location.clone(), part_size, MAX_UPLOAD_CONCURRENCY);
     ParquetFileWriter::try_new(
         upload,
         location,
@@ -227,7 +231,7 @@ fn file_writer(
     )
 }
 
-fn default_file_writer(
+pub(super) fn default_file_writer(
     store: Arc<dyn ObjectStore>,
     schema: SchemaRef,
     props: WriterProperties,
@@ -260,38 +264,15 @@ async fn run_task_for_metric(
         .ok_or_else(|| internal_datafusion_err!("missing metric {metric}"))
 }
 
-/// The output of a writer task, and the commit messages that the task
-/// gives to whoever runs it.
-struct TaskStream {
-    stream: BoxStream<'static, Result<RecordBatch>>,
-    messages: Arc<TaskCommitMessages>,
-}
+type TaskStream = BoxStream<'static, Result<RecordBatch>>;
 
-impl Stream for TaskStream {
-    type Item = Result<RecordBatch>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.stream.poll_next_unpin(cx)
-    }
-}
-
-/// Executes a writer task as a job runner does, which gives the task
-/// a place for its commit message in its task context.
 fn task_stream(
-    mut task: ParquetWriteTask,
+    task: ParquetWriteTask,
     input: SendableRecordBatchStream,
     reservation: MemoryReservation,
     metrics: ParquetWriteMetrics,
 ) -> TaskStream {
-    let messages = Arc::new(TaskCommitMessages::default());
-    task.context = task_context_with_extension(&task.context, Arc::clone(&messages));
-    TaskStream {
-        stream: write_partition(task, input, reservation, metrics).boxed(),
-        messages,
-    }
+    write_partition(task, input, reservation, metrics).boxed()
 }
 
 fn task_stream_with_pool(
@@ -316,26 +297,18 @@ fn alive_tasks() -> usize {
         .num_alive_tasks()
 }
 
-/// The staged files of the commit messages that a writer task has given.
-fn message_files(messages: &TaskCommitMessages) -> Result<Vec<StagedFile>> {
-    let messages = messages.end();
-    if messages.is_empty() {
-        return Err(internal_datafusion_err!("missing commit messages"));
-    }
-    let (files, valid) = staged_files(&Path::from("table"), messages);
-    valid?;
-    Ok(files)
-}
-
-/// Reads the output of a writer task to its end, and returns the staged files
-/// of its commit message.
+/// Reads the output batches of a single writer task to completion and returns
+/// its decoded staged files.
 async fn read_files(output: TaskStream) -> Result<Vec<StagedFile>> {
-    let TaskStream { stream, messages } = output;
-    let batches: Vec<_> = stream.try_collect().await?;
-    let files = message_files(&messages)?;
-    // The output is one row with the number of rows of the files.
+    let batches: Vec<_> = output.try_collect().await?;
+    let mut outputs = WriterOutputs::default();
+    let mut files = Vec::new();
+    for batch in &batches {
+        outputs.add_batch(&Path::from("table"), batch, &mut files)?;
+    }
+    let (total_rows, any_retried) = outputs.single_partition_summary()?;
     let count = files.iter().map(|file| file.num_rows).sum();
-    assert_eq!(batches, vec![writer_output_batch(count, TASK_PARTITIONS)?]);
+    assert_eq!((total_rows, any_retried), (count, false));
     Ok(files)
 }
 
@@ -779,6 +752,7 @@ async fn test_tasks_that_share_a_small_memory_pool_write_their_files() -> Result
         .map(|partition| {
             let mut task = large_file_task(&store, Mode::Multipart);
             task.partition = partition;
+            task.partitions = 8;
             task.options.global.max_row_group_size = 1024 * 1024;
             let (schema, batches, pool) = (Arc::clone(&schema), batches.clone(), Arc::clone(&pool));
             tokio::spawn(tokio::time::timeout(
@@ -1383,13 +1357,20 @@ fn check_rows_by_key(
     let mut expected: BTreeMap<Vec<Option<String>>, Vec<String>> = BTreeMap::new();
     for batch in batches {
         let schema = batch.schema();
-        // A date with milliseconds is in the directory of its day.
+        // A date with milliseconds is in the directory of its UTC calendar day.
         let keys = partition_columns
             .iter()
             .map(|name| {
                 let column = batch.column(schema.index_of(name)?);
                 match column.data_type() {
-                    DataType::Date64 => Ok(cast(column, &DataType::Date32)?),
+                    DataType::Date64 => {
+                        let ms = column.as_primitive::<datafusion::arrow::datatypes::Date64Type>();
+                        let days: Int32Array = ms
+                            .iter()
+                            .map(|v| v.map(|ms| ms.div_euclid(86_400_000) as i32))
+                            .collect();
+                        Ok(cast(&days, &DataType::Date32)?)
+                    }
                     _ => Ok(Arc::clone(column)),
                 }
             })
@@ -1409,7 +1390,14 @@ fn check_rows_by_key(
                 .map(
                     |(column, nulls)| match nulls.as_ref().is_some_and(|x| x.is_null(row)) {
                         true => Ok(None),
-                        false => Ok(Some(array_value_to_string(column, row)?)),
+                        false => {
+                            let s = array_value_to_string(column, row)?;
+                            if s.is_empty() || s == "__HIVE_DEFAULT_PARTITION__" {
+                                Ok(None)
+                            } else {
+                                Ok(Some(s))
+                            }
+                        }
                     },
                 )
                 .collect::<Result<Vec<_>>>()?;
@@ -1472,16 +1460,21 @@ async fn test_partition_directory_name_has_the_column_name() -> Result<()> {
     run_task(task, &schema, vec![batch]).await?;
     let actual = read_directories(store.as_ref()).await?;
     let directories: Vec<_> = actual.into_keys().collect();
-    assert_eq!(directories, vec!["table/k %C3%A9%23==a:b"]);
+    let expected = if cfg!(windows) {
+        "table/k%20\u{e9}%23%3D=a%3Ab"
+    } else {
+        "table/k \u{e9}%23%3D=a%3Ab"
+    };
+    assert_eq!(directories, vec![expected]);
     Ok(())
 }
 
-/// The directories have the names that the file sink of DataFusion gives them
-/// for the files of the other formats: the name of the column and the value
-/// are a part of a path of the object store, which escapes the characters
-/// that are not valid in a path and the characters outside ASCII.
+/// Partition directories follow Spark's `ExternalCatalogUtils.getPartitionPathString`:
+/// empty strings and missing values map to `__HIVE_DEFAULT_PARTITION__`, Spark's ASCII
+/// escape set is `%XX`-encoded on column names and values, and non-ASCII Unicode is kept verbatim.
 #[tokio::test]
 async fn test_partition_directory_names() -> Result<()> {
+    let space = if cfg!(windows) { "%20" } else { " " };
     let strings = StringArray::from(vec![
         Some("a"),
         Some(""),
@@ -1497,22 +1490,24 @@ async fn test_partition_directory_names() -> Result<()> {
         Some("\u{0}\u{1}\t\n\u{1f}\u{7f}"),
         Some("a"),
     ]);
-    // The row without a value is in the default partition,
-    // and the row with the empty string is in a directory with an empty value.
-    let expected = vec![
-        "table/p=",
-        "table/p=%00%01%09%0A%1F%7F",
-        "table/p=%3Cy%3E%7C%60%7E%7D",
-        "table/p=%E6%97%A5%E6%9C%AC",
-        "table/p=50%25",
-        "table/p=__HIVE_DEFAULT_PARTITION__",
-        "table/p=a",
-        "table/p=a%2Fb",
-        "table/p=h%C3%A9llo",
-        "table/p=it's: %22%7Ba%7D%5Bb%5D%5Ec%5Cd%22%23%3F%2A",
-        "table/p=sp ace",
-        "table/p=x=y",
+    let mut expected = vec![
+        "table/p=%00%01%09%0A%1F%7F".to_string(),
+        "table/p=50%25".to_string(),
+        if cfg!(windows) {
+            "table/p=%3Cy%3E%7C`~}".to_string()
+        } else {
+            "table/p=<y>|`~}".to_string()
+        },
+        "table/p=__HIVE_DEFAULT_PARTITION__".to_string(),
+        "table/p=a".to_string(),
+        "table/p=a%2Fb".to_string(),
+        "table/p=h\u{e9}llo".to_string(),
+        format!("table/p=it%27s%3A{space}%22%7Ba}}%5Bb%5D%5Ec%5Cd%22%23%3F%2A"),
+        format!("table/p=sp{space}ace"),
+        "table/p=x%3Dy".to_string(),
+        "table/p=\u{65e5}\u{672c}".to_string(),
     ];
+    expected.sort();
     for data_type in [
         DataType::Utf8,
         DataType::LargeUtf8,
@@ -1526,6 +1521,19 @@ async fn test_partition_directory_names() -> Result<()> {
         assert_eq!(directories, expected, "{data_type}");
     }
 
+    let fixed_bin: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        [Some(b"a:b".as_slice()), None, Some(b"x=y".as_slice())].into_iter(),
+        3,
+    )?);
+    assert_eq!(
+        partition_directories(fixed_bin).await?,
+        vec![
+            "table/p=__HIVE_DEFAULT_PARTITION__",
+            "table/p=a%3Ab",
+            "table/p=x%3Dy",
+        ]
+    );
+
     let booleans = BooleanArray::from(vec![Some(true), None, Some(false)]);
     assert_eq!(
         partition_directories(Arc::new(booleans)).await?,
@@ -1537,12 +1545,21 @@ async fn test_partition_directory_names() -> Result<()> {
     );
 
     let integers = Int64Array::from(vec![Some(1), None, Some(0), Some(-3), Some(100), Some(1)]);
-    let names = |names: [&str; 4]| -> Vec<String> {
+    let names = |names: &[&str]| -> Vec<String> {
         let mut names: Vec<_> = names.iter().map(|x| format!("table/p={x}")).collect();
         names.push("table/p=__HIVE_DEFAULT_PARTITION__".to_string());
+        names.sort();
         names
     };
-    let plain = names(["-3", "0", "1", "100"]);
+    let plain = names(&["-3", "0", "1", "100"]);
+    let ts_sec_0 = format!("1969-12-31{space}23%3A59%3A57");
+    let ts_sec_1 = format!("1970-01-01{space}00%3A00%3A00");
+    let ts_sec_2 = format!("1970-01-01{space}00%3A00%3A01");
+    let ts_sec_3 = format!("1970-01-01{space}00%3A01%3A40");
+    let ts_us_0 = format!("1969-12-31{space}23%3A59%3A59.999997");
+    let ts_us_1 = format!("1970-01-01{space}00%3A00%3A00");
+    let ts_us_2 = format!("1970-01-01{space}00%3A00%3A00.000001");
+    let ts_us_3 = format!("1970-01-01{space}00%3A00%3A00.0001");
     for (data_type, expected) in [
         (DataType::Int8, plain.clone()),
         (DataType::Int16, plain.clone()),
@@ -1554,40 +1571,28 @@ async fn test_partition_directory_names() -> Result<()> {
         ),
         (
             DataType::Decimal32(9, 2),
-            names(["-3.00", "0.00", "1.00", "100.00"]),
+            names(&["-3.00", "0.00", "1.00", "100.00"]),
         ),
         (
             DataType::Decimal64(18, 1),
-            names(["-3.0", "0.0", "1.0", "100.0"]),
+            names(&["-3.0", "0.0", "1.0", "100.0"]),
         ),
         (
             DataType::Decimal128(10, 2),
-            names(["-3.00", "0.00", "1.00", "100.00"]),
+            names(&["-3.00", "0.00", "1.00", "100.00"]),
         ),
         (DataType::Decimal256(40, 0), plain.clone()),
         (
             DataType::Timestamp(TimeUnit::Second, None),
-            names([
-                "1969-12-31T23:59:57",
-                "1970-01-01T00:00:00",
-                "1970-01-01T00:00:01",
-                "1970-01-01T00:01:40",
-            ]),
+            names(&[&ts_sec_0, &ts_sec_1, &ts_sec_2, &ts_sec_3]),
         ),
         (
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            names([
-                "1969-12-31T23:59:59.999997Z",
-                "1970-01-01T00:00:00.000001Z",
-                "1970-01-01T00:00:00.000100Z",
-                "1970-01-01T00:00:00Z",
-            ]),
+            names(&[&ts_us_0, &ts_us_1, &ts_us_2, &ts_us_3]),
         ),
-        // The values of a dictionary are written as their cast to a string,
-        // also the floating-point values.
         (
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64)),
-            names(["-3.0", "0.0", "1.0", "100.0"]),
+            names(&["-3.0", "0.0", "1.0", "100.0"]),
         ),
     ] {
         let directories = partition_directories(cast(&integers, &data_type)?).await?;
@@ -1628,14 +1633,14 @@ async fn test_partition_directory_names() -> Result<()> {
         assert_eq!(
             directories,
             vec![
-                "table/p=-0",
-                "table/p=-inf",
-                "table/p=0",
+                "table/p=-0.0",
+                "table/p=-Infinity",
+                "table/p=0.0",
                 "table/p=1.5",
-                "table/p=100",
+                "table/p=100.0",
+                "table/p=Infinity",
                 "table/p=NaN",
                 "table/p=__HIVE_DEFAULT_PARTITION__",
-                "table/p=inf",
             ],
             "{data_type}"
         );
@@ -1651,12 +1656,11 @@ async fn test_partition_directory_names() -> Result<()> {
             "table/p=__HIVE_DEFAULT_PARTITION__",
         ]
     );
-    // The time of day is dropped by a division that rounds towards zero,
-    // so the last value is in the directory of the first day.
     let milliseconds = Int64Array::from(vec![Some(0), None, Some(1641600000123), Some(-1)]);
     assert_eq!(
         partition_directories(cast(&milliseconds, &DataType::Date64)?).await?,
         vec![
+            "table/p=1969-12-31",
             "table/p=1970-01-01",
             "table/p=2022-01-08",
             "table/p=__HIVE_DEFAULT_PARTITION__"
@@ -1677,14 +1681,15 @@ async fn test_partition_values_with_the_same_directory_name() -> Result<()> {
         (
             Arc::new(StringArray::from(vec![
                 Some("__HIVE_DEFAULT_PARTITION__"),
+                Some(""),
                 Some("a"),
                 None,
             ])) as ArrayRef,
-            vec![(name("__HIVE_DEFAULT_PARTITION__"), 2), (name("a"), 1)],
+            vec![(name("__HIVE_DEFAULT_PARTITION__"), 3), (name("a"), 1)],
         ),
         (
             Arc::new(Float64Array::from(vec![f64::NAN, 1.0, -f64::NAN])) as ArrayRef,
-            vec![(name("1"), 1), (name("NaN"), 2)],
+            vec![(name("1.0"), 1), (name("NaN"), 2)],
         ),
         (
             cast(
@@ -1988,7 +1993,7 @@ async fn test_partition_rows_are_in_the_directory_of_their_value() -> Result<()>
                 "{message}"
             );
             // A row with the default value of the type is written to the directory
-            // of that value, which is not the default partition.
+            // of that value, or the default partition for empty strings and bytes.
             check_rows_by_key(&write_partitioned(&schema, &filled).await?, &filled, &["p"])?;
             let default_rows = expected
                 .get("table/p=__HIVE_DEFAULT_PARTITION__")
@@ -2075,10 +2080,18 @@ async fn test_partition_column_type_not_supported() -> Result<()> {
     for data_type in [
         DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into()),
         DataType::Map(Arc::new(entries), false),
-        DataType::FixedSizeBinary(2),
+        DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true))),
+        DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Int64, true)), 2),
+        DataType::ListView(Arc::new(Field::new_list_field(DataType::Int64, true))),
+        DataType::Union(
+            UnionFields::from_iter([(0, Arc::new(Field::new("a", DataType::Int64, true)))]),
+            UnionMode::Sparse,
+        ),
         DataType::Dictionary(
             Box::new(DataType::Int32),
-            Box::new(DataType::FixedSizeBinary(2)),
+            Box::new(DataType::Struct(
+                vec![Field::new("a", DataType::Int64, true)].into(),
+            )),
         ),
     ] {
         let schema = Arc::new(Schema::new(vec![
@@ -2218,7 +2231,51 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
             &Int32Array::from(vec![Some(0), None, Some(19000), Some(-1)]),
             &DataType::Date32,
         )?,
-        Arc::new(Float64Array::from(vec![Some(0.0), None, Some(1.5)])),
+        Arc::new(Float64Array::from(vec![
+            Some(0.0),
+            None,
+            Some(1.5),
+            Some(1.0e20),
+            Some(f64::INFINITY),
+        ])),
+        cast(
+            &Int64Array::from(vec![Some(-1_500_000), None, Some(0), Some(1_500_000)]),
+            &DataType::Timestamp(TimeUnit::Microsecond, None),
+        )?,
+        cast(
+            &Int64Array::from(vec![Some(-1_500), None, Some(0), Some(1_500)]),
+            &DataType::Timestamp(TimeUnit::Millisecond, Some("+08:00".into())),
+        )?,
+        cast(
+            &Int64Array::from(vec![Some(0), None, Some(36_775_038_194)]),
+            &DataType::Time64(TimeUnit::Microsecond),
+        )?,
+        cast(
+            &Int64Array::from(vec![Some(-305), None, Some(0), Some(150)]),
+            &DataType::Decimal128(10, 2),
+        )?,
+        Arc::new(
+            Decimal128Array::from(vec![Some(-305), None, Some(0), Some(150)])
+                .with_precision_and_scale(38, -2)?,
+        ),
+        Arc::new(DurationNanosecondArray::from(vec![
+            Some(-1_500),
+            Some(-500),
+            None,
+            Some(0),
+            Some(500),
+            Some(123_456_789),
+        ])),
+        Arc::new(BinaryArray::from(vec![
+            Some(b"a:b".as_slice()),
+            None,
+            Some(b"".as_slice()),
+            Some("h\u{e9}llo".as_bytes()),
+        ])),
+        Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some(b"a:b".as_slice()), None, Some(b"x=y".as_slice())].into_iter(),
+            3,
+        )?),
     ];
     for data_type in [
         DataType::Utf8,
@@ -2238,7 +2295,7 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
     }
     for values in cases {
         let data_type = values.data_type().clone();
-        // The values of a dictionary are read as strings.
+        // The values of a dictionary are read as their value type.
         let (read_type, values_read) = match &data_type {
             DataType::Dictionary(_, value_type) => {
                 (value_type.as_ref().clone(), cast(&values, value_type)?)
@@ -2247,13 +2304,13 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
         };
         let nulls = values.logical_nulls();
         let schema = Arc::new(Schema::new(vec![
-            Field::new("p", data_type.clone(), true),
+            Field::new("p=1:2", data_type.clone(), true),
             Field::new("v", DataType::Int64, true),
         ]));
         let v: ArrayRef = Arc::new(Int64Array::from_iter_values(0..values.len() as i64));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values, v])?;
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let task = partition_task(Arc::clone(&store), 0, &["p"]);
+        let task = partition_task(Arc::clone(&store), 0, &["p=1:2"]);
         run_task(task, &schema, vec![batch.clone()]).await?;
 
         let state = SessionContext::new().state();
@@ -2263,7 +2320,7 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
             &ListingTableUrl::parse("memory:///table/")?,
             &[],
             "",
-            &[("p".to_string(), read_type.clone())],
+            &[("p=1:2".to_string(), read_type.clone())],
         )
         .await?
         .try_collect()
@@ -2284,7 +2341,17 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
             .map(|i| {
                 let value = match nulls.as_ref().is_some_and(|x| x.is_null(i)) {
                     true => ScalarValue::try_new_null(&read_type)?,
-                    false => ScalarValue::try_from_array(&values_read, i)?,
+                    false => {
+                        let scalar = ScalarValue::try_from_array(&values_read, i)?;
+                        let is_empty_str_or_bin =
+                            scalar.try_as_str().flatten().is_some_and(str::is_empty)
+                                || matches!(&scalar, ScalarValue::Binary(Some(b)) if b.is_empty());
+                        if is_empty_str_or_bin {
+                            ScalarValue::try_new_null(&read_type)?
+                        } else {
+                            scalar
+                        }
+                    }
                 };
                 Ok((i, value))
             })
@@ -2334,18 +2401,19 @@ async fn test_partition_null_is_in_default_partition() -> Result<()> {
         values.sort();
         rows.push((file, values));
     }
-    // The rows without a value are not in the directory of the value 0
-    // or in the directory of the empty string.
+    // Both missing values and empty strings map to `__HIVE_DEFAULT_PARTITION__`.
     let default = "__HIVE_DEFAULT_PARTITION__";
     let name = format!("part-00000-{WRITE_ID}.c000.parquet");
     assert_eq!(
         rows,
         vec![
-            (format!("table/p=0/q=/{name}"), vec![5, 5]),
+            (format!("table/p=0/q={default}/{name}"), vec![5, 5]),
             (format!("table/p=0/q=a/{name}"), vec![0, 0]),
             (format!("table/p=1/q={default}/{name}"), vec![2, 2]),
-            (format!("table/p={default}/q=/{name}"), vec![1, 1]),
-            (format!("table/p={default}/q={default}/{name}"), vec![3, 3]),
+            (
+                format!("table/p={default}/q={default}/{name}"),
+                vec![1, 1, 3, 3]
+            ),
             (format!("table/p={default}/q=a/{name}"), vec![4, 4]),
         ]
     );
@@ -3273,13 +3341,17 @@ fn test_sorting_columns_use_leaf_indices_and_truncate_prefix() -> Result<()> {
     let input_schema = Schema::new(input_fields);
     let writer_schema = Arc::new(Schema::new(file_fields));
 
-    // Partition column `p` is skipped; `x` resolves to Parquet leaf 6 (not top-level index 4!).
+    // Partition column `p` is skipped when clustered; `x` resolves to Parquet leaf 6 (not top-level index 4!).
     let ordering = LexOrdering::new([
         PhysicalSortExpr::new_default(Arc::new(Column::new("p", 0))),
         PhysicalSortExpr::new(Arc::new(Column::new("x", 5)), SortOptions::new(true, false)),
     ])
     .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
-    let sorting = lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema)?;
+    assert_eq!(
+        lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema, false)?,
+        vec![]
+    );
+    let sorting = lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema, true)?;
     assert_eq!(
         sorting,
         vec![SortingColumn {
@@ -3325,12 +3397,12 @@ fn test_sorting_columns_use_leaf_indices_and_truncate_prefix() -> Result<()> {
         ])
         .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
         assert_eq!(
-            lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema)?,
+            lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema, true)?,
             vec![]
         );
     }
 
-    // Valid prefix before a nested column or computed expression is preserved.
+    // Valid prefix before a nested column, computed expression, or unclustered partition column is preserved.
     let expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
         Arc::new(Column::new("d", 4)),
         Operator::Plus,
@@ -3343,7 +3415,22 @@ fn test_sorting_columns_use_leaf_indices_and_truncate_prefix() -> Result<()> {
     ])
     .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
     assert_eq!(
-        lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema)?,
+        lex_ordering_to_sorting_columns(&ordering, &input_schema, &writer_schema, true)?,
+        vec![SortingColumn {
+            column_idx: 5,
+            descending: false,
+            nulls_first: true,
+        }]
+    );
+    let prefix = LexOrdering::new([
+        PhysicalSortExpr::new_default(Arc::new(Column::new("d", 4))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("p", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("x", 5))),
+    ])
+    .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+    let actual = lex_ordering_to_sorting_columns(&prefix, &input_schema, &writer_schema, false)?;
+    assert_eq!(
+        actual,
         vec![SortingColumn {
             column_idx: 5,
             descending: false,
@@ -3651,77 +3738,157 @@ impl datafusion::physical_plan::streaming::PartitionStream for TestInput {
     }
 }
 
-#[expect(deprecated)]
-fn two_stream_commit_plan(
+fn multi_stream_commit_plan(
     schema: &SchemaRef,
-    second: Arc<dyn datafusion::physical_plan::streaming::PartitionStream>,
-    batch_size: usize,
+    completed: usize,
+    tail: Arc<dyn datafusion::physical_plan::streaming::PartitionStream>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
     use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 
-    let inputs: Vec<Arc<dyn PartitionStream>> = vec![
-        Arc::new(TestInput {
+    let mut inputs: Vec<Arc<dyn PartitionStream>> = Vec::with_capacity(completed + 1);
+    for i in 0..completed {
+        let start = (i * 5) as i64;
+        inputs.push(Arc::new(TestInput {
             schema: Arc::clone(schema),
-            batch: int_batch(schema, 0..5)?,
+            batch: int_batch(schema, start..start + 5)?,
             ends: true,
-        }),
-        second,
-    ];
+        }));
+    }
+    inputs.push(tail);
     let input = StreamingTableExec::try_new(Arc::clone(schema), inputs, None, [], false, None)?;
     let writer = WriteExecBuilder::new(Arc::new(input))
         .file_suffix(".zstd.parquet")
         .build()?;
-    let counts = CoalesceBatchesExec::new(
-        Arc::new(CoalescePartitionsExec::new(Arc::new(writer))),
-        batch_size,
-    );
     Ok(Arc::new(FileWriteCommitExec::new(
-        Arc::new(counts),
+        Arc::new(CoalescePartitionsExec::new(Arc::new(writer))),
         ObjectStoreUrl::parse("memory://")?,
         Path::from("table"),
         WRITE_ID,
     )))
 }
 
-/// The writer task that has ended has given its commit message to the commit
-/// of the write when the write is canceled, and its output waits in the input
-/// of the commit, as it does in the input that reads it from other workers,
-/// which collects the outputs into larger batches. The commit removes the files
-/// of the message, and the writer tasks that are running are stopped.
+/// When several writer partitions finish and emit their staged files across
+/// `CoalescePartitionsExec` (exceeding its internal channel buffer) while another
+/// writer partition is still running, canceling the write stops the running writer
+/// task and removes every staged file without leaking in-flight batches.
 #[tokio::test]
 async fn test_canceled_write_removes_the_files_of_all_writer_tasks() -> Result<()> {
     for mode in Mode::ALL {
         let (ctx, store) = fault_context(mode, RuntimeEnvBuilder::new())?;
         let schema = int_schema();
-        // The first writer task ends, and the second one waits for its input.
-        let second = Arc::new(TestInput {
+        // Five writer tasks finish and emit, while the sixth waits for its input.
+        let tail = Arc::new(TestInput {
             schema: Arc::clone(&schema),
-            batch: int_batch(&schema, 5..12)?,
+            batch: int_batch(&schema, 25..32)?,
             ends: false,
         });
-        let plan = two_stream_commit_plan(
-            &schema,
-            second,
-            ctx.task_ctx().session_config().batch_size(),
-        )?;
+        let plan = multi_stream_commit_plan(&schema, 5, tail)?;
         let commit = tokio::spawn(collect(plan, ctx.task_ctx()));
-        wait_for_staged(&store, mode, 1).await?;
+        wait_for_staged(&store, mode, 5).await?;
         assert!(!commit.is_finished());
         commit.abort();
         store.wait_for(&[]).await?;
+        assert_eq!(store.open_uploads(), Vec::<String>::new());
         assert_eq!(store.count(mode.publish_request()), 0);
     }
     Ok(())
 }
 
-/// An input partition that panics after another writer task has staged a file
-/// and has had the time to give its commit message.
+/// Reproduces the multi-thread race where `FileWriteCommitExec` drops/abandons
+/// `in_process` BEFORE a sibling `ParquetWriteExec` task runs `TaskFiles::next_batch`:
+/// the closed `InProcessWriteFiles` rejects `take_from_slots` without taking `state.staged`,
+/// so `AbandonGuard::drop` aborts the late writer task's staged file and multipart upload.
+#[tokio::test]
+async fn test_late_writer_next_batch_after_commit_abandon_cleans_up_staged_files() -> Result<()> {
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+
+    #[derive(Debug)]
+    struct CaptureCtxStream {
+        schema: SchemaRef,
+        tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Arc<TaskContext>>>>,
+    }
+
+    impl PartitionStream for CaptureCtxStream {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            if let Some(tx) = self
+                .tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(ctx);
+            }
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                futures::stream::pending(),
+            ))
+        }
+    }
+
+    for mode in Mode::ALL {
+        let (ctx, store) = fault_context(mode, RuntimeEnvBuilder::new())?;
+        let schema = int_schema();
+        let writer = Arc::new(write_exec(
+            &[vec![int_batch(&schema, 0..5)?]],
+            &schema,
+            None,
+            false,
+        )?);
+        let out_schema = crate::listing::commit::writer_output_schema();
+        let (ctx_tx, ctx_rx) = tokio::sync::oneshot::channel();
+        let child = StreamingTableExec::try_new(
+            Arc::clone(&out_schema),
+            vec![Arc::new(CaptureCtxStream {
+                schema: out_schema,
+                tx: std::sync::Mutex::new(Some(ctx_tx)),
+            })],
+            None,
+            [],
+            false,
+            None,
+        )?;
+        let commit_plan = FileWriteCommitExec::new(
+            Arc::new(child),
+            ObjectStoreUrl::parse("memory://")?,
+            Path::from("table"),
+            WRITE_ID,
+        );
+        let mut commit_stream = commit_plan.execute(0, ctx.task_ctx())?;
+        let shared_writer_ctx = ctx_rx
+            .await
+            .map_err(|e| datafusion_common::internal_datafusion_err!("{e}"))?;
+        assert!(futures::poll!(commit_stream.next()).is_pending());
+
+        // Drop `commit_stream` BEFORE the sibling writer task calls `TaskFiles::next_batch()`.
+        drop(commit_stream);
+
+        let mut writer_stream = writer.execute(0, shared_writer_ctx)?;
+        let item = writer_stream.next().await;
+        assert!(
+            matches!(item, Some(Err(ref e)) if e.to_string().contains("the write is canceled")),
+            "unexpected writer item after commit abandon: {item:?}"
+        );
+        drop(writer_stream);
+
+        store.wait_for(&[]).await?;
+        assert_eq!(store.open_uploads(), Vec::<String>::new());
+        assert_eq!(store.count(mode.publish_request()), 0);
+    }
+    Ok(())
+}
+
+/// An input partition that panics after sibling writer tasks have staged files
+/// and emitted their output batches.
 #[derive(Debug)]
 struct PanickingInput {
     schema: SchemaRef,
     store: Arc<FaultStore>,
     mode: Mode,
+    expected_staged: usize,
 }
 
 impl datafusion::physical_plan::streaming::PartitionStream for PanickingInput {
@@ -3733,8 +3900,9 @@ impl datafusion::physical_plan::streaming::PartitionStream for PanickingInput {
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let store = Arc::clone(&self.store);
         let mode = self.mode;
+        let expected_staged = self.expected_staged;
         let panic = futures::stream::once(async move {
-            let staged = wait_for_staged(&store, mode, 1).await;
+            let staged = wait_for_staged(&store, mode, expected_staged).await;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let result: Result<RecordBatch> = match staged {
                 Ok(()) => std::panic::panic_any("input panic".to_string()),
@@ -3749,24 +3917,21 @@ impl datafusion::physical_plan::streaming::PartitionStream for PanickingInput {
     }
 }
 
-/// A writer task that has ended has given its commit message when another
-/// writer task panics. The panic is an error of its task, so the commit
-/// fails and removes the files of the message.
+/// When several writer partitions finish and emit their staged files while another
+/// writer partition panics, the panic fails the commit and all staged files
+/// (including batches queued in `CoalescePartitionsExec`) are removed.
 #[tokio::test]
 async fn test_panic_of_a_writer_task_removes_the_files_of_all_writer_tasks() -> Result<()> {
     for mode in Mode::ALL {
         let (ctx, store) = fault_context(mode, RuntimeEnvBuilder::new())?;
         let schema = int_schema();
-        let second = Arc::new(PanickingInput {
+        let tail = Arc::new(PanickingInput {
             schema: Arc::clone(&schema),
             store: Arc::clone(&store),
             mode,
+            expected_staged: 5,
         });
-        let plan = two_stream_commit_plan(
-            &schema,
-            second,
-            ctx.task_ctx().session_config().batch_size(),
-        )?;
+        let plan = multi_stream_commit_plan(&schema, 5, tail)?;
         let result = collect(plan, ctx.task_ctx()).await;
         assert!(
             matches!(
@@ -3909,10 +4074,9 @@ async fn test_failed_or_canceled_write_stops_the_distribution_of_its_rows() -> R
     Ok(())
 }
 
-/// The tasks of a partition are attempted again when the write fails,
-/// and the files of all attempts have the same names. The job runner aborts
-/// the commit messages of the attempts that do not count, which can be after
-/// the files of another attempt are published at the same locations.
+/// When writer tasks are retried, all attempts target the same file locations,
+/// only the succeeding attempt is published, and on rename stores the retried
+/// commit sweeps any unreported staged objects left by earlier attempts.
 #[tokio::test]
 async fn test_write_that_is_attempted_again_publishes_one_attempt() -> Result<()> {
     for mode in Mode::ALL {
@@ -3930,51 +4094,48 @@ async fn test_write_that_is_attempted_again_publishes_one_attempt() -> Result<()
             WRITE_ID,
         );
 
-        // The first attempt stages its files, and it gives its commit messages
-        // to the job runner, which does not commit them.
-        let first = Arc::new(TaskCommitMessages::default());
-        let output = collect(
+        // Simulate an earlier attempt (`attempt == 0`) whose writer tasks staged
+        // their files before the attempt was abandoned without committing.
+        let first_batches = collect(
             Arc::new(CoalescePartitionsExec::new(Arc::clone(&writer) as _)),
-            task_context_with_extension(&ctx.task_ctx(), Arc::clone(&first)),
+            task_context_with_extension(&ctx.task_ctx(), Arc::new(TaskAttemptNumber(0))),
         )
         .await?;
-        let mut counts = count_value(&output)?;
-        counts.sort();
-        assert_eq!(counts, vec![5, 7]);
-        let first = first.end();
-        assert_eq!(first.len(), 2);
+        let mut first_outputs = WriterOutputs::default();
+        let mut first_files = Vec::new();
+        for batch in &first_batches {
+            first_outputs.add_batch(&Path::from("table"), batch, &mut first_files)?;
+        }
+        assert_eq!(first_outputs.finish()?, (12, false));
+        assert_eq!(first_files.len(), 2);
         let staged = match mode {
             Mode::Rename => vec!["table/_staged-*", "table/_staged-*"],
             Mode::Multipart => vec![],
         };
         assert_eq!(store.objects().await?, staged, "{mode:?}");
 
-        let output = collect(Arc::new(commit.clone()), ctx.task_ctx()).await?;
+        // Run the retried attempt (`attempt == 1`) through `FileWriteCommitExec`.
+        let retried_ctx =
+            task_context_with_extension(&ctx.task_ctx(), Arc::new(TaskAttemptNumber(1)));
+        let output = collect(Arc::new(commit), retried_ctx).await?;
         assert_eq!(count_value(&output)?, vec![12]);
-        // The files of the first attempt are not visible. Its staged objects
-        // and its uploads are left to whoever has its commit messages.
         let files = vec![
             "table/_SUCCESS".to_string(),
             file_name(0, 0, ".zstd.parquet"),
             file_name(1, 0, ".zstd.parquet"),
         ];
-        let mut objects = files.clone();
-        objects.splice(1..1, staged.iter().map(|x| x.to_string()));
-        assert_eq!(store.objects().await?, objects, "{mode:?}");
-        let uploads = match mode {
-            Mode::Rename => vec![],
-            Mode::Multipart => files[1..].to_vec(),
-        };
-        assert_eq!(store.open_uploads(), uploads);
+        // On rename stores, `any_retried == true` sweeps the first attempt's
+        // `_staged-*` objects while keeping the published files intact.
+        assert_eq!(store.objects().await?, files, "{mode:?}");
         assert_eq!(store.count(mode.publish_request()), 2);
-
-        // The commit messages of the first attempt are aborted, which does not
-        // remove the files that are published at their locations.
-        let commit: Arc<dyn ExecutionPlan> = Arc::new(commit);
-        job_commit(&commit, &ctx.task_ctx())?
-            .ok_or_else(|| internal_datafusion_err!("missing commit"))?
-            .abort(first, true)
-            .await;
+        if mode == Mode::Multipart {
+            // Abort the simulated orphan uploads from the first attempt and verify
+            // that aborting them does not touch the published files at the same paths.
+            store
+                .publisher(mode)
+                .abort_all(&Path::from("table"), &WRITE_ID, &first_files)
+                .await;
+        }
         assert_eq!(store.objects().await?, files, "{mode:?}");
         assert_eq!(store.open_uploads(), Vec::<String>::new());
         let (_, data) = read_parquet(read_bytes(store.inner().as_ref(), &files[2]).await?)?;
@@ -4206,7 +4367,7 @@ async fn test_write_plan_writes_planned_schema() -> Result<()> {
 
 #[test]
 fn test_file_size_limit_of_upload() {
-    use crate::formats::parquet::writer::exec::file_size_limit;
+    use crate::listing::writer::exec::file_size_limit;
 
     // An object store that limits the parts of a file: a file has at most
     // nine tenths of the parts that an upload can have, which are 10 MiB each.
@@ -4581,25 +4742,31 @@ async fn test_canceled_task_removes_staged_files() -> Result<()> {
     Ok(())
 }
 
-/// A writer task owns what it has staged until it has given its commit message.
+/// A writer task owns what it has staged until it emits its output batch,
+/// and leaves emitted files staged for the commit operator when dropped afterward.
 #[tokio::test]
-async fn test_task_gives_its_staged_files_to_the_commit_with_its_message() -> Result<()> {
+async fn test_task_emits_its_staged_files_and_keeps_them_after_emission() -> Result<()> {
     for mode in Mode::ALL {
         let schema = int_schema();
         let files = [file_name(0, 0, ".parquet"), file_name(0, 1, ".parquet")];
         let store = FaultStore::new();
         let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
         let mut stream = write_stream(fault_task(&store, mode), input);
-        assert_eq!(
-            stream.next().await.transpose()?,
-            Some(writer_output_batch(21, TASK_PARTITIONS)?)
-        );
-        // The reader stops after the output, and the task leaves the files
-        // to the commit of the write.
-        drop(stream.stream);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let batch = stream
+            .next()
+            .await
+            .transpose()?
+            .ok_or_else(|| internal_datafusion_err!("missing writer output batch"))?;
+        assert_eq!(batch.num_rows(), 2);
+        // Dropping the stream after the batch is emitted leaves the emitted files
+        // staged for `FileWriteCommitExec`.
+        drop(stream);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         wait_for_staged(&store, mode, 2).await?;
-        let staged = message_files(&stream.messages)?;
+        let mut outputs = WriterOutputs::default();
+        let mut staged = Vec::new();
+        outputs.add_batch(&Path::from("table"), &batch, &mut staged)?;
+        assert_eq!(outputs.single_partition_summary()?, (21, false));
         assert_eq!(
             staged
                 .iter()
@@ -4615,97 +4782,91 @@ async fn test_task_gives_its_staged_files_to_the_commit_with_its_message() -> Re
     Ok(())
 }
 
-/// A writer task whose commit message is refused, since the task has ended
-/// for whoever runs it, fails and removes what it has staged.
+/// A writer task that stages more than `WRITER_OUTPUT_BATCH_ROWS` files streams
+/// them in bounded batches, and dropping the stream mid-emission aborts only
+/// the unemitted tail while leaving already-emitted batches staged for commit.
 #[tokio::test]
-async fn test_task_whose_commit_message_is_refused_removes_staged_files() -> Result<()> {
+async fn test_task_streams_multi_batch_staged_files_and_aborts_unemitted_tail_on_drop() -> Result<()>
+{
+    let total_files = WRITER_OUTPUT_BATCH_ROWS + 5;
+    let schema = int_schema();
+    let batch = int_batch(&schema, 0..total_files as i64)?;
+
+    // 1. Reading to completion yields two batches (`8,192` rows + `5` rows).
+    let store_full = FaultStore::new();
+    let mut task_full = test_task(Arc::clone(&store_full) as Arc<dyn ObjectStore>, 0);
+    task_full.publisher = store_full.publisher(Mode::Rename);
+    task_full.max_records_per_file = 1;
+    let batches: Vec<_> = write_stream(task_full, test_stream(&schema, vec![batch.clone()]))
+        .try_collect()
+        .await?;
+    assert_eq!(
+        batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .collect::<Vec<_>>(),
+        vec![WRITER_OUTPUT_BATCH_ROWS, 5]
+    );
+    let mut outputs = WriterOutputs::default();
+    let mut decoded = Vec::new();
+    for b in &batches {
+        outputs.add_batch(&Path::from("table"), b, &mut decoded)?;
+    }
+    assert_eq!(
+        outputs.single_partition_summary()?,
+        (total_files as u64, false)
+    );
+    assert_eq!(decoded.len(), total_files);
+
+    // 2. Dropping after Batch 0 aborts the 5 unemitted files on the worker
+    //    while keeping Batch 0's 8,192 files staged.
     for mode in Mode::ALL {
-        let schema = int_schema();
         let store = FaultStore::new();
-        let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
-        let mut stream = Box::pin(write_stream(fault_task(&store, mode), input));
-        assert!(stream.messages.end().is_empty());
-        let result = stream.next().await;
-        assert!(
-            matches!(&result, Some(Err(DataFusionError::Execution(e))) if e.contains("the write is canceled")),
-            "{mode:?} {result:?}"
-        );
-        assert!(stream.next().await.is_none());
-        store.wait_for(&[]).await?;
-        // The files were staged and are removed.
-        assert_eq!(store.count(mode.abort_request()), 2, "{mode:?}");
-        assert_eq!(store.count(mode.publish_request()), 0);
-        assert!(stream.messages.end().is_empty());
+        let mut task = test_task(Arc::clone(&store) as Arc<dyn ObjectStore>, 0);
+        task.publisher = store.publisher(mode);
+        task.max_records_per_file = 1;
+        let mut stream = write_stream(task, test_stream(&schema, vec![batch.clone()]));
+        let first = stream
+            .next()
+            .await
+            .transpose()?
+            .ok_or_else(|| internal_datafusion_err!("missing first batch"))?;
+        assert_eq!(first.num_rows(), WRITER_OUTPUT_BATCH_ROWS);
+        store.clear_requests();
+        drop(stream);
+        store.wait_for_requests(mode.abort_request(), 5).await?;
+        wait_for_staged(&store, mode, WRITER_OUTPUT_BATCH_ROWS).await?;
     }
     Ok(())
 }
 
-/// A writer task with a commit message that is larger than what its runner
-/// can report in one message fails with the number of its files, and removes
-/// what it has staged.
 #[tokio::test]
-async fn test_task_whose_commit_message_is_too_large_removes_staged_files() -> Result<()> {
-    for mode in Mode::ALL {
-        let schema = int_schema();
-        let store = FaultStore::new();
-        let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
-        let mut task = fault_task(&store, mode);
-        let messages = Arc::new(TaskCommitMessages::with_limit(16));
-        task.context = task_context_with_extension(&task.context, Arc::clone(&messages));
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let metrics = ExecutionPlanMetricsSet::new();
-        let mut stream = write_partition(
-            task,
-            input,
-            MemoryConsumer::new("test").register(&pool),
-            ParquetWriteMetrics::new(&metrics, 0),
-        )
-        .boxed();
-        let result = stream.next().await;
-        assert!(
-            matches!(
-                &result,
-                Some(Err(DataFusionError::Execution(e)))
-                    if e.contains("cannot report its 2 files")
-                        && e.contains("larger than the 16 bytes that a task can report")
-            ),
-            "{mode:?} {result:?}"
-        );
-        assert!(stream.next().await.is_none());
-        store.wait_for(&[]).await?;
-        assert_eq!(store.count(mode.abort_request()), 2, "{mode:?}");
-        assert_eq!(store.count(mode.publish_request()), 0);
-        assert!(messages.end().is_empty());
-    }
-    Ok(())
-}
-
-/// A writer task that is executed without a place for its commit message
-/// fails and removes what it has staged.
-#[tokio::test]
-async fn test_task_without_commit_messages_removes_staged_files() -> Result<()> {
-    for mode in Mode::ALL {
-        let schema = int_schema();
-        let store = FaultStore::new();
-        let input = test_stream(&schema, seven_row_batches(&schema, 3)?);
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let metrics = ExecutionPlanMetricsSet::new();
-        let task = fault_task(&store, mode);
-        assert!(TaskCommitMessages::of(&task.context).is_none());
-        let stream = write_partition(
-            task,
-            input,
-            MemoryConsumer::new("test").register(&pool),
-            ParquetWriteMetrics::new(&metrics, 0),
-        );
-        let result: Result<Vec<_>> = stream.try_collect().await;
-        assert!(
-            matches!(&result, Err(DataFusionError::Internal(e)) if e.contains("a writer task is executed without the commit of its write")),
-            "{mode:?} {result:?}"
-        );
-        store.wait_for(&[]).await?;
-        assert_eq!(store.count(mode.abort_request()), 2, "{mode:?}");
-        assert_eq!(store.count(mode.publish_request()), 0);
+async fn test_task_sets_retried_from_task_attempt() -> Result<()> {
+    let schema = int_schema();
+    for (attempt, expected_retried) in [(None, false), (Some(0), false), (Some(2), true)] {
+        for rows in [0..0, 0..3] {
+            let store = FaultStore::new();
+            let mut task = fault_task(&store, Mode::Rename);
+            if let Some(a) = attempt {
+                task.context =
+                    task_context_with_extension(&task.context, Arc::new(TaskAttemptNumber(a)));
+            }
+            let input = if rows.is_empty() {
+                test_stream(&schema, vec![])
+            } else {
+                test_stream(&schema, vec![int_batch(&schema, rows.clone())?])
+            };
+            let batches: Vec<_> = write_stream(task, input).try_collect().await?;
+            let mut outputs = WriterOutputs::default();
+            let mut files = Vec::new();
+            for b in &batches {
+                outputs.add_batch(&Path::from("table"), b, &mut files)?;
+            }
+            assert_eq!(
+                outputs.single_partition_summary()?,
+                (rows.count() as u64, expected_retried)
+            );
+        }
     }
     Ok(())
 }
@@ -6284,30 +6445,49 @@ fn test_logical_size_of_arrays() -> Result<()> {
 }
 
 #[test]
-fn test_row_group_byte_limit_follows_the_largest_column() {
+fn test_row_group_fit_enforces_row_group_and_per_column_limits() {
     const MB: usize = 1024 * 1024;
-    // The file has not received rows, so only the limit on a row group applies.
-    assert_eq!(row_group_byte_limit(usize::MAX, 128 * MB, 0, 0), usize::MAX);
-    assert_eq!(row_group_byte_limit(7, 128 * MB, 0, 0), 7);
-    // One column has all values: a row group has the limit on a column.
+    // Zero-byte batches fit completely without dividing by zero.
     assert_eq!(
-        row_group_byte_limit(usize::MAX, 128 * MB, 500, 500),
-        128 * MB
+        row_group_fit(100, &[0, 0], 0, usize::MAX, 128 * MB, [0, 0]),
+        100
     );
-    // The largest of many columns has a tenth of the values.
+    // Batch 0 on a brand-new row group enforces `max_column_chunk_bytes` immediately.
     assert_eq!(
-        row_group_byte_limit(usize::MAX, 128 * MB, 5000, 500),
-        1280 * MB
+        row_group_fit(100, &[256 * MB, 0], 256 * MB, usize::MAX, 128 * MB, [0, 0]),
+        50
     );
-    // The smaller of the two limits applies.
+    // Wide batch where each of 10 columns is 64 MiB (<= 128 MiB) fits all 100 rows (640 MiB total).
     assert_eq!(
-        row_group_byte_limit(256 * MB, 128 * MB, 5000, 500),
-        256 * MB
+        row_group_fit(100, &[64 * MB; 10], 640 * MB, usize::MAX, 128 * MB, [0; 10]),
+        100
     );
-    assert_eq!(row_group_byte_limit(64 * MB, usize::MAX, 500, 500), 64 * MB);
+    // Whole-row-group `byte_room` caps rows when tighter than per-column room.
     assert_eq!(
-        row_group_byte_limit(usize::MAX, usize::MAX, 5000, 500),
-        usize::MAX
+        row_group_fit(100, &[64 * MB; 10], 640 * MB, 256 * MB, 128 * MB, [0; 10]),
+        40
+    );
+    // Explicit `max_row_group_bytes` (`max_column_chunk_bytes == usize::MAX`) ignores per-column cap.
+    assert_eq!(
+        row_group_fit(100, &[256 * MB], 256 * MB, 64 * MB, usize::MAX, [0]),
+        25
+    );
+    // Partially filled open row group limits by the tightest remaining column room.
+    assert_eq!(
+        row_group_fit(
+            100,
+            &[56 * MB, 56 * MB],
+            112 * MB,
+            usize::MAX,
+            128 * MB,
+            [100 * MB, 10 * MB]
+        ),
+        50
+    );
+    // Full column returns 0 rows so the caller seals the open row group first.
+    assert_eq!(
+        row_group_fit(100, &[1, 0], 1, usize::MAX, 128 * MB, [128 * MB, 0]),
+        0
     );
 }
 
@@ -7769,11 +7949,11 @@ async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> R
                     .downcast_ref::<sail_physical_plan::writer_input::WriterInputExec>()
                     .map(|w| Arc::clone(w.input()))
                     .unwrap_or(resolved);
-                // The distributed rows have no dictionaries, and the distribution is the input
-                // of the plan that replaces them, so that the optimizer adds no repartition.
-                assert!(input.children()[0].is::<KeyDistributionExec>());
+                // Dictionary columns are preserved through key distribution, sort, and
+                // Parquet writing without inserting a dictionary-stripping projection.
+                assert!(input.is::<KeyDistributionExec>());
                 assert!(
-                    !input
+                    input
                         .schema()
                         .fields()
                         .iter()
@@ -7796,6 +7976,7 @@ async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> R
                 config.execution.target_partitions = 2;
                 let plan =
                     EnsureRequirements::new().optimize(commit_exec(Arc::new(writer))?, &config)?;
+                let plan = sail_physical_plan::sorts::rewrite_sort_exec(plan)?;
                 check_plan_tree_sanity(&plan, &config.optimizer)?;
                 let display = datafusion::physical_plan::displayable(plan.as_ref())
                     .indent(true)
@@ -7896,15 +8077,19 @@ async fn test_jobs_are_counted_as_waiting_when_they_are_created() -> Result<()> 
     Ok(())
 }
 
-/// A sorted local write funnels multiple sorted partitions through
-/// `SortPreservingMergeExec` into one writer task. Narrow `Int8` dictionary keys
-/// must be unpacked beforehand so merging >127 distinct values across partitions
-/// does not fail with `DictionaryKeyOverflowError`.
+/// A sorted local write funnels multiple sorted partitions through Sail's
+/// `SortPreservingMergeExec` into one writer task. Narrow `Int8` dictionary
+/// columns stay dictionary-encoded (with no dictionary-stripping `ProjectionExec`
+/// cast) and merge >127 distinct values across partitions without
+/// `DictionaryKeyOverflowError`, writing `RLE_DICTIONARY`-encoded Parquet pages.
 #[tokio::test]
 async fn test_sorted_single_writer_merges_narrow_dictionary_partitions_without_overflow()
 -> Result<()> {
     use datafusion::arrow::array::Int8Array;
-    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::parquet::basic::Encoding;
+    use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+    use sail_physical_plan::sorts::rewrite_sort_exec;
+    use sail_physical_plan::sorts::sort::SortExec;
 
     let dict_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
     let schema = Arc::new(Schema::new(vec![
@@ -7949,10 +8134,15 @@ async fn test_sorted_single_writer_merges_narrow_dictionary_partitions_without_o
     let mut config = ConfigOptions::default();
     config.execution.target_partitions = 8;
     let plan = EnsureRequirements::new().optimize(commit_exec(Arc::new(writer))?, &config)?;
+    let plan = rewrite_sort_exec(plan)?;
     let display = datafusion::physical_plan::displayable(plan.as_ref())
         .indent(true)
         .to_string();
     assert!(display.contains("SortPreservingMergeExec"), "{display}");
+    assert!(
+        !display.contains("ProjectionExec"),
+        "expected no dictionary-stripping ProjectionExec in sorted write plan:\n{display}"
+    );
 
     let output = collect(plan, ctx.task_ctx()).await?;
     assert_eq!(count_value(&output)?, vec![240]);
@@ -7963,6 +8153,15 @@ async fn test_sorted_single_writer_merges_narrow_dictionary_partitions_without_o
         .collect();
     assert_eq!(files.len(), 1, "{files:?}");
     let data = read_bytes(store.as_ref(), &files[0].0).await?;
+    let reader = SerializedFileReader::new(data.clone())?;
+    let tag_chunk = reader.metadata().row_group(0).column(1);
+    assert!(
+        tag_chunk
+            .encodings()
+            .any(|enc| enc == Encoding::RLE_DICTIONARY),
+        "expected RLE_DICTIONARY encoding on tag column, got {:?}",
+        tag_chunk.encodings().collect::<Vec<_>>()
+    );
     let columns = read_file_values(data, &schema)?;
     let ids = columns[0].as_primitive::<Int64Type>();
     let tags = cast(&columns[1], &DataType::Utf8)?;
@@ -8059,7 +8258,9 @@ async fn test_zstd_open_column_writer_memory_accounting() -> Result<()> {
     writer.write(&batch).await?;
     assert_eq!(limits.active_files(), 1);
     writer.wait_for_jobs().await?;
-    assert!(writer.flushable_size() >= 768 * 1024);
+    // Buffered compressed pages in `ZstdPageStore` are tracked without per-column `ZSTD_CCtx` inflation.
+    assert!(writer.flushable_size() > 0);
+    assert!(writer.flushable_size() < 768 * 1024);
     writer.flush().await?;
     assert_eq!(limits.active_files(), 0);
     assert_eq!(writer.flushable_size(), 0);
@@ -8208,7 +8409,7 @@ async fn test_partition_colliding_directory_values_keep_input_ordering() -> Resu
                 Some(-f32::NAN),
             ])),
             vec![
-                (file_name("1", 0), vec![0]),
+                (file_name("1.0", 0), vec![0]),
                 (file_name("NaN", 0), vec![1, 2, 3, 4]),
             ],
         ),
@@ -8221,7 +8422,7 @@ async fn test_partition_colliding_directory_values_keep_input_ordering() -> Resu
                 Some(-f64::NAN),
             ])),
             vec![
-                (file_name("1", 0), vec![0]),
+                (file_name("1.0", 0), vec![0]),
                 (file_name("NaN", 0), vec![1, 2, 3, 4]),
             ],
         ),
@@ -8681,6 +8882,278 @@ fn test_parquet_write_exec_validates_fallback_encoding_at_plan_time() -> Result<
     let mut part_opts = TableParquetOptions::default();
     part_opts.global.encoding = Some(DFParquetEncoding::DeltaBinaryPacked);
     assert!(build_with(part_schema, &["p"], part_opts).is_ok());
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_rows_larger_than_slab_pack_into_multi_row_row_groups() -> Result<()> {
+    const MB: usize = 1024 * 1024;
+
+    // 1. Default `EncodeLimits::new()` on a 2-column schema (`slab_bytes = 2 MiB`) with
+    //    12 rows of 2.5 MiB each (30 MiB < 128 MiB): all 12 rows must pack into 1 row group
+    //    via `submit(false)` slabs instead of sealing 12 separate 1-row row groups.
+    let two_col_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Binary, false),
+    ]));
+    let payloads: Vec<Vec<u8>> = (0..12_u8).map(|i| vec![i; 2 * MB + MB / 2]).collect();
+    let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+    let batch_2col = RecordBatch::try_new(
+        Arc::clone(&two_col_schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..12)),
+            Arc::new(BinaryArray::from_vec(refs)),
+        ],
+    )?;
+    let store_2col: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_2col = test_task(Arc::clone(&store_2col), 0);
+    task_2col.options.global.compression = Some(DFParquetCompression::Uncompressed);
+    task_2col.options.global.dictionary_enabled = Some(false);
+    run_task(task_2col, &two_col_schema, vec![batch_2col.clone()]).await?;
+    let (meta_2col, actual_2col) =
+        read_parquet(read_bytes(store_2col.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    assert_eq!(actual_2col, batch_2col);
+    assert_eq!(meta_2col.num_row_groups(), 1);
+    assert_eq!(meta_2col.row_group(0).num_rows(), 12);
+
+    // 2. 1-column `Utf8View` schema (`slab_bytes = 1 MiB`) with explicit `max_row_group_bytes = 6 MiB`
+    //    and 10 rows of `1.5 MiB + 16 B` view header each, sent both as one 10-row batch and as two
+    //    5-row batches: 4 rows exceed `6 MiB` by `64 B`, so each full row group packs 3 rows (`[3, 3, 3, 1]`)
+    //    rather than sealing 10 1-row row groups.
+    let one_col_schema = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        DataType::Utf8View,
+        false,
+    )]));
+    let strings: Vec<String> = (0..10)
+        .map(|i| char::from(b'a' + i).to_string().repeat(MB + MB / 2))
+        .collect();
+    let full_batch = RecordBatch::try_new(
+        Arc::clone(&one_col_schema),
+        vec![Arc::new(StringViewArray::from(strings))],
+    )?;
+    for input in [
+        vec![full_batch.clone()],
+        vec![full_batch.slice(0, 5), full_batch.slice(5, 5)],
+    ] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = test_task(Arc::clone(&store), 0);
+        task.options.global.compression = Some(DFParquetCompression::Uncompressed);
+        task.options.global.dictionary_enabled = Some(false);
+        task.options.global.max_row_group_bytes = Some((6 * MB).to_string().parse()?);
+        run_task(task, &one_col_schema, input).await?;
+        let (meta, actual) =
+            read_parquet(read_bytes(store.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+        assert_eq!(actual, full_batch);
+        let rg_rows: Vec<i64> = meta.row_groups().iter().map(|rg| rg.num_rows()).collect();
+        assert_eq!(rg_rows, vec![3, 3, 3, 1]);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_per_column_chunk_limit_tracks_open_row_group_and_skew() -> Result<()> {
+    const KB: usize = 1024;
+    const MB: usize = 1024 * 1024;
+
+    // 1. Batch 0 single-column cap: a single 2,000-row batch (~195.3 MiB in `c0`) on a brand-new file
+    //    must split around 128 MiB (~1,310 rows) rather than putting all 2,000 rows in Row Group 0.
+    let one_schema = Arc::new(Schema::new(vec![Field::new("c0", DataType::Binary, false)]));
+    let row_100k = vec![0x5a_u8; 100 * KB];
+    let make_bin = |rows: usize, fill: &[u8]| -> ArrayRef {
+        Arc::new(BinaryArray::from_vec(vec![fill; rows]))
+    };
+    let batch0 = RecordBatch::try_new(Arc::clone(&one_schema), vec![make_bin(2_000, &row_100k)])?;
+    let store0: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task0 = test_task(Arc::clone(&store0), 0);
+    task0.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task0.options.global.dictionary_enabled = Some(false);
+    run_task(task0, &one_schema, vec![batch0]).await?;
+    let (meta0, _) =
+        read_parquet(read_bytes(store0.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    let rg0_rows: Vec<i64> = meta0.row_groups().iter().map(|rg| rg.num_rows()).collect();
+    assert_eq!(rg0_rows.len(), 2, "{rg0_rows:?}");
+    assert!(rg0_rows[0] >= 1_300 && rg0_rows[0] <= 1_320, "{rg0_rows:?}");
+    assert_eq!(rg0_rows.iter().sum::<i64>(), 2_000);
+
+    // 2. Shifting column skew across row groups:
+    //    Phase 1 (1,400 rows): `c1..c3` each hold 100 KiB/row (~136.7 MiB/col), `c0` holds 0 B.
+    //    Phase 2 (2,800 rows): `c0` holds 100 KiB/row (~273.4 MiB), `c1..c3` hold 0 B.
+    //    `seal()` must reset `row_group_column_bytes` so `c0` in Phase 2 is capped near 128 MiB
+    //    (~1,310 rows per row group) instead of growing to ~384 MiB under file-wide skew ratios.
+    let four_schema = Arc::new(Schema::new(vec![
+        Field::new("c0", DataType::Binary, false),
+        Field::new("c1", DataType::Binary, false),
+        Field::new("c2", DataType::Binary, false),
+        Field::new("c3", DataType::Binary, false),
+    ]));
+    let phase1 = RecordBatch::try_new(
+        Arc::clone(&four_schema),
+        vec![
+            make_bin(1_400, &[]),
+            make_bin(1_400, &row_100k),
+            make_bin(1_400, &row_100k),
+            make_bin(1_400, &row_100k),
+        ],
+    )?;
+    let phase2 = RecordBatch::try_new(
+        Arc::clone(&four_schema),
+        vec![
+            make_bin(2_800, &row_100k),
+            make_bin(2_800, &[]),
+            make_bin(2_800, &[]),
+            make_bin(2_800, &[]),
+        ],
+    )?;
+    let store_skew: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_skew = test_task(Arc::clone(&store_skew), 0);
+    task_skew.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task_skew.options.global.dictionary_enabled = Some(false);
+    run_task(task_skew, &four_schema, vec![phase1, phase2]).await?;
+    let (meta_skew, _) =
+        read_parquet(read_bytes(store_skew.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    let skew_rows: Vec<i64> = meta_skew
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows())
+        .collect();
+    assert_eq!(skew_rows.len(), 4, "{skew_rows:?}");
+    assert!(skew_rows.iter().all(|&r| r <= 1_400), "{skew_rows:?}");
+    assert_eq!(skew_rows.iter().sum::<i64>(), 4_200);
+
+    // 3. Within-batch front-loaded skew: open row group has 3.5 MiB under a 4 MiB limit,
+    //    followed by a 2,000-row `Utf8View` batch where Row 0 is 2 MiB and Rows 1..2,000 are empty.
+    //    Row Group 0 must seal at 35 rows *before* Row 0 rather than letting Row 0 overshoot to 5.5 MiB.
+    let view_schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        DataType::Utf8View,
+        false,
+    )]));
+    let s_100k = "x".repeat(100 * KB);
+    let warm_batch = RecordBatch::try_new(
+        Arc::clone(&view_schema),
+        vec![Arc::new(StringViewArray::from(vec![s_100k.as_str(); 35]))],
+    )?;
+    let big_first = "y".repeat(2 * MB);
+    let mut front_vals = Vec::with_capacity(2_000);
+    front_vals.push(big_first.as_str());
+    front_vals.resize(2_000, "");
+    let front_batch = RecordBatch::try_new(
+        Arc::clone(&view_schema),
+        vec![Arc::new(StringViewArray::from(front_vals))],
+    )?;
+    let store_front: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_front = test_task(Arc::clone(&store_front), 0);
+    task_front.options.global.compression = Some(DFParquetCompression::Lz4Raw);
+    task_front.options.global.dictionary_enabled = Some(false);
+    task_front.options.global.max_row_group_bytes = Some((4 * MB).to_string().parse()?);
+    run_task(task_front, &view_schema, vec![warm_batch, front_batch]).await?;
+    let (meta_front, _) =
+        read_parquet(read_bytes(store_front.as_ref(), &file_name(0, 0, ".parquet")).await?)?;
+    let front_rg_rows: Vec<i64> = meta_front
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows())
+        .collect();
+    assert_eq!(front_rg_rows, vec![35, 2_000]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_partition_sorting_columns_guarded_by_clustering() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p0", DataType::Utf8, true),
+        Field::new("p1", DataType::Int32, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    // Sorted by `(p0 ASC NULLS FIRST, val ASC)` (and also `(p0 ASC NULLS FIRST, p1 ASC, val ASC)`):
+    // `None` and `Some("__HIVE_DEFAULT_PARTITION__")` collide on directory `p0=__HIVE_DEFAULT_PARTITION__/p1=1`.
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec![
+                None,
+                None,
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                Some("__HIVE_DEFAULT_PARTITION__"),
+                Some("other"),
+            ])),
+            Arc::new(Int32Array::from(vec![1, 1, 1, 1, 2])),
+            Arc::new(Int64Array::from(vec![100, 200, 1, 2, 50])),
+        ],
+    )?;
+
+    // 1. Unclustered (`ordering = [p0 ASC, val ASC]`, missing `p1`): both colliding `p0` runs merge
+    //    into one file with `val = [100, 200, 1, 2]`, so `sorting_columns` MUST be `None`
+    //    (tested for both direct open files and `Overflow` with `max_open_files = 1`).
+    let unclustered_ordering = LexOrdering::new([
+        PhysicalSortExpr::new_default(Arc::new(Column::new("p0", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("val", 2))),
+    ])
+    .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+    for max_open_files in [100, 1] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut task = partition_task(Arc::clone(&store), 0, &["p0", "p1"]);
+        task.max_open_files = max_open_files;
+        task.ordering = Some(unclustered_ordering.clone());
+        task.write_sorting_columns = true;
+        // Put `"other"` first when testing `Overflow` (`max_open_files = 1`) so the colliding
+        // partition spills through `Overflow` and merges into one file.
+        let input_batch = if max_open_files == 1 {
+            concat_batches(&schema, &[batch.slice(4, 1), batch.slice(0, 4)])?
+        } else {
+            batch.clone()
+        };
+        run_task(task, &schema, vec![input_batch]).await?;
+        let files = list_files(store.as_ref()).await?;
+        let hive_files: Vec<_> = files
+            .iter()
+            .filter(|(name, _)| name.contains("p0=__HIVE_DEFAULT_PARTITION__/p1=1/"))
+            .collect();
+        assert_eq!(hive_files.len(), 1, "mof={max_open_files} {files:?}");
+        let (meta, data) = read_parquet(read_bytes(store.as_ref(), &hive_files[0].0).await?)?;
+        let vals: Vec<i64> = data.column(0).as_primitive::<Int64Type>().values().to_vec();
+        assert_eq!(vals, vec![100, 200, 1, 2]);
+        assert_eq!(meta.row_group(0).sorting_columns(), None);
+    }
+
+    // 2. Clustered (`ordering = [p0 ASC, p1 ASC, val ASC]`): separate raw keys split into
+    //    2 files (`[100, 200]` and `[1, 2]`), and both files record `SortingColumn(0)`.
+    let clustered_ordering = LexOrdering::new([
+        PhysicalSortExpr::new_default(Arc::new(Column::new("p0", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("p1", 1))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("val", 2))),
+    ])
+    .ok_or_else(|| internal_datafusion_err!("empty ordering"))?;
+    let store_clustered: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut task_clustered = partition_task(Arc::clone(&store_clustered), 0, &["p0", "p1"]);
+    task_clustered.ordering = Some(clustered_ordering);
+    task_clustered.write_sorting_columns = true;
+    run_task(task_clustered, &schema, vec![batch]).await?;
+    let files_clustered = list_files(store_clustered.as_ref()).await?;
+    let hive_clustered: Vec<_> = files_clustered
+        .iter()
+        .filter(|(name, _)| name.contains("p0=__HIVE_DEFAULT_PARTITION__/p1=1/"))
+        .collect();
+    assert_eq!(hive_clustered.len(), 2, "{files_clustered:?}");
+    let mut per_file_vals = Vec::new();
+    for (path, _) in hive_clustered {
+        let (meta, data) = read_parquet(read_bytes(store_clustered.as_ref(), path).await?)?;
+        assert_eq!(
+            meta.row_group(0).sorting_columns(),
+            Some(&vec![SortingColumn {
+                column_idx: 0,
+                descending: false,
+                nulls_first: true,
+            }])
+        );
+        let vals: Vec<i64> = data.column(0).as_primitive::<Int64Type>().values().to_vec();
+        assert!(vals.is_sorted(), "{vals:?}");
+        per_file_vals.push(vals);
+    }
+    assert_eq!(per_file_vals, vec![vec![100, 200], vec![1, 2]]);
 
     Ok(())
 }

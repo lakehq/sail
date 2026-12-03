@@ -70,6 +70,10 @@ pub fn run_end_batch_size(schema: &adt::Schema, batch_size: usize) -> Option<usi
     Some(batch_size.min(limit).max(1))
 }
 
+pub(crate) fn contains_narrow_run_end(data_type: &adt::DataType) -> bool {
+    field_run_end_limit(data_type, false) != Some(usize::MAX)
+}
+
 fn field_run_end_limit(data_type: &adt::DataType, multi_element: bool) -> Option<usize> {
     use adt::DataType;
     match data_type {
@@ -103,14 +107,14 @@ fn field_run_end_limit(data_type: &adt::DataType, multi_element: bool) -> Option
 }
 
 /// Returns the data type with the type of the values in place of each
-/// dictionary, at any depth. The fields of a union are returned as they are.
+/// dictionary, at any depth.
 pub fn without_dictionaries(data_type: &adt::DataType) -> adt::DataType {
     map_dictionaries(data_type, &|_, values| values)
 }
 
 /// Returns the data type with each dictionary, at any depth, replaced by
 /// the data type that the function returns for the type of its keys and
-/// the converted type of its values. The fields of a union are returned as they are.
+/// the converted type of its values.
 pub fn map_dictionaries(
     data_type: &adt::DataType,
     f: &impl Fn(&adt::DataType, adt::DataType) -> adt::DataType,
@@ -118,7 +122,11 @@ pub fn map_dictionaries(
     use adt::DataType;
     let map = |field: &adt::FieldRef| -> adt::FieldRef {
         let data_type = map_dictionaries(field.data_type(), f);
-        Arc::new(field.as_ref().clone().with_data_type(data_type))
+        if &data_type == field.data_type() {
+            Arc::clone(field)
+        } else {
+            Arc::new(field.as_ref().clone().with_data_type(data_type))
+        }
     };
     match data_type {
         DataType::Dictionary(keys, values) => f(keys, map_dictionaries(values, f)),
@@ -132,6 +140,13 @@ pub fn map_dictionaries(
         DataType::RunEndEncoded(run_ends, values) => {
             DataType::RunEndEncoded(Arc::clone(run_ends), map(values))
         }
+        DataType::Union(fields, mode) => DataType::Union(
+            fields
+                .iter()
+                .map(|(type_id, field)| (type_id, map(field)))
+                .collect::<adt::UnionFields>(),
+            *mode,
+        ),
         other => other.clone(),
     }
 }
@@ -627,5 +642,111 @@ mod tests {
             coalesce_batch_size(&one_col_schema(list_ree_i64), 50_000),
             Some(50_000)
         );
+    }
+
+    #[test]
+    fn test_map_dictionaries_all_containers_and_unions() -> Result<(), adt::ArrowError> {
+        let dict_i8_utf8 =
+            adt::DataType::Dictionary(Box::new(adt::DataType::Int8), Box::new(adt::DataType::Utf8));
+        let stacked = adt::DataType::Dictionary(
+            Box::new(adt::DataType::UInt8),
+            Box::new(dict_i8_utf8.clone()),
+        );
+        assert_eq!(without_dictionaries(&stacked), adt::DataType::Utf8);
+
+        let unchanged_child = Arc::new(adt::Field::new("plain", adt::DataType::Int64, false));
+        let mut meta = HashMap::new();
+        meta.insert("k".to_string(), "v".to_string());
+        let dict_child =
+            Arc::new(adt::Field::new("d", dict_i8_utf8.clone(), true).with_metadata(meta.clone()));
+        let expected_plain_child =
+            Arc::new(adt::Field::new("d", adt::DataType::Utf8, true).with_metadata(meta));
+
+        for mode in [adt::UnionMode::Sparse, adt::UnionMode::Dense] {
+            let union_dt = adt::DataType::Union(
+                adt::UnionFields::try_new(
+                    vec![2, 7],
+                    vec![Arc::clone(&unchanged_child), Arc::clone(&dict_child)],
+                )?,
+                mode,
+            );
+            assert!(contains_dictionary(&union_dt));
+            let stripped = without_dictionaries(&union_dt);
+            assert!(!contains_dictionary(&stripped));
+            let expected = adt::DataType::Union(
+                adt::UnionFields::try_new(
+                    vec![2, 7],
+                    vec![
+                        Arc::clone(&unchanged_child),
+                        Arc::clone(&expected_plain_child),
+                    ],
+                )?,
+                mode,
+            );
+            assert_eq!(stripped, expected);
+            if let adt::DataType::Union(fields, _) = &stripped {
+                let first = fields.iter().next().map(|(_, f)| f);
+                assert!(first.is_some_and(|f| Arc::ptr_eq(f, &unchanged_child)));
+            }
+        }
+
+        let map_entries = adt::Field::new(
+            "entries",
+            adt::DataType::Struct(
+                vec![
+                    adt::Field::new("key", dict_i8_utf8.clone(), false),
+                    adt::Field::new("value", stacked, true),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        let nested = adt::DataType::Struct(
+            vec![
+                Arc::clone(&unchanged_child),
+                Arc::new(adt::Field::new(
+                    "list",
+                    adt::DataType::List(Arc::clone(&dict_child)),
+                    true,
+                )),
+                Arc::new(adt::Field::new(
+                    "large_list",
+                    adt::DataType::LargeList(Arc::clone(&dict_child)),
+                    true,
+                )),
+                Arc::new(adt::Field::new(
+                    "fsl",
+                    adt::DataType::FixedSizeList(Arc::clone(&dict_child), 3),
+                    true,
+                )),
+                Arc::new(adt::Field::new(
+                    "lv",
+                    adt::DataType::ListView(Arc::clone(&dict_child)),
+                    true,
+                )),
+                Arc::new(adt::Field::new(
+                    "llv",
+                    adt::DataType::LargeListView(Arc::clone(&dict_child)),
+                    true,
+                )),
+                Arc::new(adt::Field::new(
+                    "map",
+                    adt::DataType::Map(Arc::new(map_entries), true),
+                    true,
+                )),
+                Arc::new(adt::Field::new(
+                    "ree",
+                    ree(adt::DataType::Int16, dict_i8_utf8),
+                    true,
+                )),
+            ]
+            .into(),
+        );
+        let stripped_nested = without_dictionaries(&nested);
+        assert!(!contains_dictionary(&stripped_nested));
+        if let adt::DataType::Struct(fields) = &stripped_nested {
+            assert!(Arc::ptr_eq(&fields[0], &unchanged_child));
+        }
+        Ok(())
     }
 }

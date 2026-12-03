@@ -11,7 +11,6 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -27,8 +26,7 @@ use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
-use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec as DfSortPreservingMergeExec;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     replace_children_if_necessary,
@@ -37,7 +35,7 @@ use sail_catalog_system::physical_plan::SystemTableExec;
 use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::commit::FileWriteCommitExec;
-use sail_data_source::listing::delete::FileDeleteExec;
+use sail_data_source::remote_checkpoint::RemoteCheckpointCommitExec;
 use sail_delta_lake::physical_plan::DeltaCommitExec;
 use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
@@ -50,10 +48,14 @@ use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
 use sail_physical_plan::range_split::{
     RangeChannelExec, RangeResampleDecisionExec, RangeResampleExec, RangeSplitPointsExec,
 };
-use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::scalar_subquery::reads_scalar_subquery;
-use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec};
+use sail_physical_plan::shared_cte::{
+    SharedCte, SharedCteExec, SharedCteScanExec, project_shared_cte_input,
+    sanitize_stage_safe_equivalence_properties,
+};
+use sail_physical_plan::sorts::sort::SortExec;
+use sail_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_graph::{
@@ -79,7 +81,19 @@ impl JobGraph {
             options,
             range_shuffles: vec![],
         };
-        let last = build_job_graph(plan, PartitionUsage::Once, &mut graph)?.plan;
+        let root_on_driver = is_root_driver_stage_plan(&plan);
+        let driver_stage_handling = if root_on_driver {
+            DriverStageHandling::PreserveRoot
+        } else {
+            DriverStageHandling::CreateStage
+        };
+        let last = build_job_graph(
+            plan,
+            PartitionUsage::Once,
+            driver_stage_handling,
+            &mut graph,
+        )?
+        .plan;
         let (last, inputs) = rewrite_inputs(last)?;
         graph.stages.push(Stage {
             inputs,
@@ -87,7 +101,11 @@ impl JobGraph {
             group: String::new(),
             mode: OutputMode::Pipelined,
             distribution: OutputDistribution::RoundRobinBatch { channels: 1 },
-            placement: TaskPlacement::Worker,
+            placement: if root_on_driver {
+                TaskPlacement::Driver
+            } else {
+                TaskPlacement::Worker
+            },
         });
         for shuffle in &mut graph.range_shuffles {
             shuffle.find_stages(&graph.stages);
@@ -291,7 +309,9 @@ fn ensure_worker_input_for_driver_commit(
         if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
             return has_exchange(cooperative.input());
         }
-        plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>()
+        plan.is::<CoalescePartitionsExec>()
+            || plan.is::<SortPreservingMergeExec>()
+            || plan.is::<DfSortPreservingMergeExec>()
     }
 
     Ok(plan
@@ -419,8 +439,25 @@ fn ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(
         }
 
         if join.null_aware {
-            // NULL and empty-input decisions require the entire probe side, and workers
-            // cannot share DataFusion's probe flags or build-side match bitmap.
+            if join.join_type == JoinType::RightAnti {
+                // `NotIn::ProbeRows` (`RightAnti` + `CollectLeft`) broadcasts the 1-partition
+                // subquery (`left`) to every worker and decides `NOT IN` per probe row with no
+                // state shared across probe partitions. Ensure `left` has 1 partition and keep
+                // `right`'s probe parallelism and per-partition ordering intact.
+                if join.left.output_partitioning().partition_count() > 1 {
+                    let children = vec![
+                        Arc::new(CoalescePartitionsExec::new(Arc::clone(&join.left)))
+                            as Arc<dyn ExecutionPlan>,
+                        Arc::clone(&join.right),
+                    ];
+                    return Ok(Transformed::yes(replace_children_if_necessary(
+                        plan, children,
+                    )?));
+                }
+                return Ok(Transformed::no(plan));
+            }
+            // Build-driven `LeftAnti` / `LeftMark` `null_aware` joins share probe flags and
+            // the build-side match bitmap across probe partitions; run in a single task.
             let children = join
                 .children()
                 .into_iter()
@@ -561,9 +598,10 @@ impl RebuiltSubtree {
 fn build_job_graph(
     plan: Arc<dyn ExecutionPlan>,
     usage: PartitionUsage,
+    driver_stage_handling: DriverStageHandling,
     graph: &mut JobGraph,
 ) -> ExecutionResult<PlannedSubtree> {
-    plan_job_graph_stages(plan, usage, graph, DriverStageHandling::CreateStage, None)
+    plan_job_graph_stages(plan, usage, graph, driver_stage_handling, None)
 }
 
 // Plain exchanges finish at a reusable input that every reading task receives in full,
@@ -581,6 +619,9 @@ fn is_plain_exchange(plan: &dyn ExecutionPlan) -> bool {
         || plan.is::<CoalesceExec>()
         || plan
             .downcast_ref::<SortPreservingMergeExec>()
+            .is_some_and(|merge| merge.fetch().is_none())
+        || plan
+            .downcast_ref::<DfSortPreservingMergeExec>()
             .is_some_and(|merge| merge.fetch().is_none())
 }
 
@@ -700,7 +741,13 @@ fn plan_job_graph_stages(
     }
 
     if let Some(barrier) = plan.downcast_ref::<BarrierExec>() {
-        return build_barrier_job_graph(barrier, usage, graph, scalar_context);
+        return build_barrier_job_graph(
+            barrier,
+            usage,
+            graph,
+            driver_stage_handling,
+            scalar_context,
+        );
     }
 
     // Recursively build the job graph for the children first
@@ -812,6 +859,7 @@ fn plan_job_graph_stages(
         || plan.is::<RangeShuffleExec>()
         || plan.is::<CoalescePartitionsExec>()
         || plan.is::<SortPreservingMergeExec>()
+        || plan.is::<DfSortPreservingMergeExec>()
         || plan.is::<CoalesceExec>()
     {
         let child = plan.children().one()?;
@@ -826,7 +874,7 @@ fn plan_job_graph_stages(
         )?]
     } else if matches!(driver_stage_handling, DriverStageHandling::PreserveRoot)
         && plan.is::<CooperativeExec>()
-        && is_driver_stage_plan(&plan)
+        && is_root_driver_stage_plan(&plan)
     {
         let child = plan.children().one()?;
         vec![plan_job_graph_stages(
@@ -958,7 +1006,9 @@ fn plan_job_graph_stages(
         } else {
             PlannedSubtree::without_pending_scalar_subquery_expr(shuffled)
         }
-    } else if subtree.plan.is::<SortPreservingMergeExec>() {
+    } else if subtree.plan.is::<SortPreservingMergeExec>()
+        || subtree.plan.is::<DfSortPreservingMergeExec>()
+    {
         let child = subtree.only_child()?;
         let plan = replace_children_if_necessary(
             subtree.plan.clone(),
@@ -981,15 +1031,7 @@ fn plan_job_graph_stages(
             create_rescale_input(child, coalesce.output_partitions(), graph, scalar_context)?
         };
         PlannedSubtree::without_pending_scalar_subquery_expr(plan)
-    } else if subtree.plan.is::<SystemTableExec>()
-        || subtree.plan.is::<CatalogCommandExec>()
-        || is_coordinator_lake_procedure(&subtree.plan)
-        || subtree.plan.is::<FileDeleteExec>()
-        || subtree.plan.is::<DeltaCommitExec>()
-        || subtree.plan.is::<IcebergCommitExec>()
-        || subtree.plan.is::<RemoteCheckpointCommitExec>()
-        || subtree.plan.is::<FileWriteCommitExec>()
-    {
+    } else if is_driver_stage_node(&subtree.plan) {
         if matches!(driver_stage_handling, DriverStageHandling::PreserveRoot) {
             subtree.into_planned_subtree()
         } else {
@@ -1217,45 +1259,56 @@ fn create_shared_cte_input(
         (_, ShuffleBackendKind::Celeborn { .. }) => InputMode::Shuffle,
         _ => InputMode::Rescale { partitions },
     };
-    let mut properties = stage_properties_with_unknown_partitioning(graph, *stage, partitions);
+    let mut properties = if preserved && (!matches!(mode, InputMode::Shuffle) || partitions <= 1) {
+        let stage_plan = &graph.stages[*stage].plan;
+        Arc::new(PlanProperties::new(
+            sanitize_stage_safe_equivalence_properties(stage_plan.equivalence_properties().clone()),
+            Partitioning::UnknownPartitioning(partitions),
+            stage_plan.pipeline_behavior(),
+            stage_plan.boundedness(),
+        ))
+    } else {
+        stage_properties_with_unknown_partitioning(graph, *stage, partitions)
+    };
     if preserved && let Some(expected) = expected {
         properties = Arc::new(properties.as_ref().clone().with_partitioning(expected));
     }
     let input = stage_input_exec(*stage, mode, properties);
-    let input = match projection {
-        Some(projection) => {
-            let schema = input.schema();
-            let expressions = projection
-                .iter()
-                .map(|&index| {
-                    let name = schema.field(index).name();
-                    ProjectionExpr::new(Arc::new(Column::new(name, index)), name.clone())
-                })
-                .collect::<Vec<_>>();
-            Arc::new(ProjectionExec::try_new(expressions, input)?) as Arc<dyn ExecutionPlan>
-        }
-        None => input,
+    let input = project_shared_cte_input(input, projection.as_deref(), &reference.schema())?;
+    let mut subtree = if preserved {
+        PlannedSubtree::without_pending_scalar_subquery_expr(input)
+    } else {
+        let partitioning = match partitioning {
+            Partitioning::UnknownPartitioning(partitions) => {
+                Partitioning::RoundRobinBatch(*partitions)
+            }
+            partitioning => partitioning.clone(),
+        };
+        plan_job_graph_stages(
+            Arc::new(RepartitionExec::try_new(input, partitioning)?),
+            usage,
+            graph,
+            DriverStageHandling::CreateStage,
+            scalar_context,
+        )?
     };
-    if preserved {
-        return Ok(PlannedSubtree::without_pending_scalar_subquery_expr(input));
+    if let Some(ord) = reference.properties().output_ordering()
+        && !subtree
+            .plan
+            .equivalence_properties()
+            .ordering_satisfy(ord.iter().cloned())?
+    {
+        subtree.plan =
+            Arc::new(SortExec::new(ord.clone(), subtree.plan).with_preserve_partitioning(true));
     }
-    let partitioning = match partitioning {
-        Partitioning::UnknownPartitioning(partitions) => Partitioning::RoundRobinBatch(*partitions),
-        partitioning => partitioning.clone(),
-    };
-    plan_job_graph_stages(
-        Arc::new(RepartitionExec::try_new(input, partitioning)?),
-        usage,
-        graph,
-        DriverStageHandling::CreateStage,
-        scalar_context,
-    )
+    Ok(subtree)
 }
 
 fn build_barrier_job_graph(
     barrier: &BarrierExec,
     usage: PartitionUsage,
     graph: &mut JobGraph,
+    driver_stage_handling: DriverStageHandling,
     scalar_context: Option<ScalarSubqueryContext<'_>>,
 ) -> ExecutionResult<PlannedSubtree> {
     let preconditions = barrier
@@ -1278,29 +1331,24 @@ fn build_barrier_job_graph(
         .into_iter()
         .map(|precondition| precondition.plan)
         .collect::<Vec<_>>();
-    let plan_is_driver_stage = is_driver_stage_plan(barrier.plan());
-    let plan = if plan_is_driver_stage {
-        plan_job_graph_stages(
-            barrier.plan().clone(),
-            usage,
-            graph,
-            DriverStageHandling::PreserveRoot,
-            scalar_context,
-        )?
+    let plan_is_driver_stage = is_root_driver_stage_plan(barrier.plan());
+    let plan_driver_stage_handling = if plan_is_driver_stage {
+        DriverStageHandling::PreserveRoot
     } else {
-        plan_job_graph_stages(
-            barrier.plan().clone(),
-            usage,
-            graph,
-            DriverStageHandling::CreateStage,
-            scalar_context,
-        )?
+        DriverStageHandling::CreateStage
     };
+    let plan = plan_job_graph_stages(
+        barrier.plan().clone(),
+        usage,
+        graph,
+        plan_driver_stage_handling,
+        scalar_context,
+    )?;
     let barrier_has_pending_scalar_subquery_expr =
         preconditions_have_pending_scalar_subquery_expr || plan.has_pending_scalar_subquery_expr;
     let barrier = Arc::new(BarrierExec::new(preconditions, plan.plan)) as Arc<dyn ExecutionPlan>;
     let barrier = PlannedSubtree::new(barrier, barrier_has_pending_scalar_subquery_expr);
-    if plan_is_driver_stage {
+    if plan_is_driver_stage && !matches!(driver_stage_handling, DriverStageHandling::PreserveRoot) {
         Ok(PlannedSubtree::without_pending_scalar_subquery_expr(
             create_driver_stage(barrier, graph, scalar_context)?,
         ))
@@ -1309,15 +1357,29 @@ fn build_barrier_job_graph(
     }
 }
 
-fn is_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
-        return is_driver_stage_plan(cooperative.input());
+fn is_root_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut current = plan;
+    loop {
+        if is_driver_stage_node(current) {
+            return true;
+        } else if let Some(cooperative) = current.downcast_ref::<CooperativeExec>() {
+            current = cooperative.input();
+        } else if let Some(shared) = current.downcast_ref::<SharedCteExec>() {
+            current = shared.input();
+        } else if let Some(scalar) = current.downcast_ref::<ScalarSubqueryExec>() {
+            current = scalar.input();
+        } else if let Some(barrier) = current.downcast_ref::<BarrierExec>() {
+            current = barrier.plan();
+        } else {
+            return false;
+        }
     }
+}
 
+fn is_driver_stage_node(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<SystemTableExec>()
         || plan.is::<CatalogCommandExec>()
         || is_coordinator_lake_procedure(plan)
-        || plan.is::<FileDeleteExec>()
         || plan.is::<DeltaCommitExec>()
         || plan.is::<IcebergCommitExec>()
         || plan.is::<RemoteCheckpointCommitExec>()
@@ -1722,18 +1784,20 @@ mod tests {
     use datafusion::physical_plan::limit::GlobalLimitExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
-    use datafusion::physical_plan::sorts::sort::SortExec;
-    use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
     use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
     use sail_catalog::command::CatalogCommand;
     use sail_celeborn::common::PartitionSplitMode;
+    use sail_data_source::listing::commit::FileWriteCommitExec;
+    use sail_data_source::listing::writer::exec::FileWriteExec;
+    use sail_data_source::remote_checkpoint::RemoteCheckpointCommitExec;
     use sail_physical_plan::barrier::BarrierExec;
     use sail_physical_plan::catalog_command::CatalogCommandExec;
     use sail_physical_plan::coalesce::CoalesceExec;
     use sail_physical_plan::key_distribution::KeyDistributionExec;
-    use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
     use sail_physical_plan::repartition::ExplicitRepartitionExec;
+    use sail_physical_plan::sorts::sort::SortExec;
+    use sail_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 
     use super::{JobGraph, JobGraphOptions, create_scalar_subquery_input};
     use crate::job_graph::{
@@ -3635,27 +3699,18 @@ mod tests {
 
         let graph = JobGraph::try_new(commit, flight_shuffle_options()).unwrap();
 
-        assert_eq!(graph.stages().len(), 2);
+        assert_eq!(graph.stages().len(), 1);
         assert_eq!(graph.stages()[0].placement, TaskPlacement::Driver);
         assert!(graph.stages()[0].plan.is::<RemoteCheckpointCommitExec>());
-        assert!(matches!(
-            graph.stages()[1].inputs.as_slice(),
-            [StageInput {
-                stage: 0,
-                mode: InputMode::Forward,
-            }]
-        ));
     }
 
     fn parquet_write_plan(partitions: usize) -> Arc<dyn ExecutionPlan> {
         use datafusion::common::config::TableParquetOptions;
-        use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
-        use sail_data_source::listing::commit::FileWriteCommitExec;
 
         let write_id = uuid::Uuid::from_u128(1);
         let input = Arc::new(EmptyExec::new(schema()).with_partitions(partitions));
         let mut plan: Arc<dyn ExecutionPlan> = Arc::new(
-            ParquetWriteExec::try_new(
+            FileWriteExec::try_new(
                 input,
                 ObjectStoreUrl::parse("memory://").unwrap(),
                 object_store::path::Path::from("table"),
@@ -3684,8 +3739,6 @@ mod tests {
     /// Returns the index of the writer stage and the index of the commit stage.
     fn assert_parquet_write_stages(graph: &JobGraph, partitions: usize) -> (usize, usize) {
         use datafusion::common::tree_node::TreeNode;
-        use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
-        use sail_data_source::listing::commit::FileWriteCommitExec;
 
         let find = |predicate: fn(&Arc<dyn ExecutionPlan>) -> bool| {
             let stages = graph
@@ -3698,13 +3751,13 @@ mod tests {
             assert_eq!(stages.len(), 1);
             stages[0]
         };
-        let writer = find(|plan| plan.is::<ParquetWriteExec>());
+        let writer = find(|plan| plan.is::<FileWriteExec>());
         let commit = find(|plan| plan.is::<FileWriteCommitExec>());
         assert_ne!(writer, commit);
 
         let stage = &graph.stages()[writer];
         assert_eq!(stage.placement, TaskPlacement::Worker);
-        assert!(stage.plan.is::<ParquetWriteExec>());
+        assert!(stage.plan.is::<FileWriteExec>());
         assert_eq!(
             stage.plan.output_partitioning().partition_count(),
             partitions
@@ -3729,23 +3782,28 @@ mod tests {
 
     #[test]
     fn test_job_graph_places_file_write_commit_on_driver() {
-        use sail_data_source::listing::commit::FileWriteCommitExec;
-
-        // A single writer partition also runs on a worker.
+        // A single writer partition also runs on a worker, and no trailing worker
+        // pass-through stage is appended after the root `Driver` commit stage.
         for partitions in [1, 2, 8] {
             let graph = JobGraph::try_new(parquet_write_plan(partitions), flight_shuffle_options())
                 .unwrap();
             let (writer, commit) = assert_parquet_write_stages(&graph, partitions);
-            assert_eq!(graph.stages().len(), 3);
+            assert_eq!(graph.stages().len(), 2);
             assert_eq!((writer, commit), (0, 1));
             assert!(graph.stages()[commit].plan.is::<FileWriteCommitExec>());
+
+            let storage_graph =
+                JobGraph::try_new(parquet_write_plan(partitions), blocking_shuffle_options())
+                    .unwrap();
+            assert_eq!(storage_graph.stages().len(), 3);
+            assert_eq!(storage_graph.stages()[0].placement, TaskPlacement::Worker);
+            assert_eq!(storage_graph.stages()[1].placement, TaskPlacement::Worker);
             assert!(matches!(
-                graph.stages()[2].inputs.as_slice(),
-                [StageInput {
-                    stage: 1,
-                    mode: InputMode::Forward,
-                }]
+                storage_graph.stages()[1].mode,
+                OutputMode::Blocking
             ));
+            assert_eq!(storage_graph.stages()[2].placement, TaskPlacement::Driver);
+            assert!(storage_graph.stages()[2].plan.is::<FileWriteCommitExec>());
         }
     }
 
@@ -3765,7 +3823,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(graph.stages().len(), 3);
+        assert_eq!(graph.stages().len(), 2);
         assert_eq!(graph.stages()[1].placement, TaskPlacement::Driver);
         #[expect(clippy::expect_used)]
         let barrier = graph.stages()[1]
@@ -3783,13 +3841,6 @@ mod tests {
             [StageInput {
                 stage: 0,
                 mode: InputMode::Shuffle,
-            }]
-        ));
-        assert!(matches!(
-            graph.stages()[2].inputs.as_slice(),
-            [StageInput {
-                stage: 1,
-                mode: InputMode::Forward,
             }]
         ));
     }
@@ -4340,5 +4391,99 @@ mod tests {
         );
         let others = &stages[..stages.len() - 1];
         assert_eq!(others.iter().flatten().collect::<Vec<_>>(), [&(true, true)]);
+    }
+
+    #[test]
+    fn test_null_aware_right_anti_preserves_probe_parallelism_while_left_anti_coalesces() {
+        let probe_4 = Arc::new(
+            RepartitionExec::try_new(empty_plan(), Partitioning::RoundRobinBatch(4)).unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let build_2 = Arc::new(
+            RepartitionExec::try_new(empty_plan(), Partitioning::RoundRobinBatch(2)).unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let key = col("id", &schema()).unwrap();
+
+        let right_anti = Arc::new(
+            HashJoinExec::try_new(
+                Arc::clone(&build_2),
+                Arc::clone(&probe_4),
+                vec![(Arc::clone(&key), Arc::clone(&key))],
+                None,
+                &JoinType::RightAnti,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                true,
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let graph_right = JobGraph::try_new(right_anti, flight_shuffle_options()).unwrap();
+        let last_right = graph_right.stages.last().unwrap();
+        assert_eq!(last_right.plan.output_partitioning().partition_count(), 4);
+
+        let left_anti = Arc::new(
+            HashJoinExec::try_new(
+                build_2,
+                probe_4,
+                vec![(Arc::clone(&key), key)],
+                None,
+                &JoinType::LeftAnti,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                true,
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let graph_left = JobGraph::try_new(left_anti, flight_shuffle_options()).unwrap();
+        let last_left = graph_left.stages.last().unwrap();
+        assert_eq!(last_left.plan.output_partitioning().partition_count(), 1);
+    }
+
+    #[test]
+    fn test_shared_cte_stage_input_propagates_equivalence_properties() {
+        use datafusion::common::Statistics;
+        use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec};
+
+        let base = Arc::new(
+            RepartitionExec::try_new(empty_plan(), Partitioning::RoundRobinBatch(2)).unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let ord = LexOrdering::new([PhysicalSortExpr::new_default(col("id", &schema()).unwrap())])
+            .unwrap();
+        let sorted_cte_body: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord.clone(), base).with_preserve_partitioning(true));
+        let cte = Arc::new(
+            SharedCte::new(
+                0,
+                "c".to_string(),
+                sorted_cte_body.output_partitioning().clone(),
+            )
+            .with_plan(Arc::clone(&sorted_cte_body)),
+        );
+        let stats = Statistics::new_unknown(&schema());
+        let scan0: Arc<dyn ExecutionPlan> = Arc::new(
+            SharedCteScanExec::new(Arc::clone(&cte), schema(), &stats, None).with_reference(0),
+        );
+        let scan1: Arc<dyn ExecutionPlan> = Arc::new(
+            SharedCteScanExec::new(Arc::clone(&cte), schema(), &stats, None).with_reference(1),
+        );
+        let union = UnionExec::try_new(vec![scan0, scan1]).unwrap();
+        let merge: Arc<dyn ExecutionPlan> =
+            Arc::new(SortPreservingMergeExec::new(ord.clone(), union));
+        let root: Arc<dyn ExecutionPlan> =
+            Arc::new(SharedCteExec::new(merge, vec![(cte, sorted_cte_body)]));
+
+        let graph = JobGraph::try_new(root, flight_shuffle_options()).unwrap();
+        let consumer_stage = graph.stages.last().unwrap();
+        assert_eq!(consumer_stage.plan.output_ordering(), Some(&ord));
+        let text = displayable(consumer_stage.plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            !text.contains("SortExec"),
+            "Flight CTE stage preserves per-partition ordering without extra SortExec:\n{text}"
+        );
     }
 }

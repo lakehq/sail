@@ -4,7 +4,7 @@ use std::fmt::Formatter;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -20,35 +20,36 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, EmptyRecordBatchStream, ExecutionPlan, ExecutionPlanProperties,
     Partitioning, PlanProperties,
 };
-use datafusion_common::config::TableParquetOptions;
+use datafusion_common::config::{CsvOptions, TableParquetOptions};
+use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{Result, internal_err, not_impl_err, plan_err};
 use object_store::path::Path;
 use sail_physical_plan::writer_input::WriterInputExec;
 use uuid::Uuid;
 
-use crate::formats::parquet::writer::file::{
-    build_writer_properties_builder, check_encoding_compatibility,
-};
-use crate::formats::parquet::writer::partition::check_partition_column;
-use crate::formats::parquet::writer::resources::EncodeLimits;
-use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
-use crate::formats::parquet::writer::task::{
-    ParquetWriteMetrics, ParquetWriteTask, write_partition,
-};
+use crate::formats::arrow::writer::{ArrowTaskBuilder, check_arrow_columns};
+use crate::formats::avro::writer::{AvroTaskBuilder, check_avro_columns};
+use crate::formats::csv::writer::{CsvTaskBuilder, check_csv_columns};
+use crate::formats::json::writer::{JsonTaskBuilder, check_json_columns};
+use crate::formats::parquet::writer::file::{ParquetTaskBuilder, check_parquet_columns};
+use crate::formats::text::writer::{TextTaskBuilder, check_text_columns};
 use crate::listing::commit::writer_output_schema;
 use crate::listing::staging::Publisher;
+use crate::listing::writer::task::{
+    FileWriteMetrics, FileWriteTask, TaskFactoryBuilder, write_partition,
+};
 
 /// The size in bytes of the parts in which a file is uploaded.
-const UPLOAD_PART_SIZE: usize = 10 * 1024 * 1024;
+pub(crate) const UPLOAD_PART_SIZE: usize = 10 * 1024 * 1024;
 
 /// The largest number of parts of a multipart upload that object stores accept.
 /// This is the limit of Amazon S3 and Google Cloud Storage.
 const MAX_UPLOAD_PARTS: u64 = 10_000;
 
 /// Returns the byte threshold (90% of `MAX_UPLOAD_PARTS * UPLOAD_PART_SIZE`, leaving
-/// headroom for in-flight row groups) at which a task rolls to a new file on stores
+/// headroom for in-flight buffers) at which a task rolls to a new file on stores
 /// with a multipart part limit, or `0` (unlimited) on stores without one.
-pub(super) fn file_size_limit(limits_parts: bool) -> u64 {
+pub(crate) fn file_size_limit(limits_parts: bool) -> u64 {
     if limits_parts {
         UPLOAD_PART_SIZE as u64 * (MAX_UPLOAD_PARTS / 10 * 9)
     } else {
@@ -56,57 +57,82 @@ pub(super) fn file_size_limit(limits_parts: bool) -> u64 {
     }
 }
 
-/// Checks that the columns of the schema can be written to Parquet files,
-/// and the partition columns among them in the names of directories.
-fn check_columns(
-    schema: &SchemaRef,
-    partition_columns: &[String],
-    options: &TableParquetOptions,
-) -> Result<()> {
-    let (partition, file): (Vec<_>, Vec<_>) = schema
-        .fields()
-        .iter()
-        .map(|field| field.as_ref())
-        .partition(|field| partition_columns.contains(field.name()));
-    partition.into_iter().try_for_each(check_partition_column)?;
-    check_file_columns(file.iter().copied())?;
-    let props = build_writer_properties_builder(options, None)?.build();
-    if !file.is_empty()
-        && (options.global.encoding.is_some()
-            || options
-                .column_specific_options
-                .values()
-                .any(|col| col.encoding.is_some()))
-    {
-        let file_only = file_schema(&Arc::new(Schema::new(
-            file.into_iter().cloned().collect::<Vec<_>>(),
-        )));
-        check_encoding_compatibility(&props, &file_only)?;
-    }
-    Ok(())
+/// Format-specific configuration carried by [`FileWriteExec`].
+#[derive(Debug, Clone)]
+pub enum FileWriteSink {
+    Parquet {
+        options: Box<TableParquetOptions>,
+        write_sorting_columns: bool,
+    },
+    Csv {
+        options: Box<CsvOptions>,
+    },
+    Json {
+        compression: CompressionTypeVariant,
+    },
+    Text {
+        line_sep: u8,
+        compression: CompressionTypeVariant,
+    },
+    Arrow,
+    Avro,
 }
 
-/// Writes each input partition to Parquet files in a table directory.
+impl FileWriteSink {
+    pub fn exec_name(&self) -> &'static str {
+        match self {
+            Self::Parquet { .. } => "ParquetWriteExec",
+            Self::Csv { .. } => "CsvWriteExec",
+            Self::Json { .. } => "JsonWriteExec",
+            Self::Text { .. } => "TextWriteExec",
+            Self::Arrow => "ArrowWriteExec",
+            Self::Avro => "AvroWriteExec",
+        }
+    }
+
+    pub fn format_name(&self) -> &'static str {
+        match self {
+            Self::Parquet { .. } => "Parquet",
+            Self::Csv { .. } => "CSV",
+            Self::Json { .. } => "JSON",
+            Self::Text { .. } => "Text",
+            Self::Arrow => "Arrow",
+            Self::Avro => "Avro",
+        }
+    }
+
+    fn check_columns(&self, schema: &SchemaRef, partition_columns: &[String]) -> Result<()> {
+        match self {
+            Self::Parquet { options, .. } => {
+                check_parquet_columns(schema, partition_columns, options)
+            }
+            Self::Csv { options } => check_csv_columns(schema, partition_columns, options),
+            Self::Json { .. } => check_json_columns(schema, partition_columns),
+            Self::Text { .. } => check_text_columns(schema, partition_columns),
+            Self::Arrow => check_arrow_columns(schema, partition_columns).map(|_| ()),
+            Self::Avro => check_avro_columns(schema, partition_columns).map(|_| ()),
+        }
+    }
+}
+
+/// Writes each input partition to staged listing files in a table directory.
 ///
-/// The input partitioning is kept. Each output partition has a single batch,
-/// which is the number of rows that the partition has written.
+/// The input partitioning is kept. Each output partition yields batches of its
+/// staged files (or a single empty-partition row) for `FileWriteCommitExec`.
 #[derive(Debug)]
-pub struct ParquetWriteExec {
+pub struct FileWriteExec {
     input: Arc<dyn ExecutionPlan>,
     /// The schema of the data to write, as it was planned.
-    /// The schema of the input can differ from it in the metadata of fields
-    /// when the plan has been decoded on a worker, and the input can have
-    /// the values of dictionaries in place of the dictionaries.
     schema: SchemaRef,
     object_store_url: ObjectStoreUrl,
     table_path: Path,
     write_id: Uuid,
     partition_columns: Vec<String>,
-    options: TableParquetOptions,
+    sink: FileWriteSink,
     file_suffix: String,
     ordering: Option<LexOrdering>,
     require_ordering: bool,
-    write_sorting_columns: bool,
+    explicit_ordering: bool,
     max_open_files_per_task: NonZeroUsize,
     /// The maximum number of rows in each file, or zero when there is no limit.
     max_records_per_file: u64,
@@ -114,13 +140,8 @@ pub struct ParquetWriteExec {
     metrics: ExecutionPlanMetricsSet,
 }
 
-impl ParquetWriteExec {
-    /// Creates the plan.
-    ///
-    /// `ordering` is the ordering that each input partition must have.
-    /// It is recorded in the file metadata when `write_sorting_columns` is set.
-    /// `max_open_files_per_task` is the number of files that each task keeps open
-    /// at the same time when the data has partition columns.
+impl FileWriteExec {
+    /// Creates a Parquet [`FileWriteExec`].
     #[expect(clippy::too_many_arguments)]
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
@@ -134,8 +155,42 @@ impl ParquetWriteExec {
         write_sorting_columns: bool,
         max_open_files_per_task: NonZeroUsize,
     ) -> Result<Self> {
+        Self::try_new_sink(
+            input,
+            object_store_url,
+            table_path,
+            write_id,
+            partition_columns,
+            FileWriteSink::Parquet {
+                options: Box::new(options),
+                write_sorting_columns,
+            },
+            file_suffix,
+            ordering,
+            write_sorting_columns,
+            max_open_files_per_task,
+        )
+    }
+
+    /// Creates a [`FileWriteExec`] for any [`FileWriteSink`] format.
+    #[expect(clippy::too_many_arguments)]
+    pub fn try_new_sink(
+        input: Arc<dyn ExecutionPlan>,
+        object_store_url: ObjectStoreUrl,
+        table_path: Path,
+        write_id: Uuid,
+        partition_columns: Vec<String>,
+        sink: FileWriteSink,
+        file_suffix: String,
+        ordering: Option<LexOrdering>,
+        explicit_ordering: bool,
+        max_open_files_per_task: NonZeroUsize,
+    ) -> Result<Self> {
         if matches!(input.boundedness(), Boundedness::Unbounded { .. }) {
-            return not_impl_err!("Parquet write does not support unbounded input");
+            return not_impl_err!(
+                "{} write does not support unbounded input",
+                sink.format_name()
+            );
         }
         let schema = input.schema();
         for column in &partition_columns {
@@ -143,13 +198,11 @@ impl ParquetWriteExec {
                 return plan_err!("partition column {column} does not exist in schema {schema}");
             }
         }
-        check_columns(&schema, &partition_columns, &options)?;
+        sink.check_columns(&schema, &partition_columns)?;
         let require_ordering = ordering.is_some();
         let properties = Arc::new(
             PlanProperties::new(
                 EquivalenceProperties::new(writer_output_schema()),
-                // The plan has at least one partition, so that a table is written
-                // for an input without partitions in the same way as for an empty input.
                 Partitioning::UnknownPartitioning(
                     input.output_partitioning().partition_count().max(1),
                 ),
@@ -166,11 +219,11 @@ impl ParquetWriteExec {
             table_path,
             write_id,
             partition_columns,
-            options,
+            sink,
             file_suffix,
             ordering,
             require_ordering,
-            write_sorting_columns,
+            explicit_ordering,
             max_open_files_per_task,
             max_records_per_file: 0,
             properties,
@@ -181,7 +234,7 @@ impl ParquetWriteExec {
     /// Returns the plan with the given schema of the data to write, whose
     /// columns must match the columns of the input in the same order.
     pub fn try_with_schema(mut self, schema: SchemaRef) -> Result<Self> {
-        check_columns(&schema, &self.partition_columns, &self.options)?;
+        self.sink.check_columns(&schema, &self.partition_columns)?;
         self.schema = schema;
         Ok(self)
     }
@@ -222,8 +275,8 @@ impl ParquetWriteExec {
         &self.partition_columns
     }
 
-    pub fn options(&self) -> &TableParquetOptions {
-        &self.options
+    pub fn sink(&self) -> &FileWriteSink {
+        &self.sink
     }
 
     pub fn file_suffix(&self) -> &str {
@@ -234,16 +287,58 @@ impl ParquetWriteExec {
         self.ordering.as_ref()
     }
 
+    pub fn explicit_ordering(&self) -> bool {
+        self.explicit_ordering
+    }
+
     pub fn write_sorting_columns(&self) -> bool {
-        self.write_sorting_columns
+        match &self.sink {
+            FileWriteSink::Parquet {
+                write_sorting_columns,
+                ..
+            } => *write_sorting_columns,
+            _ => false,
+        }
     }
 
     pub fn max_open_files_per_task(&self) -> NonZeroUsize {
         self.max_open_files_per_task
     }
+
+    fn execute_with_builder<B: TaskFactoryBuilder>(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+        input: SendableRecordBatchStream,
+        publisher: Publisher,
+        max_file_size: u64,
+        builder: B,
+    ) -> SendableRecordBatchStream {
+        let task = FileWriteTask {
+            publisher,
+            table_path: self.table_path.clone(),
+            write_id: self.write_id,
+            partition,
+            partitions: self.properties.partitioning.partition_count(),
+            file_suffix: self.file_suffix.clone(),
+            partition_columns: self.partition_columns.clone(),
+            ordering: self.ordering.clone(),
+            part_size: UPLOAD_PART_SIZE,
+            max_records_per_file: self.max_records_per_file,
+            max_file_size,
+            max_open_files: self.max_open_files_per_task.get(),
+            context: Arc::clone(&context),
+            builder,
+        };
+        let reservation = MemoryConsumer::new(format!("{}[{partition}]", self.name()))
+            .register(context.memory_pool());
+        let metrics = FileWriteMetrics::new(&self.metrics, partition);
+        let output = write_partition(task, input, reservation, metrics);
+        Box::pin(RecordBatchStreamAdapter::new(self.schema(), output))
+    }
 }
 
-impl DisplayAs for ParquetWriteExec {
+impl DisplayAs for FileWriteExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "{}: path={}", self.name(), self.table_path)?;
         if !self.partition_columns.is_empty() {
@@ -253,9 +348,9 @@ impl DisplayAs for ParquetWriteExec {
     }
 }
 
-impl ExecutionPlan for ParquetWriteExec {
-    fn name(&self) -> &'static str {
-        Self::static_name()
+impl ExecutionPlan for FileWriteExec {
+    fn name(&self) -> &str {
+        self.sink.exec_name()
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -301,22 +396,22 @@ impl ExecutionPlan for ParquetWriteExec {
             return internal_err!("{} must have exactly one child", self.name());
         };
         let (ordering, require_ordering) = match input.downcast_ref::<WriterInputExec>() {
-            Some(writer_input) if !self.write_sorting_columns => (
+            Some(writer_input) if !self.explicit_ordering => (
                 writer_input.file_ordering().cloned(),
                 writer_input.ordering().is_some(),
             ),
             _ => (self.ordering.clone(), self.require_ordering),
         };
-        let mut plan = Self::try_new(
+        let mut plan = Self::try_new_sink(
             Arc::clone(input),
             self.object_store_url.clone(),
             self.table_path.clone(),
             self.write_id,
             self.partition_columns.clone(),
-            self.options.clone(),
+            self.sink.clone(),
             self.file_suffix.clone(),
             ordering,
-            self.write_sorting_columns,
+            self.explicit_ordering,
             self.max_open_files_per_task,
         )?;
         plan.require_ordering = require_ordering;
@@ -331,8 +426,6 @@ impl ExecutionPlan for ParquetWriteExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        // The task writes the data with the schema of its input stream,
-        // which is the planned schema.
         let input: SendableRecordBatchStream =
             if partition < self.input.output_partitioning().partition_count() {
                 Box::pin(RecordBatchStreamAdapter::new(
@@ -344,32 +437,39 @@ impl ExecutionPlan for ParquetWriteExec {
             };
         let publisher = Publisher::try_new(&context, &self.object_store_url)?;
         let max_file_size = file_size_limit(publisher.limits_parts());
-        let task = ParquetWriteTask {
-            publisher,
-            table_path: self.table_path.clone(),
-            write_id: self.write_id,
-            partition,
-            partitions: self.properties.partitioning.partition_count(),
-            file_suffix: self.file_suffix.clone(),
-            partition_columns: self.partition_columns.clone(),
-            options: self.options.clone(),
-            ordering: self.ordering.clone(),
-            write_sorting_columns: self.write_sorting_columns,
-            part_size: UPLOAD_PART_SIZE,
-            max_records_per_file: self.max_records_per_file,
-            max_file_size,
-            max_open_files: self.max_open_files_per_task.get(),
-            context: Arc::clone(&context),
-            limits: EncodeLimits::of_process(),
-        };
-        let reservation = MemoryConsumer::new(format!("{}[{partition}]", self.name()))
-            .register(context.memory_pool());
-        let metrics = ParquetWriteMetrics::new(&self.metrics, partition);
-        let output = write_partition(task, input, reservation, metrics);
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            output,
-        )))
+        macro_rules! run {
+            ($builder:expr) => {{
+                let builder = $builder;
+                self.execute_with_builder(
+                    partition,
+                    context,
+                    input,
+                    publisher,
+                    max_file_size,
+                    builder,
+                )
+            }};
+        }
+        Ok(match &self.sink {
+            FileWriteSink::Parquet {
+                options,
+                write_sorting_columns,
+            } => run!(ParquetTaskBuilder::new(
+                options.as_ref().clone(),
+                self.ordering.clone(),
+                *write_sorting_columns,
+                UPLOAD_PART_SIZE,
+                Arc::clone(context.memory_pool()),
+            )),
+            FileWriteSink::Csv { options } => run!(CsvTaskBuilder::new(options.as_ref().clone())),
+            FileWriteSink::Json { compression } => run!(JsonTaskBuilder::new(*compression)),
+            FileWriteSink::Text {
+                line_sep,
+                compression,
+            } => run!(TextTaskBuilder::new(*line_sep, *compression)),
+            FileWriteSink::Arrow => run!(ArrowTaskBuilder),
+            FileWriteSink::Avro => run!(AvroTaskBuilder),
+        })
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

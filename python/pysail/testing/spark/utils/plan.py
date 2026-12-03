@@ -116,18 +116,13 @@ def normalize_plan_text(plan_text: str) -> str:
         text,
         flags=re.IGNORECASE,
     )
-    # Normalize Sail Parquet filenames: part-<partition>-<UUID>-c<counter>[.<codec>].parquet,
+    # Normalize Sail listing filenames: part-<partition>-<UUID>-c<counter><suffix>,
     # with a dot in place of the hyphen before the counter for a file in a partition directory.
     # Preserve the partition number and the counter so multi-file plans stay distinguishable.
+    listing_suffix = r"(?:\.[a-z0-9]+)*\.(?:parquet|csv|json|txt|arrow|avro)(?:\.[a-z0-9]+)?"
     text = re.sub(
-        r"part-(\d+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}([-.])c(\d+)((?:\.[a-z0-9]+)?\.parquet)",
+        rf"part-(\d+)-{checkpoint_uuid}([-.])c(\d+)({listing_suffix})",
         r"part-\1-<uuid>\2c\3\4",
-        text,
-    )
-    # Normalize Sail default CSV filenames: <16-char random>_<partition>.csv.
-    text = re.sub(
-        r"[A-Za-z0-9]{16}_(\d+)\.csv",
-        r"<id>_\1.csv",
         text,
     )
 

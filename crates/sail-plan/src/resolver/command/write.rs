@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{FieldMetadata, Sort};
 use datafusion_expr::{
@@ -20,6 +20,7 @@ use sail_catalog::provider::{
     PartitionTransform,
 };
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableSort, LakehouseExecutionContext, LakehouseOperation,
     TableColumnStatus, TableKind,
@@ -305,9 +306,7 @@ impl PlanResolver<'_> {
             // The mode will be set later so the value here is just a placeholder.
             mode: SinkMode::ErrorIfExists,
             partition_by: partition_by.clone(),
-            sort_order: self
-                .resolve_sort_orders(sort_by.clone(), true, input.schema(), state)
-                .await?,
+            sort_order: self.resolve_write_sort_orders(sort_by.clone(), input_schema.as_ref())?,
             bucket_by: self.resolve_write_bucket_by(bucket_by.clone())?,
             options: options
                 .into_iter()
@@ -345,6 +344,14 @@ impl PlanResolver<'_> {
                             state,
                         )
                         .await?;
+                    if !sink_info.sort_order.is_empty()
+                        && input.schema().inner().as_ref() != input_schema.as_ref()
+                    {
+                        Self::canonicalize_sort_orders_for_schema(
+                            &mut sink_info.sort_order,
+                            input.schema().inner().as_ref(),
+                        )?;
+                    }
                 }
                 let schema_for_cond =
                     matches!(mode, WriteMode::TruncateIf { .. }).then_some(input_schema.as_ref());
@@ -661,7 +668,13 @@ impl PlanResolver<'_> {
                             _ => vec![],
                         })
                         .collect();
-                    let sort_by = self.resolve_catalog_table_sort(sort_by)?;
+                    let mut sort_by = self.resolve_catalog_table_sort(sort_by)?;
+                    for (table_sort, resolved_sort) in sort_by.iter_mut().zip(&sink_info.sort_order)
+                    {
+                        if let Expr::Column(col) = &resolved_sort.expr {
+                            table_sort.column.clone_from(&col.name);
+                        }
+                    }
                     let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by)?;
                     if let Some(comment) = &table_comment
                         && (is_iceberg || write_format.eq_ignore_ascii_case("delta"))
@@ -813,6 +826,118 @@ impl PlanResolver<'_> {
         let input = self.resolve_query_plan(input, state).await?;
         let fields = Self::get_field_names(input.schema(), state)?;
         Ok(rename_logical_plan(input, &fields)?)
+    }
+
+    /// Resolves write `sortBy` column names directly against the external-named write `schema`.
+    fn resolve_write_sort_orders(
+        &self,
+        sort_by: Vec<spec::SortOrder>,
+        schema: &Schema,
+    ) -> PlanResult<Vec<Sort>> {
+        if sort_by.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut seen_columns: Vec<&str> = Vec::with_capacity(sort_by.len());
+        let mut out = Vec::with_capacity(sort_by.len());
+        for sort in sort_by {
+            let spec::SortOrder {
+                child,
+                direction,
+                null_ordering,
+            } = sort;
+            let name = match *child {
+                spec::Expr::UnresolvedAttribute {
+                    name,
+                    plan_id: None,
+                    is_metadata_column: false,
+                } => {
+                    let parts: Vec<String> = name.into();
+                    if parts.len() != 1 {
+                        return Err(PlanError::analysis(format!(
+                            "[UNRESOLVED_COLUMN] Cannot find column {}",
+                            parts.join(".")
+                        )));
+                    }
+                    parts.one()?
+                }
+                _ => {
+                    return Err(PlanError::unsupported(
+                        "sort column must be a column reference in write sortBy",
+                    ));
+                }
+            };
+            let matches: Vec<&str> = schema
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .filter(|field_name| {
+                    if self.config.case_sensitive {
+                        *field_name == name
+                    } else {
+                        spark_case_insensitive_name_eq(field_name, &name)
+                    }
+                })
+                .collect();
+            let canonical = match matches.as_slice() {
+                [] => {
+                    return Err(PlanError::analysis(format!(
+                        "[UNRESOLVED_COLUMN] Cannot find column {name}"
+                    )));
+                }
+                [field_name] => *field_name,
+                _ => {
+                    return Err(PlanError::analysis(format!(
+                        "[AMBIGUOUS_REFERENCE] Reference {name} is ambiguous, found: {} matches",
+                        matches.len()
+                    )));
+                }
+            };
+            let duplicate = if self.config.case_sensitive {
+                seen_columns.contains(&canonical)
+            } else {
+                seen_columns
+                    .iter()
+                    .any(|c| spark_case_insensitive_name_eq(c, canonical))
+            };
+            if duplicate {
+                return Err(PlanError::analysis(format!(
+                    "[COLUMN_ALREADY_EXISTS] The column `{canonical}` already exists."
+                )));
+            }
+            seen_columns.push(canonical);
+            out.push(Self::sort_with_options(
+                Expr::Column(Column::new_unqualified(canonical)),
+                direction,
+                null_ordering,
+            ));
+        }
+        Ok(out)
+    }
+
+    fn canonicalize_sort_orders_for_schema(sorts: &mut [Sort], schema: &Schema) -> PlanResult<()> {
+        for sort in sorts {
+            let expr = std::mem::replace(&mut sort.expr, Expr::Literal(ScalarValue::Null, None));
+            sort.expr = expr
+                .transform(|e| match e {
+                    Expr::Column(mut col) if schema.field_with_name(&col.name).is_err() => {
+                        let mut matches = schema
+                            .fields()
+                            .iter()
+                            .filter(|f| spark_case_insensitive_name_eq(f.name(), &col.name));
+                        if let Some(first) = matches.next()
+                            && matches.next().is_none()
+                        {
+                            col.name.clone_from(first.name());
+                            Ok(Transformed::yes(Expr::Column(col)))
+                        } else {
+                            Ok(Transformed::no(Expr::Column(col)))
+                        }
+                    }
+                    other => Ok(Transformed::no(other)),
+                })
+                .data()?;
+        }
+        Ok(())
     }
 
     /// Resolves the write mode against an optional table schema.

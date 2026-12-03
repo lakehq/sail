@@ -7,7 +7,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
-use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, TableSource};
 use datafusion::physical_expr::{LexRequirement, Partitioning};
@@ -19,7 +18,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
-use object_store::{ObjectMeta, ObjectStore};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
     DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode, SourceInfo,
@@ -33,6 +32,7 @@ use uuid::Uuid;
 use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
 };
+use crate::listing::staging::is_not_a_directory;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
 use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
@@ -148,12 +148,13 @@ pub struct ListingScanInput {
 /// Configuration for creating a listing-file sink execution plan.
 pub struct ListingSinkInput {
     pub input: Arc<dyn ExecutionPlan>,
-    pub sink: FileSinkConfig,
+    pub object_store_url: ObjectStoreUrl,
+    pub table_path: object_store::path::Path,
+    pub partition_columns: Vec<String>,
     pub sort_order: Option<LexRequirement>,
     /// The identifier of the write, shared by all files that the write produces.
     pub write_id: Uuid,
     /// Whether the write replaces the content of the table directory.
-    /// This is for the formats that replace the content themselves.
     pub overwrite: bool,
 }
 
@@ -165,15 +166,6 @@ pub trait WriteFormat: Debug + Send + Sync + 'static {
         ctx: &dyn Session,
         input: ListingSinkInput,
     ) -> Result<Arc<dyn ExecutionPlan>>;
-
-    /// Whether the plan of the sink writes the table directory itself: naming
-    /// partition directories from the values of the partition columns and
-    /// replacing existing files when the write overwrites. Formats that use
-    /// DataFusion's file sink return `false`, so the planner formats partition
-    /// values as strings beforehand and deletes existing files before the sink runs.
-    fn writes_table_directory(&self) -> bool {
-        false
-    }
 }
 
 #[derive(Debug, Default)]
@@ -215,6 +207,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         }
         let partition_directories_only = options.iter().any(|layer| matches!(layer, OptionLayer::TablePropertyList {items} if items.iter().any(|(key,value)|key == sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY && value == "true")));
         let path = read_option(&options, "basePath");
+        let partition_time_zone = read_option(&options, "timeZone").map(str::to_owned);
         let mut read_format = T::read(ctx, options.clone())?;
         let hadoop_paths = path.is_some() || recursive;
         let sampling =
@@ -288,11 +281,10 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             }
             None => {
                 let format = T::name();
-                if hadoop_paths
-                    && matches!(format, "csv" | "json" | "parquet")
+                if matches!(format, "csv" | "json" | "parquet" | "avro" | "arrow")
                     && !sampled_files.iter().any(|sample| {
                         !sample.objects.is_empty()
-                            || (format != "parquet" && sample.has_listed_file)
+                            || (matches!(format, "csv" | "json") && sample.has_listed_file)
                     })
                 {
                     return plan_err!(
@@ -403,6 +395,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only,
+            partition_time_zone,
             compression,
         })?;
         Ok(Arc::new(source))
@@ -466,6 +459,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only: false,
+            partition_time_zone: None,
             compression: CompressionTypeVariant::UNCOMPRESSED,
         })?
         .with_registered_read(RegisteredReadOptions {
@@ -505,7 +499,9 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)
                     || (catalog_managed && listing_target_nonempty(ctx, &url).await?)
                 {
-                    return plan_err!("listing table path already exists: {path}");
+                    return plan_err!(
+                        "[PATH_ALREADY_EXISTS] Path {path} already exists. Set mode as \"overwrite\" to overwrite the existing path."
+                    );
                 }
                 false
             }
@@ -536,20 +532,32 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
 }
 
 async fn listing_target_exists(ctx: &dyn Session, url: &Url) -> Result<bool> {
-    // For file systems, treat the target as existing even if it is an empty directory.
+    // For file systems, treat the target as existing even if it is an empty directory,
+    // regular file, or symlink.
     if url.scheme() == "file"
         && let Ok(path) = url.to_file_path()
-        && path.exists()
     {
-        return Ok(true);
+        // `components().as_path()` strips non-root trailing separators so POSIX
+        // `exists()` / `symlink_metadata()` do not fail with `ENOTDIR` on regular files.
+        let path = path.components().as_path();
+        return Ok(path.exists() || path.symlink_metadata().is_ok());
     }
     listing_target_nonempty(ctx, url).await
 }
 
 async fn listing_target_nonempty(ctx: &dyn Session, url: &Url) -> Result<bool> {
-    let path = ListingTableUrl::try_new(url.clone(), None)?;
-    let store = ctx.runtime_env().object_store(&path)?;
-    Ok(store.list(Some(path.prefix())).try_next().await?.is_some())
+    let table_url = ListingTableUrl::try_new(url.clone(), None)?;
+    let store = ctx.runtime_env().object_store(&table_url)?;
+    let prefix = table_url.prefix();
+    if !prefix.as_ref().is_empty() && store.head(prefix).await.is_ok() {
+        return Ok(true);
+    }
+    let mut files = store.list(Some(prefix));
+    match files.try_next().await {
+        Ok(first) => Ok(first.is_some()),
+        Err(e) if is_not_a_directory(&e) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Builds a listing [`TableSchema`] whose file columns and partition columns

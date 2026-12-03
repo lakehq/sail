@@ -97,7 +97,29 @@ impl From<CatalogTableSort> for expr::Sort {
                 spans: Default::default(),
             }),
             asc: ascending,
-            nulls_first: false,
+            nulls_first: ascending,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_table_sort_uses_spark_default_null_ordering() {
+        let asc = expr::Sort::from(CatalogTableSort {
+            column: "x".to_string(),
+            ascending: true,
+        });
+        assert!(asc.asc);
+        assert!(asc.nulls_first);
+
+        let desc = expr::Sort::from(CatalogTableSort {
+            column: "x".to_string(),
+            ascending: false,
+        });
+        assert!(!desc.asc);
+        assert!(!desc.nulls_first);
     }
 }

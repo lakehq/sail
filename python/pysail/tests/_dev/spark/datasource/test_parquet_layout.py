@@ -10,6 +10,7 @@ from pyarrow import ipc
 from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
 
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.common import is_jvm_spark
 
 _CLUSTER = os.environ.get("SAIL_MODE") in ("local-cluster", "kubernetes-cluster")
@@ -498,6 +499,11 @@ def test_parquet_empty_partitioned_write(spark, tmp_path):
     spark.createDataFrame([], schema="id LONG, k INT").write.partitionBy("k").parquet(str(path))
     assert_success_marker(path)
     assert data_files(path) == []
+    with pytest.raises(Exception, match="UNABLE_TO_INFER_SCHEMA"):
+        spark.read.parquet(str(path)).collect()
+    explicit = spark.read.schema("id LONG, k INT").parquet(str(path))
+    assert explicit.schema.simpleString() == "struct<id:bigint,k:int>"
+    assert explicit.collect() == []
 
 
 @pytest.mark.parametrize(
@@ -1204,3 +1210,357 @@ def test_parquet_write_rejects_invalid_arrow_decimal_at_plan_time(spark, tmp_pat
     with pytest.raises(Exception, match=ree_err_part):
         df_ree.write.partitionBy("r").parquet(str(out_ree_part))
     assert not out_ree_part.exists()
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Checks Sail Parquet row-group and slab sizing invariants")
+def test_parquet_row_group_sizing_with_large_rows_and_shifting_column_skew(spark, tmp_path):
+    # 12 rows of ~2.5 MiB each on a 2-column schema (slab_bytes = 2 MiB, < 128 MiB cap)
+    # must pack into a single 12-row row group rather than sealing 12 separate 1-row row groups.
+    large_rows_out = tmp_path / "large_rows"
+    spark.sql(
+        "SELECT id, concat(lpad(CAST(id AS STRING), 4, '0'), repeat('x', 2621440)) AS payload FROM range(0, 12, 1, 1)"
+    ).coalesce(1).write.parquet(str(large_rows_out))
+    (large_file,) = data_files(large_rows_out)
+    large_meta = pq.read_metadata(large_rows_out / large_file)
+    assert large_meta.num_rows == 12
+    assert large_meta.num_row_groups == 1
+    actual_len = spark.read.parquet(str(large_rows_out)).selectExpr("sum(length(payload)) AS n").collect()[0].n
+    assert actual_len == 12 * 2_621_444
+
+    # Shifting column skew across row groups (`c1..c3` heavy in rows 0..1400, then `c0` heavy
+    # in rows 1400..4200 at 100 KiB/row) must reset per-column byte tracking on row-group seal and cap
+    # `c0` near 128 MiB (~1,310 rows/row group) instead of letting file-wide skew triple the cap.
+    skew_out = tmp_path / "shifting_skew"
+    spark.sql(
+        "SELECT "
+        "CASE WHEN id < 1400 THEN '' ELSE repeat(chr(65 + CAST(id % 4 AS INT)), 102400) END AS c0, "
+        "CASE WHEN id < 1400 THEN repeat(chr(69 + CAST(id % 4 AS INT)), 102400) ELSE '' END AS c1, "
+        "CASE WHEN id < 1400 THEN repeat(chr(73 + CAST(id % 4 AS INT)), 102400) ELSE '' END AS c2, "
+        "CASE WHEN id < 1400 THEN repeat(chr(77 + CAST(id % 4 AS INT)), 102400) ELSE '' END AS c3 "
+        "FROM range(0, 4200, 1, 1)"
+    ).coalesce(1).write.parquet(str(skew_out))
+    (skew_file,) = data_files(skew_out)
+    skew_meta = pq.read_metadata(skew_out / skew_file)
+    rg_rows = [skew_meta.row_group(i).num_rows for i in range(skew_meta.num_row_groups)]
+    assert sum(rg_rows) == 4200
+    assert len(rg_rows) == 4, rg_rows
+    assert all(r <= 1400 for r in rg_rows), rg_rows
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Standalone DataFrameWriter.sortBy writes Parquet SortingColumn in Sail")
+def test_parquet_write_sort_by_metadata_and_row_order(spark, tmp_path):
+    df = spark.createDataFrame(
+        [(0, 30, "b"), (1, 10, "c"), (0, 10, "a"), (1, 20, "a"), (0, 20, "z")],
+        schema="p INT, x INT, y STRING",
+    )
+
+    # 1. Multi-column `sortBy("x", "y")` writes sorted rows and Parquet `SortingColumn` metadata.
+    out_plain = tmp_path / "sort_plain"
+    df.coalesce(1).write.sortBy("x", "y").parquet(str(out_plain))
+    (f_plain,) = data_files(out_plain)
+    pf_plain = pq.ParquetFile(out_plain / f_plain)
+    assert [(sc.column_index, sc.descending) for sc in pf_plain.metadata.row_group(0).sorting_columns] == [
+        (1, False),
+        (2, False),
+    ]
+    rows_plain = list(
+        zip(
+            pf_plain.read().column("x").to_pylist(),
+            pf_plain.read().column("y").to_pylist(),
+            strict=True,
+        )
+    )
+    assert rows_plain == sorted(rows_plain)
+
+    # 2. Case-insensitive `sortBy("X")` and column literally named `#0`.
+    out_ci = tmp_path / "sort_ci"
+    df.coalesce(1).write.sortBy("X").parquet(str(out_ci))
+    (f_ci,) = data_files(out_ci)
+    pf_ci = pq.ParquetFile(out_ci / f_ci)
+    assert [(sc.column_index, sc.descending) for sc in pf_ci.metadata.row_group(0).sorting_columns] == [(1, False)]
+    assert pf_ci.read().column("x").to_pylist() == [10, 10, 20, 20, 30]
+
+    out_hash = tmp_path / "sort_hash_col"
+    df.selectExpr("x AS `#0`", "y").coalesce(1).write.sortBy("#0").parquet(str(out_hash))
+    (f_hash,) = data_files(out_hash)
+    pf_hash = pq.ParquetFile(out_hash / f_hash)
+    assert [(sc.column_index, sc.descending) for sc in pf_hash.metadata.row_group(0).sorting_columns] == [(0, False)]
+    assert pf_hash.read().column("#0").to_pylist() == [10, 10, 20, 20, 30]
+
+    # 3. `partitionBy("p").sortBy("x")` and `partitionBy("p").sortBy("p", "x")` sort data within each file.
+    for sub, cols in [("sort_part_x", ("x",)), ("sort_part_px", ("p", "x"))]:
+        out_part = tmp_path / sub
+        df.write.partitionBy("p").sortBy(*cols).parquet(str(out_part))
+        files = data_files(out_part)
+        assert len(files) >= 2
+        for rel in files:
+            pf = pq.ParquetFile(out_part / rel)
+            assert [(sc.column_index, sc.descending) for sc in pf.metadata.row_group(0).sorting_columns] == [(0, False)]
+            vals = pf.read().column("x").to_pylist()
+            assert vals == sorted(vals)
+
+    # 4. Duplicate sort column (case-insensitive) raises `[COLUMN_ALREADY_EXISTS]`, and
+    #    missing names (including zero-arg SQL built-ins like `user` / `current_date`) raise `[UNRESOLVED_COLUMN]`.
+    with pytest.raises(Exception, match="COLUMN_ALREADY_EXISTS"):
+        df.write.sortBy("x", "X").parquet(str(tmp_path / "sort_dup"))
+    for missing in ["missing", "user", "current_date"]:
+        with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
+            df.write.sortBy(missing).parquet(str(tmp_path / f"sort_missing_{missing}"))
+
+    # 5. Narrow `Dictionary(Int8, Utf8)` input with >128 distinct values across files sorts cleanly
+    #    under both plain (`local` / `local-cluster`) and explicit `repartition` writes.
+    dict_src = tmp_path / "dict_int8_src"
+    dict_src.mkdir()
+    dict_type = pa.dictionary(pa.int8(), pa.string())
+    for batch_idx in range(3):
+        vals = [f"k_{batch_idx:02d}_{i:03d}" for i in range(90, -1, -1)]
+        arr = pa.DictionaryArray.from_arrays(
+            pa.array(range(len(vals)), type=pa.int8()), pa.array(vals, type=pa.string())
+        )
+        pq.write_table(pa.table({"x": arr.cast(dict_type)}), dict_src / f"part-{batch_idx}.parquet")
+    for sub, repart in [("sort_dict_plain", None), ("sort_dict_repart", 2)]:
+        dict_dst = tmp_path / sub
+        src_df = spark.read.parquet(str(dict_src))
+        if repart is not None:
+            src_df = src_df.repartition(repart)
+        src_df.write.sortBy("x").parquet(str(dict_dst))
+        all_vals = []
+        for rel in data_files(dict_dst):
+            pf = pq.ParquetFile(dict_dst / rel)
+            assert [(sc.column_index, sc.descending) for sc in pf.metadata.row_group(0).sorting_columns] == [(0, False)]
+            vals = pf.read().column("x").to_pylist()
+            assert vals == sorted(vals)
+            all_vals.extend(vals)
+        assert len(all_vals) == 273
+
+    # 6. `sortBy` also resolves cleanly for CSV, JSON, and Delta writes.
+    df.write.sortBy("x").csv(str(tmp_path / "sort_csv"))
+    df.write.sortBy("x").json(str(tmp_path / "sort_json"))
+    out_delta = tmp_path / "sort_delta"
+    df.select("x", "y").write.format("delta").sortBy("x").save(str(out_delta))
+    assert [r.x for r in spark.read.format("delta").load(str(out_delta)).orderBy("x", "y").collect()] == [
+        10,
+        10,
+        20,
+        20,
+        30,
+    ]
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Standalone DataFrameWriter.sortBy saveAsTable is a Sail extension")
+def test_save_as_table_sort_by_null_ordering_and_append_consistency(spark, tmp_path):
+    table = f"t_sort_by_nulls_{re.sub(r'[^a-zA-Z0-9_]', '_', tmp_path.name)}"
+    location = tmp_path / "tbl"
+    try:
+        df1 = spark.createDataFrame(
+            [(0, 30, "b"), (1, 10, "c"), (0, None, "z"), (0, 10, "a"), (1, 20, None)],
+            schema="p INT, x INT, y STRING",
+        )
+        df1.coalesce(1).write.mode("overwrite").format("parquet").option("path", str(location)).sortBy("x").saveAsTable(
+            table
+        )
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_first()).collect()] == [
+            None,
+            10,
+            10,
+            20,
+            30,
+        ]
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_last()).collect()] == [
+            10,
+            10,
+            20,
+            30,
+            None,
+        ]
+
+        df2 = spark.createDataFrame(
+            [(0, 99, "z"), (0, None, "m"), (0, 5, "a"), (0, 50, "k")],
+            schema="p INT, x INT, y STRING",
+        )
+        df2.coalesce(1).write.mode("append").format("parquet").saveAsTable(table)
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_first()).collect()] == [
+            None,
+            None,
+            5,
+            10,
+            10,
+            20,
+            30,
+            50,
+            99,
+        ]
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_last()).collect()] == [
+            5,
+            10,
+            10,
+            20,
+            30,
+            50,
+            99,
+            None,
+            None,
+        ]
+
+        spark.sql(f"INSERT INTO {table} VALUES (0, 42, 'q'), (0, NULL, 'n'), (0, 1, 'a')")  # noqa: S608
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_first()).collect()] == [
+            None,
+            None,
+            None,
+            1,
+            5,
+            10,
+            10,
+            20,
+            30,
+            42,
+            50,
+            99,
+        ]
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_last()).collect()] == [
+            1,
+            5,
+            10,
+            10,
+            20,
+            30,
+            42,
+            50,
+            99,
+            None,
+            None,
+            None,
+        ]
+        written = data_files(location)
+        assert len(written) >= 3
+        for rel in written:
+            pf = pq.ParquetFile(location / rel)
+            assert [
+                (sc.column_index, sc.descending, sc.nulls_first) for sc in pf.metadata.row_group(0).sorting_columns
+            ] == [(1, False, True)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Checks Sail RangeExec partitioning and SortExec elision")
+def test_range_default_parallelism_ordering_and_extreme_bounds(spark, tmp_path):
+    # Default `spark.range(100)` keeps 1 partition (deterministic collect order), while
+    # explicit `numPartitions` fans out across the requested partitions.
+    default_pids = {r.pid for r in spark.range(100).select(F.spark_partition_id().alias("pid")).collect()}
+    assert default_pids == {0}
+    explicit_pids = {r.pid for r in spark.range(0, 100, 1, 4).select(F.spark_partition_id().alias("pid")).collect()}
+    assert explicit_pids == {0, 1, 2, 3}
+
+    # RUL-10: unpartitioned local-mode write without explicit query layout still writes 1 file.
+    out_range = tmp_path / "range_rul10"
+    spark.range(0, 100, 1, 4).write.parquet(str(out_range))
+    if not _CLUSTER:
+        assert len(data_files(out_range)) == 1
+    assert spark.read.parquet(str(out_range)).count() == 100
+
+    # `RangeExec` declares per-partition ordering on `id`, eliding `SortExec` for matching sorts.
+    for query in [
+        spark.range(100).orderBy("id"),
+        spark.range(0, 100, 1, 4).orderBy("id"),
+        spark.range(0, 100, 1, 4).sortWithinPartitions("id"),
+        spark.range(100, 0, -1, 4).sortWithinPartitions(F.col("id").desc()),
+    ]:
+        plan = query._explain_string()  # noqa: SLF001
+        assert "SortExec" not in plan, plan
+
+    # Extreme i64::MAX / i64::MIN bounds do not wrap around in `RangePartition`.
+    assert [r.id for r in spark.range(1, 9223372036854775807, 9223372036854775807).collect()] == [1]
+    assert [r.id for r in spark.range(-1, -9223372036854775808, -9223372036854775808).collect()] == [-1]
+
+
+def test_parquet_write_modes_with_existing_regular_file_and_symlink(spark, tmp_path):
+    df = spark.createDataFrame([(1, 10), (2, 20)], schema="p INT, v INT")
+
+    for kind in ["regular", "symlink"]:
+        target = tmp_path / f"blocker_{kind}"
+        if kind == "regular":
+            target.write_bytes(b"keep-me")
+        else:
+            backing = tmp_path / "backing_file"
+            backing.write_bytes(b"keep-me")
+            target.symlink_to(backing)
+
+        with pytest.raises(Exception, match="already exists"):
+            df.write.mode("error").parquet(str(target))
+        assert target.read_bytes() == b"keep-me"
+
+        df.write.mode("ignore").parquet(str(target))
+        assert target.read_bytes() == b"keep-me"
+
+        df.write.mode("overwrite").partitionBy("p").parquet(str(target))
+        assert target.is_dir()
+        assert not target.is_symlink()
+        assert_success_marker(target)
+        assert sorted((int(r.p), int(r.v)) for r in spark.read.parquet(str(target)).collect()) == [(1, 10), (2, 20)]
+        assert [e.name for e in tmp_path.iterdir() if e.name.startswith("_staged-")] == []
+
+    # Zero-row overwrite on an existing regular file also replaces it with a directory + `_SUCCESS`.
+    target_zero = tmp_path / "blocker_zero"
+    target_zero.write_bytes(b"old-bytes")
+    spark.createDataFrame([], schema="p INT, v INT").write.mode("overwrite").partitionBy("p").parquet(str(target_zero))
+    assert target_zero.is_dir()
+    assert_success_marker(target_zero)
+
+
+def test_empty_and_success_only_directory_schema_inference(spark, tmp_path):
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    success_dir = tmp_path / "success_only_dir"
+    success_dir.mkdir()
+    (success_dir / "_SUCCESS").write_bytes(b"")
+
+    formats = ["parquet", "csv", "json"] if is_jvm_spark() else ["parquet", "csv", "json", "avro", "arrow"]
+    for directory in [empty_dir, success_dir]:
+        for fmt in formats:
+            with pytest.raises(Exception, match="UNABLE_TO_INFER_SCHEMA"):
+                spark.read.format(fmt).load(str(directory)).collect()
+            df_explicit = spark.read.format(fmt).schema("id LONG, v STRING").load(str(directory))
+            assert df_explicit.collect() == []
+            assert df_explicit.schema.simpleString() == "struct<id:bigint,v:string>"
+
+        assert spark.read.text(str(directory)).collect() == []
+        assert spark.read.format("binaryFile").load(str(directory)).collect() == []
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Tests Sail global MokaFileListingCache invalidation")
+def test_file_listing_cache_invalidated_on_write_commit(tmp_path):
+    mode = os.environ.get("SAIL_MODE", "local")
+    with (
+        spark_connect_server(
+            envs={
+                "SAIL_MODE": mode,
+                "SAIL_EXECUTION__DEFAULT_PARALLELISM": "2",
+                "SAIL_CLUSTER__WORKER_MAX_COUNT": "2",
+                "SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": "global",
+                "SAIL_EXECUTION__FILE_LISTING_CACHE__TTL": "3600",
+            }
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        s = sessions.create()
+        tbl = tmp_path / "cached_tbl"
+
+        # 1. Read `tbl/`, then append/overwrite `tbl/` -> re-read immediately reflects new data.
+        s.createDataFrame([(1, 10)], schema="p INT, v INT").write.partitionBy("p").parquet(str(tbl))
+        assert sorted((int(r.p), int(r.v)) for r in s.read.parquet(str(tbl)).collect()) == [(1, 10)]
+
+        s.createDataFrame([(1, 20)], schema="p INT, v INT").write.mode("append").partitionBy("p").parquet(str(tbl))
+        assert sorted((int(r.p), int(r.v)) for r in s.read.parquet(str(tbl)).collect()) == [(1, 10), (1, 20)]
+
+        # 2. Direct write to child partition `tbl/p=2/` invalidates cached parent `tbl/`.
+        s.createDataFrame([(30,)], schema="v INT").write.parquet(str(tbl / "p=2"))
+        assert sorted((int(r.p), int(r.v)) for r in s.read.parquet(str(tbl)).collect()) == [
+            (1, 10),
+            (1, 20),
+            (2, 30),
+        ]
+
+        # 3. Cached child partition read `tbl/p=1/` is invalidated when parent `tbl/` is overwritten.
+        assert sorted(int(r.v) for r in s.read.parquet(str(tbl / "p=1")).collect()) == [10, 20]
+        s.createDataFrame([(1, 99)], schema="p INT, v INT").write.mode("overwrite").partitionBy("p").parquet(str(tbl))
+        assert [int(r.v) for r in s.read.parquet(str(tbl / "p=1")).collect()] == [99]

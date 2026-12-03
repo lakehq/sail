@@ -2,186 +2,23 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::compute::can_cast_types;
-use datafusion::arrow::datatypes::DataType;
-use datafusion::common::JoinType;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::{Column, cast as cast_expr};
 use datafusion::physical_expr::{Distribution, LexOrdering, OrderingRequirements, PhysicalExpr};
-use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
-use datafusion::physical_plan::async_func::AsyncFuncExec;
-use datafusion::physical_plan::buffer::BufferExec;
-use datafusion::physical_plan::coop::CooperativeExec;
-use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::{
-    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode, PiecewiseMergeJoinExec,
-};
-use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
-use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
-use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::sorts::sort::SortExec as DfSortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec as DfSortPreservingMergeExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
-use datafusion::physical_plan::union::UnionExec;
-use datafusion::physical_plan::unnest::UnnestExec;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
 use datafusion_common::{Result, Statistics, internal_err};
-use sail_common_datafusion::data_type::{contains_dictionary, without_dictionaries};
 
-use crate::barrier::BarrierExec;
-use crate::coalesce::CoalesceExec;
-use crate::identity_generate::IdentityGenerateExec;
 use crate::key_distribution::KeyDistributionExec;
-use crate::map_partitions::MapPartitionsExec;
-use crate::monotonic_id::MonotonicIdExec;
-use crate::range_repartition::RangeRepartitionExec;
-use crate::repartition::ExplicitRepartitionExec;
-use crate::seeded_random::SeededRandomExec;
-use crate::shared_cte::{SharedCteExec, SharedCteScanExec};
-use crate::spark_partition_id::SparkPartitionIdExec;
+use crate::partition_layout::has_query_partitions;
+use crate::sorts::sort::SortExec;
+use crate::sorts::sort_preserving_merge::SortPreservingMergeExec;
 
-/// Returns whether the output of the operator depends on which partition each row is in
-/// and on the order of rows within that partition.
-pub fn is_partition_sensitive(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    plan.is::<SeededRandomExec>()
-        || plan.is::<MonotonicIdExec>()
-        || plan.is::<SparkPartitionIdExec>()
-}
-
-/// Returns whether the unary plan computes each output partition from the input
-/// partition of the same index, so that each row stays in its partition.
-pub fn keeps_rows_in_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    plan.is::<FilterExec>()
-        || plan.is::<ProjectionExec>()
-        || plan.is::<CooperativeExec>()
-        || plan.is::<BufferExec>()
-        || plan.is::<AsyncFuncExec>()
-        || plan.is::<UnnestExec>()
-        || plan.is::<MapPartitionsExec>()
-        || plan.is::<IdentityGenerateExec>()
-        || plan.is::<OutputRequirementExec>()
-        || plan
-            .downcast_ref::<SortExec>()
-            .is_some_and(SortExec::preserve_partitioning)
-        || is_partition_sensitive(plan)
-}
-
-/// Returns the child index whose partitions are preserved one-to-one by `plan`,
-/// if `plan` passes that child's partitions through without reshuffling.
-pub fn query_partition_child(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
-    if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
-        return (*join.partition_mode() == PartitionMode::CollectLeft
-            && plan
-                .maintains_input_order()
-                .get(1)
-                .copied()
-                .unwrap_or(false))
-        .then_some(1);
-    }
-    if plan.is::<CrossJoinExec>() {
-        return Some(1);
-    }
-    if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
-        return (!matches!(
-            join.join_type(),
-            JoinType::Left
-                | JoinType::LeftSemi
-                | JoinType::LeftAnti
-                | JoinType::LeftMark
-                | JoinType::Full
-        ))
-        .then_some(1);
-    }
-    if let Some(join) = plan.downcast_ref::<PiecewiseMergeJoinExec>() {
-        return matches!(
-            join.join_type(),
-            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
-        )
-        .then_some(1);
-    }
-    if plan.is::<ScalarSubqueryExec>() || plan.is::<SharedCteExec>() {
-        return Some(0);
-    }
-    if plan.is::<MaterializedCteExec>() {
-        return Some(1);
-    }
-    if plan.is::<BarrierExec>() {
-        return plan.children().len().checked_sub(1);
-    }
-    (plan.children().len() == 1 && keeps_rows_in_partitions(plan)).then_some(0)
-}
-
-/// Returns whether the partitions of the plan are defined by the query with a
-/// repartition, a repartition by range, or a coalesce.
-///
-/// This is evaluated after join selection (so broadcast joins have `CollectLeft`
-/// with the streamed input on the right) and before `EnsureRequirements` adds
-/// round-robin repartitions.
-pub fn has_query_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    let mut plan = plan;
-    loop {
-        if plan.is::<ExplicitRepartitionExec>()
-            || plan.is::<RangeRepartitionExec>()
-            || plan.is::<CoalesceExec>()
-        {
-            return true;
-        }
-        if let Some(scan) = plan.downcast_ref::<SharedCteScanExec>() {
-            return scan.cte().has_query_partitions();
-        }
-        if let Some(union) = plan.downcast_ref::<UnionExec>() {
-            return !union.inputs().is_empty() && union.inputs().iter().all(has_query_partitions);
-        }
-        let children = plan.children();
-        match query_partition_child(plan).and_then(|i| children.get(i).copied()) {
-            Some(child) => plan = child,
-            None => return false,
-        }
-    }
-}
-
-/// Returns the data type with the value type in place of each dictionary at any
-/// depth, if the data type contains a dictionary and Arrow casts to that type.
-fn plain_type(data_type: &DataType) -> Option<DataType> {
-    if !contains_dictionary(data_type) {
-        return None;
-    }
-    let plain = without_dictionaries(data_type);
-    can_cast_types(data_type, &plain).then_some(plain)
-}
-
-/// Returns the plan whose columns have dictionary values in place of dictionaries,
-/// or the plan itself if none of its columns is converted.
-///
-/// Sorts and merges across batches (`SortExec`, `SortPreservingMergeExec`, and the
-/// partitioned writer's sort) combine dictionary arrays and can overflow narrow
-/// dictionary key types (`Int8`, `UInt8`, `Int16`). Replacing dictionaries with
-/// their value types avoids key overflow while preserving column names and order.
-fn without_dictionary_columns(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    let schema = input.schema();
-    let fields = schema.fields();
-    if !fields.iter().any(|x| plain_type(x.data_type()).is_some()) {
-        return Ok(input);
-    }
-    let columns = fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| {
-            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-            let column = match plain_type(field.data_type()) {
-                Some(data_type) => cast_expr(column, &schema, data_type)?,
-                None => column,
-            };
-            Ok((column, field.name().clone()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Arc::new(ProjectionExec::try_new(columns, input)?))
-}
-
-/// Post-join-selection sort state of a writer input plan.
+/// Post-join-selection sort state of a plan subtree.
 #[derive(Debug, Clone)]
 pub struct QuerySort {
     /// Surviving leading prefix of the query sort in `input`'s schema, if non-empty.
@@ -194,7 +31,7 @@ pub struct QuerySort {
     pub guarded: bool,
 }
 
-/// How [`WriterInputExec`] shapes the input of a Parquet write across physical optimization.
+/// How [`WriterInputExec`] shapes the input of a file write across physical optimization.
 #[derive(Debug, Clone)]
 pub enum WriterInputMode {
     /// Initial state created before join selection and filter pushdown.
@@ -202,7 +39,6 @@ pub enum WriterInputMode {
         partition_keys: Vec<Arc<dyn PhysicalExpr>>,
         target_partitions: usize,
         single_writer_task: bool,
-        explicit_ordering: bool,
     },
     /// Keep the partitions defined by the query and remove optimizer round-robins below.
     QueryPartitions,
@@ -215,7 +51,11 @@ pub enum WriterInputMode {
 fn initial_input_ordering(plan: &Arc<dyn ExecutionPlan>) -> Option<LexOrdering> {
     let mut current = plan;
     loop {
-        if current.is::<SortExec>() || current.is::<SortPreservingMergeExec>() {
+        if current.is::<SortExec>()
+            || current.is::<DfSortExec>()
+            || current.is::<SortPreservingMergeExec>()
+            || current.is::<DfSortPreservingMergeExec>()
+        {
             return plan.output_ordering().cloned();
         }
         match current.children().as_slice() {
@@ -226,7 +66,7 @@ fn initial_input_ordering(plan: &Arc<dyn ExecutionPlan>) -> Option<LexOrdering> 
 }
 
 /// Auxiliary physical plan node that resolves and enforces the input layout and
-/// intra-file sort ordering of a Parquet write after join selection, then removes
+/// intra-file sort ordering of a file write after join selection, then removes
 /// itself before execution and serialization.
 #[derive(Debug, Clone)]
 pub struct WriterInputExec {
@@ -234,6 +74,7 @@ pub struct WriterInputExec {
     mode: WriterInputMode,
     ordering: Option<OrderingRequirements>,
     file_ordering: Option<LexOrdering>,
+    explicit_ordering: bool,
     properties: Arc<PlanProperties>,
 }
 
@@ -243,6 +84,7 @@ impl WriterInputExec {
         mode: WriterInputMode,
         ordering: Option<OrderingRequirements>,
         file_ordering: Option<LexOrdering>,
+        explicit_ordering: bool,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             input.equivalence_properties().clone(),
@@ -255,6 +97,7 @@ impl WriterInputExec {
             mode,
             ordering,
             file_ordering,
+            explicit_ordering,
             properties,
         }
     }
@@ -275,10 +118,10 @@ impl WriterInputExec {
                 partition_keys,
                 target_partitions,
                 single_writer_task,
-                explicit_ordering,
             },
             ordering,
             file_ordering,
+            explicit_ordering,
         )
     }
 
@@ -298,6 +141,10 @@ impl WriterInputExec {
         self.file_ordering.as_ref()
     }
 
+    pub fn explicit_ordering(&self) -> bool {
+        self.explicit_ordering
+    }
+
     /// Resolves an [`WriterInputMode::Unresolved`] node without analyzing an implicit
     /// query sort (used when an explicit sink ordering is set or in layout-only tests).
     pub fn resolve(&self) -> Result<Arc<dyn ExecutionPlan>> {
@@ -315,13 +162,13 @@ impl WriterInputExec {
             partition_keys,
             target_partitions,
             single_writer_task,
-            explicit_ordering,
         } = &self.mode
         else {
             return Ok(Arc::new(self.clone()));
         };
 
-        let explicit_sort = (*explicit_ordering)
+        let explicit_ordering = self.explicit_ordering;
+        let explicit_sort = explicit_ordering
             .then(|| self.file_ordering.clone())
             .flatten();
         let query_sort = match explicit_sort {
@@ -335,20 +182,15 @@ impl WriterInputExec {
         };
 
         if has_query_partitions(&analyzed_input) {
-            let input = if partition_keys.is_empty() {
-                analyzed_input
-            } else {
-                without_dictionary_columns(analyzed_input)?
-            };
             let (req, file_ord) = match query_sort {
                 Some(sort) => {
-                    let enforce_in_eq = *explicit_ordering
+                    let enforce_in_eq = explicit_ordering
                         || if sort.full_survived && !sort.guarded {
                             sort.in_eq_props
                         } else {
                             sort.in_eq_props
                                 && sort.surviving.as_ref().is_some_and(|ord| {
-                                    input
+                                    analyzed_input
                                         .equivalence_properties()
                                         .ordering_satisfy(ord.iter().cloned())
                                         .unwrap_or(false)
@@ -364,18 +206,18 @@ impl WriterInputExec {
                 None => (None, None),
             };
             Ok(Arc::new(Self::new(
-                input,
+                analyzed_input,
                 WriterInputMode::QueryPartitions,
                 req,
                 file_ord,
+                explicit_ordering,
             )))
         } else if !partition_keys.is_empty() {
-            let dist = Arc::new(KeyDistributionExec::new(
+            let input: Arc<dyn ExecutionPlan> = Arc::new(KeyDistributionExec::new(
                 analyzed_input,
                 partition_keys.clone(),
                 *target_partitions,
             ));
-            let input = without_dictionary_columns(dist)?;
             let file_ord = query_sort.and_then(|sort| sort.surviving);
             let req = file_ord.clone().map(Into::into);
             Ok(Arc::new(Self::new(
@@ -383,6 +225,7 @@ impl WriterInputExec {
                 WriterInputMode::Passthrough,
                 req,
                 file_ord,
+                explicit_ordering,
             )))
         } else if !explicit_ordering
             && query_sort
@@ -394,21 +237,18 @@ impl WriterInputExec {
                 WriterInputMode::QueryPartitions,
                 None,
                 None,
+                explicit_ordering,
             )))
         } else {
             let file_ord = query_sort.and_then(|sort| sort.surviving);
             let req = file_ord.clone().map(Into::into);
             if *single_writer_task {
-                let input = if file_ord.is_some() {
-                    without_dictionary_columns(analyzed_input)?
-                } else {
-                    analyzed_input
-                };
                 Ok(Arc::new(Self::new(
-                    input,
+                    analyzed_input,
                     WriterInputMode::SinglePartition,
                     req,
                     file_ord,
+                    explicit_ordering,
                 )))
             } else {
                 Ok(Arc::new(Self::new(
@@ -416,6 +256,7 @@ impl WriterInputExec {
                     WriterInputMode::Passthrough,
                     req,
                     file_ord,
+                    explicit_ordering,
                 )))
             }
         }
@@ -507,6 +348,7 @@ impl ExecutionPlan for WriterInputExec {
             self.mode.clone(),
             self.ordering.clone(),
             self.file_ordering.clone(),
+            self.explicit_ordering,
         )))
     }
 
@@ -516,5 +358,53 @@ impl ExecutionPlan for WriterInputExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         self.input.execute(partition, context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::compute::SortOptions;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    use super::*;
+    use crate::coalesce::CoalesceExec;
+
+    #[test]
+    fn explicit_sort_preserves_dictionary_columns_across_all_modes() -> Result<()> {
+        let dict_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        let schema = Arc::new(Schema::new(vec![Field::new("x", dict_type.clone(), true)]));
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("x", 0)),
+            SortOptions::default(),
+        )])
+        .ok_or_else(|| {
+            datafusion_common::internal_datafusion_err!("expected non-empty ordering")
+        })?;
+
+        // 1. SinglePartition (`local` plain write)
+        let local_input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let local_exec =
+            WriterInputExec::unresolved(local_input, vec![], 4, true, Some(ordering.clone()))
+                .resolve()?;
+        assert_eq!(local_exec.schema().field(0).data_type(), &dict_type);
+
+        // 2. Passthrough (`local-cluster` plain write)
+        let cluster_input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let cluster_exec =
+            WriterInputExec::unresolved(cluster_input, vec![], 4, false, Some(ordering.clone()))
+                .resolve()?;
+        assert_eq!(cluster_exec.schema().field(0).data_type(), &dict_type);
+
+        // 3. QueryPartitions (`repartition` / `coalesce` write)
+        let repart_input: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalesceExec::new(Arc::new(EmptyExec::new(schema)), 2));
+        let repart_exec =
+            WriterInputExec::unresolved(repart_input, vec![], 4, false, Some(ordering))
+                .resolve()?;
+        assert_eq!(repart_exec.schema().field(0).data_type(), &dict_type);
+        Ok(())
     }
 }

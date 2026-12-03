@@ -138,7 +138,11 @@ def test_filter_columns_are_evaluated_by_the_filter_only(spark):
 
 
 def test_parameters_in_shared_cte(spark):
-    cte = "c AS (SELECT id, max(id) + {n} AS v FROM range(10) WHERE id > {lo} GROUP BY id)"
+    # Permute `id` so `GROUP BY id` stays a hash aggregate rather than streaming over ordered `range()`.
+    cte = (
+        "c AS (SELECT id, max(id) + {n} AS v "
+        "FROM (SELECT (id * 3) % 10 AS id FROM range(10)) WHERE id > {lo} GROUP BY id)"
+    )
     query = f"WITH {cte} SELECT sum(a.v + b.v) FROM c a JOIN c b ON a.id = b.id"  # noqa: S608
     named = query.format(n=":n", lo=":lo")
     assert spark.sql(named, args={"lo": 3, "n": 100}).collect() == [(1278,)]
@@ -165,7 +169,7 @@ def test_input_files_of_shared_cte(spark, tmp_path):
 
 def test_filtered_rows_are_not_evaluated(spark):
     """The division fails for `id = 2`, which every reference filters out."""
-    cte = "c AS (SELECT id, 10 / (id - 2) AS r FROM range(5) GROUP BY id)"
+    cte = "c AS (SELECT id, 10 / (id - 2) AS r FROM (SELECT (id * 2) % 5 AS id FROM range(5)) GROUP BY id)"
     query = f"WITH {cte} SELECT a.r, b.r FROM c a JOIN c b ON a.id = b.id WHERE a.id > 2 AND b.id > 2"  # noqa: S608
     check(spark, query, [(10.0, 10.0), (5.0, 5.0)], shared=True, scans=1)
     # A scalar subquery in the filter is not part of what the references read.

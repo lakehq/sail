@@ -13,6 +13,10 @@ use datafusion::execution::TaskContext;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use sail_common_datafusion::array::record_batch::{
+    cast_record_batch_positionally, collapse_direct_nested_dictionaries,
+    collapse_direct_nested_dictionary_schema, has_direct_nested_dictionary,
+};
 use url::Url;
 
 use crate::error::{ExecutionError, ExecutionResult};
@@ -77,7 +81,7 @@ impl StorageStreamManager {
     pub(crate) fn fetch_stream(
         &self,
         key: TaskStreamKey,
-        _schema: SchemaRef,
+        schema: SchemaRef,
         context: &TaskContext,
     ) -> ExecutionResult<TaskStreamSource> {
         let (store, prefix) = self.store_and_prefix(&key, context)?;
@@ -99,6 +103,7 @@ impl StorageStreamManager {
                 Ok(locations) => Box::pin(futures::stream::try_unfold(
                     StorageReadState {
                         store: Arc::clone(&store),
+                        schema: Arc::clone(&schema),
                         locations: locations.into_iter(),
                         reader: None,
                     },
@@ -106,7 +111,18 @@ impl StorageStreamManager {
                         loop {
                             if let Some(reader) = state.reader.as_mut() {
                                 match reader.next() {
-                                    Some(Ok(batch)) => return Ok(Some((batch, state))),
+                                    Some(Ok(batch)) => {
+                                        let batch = if batch.schema_ref() == &state.schema {
+                                            batch
+                                        } else {
+                                            cast_record_batch_positionally(
+                                                batch,
+                                                Arc::clone(&state.schema),
+                                            )
+                                            .map_err(|e| TaskStreamError::External(Arc::new(e)))?
+                                        };
+                                        return Ok(Some((batch, state)));
+                                    }
                                     Some(Err(error)) => {
                                         return Err(TaskStreamError::External(Arc::new(error)));
                                     }
@@ -201,6 +217,7 @@ impl StorageStreamManager {
 
 struct StorageReadState {
     store: Arc<dyn ObjectStore>,
+    schema: SchemaRef,
     locations: std::vec::IntoIter<Path>,
     reader: Option<StorageBatchReader>,
 }
@@ -211,7 +228,9 @@ type StorageBatchReader =
 struct StorageStreamSink {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
-    schema: SchemaRef,
+    orig_schema: SchemaRef,
+    wire_schema: SchemaRef,
+    collapse_nested_dict: bool,
     options: IpcWriteOptions,
     max_file_size: usize,
     writer: Option<StreamWriter<Vec<u8>>>,
@@ -227,13 +246,21 @@ impl StorageStreamSink {
         options: IpcWriteOptions,
         max_file_size: usize,
     ) -> Result<Self> {
+        let collapse_nested_dict = has_direct_nested_dictionary(&schema);
+        let wire_schema = if collapse_nested_dict {
+            collapse_direct_nested_dictionary_schema(&schema)
+        } else {
+            Arc::clone(&schema)
+        };
         let writer =
-            StreamWriter::try_new_with_options(Vec::new(), schema.as_ref(), options.clone())
+            StreamWriter::try_new_with_options(Vec::new(), wire_schema.as_ref(), options.clone())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(Self {
             store,
             prefix,
-            schema,
+            orig_schema: schema,
+            wire_schema,
+            collapse_nested_dict,
             options,
             max_file_size,
             writer: Some(writer),
@@ -243,8 +270,12 @@ impl StorageStreamSink {
     }
 
     fn new_writer(&self) -> Result<StreamWriter<Vec<u8>>> {
-        StreamWriter::try_new_with_options(Vec::new(), self.schema.as_ref(), self.options.clone())
-            .map_err(|e| DataFusionError::External(Box::new(e)))
+        StreamWriter::try_new_with_options(
+            Vec::new(),
+            self.wire_schema.as_ref(),
+            self.options.clone(),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))
     }
 
     async fn flush_file(&mut self) -> Result<()> {
@@ -279,6 +310,16 @@ impl StorageStreamSink {
 impl TaskStreamChannelSink for StorageStreamSink {
     async fn write(&mut self, batch: RecordBatch) -> Result<TaskStreamWriteState> {
         let result = (|| -> Result<bool> {
+            let batch = if batch.schema_ref() == &self.orig_schema {
+                batch
+            } else {
+                cast_record_batch_positionally(batch, Arc::clone(&self.orig_schema))?
+            };
+            let batch = if self.collapse_nested_dict {
+                collapse_direct_nested_dictionaries(&batch)?
+            } else {
+                batch
+            };
             let writer = self.writer.as_mut().ok_or_else(|| {
                 DataFusionError::Internal("storage shuffle writer is not present".to_string())
             })?;
@@ -386,6 +427,84 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "invalid argument: missing shuffle storage path"
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_shuffle_round_trips_stacked_dictionary_and_mismatched_nullability() {
+        use datafusion::arrow::array::{DictionaryArray, Int8Array, Int64Array, StringArray};
+        use datafusion::arrow::compute::cast;
+        use datafusion::arrow::datatypes::{DataType, Field, Int8Type, Schema};
+        use object_store::memory::InMemory;
+
+        let ctx = TaskContext::default();
+        ctx.runtime_env()
+            .register_object_store(&Url::parse("memory://").unwrap(), Arc::new(InMemory::new()));
+
+        let manager = StorageStreamManager::new(
+            Some("memory:///shuffle".to_string()),
+            "session-dict".to_string(),
+            64,
+            ShuffleCompression::Zstd,
+        );
+        let key = TaskStreamKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+            channel: 0,
+        };
+        let stacked_ty = DataType::Dictionary(
+            Box::new(DataType::Int8),
+            Box::new(DataType::Dictionary(
+                Box::new(DataType::Int8),
+                Box::new(DataType::Utf8),
+            )),
+        );
+        let stage_schema = Arc::new(Schema::new(vec![
+            Field::new("sd", stacked_ty.clone(), true),
+            Field::new("n", DataType::Int64, true),
+        ]));
+        // Batch schema differs in nullability on column `n` (as in UnionExec branches).
+        let strict_schema = Arc::new(Schema::new(vec![
+            Field::new("sd", stacked_ty, true),
+            Field::new("n", DataType::Int64, false),
+        ]));
+
+        let inner = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), None, Some(1)]),
+            Arc::new(StringArray::from(vec!["alpha", "beta"])),
+        )
+        .unwrap();
+        let outer = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), Some(1), Some(2)]),
+            Arc::new(inner),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            strict_schema,
+            vec![
+                Arc::new(outer),
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+            ],
+        )
+        .unwrap();
+
+        let mut sink = manager
+            .create_stream(key.clone(), Arc::clone(&stage_schema), &ctx)
+            .unwrap();
+        sink.write(batch.clone()).await.unwrap();
+        sink.commit().await.unwrap();
+
+        let source = manager
+            .fetch_stream(key, Arc::clone(&stage_schema), &ctx)
+            .unwrap();
+        let out: Vec<RecordBatch> = source.try_collect().await.unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].schema(), stage_schema);
+        assert_eq!(
+            cast(out[0].column(0), &DataType::Utf8).unwrap().as_ref(),
+            cast(batch.column(0), &DataType::Utf8).unwrap().as_ref()
         );
     }
 }

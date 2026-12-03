@@ -600,14 +600,28 @@ pub(crate) async fn handle_execute_remove_cached_remote_relation_command(
     ))
 }
 
-pub(crate) async fn handle_interrupt_all(ctx: &SessionContext) -> SparkResult<Vec<String>> {
-    let spark = ctx.extension::<SparkSession>()?;
-    let mut results = vec![];
-    for executor in spark.remove_all_executors()? {
-        executor.pause_if_running().await?;
-        results.push(executor.metadata.operation_id.clone());
+async fn cancel_executors(
+    spark: &SparkSession,
+    executors: impl IntoIterator<Item = Arc<Executor>>,
+) -> SparkResult<Vec<String>> {
+    let mut results = Vec::new();
+    for executor in executors {
+        let canceled = executor.cancel().await?;
+        if !executor.metadata.reattachable {
+            // Non-reattachable clients never send `ReattachExecute` or `ReleaseExecute`.
+            let _ = spark.remove_executor(executor.metadata.operation_id.as_str())?;
+        }
+        if canceled {
+            results.push(executor.metadata.operation_id.clone());
+        }
     }
     Ok(results)
+}
+
+pub(crate) async fn handle_interrupt_all(ctx: &SessionContext) -> SparkResult<Vec<String>> {
+    let spark = ctx.extension::<SparkSession>()?;
+    let executors = spark.list_executors()?;
+    cancel_executors(&spark, executors).await
 }
 
 pub(crate) async fn handle_interrupt_tag(
@@ -615,12 +629,8 @@ pub(crate) async fn handle_interrupt_tag(
     tag: String,
 ) -> SparkResult<Vec<String>> {
     let spark = ctx.extension::<SparkSession>()?;
-    let mut results = vec![];
-    for executor in spark.remove_executors_by_tag(tag.as_str())? {
-        executor.pause_if_running().await?;
-        results.push(executor.metadata.operation_id.clone());
-    }
-    Ok(results)
+    let executors = spark.list_executors_by_tag(tag.as_str())?;
+    cancel_executors(&spark, executors).await
 }
 
 pub(crate) async fn handle_interrupt_operation_id(
@@ -628,13 +638,7 @@ pub(crate) async fn handle_interrupt_operation_id(
     operation_id: String,
 ) -> SparkResult<Vec<String>> {
     let spark = ctx.extension::<SparkSession>()?;
-    match spark.remove_executor(operation_id.as_str())? {
-        Some(executor) => {
-            executor.pause_if_running().await?;
-            Ok(vec![executor.metadata.operation_id.clone()])
-        }
-        None => Ok(vec![]),
-    }
+    cancel_executors(&spark, spark.get_executor(operation_id.as_str())?).await
 }
 
 pub(crate) async fn handle_reattach_execute(

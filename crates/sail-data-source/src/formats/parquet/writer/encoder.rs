@@ -14,11 +14,7 @@ use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use datafusion::parquet::arrow::ArrowWriter;
-use datafusion::parquet::arrow::arrow_writer::{
-    ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory, ArrowWriterOptions,
-    compute_leaves,
-};
-use datafusion::parquet::basic::Compression;
+use datafusion::parquet::arrow::arrow_writer::{ArrowRowGroupWriterFactory, compute_leaves};
 use datafusion::parquet::errors::{ParquetError, Result};
 use datafusion::parquet::file::properties::{DEFAULT_WRITE_BATCH_SIZE, WriterProperties};
 use datafusion::parquet::file::writer::SerializedFileWriter;
@@ -29,6 +25,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
 use crate::formats::parquet::writer::resources::{ActiveFile, EncodeResources, Waiting};
+use crate::formats::parquet::writer::zstd_store::{
+    EncodedColumnChunk, LeafWriter, ZstdPageStoreFactory, configure_zstd_page_store,
+};
 use crate::listing::staging::{Publish, StagedUpload, upload_error};
 
 /// The size of the encoded data of a file that is kept in memory
@@ -52,11 +51,6 @@ const SMALL_BATCH_ROWS: usize = DEFAULT_WRITE_BATCH_SIZE;
 /// row at most twice while retaining fewer than `2 * SMALL_BATCH_COUNT` batches.
 const SMALL_BATCH_COUNT: usize = 32;
 const _: () = assert!(SMALL_BATCH_COUNT * SMALL_BATCH_COUNT == SMALL_BATCH_ROWS);
-
-/// Approximate C-heap size of the `zstd::bulk::Compressor` allocated lazily on
-/// the first compressed page of an open Zstandard leaf column writer and omitted
-/// from `ArrowColumnWriter::memory_size()`.
-const ZSTD_COMPRESSOR_BYTES: usize = 768 * 1024;
 
 /// Encodes a Parquet file by slicing row groups into slabs and running one
 /// job per top-level column per slab on the Tokio runtime, chaining column
@@ -98,22 +92,21 @@ pub(super) struct ColumnEncoder {
     /// The largest size of the values of a column of a row group before they
     /// are encoded.
     max_column_chunk_bytes: usize,
-    /// The size of the values of each top-level column that the file has
-    /// received, without the batches of few rows that are not combined.
-    input_column_bytes: Vec<u64>,
+    /// The size of the values of each top-level column in the row group that
+    /// receives rows, without the batches of few rows that are not combined.
+    row_group_column_bytes: Vec<usize>,
     /// The size of the values of the row group that receives rows,
     /// without the batches of few rows that are not combined.
     row_group_bytes: usize,
     /// The number of leaf columns of each top-level column.
     leaf_counts: Vec<usize>,
-    /// For each top-level column, whether each leaf column uses Zstandard compression.
-    zstd_leaves: Vec<Arc<[bool]>>,
+    /// Shared page-store factory for leaf columns compressed via thread-local Zstandard.
+    zstd_factory: Option<Arc<ZstdPageStoreFactory>>,
     /// Counts this file among active files while it holds an unflushed row group.
     active: Option<ActiveFile>,
-    /// The size and the number of the rows that the file has received,
+    /// The size of the rows that the file has received,
     /// without the batches of few rows that are not combined.
     input_bytes: u64,
-    input_rows: u64,
     resources: Arc<EncodeResources>,
     /// Tells the jobs to stop. This is set when the encoder is dropped.
     stop: Arc<AtomicBool>,
@@ -152,6 +145,14 @@ struct SmallBatches {
     /// [`SMALL_BATCH_ROWS`] rows in these batches, and they are counted with
     /// the memory of the file.
     bytes: usize,
+    /// The size of the values of each top-level column across `batches`.
+    column_bytes: Vec<usize>,
+}
+
+impl SmallBatches {
+    fn column_byte(&self, index: usize) -> usize {
+        self.column_bytes.get(index).copied().unwrap_or(0)
+    }
 }
 
 /// Rows of a row group that are handed to the jobs together.
@@ -184,7 +185,7 @@ struct RowGroup {
 /// The leaf columns of a top-level column of a row group.
 enum ColumnState {
     /// The column writers have encoded all rows that they have received.
-    Idle(Vec<ArrowColumnWriter>),
+    Idle(Vec<LeafWriter>),
     /// The last job of the column.
     Running(Job),
 }
@@ -193,9 +194,9 @@ enum ColumnState {
 enum ColumnOutput {
     /// The column writers, when the row group receives more rows, and the turn
     /// of the job to encode, when the next job of the column has started.
-    Open(Vec<ArrowColumnWriter>, Option<OwnedSemaphorePermit>),
+    Open(Vec<LeafWriter>, Option<OwnedSemaphorePermit>),
     /// The encoded leaf columns.
-    Closed(Vec<ArrowColumnChunk>),
+    Closed(Vec<EncodedColumnChunk>),
 }
 
 /// A task that is canceled when this is dropped.
@@ -236,7 +237,7 @@ impl ColumnState {
 
     /// The column writers, after the jobs of the column have ended,
     /// and the turn to encode that the last job has passed on.
-    async fn writers(self) -> Result<(Vec<ArrowColumnWriter>, Option<OwnedSemaphorePermit>)> {
+    async fn writers(self) -> Result<(Vec<LeafWriter>, Option<OwnedSemaphorePermit>)> {
         match self {
             Self::Idle(writers) => Ok((writers, None)),
             Self::Running(job) => match job.join().await? {
@@ -257,8 +258,6 @@ struct JobContext {
     memory: Arc<[AtomicUsize]>,
     /// The index of the top-level column of the job.
     index: usize,
-    /// Whether each leaf column of this top-level column uses Zstandard compression.
-    zstd_leaves: Arc<[bool]>,
     /// The size of the values that the jobs of the file have received and
     /// not encoded, and the part of it that this job has received.
     queued: Arc<AtomicUsize>,
@@ -286,32 +285,21 @@ impl ColumnEncoder {
         // The buffer grows with the data of the file, so that a small file
         // does not have a buffer of the size of the threshold.
         let buffer = SharedBuffer::new(0);
-        let options = ArrowWriterOptions::new()
-            .with_properties(props)
-            .with_skip_arrow_metadata(skip_arrow_metadata);
+        let (options, zstd_factory) =
+            configure_zstd_page_store(&schema, props, skip_arrow_metadata);
         let writer =
             ArrowWriter::try_new_with_options(buffer.clone(), Arc::clone(&schema), options)?;
         let (writer, row_group_writer_factory) = writer.into_serialized_writer()?;
         let mut leaf_counts = vec![0; schema.fields().len()];
-        let mut zstd_leaves = vec![vec![]; schema.fields().len()];
         let schema_descr = writer.schema_descr();
-        let writer_props = writer.properties();
         for leaf in 0..schema_descr.num_columns() {
             let column = schema_descr.get_column_root_idx(leaf);
             if let Some(count) = leaf_counts.get_mut(column) {
                 *count += 1;
             }
-            if let Some(leaves) = zstd_leaves.get_mut(column) {
-                let is_zstd = matches!(
-                    writer_props.compression(schema_descr.column(leaf).path()),
-                    Compression::ZSTD(_)
-                );
-                leaves.push(is_zstd);
-            }
         }
-        let zstd_leaves = zstd_leaves.into_iter().map(Arc::from).collect();
-        let slab_bytes = resources.slab_bytes(schema.fields().len());
-        let input_column_bytes = vec![0; schema.fields().len()];
+        let slab_bytes = resources.slab_bytes(schema.fields().len()).max(1);
+        let row_group_column_bytes = vec![0; schema.fields().len()];
         Ok(Self {
             writer,
             buffer,
@@ -330,13 +318,12 @@ impl ColumnEncoder {
             slab_bytes,
             max_row_group_bytes: max_row_group_bytes.max(1),
             max_column_chunk_bytes,
-            input_column_bytes,
+            row_group_column_bytes,
             row_group_bytes: 0,
             leaf_counts,
-            zstd_leaves,
+            zstd_factory,
             active: None,
             input_bytes: 0,
-            input_rows: 0,
             resources,
             stop: Arc::new(AtomicBool::new(false)),
             slice: TimeSlice::start(),
@@ -356,7 +343,7 @@ impl ColumnEncoder {
 
     /// The size of the rows that the file has received.
     pub fn input_bytes(&self) -> u64 {
-        self.input_bytes
+        self.input_bytes + self.small.bytes as u64
     }
 
     /// The number of row groups that have all their rows.
@@ -411,60 +398,77 @@ impl ColumnEncoder {
         }
         let mut rest = batch.clone();
         while rest.num_rows() > 0 {
+            if self.row_group_rows() > 0 && self.is_full() {
+                self.flush_small().await?;
+                self.seal().await?;
+            }
             let mut rows = rest.num_rows().min(self.row_group_room());
-            let piece = rest.slice(0, rows);
-            let column_bytes = column_sizes(&piece);
-            let bytes: usize = column_bytes.iter().sum();
-            if rows < SMALL_BATCH_ROWS && bytes < self.slab_bytes && !has_dictionary(&rest) {
-                let row_bytes = (bytes / rows).max(1);
-                let fit = self.row_group_byte_room() / row_bytes;
-                if fit < rows {
-                    if fit == 0 && self.row_group_rows() > 0 {
-                        self.flush_small().await?;
-                        self.seal().await?;
-                        continue;
-                    }
-                    rows = fit.max(1);
-                    let piece = rest.slice(0, rows);
-                    let bytes: usize = column_sizes(&piece).iter().sum();
-                    rest = rest.slice(rows, rest.num_rows() - rows);
-                    self.add_small(piece, bytes).await?;
-                    continue;
+            let mut piece = rest.slice(0, rows);
+            let mut column_bytes = column_sizes(&piece);
+            let mut bytes: usize = column_bytes.iter().sum();
+            let is_small =
+                rows < SMALL_BATCH_ROWS && bytes < self.slab_bytes && !has_dictionary(&rest);
+            if !is_small {
+                self.flush_small().await?;
+                if self.row_group_rows() > 0 && self.is_full() {
+                    self.seal().await?;
                 }
-                rest = rest.slice(rows, rest.num_rows() - rows);
-                self.add_small(piece, bytes).await?;
+            }
+            let rg_fit = self.fit_in_row_group(rows, &column_bytes, bytes);
+            if rg_fit == 0 && self.row_group_rows() > 0 {
+                self.flush_small().await?;
+                self.seal().await?;
                 continue;
             }
-            self.flush_small().await?;
-            // A batch that is larger than a slab is divided, so that a job
-            // does not encode more than a slab at a time, and so is a batch
-            // with which the row group would exceed the size of a row group.
-            let room = self.slab_bytes.min(self.row_group_byte_room());
-            let (piece, column_bytes) = if bytes > room {
-                rows = (rows as u128 * room as u128 / bytes as u128) as usize;
-                if rows == 0 && self.row_group_rows() > 0 {
+            if rg_fit < rows {
+                rows = rg_fit.max(1);
+                piece = rest.slice(0, rows);
+                column_bytes = column_sizes(&piece);
+                bytes = column_bytes.iter().sum();
+                while rows > 1 {
+                    let refined = self.fit_in_row_group(rows, &column_bytes, bytes);
+                    if (refined == 0 && self.row_group_rows() > 0)
+                        || (refined as u128) * 4 >= (rows as u128) * 3
+                    {
+                        break;
+                    }
+                    rows = refined.max(1);
+                    piece = rest.slice(0, rows);
+                    column_bytes = column_sizes(&piece);
+                    bytes = column_bytes.iter().sum();
+                }
+                if self.row_group_rows() > 0
+                    && self.fit_in_row_group(rows, &column_bytes, bytes) == 0
+                {
+                    self.flush_small().await?;
                     self.seal().await?;
                     continue;
                 }
-                rows = rows.max(1);
-                let piece = rest.slice(0, rows);
-                let column_bytes = column_sizes(&piece);
-                (piece, column_bytes)
-            } else {
-                (piece, column_bytes)
-            };
-            rest = rest.slice(rows, rest.num_rows() - rows);
-            self.add(piece, column_bytes).await?;
+            }
+            if is_small {
+                rest = rest.slice(rows, rest.num_rows() - rows);
+                self.add_small(piece, column_bytes).await?;
+                continue;
+            }
+            let consumed = self.add_slabs(piece, column_bytes, bytes).await?;
+            rest = rest.slice(consumed, rest.num_rows() - consumed);
         }
         Ok(())
     }
 
     /// Adds a batch of few rows to the row group that receives rows. The batch
     /// is combined with the batches of few rows before and after it.
-    /// The batch has values of the given size.
-    async fn add_small(&mut self, piece: RecordBatch, bytes: usize) -> Result<()> {
+    async fn add_small(&mut self, piece: RecordBatch, column_bytes: Vec<usize>) -> Result<()> {
+        let bytes: usize = column_bytes.iter().sum();
         self.small.bytes += bytes;
         self.small.rows += piece.num_rows();
+        if self.small.column_bytes.is_empty() {
+            self.small.column_bytes = column_bytes;
+        } else {
+            for (total, col_bytes) in self.small.column_bytes.iter_mut().zip(column_bytes) {
+                *total += col_bytes;
+            }
+        }
         self.small.batches.push(piece);
         self.small.received += 1;
         if self.small.rows >= SMALL_BATCH_ROWS
@@ -510,17 +514,26 @@ impl ColumnEncoder {
             .max(1)
     }
 
-    /// The size of the values that the row group that receives rows can still take.
-    fn row_group_byte_room(&self) -> usize {
-        let largest = self.input_column_bytes.iter().copied().max().unwrap_or(0);
-        row_group_byte_limit(
-            self.max_row_group_bytes,
+    /// Returns how many of the `rows` rows fit within the remaining whole-row-group
+    /// and per-column byte limits of the currently open row group.
+    fn fit_in_row_group(&self, rows: usize, column_bytes: &[usize], bytes: usize) -> usize {
+        let byte_limit = self
+            .max_row_group_bytes
+            .min(self.resources.file_row_group_bytes());
+        let byte_room = byte_limit.saturating_sub(self.row_group_bytes + self.small.bytes);
+        let used = self
+            .row_group_column_bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b + self.small.column_byte(i));
+        row_group_fit(
+            rows,
+            column_bytes,
+            bytes,
+            byte_room,
             self.max_column_chunk_bytes,
-            self.input_bytes,
-            largest,
+            used,
         )
-        .min(self.resources.file_row_group_bytes())
-        .saturating_sub(self.row_group_bytes + self.small.bytes)
     }
 
     /// The number of rows that the row group that receives rows has.
@@ -528,21 +541,69 @@ impl ColumnEncoder {
         self.open.as_ref().map_or(0, |x| x.rows) + self.pending.rows + self.small.rows
     }
 
+    /// Divides `piece` (already sized to fit the open row group) into slabs of
+    /// approximately `self.slab_bytes` so parallel encode jobs stay bounded
+    /// without sealing the open row group prematurely.
+    async fn add_slabs(
+        &mut self,
+        mut piece: RecordBatch,
+        column_bytes: Vec<usize>,
+        bytes: usize,
+    ) -> Result<usize> {
+        let total_rows = piece.num_rows();
+        if bytes <= self.slab_bytes || total_rows <= 1 {
+            self.add(piece, column_bytes).await?;
+            return Ok(total_rows);
+        }
+        let mut consumed = 0;
+        let mut rem_bytes = bytes;
+        while piece.num_rows() > 0 {
+            if rem_bytes <= self.slab_bytes || piece.num_rows() == 1 {
+                let rows = piece.num_rows();
+                let col_bytes = column_sizes(&piece);
+                self.add(piece, col_bytes).await?;
+                consumed += rows;
+                break;
+            }
+            let slab_rows = (piece.num_rows() as u128 * self.slab_bytes as u128)
+                .div_ceil(rem_bytes as u128)
+                .min(piece.num_rows() as u128) as usize;
+            let mut rows = slab_rows.max(1);
+            let mut slab = piece.slice(0, rows);
+            let mut col_bytes = column_sizes(&slab);
+            let mut slab_bytes: usize = col_bytes.iter().sum();
+            while rows > 1 && slab_bytes > self.slab_bytes.saturating_mul(2) {
+                rows =
+                    ((rows as u128 * self.slab_bytes as u128 / slab_bytes as u128) as usize).max(1);
+                slab = piece.slice(0, rows);
+                col_bytes = column_sizes(&slab);
+                slab_bytes = col_bytes.iter().sum();
+            }
+            rem_bytes = rem_bytes.saturating_sub(slab_bytes);
+            piece = piece.slice(rows, piece.num_rows() - rows);
+            consumed += rows;
+            self.add(slab, col_bytes).await?;
+            if self.row_group_rows() == 0 {
+                break;
+            }
+        }
+        Ok(consumed)
+    }
+
     /// Adds rows to the row group that receives rows.
     async fn add(&mut self, piece: RecordBatch, column_bytes: Vec<usize>) -> Result<()> {
         let bytes: usize = column_bytes.iter().sum();
         self.input_bytes += bytes as u64;
-        self.input_rows += piece.num_rows() as u64;
-        for (total, bytes) in self.input_column_bytes.iter_mut().zip(&column_bytes) {
-            *total += *bytes as u64;
-        }
         self.row_group_bytes += bytes;
+        for (total, &col_bytes) in self.row_group_column_bytes.iter_mut().zip(&column_bytes) {
+            *total += col_bytes;
+        }
         self.pending.rows += piece.num_rows();
         if self.pending.column_bytes.is_empty() {
             self.pending.column_bytes = column_bytes;
         } else {
-            for (total, bytes) in self.pending.column_bytes.iter_mut().zip(column_bytes) {
-                *total += bytes;
+            for (total, col_bytes) in self.pending.column_bytes.iter_mut().zip(column_bytes) {
+                *total += col_bytes;
             }
         }
         self.pending.batches.push(piece);
@@ -556,7 +617,21 @@ impl ColumnEncoder {
 
     /// Whether the row group that receives rows has all its rows.
     fn is_full(&self) -> bool {
-        self.row_group_rows() >= self.max_row_group_row_count || self.row_group_byte_room() == 0
+        if self.row_group_rows() >= self.max_row_group_row_count {
+            return true;
+        }
+        let byte_limit = self
+            .max_row_group_bytes
+            .min(self.resources.file_row_group_bytes());
+        if self.row_group_bytes + self.small.bytes >= byte_limit {
+            return true;
+        }
+        self.max_column_chunk_bytes < usize::MAX
+            && self
+                .row_group_column_bytes
+                .iter()
+                .enumerate()
+                .any(|(i, &used)| used + self.small.column_byte(i) >= self.max_column_chunk_bytes)
     }
 
     /// Returns the row group that receives rows, with column writers.
@@ -564,10 +639,12 @@ impl ColumnEncoder {
         match &mut self.open {
             Some(open) => Ok(open),
             open @ None => {
-                let mut writers = self
-                    .row_group_writer_factory
-                    .create_column_writers(self.started)?
-                    .into_iter();
+                let mut writers = LeafWriter::create_row_group(
+                    &self.row_group_writer_factory,
+                    self.started,
+                    self.zstd_factory.as_deref(),
+                )?
+                .into_iter();
                 self.started += 1;
                 let columns: Vec<_> = self
                     .leaf_counts
@@ -601,7 +678,6 @@ impl ColumnEncoder {
         let schema = Arc::clone(&self.schema);
         self.queued.fetch_add(slab.bytes(), Ordering::Relaxed);
         let queued = Arc::clone(&self.queued);
-        let zstd_leaves = self.zstd_leaves.clone();
         let open = self.open()?;
         open.rows += slab.rows;
         let mut column_bytes = slab.column_bytes.into_iter();
@@ -627,10 +703,6 @@ impl ColumnEncoder {
                 stop: Arc::clone(&stop),
                 memory: Arc::clone(&open.memory),
                 index,
-                zstd_leaves: zstd_leaves
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::from([])),
                 queued: Arc::clone(&queued),
                 bytes: column_bytes.next().unwrap_or(0),
                 followed: Arc::clone(&followed),
@@ -651,6 +723,7 @@ impl ColumnEncoder {
             return Ok(());
         }
         self.row_group_bytes = 0;
+        self.row_group_column_bytes.fill(0);
         self.submit(true).await?;
         if let Some(open) = self.open.take() {
             self.sealed.push_back(open);
@@ -758,7 +831,7 @@ impl ColumnEncoder {
     }
 
     /// Adds the columns of a row group to the file.
-    async fn append(&mut self, chunks: Vec<ArrowColumnChunk>) -> Result<()> {
+    async fn append(&mut self, chunks: Vec<EncodedColumnChunk>) -> Result<()> {
         let mut row_group_writer = self.writer.next_row_group()?;
         for chunk in chunks {
             {
@@ -831,18 +904,7 @@ async fn encode_column(
         context.queued.fetch_sub(context.bytes, Ordering::Relaxed);
     };
     if !last {
-        let size = writers
-            .iter()
-            .zip(context.zstd_leaves.iter())
-            .map(|(writer, &is_zstd)| {
-                let zstd = if is_zstd && writer.get_estimated_total_bytes() > 0 {
-                    ZSTD_COMPRESSOR_BYTES
-                } else {
-                    0
-                };
-                writer.memory_size() + zstd
-            })
-            .sum();
+        let size = writers.iter().map(LeafWriter::memory_size).sum();
         report(size);
         let turn = context.followed.load(Ordering::Acquire).then_some(turn);
         return Ok(ColumnOutput::Open(writers, turn));
@@ -851,40 +913,40 @@ async fn encode_column(
         let _timer = context.resources.elapsed_compute().timer();
         writers
             .into_iter()
-            .map(|writer| writer.close())
+            .map(LeafWriter::close)
             .collect::<Result<Vec<_>>>()?
     };
-    report(
-        chunks
-            .iter()
-            .map(|chunk| chunk.close().bytes_written as usize)
-            .sum(),
-    );
+    report(chunks.iter().map(EncodedColumnChunk::bytes_written).sum());
     Ok(ColumnOutput::Closed(chunks))
 }
 
-/// The largest size of the values of a row group, given the limit on the size
-/// of a row group, the limit on the size of its largest column, and the size
-/// of the values that the file has received in all columns and in its largest
-/// column.
-///
-/// The largest column of a row group is expected to have the share of
-/// the values that it has had in the file so far, so the limit on a column
-/// is a limit on the row group that is larger by that share. A table with
-/// one column of long values has row groups of about the limit on a column,
-/// and a table with many columns of similar size has row groups of that
-/// limit for each column.
-pub(super) fn row_group_byte_limit(
-    max_row_group_bytes: usize,
+/// Returns how many of the `rows` rows (with per-column logical sizes
+/// `batch_column_bytes` and total `batch_bytes`) fit within `byte_room`
+/// for the row group as a whole and `max_column_chunk_bytes` for each column
+/// given `used_column_bytes` already in the open row group.
+pub(super) fn row_group_fit(
+    rows: usize,
+    batch_column_bytes: &[usize],
+    batch_bytes: usize,
+    byte_room: usize,
     max_column_chunk_bytes: usize,
-    input_bytes: u64,
-    largest_column_bytes: u64,
+    used_column_bytes: impl IntoIterator<Item = usize>,
 ) -> usize {
-    if largest_column_bytes == 0 {
-        return max_row_group_bytes;
+    let mut fit = if batch_bytes > byte_room {
+        (rows as u128 * byte_room as u128 / batch_bytes as u128) as usize
+    } else {
+        rows
+    };
+    if max_column_chunk_bytes < usize::MAX {
+        for (&col_bytes, used) in batch_column_bytes.iter().zip(used_column_bytes) {
+            let col_room = max_column_chunk_bytes.saturating_sub(used);
+            if col_bytes > col_room {
+                let col_fit = (rows as u128 * col_room as u128 / col_bytes as u128) as usize;
+                fit = fit.min(col_fit);
+            }
+        }
     }
-    let limit = max_column_chunk_bytes as u128 * input_bytes as u128 / largest_column_bytes as u128;
-    max_row_group_bytes.min(usize::try_from(limit).unwrap_or(usize::MAX))
+    fit
 }
 
 /// The size of the values of each column of the batch.
@@ -918,11 +980,7 @@ fn combine(batches: &[RecordBatch]) -> Option<RecordBatch> {
 }
 
 /// Writes the leaf columns of an array of a top-level column to their column writers.
-fn encode_array(
-    field: &FieldRef,
-    array: &ArrayRef,
-    writers: &mut [ArrowColumnWriter],
-) -> Result<()> {
+fn encode_array(field: &FieldRef, array: &ArrayRef, writers: &mut [LeafWriter]) -> Result<()> {
     let leaves = compute_leaves(field.as_ref(), array)?;
     if leaves.len() != writers.len() {
         return Err(ParquetError::ArrowError(format!(

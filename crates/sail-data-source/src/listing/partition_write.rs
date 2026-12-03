@@ -1,30 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::fmt::Write;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray, new_empty_array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, DurationMicrosecondArray, FixedSizeBinaryArray,
+    IntervalYearMonthArray, StringArray, StringBuilder, UInt64Array, downcast_dictionary_array,
+    downcast_run_array,
+};
+use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Float16Type, Float32Type, Float64Type, TimeUnit,
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, Field, Float16Type,
+    Float32Type, Float64Type, IntervalUnit, Metadata, RunEndIndexType, TimeUnit,
+    validate_decimal_precision_and_scale,
 };
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::functions::utils::make_scalar_function;
-use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+use datafusion_common::{
+    Result, exec_err, internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
-use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, internal_err, plan_err};
+use object_store::path::{Path, PathPart};
+use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
+use sail_common::utils::hive_partition::{
+    DEFAULT_PARTITION_NAME, escape_path_name, get_partition_value_string,
+};
+use sail_common_datafusion::display::{
+    ArrayFormatter, FormatOptions, spark_f32_to_string, spark_f64_to_string,
+};
+use sail_common_datafusion::formatter::{
+    SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
+};
+use sail_common_datafusion::utils::datetime::SparkZone;
 
-/// Returns whether `new_empty_array(data_type)` can construct an empty Arrow
-/// array without panicking on a malformed Arrow IPC schema.
+/// Returns whether `data_type` has a valid Arrow array layout that will not
+/// panic when constructing or formatting arrays from untrusted IPC schemas.
 pub(crate) fn has_valid_array_layout(data_type: &DataType) -> bool {
     match data_type {
         DataType::FixedSizeBinary(length) => *length >= 0,
         DataType::Time32(unit) => matches!(unit, TimeUnit::Second | TimeUnit::Millisecond),
         DataType::Time64(unit) => matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond),
+        DataType::Decimal32(p, s) => {
+            validate_decimal_precision_and_scale::<Decimal32Type>(*p, *s).is_ok()
+        }
+        DataType::Decimal64(p, s) => {
+            validate_decimal_precision_and_scale::<Decimal64Type>(*p, *s).is_ok()
+        }
+        DataType::Decimal128(p, s) => {
+            validate_decimal_precision_and_scale::<Decimal128Type>(*p, *s).is_ok()
+        }
+        DataType::Decimal256(p, s) => {
+            validate_decimal_precision_and_scale::<Decimal256Type>(*p, *s).is_ok()
+        }
         DataType::List(field)
         | DataType::LargeList(field)
         | DataType::ListView(field)
@@ -56,199 +80,404 @@ pub(crate) fn has_valid_array_layout(data_type: &DataType) -> bool {
     }
 }
 
-/// Returns the values of a partition column as they are written in the names
-/// of the partition directories, which are the same for every file format.
-///
-/// A floating-point value is written as Rust displays it, the day of a date
-/// with milliseconds as the date, and a value of any other data type as
-/// its cast to a string. A row without a value has the name of the default
-/// partition. `data_type` is the data type of the column, and `values` can be
-/// the values of a dictionary of that data type in place of the dictionary.
-pub(crate) fn partition_directory_values(
-    data_type: &DataType,
-    values: &ArrayRef,
-) -> Result<StringArray> {
-    fn display<T: ArrowPrimitiveType>(values: &ArrayRef) -> Result<ArrayRef>
-    where
-        T::Native: std::fmt::Display,
-    {
-        let Some(values) = values.as_primitive_opt::<T>() else {
-            return internal_err!("expected a floating-point partition column");
-        };
-        Ok(Arc::new(StringArray::from_iter(
-            values
-                .iter()
-                .map(|value| value.map(|value| value.to_string())),
-        )))
+fn unwrapped_partition_type(data_type: &DataType) -> &DataType {
+    match data_type {
+        DataType::Dictionary(_, value) => unwrapped_partition_type(value),
+        DataType::RunEndEncoded(_, values) => unwrapped_partition_type(values.data_type()),
+        other => other,
     }
-    fn cast(values: &ArrayRef, data_type: &DataType) -> Result<ArrayRef> {
-        ColumnarValue::Array(Arc::clone(values))
-            .cast_to(data_type, None)?
-            .into_array(values.len())
+}
+
+fn can_partition_on_type(data_type: &DataType) -> bool {
+    match unwrapped_partition_type(data_type) {
+        DataType::Null
+        | DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Duration(_)
+        | DataType::Interval(_)
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_)
+        | DataType::Timestamp(_, None) => true,
+        DataType::Timestamp(_, Some(tz)) => SparkZone::parse(tz).is_ok(),
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::FixedSizeList(_, _)
+        | DataType::Struct(_)
+        | DataType::Map(_, _)
+        | DataType::Union(_, _)
+        | DataType::Dictionary(_, _)
+        | DataType::RunEndEncoded(_, _) => false,
     }
-    let names = match data_type {
-        DataType::Float16 => display::<Float16Type>(values)?,
-        DataType::Float32 => display::<Float32Type>(values)?,
-        DataType::Float64 => display::<Float64Type>(values)?,
-        DataType::Date64 => cast(&cast(values, &DataType::Date32)?, &DataType::Utf8)?,
-        _ => cast(values, &DataType::Utf8)?,
+}
+
+fn parse_valid_interval_metadata(
+    metadata: &Metadata,
+    leaf_type: &DataType,
+) -> Result<Option<SparkIntervalMetadata>> {
+    let Some(raw) = metadata.get(SAIL_SPARK_INTERVAL_METADATA_KEY) else {
+        return Ok(None);
     };
-    let Some(names) = names.as_string_opt::<i32>() else {
-        return internal_err!("expected strings for the names of partition directories");
-    };
-    if names.null_count() == 0 {
-        return Ok(names.clone());
-    }
-    Ok(names
-        .iter()
-        .map(|name| Some(name.unwrap_or(HIVE_DEFAULT_PARTITION_NAME)))
-        .collect())
-}
-
-/// Formats the values of a partition column as the strings that the file sink
-/// of DataFusion writes in the names of the partition directories.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct HivePartitionValue {
-    signature: Signature,
-}
-
-impl Default for HivePartitionValue {
-    fn default() -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for HivePartitionValue {
-    fn name(&self) -> &str {
-        "sail_hive_partition_value"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        // A data type whose values cannot be formatted is rejected when the write is planned.
-        let [data_type] = take_function_args(self.name(), arg_types)?;
-        if !has_valid_array_layout(data_type) {
-            return plan_err!(
-                "{} does not support the invalid Arrow data type {data_type}",
-                self.name()
-            );
-        }
-        partition_directory_values(data_type, &new_empty_array(data_type))?;
-        Ok(DataType::Utf8)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        make_scalar_function(
-            |args| {
-                let [values] = take_function_args(self.name(), args)?;
-                let names = partition_directory_values(values.data_type(), values)?;
-                Ok(Arc::new(names))
+    let parsed =
+        SparkIntervalMetadata::from_json(raw).map_err(|e| internal_datafusion_err!("{e}"))?;
+    let valid = match (&parsed, leaf_type) {
+        (
+            SparkIntervalMetadata::YearMonth {
+                start_field,
+                end_field,
             },
-            vec![],
-        )(&args.args)
+            DataType::Interval(IntervalUnit::YearMonth),
+        ) => start_field <= end_field,
+        (
+            SparkIntervalMetadata::DayTime {
+                start_field,
+                end_field,
+            },
+            DataType::Duration(TimeUnit::Microsecond),
+        ) => start_field <= end_field,
+        _ => false,
+    };
+    if !valid {
+        return plan_err!("invalid Spark interval metadata {raw} for partition type {leaf_type}");
+    }
+    Ok(Some(parsed))
+}
+
+/// Returns whether `field` can be used as a Hive partition column, matching
+/// Spark's `PartitioningUtils.canPartitionOn` while supporting Sail's non-nested
+/// Arrow types (and rejecting `Struct`, `Variant`, `List*`, `Map`, and `Union`).
+pub(crate) fn can_partition_on(field: &Field) -> bool {
+    let data_type = field.data_type();
+    has_valid_array_layout(data_type)
+        && can_partition_on_type(data_type)
+        && parse_valid_interval_metadata(field.metadata(), unwrapped_partition_type(data_type))
+            .is_ok()
+}
+
+/// Checks that `column` can be written in partition directory names for `format_name`.
+pub(crate) fn check_partition_column(column: &Field, format_name: &str) -> Result<()> {
+    if column.name().is_empty() {
+        return plan_err!("{format_name} write does not support an empty partition column name");
+    }
+    if can_partition_on(column) {
+        Ok(())
+    } else {
+        not_impl_err!(
+            "{format_name} write does not support the data type {} of partition column {}",
+            column.data_type(),
+            column.name()
+        )
     }
 }
 
-/// Lets listing sinks write the Spark Hive null marker as a partition value.
-#[derive(Debug)]
-pub struct HivePartitionWriteExec {
-    input: Arc<dyn ExecutionPlan>,
+/// Appends `<escape_path_name(column)>=<escaped_value>` to `base` via `PathPart::parse`
+/// so `%XX` escapes and non-ASCII Unicode characters are preserved verbatim without
+/// `object_store` double-encoding.
+pub(crate) fn append_partition_directory(
+    base: Path,
+    column: &str,
+    escaped_value: &str,
+) -> Result<Path> {
+    let segment = format!("{}={escaped_value}", escape_path_name(column));
+    let part = PathPart::parse(&segment)
+        .map_err(|e| internal_datafusion_err!("invalid partition path segment {segment}: {e}"))?;
+    Ok(base.join(part))
 }
 
-impl HivePartitionWriteExec {
-    pub fn new(input: Arc<dyn ExecutionPlan>) -> Self {
-        Self { input }
+/// Formats and escapes partition column values using `field` metadata and optional Spark
+/// `session_timezone` (`values` may be encoded as `Dictionary`/`RunEndEncoded` or unwrapped).
+pub(crate) fn partition_directory_values_for_field(
+    field: &Field,
+    values: &ArrayRef,
+    session_timezone: Option<&str>,
+) -> Result<StringArray> {
+    if !can_partition_on(field)
+        || !has_valid_array_layout(values.data_type())
+        || !can_partition_on_type(values.data_type())
+    {
+        return plan_err!(
+            "partition column {} does not support data type {}",
+            field.name(),
+            field.data_type()
+        );
     }
+    if let Some(tz) = session_timezone {
+        SparkZone::parse(tz)?;
+    }
+    format_partition_array(values, field.metadata(), session_timezone)
+}
 
-    pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
-        &self.input
+fn format_run_end_array<R: RunEndIndexType>(
+    run_array: &datafusion::arrow::array::RunArray<R>,
+    metadata: &Metadata,
+    session_timezone: Option<&str>,
+) -> Result<StringArray> {
+    if unwrapped_partition_type(run_array.values().data_type()) == &DataType::Null {
+        return Ok(StringArray::from_iter_values(std::iter::repeat_n(
+            DEFAULT_PARTITION_NAME,
+            run_array.len(),
+        )));
+    }
+    let indices: UInt64Array = (0..run_array.len())
+        .map(|i| run_array.get_physical_index(i) as u64)
+        .collect();
+    let expanded = take(run_array.values().as_ref(), &indices, None)?;
+    format_partition_array(&expanded, metadata, session_timezone)
+}
+
+fn format_binary_values<'a>(iter: impl Iterator<Item = Option<&'a [u8]>>) -> StringArray {
+    StringArray::from_iter_values(iter.map(|opt| match opt {
+        None | Some(b"") => Cow::Borrowed(DEFAULT_PARTITION_NAME),
+        Some(bytes) => match String::from_utf8_lossy(bytes) {
+            Cow::Borrowed(s) => get_partition_value_string(Some(s)),
+            Cow::Owned(s) => match escape_path_name(&s) {
+                Cow::Borrowed(_) => Cow::Owned(s),
+                Cow::Owned(escaped) => Cow::Owned(escaped),
+            },
+        },
+    }))
+}
+
+fn format_partition_array(
+    values: &ArrayRef,
+    metadata: &Metadata,
+    session_timezone: Option<&str>,
+) -> Result<StringArray> {
+    let len = values.len();
+    if len == 0 {
+        return Ok(StringArray::from(Vec::<&str>::new()));
+    }
+    match values.data_type() {
+        DataType::Null => Ok(StringArray::from_iter_values(std::iter::repeat_n(
+            DEFAULT_PARTITION_NAME,
+            len,
+        ))),
+        DataType::Dictionary(_, value_type) => {
+            if unwrapped_partition_type(value_type) == &DataType::Null {
+                return Ok(StringArray::from_iter_values(std::iter::repeat_n(
+                    DEFAULT_PARTITION_NAME,
+                    len,
+                )));
+            }
+            downcast_dictionary_array! {
+                values => {
+                    let expanded = take(values.values().as_ref(), values.keys(), None)?;
+                    format_partition_array(&expanded, metadata, session_timezone)
+                }
+                other => internal_err!("expected dictionary partition column, got {other}"),
+            }
+        }
+        DataType::RunEndEncoded(_, _) => downcast_run_array! {
+            values => format_run_end_array(values, metadata, session_timezone),
+            other => internal_err!("expected run-end encoded partition column, got {other}"),
+        },
+        DataType::Utf8 => {
+            let Some(arr) = values.as_string_opt::<i32>() else {
+                return internal_err!("expected Utf8 partition column");
+            };
+            Ok(StringArray::from_iter_values(
+                arr.iter().map(get_partition_value_string),
+            ))
+        }
+        DataType::LargeUtf8 => {
+            let Some(arr) = values.as_string_opt::<i64>() else {
+                return internal_err!("expected LargeUtf8 partition column");
+            };
+            Ok(StringArray::from_iter_values(
+                arr.iter().map(get_partition_value_string),
+            ))
+        }
+        DataType::Utf8View => {
+            let Some(arr) = values.as_string_view_opt() else {
+                return internal_err!("expected Utf8View partition column");
+            };
+            Ok(StringArray::from_iter_values(
+                arr.iter().map(get_partition_value_string),
+            ))
+        }
+        DataType::Binary => {
+            let Some(arr) = values.as_binary_opt::<i32>() else {
+                return internal_err!("expected Binary partition column");
+            };
+            Ok(format_binary_values(arr.iter()))
+        }
+        DataType::LargeBinary => {
+            let Some(arr) = values.as_binary_opt::<i64>() else {
+                return internal_err!("expected LargeBinary partition column");
+            };
+            Ok(format_binary_values(arr.iter()))
+        }
+        DataType::BinaryView => {
+            let Some(arr) = values.as_binary_view_opt() else {
+                return internal_err!("expected BinaryView partition column");
+            };
+            Ok(format_binary_values(arr.iter()))
+        }
+        DataType::FixedSizeBinary(_) => {
+            let Some(arr) = values.as_any().downcast_ref::<FixedSizeBinaryArray>() else {
+                return internal_err!("expected FixedSizeBinary partition column");
+            };
+            Ok(format_binary_values(arr.iter()))
+        }
+        DataType::Float16 => {
+            let Some(arr) = values.as_primitive_opt::<Float16Type>() else {
+                return internal_err!("expected Float16 partition column");
+            };
+            Ok(StringArray::from_iter_values(arr.iter().map(
+                |opt| match opt {
+                    None => Cow::Borrowed(DEFAULT_PARTITION_NAME),
+                    Some(v) => Cow::Owned(spark_f32_to_string(v.to_f32())),
+                },
+            )))
+        }
+        DataType::Float32 => {
+            let Some(arr) = values.as_primitive_opt::<Float32Type>() else {
+                return internal_err!("expected Float32 partition column");
+            };
+            Ok(StringArray::from_iter_values(arr.iter().map(
+                |opt| match opt {
+                    None => Cow::Borrowed(DEFAULT_PARTITION_NAME),
+                    Some(v) => Cow::Owned(spark_f32_to_string(v)),
+                },
+            )))
+        }
+        DataType::Float64 => {
+            let Some(arr) = values.as_primitive_opt::<Float64Type>() else {
+                return internal_err!("expected Float64 partition column");
+            };
+            Ok(StringArray::from_iter_values(arr.iter().map(
+                |opt| match opt {
+                    None => Cow::Borrowed(DEFAULT_PARTITION_NAME),
+                    Some(v) => Cow::Owned(spark_f64_to_string(v)),
+                },
+            )))
+        }
+        leaf_type => {
+            if let Some(interval_meta) = parse_valid_interval_metadata(metadata, leaf_type)? {
+                return format_qualified_interval_array(values, interval_meta);
+            }
+            let options = FormatOptions::new()
+                .with_display_error(false)
+                .with_timezone(session_timezone);
+            let formatter = ArrayFormatter::try_new(values.as_ref(), &options)?;
+            let mut builder = StringBuilder::with_capacity(len, len * 16);
+            let mut scratch = String::with_capacity(32);
+            for row in 0..len {
+                if values.is_null(row) {
+                    builder.append_value(DEFAULT_PARTITION_NAME);
+                } else {
+                    scratch.clear();
+                    formatter.value(row).write(&mut scratch)?;
+                    if scratch == "ERROR" {
+                        return exec_err!(
+                            "partition value at row {row} of type {leaf_type} is out of range"
+                        );
+                    }
+                    builder.append_value(get_partition_value_string(Some(&scratch)));
+                }
+            }
+            Ok(builder.finish())
+        }
     }
 }
 
-impl DisplayAs for HivePartitionWriteExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}", self.name())
+fn format_qualified_interval_array(
+    values: &ArrayRef,
+    metadata: SparkIntervalMetadata,
+) -> Result<StringArray> {
+    let len = values.len();
+    let mut builder = StringBuilder::with_capacity(len, len * 28);
+    let mut scratch = String::with_capacity(32);
+    match metadata {
+        SparkIntervalMetadata::YearMonth {
+            start_field,
+            end_field,
+        } => {
+            let Some(arr) = values.as_any().downcast_ref::<IntervalYearMonthArray>() else {
+                return internal_err!("expected Interval(YearMonth) partition column");
+            };
+            for row in 0..len {
+                if arr.is_null(row) {
+                    builder.append_value(DEFAULT_PARTITION_NAME);
+                } else {
+                    scratch.clear();
+                    write!(
+                        scratch,
+                        "{}",
+                        SparkYearMonthIntervalFormatter(arr.value(row), start_field, end_field)
+                    )
+                    .map_err(|e| internal_datafusion_err!("{e}"))?;
+                    builder.append_value(get_partition_value_string(Some(&scratch)));
+                }
+            }
+        }
+        SparkIntervalMetadata::DayTime {
+            start_field,
+            end_field,
+        } => {
+            let Some(arr) = values.as_any().downcast_ref::<DurationMicrosecondArray>() else {
+                return internal_err!("expected Duration(Microsecond) partition column");
+            };
+            for row in 0..len {
+                if arr.is_null(row) {
+                    builder.append_value(DEFAULT_PARTITION_NAME);
+                } else {
+                    scratch.clear();
+                    write!(
+                        scratch,
+                        "{}",
+                        SparkDayTimeIntervalFormatter(arr.value(row), start_field, end_field)
+                    )
+                    .map_err(|e| internal_datafusion_err!("{e}"))?;
+                    builder.append_value(get_partition_value_string(Some(&scratch)));
+                }
+            }
+        }
     }
-}
-
-impl ExecutionPlan for HivePartitionWriteExec {
-    fn name(&self) -> &'static str {
-        Self::static_name()
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        self.input.properties()
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
-    }
-
-    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        vec![false]
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-    ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let [input] = children.try_into().map_err(|_| {
-            datafusion_common::internal_datafusion_err!("HivePartitionWriteExec expects one child")
-        })?;
-        Ok(Arc::new(Self::new(input)))
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        context: Arc<TaskContext>,
-    ) -> Result<SendableRecordBatchStream> {
-        let mut config = context.session_config().clone();
-        config
-            .options_mut()
-            .execution
-            .listing_table_hive_default_partition_name
-            .clear();
-        let context = Arc::new(TaskContext::new(
-            context.task_id(),
-            context.session_id(),
-            config,
-            context.scalar_functions().clone(),
-            context.higher_order_functions().clone(),
-            context.aggregate_functions().clone(),
-            context.window_functions().clone(),
-            context.runtime_env(),
-        ));
-        self.input.execute(partition, context)
-    }
+    Ok(builder.finish())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use datafusion::arrow::array::{
-        Date64Array, Float32Array, Int32Array, StructArray, TimestampMicrosecondArray,
+        BinaryArray, Date64Array, Float32Array, Int32Array, RunArray, TimestampMicrosecondArray,
     };
     use datafusion::arrow::compute::cast;
-    use datafusion::arrow::datatypes::{Field, Int8Type, Schema};
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::logical_expr::ScalarUDF;
-    use datafusion::physical_expr::ScalarFunctionExpr;
-    use datafusion::physical_expr::expressions::Column;
-    use datafusion_common::config::ConfigOptions;
+    use datafusion::arrow::datatypes::{Int8Type, Int32Type, UnionFields, UnionMode};
+    use sail_common::spec::YearMonthIntervalField;
 
     use super::*;
+
+    fn partition_directory_values(data_type: &DataType, values: &ArrayRef) -> Result<StringArray> {
+        let field = Field::new("", data_type.clone(), true);
+        partition_directory_values_for_field(&field, values, None)
+    }
 
     fn names(values: ArrayRef) -> Result<Vec<String>> {
         let names = partition_directory_values(values.data_type(), &values)?;
@@ -257,7 +486,7 @@ mod tests {
 
     #[test]
     fn test_partition_directory_values() -> Result<()> {
-        let default = HIVE_DEFAULT_PARTITION_NAME;
+        let default = DEFAULT_PARTITION_NAME;
         let integers: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(-20)]));
         assert_eq!(names(Arc::clone(&integers))?, vec!["1", default, "-20"]);
         assert_eq!(
@@ -268,103 +497,180 @@ mod tests {
             names(cast(&integers, &DataType::Utf8View)?)?,
             vec!["1", default, "-20"]
         );
+        // Both empty strings and NULL map to DEFAULT_PARTITION_NAME; special ASCII chars are escaped
+        // while non-ASCII Unicode and Unix spaces are preserved verbatim.
         assert_eq!(
             names(Arc::new(StringArray::from(vec![
                 Some(""),
                 None,
-                Some(default)
+                Some(default),
+                Some("a:b=c'd"),
+                Some("h\u{e9}llo \u{65e5}\u{672c}"),
             ])))?,
-            vec!["", default, default]
+            vec![
+                default,
+                default,
+                default,
+                "a%3Ab%3Dc%27d",
+                if cfg!(windows) {
+                    "h\u{e9}llo%20\u{65e5}\u{672c}"
+                } else {
+                    "h\u{e9}llo \u{65e5}\u{672c}"
+                },
+            ]
         );
-        // A floating-point value is written as Rust displays it.
+        // Binary uses UTF-8 lossy decoding + ExternalCatalogUtils escaping, and empty binary -> default.
+        assert_eq!(
+            names(Arc::new(BinaryArray::from(vec![
+                Some(b"".as_slice()),
+                None,
+                Some(b"a:b".as_slice()),
+            ])))?,
+            vec![default, default, "a%3Ab"]
+        );
+        // Floating-point values use Spark/Java FloatingDecimal notation across plain, Dictionary, and REE.
         let floats: ArrayRef = Arc::new(Float32Array::from(vec![
             Some(1.0),
             None,
             Some(-0.0),
             Some(1.5e9),
+            Some(f32::INFINITY),
+            Some(f32::NEG_INFINITY),
             Some(f32::NAN),
         ]));
-        assert_eq!(
-            names(Arc::clone(&floats))?,
-            vec!["1", default, "-0", "1500000000", "NaN"]
-        );
-        assert_eq!(
-            names(cast(&floats, &DataType::Float64)?)?,
-            vec!["1", default, "-0", "1500000000", "NaN"]
-        );
-        // The values of a dictionary are written as their cast to a string,
-        // whether the column has the dictionary or its values.
+        let expected_floats = vec![
+            "1.0",
+            default,
+            "-0.0",
+            "1.5E9",
+            "Infinity",
+            "-Infinity",
+            "NaN",
+        ];
+        assert_eq!(names(Arc::clone(&floats))?, expected_floats);
+        assert_eq!(names(cast(&floats, &DataType::Float64)?)?, expected_floats);
+
         let dictionary =
             DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Float32));
-        let expected = vec!["1.0", default, "-0.0", "1500000000.0", "NaN"];
-        assert_eq!(names(cast(&floats, &dictionary)?)?, expected);
-        let actual = partition_directory_values(&dictionary, &floats)?;
-        assert_eq!(actual.iter().flatten().collect::<Vec<_>>(), expected);
-        assert!(
-            cast(&floats, &dictionary)?
-                .as_dictionary_opt::<Int8Type>()
-                .is_some()
+        let dict_array = cast(&floats, &dictionary)?;
+        assert!(dict_array.as_dictionary_opt::<Int8Type>().is_some());
+        assert_eq!(names(dict_array)?, expected_floats);
+        let unwrapped_dict = partition_directory_values(&dictionary, &floats)?;
+        assert_eq!(
+            unwrapped_dict.iter().flatten().collect::<Vec<_>>(),
+            expected_floats
         );
-        // The day of a date with milliseconds is written as the date.
+
+        let run_ends = Int32Array::from(vec![2, 3, 5]);
+        let run_vals: ArrayRef = Arc::new(Float32Array::from(vec![Some(1.0), None, Some(-0.0)]));
+        let ree: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(&run_ends, &run_vals)?);
+        assert_eq!(names(ree)?, vec!["1.0", "1.0", default, "-0.0", "-0.0"]);
+
         assert_eq!(
             names(Arc::new(Date64Array::from(vec![
                 Some(86_400_000),
                 None,
-                Some(86_400_001)
+                Some(86_400_001),
             ])))?,
             vec!["1970-01-02", default, "1970-01-02"]
         );
         let timestamps = TimestampMicrosecondArray::from(vec![Some(1_500_000), None]);
+        let space = if cfg!(windows) { "%20" } else { " " };
         assert_eq!(
             names(Arc::new(timestamps.clone()))?,
-            vec!["1970-01-01T00:00:01.500", default]
+            vec![
+                format!("1970-01-01{space}00%3A00%3A01.5"),
+                default.to_string()
+            ]
         );
         assert_eq!(
-            names(Arc::new(timestamps.with_timezone("+08:00")))?,
-            vec!["1970-01-01T08:00:01.500+08:00", default]
+            names(Arc::new(timestamps.clone().with_timezone("+08:00")))?,
+            vec![
+                format!("1970-01-01{space}08%3A00%3A01.5"),
+                default.to_string()
+            ]
+        );
+        let tz_field = Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        );
+        let tz_arr: ArrayRef = Arc::new(timestamps.with_timezone("UTC"));
+        let tz_override =
+            partition_directory_values_for_field(&tz_field, &tz_arr, Some("+05:30:15"))?;
+        assert_eq!(
+            tz_override.iter().flatten().collect::<Vec<_>>(),
+            vec![format!("1970-01-01{space}05%3A30%3A16.5").as_str(), default,]
+        );
+
+        // Qualified interval metadata is honored and escaped (`'` -> `%27`).
+        let mut ym_field = Field::new("iv", DataType::Interval(IntervalUnit::YearMonth), true);
+        let meta = SparkIntervalMetadata::YearMonth {
+            start_field: YearMonthIntervalField::Year,
+            end_field: YearMonthIntervalField::Year,
+        }
+        .to_json()
+        .map_err(|e| internal_datafusion_err!("{e}"))?;
+        ym_field
+            .metadata_mut()
+            .insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), meta);
+        let ym_arr: ArrayRef = Arc::new(IntervalYearMonthArray::from(vec![Some(24), None]));
+        let ym_formatted = partition_directory_values_for_field(&ym_field, &ym_arr, None)?;
+        assert_eq!(
+            ym_formatted.iter().flatten().collect::<Vec<_>>(),
+            vec![
+                format!("INTERVAL{space}%272%27{space}YEAR").as_str(),
+                default
+            ]
         );
         Ok(())
     }
 
     #[test]
-    fn test_hive_partition_value() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("p", DataType::Float64, true),
-            Field::new(
-                "s",
-                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
-                true,
-            ),
-        ]));
-        let function = Arc::new(ScalarUDF::from(HivePartitionValue::default()));
-        let value = |name: &str, index: usize| {
-            ScalarFunctionExpr::try_new(
-                Arc::clone(&function),
-                vec![Arc::new(Column::new(name, index))],
-                &schema,
-                Arc::new(ConfigOptions::default()),
-            )
-        };
-        let p: ArrayRef = Arc::new(datafusion::arrow::array::Float64Array::from(vec![
-            Some(2.0),
-            None,
-        ]));
-        let s: ArrayRef = Arc::new(StructArray::new_null(
-            vec![Field::new("a", DataType::Int32, true)].into(),
-            2,
-        ));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![p, s])?;
-        let names = value("p", 0)?.evaluate(&batch)?.into_array(2)?;
-        assert_eq!(
-            names.as_string::<i32>().iter().collect::<Vec<_>>(),
-            vec![Some("2"), Some(HIVE_DEFAULT_PARTITION_NAME)]
-        );
-        // A data type whose values have no cast to a string is rejected for the plan.
-        assert!(value("s", 1).is_err());
+    fn test_append_partition_directory_avoids_double_encoding() -> Result<()> {
+        let base = Path::from("table");
+        let p1 = append_partition_directory(base, "a=b", "x%3Ay")?;
+        let p2 = append_partition_directory(p1, "c", "h\u{e9}llo")?;
+        assert_eq!(p2.as_ref(), "table/a%3Db=x%3Ay/c=h\u{e9}llo");
+        Ok(())
+    }
 
-        // Malformed Arrow IPC types are rejected cleanly without panicking.
-        let udf = HivePartitionValue::default();
-        for invalid in [
+    #[test]
+    fn test_can_partition_on_and_invalid_arrow_layouts() {
+        for unsupported in [
+            DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+            DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true))),
+            DataType::LargeList(Arc::new(Field::new_list_field(DataType::Int32, true))),
+            DataType::ListView(Arc::new(Field::new_list_field(DataType::Int32, true))),
+            DataType::LargeListView(Arc::new(Field::new_list_field(DataType::Int32, true))),
+            DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Int32, true)), 2),
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new("value", DataType::Int32, true),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )),
+                false,
+            ),
+            DataType::Union(
+                UnionFields::from_iter([(0, Arc::new(Field::new("a", DataType::Int32, true)))]),
+                UnionMode::Sparse,
+            ),
+            DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Struct(
+                    vec![Field::new("a", DataType::Int32, true)].into(),
+                )),
+            ),
+            DataType::Timestamp(TimeUnit::Second, Some("Not/AZone".into())),
+            DataType::Decimal128(0, 0),
+            DataType::Decimal128(99, 0),
             DataType::FixedSizeBinary(-1),
             DataType::Time32(TimeUnit::Microsecond),
             DataType::Time64(TimeUnit::Second),
@@ -393,8 +699,27 @@ mod tests {
                 false,
             ),
         ] {
-            assert!(udf.return_type(&[invalid]).is_err());
+            let field = Field::new("p", unsupported.clone(), true);
+            assert!(!can_partition_on(&field), "{unsupported}");
+            assert!(check_partition_column(&field, "Parquet").is_err());
         }
-        Ok(())
+
+        for supported in [
+            DataType::FixedSizeBinary(0),
+            DataType::FixedSizeBinary(3),
+            DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::FixedSizeBinary(3)),
+            ),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", DataType::Utf8, true)),
+            ),
+        ] {
+            let field = Field::new("p", supported.clone(), true);
+            assert!(can_partition_on(&field), "{supported}");
+            assert!(check_partition_column(&field, "Parquet").is_ok());
+        }
+        assert!(check_partition_column(&Field::new("", DataType::Utf8, true), "Parquet").is_err());
     }
 }

@@ -12,6 +12,7 @@ package sail.plan;
 // keep the proto definitions in sync with the DataFusion proto crate.
 
 message ExtendedPhysicalPlanNode {
+  reserved 27, 49, 78;
   oneof NodeKind {
     RangeExecNode range = 1;
     ShowStringExecNode show_string = 2;
@@ -41,7 +42,6 @@ message ExtendedPhysicalPlanNode {
     ConsoleSinkExecNode console_sink = 24;
     SocketSourceExecNode socket_source = 25;
     RateSourceExecNode rate_source = 26;
-    TextSinkExecNode text_sink = 27;
     BinarySourceExecNode binary_source = 28;
     StreamCollectorExecNode stream_collector = 29;
     StreamLimitExecNode stream_limit = 30;
@@ -63,7 +63,6 @@ message ExtendedPhysicalPlanNode {
     SparkPartitionIdExecNode spark_partition_id = 46;
     DeletionVectorRowsWriterExecNode deletion_vector_rows_writer = 47;
     CoalesceExecNode coalesce = 48;
-    FileDeleteExecNode file_delete = 49;
     NoopSinkExecNode noop_sink = 50;
     CsvExecNode csv = 51;
     ParquetExecNode parquet = 52;
@@ -92,14 +91,9 @@ message ExtendedPhysicalPlanNode {
     RangeChannelExecNode range_channel = 75;
     RangeResampleExecNode range_resample = 76;
     RangeResampleDecisionExecNode range_resample_decision = 77;
-    HivePartitionWriteExecNode hive_partition_write = 78;
-    ParquetWriteExecNode parquet_write = 79;
+    FileWriteExecNode file_write = 79;
     FileWriteCommitExecNode file_write_commit = 80;
   }
-}
-
-message HivePartitionWriteExecNode {
-  bytes input = 1;
 }
 
 message IdentityGenerateExecNode {
@@ -817,10 +811,6 @@ message LexOrdering {
   repeated bytes values = 1;
 }
 
-message PhysicalSortExprNodeCollection {
-  repeated bytes physical_sort_expr_nodes = 1;
-}
-
 message MemoryExecNode {
   repeated bytes partitions = 1;
   bytes schema = 2;
@@ -1068,34 +1058,53 @@ message RateSourceExecNode {
   repeated uint64 projection = 4;
 }
 
-message TextSinkExecNode {
-  bytes input = 1;
-  bytes base_config = 2;
-  bytes schema = 3;
-  bytes line_sep = 4;
-  CompressionTypeVariant compression_type_variant = 5;
-  optional PhysicalSortExprNodeCollection sort_order = 6;
-}
-
-message FileDeleteExecNode {
-  string object_store_url = 1;
-  string path = 2;
-}
-
-message ParquetWriteExecNode {
+message FileWriteExecNode {
   bytes input = 1;
   string object_store_url = 2;
   string table_path = 3;
   string write_id = 4;
   repeated string partition_columns = 5;
-  bytes options = 6;
-  string file_suffix = 7;
-  LexOrdering ordering = 8;
-  bool write_sorting_columns = 9;
-  uint64 max_open_files_per_task = 10;
-  bytes schema = 11;
-  uint64 max_records_per_file = 12;
+  string file_suffix = 6;
+  LexOrdering ordering = 7;
+  uint64 max_open_files_per_task = 8;
+  bytes schema = 9;
+  uint64 max_records_per_file = 10;
+  FileWriteSink sink = 11;
+  bool explicit_ordering = 12;
 }
+
+message FileWriteSink {
+  oneof SinkKind {
+    ParquetWriteSink parquet = 1;
+    CsvWriteSink csv = 2;
+    JsonWriteSink json = 3;
+    TextWriteSink text = 4;
+    ArrowWriteSink arrow = 5;
+    AvroWriteSink avro = 6;
+  }
+}
+
+message ParquetWriteSink {
+  bytes options = 1;
+  bool write_sorting_columns = 2;
+}
+
+message CsvWriteSink {
+  bytes options = 1;
+}
+
+message JsonWriteSink {
+  CompressionTypeVariant compression = 1;
+}
+
+message TextWriteSink {
+  uint32 line_sep = 1;
+  CompressionTypeVariant compression = 2;
+}
+
+message ArrowWriteSink {}
+
+message AvroWriteSink {}
 
 message FileWriteCommitExecNode {
   bytes input = 1;

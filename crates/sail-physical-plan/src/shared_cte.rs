@@ -11,7 +11,8 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_expr::projection::{ProjectionMapping, ProjectionTargets};
+use datafusion::physical_expr::{ConstExpr, EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::coop::cooperative;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
 use datafusion::physical_plan::joins::NestedLoopJoinExec;
@@ -27,7 +28,9 @@ use datafusion_common::{NullEquality, Result, Statistics, internal_datafusion_er
 use futures::StreamExt;
 
 use crate::range_repartition::{apply_with_samples, transform_up_with_samples};
+use crate::scalar_subquery::expr_uses_scalar_subquery;
 use crate::shared_cte::tee::{Tee, TeeReader};
+use crate::sorts::sort::SortExec;
 
 pub mod blocking;
 mod tee;
@@ -44,10 +47,15 @@ pub struct SharedCte {
     name: String,
     /// The partitioning of the output, which the references report as their own.
     partitioning: Partitioning,
+    /// Equivalence properties of the planned CTE body, if known.
+    equivalence_properties: Option<EquivalenceProperties>,
     /// The plan of the CTE when the references were planned, if it is known.
     plan: Option<Arc<dyn ExecutionPlan>>,
     /// Whether the partitions of the CTE were explicitly defined by the query.
     has_query_partitions: bool,
+    /// Whether the CTE body carries an explicit query layout or explicit query sort
+    /// on its partition-preserving spine.
+    has_layout_or_sort: bool,
     state: Mutex<SharedCteState>,
 }
 
@@ -87,27 +95,40 @@ impl SharedCte {
             id,
             name,
             partitioning,
+            equivalence_properties: None,
             plan: None,
             has_query_partitions: false,
+            has_layout_or_sort: false,
             state: Mutex::new(SharedCteState::default()),
         }
     }
 
     /// Returns the shared CTE with the plan that its references stand for.
     pub fn with_plan(mut self, plan: Arc<dyn ExecutionPlan>) -> Self {
-        self.has_query_partitions |= crate::writer_input::has_query_partitions(&plan);
+        self.has_query_partitions |=
+            crate::partition_layout::has_post_rewrite_query_partitions(&plan);
+        self.has_layout_or_sort |= self.has_query_partitions
+            || crate::partition_layout::has_layout_or_sort_on_spine(&plan);
+        self.equivalence_properties = Some(sanitize_stage_safe_equivalence_properties(
+            plan.equivalence_properties().clone(),
+        ));
         self.plan = Some(plan);
         self
     }
 
     /// Sets whether the partitions of the CTE were explicitly defined by the query.
     pub fn with_query_partitions(mut self, has_query_partitions: bool) -> Self {
-        self.has_query_partitions = has_query_partitions;
+        self.has_query_partitions |= has_query_partitions;
+        self.has_layout_or_sort |= has_query_partitions;
         self
     }
 
     pub fn partitioning(&self) -> &Partitioning {
         &self.partitioning
+    }
+
+    pub fn equivalence_properties(&self) -> Option<&EquivalenceProperties> {
+        self.equivalence_properties.as_ref()
     }
 
     pub fn plan(&self) -> Option<&Arc<dyn ExecutionPlan>> {
@@ -116,6 +137,10 @@ impl SharedCte {
 
     pub fn has_query_partitions(&self) -> bool {
         self.has_query_partitions
+    }
+
+    pub fn has_layout_or_sort(&self) -> bool {
+        self.has_layout_or_sort
     }
 
     pub fn id(&self) -> usize {
@@ -158,7 +183,20 @@ impl SharedCte {
                     }
                     _ => Partitioning::RoundRobinBatch(partitions),
                 };
-                Arc::new(RepartitionExec::try_new(Arc::clone(plan), partitioning)?)
+                let repartitioned: Arc<dyn ExecutionPlan> =
+                    Arc::new(RepartitionExec::try_new(Arc::clone(plan), partitioning)?);
+                if let Some(ord) = self
+                    .equivalence_properties
+                    .as_ref()
+                    .and_then(EquivalenceProperties::output_ordering)
+                    && !repartitioned
+                        .equivalence_properties()
+                        .ordering_satisfy(ord.iter().cloned())?
+                {
+                    Arc::new(SortExec::new(ord, repartitioned).with_preserve_partitioning(true))
+                } else {
+                    repartitioned
+                }
             };
             state.producer = Some(SharedCteProducer {
                 plan,
@@ -526,6 +564,10 @@ pub struct SharedCteScanExec {
     /// The restrictions of the rows that the reference reads, which the optimizer applies
     /// only inside the plan of the CTE, when that plan is in the place of the reference.
     restrictions: Vec<SharedCteRestriction>,
+    /// Whether the partitions of the CTE were explicitly defined by the query.
+    has_query_partitions: bool,
+    /// Whether the CTE body carries an explicit query layout or explicit query sort.
+    has_layout_or_sort: bool,
     /// The statistics of the output of all partitions.
     statistics: Arc<Statistics>,
     properties: Arc<PlanProperties>,
@@ -541,6 +583,8 @@ impl SharedCteScanExec {
         statistics: &Statistics,
         projection: Option<Vec<usize>>,
     ) -> Self {
+        let has_query_partitions = cte.has_query_partitions();
+        let has_layout_or_sort = cte.has_layout_or_sort();
         let partitioning = cte.partitioning();
         // Each partition of the reference is a partition of the CTE, so the rows are
         // partitioned by the same columns if the reference reads them.
@@ -563,11 +607,17 @@ impl SharedCteScanExec {
         }
         .unwrap_or(Partitioning::UnknownPartitioning(partitions));
         let output = project_statistics(statistics, projection.as_deref(), &schema);
+        let eq_properties = match cte.equivalence_properties() {
+            Some(cte_eq) => {
+                project_cte_equivalence_properties(cte_eq, projection.as_deref(), &schema)
+            }
+            None => EquivalenceProperties::new(schema),
+        };
         // A reader of kept batches is always ready, so the scan consumes the scheduling
         // budget of its task, as the other leaves do.
         let properties = Arc::new(
             PlanProperties::new(
-                EquivalenceProperties::new(schema),
+                eq_properties,
                 partitioning,
                 EmissionType::Incremental,
                 Boundedness::Bounded,
@@ -577,6 +627,8 @@ impl SharedCteScanExec {
         Self {
             cte,
             reference: 0,
+            has_query_partitions,
+            has_layout_or_sort,
             statistics: Arc::new(output),
             projection,
             restrictions: vec![],
@@ -586,6 +638,14 @@ impl SharedCteScanExec {
 
     pub fn cte(&self) -> &Arc<SharedCte> {
         &self.cte
+    }
+
+    pub fn has_query_partitions(&self) -> bool {
+        self.has_query_partitions
+    }
+
+    pub fn has_layout_or_sort(&self) -> bool {
+        self.has_layout_or_sort
     }
 
     /// Returns the reference with the given number among the references of the shared
@@ -618,7 +678,9 @@ impl SharedCteScanExec {
         self.cte
             .plan
             .as_ref()
-            .map(|plan| project(Arc::clone(plan), self.projection()))
+            .map(|plan| {
+                project_shared_cte_input(Arc::clone(plan), self.projection(), &self.schema())
+            })
             .transpose()
     }
 
@@ -780,10 +842,9 @@ pub fn share_ctes(
             transform_up_with_samples(plan, &mut |plan| match plan
                 .downcast_ref::<SharedCteScanExec>()
             {
-                Some(scan) if scan.cte().id() == single.id() => Ok(Transformed::yes(project(
-                    Arc::clone(&body),
-                    scan.projection(),
-                )?)),
+                Some(scan) if scan.cte().id() == single.id() => Ok(Transformed::yes(
+                    project_shared_cte_input(Arc::clone(&body), scan.projection(), &scan.schema())?,
+                )),
                 _ => Ok(Transformed::no(plan)),
             })
         };
@@ -819,23 +880,147 @@ pub fn share_ctes(
     Ok(Arc::new(SharedCteExec::new(plan, ctes)))
 }
 
-/// Returns the plan of a shared CTE for a reference that reads the given columns.
-fn project(
+/// Returns the plan of a shared CTE for a reference that reads the given columns,
+/// applying column projection and/or column renaming to match `target_schema`.
+pub fn project_shared_cte_input(
     plan: Arc<dyn ExecutionPlan>,
     projection: Option<&[usize]>,
+    target_schema: &SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let Some(projection) = projection else {
-        return Ok(plan);
-    };
     let schema = plan.schema();
-    let expressions = projection
+    if let Some(projection) = projection {
+        let expressions = projection
+            .iter()
+            .enumerate()
+            .map(|(out_idx, &index)| {
+                let Some(src_field) = schema.fields().get(index) else {
+                    return internal_err!(
+                        "shared CTE projection index {index} out of range ({})",
+                        schema.fields().len()
+                    );
+                };
+                let name = src_field.name();
+                let alias = target_schema
+                    .fields()
+                    .get(out_idx)
+                    .map(|field| field.name().clone())
+                    .unwrap_or_else(|| name.clone());
+                Ok(ProjectionExpr::new(
+                    Arc::new(Column::new(name, index)),
+                    alias,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?));
+    }
+    if schema.fields().len() != target_schema.fields().len()
+        || schema
+            .fields()
+            .iter()
+            .zip(target_schema.fields())
+            .all(|(src, dst)| src.name() == dst.name())
+    {
+        return Ok(plan);
+    }
+    let expressions = schema
+        .fields()
         .iter()
-        .map(|&index| {
-            let name = schema.field(index).name();
-            ProjectionExpr::new(Arc::new(Column::new(name, index)), name.clone())
+        .zip(target_schema.fields())
+        .enumerate()
+        .map(|(idx, (src, dst))| {
+            ProjectionExpr::new(Arc::new(Column::new(src.name(), idx)), dst.name().clone())
         })
         .collect::<Vec<_>>();
     Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?))
+}
+
+/// Strips any stage-local `ScalarSubqueryExpr` from `eq` so `SharedCteScanExec` and
+/// `StageInputExec` never advertise producer-stage subquery expressions across stage
+/// boundaries.
+pub fn sanitize_stage_safe_equivalence_properties(
+    eq: EquivalenceProperties,
+) -> EquivalenceProperties {
+    let has_stage_scalar = eq
+        .oeq_class()
+        .iter()
+        .flat_map(|ord| ord.iter())
+        .any(|se| expr_uses_scalar_subquery(&se.expr))
+        || eq
+            .eq_group()
+            .iter()
+            .flat_map(|cls| cls.iter())
+            .any(expr_uses_scalar_subquery);
+    if !has_stage_scalar {
+        return eq;
+    }
+
+    let mut clean = EquivalenceProperties::new(Arc::clone(eq.schema()))
+        .with_constraints(eq.constraints().clone());
+    let safe_constants: Vec<ConstExpr> = eq
+        .constants()
+        .into_iter()
+        .filter(|c| !expr_uses_scalar_subquery(&c.expr))
+        .collect();
+    if !safe_constants.is_empty() && clean.add_constants(safe_constants).is_err() {
+        return EquivalenceProperties::new(Arc::clone(eq.schema()));
+    }
+    for cls in eq.eq_group().iter() {
+        let mut safe_members = cls.iter().filter(|expr| !expr_uses_scalar_subquery(expr));
+        if let Some(first) = safe_members.next() {
+            for other in safe_members {
+                if clean
+                    .add_equal_conditions(Arc::clone(first), Arc::clone(other))
+                    .is_err()
+                {
+                    return EquivalenceProperties::new(Arc::clone(eq.schema()));
+                }
+            }
+        }
+    }
+    for ord in eq.oeq_class().iter() {
+        let prefix: Vec<_> = ord
+            .iter()
+            .take_while(|se| !expr_uses_scalar_subquery(&se.expr))
+            .cloned()
+            .collect();
+        if !prefix.is_empty() {
+            clean.add_ordering(prefix);
+        }
+    }
+    clean
+}
+
+fn project_cte_equivalence_properties(
+    cte_eq: &EquivalenceProperties,
+    projection: Option<&[usize]>,
+    output_schema: &SchemaRef,
+) -> EquivalenceProperties {
+    let cte_schema = cte_eq.schema();
+    let pairs: Vec<(usize, usize)> = match projection {
+        Some(proj) => proj.iter().copied().enumerate().collect(),
+        None => (0..output_schema.fields().len()).map(|i| (i, i)).collect(),
+    };
+    let mut map: Vec<(Arc<dyn PhysicalExpr>, ProjectionTargets)> = Vec::new();
+    for (out_idx, src_idx) in pairs {
+        let (Some(src_field), Some(dst_field)) = (
+            cte_schema.fields().get(src_idx),
+            output_schema.fields().get(out_idx),
+        ) else {
+            return EquivalenceProperties::new(Arc::clone(output_schema));
+        };
+        if src_field.data_type() != dst_field.data_type() {
+            return EquivalenceProperties::new(Arc::clone(output_schema));
+        }
+        let src_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), src_idx));
+        let dst_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(dst_field.name(), out_idx));
+        if let Some((_, targets)) = map.iter_mut().find(|(s, _)| s.eq(&src_expr)) {
+            targets.push((dst_expr, out_idx));
+        } else {
+            map.push((src_expr, ProjectionTargets::from(vec![(dst_expr, out_idx)])));
+        }
+    }
+    let mapping: ProjectionMapping = map.into_iter().collect();
+    sanitize_stage_safe_equivalence_properties(cte_eq.project(&mapping, Arc::clone(output_schema)))
 }
 
 /// Returns the statistics of a reference that reads the given columns of a shared CTE
@@ -871,6 +1056,7 @@ mod tests {
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
     use datafusion::physical_plan::collect;
     use datafusion::physical_plan::union::UnionExec;
 
@@ -1467,6 +1653,180 @@ mod tests {
         let batches = collect(shared, Arc::new(TaskContext::default())).await?;
         let rows = batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
         assert_eq!(rows, 3 * 4096);
+        Ok(())
+    }
+
+    #[test]
+    fn test_shared_cte_scan_projects_equivalence_properties_and_query_partitions() -> Result<()> {
+        use datafusion::logical_expr::Operator;
+        use datafusion::logical_expr::physical_planning_context::{
+            ScalarSubqueryResults, SubqueryIndex,
+        };
+        use datafusion::physical_expr::expressions::BinaryExpr;
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+
+        use crate::coalesce::CoalesceExec;
+
+        let (schema, base) = plan(4)?;
+        let coalesced: Arc<dyn ExecutionPlan> = Arc::new(CoalesceExec::new(base, 2));
+        let ord = LexOrdering::new([
+            PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
+            PhysicalSortExpr::new_default(Arc::new(Column::new("b", 1))),
+        ])
+        .ok_or_else(|| internal_datafusion_err!("expected non-empty ordering"))?;
+        let sorted: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord.clone(), coalesced).with_preserve_partitioning(true));
+
+        let cte = Arc::new(
+            SharedCte::new(0, "c".to_string(), sorted.output_partitioning().clone())
+                .with_plan(Arc::clone(&sorted)),
+        );
+        assert!(cte.has_query_partitions());
+
+        let stats = Statistics::new_unknown(&schema);
+
+        // Full scan keeps `[a@0, b@1]` and `has_query_partitions`.
+        let full_scan = SharedCteScanExec::new(Arc::clone(&cte), Arc::clone(&schema), &stats, None);
+        assert!(full_scan.has_query_partitions());
+        assert_eq!(full_scan.properties().output_ordering(), Some(&ord));
+
+        // Reordered projection `[1, 0]` (`[b, a]`) remaps ordering to `[a@1, b@0]`.
+        let swapped_schema = Arc::new(Schema::new(vec![
+            Field::new("b_out", DataType::Int64, false),
+            Field::new("a_out", DataType::Int64, false),
+        ]));
+        let swapped_scan = SharedCteScanExec::new(
+            Arc::clone(&cte),
+            Arc::clone(&swapped_schema),
+            &stats,
+            Some(vec![1, 0]),
+        );
+        let expected_swapped = LexOrdering::new([
+            PhysicalSortExpr::new_default(Arc::new(Column::new("a_out", 1))),
+            PhysicalSortExpr::new_default(Arc::new(Column::new("b_out", 0))),
+        ]);
+        assert_eq!(
+            swapped_scan.properties().output_ordering(),
+            expected_swapped.as_ref()
+        );
+
+        // Dropping secondary column `b` (`projection = [0]`) truncates to `[a@0]`.
+        let prefix_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let prefix_scan = SharedCteScanExec::new(
+            Arc::clone(&cte),
+            Arc::clone(&prefix_schema),
+            &stats,
+            Some(vec![0]),
+        );
+        let expected_prefix =
+            LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))]);
+        assert_eq!(
+            prefix_scan.properties().output_ordering(),
+            expected_prefix.as_ref()
+        );
+
+        // Dropping leading column `a` (`projection = [1]`) clears output ordering.
+        let tail_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, false)]));
+        let tail_scan = SharedCteScanExec::new(
+            Arc::clone(&cte),
+            Arc::clone(&tail_schema),
+            &stats,
+            Some(vec![1]),
+        );
+        assert_eq!(tail_scan.properties().output_ordering(), None);
+
+        // Stage-local ScalarSubqueryExpr in ordering is stripped at the CTE boundary.
+        let sq: Arc<dyn PhysicalExpr> = Arc::new(ScalarSubqueryExpr::new(
+            DataType::Int64,
+            true,
+            SubqueryIndex::new(0),
+            ScalarSubqueryResults::new(1),
+        ));
+        let sq_sort_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("b", 1)),
+            Operator::Plus,
+            sq,
+        ));
+        let sq_ord = LexOrdering::new([
+            PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
+            PhysicalSortExpr::new_default(sq_sort_expr),
+        ])
+        .ok_or_else(|| internal_datafusion_err!("expected non-empty ordering"))?;
+        let (_, sq_base) = plan(2)?;
+        let sq_sorted: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(sq_ord, sq_base).with_preserve_partitioning(true));
+        let sq_cte = Arc::new(
+            SharedCte::new(1, "sq".to_string(), sq_sorted.output_partitioning().clone())
+                .with_plan(sq_sorted),
+        );
+        let sq_scan = SharedCteScanExec::new(sq_cte, Arc::clone(&schema), &stats, None);
+        let expected_safe =
+            LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))]);
+        assert_eq!(
+            sq_scan.properties().output_ordering(),
+            expected_safe.as_ref()
+        );
+
+        // Unordered leaf scan has `has_layout_or_sort() == false`, whereas a hidden-sort CTE
+        // (`Projection([b]) -> SortExec([a])`) has `output_ordering() == None` and
+        // `has_layout_or_sort() == true`.
+        let (_, plain_base) = plan(1)?;
+        let plain_cte = Arc::new(
+            SharedCte::new(
+                2,
+                "plain".to_string(),
+                plain_base.output_partitioning().clone(),
+            )
+            .with_plan(plain_base),
+        );
+        let plain_scan = SharedCteScanExec::new(plain_cte, Arc::clone(&schema), &stats, None);
+        assert!(!plain_scan.has_layout_or_sort());
+
+        let (_, hidden_base) = plan(2)?;
+        let hidden_sorted: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord.clone(), hidden_base).with_preserve_partitioning(true));
+        let hidden_proj: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![ProjectionExpr::new(
+                Arc::new(Column::new("b", 1)),
+                "b".to_string(),
+            )],
+            hidden_sorted,
+        )?);
+        let hidden_cte = Arc::new(
+            SharedCte::new(
+                3,
+                "hidden".to_string(),
+                hidden_proj.output_partitioning().clone(),
+            )
+            .with_plan(hidden_proj),
+        );
+        let hidden_scan =
+            SharedCteScanExec::new(hidden_cte, Arc::clone(&tail_schema), &stats, None);
+        assert_eq!(hidden_scan.properties().output_ordering(), None);
+        assert!(hidden_scan.has_layout_or_sort());
+
+        // `project_shared_cte_input` with `projection = None` and renamed output fields inserts a
+        // renaming `ProjectionExec` whose `EquivalenceProperties` satisfy the renamed ordering.
+        let renamed_schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int64, false),
+        ]));
+        let (_, rename_base) = plan(2)?;
+        let rename_sorted: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ord, rename_base).with_preserve_partitioning(true));
+        let renamed = project_shared_cte_input(rename_sorted, None, &renamed_schema)?;
+        assert_eq!(renamed.schema(), renamed_schema);
+        let expected_renamed = LexOrdering::new([
+            PhysicalSortExpr::new_default(Arc::new(Column::new("x", 0))),
+            PhysicalSortExpr::new_default(Arc::new(Column::new("y", 1))),
+        ])
+        .ok_or_else(|| internal_datafusion_err!("expected non-empty ordering"))?;
+        assert!(
+            renamed
+                .equivalence_properties()
+                .ordering_satisfy(expected_renamed.iter().cloned())?
+        );
+
         Ok(())
     }
 }

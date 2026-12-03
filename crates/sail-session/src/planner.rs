@@ -51,6 +51,10 @@ use sail_data_source::formats::console::ConsolePhysicalPlanner;
 use sail_data_source::formats::noop::NoopPhysicalPlanner;
 use sail_data_source::formats::python::PythonPhysicalPlanner;
 use sail_data_source::listing::planner::ListingPhysicalPlanner;
+use sail_data_source::remote_checkpoint::{
+    CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
+    checkpoint_storage_schema,
+};
 use sail_delta_lake::logical::DeltaMetadataAggregateRewriter;
 use sail_delta_lake::physical::DeltaPhysicalPlanner;
 use sail_iceberg::IcebergPhysicalPlanner;
@@ -74,34 +78,31 @@ use sail_logical_plan::streaming::limit::StreamLimitNode;
 use sail_logical_plan::streaming::source_adapter::StreamSourceAdapterNode;
 use sail_logical_plan::streaming::source_wrapper::StreamSourceWrapperNode;
 use sail_logical_plan::tail::TailNode;
-use sail_physical_optimizer::{SharedCteQueryPartitions, SharedCteRestrictions};
+use sail_physical_optimizer::SharedCteRestrictions;
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
+use sail_physical_plan::partition_layout::has_layout_or_sort_on_spine;
 use sail_physical_plan::range::RangeExec;
 use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
 use sail_physical_plan::range_sample::RangePartitionSampleExec;
-use sail_physical_plan::remote_checkpoint::{
-    CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
-    checkpoint_storage_schema,
-};
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::schema_pivot::SchemaPivotExec;
 use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};
 use sail_physical_plan::shared_cte::blocking::{ctes_read_without_holding, holds_output};
 use sail_physical_plan::shared_cte::{
-    SharedCteRestriction, ctes_read_again, shared_cte_restrictions,
+    SharedCte, SharedCteRestriction, ctes_read_again, shared_cte_restrictions,
 };
 use sail_physical_plan::show_string::ShowStringExec;
+use sail_physical_plan::sorts::rewrite_sort_exec;
 use sail_physical_plan::spark_partition_id::SparkPartitionIdExec;
 use sail_physical_plan::streaming::collector::StreamCollectorExec;
 use sail_physical_plan::streaming::filter::StreamFilterExec;
 use sail_physical_plan::streaming::limit::StreamLimitExec;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
 use sail_physical_plan::tail::TailExec;
-use sail_physical_plan::writer_input::has_query_partitions;
 use sail_plan::catalog::CatalogCommandNode;
 use sail_plan::procedure::LakeProcedureNode;
 use sail_plan::shared_cte::SharedCteBody;
@@ -131,15 +132,8 @@ impl QueryPlanner for ExtensionQueryPlanner {
         let mut shared_ctes = SharedCtePlanner::default();
         let mut bodies = vec![];
         for body in shared_cte_bodies(logical_plan)? {
-            let (plan, query_partitions) = self
-                .plan_shared_cte(body.plan(), session, &shared_ctes)
-                .await?;
-            shared_ctes.add(
-                &body,
-                body.name().to_string(),
-                Arc::clone(&plan),
-                query_partitions,
-            )?;
+            let plan = self.plan(body.plan(), session, &shared_ctes).await?;
+            shared_ctes.add(&body, body.name().to_string(), Arc::clone(&plan))?;
             bodies.push((body, plan));
         }
         let plan = self.plan(logical_plan, session, &shared_ctes).await?;
@@ -148,7 +142,8 @@ impl QueryPlanner for ExtensionQueryPlanner {
             self.restrict_shared_ctes(session, &plan, &mut bodies, &mut shared_ctes)
                 .await?;
         }
-        shared_ctes.finish(plan)
+        let plan = shared_ctes.finish(plan)?;
+        rewrite_sort_exec(plan)
     }
 }
 
@@ -202,30 +197,38 @@ fn decline_shared_ctes(
     declined
 }
 
-impl ExtensionQueryPlanner {
-    async fn plan_shared_cte(
-        &self,
-        logical_plan: &LogicalPlan,
-        session: &dyn Session,
-        shared_ctes: &SharedCtePlanner,
-    ) -> datafusion::common::Result<(Arc<dyn ExecutionPlan>, bool)> {
-        let Some(state) = session.as_any().downcast_ref::<SessionState>() else {
-            let plan = self.plan(logical_plan, session, shared_ctes).await?;
-            let query_partitions = has_query_partitions(&plan);
-            return Ok((plan, query_partitions));
-        };
-        let probe = SharedCteQueryPartitions::new();
-        let mut state = state.clone();
-        state
-            .config_mut()
-            .options_mut()
-            .extensions
-            .insert(probe.clone());
-        let plan = self.plan(logical_plan, &state, shared_ctes).await?;
-        let query_partitions = probe.get().unwrap_or_else(|| has_query_partitions(&plan));
-        Ok((plan, query_partitions))
+fn preserves_cte_contract(cte: &SharedCte, restricted: &Arc<dyn ExecutionPlan>) -> bool {
+    let same_partitioning =
+        restricted.output_partitioning().to_string() == cte.partitioning().to_string();
+    if (cte.has_query_partitions() || cte.has_layout_or_sort()) && !same_partitioning {
+        return false;
     }
+    if cte.has_layout_or_sort()
+        && !cte.has_query_partitions()
+        && !has_layout_or_sort_on_spine(restricted)
+    {
+        return false;
+    }
+    if let Some(cte_eq) = cte.equivalence_properties()
+        && !cte_eq.oeq_class().is_empty()
+    {
+        if !same_partitioning {
+            return false;
+        }
+        let rest_eq = restricted.equivalence_properties();
+        for ord in cte_eq.oeq_class().iter() {
+            if !rest_eq
+                .ordering_satisfy(ord.iter().cloned())
+                .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
 
+impl ExtensionQueryPlanner {
     /// Plans again each shared CTE whose references all read only the rows of the keys
     /// of filtered join inputs (see [`SharedCteRestriction`]), so that it computes only
     /// the rows of the keys of all its references. The plan of a CTE remains as it is
@@ -250,6 +253,9 @@ impl ExtensionQueryPlanner {
             if let Some(restricted) = self
                 .plan_restricted(body, references, session, shared_ctes)
                 .await?
+                && shared_ctes
+                    .cte(id)
+                    .is_none_or(|cte| preserves_cte_contract(cte, &restricted))
             {
                 shared_ctes.replace(id, Arc::clone(&restricted));
                 *plan = restricted;
@@ -344,11 +350,44 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
             let registry = session.extension::<RemoteCheckpointRegistry>()?;
             let (object_store_url, prefix) =
                 registry.resolve_relation(session.runtime_env().as_ref(), node.relation_id())?;
-            let storage_schema = checkpoint_storage_schema(node.logical_schema());
-            let output_partitioning =
+            let raw_storage_schema = checkpoint_storage_schema(node.logical_schema());
+            RemoteCheckpointWriteExec::validate_session_parquet_options(
+                session.config_options(),
+                &raw_storage_schema,
+            )?;
+            let (logical_schema, storage_schema) =
+                RemoteCheckpointWriteExec::normalize_checkpoint_schemas(
+                    node.logical_schema(),
+                    &raw_storage_schema,
+                );
+            let types_changed = storage_schema != raw_storage_schema;
+            let raw_partitioning =
                 checkpoint_schema_partitioning(input.output_partitioning(), &storage_schema)?;
+            let output_partitioning = match raw_partitioning {
+                Partitioning::Range(range) if types_changed => {
+                    Partitioning::UnknownPartitioning(range.partition_count())
+                }
+                Partitioning::Hash(exprs, n)
+                    if types_changed
+                        && !exprs.iter().all(|expr| {
+                            expr.downcast_ref::<Column>().is_some_and(|col| {
+                                raw_storage_schema
+                                    .fields()
+                                    .get(col.index())
+                                    .zip(storage_schema.fields().get(col.index()))
+                                    .is_some_and(|(raw, norm)| raw.data_type() == norm.data_type())
+                            })
+                        }) =>
+                {
+                    Partitioning::UnknownPartitioning(n)
+                }
+                other => other,
+            };
             let output_ordering = input
                 .output_ordering()
+                .filter(|ordering| {
+                    !types_changed || ordering.iter().all(|sort| sort.expr.is::<Column>())
+                })
                 .map(|ordering| checkpoint_schema_ordering(ordering, &storage_schema))
                 .transpose()?;
             let writer: Arc<dyn ExecutionPlan> = Arc::new(RemoteCheckpointWriteExec::try_new(
@@ -363,7 +402,7 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 node.relation_id().to_string(),
                 object_store_url,
                 prefix,
-                Arc::clone(node.logical_schema()),
+                logical_schema,
                 storage_schema,
                 output_partitioning,
                 output_ordering,
@@ -519,9 +558,12 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
         } else if let Some(node) = node.as_any().downcast_ref::<RangeNode>() {
             let schema = UserDefinedLogicalNode::schema(node).inner().clone();
             let projection = (0..schema.fields().len()).collect();
+            // Keep default `None` at 1 partition until `CoalescePartitionsExec` / `collect()`
+            // preserves partition index order rather than merging in arrival order.
+            let num_partitions = node.num_partitions().unwrap_or(1);
             Arc::new(RangeExec::try_new(
                 node.range().clone(),
-                node.num_partitions(),
+                num_partitions,
                 schema,
                 projection,
             )?)
@@ -1407,7 +1449,7 @@ mod tests {
     /// generated output name.
     fn range(name: &str, end: i64) -> datafusion_common::Result<LogicalPlan> {
         Ok(LogicalPlan::Extension(datafusion_expr::Extension {
-            node: Arc::new(RangeNode::try_new(name.to_string(), 0, end, 1, 2)?),
+            node: Arc::new(RangeNode::try_new(name.to_string(), 0, end, 1, Some(2))?),
         }))
     }
 

@@ -600,7 +600,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -1213,7 +1213,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -1839,7 +1839,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -2733,7 +2733,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -3475,7 +3475,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -4084,11 +4084,19 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
-    SAME TEXT AS ABOVE
+    ScalarSubqueryExec: subqueries=1
+      OutputRequirementExec: order_by=[(#3@0, asc)], dist_by=SinglePartition
+        ProjectionExec: expr=[#0@0 as #3, #0@0 + scalar_subquery(<pending>) as #4]
+          ProjectionExec: expr=[id@0 as #0]
+            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+      ProjectionExec: expr=[#1@0 as #2]
+        ProjectionExec: expr=[id@0 as #1]
+          RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
+
 
     physical_plan after OptimizeScanPartitions:
     SAME TEXT AS ABOVE
@@ -4102,18 +4110,16 @@ data:
     physical_plan after ProjectionPushdown:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#3@0, asc)], dist_by=SinglePartition
-        SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
-          ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+        ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
+          RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
       ProjectionExec: expr=[id@0 as #2]
         RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
 
 
     physical_plan after OutputRequirements:
     ScalarSubqueryExec: subqueries=1
-      SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
-        ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-          RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+      ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
+        RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
       ProjectionExec: expr=[id@0 as #2]
         RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
 
@@ -4141,10 +4147,9 @@ data:
 
     physical_plan after EnsureCooperative:
     ScalarSubqueryExec: subqueries=1
-      SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
-        ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-          CooperativeExec
-            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+      ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
+        CooperativeExec
+          RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
       ProjectionExec: expr=[id@0 as #2]
         CooperativeExec
           RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
@@ -4177,10 +4182,9 @@ data:
     physical_plan:
     ProjectionExec: expr=[#3@0 as v, #4@1 as shifted]
       ScalarSubqueryExec: subqueries=1
-        SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
-          ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-            CooperativeExec
-              RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+        ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
+          CooperativeExec
+            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
         ProjectionExec: expr=[id@0 as #2]
           CooperativeExec
             RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
@@ -4189,10 +4193,9 @@ data:
     == Physical Plan ==
     ProjectionExec: expr=[#3@0 as v, #4@1 as shifted]
       ScalarSubqueryExec: subqueries=1
-        SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
-          ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-            CooperativeExec
-              RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+        ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
+          CooperativeExec
+            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
         ProjectionExec: expr=[id@0 as #2]
           CooperativeExec
             RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
@@ -4217,10 +4220,9 @@ data:
     placement=Worker
     ProjectionExec: expr=[#3@0 as v, #4@1 as shifted]
       ScalarSubqueryExec: subqueries=1
-        SortExec: expr=[#3@0 ASC], preserve_partitioning=[false]
-          ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
-            CooperativeExec
-              RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
+        ProjectionExec: expr=[id@0 as #3, id@0 + scalar_subquery(<pending>) as #4]
+          CooperativeExec
+            RangeExec: start=1, end=3, step=1, num_partitions=1, projection=[0]
         StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_empty_scalar_subquery_result"
@@ -4605,7 +4607,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -5180,7 +5182,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -5784,7 +5786,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -6353,7 +6355,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -6876,7 +6878,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -7469,7 +7471,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -8044,7 +8046,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -8611,7 +8613,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -9159,7 +9161,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -9729,7 +9731,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -10350,7 +10352,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -10961,7 +10963,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -11524,7 +11526,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -12094,7 +12096,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -12617,7 +12619,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -13138,7 +13140,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -13689,7 +13691,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -14253,7 +14255,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:

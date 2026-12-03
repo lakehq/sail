@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow_select::dictionary::garbage_collect_any_dictionary;
+pub use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion::arrow::array::{ArrayRef, AsArray, make_array};
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::Result;

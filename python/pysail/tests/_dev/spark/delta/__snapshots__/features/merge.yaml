@@ -1561,7 +1561,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -2495,14 +2495,6 @@ data:
     placement=Driver
     DeltaCommitExec(table_path=file://<tmp>/merge_explain_codegen/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 24 ===
-    inputs=[StageInput(stage=23, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_explain_extended_does_not_include_mergecardinalitycheck_when_source_is_grouped_by_join_keys"
 data:

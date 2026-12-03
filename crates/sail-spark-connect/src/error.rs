@@ -54,6 +54,9 @@ pub enum SparkError {
     // https://github.com/apache/spark/blob/v4.2.1/common/utils/src/main/resources/error/error-conditions.json#L3876
     #[error("The handle {0} is invalid. {1}")]
     InvalidHandle(String, InvalidHandle),
+    // https://github.com/apache/spark/blob/v4.2.1/common/utils/src/main/resources/error/error-conditions.json#L6397-L6402
+    #[error("Operation has been canceled.")]
+    OperationCanceled,
 }
 
 // https://github.com/apache/spark/blob/v4.2.1/common/utils/src/main/resources/error/error-conditions.json#L3879-L3913
@@ -345,6 +348,14 @@ impl SparkErrorClass {
         }
     }
 
+    fn operation_canceled() -> Self {
+        SparkErrorClass {
+            name: "OPERATION_CANCELED",
+            message_parameters: HashMap::new(),
+            sql_state: "HY008",
+        }
+    }
+
     fn message(&self, detail: &impl std::fmt::Display) -> String {
         format!("[{}] {detail} SQLSTATE: {}", self.name, self.sql_state)
     }
@@ -488,6 +499,11 @@ impl From<CommonErrorCause> for SparkThrowable {
                 }
             }
             CommonErrorCause::DeltaTable(x) => SparkThrowable::QueryExecutionException(x),
+            CommonErrorCause::StreamAborted(Some(cause))
+            | CommonErrorCause::NonRetryable(cause) => Self::from(*cause),
+            CommonErrorCause::StreamAborted(None) => {
+                SparkThrowable::SparkRuntimeException("task stream aborted".to_string())
+            }
         }
     }
 }
@@ -542,6 +558,10 @@ impl From<SparkError> for Status {
             SparkError::ParseError(s) => SparkThrowable::ParseException(s).into(),
             ref e @ SparkError::InvalidHandle(ref handle, ref sub_class) => {
                 let error_class = SparkErrorClass::invalid_handle(handle, sub_class);
+                SparkThrowable::SparkSQLException(error_class.message(e), error_class).into()
+            }
+            ref e @ SparkError::OperationCanceled => {
+                let error_class = SparkErrorClass::operation_canceled();
                 SparkThrowable::SparkSQLException(error_class.message(e), error_class).into()
             }
             e @ SparkError::SendError(_) => {
@@ -617,5 +637,27 @@ mod tests {
 
         assert!(matches!(&throwable, SparkThrowable::DateTimeException(_)));
         assert_eq!(throwable.class_name(), "java.time.DateTimeException");
+    }
+
+    #[test]
+    fn operation_canceled_maps_to_spark_sql_exception_with_hy008() -> Result<(), String> {
+        let status = Status::from(SparkError::OperationCanceled);
+        assert_eq!(
+            status.message(),
+            "[OPERATION_CANCELED] Operation has been canceled. SQLSTATE: HY008"
+        );
+        let info = status
+            .get_details_error_info()
+            .ok_or("missing error info")?;
+        assert_eq!(info.reason, "org.apache.spark.SparkSQLException");
+        assert_eq!(
+            info.metadata.get("errorClass").map(String::as_str),
+            Some("OPERATION_CANCELED")
+        );
+        assert_eq!(
+            info.metadata.get("sqlState").map(String::as_str),
+            Some("HY008")
+        );
+        Ok(())
     }
 }

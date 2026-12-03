@@ -11,11 +11,10 @@ use datafusion_common::parquet_config::{DFParquetCompression, DFParquetWriterVer
 use datafusion_common::{DataFusionError, Result};
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use sail_common_datafusion::datasource::OptionLayer;
-use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::config::SessionConfigService;
-use sail_common_datafusion::session::parquet::ParquetWriteConfig;
 
 use crate::error::{DataSourceError, DataSourceResult};
+use crate::listing::writer::CommonWriteSettings;
 use crate::options::r#gen::{
     ParquetReadOptions, ParquetReadPartialOptions, ParquetWriteOptions, ParquetWritePartialOptions,
 };
@@ -276,21 +275,13 @@ impl ResolveOptions for ParquetWriteOptions {
                 .parquet
                 .build_partial_options()?,
         );
-        let config = ctx.extension::<ParquetWriteConfig>()?;
+        let common = CommonWriteSettings::from_session(ctx)?;
         partial.merge(ParquetWritePartialOptions {
-            max_open_files_per_task: Some(config.max_open_files_per_task()),
-            max_records_per_file: Some(config.max_records_per_file()),
-            write_success_file: Some(config.write_success_file()),
+            max_open_files_per_task: Some(common.max_open_files_per_task),
+            max_records_per_file: Some(common.max_records_per_file),
+            write_success_file: Some(common.write_success_file),
             ..Default::default()
         });
-        // Read only explicitly set session overrides so Spark's default `0` does not
-        // clobber `parquet.max_records_per_file` from the application configuration.
-        let key = "spark.sql.files.maxRecordsPerFile";
-        if let Some(service) = ctx.config().get_extension::<SessionConfigService>()
-            && let Some(value) = service.get_options_with_prefix(key)?.get(key)
-        {
-            partial.max_records_per_file = Some(crate::options::parsers::parse_i64(key, value)?);
-        }
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }

@@ -6,6 +6,7 @@ use sail_common_datafusion::datasource::OptionLayer;
 
 use crate::error::{DataSourceError, DataSourceResult};
 use crate::formats::text::TableTextOptions;
+use crate::listing::writer::CommonWriteSettings;
 use crate::options::r#gen::{
     TextReadOptions, TextReadPartialOptions, TextWriteOptions, TextWritePartialOptions,
 };
@@ -40,6 +41,9 @@ impl TextWriteOptions {
         let TextWriteOptions {
             line_sep,
             compression,
+            max_open_files_per_task: _,
+            write_success_file: _,
+            max_records_per_file: _,
         } = self;
         char_to_u8(line_sep, "line_sep").map_err(|e| DataSourceError::InvalidOption {
             key: "line_sep".to_string(),
@@ -77,8 +81,15 @@ impl ResolveOptions for TextReadOptions {
 }
 
 impl ResolveOptions for TextWriteOptions {
-    fn resolve(_ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
+    fn resolve(ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         let mut partial = TextWritePartialOptions::initialize();
+        let common = CommonWriteSettings::from_session(ctx)?;
+        partial.merge(TextWritePartialOptions {
+            max_open_files_per_task: Some(common.max_open_files_per_task),
+            write_success_file: Some(common.write_success_file),
+            max_records_per_file: Some(common.max_records_per_file),
+            ..Default::default()
+        });
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }

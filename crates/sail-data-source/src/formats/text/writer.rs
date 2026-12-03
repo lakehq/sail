@@ -1,38 +1,212 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::fmt;
-use std::fmt::Debug;
-use std::io::Write;
-use std::sync::Arc;
-
-use bytes::Bytes;
-use datafusion::arrow::array::{Array, RecordBatch, StringArray};
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::error::ArrowError;
-use datafusion::common::runtime::SpawnedTask;
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
+use datafusion::arrow::array::{Array, AsArray, RecordBatch};
+use datafusion::arrow::datatypes::{
+    DataType, Int8Type, Int16Type, Int32Type, Int64Type, SchemaRef, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
+};
+use datafusion::physical_plan::metrics::Time;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_datasource::display::FileGroupDisplay;
-use datafusion_datasource::file_sink_config::{FileSink, FileSinkConfig};
-use datafusion_datasource::sink::DataSink;
-use datafusion_datasource::write::BatchSerializer;
-use datafusion_datasource::write::demux::DemuxedStreamReceiver;
-use datafusion_datasource::write::orchestration::spawn_writer_tasks_and_join;
-use object_store::ObjectStore;
+use datafusion_common::{Result, internal_err, plan_err};
+use datafusion_datasource::file_compression_type::FileCompressionType;
+use object_store::path::Path;
 
-use crate::formats::text::TableTextOptions;
-use crate::utils::char_to_u8;
+use crate::listing::partition_write::has_valid_array_layout;
+use crate::listing::staging::{StagedFile, StagedUpload};
+use crate::listing::writer::partition::check_partition_column;
+use crate::listing::writer::stream::{ByteStreamSink, INITIAL_SCRATCH_BYTES, clear_scratch};
+use crate::listing::writer::task::{FileWriteMetrics, TaskFactoryBuilder};
+use crate::listing::writer::{FormatFileFactory, FormatFileWriter};
 
-#[derive(Clone, Debug)]
-pub struct TextWriterOptions {
-    pub line_sep: u8,
-    pub compression: CompressionTypeVariant,
+pub(crate) fn check_text_columns(schema: &SchemaRef, partition_columns: &[String]) -> Result<()> {
+    let mut file_fields = Vec::new();
+    for field in schema.fields() {
+        if partition_columns.contains(field.name()) {
+            check_partition_column(field, "Text")?;
+        } else {
+            file_fields.push(field);
+        }
+    }
+    if file_fields.len() != 1 {
+        return plan_err!(
+            "Text data source supports only a single column, and you have {} columns.",
+            file_fields.len()
+        );
+    }
+    let data_type = file_fields[0].data_type();
+    if !has_valid_array_layout(data_type) || !is_supported_text_type(data_type) {
+        return plan_err!("Text data source does not support {data_type} data type.");
+    }
+    Ok(())
 }
 
-impl TextWriterOptions {
-    pub fn new(line_sep: u8, compression: CompressionTypeVariant) -> Self {
+fn is_supported_text_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Null
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => true,
+        DataType::FixedSizeBinary(len) => *len >= 0,
+        DataType::Dictionary(key, value) => {
+            key.is_dictionary_key_type() && is_supported_text_type(value)
+        }
+        DataType::RunEndEncoded(run_ends, value) => {
+            !run_ends.is_nullable()
+                && run_ends.data_type().is_run_ends_type()
+                && is_supported_text_type(value.data_type())
+        }
+        _ => false,
+    }
+}
+
+fn text_row_bytes(column: &dyn Array, row: usize) -> Result<Option<&[u8]>> {
+    if column.is_null(row) {
+        return Ok(None);
+    }
+    match column.data_type() {
+        DataType::Null => Ok(None),
+        DataType::Utf8 => Ok(Some(column.as_string::<i32>().value(row).as_bytes())),
+        DataType::LargeUtf8 => Ok(Some(column.as_string::<i64>().value(row).as_bytes())),
+        DataType::Utf8View => Ok(Some(column.as_string_view().value(row).as_bytes())),
+        DataType::Binary => Ok(Some(column.as_binary::<i32>().value(row))),
+        DataType::LargeBinary => Ok(Some(column.as_binary::<i64>().value(row))),
+        DataType::BinaryView => Ok(Some(column.as_binary_view().value(row))),
+        DataType::FixedSizeBinary(_) => Ok(Some(column.as_fixed_size_binary().value(row))),
+        DataType::Dictionary(key_type, _) => {
+            macro_rules! dict_lookup {
+                ($ty:ty) => {{
+                    let dict = column.as_dictionary::<$ty>();
+                    (dict.key(row), dict.values())
+                }};
+            }
+            let (key, values) = match key_type.as_ref() {
+                DataType::Int8 => dict_lookup!(Int8Type),
+                DataType::Int16 => dict_lookup!(Int16Type),
+                DataType::Int32 => dict_lookup!(Int32Type),
+                DataType::Int64 => dict_lookup!(Int64Type),
+                DataType::UInt8 => dict_lookup!(UInt8Type),
+                DataType::UInt16 => dict_lookup!(UInt16Type),
+                DataType::UInt32 => dict_lookup!(UInt32Type),
+                DataType::UInt64 => dict_lookup!(UInt64Type),
+                other => return internal_err!("unsupported dictionary key type {other}"),
+            };
+            match key {
+                Some(index) => text_row_bytes(values.as_ref(), index),
+                None => Ok(None),
+            }
+        }
+        DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
+            DataType::Int16 => {
+                let run = column.as_run::<Int16Type>();
+                text_row_bytes(run.values().as_ref(), run.get_physical_index(row))
+            }
+            DataType::Int32 => {
+                let run = column.as_run::<Int32Type>();
+                text_row_bytes(run.values().as_ref(), run.get_physical_index(row))
+            }
+            DataType::Int64 => {
+                let run = column.as_run::<Int64Type>();
+                text_row_bytes(run.values().as_ref(), run.get_physical_index(row))
+            }
+            other => internal_err!("unsupported run-ends type {other}"),
+        },
+        other => internal_err!("Text data source does not support {other} data type."),
+    }
+}
+
+pub(crate) struct TextFileWriter {
+    sink: ByteStreamSink,
+    line_sep: u8,
+    scratch: Vec<u8>,
+    rows: u64,
+    elapsed_compute: Time,
+}
+
+impl FormatFileWriter for TextFileWriter {
+    fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    fn memory_size(&self) -> usize {
+        self.sink.memory_size() + self.scratch.capacity()
+    }
+
+    async fn write(&mut self, batch: &RecordBatch) -> Result<bool> {
+        if batch.num_columns() != 1 {
+            return internal_err!(
+                "Text data source supports only a single column, and you have {} columns.",
+                batch.num_columns()
+            );
+        }
+        {
+            let _timer = self.elapsed_compute.timer();
+            self.scratch.clear();
+            let column = batch.column(0).as_ref();
+            for row in 0..batch.num_rows() {
+                if let Some(bytes) = text_row_bytes(column, row)? {
+                    self.scratch.extend_from_slice(bytes);
+                }
+                self.scratch.push(self.line_sep);
+            }
+        }
+        let flushed = self.sink.write_bytes(&self.scratch).await?;
+        clear_scratch(&mut self.scratch);
+        self.rows += batch.num_rows() as u64;
+        Ok(flushed)
+    }
+
+    async fn reaches_size(&mut self, limit: u64) -> Result<bool> {
+        Ok(self.sink.reaches_size(limit))
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        self.sink.flush().await
+    }
+
+    async fn close(self) -> Result<StagedFile> {
+        self.sink.close(self.rows).await
+    }
+}
+
+pub(crate) struct TextFileFactory {
+    line_sep: u8,
+    compression: FileCompressionType,
+    elapsed_compute: Time,
+}
+
+impl FormatFileFactory for TextFileFactory {
+    type Writer = TextFileWriter;
+
+    fn create_writer(&self, upload: StagedUpload, location: Path) -> Result<Self::Writer> {
+        let sink = ByteStreamSink::try_new(upload, location, self.compression, None)?;
+        Ok(TextFileWriter {
+            sink,
+            line_sep: self.line_sep,
+            scratch: Vec::with_capacity(INITIAL_SCRATCH_BYTES),
+            rows: 0,
+            elapsed_compute: self.elapsed_compute.clone(),
+        })
+    }
+
+    fn elapsed_compute(&self) -> &Time {
+        &self.elapsed_compute
+    }
+
+    fn empty_file_schema_error(&self, _partitioned: bool) -> Option<&'static str> {
+        Some("Text data source supports only a single column, and you have 0 columns.")
+    }
+}
+
+pub(crate) struct TextTaskBuilder {
+    line_sep: u8,
+    compression: CompressionTypeVariant,
+}
+
+impl TextTaskBuilder {
+    pub(crate) fn new(line_sep: u8, compression: CompressionTypeVariant) -> Self {
         Self {
             line_sep,
             compression,
@@ -40,178 +214,25 @@ impl TextWriterOptions {
     }
 }
 
-impl TryFrom<&TableTextOptions> for TextWriterOptions {
-    type Error = DataFusionError;
+impl TaskFactoryBuilder for TextTaskBuilder {
+    type Factory = TextFileFactory;
 
-    fn try_from(value: &TableTextOptions) -> Result<Self> {
-        let line_sep = if let Some(line_sep) = value.line_sep {
-            char_to_u8(line_sep, "line_sep")?
-        } else {
-            b'\n'
-        };
-        Ok(Self {
-            line_sep,
-            compression: value.compression,
+    fn format_name(&self) -> &'static str {
+        "Text"
+    }
+
+    fn build(
+        self,
+        _input_schema: &SchemaRef,
+        file_schema: SchemaRef,
+        _skip_partition_columns: bool,
+        metrics: &FileWriteMetrics,
+    ) -> Result<Self::Factory> {
+        check_text_columns(&file_schema, &[])?;
+        Ok(TextFileFactory {
+            line_sep: self.line_sep,
+            compression: FileCompressionType::from(self.compression),
+            elapsed_compute: metrics.elapsed_compute.clone(),
         })
-    }
-}
-
-struct TextWriter<W: Write> {
-    writer: W,
-    line_sep: u8,
-}
-
-impl<W: Write> TextWriter<W> {
-    fn new(writer: W, line_sep: u8) -> Self {
-        Self { writer, line_sep }
-    }
-
-    fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        if batch.num_columns() != 1 {
-            return Err(DataFusionError::Internal(format!(
-                "Text data source supports only a single column, and you have {} columns.",
-                batch.num_columns()
-            )));
-        }
-
-        let column = batch.column(0);
-        let string_array = column
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| {
-                ArrowError::CastError("Failed to cast column to StringArray".to_string())
-            })?;
-
-        // BufWriter uses a buffer size of 8KB, so double this and flush once we have more than 8KB
-        let mut buffer = Vec::with_capacity(16 * 1024);
-        for row_idx in 0..batch.num_rows() {
-            if !string_array.is_null(row_idx) {
-                buffer.extend_from_slice(string_array.value(row_idx).as_bytes());
-            }
-            if buffer.len() > 8 * 1024 {
-                self.writer.write_all(&buffer)?;
-                buffer.clear();
-            }
-            buffer.write_all(&[self.line_sep])?;
-        }
-
-        if !buffer.is_empty() {
-            self.writer.write_all(&buffer)?;
-        }
-
-        Ok(())
-    }
-
-    #[expect(unused)]
-    fn into_inner(self) -> W {
-        self.writer
-    }
-}
-
-pub struct TextSerializer {
-    line_sep: u8,
-}
-
-impl TextSerializer {
-    pub fn new(line_sep: u8) -> Self {
-        Self { line_sep }
-    }
-}
-
-impl BatchSerializer for TextSerializer {
-    fn serialize(&self, batch: RecordBatch, _initial: bool) -> Result<Bytes> {
-        // Text files should have exactly one column named "value"
-        if batch.num_columns() != 1 {
-            return Err(DataFusionError::Internal(format!(
-                "Text data source supports only a single column, and you have {} columns.",
-                batch.num_columns()
-            )));
-        }
-        let mut buffer = Vec::with_capacity(4096);
-        let mut writer = TextWriter::new(&mut buffer, self.line_sep);
-        writer.write(&batch)?;
-        Ok(Bytes::from(buffer))
-    }
-}
-
-pub struct TextSink {
-    config: FileSinkConfig,
-    writer_options: TextWriterOptions,
-}
-
-impl Debug for TextSink {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TextSink").finish()
-    }
-}
-
-impl DisplayAs for TextSink {
-    fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match t {
-            DisplayFormatType::Default | DisplayFormatType::Verbose => {
-                write!(f, "TextSink(file_groups=",)?;
-                FileGroupDisplay(&self.config.file_group).fmt_as(t, f)?;
-                write!(f, ")")
-            }
-            DisplayFormatType::TreeRender => {
-                writeln!(f, "format: txt")?;
-                write!(f, "file={}", self.config.original_url)
-            }
-        }
-    }
-}
-
-impl TextSink {
-    pub fn new(config: FileSinkConfig, writer_options: TextWriterOptions) -> Self {
-        Self {
-            config,
-            writer_options,
-        }
-    }
-
-    pub fn writer_options(&self) -> &TextWriterOptions {
-        &self.writer_options
-    }
-}
-
-#[async_trait::async_trait]
-impl FileSink for TextSink {
-    fn config(&self) -> &FileSinkConfig {
-        &self.config
-    }
-
-    async fn spawn_writer_tasks_and_join(
-        &self,
-        context: &Arc<TaskContext>,
-        demux_task: SpawnedTask<Result<()>>,
-        file_stream_rx: DemuxedStreamReceiver,
-        object_store: Arc<dyn ObjectStore>,
-    ) -> Result<u64> {
-        let serializer = Arc::new(TextSerializer::new(self.writer_options.line_sep)) as _;
-        spawn_writer_tasks_and_join(
-            context,
-            serializer,
-            self.writer_options.compression.into(),
-            None,
-            object_store,
-            demux_task,
-            file_stream_rx,
-        )
-        .await
-    }
-}
-
-#[async_trait::async_trait]
-impl DataSink for TextSink {
-    fn schema(&self) -> &SchemaRef {
-        self.config.output_schema()
-    }
-
-    async fn write_all(
-        &self,
-        data: SendableRecordBatchStream,
-        context: &Arc<TaskContext>,
-    ) -> Result<u64> {
-        FileSink::write_all(self, data, context).await
     }
 }

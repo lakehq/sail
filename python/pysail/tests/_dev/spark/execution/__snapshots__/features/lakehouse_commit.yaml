@@ -340,7 +340,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -450,14 +450,6 @@ data:
     placement=Driver
     DeltaCommitExec(table_path=file://<tmp>/distributed_delta_commit/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 2 ===
-    inputs=[StageInput(stage=1, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_iceberg_commit_runs_on_the_driver_after_parallel_file_writing"
 data:
@@ -799,7 +791,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -915,14 +907,6 @@ data:
     placement=Driver
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 2 ===
-    inputs=[StageInput(stage=1, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_iceberg_cow_rewrites_run_on_workers_and_commit_on_the_driver[DELETE FROM distributed_iceberg_commit WHERE id < 10-390-0]"
 data:
@@ -1293,7 +1277,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -1471,14 +1455,6 @@ data:
     placement=Driver
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 4 ===
-    inputs=[StageInput(stage=3, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_iceberg_cow_rewrites_run_on_workers_and_commit_on_the_driver[MERGE INTO distributed_iceberg_commit t USING (SELECT id FROM range(10)) s ON t.id = s.id AND t.id < 10 WHEN MATCHED THEN UPDATE SET id = t.id + 1000-400-10]"
 data:
@@ -2034,7 +2010,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -2277,14 +2253,6 @@ data:
     placement=Driver
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 5 ===
-    inputs=[StageInput(stage=4, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_iceberg_cow_rewrites_run_on_workers_and_commit_on_the_driver[UPDATE distributed_iceberg_commit SET id = id + 1000 WHERE id < 10-400-10]"
 data:
@@ -2669,7 +2637,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -2853,14 +2821,6 @@ data:
     placement=Driver
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 4 ===
-    inputs=[StageInput(stage=3, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_iceberg_metadata_delete_commits_without_scanning_data_files"
 data:
@@ -3203,7 +3163,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -3293,11 +3253,3 @@ data:
     placement=Driver
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       DataSourceExec: partitions=1, partition_sizes=[1]
-
-    === stage 1 ===
-    inputs=[StageInput(stage=0, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)

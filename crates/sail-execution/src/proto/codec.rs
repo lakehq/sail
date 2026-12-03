@@ -21,10 +21,8 @@ use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, ParquetFileReaderFactory,
 };
 use datafusion::datasource::physical_plan::{
-    FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig, FileSource, JsonSource,
-    ParquetSource,
+    FileScanConfig, FileScanConfigBuilder, FileSource, JsonSource, ParquetSource,
 };
-use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::{SessionStateDefaults, TaskContext};
@@ -52,8 +50,7 @@ use datafusion::physical_expr::expressions::{Column, LambdaExpr, LambdaVariable}
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr::{
-    AcrossPartitions, ConstExpr, EquivalenceProperties, LexOrdering, LexRequirement, Partitioning,
-    PhysicalExpr, PhysicalSortExpr,
+    AcrossPartitions, ConstExpr, EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr,
 };
 use datafusion::physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
 use datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
@@ -127,7 +124,6 @@ use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
 use sail_data_source::formats::csv::CsvSource;
 use sail_data_source::formats::noop::NoopSinkExec;
-use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
     InputPartition, PythonDataSourceExec, PythonDataSourceWriteCommitExec,
     PythonDataSourceWriteExec,
@@ -135,11 +131,12 @@ use sail_data_source::formats::python::{
 use sail_data_source::formats::rate::RateSourceExec;
 use sail_data_source::formats::socket::{SocketReadOptions, SocketSourceExec};
 use sail_data_source::formats::text::source::TextSource;
-use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
 use sail_data_source::listing::commit::FileWriteCommitExec;
-use sail_data_source::listing::delete::FileDeleteExec;
-use sail_data_source::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
+use sail_data_source::listing::writer::exec::{FileWriteExec, FileWriteSink};
 use sail_data_source::options::r#gen::RateReadOptions;
+use sail_data_source::remote_checkpoint::{
+    CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
+};
 use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
     DeltaCommitContext, DeltaCommitExec, DeltaDecodePath, DeltaDiscoveryExec, DeltaLogReplayExec,
@@ -344,9 +341,6 @@ use sail_physical_plan::range_split::{
     RangeChannelExec, RangeResampleDecisionExec, RangeResampleExec, RangeSampleOptions,
     RangeSplitPointsExec,
 };
-use sail_physical_plan::remote_checkpoint::{
-    CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
-};
 use sail_physical_plan::schema_pivot::SchemaPivotExec;
 use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};
 use sail_physical_plan::show_string::ShowStringExec;
@@ -391,9 +385,8 @@ use crate::proto::decode::{
 #[cfg(test)]
 use crate::proto::decode::{try_decode_physical_expr, try_decode_physical_plan};
 use crate::proto::encode::{
-    physical_expr_to_proto_with_converter, try_encode_field_ref, try_encode_message,
-    try_encode_physical_expr_with_converter, try_encode_physical_plan_with_converter,
-    try_encode_schema,
+    try_encode_field_ref, try_encode_message, try_encode_physical_expr_with_converter,
+    try_encode_physical_plan_with_converter, try_encode_schema,
 };
 #[cfg(test)]
 use crate::proto::encode::{try_encode_physical_expr, try_encode_physical_plan};
@@ -784,7 +777,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             ),
                         )
                     } else {
-                        Arc::new(cached_reader)
+                        Arc::new(
+                            sail_common_datafusion::scan::SanitizingParquetFileReaderFactory(
+                                cached_reader,
+                            ),
+                        )
                     };
                 let mut source = with_parquet_options(ParquetSource::new(table_schema), options)
                     .with_parquet_file_reader_factory(reader_factory);
@@ -1445,97 +1442,29 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     projection,
                 )?))
             }
-            NodeKind::TextSink(r#gen::TextSinkExecNode {
-                input,
-                base_config,
-                schema,
-                line_sep,
-                compression_type_variant,
-                sort_order,
-            }) => {
-                let input =
-                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
-                let schema = try_decode_schema(&schema)?;
-                let compression_type_variant =
-                    self.try_decode_compression_type_variant(compression_type_variant)?;
-                let line_sep = if line_sep.len() == 1 {
-                    line_sep[0]
-                } else {
-                    return plan_err!(
-                        "try_decode: line separator must be a single byte, got: {line_sep:?}"
-                    );
-                };
-                let file_sink_config: datafusion_proto::protobuf::FileSinkConfig =
-                    try_decode_message(&base_config)?;
-                let file_sink_config = FileSinkConfig::try_from(&file_sink_config)?;
-                let writer_options = TextWriterOptions::new(line_sep, compression_type_variant);
-                let data_sink = TextSink::new(file_sink_config, writer_options);
-                let physical_sort_expr_nodes = if let Some(sort_order) = sort_order {
-                    let physical_sort_expr_nodes: Vec<PhysicalSortExprNode> = sort_order
-                        .physical_sort_expr_nodes
-                        .iter()
-                        .map(|x| try_decode_message(x))
-                        .collect::<Result<Vec<_>>>()?;
-                    Some(physical_sort_expr_nodes)
-                } else {
-                    None
-                };
-                let sort_order = physical_sort_expr_nodes
-                    .as_ref()
-                    .map(|physical_sort_expr_nodes| {
-                        parse_physical_sort_exprs(
-                            physical_sort_expr_nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &schema,
-                            proto_converter,
-                        )
-                        .map(|sort_exprs| {
-                            LexRequirement::new(sort_exprs.into_iter().map(Into::into))
-                        })
-                    })
-                    .transpose()?
-                    .flatten();
-                Ok(Arc::new(DataSinkExec::new(
-                    input,
-                    Arc::new(data_sink),
-                    sort_order,
-                )))
-            }
-            NodeKind::FileDelete(r#gen::FileDeleteExecNode {
-                object_store_url,
-                path,
-            }) => {
-                let object_store_url =
-                    datafusion::execution::object_store::ObjectStoreUrl::parse(object_store_url)?;
-                let path = object_store::path::Path::parse(path)
-                    .map_err(|e| plan_datafusion_err!("invalid file delete path: {e}"))?;
-                Ok(Arc::new(FileDeleteExec::new(object_store_url, path)))
-            }
-            NodeKind::ParquetWrite(r#gen::ParquetWriteExecNode {
+            NodeKind::FileWrite(r#gen::FileWriteExecNode {
                 input,
                 object_store_url,
                 table_path,
                 write_id,
                 partition_columns,
-                options,
                 file_suffix,
                 ordering,
-                write_sorting_columns,
                 max_open_files_per_task,
                 schema,
                 max_records_per_file,
+                sink,
+                explicit_ordering,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 let object_store_url =
                     datafusion::execution::object_store::ObjectStoreUrl::parse(object_store_url)?;
                 let table_path = object_store::path::Path::parse(table_path)
-                    .map_err(|e| plan_datafusion_err!("invalid Parquet write path: {e}"))?;
+                    .map_err(|e| plan_datafusion_err!("invalid file write path: {e}"))?;
                 let write_id = uuid::Uuid::try_parse(&write_id)
-                    .map_err(|e| plan_datafusion_err!("invalid Parquet write ID: {e}"))?;
-                let options =
-                    try_decode_message::<gen_datafusion_common::TableParquetOptions>(&options)?;
-                let options: TableParquetOptions = (&options).try_into()?;
+                    .map_err(|e| plan_datafusion_err!("invalid file write ID: {e}"))?;
+                let sink = self.try_decode_file_write_sink(sink)?;
                 let ordering = ordering
                     .map(|ordering| {
                         self.try_decode_lex_ordering(
@@ -1548,19 +1477,19 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .transpose()?;
                 let max_open_files_per_task =
                     std::num::NonZeroUsize::new(max_open_files_per_task as usize).ok_or_else(
-                        || plan_datafusion_err!("invalid number of open files for Parquet write"),
+                        || plan_datafusion_err!("invalid number of open files for file write"),
                     )?;
                 Ok(Arc::new(
-                    ParquetWriteExec::try_new(
+                    FileWriteExec::try_new_sink(
                         input,
                         object_store_url,
                         table_path,
                         write_id,
                         partition_columns,
-                        options,
+                        sink,
                         file_suffix,
                         ordering,
-                        write_sorting_columns,
+                        explicit_ordering,
                         max_open_files_per_task,
                     )?
                     .try_with_schema(Arc::new(try_decode_schema(&schema)?))?
@@ -1588,11 +1517,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .with_overwrite(overwrite)
                         .with_success_file(write_success_file),
                 ))
-            }
-            NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input }) => {
-                let input =
-                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
-                Ok(Arc::new(HivePartitionWriteExec::new(input)))
             }
             NodeKind::StreamCollector(r#gen::StreamCollectorExecNode { input }) => {
                 let input =
@@ -3248,69 +3172,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 schema,
                 projection,
             })
-        } else if let Some(data_sink) = node.downcast_ref::<DataSinkExec>() {
-            let input = try_encode_physical_plan_with_converter(
-                self,
-                proto_converter,
-                data_sink.input().clone(),
-            )?;
-            let sort_order = match data_sink.sort_order() {
-                Some(requirements) => {
-                    let expr = requirements
-                        .iter()
-                        .map(|requirement| {
-                            let expr: PhysicalSortExpr = requirement.to_owned().into();
-                            let sort_expr = PhysicalSortExprNode {
-                                expr: Some(Box::new(physical_expr_to_proto_with_converter(
-                                    self,
-                                    proto_converter,
-                                    &expr.expr,
-                                )?)),
-                                asc: !expr.options.descending,
-                                nulls_first: expr.options.nulls_first,
-                            };
-                            Ok(sort_expr)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    Some(datafusion_proto::protobuf::PhysicalSortExprNodeCollection {
-                        physical_sort_expr_nodes: expr,
-                    })
-                }
-                None => None,
-            };
-            let sort_order = if let Some(sort_order) = sort_order {
-                let physical_sort_expr_nodes = sort_order
-                    .physical_sort_expr_nodes
-                    .into_iter()
-                    .map(try_encode_message)
-                    .collect::<Result<_>>()?;
-                Some(r#gen::PhysicalSortExprNodeCollection {
-                    physical_sort_expr_nodes,
-                })
-            } else {
-                None
-            };
-            if let Some(sink) = data_sink.sink().downcast_ref::<TextSink>() {
-                let base_config = try_encode_message(
-                    datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())
-                        .map_err(|e| plan_datafusion_err!("failed to encode text sink: {e}"))?,
-                )?;
-                let writer_options = sink.writer_options();
-                let compression_type_variant =
-                    self.try_encode_compression_type_variant(writer_options.compression)?;
-                let line_sep = vec![writer_options.line_sep];
-                let schema = try_encode_schema(data_sink.schema().as_ref())?;
-                NodeKind::TextSink(r#gen::TextSinkExecNode {
-                    input,
-                    base_config,
-                    schema,
-                    line_sep,
-                    compression_type_variant,
-                    sort_order,
-                })
-            } else {
-                return plan_err!("unsupported data sink node: {data_sink:?}");
-            }
         } else if let Some(stream_collector) = node.downcast_ref::<StreamCollectorExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,
@@ -3964,21 +3825,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 input,
                 rewrite_data_files,
             })
-        } else if let Some(write) = node.downcast_ref::<HivePartitionWriteExec>() {
-            let input = try_encode_physical_plan_with_converter(
-                self,
-                proto_converter,
-                Arc::clone(write.input()),
-            )?;
-            NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input })
-        } else if let Some(file_delete_exec) = node.downcast_ref::<FileDeleteExec>() {
-            NodeKind::FileDelete(r#gen::FileDeleteExecNode {
-                object_store_url: file_delete_exec.object_store_url().as_str().to_string(),
-                path: file_delete_exec.path().to_string(),
-            })
-        } else if let Some(write) = node.downcast_ref::<ParquetWriteExec>() {
-            let options = gen_datafusion_common::TableParquetOptions::try_from(write.options())?;
-            NodeKind::ParquetWrite(r#gen::ParquetWriteExecNode {
+        } else if let Some(write) = node.downcast_ref::<FileWriteExec>() {
+            NodeKind::FileWrite(r#gen::FileWriteExecNode {
                 input: try_encode_physical_plan_with_converter(
                     self,
                     proto_converter,
@@ -3988,16 +3836,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 table_path: write.table_path().to_string(),
                 write_id: write.write_id().as_hyphenated().to_string(),
                 partition_columns: write.partition_columns().to_vec(),
-                options: try_encode_message(options)?,
                 file_suffix: write.file_suffix().to_string(),
                 ordering: write
                     .ordering()
                     .map(|ordering| self.try_encode_lex_ordering(ordering, proto_converter))
                     .transpose()?,
-                write_sorting_columns: write.write_sorting_columns(),
                 max_open_files_per_task: write.max_open_files_per_task().get() as u64,
                 schema: try_encode_schema(write.data_schema().as_ref())?,
                 max_records_per_file: write.max_records_per_file(),
+                sink: Some(self.try_encode_file_write_sink(write.sink())?),
+                explicit_ordering: write.explicit_ordering(),
             })
         } else if let Some(commit) = node.downcast_ref::<FileWriteCommitExec>() {
             NodeKind::FileWriteCommit(r#gen::FileWriteCommitExecNode {
@@ -4406,9 +4254,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             "spark_array_compact" => Ok(Arc::new(ScalarUDF::from(ArrayCompact::new()))),
             "spark_cast_string_to_int32" => Ok(Arc::new(ScalarUDF::from(CastStringToInt32::new()))),
-            "sail_hive_partition_value" => {
-                Ok(Arc::new(ScalarUDF::from(HivePartitionValue::default())))
-            }
             "vector_cosine_similarity" => {
                 Ok(Arc::new(ScalarUDF::from(VectorCosineSimilarity::new())))
             }
@@ -4649,7 +4494,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<ArrayPosition>()
             || node_inner.is::<ArrayCompact>()
             || node_inner.is::<CastStringToInt32>()
-            || node_inner.is::<HivePartitionValue>()
             || node_inner.is::<VectorCosineSimilarity>()
             || node_inner.is::<VectorInnerProduct>()
             || node_inner.is::<VectorL2Distance>()
@@ -6476,6 +6320,99 @@ impl RemoteExecutionCodec {
         })
     }
 
+    fn try_encode_file_write_sink(&self, sink: &FileWriteSink) -> Result<r#gen::FileWriteSink> {
+        use r#gen::file_write_sink::SinkKind;
+
+        let kind = match sink {
+            FileWriteSink::Parquet {
+                options,
+                write_sorting_columns,
+            } => {
+                let options =
+                    gen_datafusion_common::TableParquetOptions::try_from(options.as_ref())?;
+                SinkKind::Parquet(r#gen::ParquetWriteSink {
+                    options: try_encode_message(options)?,
+                    write_sorting_columns: *write_sorting_columns,
+                })
+            }
+            FileWriteSink::Csv { options } => {
+                let options = gen_datafusion_common::CsvOptions::try_from(options.as_ref())?;
+                SinkKind::Csv(r#gen::CsvWriteSink {
+                    options: try_encode_message(options)?,
+                })
+            }
+            FileWriteSink::Json { compression } => SinkKind::Json(r#gen::JsonWriteSink {
+                compression: self.try_encode_compression_type_variant(*compression)?,
+            }),
+            FileWriteSink::Text {
+                line_sep,
+                compression,
+            } => SinkKind::Text(r#gen::TextWriteSink {
+                line_sep: u32::from(*line_sep),
+                compression: self.try_encode_compression_type_variant(*compression)?,
+            }),
+            FileWriteSink::Arrow => SinkKind::Arrow(r#gen::ArrowWriteSink {}),
+            FileWriteSink::Avro => SinkKind::Avro(r#gen::AvroWriteSink {}),
+        };
+        Ok(r#gen::FileWriteSink {
+            sink_kind: Some(kind),
+        })
+    }
+
+    fn try_decode_file_write_sink(
+        &self,
+        sink: Option<r#gen::FileWriteSink>,
+    ) -> Result<FileWriteSink> {
+        use r#gen::file_write_sink::SinkKind;
+
+        let Some(r#gen::FileWriteSink {
+            sink_kind: Some(kind),
+        }) = sink
+        else {
+            return plan_err!("missing file write sink in FileWriteExecNode");
+        };
+        match kind {
+            SinkKind::Parquet(r#gen::ParquetWriteSink {
+                options,
+                write_sorting_columns,
+            }) => {
+                let options =
+                    try_decode_message::<gen_datafusion_common::TableParquetOptions>(&options)?;
+                let options: TableParquetOptions = (&options).try_into()?;
+                Ok(FileWriteSink::Parquet {
+                    options: Box::new(options),
+                    write_sorting_columns,
+                })
+            }
+            SinkKind::Csv(r#gen::CsvWriteSink { options }) => {
+                let options = try_decode_message::<gen_datafusion_common::CsvOptions>(&options)?;
+                let options: CsvOptions = (&options).try_into()?;
+                Ok(FileWriteSink::Csv {
+                    options: Box::new(options),
+                })
+            }
+            SinkKind::Json(r#gen::JsonWriteSink { compression }) => Ok(FileWriteSink::Json {
+                compression: self.try_decode_compression_type_variant(compression)?,
+            }),
+            SinkKind::Text(r#gen::TextWriteSink {
+                line_sep,
+                compression,
+            }) => {
+                let line_sep = u8::try_from(line_sep).map_err(|_| {
+                    plan_datafusion_err!(
+                        "invalid single-byte line_sep in TextWriteSink: {line_sep}"
+                    )
+                })?;
+                Ok(FileWriteSink::Text {
+                    line_sep,
+                    compression: self.try_decode_compression_type_variant(compression)?,
+                })
+            }
+            SinkKind::Arrow(r#gen::ArrowWriteSink {}) => Ok(FileWriteSink::Arrow),
+            SinkKind::Avro(r#gen::AvroWriteSink {}) => Ok(FileWriteSink::Avro),
+        }
+    }
+
     fn try_decode_partitioned_top_k_window_fn_kind(kind: i32) -> Result<WindowFnKind> {
         match r#gen::PartitionedTopKWindowFnKind::try_from(kind).map_err(|_| {
             plan_datafusion_err!("invalid PartitionedTopKExec window function kind: {kind}")
@@ -7074,7 +7011,7 @@ mod tests {
     use datafusion::functions::datetime::date_part::DatePartFunc;
     use datafusion::functions::datetime::date_trunc::DateTruncFunc;
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-    use datafusion::physical_expr::HigherOrderFunctionExpr;
+    use datafusion::physical_expr::{HigherOrderFunctionExpr, PhysicalSortExpr};
     use datafusion::physical_expr_common::physical_expr::proto_decode::PhysicalExprDecode;
     use datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprEncode;
     use datafusion_proto::protobuf::PhysicalExprNode;
@@ -10395,7 +10332,7 @@ mod tests {
         ] {
             let max_open_files_per_task = std::num::NonZeroUsize::new(max_open_files_per_task)
                 .ok_or_else(|| plan_datafusion_err!("invalid number of open files"))?;
-            let write = ParquetWriteExec::try_new(
+            let write = FileWriteExec::try_new(
                 Arc::new(EmptyExec::new(Arc::clone(&schema)).with_partitions(3)),
                 datafusion::execution::object_store::ObjectStoreUrl::parse("s3://bucket")?,
                 object_store::path::Path::from("warehouse/table"),
@@ -10411,7 +10348,7 @@ mod tests {
             let bytes = try_encode_physical_plan(&codec, Arc::new(write))?;
             let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
             let decoded = decoded
-                .downcast_ref::<ParquetWriteExec>()
+                .downcast_ref::<FileWriteExec>()
                 .ok_or_else(|| plan_datafusion_err!("decoded plan is not a Parquet write"))?;
             assert_eq!(decoded.object_store_url().as_str(), "s3://bucket/");
             assert_eq!(
@@ -10420,7 +10357,10 @@ mod tests {
             );
             assert_eq!(decoded.write_id(), &write_id);
             assert_eq!(decoded.partition_columns(), ["b".to_string()]);
-            assert_eq!(decoded.options(), &options);
+            assert!(matches!(
+                decoded.sink(),
+                FileWriteSink::Parquet { options: opts, .. } if opts.as_ref() == &options
+            ));
             assert_eq!(decoded.file_suffix(), ".snappy.parquet");
             assert_eq!(decoded.write_sorting_columns(), write_sorting_columns);
             assert_eq!(decoded.max_open_files_per_task(), max_open_files_per_task);
@@ -10431,6 +10371,83 @@ mod tests {
                 decoded.properties().output_partitioning().partition_count(),
                 3
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_all_file_write_sinks() -> Result<()> {
+        use datafusion::common::parsers::CompressionTypeVariant;
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let codec = RemoteExecutionCodec;
+        let write_id = uuid::Uuid::from_u128(99);
+        let two_col_schema = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Utf8, true),
+            Field::new("p", DataType::Int32, true),
+        ]));
+        let csv_opts = CsvOptions {
+            has_header: Some(true),
+            delimiter: b'|',
+            compression: CompressionTypeVariant::GZIP,
+            ..CsvOptions::default()
+        };
+
+        for (sink, suffix, expected_name) in [
+            (
+                FileWriteSink::Csv {
+                    options: Box::new(csv_opts.clone()),
+                },
+                ".csv.gz",
+                "CsvWriteExec",
+            ),
+            (
+                FileWriteSink::Json {
+                    compression: CompressionTypeVariant::ZSTD,
+                },
+                ".json.zst",
+                "JsonWriteExec",
+            ),
+            (
+                FileWriteSink::Text {
+                    line_sep: b'\r',
+                    compression: CompressionTypeVariant::BZIP2,
+                },
+                ".txt.bz2",
+                "TextWriteExec",
+            ),
+            (FileWriteSink::Arrow, ".arrow", "ArrowWriteExec"),
+            (FileWriteSink::Avro, ".avro", "AvroWriteExec"),
+        ] {
+            let write = FileWriteExec::try_new_sink(
+                Arc::new(EmptyExec::new(Arc::clone(&two_col_schema)).with_partitions(2)),
+                datafusion::execution::object_store::ObjectStoreUrl::parse("s3://bucket")?,
+                object_store::path::Path::from("warehouse/out"),
+                write_id,
+                vec!["p".to_string()],
+                sink,
+                suffix.to_string(),
+                None,
+                false,
+                std::num::NonZeroUsize::MIN,
+            )?
+            .with_max_records_per_file(50);
+            assert_eq!(write.name(), expected_name);
+            let bytes = try_encode_physical_plan(&codec, Arc::new(write))?;
+            let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            assert_eq!(decoded.name(), expected_name);
+            let decoded = decoded
+                .downcast_ref::<FileWriteExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a FileWriteExec"))?;
+            assert_eq!(decoded.file_suffix(), suffix);
+            assert_eq!(decoded.max_records_per_file(), 50);
+            assert_eq!(decoded.partition_columns(), ["p".to_string()]);
+            if expected_name == "CsvWriteExec" {
+                assert!(matches!(
+                    decoded.sink(),
+                    FileWriteSink::Csv { options } if options.as_ref() == &csv_opts
+                ));
+            }
         }
         Ok(())
     }
@@ -10480,7 +10497,7 @@ mod tests {
         assert_eq!(planned.field(1).metadata(), &metadata("field"));
         assert_eq!(planned.metadata(), &metadata("schema"));
 
-        let write = ParquetWriteExec::try_new(
+        let write = FileWriteExec::try_new(
             input,
             datafusion::execution::object_store::ObjectStoreUrl::parse("s3://bucket")?,
             object_store::path::Path::from("warehouse/table"),
@@ -10497,7 +10514,7 @@ mod tests {
         let bytes = try_encode_physical_plan(&codec, Arc::new(write))?;
         let plan = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let decoded = plan
-            .downcast_ref::<ParquetWriteExec>()
+            .downcast_ref::<FileWriteExec>()
             .ok_or_else(|| plan_datafusion_err!("decoded plan is not a Parquet write"))?;
         assert_eq!(decoded.data_schema(), &planned);
         // The schema is kept when the plan is rewritten.
@@ -10508,7 +10525,7 @@ mod tests {
             ),
         )?;
         let rewritten = rewritten
-            .downcast_ref::<ParquetWriteExec>()
+            .downcast_ref::<FileWriteExec>()
             .ok_or_else(|| plan_datafusion_err!("rewritten plan is not a Parquet write"))?;
         assert_eq!(rewritten.data_schema(), &planned);
         Ok(())

@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use datafusion::arrow::array::{RecordBatch, Scalar, UInt32Array, new_empty_array};
+use datafusion::arrow::array::{RecordBatch, Scalar, UInt32Array};
 use datafusion::arrow::compute::kernels::cmp::not_distinct;
 use datafusion::arrow::compute::take_record_batch;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
@@ -17,25 +17,25 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::metrics::Count;
-use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{EmptyRecordBatchStream, ExecutionPlan};
 use datafusion_common::cast::as_uint32_array;
 use datafusion_common::{
     DataFusionError, Result, exec_datafusion_err, exec_err, internal_datafusion_err, internal_err,
-    not_impl_err, plan_err,
+    plan_err,
 };
 use futures::StreamExt;
 use object_store::path::Path;
-use sail_common_datafusion::data_type::coalesce_batch_size;
+use sail_physical_plan::sorts::sort::SortExec;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
-use crate::formats::parquet::writer::resources::MIN_DYNAMIC_ROW_GROUP_BYTES;
-use crate::formats::parquet::writer::task::{
-    ClosingFile, DirectoryWriter, FileFactory, try_reserve,
+use crate::listing::partition_write::{
+    append_partition_directory, check_partition_column as check_listing_partition_column,
+    partition_directory_values_for_field,
 };
-use crate::listing::partition_write::{has_valid_array_layout, partition_directory_values};
+use crate::listing::writer::FormatFileFactory;
+use crate::listing::writer::task::{ClosingFile, DirectoryWriter, OpenFileFactory, try_reserve};
 
 /// The values of the partition columns as they are written in the directory names.
 type PartitionKey = Vec<String>;
@@ -61,18 +61,23 @@ impl KeyRows {
 
 /// Splits batches by the values of the partition columns.
 pub(super) struct PartitionRouter {
-    /// The partition columns with their data types in the schema of the input.
-    columns: Vec<(String, DataType)>,
+    /// The partition columns in the schema of the input.
+    columns: Vec<FieldRef>,
     /// The indices of the partition columns in the input schema.
     column_indices: Vec<usize>,
     /// The indices of the columns that are written to the files.
     file_indices: Vec<usize>,
     file_schema: SchemaRef,
+    session_timezone: Option<Arc<str>>,
     converter: Option<RowConverter>,
 }
 
 impl PartitionRouter {
-    pub(super) fn try_new(input_schema: &SchemaRef, partition_columns: &[String]) -> Result<Self> {
+    pub(super) fn try_new(
+        input_schema: &SchemaRef,
+        partition_columns: &[String],
+        format_name: &str,
+    ) -> Result<Self> {
         let column_indices = partition_columns
             .iter()
             .map(|name| {
@@ -84,9 +89,9 @@ impl PartitionRouter {
         let columns = column_indices
             .iter()
             .map(|index| {
-                let field = input_schema.field(*index);
-                check_partition_column(field)?;
-                Ok((field.name().clone(), field.data_type().clone()))
+                let field = Arc::clone(&input_schema.fields()[*index]);
+                check_partition_column(&field, format_name)?;
+                Ok(field)
             })
             .collect::<Result<Vec<_>>>()?;
         let file_indices = input_schema
@@ -102,8 +107,14 @@ impl PartitionRouter {
             column_indices,
             file_indices,
             file_schema,
+            session_timezone: None,
             converter: None,
         })
+    }
+
+    pub(super) fn with_session_timezone(mut self, session_timezone: Option<&str>) -> Self {
+        self.session_timezone = session_timezone.map(Arc::from);
+        self
     }
 
     /// The schema of the files, which is the input schema without the partition columns.
@@ -259,7 +270,13 @@ impl PartitionRouter {
             .columns
             .iter()
             .zip(keys.columns())
-            .map(|((_, data_type), values)| partition_directory_values(data_type, values))
+            .map(|(field, values)| {
+                partition_directory_values_for_field(
+                    field,
+                    values,
+                    self.session_timezone.as_deref(),
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok((0..keys.num_rows())
             .map(|row| names.iter().map(|x| x.value(row).to_string()).collect())
@@ -279,30 +296,20 @@ impl PartitionRouter {
     }
 
     /// Returns the directory of the files for the partition key.
-    fn directory(&self, table_path: &Path, key: &PartitionKey) -> Path {
+    fn directory(&self, table_path: &Path, key: &PartitionKey) -> Result<Path> {
         self.columns
             .iter()
             .zip(key)
-            .fold(table_path.clone(), |path, ((column, _), value)| {
-                path.join(format!("{column}={value}"))
+            .try_fold(table_path.clone(), |path, (field, value)| {
+                append_partition_directory(path, field.name(), value)
             })
     }
 }
 
 /// Checks that the values of the partition column can be written
 /// in the names of the partition directories.
-pub(super) fn check_partition_column(column: &Field) -> Result<()> {
-    let data_type = column.data_type();
-    if has_valid_array_layout(data_type)
-        && partition_directory_values(data_type, &new_empty_array(data_type)).is_ok()
-    {
-        Ok(())
-    } else {
-        not_impl_err!(
-            "Parquet write does not support the data type {data_type} of partition column {}",
-            column.name()
-        )
-    }
+pub(crate) fn check_partition_column(column: &Field, format_name: &str) -> Result<()> {
+    check_listing_partition_column(column, format_name)
 }
 
 /// Returns whether all rows of a non-empty batch are known to have the values
@@ -433,29 +440,7 @@ impl Overflow {
             .chain(ordering.into_iter().flat_map(|x| x.iter().cloned()));
         let order = LexOrdering::new(order)
             .ok_or_else(|| internal_datafusion_err!("empty ordering for partition keys"))?;
-        let configured_batch_size = context.session_config().batch_size();
-        let has_narrow_index = coalesce_batch_size(&schema, usize::MAX) != Some(usize::MAX);
-        let sort_batch_size = coalesce_batch_size(&schema, configured_batch_size).unwrap_or(1);
-        let sort_context = if has_narrow_index {
-            let mut config = context
-                .session_config()
-                .clone()
-                .with_batch_size(sort_batch_size);
-            config.options_mut().execution.sort_in_place_threshold_bytes = 0;
-            Arc::new(TaskContext::new(
-                context.task_id(),
-                context.session_id(),
-                config,
-                context.scalar_functions().clone(),
-                context.higher_order_functions().clone(),
-                context.aggregate_functions().clone(),
-                context.window_functions().clone(),
-                context.runtime_env(),
-            ))
-        } else {
-            Arc::clone(context)
-        };
-        let mut stream = SortExec::new(order, Arc::new(input)).execute(0, sort_context)?;
+        let mut stream = SortExec::new(order, Arc::new(input)).execute(0, Arc::clone(context))?;
         let (output, sorted) = channel(OVERFLOW_CHANNEL_CAPACITY);
         let sort = SpawnedTask::spawn(async move {
             while let Some(batch) = stream.next().await {
@@ -547,7 +532,7 @@ impl Overflow {
 ///
 /// When the rows of each directory are next to each other in the input,
 /// the task writes to one directory at a time and nothing is sorted.
-pub(super) struct PartitionedWriter {
+pub(super) struct PartitionedWriter<F: FormatFileFactory> {
     router: PartitionRouter,
     table_path: Path,
     max_open_files: usize,
@@ -557,7 +542,7 @@ pub(super) struct PartitionedWriter {
     ordering: Option<LexOrdering>,
     context: Arc<TaskContext>,
     rows_sorted: Count,
-    open: HashMap<PartitionKey, DirectoryWriter>,
+    open: HashMap<PartitionKey, DirectoryWriter<F>>,
     /// The encoded partition values of the open directory when `clustered` is set.
     clustered_key: Option<OwnedRow>,
     /// The number of files that the task has written for an input in which the rows
@@ -573,7 +558,7 @@ pub(super) struct PartitionedWriter {
     overflow: Option<Overflow>,
 }
 
-impl PartitionedWriter {
+impl<F: FormatFileFactory> PartitionedWriter<F> {
     pub(super) fn new(
         router: PartitionRouter,
         table_path: Path,
@@ -601,9 +586,17 @@ impl PartitionedWriter {
         }
     }
 
-    pub(super) async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
+    pub(super) fn is_clustered(&self) -> bool {
+        self.clustered
+    }
+
+    pub(super) async fn write(
+        &mut self,
+        factory: &OpenFileFactory<F>,
+        batch: &RecordBatch,
+    ) -> Result<()> {
         let (parts, data) = {
-            let _timer = factory.elapsed_compute().timer();
+            let _timer = factory.inner.elapsed_compute().timer();
             (
                 self.router.split(batch, !self.clustered)?,
                 self.router.file_columns(batch)?,
@@ -632,28 +625,28 @@ impl PartitionedWriter {
                 continue;
             }
             let rows = part.take(&data)?;
-            self.directory(part.key).write(factory, &rows).await?;
+            self.directory(part.key)?.write(factory, &rows).await?;
         }
         Ok(())
     }
 
     /// Returns the open directory of the partition key, which is opened if it is not open.
-    fn directory(&mut self, key: PartitionKey) -> &mut DirectoryWriter {
+    fn directory(&mut self, key: PartitionKey) -> Result<&mut DirectoryWriter<F>> {
         match self.open.entry(key) {
-            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let directory = self.router.directory(&self.table_path, entry.key());
-                entry.insert(DirectoryWriter::starting_at(
+                let directory = self.router.directory(&self.table_path, entry.key())?;
+                Ok(entry.insert(DirectoryWriter::starting_at(
                     directory,
                     self.clustered_files,
-                ))
+                )))
             }
         }
     }
 
     /// Starts to complete the files of the open directories, before the given
     /// number of other directories receive rows.
-    async fn close_open(&mut self, factory: &FileFactory, others: usize) -> Result<()> {
+    async fn close_open(&mut self, factory: &OpenFileFactory<F>, others: usize) -> Result<()> {
         let open = std::mem::take(&mut self.open);
         for mut writer in open.into_values() {
             if self.clustered {
@@ -673,8 +666,8 @@ impl PartitionedWriter {
     /// other directories that receive rows.
     async fn start_close(
         &mut self,
-        writer: &mut DirectoryWriter,
-        factory: &FileFactory,
+        writer: &mut DirectoryWriter<F>,
+        factory: &OpenFileFactory<F>,
         others: usize,
     ) -> Result<()> {
         self.closing.extend(writer.start_close(factory));
@@ -731,7 +724,7 @@ impl PartitionedWriter {
     /// sorted. The reservation follows the memory of the files while these rows are written.
     pub(super) async fn close(
         &mut self,
-        factory: &FileFactory,
+        factory: &OpenFileFactory<F>,
         reservation: &MemoryReservation,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<()> {
@@ -744,11 +737,11 @@ impl PartitionedWriter {
         if matches!(pool.memory_limit(), MemoryLimit::Finite(_)) {
             self.wait_for_closing(0).await?;
             let size = self.memory_size();
-            factory.resources().record_memory(size);
+            factory.inner.record_memory(size);
             reservation.resize(size);
         }
         // The rows of a partition key are next to each other, so one directory is open at a time.
-        let mut current: Option<(u32, DirectoryWriter)> = None;
+        let mut current: Option<(u32, DirectoryWriter<F>)> = None;
         while let Some(batch) = overflow.next().await? {
             let ids = match batch.columns().last() {
                 Some(ids) => as_uint32_array(ids)?.clone(),
@@ -771,21 +764,20 @@ impl PartitionedWriter {
                             // The directory of the next rows is open as well.
                             self.start_close(&mut writer, factory, 1).await?;
                         }
-                        let directory = self.router.directory(&self.table_path, overflow.key(id)?);
+                        let directory =
+                            self.router.directory(&self.table_path, overflow.key(id)?)?;
                         &mut current.insert((id, DirectoryWriter::new(directory))).1
                     }
                 };
                 writer.write(factory, &data.slice(start, length)).await?;
                 start += length;
             }
-            let size = |writer: &Option<(u32, DirectoryWriter)>, files: &Self| {
+            let size = |writer: &Option<(u32, DirectoryWriter<F>)>, files: &Self| {
                 files.memory_size() + writer.as_ref().map_or(0, |(_, x)| x.memory_size())
             };
             let current_size = size(&current, self);
-            factory.resources().record_memory(current_size);
-            if try_reserve(reservation, pool, current_size)?
-                && !factory.resources().is_over_ceiling()
-            {
+            factory.inner.record_memory(current_size);
+            if try_reserve(reservation, pool, current_size)? && !factory.inner.is_over_ceiling() {
                 continue;
             }
             // As for the rows that are not sorted: the jobs first, then the row groups.
@@ -794,11 +786,11 @@ impl PartitionedWriter {
                 writer.wait_for_jobs().await?;
             }
             let current_size = size(&current, self);
-            factory.resources().record_memory(current_size);
+            factory.inner.record_memory(current_size);
             let flushable = current.as_ref().map_or(0, |(_, x)| x.flushable_size());
             if reservation.try_resize(current_size).is_ok()
-                && (!factory.resources().is_over_ceiling()
-                    || flushable <= MIN_DYNAMIC_ROW_GROUP_BYTES)
+                && (!factory.inner.is_over_ceiling()
+                    || flushable <= factory.inner.min_flushable_bytes())
             {
                 continue;
             }
@@ -806,7 +798,7 @@ impl PartitionedWriter {
                 writer.flush().await?;
             }
             let current_size = size(&current, self);
-            factory.resources().record_memory(current_size);
+            factory.inner.record_memory(current_size);
             reservation.resize(current_size);
         }
         if let Some((_, mut writer)) = current {

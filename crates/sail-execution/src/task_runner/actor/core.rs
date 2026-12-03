@@ -54,8 +54,7 @@ impl Actor for TaskRunnerActor {
                 status,
                 message,
                 cause,
-                commit_messages,
-            } => self.handle_report_task_status(ctx, key, status, message, cause, commit_messages),
+            } => self.handle_report_task_status(ctx, key, status, message, cause),
             TaskRunnerMessage::ProbePendingLocalStream { key, probe } => {
                 self.handle_probe_pending_local_stream(key, probe)
             }
