@@ -198,6 +198,9 @@ fn should_resolve_bucket_region(
             .get_config_value(&AmazonS3ConfigKey::Endpoint)
             .is_none_or(|endpoint| endpoint.is_empty())
         && builder
+            .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+            .is_none_or(|endpoint| endpoint.is_empty())
+        && builder
             .get_config_value(&AmazonS3ConfigKey::S3Express)
             .as_deref()
             != Some("true"))
@@ -361,14 +364,19 @@ mod tests {
         }
 
         let url = Url::parse("s3://bucket/path").unwrap();
-        let builder = parse_s3_url(
-            AmazonS3Builder::new()
-                .with_region("us-east-1")
-                .with_endpoint("http://localhost:9000"),
-            &url,
-        )
-        .unwrap();
-        assert!(!should_resolve_bucket_region(&builder, &url).unwrap());
+        for endpoint in [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint] {
+            let builder = parse_s3_url(
+                AmazonS3Builder::new()
+                    .with_region("us-east-1")
+                    .with_config(endpoint, "http://localhost:9000"),
+                &url,
+            )
+            .unwrap();
+            assert!(
+                !should_resolve_bucket_region(&builder, &url).unwrap(),
+                "endpoint: {endpoint:?}",
+            );
+        }
     }
 
     /// Discovers the region with a lookup that fails for the first `failures` attempts,
