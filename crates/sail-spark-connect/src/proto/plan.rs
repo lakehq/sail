@@ -231,10 +231,13 @@ impl TryFrom<RelType> for RelationNode {
                             .into_iter()
                             .map(|x| Ok(from_ast_expression(parse_expression(x.as_str())?)?))
                             .collect::<SparkResult<Vec<_>>>()?;
+                        // The options come from a map, so sort them for a deterministic order.
+                        let mut options = options.into_iter().collect::<Vec<_>>();
+                        options.sort();
                         spec::ReadType::DataSource(Box::new(spec::ReadDataSource {
                             format,
                             schema,
-                            options: options.into_iter().collect(),
+                            options,
                             paths,
                             predicates,
                         }))

@@ -16,6 +16,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use log::{debug, warn};
+use sail_common_datafusion::data_type::run_end_batch_size;
 use tokio::runtime::Handle;
 
 use crate::stream::reader::{TaskStreamReader, TaskStreamSource};
@@ -192,8 +193,12 @@ impl ExecutionPlan for ShuffleReadExec {
         }
         // The reader has merged the producers for this partition. Share one
         // coalescer across them instead of buffering each producer separately.
-        let coalescer =
-            LimitedBatchCoalescer::new(self.schema(), context.session_config().batch_size(), None);
+        let Some(target_batch_size) =
+            run_end_batch_size(&self.schema(), context.session_config().batch_size())
+        else {
+            return Ok(output);
+        };
+        let coalescer = LimitedBatchCoalescer::new(self.schema(), target_batch_size, None);
         let output = futures::stream::try_unfold(
             (output, coalescer, false),
             |(mut input, mut coalescer, mut done)| async move {

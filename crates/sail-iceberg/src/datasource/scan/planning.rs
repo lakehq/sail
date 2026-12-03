@@ -84,7 +84,7 @@ impl IcebergScan {
         let mut files = self
             .load_data_files_with_seq(&pruning_filters, &store_ctx, &manifests)
             .await?;
-        if let Some(predicate) = &self.copy_on_write_predicate {
+        if let Some(predicate) = &self.candidate_file_predicate {
             files = crate::datasource::copy_on_write::select_copy_on_write_files(
                 predicate,
                 &self.schema,
@@ -173,7 +173,7 @@ impl IcebergScan {
             .map(|s| (s.spec_id(), s.clone()))
             .collect();
         let candidate_filters = self
-            .copy_on_write_predicate
+            .candidate_file_predicate
             .as_ref()
             .map(|predicate| vec![predicate.clone()]);
         let manifest_files = prune_manifests_by_partition_summaries(

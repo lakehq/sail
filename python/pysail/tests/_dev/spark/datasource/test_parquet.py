@@ -157,11 +157,11 @@ def test_parquet_write_modes_with_empty_existing_path(spark, tmp_path):
 def test_parquet_read_write_compressed(spark, sample_df, sample_pandas_df, tmp_path):
     # Test reading a compressed Parquet file written by Sail
     path = str(tmp_path / "parquet_compressed_zstd")
-    sample_df.write.option("compression", "zstd(4)").parquet(path, mode="overwrite")
+    sample_df.write.parquet(path, mode="overwrite", compression="zstd(4)")
     read_df = spark.read.parquet(path)
     assert sample_df.count() == read_df.count()
     assert sorted(sample_df.collect(), key=safe_sort_key) == sorted(read_df.collect(), key=safe_sort_key)
-    assert len(list((tmp_path / "parquet_compressed_zstd").glob("*.zst.parquet"))) > 0
+    assert len(list((tmp_path / "parquet_compressed_zstd").glob("*.zstd.parquet"))) > 0
 
     # Test reading a compressed Parquet file written by Pandas.
     path = tmp_path / "parquet_compressed_gzip_pandas_1"
@@ -751,6 +751,24 @@ def test_parquet_write_with_bloom_filter(spark, tmpdir):
     )
     # Two columns produce a larger bloom filter than one column.
     assert size(path) > size(str(tmpdir / "bloom_filter_on"))
+
+
+def test_parquet_write_with_invalid_bloom_filter_fpp(spark, tmp_path):
+    df = spark.range(0, 100, 1, 2)
+    # The false positive probability is not used when bloom filters are not written.
+    path = tmp_path / "bloom_filter_off"
+    df.write.option("bloom_filter_on_write", "false").option("bloom_filter_fpp", "1.5").parquet(str(path))
+    assert spark.read.parquet(str(path)).count() == 100
+
+    # The write fails without leaving a file, staged or published,
+    # and the next write succeeds.
+    path = tmp_path / "bloom_filter_on"
+    with pytest.raises(Exception, match=r"fpp must be between 0\.0 and 1\.0 exclusive, got 1\.5"):
+        df.write.option("bloom_filter_on_write", "true").option("bloom_filter_fpp", "1.5").parquet(str(path))
+    assert not [p for p in path.rglob("*") if p.is_file()]
+    path = tmp_path / "next"
+    df.write.option("bloom_filter_on_write", "true").option("bloom_filter_fpp", "0.5").parquet(str(path))
+    assert spark.read.parquet(str(path)).count() == 100
 
 
 def test_parquet_write_with_path_option(spark, tmpdir):

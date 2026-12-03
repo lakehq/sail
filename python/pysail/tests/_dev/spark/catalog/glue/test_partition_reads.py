@@ -10,6 +10,33 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+JSON_PARTITION = {
+    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+    "SerdeInfo": {"SerializationLibrary": "org.openx.data.jsonserde.JsonSerDe"},
+}
+
+
+def add_partition(glue, name, value, descriptor):
+    glue.create_partition(
+        DatabaseName="test_db",
+        TableName=name,
+        PartitionInput={"Values": [value], "StorageDescriptor": descriptor},
+    )
+
+
+def add_parquet_partition(glue, name, tmp_path, value, row):
+    path = tmp_path / f"parquet-{value}"
+    path.mkdir()
+    pq.write_table(pa.table({key: [x] for key, x in row.items()}), path / "data.parquet")
+    add_partition(glue, name, value, {"Location": str(path)})
+
+
+def add_json_partition(glue, name, tmp_path, value, row):
+    path = tmp_path / f"json-{value}"
+    path.mkdir()
+    (path / "data.json").write_text(json.dumps(row))
+    add_partition(glue, name, value, {"Location": f"file:{path}", **JSON_PARTITION})
+
 
 def test_registered_partition_reads(spark, moto_endpoint, tmp_path):
     glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
@@ -396,3 +423,69 @@ def test_registered_partition_supplies_format(spark, moto_endpoint, tmp_path):
         assert spark.table(f"test_db.{name}").where("p > 1.0").collect() == [(42, 1.0 + 2**-23)]
     finally:
         glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_temporary_views_read_the_current_registered_partitions(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "registered_partition_views"
+    table = f"test_db.{name}"
+    root = tmp_path / "root"
+    root.mkdir()
+    spark.sql(f"CREATE TABLE {table} (id BIGINT, p INT) USING parquet PARTITIONED BY (p) LOCATION '{root.as_uri()}'")
+    try:
+        add_parquet_partition(glue, name, tmp_path, "1", {"id": 1})
+        spark.sql(f"CREATE TEMPORARY VIEW one_scan AS SELECT id, p FROM {table}")  # noqa: S608
+        assert sorted(spark.table("one_scan").collect()) == [(1, 1)]
+        # The JSON partition is read in another scan than the Parquet partitions.
+        add_json_partition(glue, name, tmp_path, "2", {"id": 2})
+        assert sorted(spark.table("one_scan").collect()) == [(1, 1), (2, 2)]
+        spark.sql(f"CREATE TEMPORARY VIEW two_scans AS SELECT id, p FROM {table}")  # noqa: S608
+        assert sorted(spark.table("two_scans").collect()) == [(1, 1), (2, 2)]
+        add_parquet_partition(glue, name, tmp_path, "3", {"id": 3})
+        for view in ["one_scan", "two_scans"]:
+            assert sorted(spark.table(view).collect()) == [(1, 1), (2, 2), (3, 3)]
+    finally:
+        spark.sql("DROP VIEW IF EXISTS one_scan")
+        spark.sql("DROP VIEW IF EXISTS two_scans")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_view_over_one_scan_rejects_dropped_column_when_table_expands_to_several_scans(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "registered_partition_view_rescan"
+    table = f"test_db.{name}"
+    root = tmp_path / "root"
+    root.mkdir()
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, b INT, p INT) USING parquet PARTITIONED BY (p) LOCATION '{root.as_uri()}'"
+    )
+    queries = {
+        "rescan_plain": f"SELECT id, p FROM {table}",  # noqa: S608
+        "rescan_filter": f"SELECT id, p FROM {table} WHERE b > 0",  # noqa: S608
+        "rescan_star": f"SELECT * FROM {table}",  # noqa: S608
+    }
+    try:
+        add_parquet_partition(glue, name, tmp_path, "1", {"id": 1, "b": 10})
+        for view, query in queries.items():
+            spark.sql(f"CREATE TEMPORARY VIEW {view} AS {query}")
+        # Expanding to two scan formats with the same schema works seamlessly.
+        add_json_partition(glue, name, tmp_path, "2", {"id": 2, "b": 20})
+        assert sorted(spark.table("rescan_plain").collect()) == [(1, 1), (2, 2)]
+        # Dropping column `b` is rejected under Spark V2Reference whole-schema validation.
+        stored = glue.get_table(DatabaseName="test_db", Name=name)["Table"]
+        table_input = {
+            key: stored[key]
+            for key in ["Name", "StorageDescriptor", "PartitionKeys", "TableType", "Parameters"]
+            if key in stored
+        }
+        columns = table_input["StorageDescriptor"]["Columns"]
+        table_input["StorageDescriptor"]["Columns"] = [column for column in columns if column["Name"] != "b"]
+        glue.update_table(DatabaseName="test_db", TableInput=table_input)
+
+        for view in queries:
+            with pytest.raises(Exception, match="INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION"):
+                spark.table(view).collect()
+    finally:
+        for view in queries:
+            spark.sql(f"DROP VIEW IF EXISTS {view}")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

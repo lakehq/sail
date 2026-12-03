@@ -190,6 +190,16 @@ pub trait LakeSource: DataSource {
         None
     }
 
+    /// Whether the read options select a version of the table instead of its current version.
+    fn selects_table_version(&self, _options: &[(String, String)]) -> bool {
+        false
+    }
+
+    /// Whether a read with the given options pins a table snapshot for the statement.
+    fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
+        !self.selects_table_version(options)
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         None
     }

@@ -124,6 +124,7 @@ impl DataSource for IcebergLakeSource {
             sort_order,
             options,
             lakehouse_table,
+            snapshot_pins: _,
         } = info;
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Iceberg format");
@@ -205,6 +206,21 @@ impl LakeSource for IcebergLakeSource {
         Some(self)
     }
 
+    /// A branch read follows the branch. A ref can name a tag, which is a version.
+    fn selects_table_version(&self, options: &[(String, String)]) -> bool {
+        IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }])
+        .is_ok_and(|resolved| iceberg_options_select_table_version(&resolved))
+    }
+
+    fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
+        IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }])
+        .is_ok_and(|resolved| !iceberg_options_select_table_version(&resolved))
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         Some(self)
     }
@@ -283,8 +299,12 @@ impl LakeSource for IcebergLakeSource {
     async fn infer_metadata(
         &self,
         ctx: &dyn Session,
-        info: SourceInfo,
+        mut info: SourceInfo,
     ) -> Result<LakeSourceMetadata> {
+        // Iceberg writes bypass read snapshot pins in `plan_iceberg_write` (using the cached
+        // catalog metadata pointer for catalog-pointer tables or the latest storage metadata for
+        // storage-discovered tables), so write metadata inference skips read pins as well.
+        info.snapshot_pins = None;
         Ok(LakeSourceMetadata {
             schema: self.infer_schema(ctx, info).await?,
             properties: vec![],
@@ -943,6 +963,10 @@ pub(crate) async fn plan_iceberg_write(
     } else {
         None
     };
+    // The loaded table may be rooted at its metadata location rather than the given path.
+    let table_url = table
+        .as_ref()
+        .map_or(table_url, |table| table.table_url().clone());
     let existing_partition_columns = table
         .as_ref()
         .map(IcebergLakeSource::partition_columns_from_metadata)
@@ -1261,18 +1285,70 @@ pub(crate) enum IcebergReadPurpose {
     MetadataRelation,
 }
 
+fn iceberg_options_select_table_version(options: &IcebergReadOptions) -> bool {
+    options.version_as_of.is_some()
+        || options.timestamp_as_of.is_some()
+        || options.snapshot_id.is_some()
+        || options.tag.is_some()
+        || options.use_ref.is_some()
+}
+
 pub(crate) async fn load_iceberg_read_table(
     ctx: &dyn Session,
-    info: SourceInfo,
+    mut info: SourceInfo,
     read_purpose: IcebergReadPurpose,
-) -> Result<(Table, IcebergReadOptions)> {
+) -> Result<(Arc<Table>, IcebergReadOptions)> {
+    // Live reads (plain reads and mutable branch reads) of a table in one statement share one
+    // metadata version, while explicit time-travel, tag, ref, and snapshot-id reads stay unpinned
+    // so they neither hijack plain reads nor miss newly created tags/snapshots. A read with an
+    // explicit metadata location pins by the exact store origin and object path that
+    // `Table::load_with_metadata_location` reads.
+    let pins = info.snapshot_pins.take();
     let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
-    let table = Table::load_with_metadata_location(
-        ctx.runtime_env().as_ref(),
-        read.table_url,
-        read.metadata_location,
-    )
-    .await?;
+    let pins = pins.filter(|_| !iceberg_options_select_table_version(&read.options));
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum IcebergPinKey {
+        TableRoot(Url),
+        MetadataFile {
+            table_url: Url,
+            store_scheme: String,
+            store_authority: String,
+            object_path: String,
+        },
+    }
+
+    let pin_key = match &pins {
+        Some(_) => Some(match &read.metadata_location {
+            Some(location) => {
+                let parsed_url = crate::utils::parse_absolute_url(location);
+                let store_url = parsed_url.as_ref().unwrap_or(&read.table_url);
+                IcebergPinKey::MetadataFile {
+                    table_url: read.table_url.clone(),
+                    store_scheme: store_url.scheme().to_string(),
+                    store_authority: store_url.authority().to_string(),
+                    object_path: metadata_location_to_object_path_string(location)?,
+                }
+            }
+            None => IcebergPinKey::TableRoot(read.table_url.clone()),
+        }),
+        None => None,
+    };
+    if let (Some(pins), Some(pin_key)) = (&pins, &pin_key)
+        && let Some(table) = pins.get::<IcebergPinKey, Table>(pin_key)?
+    {
+        return Ok((table, read.options));
+    }
+    let table = Arc::new(
+        Table::load_with_metadata_location(
+            ctx.runtime_env().as_ref(),
+            read.table_url,
+            read.metadata_location,
+        )
+        .await?,
+    );
+    if let (Some(pins), Some(pin_key)) = (&pins, pin_key) {
+        pins.insert(pin_key, Arc::clone(&table))?;
+    }
     Ok((table, read.options))
 }
 
@@ -1297,6 +1373,7 @@ async fn resolve_iceberg_read(
         sort_order: _,
         options,
         read_case_sensitive: _,
+        snapshot_pins: _,
     } = info;
 
     match read_purpose {
@@ -1412,7 +1489,7 @@ impl IcebergLakeSource {
     }
 }
 
-fn partition_columns_from_table_metadata(
+pub(crate) fn partition_columns_from_table_metadata(
     metadata: &TableMetadata,
 ) -> Result<Vec<CatalogPartitionField>> {
     let spec = match metadata.default_partition_spec() {
@@ -1983,5 +2060,25 @@ mod tests {
 
         let result = validate_iceberg_lakehouse_storage_access(Some(&context));
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn iceberg_pins_snapshot_matches_read_options() {
+        let source = IcebergLakeSource;
+        let opts = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(source.pins_snapshot(&opts(&[])));
+        assert!(source.pins_snapshot(&opts(&[("branch", "main")])));
+        assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
+        assert!(!source.pins_snapshot(&opts(&[("tag", "t1")])));
+        assert!(!source.pins_snapshot(&opts(&[("ref", "t1")])));
+        assert!(!source.pins_snapshot(&opts(&[("snapshot-id", "101")])));
+        assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
+        assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
     }
 }

@@ -3,7 +3,6 @@
 mod core;
 pub(crate) mod memory;
 mod options;
-mod process_memory;
 pub(crate) mod queue;
 
 use std::collections::{HashMap, HashSet};

@@ -210,6 +210,7 @@ mod tests {
             sort_order: vec![],
             options: vec![],
             read_case_sensitive: false,
+            snapshot_pins: None,
         };
         let partitions = vec![
             RegisteredPartition {

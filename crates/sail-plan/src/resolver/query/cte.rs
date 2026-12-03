@@ -30,7 +30,7 @@ use crate::resolver::state::PlanResolverState;
 use crate::scalar_subquery_key::is_volatile_call;
 use crate::shared_cte::{
     CteDefinition, CteReference, contains_reference, inline_deterministic_references,
-    inline_references, project_in_references, renew_cte_definitions,
+    inline_references, project_in_references, renew_cte_definitions, transform_cte_definitions_up,
 };
 
 /// Whether a named relation is a CTE definition or a parameter view.
@@ -341,13 +341,17 @@ impl PlanResolver<'_> {
     pub(in crate::resolver) fn renew_shared_cte_definitions(
         &self,
         plan: LogicalPlan,
+        map_node: &mut dyn FnMut(
+            LogicalPlan,
+        ) -> datafusion_common::Result<Transformed<LogicalPlan>>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let mut definitions = vec![];
-        let plan = renew_cte_definitions(
+        let plan = transform_cte_definitions_up(
             plan,
             &mut || state.next_cte_definition_index(),
             &mut |definition| definitions.push(definition),
+            map_node,
         )?;
         for definition in definitions {
             state.register_shared_cte_definition(definition);
