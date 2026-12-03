@@ -48,7 +48,7 @@ SUITE_PATHS = {
     "iceberg": ("spark/iceberg",),
     "datasource": ("spark/datasource",),
     "distributed": ("spark/execution",),
-    "benchmark": ("spark/test_tpch.py", "spark/test_tpcds.py", "spark/test_clickbench.py"),
+    "benchmark": ("spark/tpcds", "spark/test_tpch.py", "spark/test_tpcds.py", "spark/test_clickbench.py"),
     "sql": (
         "spark/analyzer",
         "spark/catalog",

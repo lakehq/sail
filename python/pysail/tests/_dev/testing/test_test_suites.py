@@ -102,6 +102,7 @@ def test_inferred_integration_marker_is_available_to_pytest_filter(suite_tests):
         ("spark/function/test_features.py", "function"),
         ("spark/function/test_lazy_python_udf.py", "udf"),
         ("spark/execution/test_execution.py", "distributed"),
+        ("spark/tpcds/test_tpcds_sf3000_plan.py", "benchmark"),
         ("spark/test_tpch.py", "benchmark"),
         ("spark/test_tpcds.py", "benchmark"),
         ("spark/test_clickbench.py", "benchmark"),
