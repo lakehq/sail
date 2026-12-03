@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{
-    DataType, Field, Fields, IntervalUnit, Schema, SchemaRef, TimeUnit,
+    DataType, Field, Fields, IntervalUnit, Schema, SchemaRef, TimeUnit, UnionFields,
 };
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::ParquetSource;
@@ -31,12 +31,13 @@ use object_store::{ObjectMeta, ObjectStore};
 use sail_cache::scope::scoped_file_metadata_cache;
 use sail_common::geoarrow::extension::{GeoArrowEdges, GeoArrowWkbType};
 use sail_common::spec::{self, SAIL_SPARK_INTERVAL_METADATA_KEY};
-use sail_common_datafusion::data_type::DataTypeResolver;
+use sail_common_datafusion::data_type::{DataTypeResolver, map_dictionaries};
 use sail_common_datafusion::metadata::{type_metadata, widest_interval_metadata};
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 use sail_common_datafusion::parquet_schema::{
     SAIL_PARQUET_STORAGE_METADATA_KEY, is_parquet_integer_target, normalize_parquet_field,
-    parquet_integer_cast_wraps, parquet_temporal_storage_cast, validate_parquet_field,
+    parquet_integer_cast_wraps, parquet_temporal_storage_cast, recorded_dictionary,
+    validate_parquet_field,
 };
 use sail_common_datafusion::scan::{
     load_parquet_scan_metadata_with_validation, with_parquet_options,
@@ -72,11 +73,11 @@ fn fail_for_encryption_factory(options: &TableParquetOptions) -> Result<()> {
     }
 }
 
-fn dictionary_value_type(data_type: &DataType) -> &DataType {
-    match data_type {
-        DataType::Dictionary(_, value) => value.as_ref(),
-        other => other,
+fn dictionary_value_type(mut data_type: &DataType) -> &DataType {
+    while let DataType::Dictionary(_, value) = data_type {
+        data_type = value.as_ref();
     }
+    data_type
 }
 
 fn int96_read_type(options: &TableParquetOptions) -> Option<DataType> {
@@ -147,6 +148,23 @@ fn is_nanos_timestamp(column: &ColumnDescriptor) -> bool {
     matches!(column.logical_type_ref(), Some(LogicalType::Timestamp(ts)) if ts.unit == ParquetTimeUnit::NANOS)
 }
 
+fn with_storage_metadata(mut field: Field, storage: Option<String>) -> Field {
+    // Only the footer can supply a storage hint, including when the file embeds Arrow metadata.
+    match storage {
+        Some(storage) => {
+            field
+                .metadata_mut()
+                .insert(SAIL_PARQUET_STORAGE_METADATA_KEY.to_owned(), storage);
+        }
+        None => {
+            field
+                .metadata_mut()
+                .remove(SAIL_PARQUET_STORAGE_METADATA_KEY);
+        }
+    }
+    field
+}
+
 /// Arrow lists and maps may rename or elide Parquet group wrappers. Both schemas
 /// retain the same depth-first leaf order, so each leaf consumes one descriptor.
 #[derive(Clone, Copy)]
@@ -177,6 +195,37 @@ impl ParquetReadSchema<'_> {
         }
     }
 
+    fn reconcile_fields<'a>(
+        &self,
+        fields: &Fields,
+        columns: &mut impl Iterator<Item = &'a ColumnDescPtr>,
+        requested_fields: Option<&Fields>,
+        map_entry: bool,
+    ) -> Result<Option<Fields>> {
+        let mut updated: Option<Vec<Arc<Field>>> = None;
+        for (i, child) in fields.iter().enumerate() {
+            let requested_child = match requested_fields {
+                Some(fields) if map_entry => fields.get(i),
+                Some(fields) => find_matching_struct_field(fields, child, self.matching)
+                    .ok()
+                    .flatten()
+                    .map(|(_, field)| field),
+                None => None,
+            };
+            let reconciled =
+                self.reconcile_field(child, columns, requested_child.map(AsRef::as_ref), false)?;
+            if let Some(vec) = &mut updated {
+                vec.push(reconciled);
+            } else if !Arc::ptr_eq(&reconciled, child) {
+                let mut vec = Vec::with_capacity(fields.len());
+                vec.extend(fields[..i].iter().cloned());
+                vec.push(reconciled);
+                updated = Some(vec);
+            }
+        }
+        Ok(updated.map(Fields::from))
+    }
+
     fn reconcile_field<'a>(
         &self,
         field: &Arc<Field>,
@@ -185,6 +234,10 @@ impl ParquetReadSchema<'_> {
         map_entry: bool,
     ) -> Result<Arc<Field>> {
         let data_type = dictionary_value_type(field.data_type());
+        let can_reuse_outer = !matches!(field.data_type(), DataType::Dictionary(..))
+            && !field
+                .metadata()
+                .contains_key(SAIL_PARQUET_STORAGE_METADATA_KEY);
         let target = requested.map(Field::data_type);
         let item = match target {
             Some(
@@ -201,48 +254,98 @@ impl ParquetReadSchema<'_> {
                         .filter(|_| !is_variant_storage_field(field)),
                     ..*self
                 };
-                let children = fields
-                    .iter()
-                    .enumerate()
-                    .map(|(i, child)| {
-                        let requested = match target {
-                            Some(DataType::Struct(fields)) if map_entry => fields.get(i),
-                            Some(DataType::Struct(fields)) => {
-                                find_matching_struct_field(fields, child, self.matching)
-                                    .ok()
-                                    .flatten()
-                                    .map(|(_, field)| field)
-                            }
-                            _ => None,
-                        };
-                        children_options.reconcile_field(
-                            child,
-                            columns,
-                            requested.map(AsRef::as_ref),
-                            false,
-                        )
-                    })
-                    .collect::<Result<Fields>>()?;
-                DataType::Struct(children)
+                let requested_fields = match target {
+                    Some(DataType::Struct(fields)) => Some(fields),
+                    _ => None,
+                };
+                match children_options.reconcile_fields(
+                    fields,
+                    columns,
+                    requested_fields,
+                    map_entry,
+                )? {
+                    Some(children) => DataType::Struct(children),
+                    None if can_reuse_outer => return Ok(Arc::clone(field)),
+                    None => DataType::Struct(fields.clone()),
+                }
             }
-            DataType::List(field) | DataType::ListView(field) => {
-                DataType::List(self.reconcile_field(field, columns, item, false)?)
+            DataType::List(child) => {
+                let reconciled = self.reconcile_field(child, columns, item, false)?;
+                if can_reuse_outer && Arc::ptr_eq(&reconciled, child) {
+                    return Ok(Arc::clone(field));
+                }
+                DataType::List(reconciled)
             }
-            DataType::LargeList(field) | DataType::LargeListView(field) => {
-                DataType::LargeList(self.reconcile_field(field, columns, item, false)?)
+            DataType::ListView(child) => {
+                DataType::List(self.reconcile_field(child, columns, item, false)?)
             }
-            DataType::FixedSizeList(field, size) => {
-                DataType::FixedSizeList(self.reconcile_field(field, columns, item, false)?, *size)
+            DataType::LargeList(child) => {
+                let reconciled = self.reconcile_field(child, columns, item, false)?;
+                if can_reuse_outer && Arc::ptr_eq(&reconciled, child) {
+                    return Ok(Arc::clone(field));
+                }
+                DataType::LargeList(reconciled)
+            }
+            DataType::LargeListView(child) => {
+                DataType::LargeList(self.reconcile_field(child, columns, item, false)?)
+            }
+            DataType::FixedSizeList(child, size) => {
+                let reconciled = self.reconcile_field(child, columns, item, false)?;
+                if can_reuse_outer && Arc::ptr_eq(&reconciled, child) {
+                    return Ok(Arc::clone(field));
+                }
+                DataType::FixedSizeList(reconciled, *size)
             }
             DataType::Map(entries, sorted) => {
-                let requested = match target {
+                let requested_entries = match target {
                     Some(DataType::Map(entries, _)) => Some(entries.as_ref()),
                     _ => None,
                 };
-                DataType::Map(
-                    self.reconcile_field(entries, columns, requested, true)?,
-                    *sorted,
-                )
+                let reconciled = self.reconcile_field(entries, columns, requested_entries, true)?;
+                if can_reuse_outer && Arc::ptr_eq(&reconciled, entries) {
+                    return Ok(Arc::clone(field));
+                }
+                DataType::Map(reconciled, *sorted)
+            }
+            DataType::RunEndEncoded(run_ends, values) => {
+                let requested_values = match target {
+                    Some(DataType::RunEndEncoded(_, values)) => Some(values.as_ref()),
+                    _ => requested,
+                };
+                let reconciled = self.reconcile_field(values, columns, requested_values, false)?;
+                if can_reuse_outer && Arc::ptr_eq(&reconciled, values) {
+                    return Ok(Arc::clone(field));
+                }
+                DataType::RunEndEncoded(Arc::clone(run_ends), reconciled)
+            }
+            DataType::Union(fields, mode) => {
+                let mut updated_fields: Option<Vec<(i8, Arc<Field>)>> = None;
+                for (i, (type_id, child)) in fields.iter().enumerate() {
+                    let requested_child = match target {
+                        Some(DataType::Union(target_fields, _)) => target_fields
+                            .iter()
+                            .find(|(id, _)| *id == type_id)
+                            .map(|(_, f)| f.as_ref()),
+                        _ => None,
+                    };
+                    let reconciled =
+                        self.reconcile_field(child, columns, requested_child, false)?;
+                    if let Some(vec) = &mut updated_fields {
+                        vec.push((type_id, reconciled));
+                    } else if !Arc::ptr_eq(&reconciled, child) {
+                        let mut vec = Vec::with_capacity(fields.len());
+                        vec.extend(fields.iter().take(i).map(|(id, f)| (id, Arc::clone(f))));
+                        vec.push((type_id, reconciled));
+                        updated_fields = Some(vec);
+                    }
+                }
+                match updated_fields {
+                    Some(children) => {
+                        DataType::Union(children.into_iter().collect::<UnionFields>(), *mode)
+                    }
+                    None if can_reuse_outer => return Ok(Arc::clone(field)),
+                    None => DataType::Union(fields.clone(), *mode),
+                }
             }
             _ => {
                 let column = columns.next().ok_or_else(|| {
@@ -291,7 +394,14 @@ impl ParquetReadSchema<'_> {
                 } else {
                     None
                 };
-                if ty.is_none()
+                let sanitized_dict = match (&ty, field.data_type()) {
+                    (None, DataType::Dictionary(..)) => {
+                        Some(map_dictionaries(field.data_type(), &recorded_dictionary))
+                    }
+                    _ => None,
+                };
+                let effective_ty = ty.or(sanitized_dict).filter(|t| t != field.data_type());
+                if effective_ty.is_none()
                     && storage.is_none()
                     && !field
                         .metadata()
@@ -299,27 +409,17 @@ impl ParquetReadSchema<'_> {
                 {
                     return Ok(Arc::clone(field));
                 }
-                let mut field = field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(ty.unwrap_or_else(|| data_type.clone()));
-                // Only the footer can supply a storage hint, including when the file embeds Arrow metadata.
-                match storage {
-                    Some(storage) => {
-                        field
-                            .metadata_mut()
-                            .insert(SAIL_PARQUET_STORAGE_METADATA_KEY.to_owned(), storage);
-                    }
-                    None => {
-                        field
-                            .metadata_mut()
-                            .remove(SAIL_PARQUET_STORAGE_METADATA_KEY);
-                    }
-                }
-                return Ok(Arc::new(field));
+                let updated = match effective_ty {
+                    Some(ty) => field.as_ref().clone().with_data_type(ty),
+                    None => field.as_ref().clone(),
+                };
+                return Ok(Arc::new(with_storage_metadata(updated, storage)));
             }
         };
-        Ok(Arc::new(field.as_ref().clone().with_data_type(ty)))
+        Ok(Arc::new(with_storage_metadata(
+            field.as_ref().clone().with_data_type(ty),
+            None,
+        )))
     }
 }
 
@@ -338,19 +438,15 @@ fn reconciled_read_schema(
         matching: projection.map(|(_, matching)| matching).unwrap_or_default(),
         binary_as_string,
     };
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|field| {
-            let requested = projection.and_then(|(fields, matching)| {
-                find_matching_struct_field(fields, field, matching)
-                    .ok()
-                    .flatten()
-                    .map(|(_, f)| f.as_ref())
-            });
-            options.reconcile_field(field, &mut columns, requested, false)
-        })
-        .collect::<Result<Fields>>()?;
+    let Some(fields) = options.reconcile_fields(
+        schema.fields(),
+        &mut columns,
+        projection.map(|(fields, _)| fields),
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
     Ok((fields != schema.fields)
         .then(|| Schema::new_with_metadata(fields, schema.metadata.clone())))
 }
@@ -734,21 +830,23 @@ impl ReadFormat for ParquetReadFormat {
                 if projected.is_empty() {
                     return Ok(());
                 }
-                let mut physical = parquet_to_arrow_schema(
+                let base_physical = parquet_to_arrow_schema(
                     metadata.schema_descr(),
                     metadata.key_value_metadata(),
                 )?;
-                if let Some(schema) = reconciled_read_schema(
+                let reconciled = reconciled_read_schema(
                     metadata,
-                    &physical,
+                    &base_physical,
                     DurationHints::Storage,
                     int96_type.as_ref(),
                     None,
                     Some((&projected, self.matching)),
-                )? {
-                    physical = schema;
-                    file.arrow_schema = Some(Arc::new(physical.clone()));
+                )?
+                .map(Arc::new);
+                if let Some(schema) = &reconciled {
+                    file.arrow_schema = Some(Arc::clone(schema));
                 }
+                let physical = reconciled.as_deref().unwrap_or(&base_physical);
                 for field in projected
                     .iter()
                     .filter(|field| !field.data_type().is_nested())
@@ -1080,5 +1178,601 @@ mod tests {
             schemas[1].1.field(0).data_type(),
             &DataType::Timestamp(TimeUnit::Microsecond, Some("America/New_York".into()))
         );
+    }
+
+    #[test]
+    fn reconcile_field_zero_alloc_and_all_nested_containers() -> Result<()> {
+        use bytes::Bytes;
+        use datafusion::arrow::datatypes::UnionMode;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let plain_and_valid_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("plain_s", DataType::Utf8, true),
+            Field::new(
+                "valid_dict_s",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new(
+                "valid_struct",
+                DataType::Struct(
+                    vec![
+                        Field::new("a", DataType::Int64, true),
+                        Field::new(
+                            "b",
+                            DataType::Dictionary(
+                                Box::new(DataType::UInt32),
+                                Box::new(DataType::BinaryView),
+                            ),
+                            true,
+                        ),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+            Field::new(
+                "valid_list",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Dictionary(Box::new(DataType::Int64), Box::new(DataType::LargeUtf8)),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new(
+                "valid_large_list",
+                DataType::LargeList(Arc::new(Field::new("item", DataType::Int64, true))),
+                true,
+            ),
+            Field::new(
+                "valid_fsl",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int32, true)), 2),
+                true,
+            ),
+            Field::new(
+                "valid_map",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Field::new("key", DataType::Utf8, false),
+                                Field::new(
+                                    "value",
+                                    DataType::Dictionary(
+                                        Box::new(DataType::Int32),
+                                        Box::new(DataType::Utf8),
+                                    ),
+                                    true,
+                                ),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            ),
+        ]));
+
+        let mut buf = Vec::new();
+        {
+            let w = ArrowWriter::try_new(&mut buf, Arc::clone(&plain_and_valid_schema), None)?;
+            w.close()?;
+        }
+        let reader = SerializedFileReader::new(Bytes::from(buf))?;
+        let file_meta = reader.metadata().file_metadata();
+
+        // Non-dictionary and >= 32-bit string/binary dictionary fields must return None and preserve Arc::ptr_eq.
+        assert!(
+            reconciled_read_schema(
+                file_meta,
+                &plain_and_valid_schema,
+                DurationHints::Storage,
+                None,
+                None,
+                None,
+            )?
+            .is_none()
+        );
+
+        let mut cols = file_meta.schema_descr().columns().iter();
+        let opts = ParquetReadSchema {
+            durations: DurationHints::Storage,
+            int96_type: None,
+            matching: StructFieldMatching::Name,
+            binary_as_string: None,
+        };
+        for orig_field in plain_and_valid_schema.fields() {
+            let reconciled = opts.reconcile_field(orig_field, &mut cols, None, false)?;
+            assert!(
+                Arc::ptr_eq(&reconciled, orig_field),
+                "expected zero-allocation Arc::clone reuse for field {}",
+                orig_field.name()
+            );
+        }
+
+        // Now test stacked dictionaries and all 9 nested containers (including ListView,
+        // LargeListView, RunEndEncoded, and Sparse/Dense Union) directly via reconcile_field.
+        let leaf_parquet_schema = Arc::new(Schema::new(vec![
+            Field::new("c0", DataType::Utf8, true),
+            Field::new("c1", DataType::Int64, true),
+            Field::new("c2", DataType::Utf8, true),
+            Field::new("c3", DataType::Utf8, true),
+            Field::new("c4", DataType::Utf8, true),
+            Field::new("c5", DataType::Boolean, true),
+            Field::new("c6", DataType::Utf8, true),
+            Field::new("c7", DataType::Boolean, true),
+        ]));
+        let mut leaf_buf = Vec::new();
+        {
+            let w = ArrowWriter::try_new(&mut leaf_buf, leaf_parquet_schema, None)?;
+            w.close()?;
+        }
+        let leaf_reader = SerializedFileReader::new(Bytes::from(leaf_buf))?;
+        let mut leaf_cols = leaf_reader
+            .metadata()
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter();
+
+        let dict_i8_utf8 = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        let dict_i32_utf8 =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let stacked_utf8 = Arc::new(Field::new(
+            "c0",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(dict_i8_utf8.clone())),
+            true,
+        ));
+        let stacked_int = Arc::new(Field::new(
+            "c1",
+            DataType::Dictionary(
+                Box::new(DataType::Int8),
+                Box::new(DataType::Dictionary(
+                    Box::new(DataType::UInt16),
+                    Box::new(DataType::Int64),
+                )),
+            ),
+            true,
+        ));
+        let lv_dict = Arc::new(Field::new(
+            "c2",
+            DataType::ListView(Arc::new(Field::new("item", dict_i8_utf8.clone(), true))),
+            true,
+        ));
+        let llv_dict = Arc::new(Field::new(
+            "c3",
+            DataType::LargeListView(Arc::new(Field::new("item", dict_i8_utf8.clone(), true))),
+            true,
+        ));
+        let ree_dict = Arc::new(Field::new(
+            "c4",
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int16, false)),
+                Arc::new(Field::new("values", dict_i8_utf8.clone(), true)),
+            ),
+            true,
+        ));
+        let bool_dict =
+            DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Boolean));
+        let sparse_union = Arc::new(Field::new(
+            "u_sparse",
+            DataType::Union(
+                UnionFields::try_new(
+                    vec![1, 4],
+                    vec![
+                        Field::new("b", bool_dict, true),
+                        Field::new("s", dict_i8_utf8, true),
+                    ],
+                )?,
+                UnionMode::Sparse,
+            ),
+            false,
+        ));
+        let dense_union_unchanged = Arc::new(Field::new(
+            "u_dense",
+            DataType::Union(
+                UnionFields::try_new(vec![0], vec![Field::new("b", DataType::Boolean, true)])?,
+                UnionMode::Dense,
+            ),
+            false,
+        ));
+
+        assert_eq!(
+            opts.reconcile_field(&stacked_utf8, &mut leaf_cols, None, false)?
+                .data_type(),
+            &dict_i32_utf8
+        );
+        assert_eq!(
+            opts.reconcile_field(&stacked_int, &mut leaf_cols, None, false)?
+                .data_type(),
+            &DataType::Int64
+        );
+        assert_eq!(
+            opts.reconcile_field(&lv_dict, &mut leaf_cols, None, false)?
+                .data_type(),
+            &DataType::List(Arc::new(Field::new("item", dict_i32_utf8.clone(), true)))
+        );
+        assert_eq!(
+            opts.reconcile_field(&llv_dict, &mut leaf_cols, None, false)?
+                .data_type(),
+            &DataType::LargeList(Arc::new(Field::new("item", dict_i32_utf8.clone(), true)))
+        );
+        assert_eq!(
+            opts.reconcile_field(&ree_dict, &mut leaf_cols, None, false)?
+                .data_type(),
+            &DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int16, false)),
+                Arc::new(Field::new("values", dict_i32_utf8.clone(), true)),
+            )
+        );
+        assert_eq!(
+            opts.reconcile_field(&sparse_union, &mut leaf_cols, None, false)?
+                .data_type(),
+            &DataType::Union(
+                UnionFields::try_new(
+                    vec![1, 4],
+                    vec![
+                        Field::new("b", DataType::Boolean, true),
+                        Field::new("s", dict_i32_utf8, true),
+                    ],
+                )?,
+                UnionMode::Sparse,
+            )
+        );
+        let reconciled_dense =
+            opts.reconcile_field(&dense_union_unchanged, &mut leaf_cols, None, false)?;
+        assert!(Arc::ptr_eq(&reconciled_dense, &dense_union_unchanged));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn infer_file_meta_and_scan_handle_all_dictionary_families() -> Result<()> {
+        use datafusion::arrow::array::{
+            ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Decimal256Array,
+            DictionaryArray, FixedSizeBinaryArray, Float16Array, Int8Array, Int16Array, Int64Array,
+            IntervalDayTimeArray, IntervalYearMonthArray, NullArray, RecordBatch, RunArray,
+            StringArray, StringViewArray, TimestampMillisecondArray, UInt8Array, UInt16Array,
+            UInt32Array,
+        };
+        use datafusion::arrow::datatypes::{
+            ArrowPrimitiveType, Float16Type, IntervalDayTime, i256,
+        };
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileGroup;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::object_store::memory::InMemory;
+        use datafusion::object_store::path::Path;
+        use datafusion::object_store::{ObjectStoreExt, PutPayload};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::SessionContext;
+        use datafusion_common::{Constraints, ScalarValue, Statistics};
+        use datafusion_datasource::TableSchema;
+
+        use crate::options::ResolveOptions;
+
+        type F16 = <Float16Type as ArrowPrimitiveType>::Native;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "u32_dict",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::UInt32)),
+                true,
+            ),
+            Field::new(
+                "date_dict",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Date32)),
+                true,
+            ),
+            Field::new(
+                "ts_dict",
+                DataType::Dictionary(
+                    Box::new(DataType::UInt8),
+                    Box::new(DataType::Timestamp(
+                        TimeUnit::Millisecond,
+                        Some("UTC".into()),
+                    )),
+                ),
+                true,
+            ),
+            Field::new(
+                "dec128_dict",
+                DataType::Dictionary(
+                    Box::new(DataType::Int16),
+                    Box::new(DataType::Decimal128(10, 2)),
+                ),
+                true,
+            ),
+            Field::new(
+                "dec256_dict",
+                DataType::Dictionary(
+                    Box::new(DataType::UInt16),
+                    Box::new(DataType::Decimal256(45, 2)),
+                ),
+                true,
+            ),
+            Field::new(
+                "bool_dict",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Boolean)),
+                true,
+            ),
+            Field::new(
+                "null_dict",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Null)),
+                true,
+            ),
+            Field::new(
+                "f16_dict",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Float16)),
+                true,
+            ),
+            Field::new(
+                "iv_ym_dict",
+                DataType::Dictionary(
+                    Box::new(DataType::Int8),
+                    Box::new(DataType::Interval(IntervalUnit::YearMonth)),
+                ),
+                true,
+            ),
+            Field::new(
+                "iv_dt_dict",
+                DataType::Dictionary(
+                    Box::new(DataType::Int8),
+                    Box::new(DataType::Interval(IntervalUnit::DayTime)),
+                ),
+                true,
+            ),
+            Field::new(
+                "fsb_dict",
+                DataType::Dictionary(
+                    Box::new(DataType::Int8),
+                    Box::new(DataType::FixedSizeBinary(4)),
+                ),
+                true,
+            ),
+            Field::new(
+                "utf8_dict",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new(
+                "view_dict",
+                DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8View)),
+                true,
+            ),
+            Field::new(
+                "bin_dict",
+                DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Binary)),
+                true,
+            ),
+            Field::new(
+                "ree_dict",
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new("run_ends", DataType::Int16, false)),
+                    Arc::new(Field::new(
+                        "values",
+                        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                        true,
+                    )),
+                ),
+                true,
+            ),
+        ]));
+
+        let make_batch = |batch_idx: usize| -> Result<RecordBatch> {
+            let n = 100usize;
+            let base = batch_idx * n;
+            let i8_keys = Int8Array::from_iter_values((0..n).map(|i| i as i8));
+            let u8_keys = UInt8Array::from_iter_values((0..n).map(|i| i as u8));
+            let i16_keys = Int16Array::from_iter_values((0..n).map(|i| i as i16));
+            let u16_keys = UInt16Array::from_iter_values((0..n).map(|i| i as u16));
+
+            let u32_vals: ArrayRef = Arc::new(UInt32Array::from_iter_values((0..n).map(|i| {
+                if batch_idx == 2 && i == n - 1 {
+                    u32::MAX
+                } else {
+                    10 + (base + i) as u32
+                }
+            })));
+            let date_vals: ArrayRef = Arc::new(Date32Array::from_iter_values(
+                (0..n).map(|i| (base + i) as i32),
+            ));
+            let ts_vals: ArrayRef = Arc::new(
+                TimestampMillisecondArray::from_iter_values(
+                    (0..n).map(|i| 1_700_000_000_000i64 + (base + i) as i64 * 1000),
+                )
+                .with_timezone("UTC"),
+            );
+            let dec128_vals: ArrayRef = Arc::new(
+                Decimal128Array::from_iter_values((0..n).map(|i| (base + i) as i128 * 125))
+                    .with_precision_and_scale(10, 2)?,
+            );
+            let dec256_vals: ArrayRef = Arc::new(
+                Decimal256Array::from_iter_values(
+                    (0..n).map(|i| i256::from_i128((base + i) as i128 * 250)),
+                )
+                .with_precision_and_scale(45, 2)?,
+            );
+            let bool_keys = Int8Array::from_iter_values((0..n).map(|i| (i % 2) as i8));
+            let bool_vals: ArrayRef = Arc::new(BooleanArray::from(vec![false, true]));
+            let null_keys = Int8Array::from_iter_values((0..n).map(|_| 0i8));
+            let null_vals: ArrayRef = Arc::new(NullArray::new(1));
+            let f16_vals: ArrayRef = Arc::new(Float16Array::from_iter_values(
+                (0..n).map(|i| F16::from_f32(i as f32 * 0.25)),
+            ));
+            let iv_ym_vals: ArrayRef = Arc::new(IntervalYearMonthArray::from_iter_values(
+                (0..n).map(|i| (base + i) as i32),
+            ));
+            let iv_dt_vals: ArrayRef = Arc::new(IntervalDayTimeArray::from_iter_values(
+                (0..n).map(|i| IntervalDayTime::new(i as i32, (i * 100) as i32)),
+            ));
+            let fsb_items: Vec<[u8; 4]> =
+                (0..n).map(|i| ((base + i) as u32).to_be_bytes()).collect();
+            let fsb_vals: ArrayRef =
+                Arc::new(FixedSizeBinaryArray::try_from_iter(fsb_items.iter())?);
+            let utf8_vals: ArrayRef = Arc::new(StringArray::from_iter_values(
+                (0..n).map(|i| format!("str_{}", base + i)),
+            ));
+            let view_vals: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+                (0..n).map(|i| format!("long_string_view_entry_{}", base + i)),
+            ));
+            let bin_vals: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+                (0..n).map(|i| format!("bin_{}", base + i).into_bytes()),
+            ));
+            let ree_inner: ArrayRef = Arc::new(DictionaryArray::try_new(
+                i8_keys.clone(),
+                Arc::clone(&utf8_vals),
+            )?);
+            let run_ends = Int16Array::from_iter_values((1..=n).map(|i| i as i16));
+            let ree_arr: ArrayRef = Arc::new(RunArray::try_new(&run_ends, ree_inner.as_ref())?);
+
+            Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        (0..n).map(|i| (base + i) as i64),
+                    )),
+                    Arc::new(DictionaryArray::try_new(i8_keys.clone(), u32_vals)?),
+                    Arc::new(DictionaryArray::try_new(i8_keys.clone(), date_vals)?),
+                    Arc::new(DictionaryArray::try_new(u8_keys.clone(), ts_vals)?),
+                    Arc::new(DictionaryArray::try_new(i16_keys.clone(), dec128_vals)?),
+                    Arc::new(DictionaryArray::try_new(u16_keys, dec256_vals)?),
+                    Arc::new(DictionaryArray::try_new(bool_keys, bool_vals)?),
+                    Arc::new(DictionaryArray::try_new(null_keys, null_vals)?),
+                    Arc::new(DictionaryArray::try_new(i8_keys.clone(), f16_vals)?),
+                    Arc::new(DictionaryArray::try_new(i8_keys.clone(), iv_ym_vals)?),
+                    Arc::new(DictionaryArray::try_new(i8_keys.clone(), iv_dt_vals)?),
+                    Arc::new(DictionaryArray::try_new(i8_keys.clone(), fsb_vals)?),
+                    Arc::new(DictionaryArray::try_new(i8_keys, utf8_vals)?),
+                    Arc::new(DictionaryArray::try_new(u8_keys, view_vals)?),
+                    Arc::new(DictionaryArray::try_new(i16_keys, bin_vals)?),
+                    ree_arr,
+                ],
+            )?)
+        };
+
+        let mut buf = Vec::new();
+        {
+            let mut w = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), None)?;
+            w.write(&make_batch(0)?)?;
+            w.write(&make_batch(1)?)?;
+            w.write(&make_batch(2)?)?;
+            w.close()?;
+        }
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("all_dict_families.parquet");
+        store.put(&path, PutPayload::from(buf)).await?;
+        let obj_meta = store.head(&path).await?;
+        let url = ObjectStoreUrl::parse("memory://parquet_read_dict_test/")?;
+
+        let ctx = SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(url.as_ref(), Arc::clone(&store));
+        let state = ctx.state();
+
+        let format = ParquetReadFormat {
+            options: ParquetReadOptions::resolve(&state, vec![]).map_err(DataFusionError::from)?,
+            matching: StructFieldMatching::Name,
+            duration_hints: DurationHints::All,
+        };
+
+        // Logical schema normalized as infer_schema produces (with date_dict read as YearMonth
+        // interval to exercise temporal storage cast in infer_file_meta & scan!).
+        let logical_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("u32_dict", DataType::Int64, true),
+            Field::new(
+                "date_dict",
+                DataType::Interval(IntervalUnit::YearMonth),
+                true,
+            ),
+            Field::new(
+                "ts_dict",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("dec128_dict", DataType::Decimal128(10, 2), true),
+            Field::new("dec256_dict", DataType::Decimal256(45, 2), true),
+            Field::new("bool_dict", DataType::Boolean, true),
+            Field::new("null_dict", DataType::Null, true),
+            Field::new("f16_dict", DataType::Float16, true),
+            Field::new(
+                "iv_ym_dict",
+                DataType::Interval(IntervalUnit::YearMonth),
+                true,
+            ),
+            Field::new(
+                "iv_dt_dict",
+                DataType::Interval(IntervalUnit::DayTime),
+                true,
+            ),
+            Field::new("fsb_dict", DataType::Binary, true),
+            Field::new("utf8_dict", DataType::Utf8, true),
+            Field::new("view_dict", DataType::Utf8, true),
+            Field::new("bin_dict", DataType::Binary, true),
+            Field::new("ree_dict", DataType::Utf8, true),
+        ]));
+
+        let meta = format
+            .infer_file_meta(
+                &state,
+                &store,
+                &url,
+                &obj_meta,
+                Arc::clone(&logical_schema),
+                CompressionTypeVariant::UNCOMPRESSED,
+            )
+            .await?;
+        assert_eq!(meta.statistics.num_rows, Precision::Exact(300));
+        // Unsigned UInt32 wrapped in Dictionary(Int8, UInt32) must widen statistics to Int64!
+        assert_eq!(
+            meta.statistics.column_statistics[1].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(10)))
+        );
+        assert_eq!(
+            meta.statistics.column_statistics[1].max_value,
+            Precision::Exact(ScalarValue::Int64(Some(i64::from(u32::MAX))))
+        );
+        // Temporal Date32 wrapped in Dictionary(Int8, Date32) read as YearMonth interval!
+        assert_eq!(
+            meta.statistics.column_statistics[2].min_value,
+            Precision::Exact(ScalarValue::IntervalYearMonth(Some(0)))
+        );
+        assert_eq!(
+            meta.statistics.column_statistics[2].max_value,
+            Precision::Exact(ScalarValue::IntervalYearMonth(Some(299)))
+        );
+
+        let scan_cfg = format
+            .scan(
+                &state,
+                ListingScanInput {
+                    object_store_url: url,
+                    file_groups: vec![FileGroup::new(vec![PartitionedFile::from(obj_meta)])],
+                    constraints: Constraints::default(),
+                    projection: None,
+                    limit: None,
+                    preserve_order: false,
+                    output_ordering: vec![],
+                    statistics: Statistics::new_unknown(&logical_schema),
+                    output_partitioning: None,
+                    schema: TableSchema::from(Arc::clone(&logical_schema)),
+                    compression: CompressionTypeVariant::UNCOMPRESSED,
+                },
+            )
+            .await?;
+        let exec = DataSourceExec::from_data_source(scan_cfg);
+        let batches = collect(exec, ctx.task_ctx()).await?;
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 300);
+        Ok(())
     }
 }

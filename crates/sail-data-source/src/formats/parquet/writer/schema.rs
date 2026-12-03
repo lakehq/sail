@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{
     DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION, DECIMAL128_MAX_PRECISION,
-    DECIMAL256_MAX_PRECISION, DataType, Field, IntervalUnit, Schema, SchemaRef, TimeUnit,
+    DECIMAL256_MAX_PRECISION, DataType, Field, IntervalUnit, SchemaRef, TimeUnit,
 };
 use datafusion_common::{Result, not_impl_err};
-use sail_common_datafusion::data_type::map_dictionaries;
+use sail_common_datafusion::parquet_schema::sanitize_parquet_arrow_schema;
 
 /// Returns the schema that the files record for data of the schema.
 ///
@@ -21,36 +21,7 @@ use sail_common_datafusion::data_type::map_dictionaries;
 /// The columns of the Parquet schema do not depend on the dictionaries,
 /// and the rows are written with the keys that they have.
 pub(super) fn file_schema(schema: &SchemaRef) -> SchemaRef {
-    let fields = schema.fields().iter().map(|field| {
-        let data_type = map_dictionaries(field.data_type(), &recorded_dictionary);
-        field.as_ref().clone().with_data_type(data_type)
-    });
-    Arc::new(Schema::new_with_metadata(
-        fields.collect::<Vec<_>>(),
-        schema.metadata().clone(),
-    ))
-}
-
-/// Returns the data type that a file records for a dictionary of the values.
-fn recorded_dictionary(keys: &DataType, values: DataType) -> DataType {
-    let byte_array = matches!(
-        values,
-        DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Binary
-            | DataType::LargeBinary
-            | DataType::BinaryView
-    );
-    if !byte_array {
-        return values;
-    }
-    let keys = match keys {
-        DataType::Int8 | DataType::Int16 => DataType::Int32,
-        DataType::UInt8 | DataType::UInt16 => DataType::UInt32,
-        keys => keys.clone(),
-    };
-    DataType::Dictionary(Box::new(keys), Box::new(values))
+    sanitize_parquet_arrow_schema(schema).unwrap_or_else(|| Arc::clone(schema))
 }
 
 /// Checks that the columns can be written to Parquet files.
