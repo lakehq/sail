@@ -749,7 +749,6 @@ pub fn can_be_evaluated_for_partition_pruning(
 mod tests {
     use std::collections::HashMap;
 
-    use datafusion::datasource::listing::helpers::pruned_partition_list;
     use datafusion::prelude::SessionContext;
     use datafusion_common::internal_datafusion_err;
     use object_store::PutPayload;
@@ -758,6 +757,7 @@ mod tests {
     use sail_common_datafusion::schema_evolution::find_matching_struct_field;
 
     use super::*;
+    use crate::listing::helpers::pruned_partition_list;
 
     #[test]
     fn test_partition_pruning_function_volatility() {
@@ -1456,7 +1456,7 @@ mod tests {
                 .try_collect::<Vec<_>>()
                 .await?;
             listed.push(files);
-            // The scan lists through DataFusion, which must reuse the same cache entry.
+            // The scan lists through `pruned_partition_list`, which must reuse the same cache entry.
             let scanned = pruned_partition_list(
                 &state,
                 &store,
