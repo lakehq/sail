@@ -35,11 +35,11 @@ use crate::listing::writer::{FormatFileFactory, FormatFileWriter};
 /// The maximum number of concurrent part uploads for one file.
 /// Many files can be written at the same time, so this is lower than
 /// the default of the object store writer.
-pub(super) const MAX_UPLOAD_CONCURRENCY: usize = 4;
+pub(crate) const MAX_UPLOAD_CONCURRENCY: usize = 4;
 
 /// The limit on the rows of a data page that the Arrow writer is given when
 /// the rows of a page are not limited. The header of a data page counts
-/// the values of the page with a 32-bit signed integer, so a page cannot
+/// the values of a page with a 32-bit signed integer, so a page cannot
 /// have more rows than this.
 const UNLIMITED_PAGE_ROWS: usize = i32::MAX as usize;
 
@@ -47,7 +47,7 @@ const UNLIMITED_PAGE_ROWS: usize = i32::MAX as usize;
 /// precondition that `parquet-rs` enforces with `assert!` or `panic!` so that
 /// invalid options fail with [`DataFusionError::Configuration`] at plan time
 /// instead of panicking.
-pub(super) fn build_writer_properties_builder(
+pub(crate) fn build_writer_properties_builder(
     options: &TableParquetOptions,
     schema: Option<&SchemaRef>,
 ) -> Result<WriterPropertiesBuilder> {
@@ -164,7 +164,7 @@ fn check_fallback_encoding(encoding: DFParquetEncoding) -> Result<()> {
 
 /// Validates that any explicit fallback encoding in `props` is supported by
 /// `parquet-rs` for the Parquet physical type of every leaf column in `file_schema`.
-pub(super) fn check_encoding_compatibility(
+pub(crate) fn check_encoding_compatibility(
     props: &WriterProperties,
     file_schema: &SchemaRef,
 ) -> Result<()> {
@@ -246,7 +246,7 @@ impl ParquetFileWriter {
     /// Creates the writer of the file at the location, with the upload
     /// that was started for it. The encoded data is handed to the upload
     /// in pieces of at most `part_size` bytes.
-    pub(super) fn try_new(
+    pub(crate) fn try_new(
         writer: StagedUpload,
         location: Path,
         schema: SchemaRef,

@@ -36,8 +36,8 @@ use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_exte
 use uuid::Uuid;
 
 use crate::listing::staging::{
-    PUBLISH_CONCURRENCY, Publish, Publisher, StagedFile, has_io_error_kind, is_not_a_directory,
-    is_staged_name, is_staged_name_of_write, local_path_is_non_dir, staged_file_path, staging_dir,
+    Publish, Publisher, StagedFile, has_io_error_kind, is_not_a_directory, is_staged_name,
+    is_staged_name_of_write, local_path_is_non_dir, staged_file_path, staging_dir,
 };
 
 /// The name of the empty file that marks a completed write.
@@ -429,7 +429,7 @@ impl WriterOutputs {
 /// Deletes the files. A file that does not exist is not an error, including
 /// when a directory component of its path is a regular file.
 /// All files are tried, and the first error is returned.
-async fn delete_files(store: &Arc<dyn ObjectStore>, files: Vec<Path>) -> Result<()> {
+pub(crate) async fn delete_files(store: &Arc<dyn ObjectStore>, files: Vec<Path>) -> Result<()> {
     let mut deleted = store.delete_stream(stream::iter(files.into_iter().map(Ok)).boxed());
     let mut result = Ok(());
     while let Some(file) = deleted.next().await {
@@ -452,6 +452,27 @@ async fn run_to_end(work: impl Future<Output = Result<()>> + Send + 'static) -> 
             "the task that publishes the files of the write has not ended",
             DataFusionError::External(Box::new(e)),
         )),
+    }
+}
+
+async fn remove_prefix_objects(store: &Arc<dyn ObjectStore>, prefix: &Path) {
+    let mut locations = Vec::new();
+    let mut objects = store.list(Some(prefix));
+    while let Some(item) = objects.next().await {
+        match item {
+            Ok(meta) => locations.push(meta.location),
+            Err(object_store::Error::NotFound { .. }) => return,
+            Err(e) => {
+                log::warn!("failed to list objects under {prefix}: {e}");
+                return;
+            }
+        }
+    }
+    if locations.is_empty() {
+        return;
+    }
+    if let Err(e) = delete_files(store, locations).await {
+        log::warn!("failed to remove objects under {prefix}: {e}");
     }
 }
 
@@ -690,27 +711,6 @@ impl WriteCommit {
         result
     }
 
-    /// Publishes the files. Returns the indices of the files that are not
-    /// published, each with its error.
-    async fn publish_files(&self, files: &[StagedFile]) -> Vec<(usize, DataFusionError)> {
-        stream::iter(0..files.len())
-            .map(|i| async move {
-                let result = match files.get(i) {
-                    Some(file) => {
-                        self.publisher
-                            .publish(&self.table_path, &self.write_id, file)
-                            .await
-                    }
-                    None => internal_err!("missing staged file"),
-                };
-                result.err().map(|e| (i, e))
-            })
-            .buffer_unordered(PUBLISH_CONCURRENCY)
-            .filter_map(futures::future::ready)
-            .collect()
-            .await
-    }
-
     /// Makes the write visible. This must run to its end once it has started.
     ///
     /// The steps are in this order:
@@ -806,7 +806,10 @@ impl WriteCommit {
             }
         };
 
-        let failed = self.publish_files(&files).await;
+        let failed = self
+            .publisher
+            .publish_all(&self.table_path, &self.write_id, &files)
+            .await;
         if !failed.is_empty() {
             return Err(self
                 .undo(files, failed, moved_aside, had_success_file)
@@ -972,10 +975,10 @@ fn commit_state_unknown(message: impl Into<String>, source: DataFusionError) -> 
 }
 
 #[derive(Debug)]
-struct WriteCommitGates(HashMap<Uuid, Arc<AtomicU8>>);
+pub(crate) struct WriteCommitGates(HashMap<Uuid, Arc<AtomicU8>>);
 
 impl WriteCommitGates {
-    fn begin_publish(context: &TaskContext, write_id: &Uuid) -> Result<()> {
+    pub(crate) fn begin_publish(context: &TaskContext, write_id: &Uuid) -> Result<()> {
         let Some(gates) = context.session_config().get_extension::<Self>() else {
             return Ok(());
         };
@@ -999,25 +1002,46 @@ impl WriteCommitGates {
     }
 }
 
-#[derive(Debug, Default)]
-struct InProcessStagedState {
+#[derive(Debug)]
+struct InProcessWriteState<T> {
     closed: bool,
-    files: Vec<StagedFile>,
+    files: Vec<T>,
 }
 
-/// Shared state for a single write's in-process staged files (`local` mode).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct InProcessWriteFiles(Arc<Mutex<InProcessStagedState>>);
+impl<T> Default for InProcessWriteState<T> {
+    fn default() -> Self {
+        Self {
+            closed: false,
+            files: Vec::new(),
+        }
+    }
+}
 
-impl InProcessWriteFiles {
-    fn state(&self) -> std::sync::MutexGuard<'_, InProcessStagedState> {
+/// Shared state for a single write's in-process files (`local` mode).
+#[derive(Debug)]
+pub(crate) struct InProcessWriteFiles<T = StagedFile>(Arc<Mutex<InProcessWriteState<T>>>);
+
+impl<T> Clone for InProcessWriteFiles<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Default for InProcessWriteFiles<T> {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(InProcessWriteState::default())))
+    }
+}
+
+impl<T> InProcessWriteFiles<T> {
+    fn state(&self) -> std::sync::MutexGuard<'_, InProcessWriteState<T>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Moves the staged files of an outgoing writer batch into this shared registry
+    /// Moves the files of an outgoing writer batch into this shared registry
     /// before the writer task disarms its own guard, or returns an error without taking
-    /// any slot if [`CommitAbandonGuard`] has already closed the write.
-    pub(crate) fn take_from_slots(&self, slots: &mut [Option<StagedFile>]) -> Result<()> {
+    /// any slot if the commit abandon guard has already closed the write.
+    pub(crate) fn take_from_slots(&self, slots: &mut [Option<T>]) -> Result<()> {
         let mut state = self.state();
         if state.closed {
             return exec_err!("the write is canceled");
@@ -1030,13 +1054,13 @@ impl InProcessWriteFiles {
         Ok(())
     }
 
-    fn close_and_clear(&self) {
+    pub(crate) fn close_and_clear(&self) {
         let mut state = self.state();
         state.closed = true;
         state.files = Vec::new();
     }
 
-    fn close_and_take(&self) -> Vec<StagedFile> {
+    pub(crate) fn close_and_take(&self) -> Vec<T> {
         let mut state = self.state();
         state.closed = true;
         std::mem::take(&mut state.files)
@@ -1057,10 +1081,7 @@ impl InProcessStagedFiles {
             .and_then(|ext| ext.0.get(write_id).cloned())
     }
 
-    pub(crate) fn attach(
-        context: &TaskContext,
-        write_id: Uuid,
-    ) -> (Arc<TaskContext>, InProcessWriteFiles) {
+    fn attach(context: &TaskContext, write_id: Uuid) -> (Arc<TaskContext>, InProcessWriteFiles) {
         let shared = InProcessWriteFiles::default();
         let mut map = context
             .session_config()
@@ -1074,20 +1095,30 @@ impl InProcessStagedFiles {
     }
 }
 
-/// Removes leftover `_staged-<write_id>-*` objects on rename-based stores when
-/// a distributed write job fails or is canceled before [`FileWriteCommitExec`] publishes.
+#[derive(Debug, Clone, Copy)]
+enum CleanupTarget {
+    /// Listing table write on a rename store: delete only `_staged-<write_id>-*`
+    /// in `table_path` (or its parent directory when `table_path` is a non-directory
+    /// on `file:///`).
+    StagedOfWrite { write_id: Uuid, local_fs_root: bool },
+    /// Private checkpoint relation prefix: delete all objects under `table_path`.
+    Prefix,
+}
+
+/// Removes leftover uncommitted objects when a distributed write or checkpoint job
+/// fails or is canceled before its commit operator publishes.
 #[derive(Debug, Clone)]
 pub struct AbortedWriteCleanup {
     store: Arc<dyn ObjectStore>,
     table_path: Path,
-    write_id: Uuid,
-    local_fs_root: bool,
+    target: CleanupTarget,
     gate: Arc<AtomicU8>,
     initial_sweep_done: Arc<AtomicBool>,
 }
 
 impl AbortedWriteCleanup {
-    /// Extracts rename-store cleanup targets for any [`FileWriteCommitExec`] nodes in `plan`,
+    /// Extracts cleanup targets for any [`FileWriteCommitExec`] (rename stores) or
+    /// [`crate::remote_checkpoint::RemoteCheckpointCommitExec`] (all stores) nodes in `plan`,
     /// attaching shared publish gates to the returned [`TaskContext`] when non-empty.
     pub fn from_plan(
         plan: &Arc<dyn ExecutionPlan>,
@@ -1096,21 +1127,41 @@ impl AbortedWriteCleanup {
         let mut cleanups = Vec::new();
         let mut gates = HashMap::new();
         plan.apply(|node| {
-            if let Some(write) = node.downcast_ref::<FileWriteCommitExec>()
-                && let Publisher::Rename {
+            if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
+                if let Publisher::Rename {
                     store,
                     local_fs_root,
                 } = Publisher::try_new(context, &write.object_store_url)?
+                {
+                    let gate = gates
+                        .entry(write.write_id)
+                        .or_insert_with(|| Arc::new(AtomicU8::new(COMMIT_GATE_STAGING)))
+                        .clone();
+                    cleanups.push(Self {
+                        store,
+                        table_path: write.table_path.clone(),
+                        target: CleanupTarget::StagedOfWrite {
+                            write_id: write.write_id,
+                            local_fs_root,
+                        },
+                        gate,
+                        initial_sweep_done: Arc::new(AtomicBool::new(false)),
+                    });
+                }
+            } else if let Some(checkpoint) =
+                node.downcast_ref::<crate::remote_checkpoint::RemoteCheckpointCommitExec>()
             {
+                let store = context
+                    .runtime_env()
+                    .object_store(checkpoint.object_store_url())?;
                 let gate = gates
-                    .entry(write.write_id)
+                    .entry(checkpoint.write_id())
                     .or_insert_with(|| Arc::new(AtomicU8::new(COMMIT_GATE_STAGING)))
                     .clone();
                 cleanups.push(Self {
                     store,
-                    table_path: write.table_path.clone(),
-                    write_id: write.write_id,
-                    local_fs_root,
+                    table_path: checkpoint.prefix().clone(),
+                    target: CleanupTarget::Prefix,
                     gate,
                     initial_sweep_done: Arc::new(AtomicBool::new(false)),
                 });
@@ -1131,7 +1182,7 @@ impl AbortedWriteCleanup {
     }
 
     /// Atomically marks the write as aborted unless publication has already started.
-    /// Returns `true` when leftover staged objects should be swept.
+    /// Returns `true` when leftover uncommitted objects should be swept.
     pub fn mark_aborted(&self) -> bool {
         matches!(
             self.gate.compare_exchange(
@@ -1144,9 +1195,8 @@ impl AbortedWriteCleanup {
         )
     }
 
-    /// Spawns a detached task that removes leftover `_staged-<write_id>-*` objects
-    /// of this write from `table_path` (or its parent directory when `table_path` is
-    /// a non-directory on `file:///`) unless publication has already started.
+    /// Spawns a detached task that removes leftover uncommitted objects of this
+    /// write or checkpoint unless publication has already started.
     pub fn run(&self) -> BoxFuture<'static, ()> {
         if !self.mark_aborted() {
             return std::future::ready(()).boxed();
@@ -1154,12 +1204,21 @@ impl AbortedWriteCleanup {
         self.initial_sweep_done.store(true, Ordering::Release);
         let store = Arc::clone(&self.store);
         let table_path = self.table_path.clone();
-        let write_id = self.write_id;
-        let local_fs_root = self.local_fs_root;
+        let target = self.target;
         async move {
             let _ = tokio::spawn(async move {
-                let dir = staging_dir(local_fs_root, &table_path);
-                remove_leftover_objects(&store, &dir, &write_id).await;
+                match target {
+                    CleanupTarget::StagedOfWrite {
+                        write_id,
+                        local_fs_root,
+                    } => {
+                        let dir = staging_dir(local_fs_root, &table_path);
+                        remove_leftover_objects(&store, &dir, &write_id).await;
+                    }
+                    CleanupTarget::Prefix => {
+                        remove_prefix_objects(&store, &table_path).await;
+                    }
+                }
             })
             .await;
         }
@@ -1168,16 +1227,25 @@ impl AbortedWriteCleanup {
 }
 
 struct CommitAbandonGuard {
-    commit: WriteCommit,
+    publisher: Publisher,
+    table_path: Path,
+    write_id: Uuid,
     files: Vec<StagedFile>,
     in_process: InProcessWriteFiles,
     armed: bool,
 }
 
 impl CommitAbandonGuard {
-    fn new(commit: WriteCommit, in_process: InProcessWriteFiles) -> Self {
+    fn new(
+        publisher: Publisher,
+        table_path: Path,
+        write_id: Uuid,
+        in_process: InProcessWriteFiles,
+    ) -> Self {
         Self {
-            commit,
+            publisher,
+            table_path,
+            write_id,
             files: Vec::new(),
             in_process,
             armed: true,
@@ -1204,6 +1272,26 @@ impl CommitAbandonGuard {
         }
         files
     }
+
+    async fn abort_abandoned(&mut self) {
+        let files = self.take_abandoned();
+        if files.is_empty() {
+            return;
+        }
+        log::warn!(
+            "removing {} staged files of the write {} to {}, which are not published",
+            files.len(),
+            self.write_id,
+            self.table_path
+        );
+        let publisher = self.publisher.clone();
+        let table_path = self.table_path.clone();
+        let write_id = self.write_id;
+        // The files are removed whether or not the task is awaited.
+        let _ =
+            tokio::spawn(async move { publisher.abort_all(&table_path, &write_id, &files).await })
+                .await;
+    }
 }
 
 impl Drop for CommitAbandonGuard {
@@ -1215,18 +1303,26 @@ impl Drop for CommitAbandonGuard {
         if files.is_empty() {
             return;
         }
-        let commit = self.commit.clone();
+        let publisher = self.publisher.clone();
+        let table_path = self.table_path.clone();
+        let write_id = self.write_id;
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
-                    commit.remove(files).await;
+                    log::warn!(
+                        "removing {} staged files of the write {} to {}, which are not published",
+                        files.len(),
+                        write_id,
+                        table_path
+                    );
+                    publisher.abort_all(&table_path, &write_id, &files).await;
                 });
             }
             Err(e) => log::warn!(
                 "{} staged files of the write {} to {} are not removed: {e}",
                 files.len(),
-                commit.write_id,
-                commit.table_path
+                write_id,
+                table_path
             ),
         }
     }
@@ -1446,7 +1542,12 @@ impl ExecutionPlan for FileWriteCommitExec {
             // Declare `guard` before `input` so `input` drops first on cancellation
             // or error, stopping any in-process writer tasks before `guard` aborts
             // already-received staged files.
-            let mut guard = CommitAbandonGuard::new(commit.clone(), in_process);
+            let mut guard = CommitAbandonGuard::new(
+                commit.publisher.clone(),
+                commit.table_path.clone(),
+                commit.write_id,
+                in_process,
+            );
             let mut input = input;
             let mut outputs = WriterOutputs::default();
             let mut read_error = None;
@@ -1468,10 +1569,7 @@ impl ExecutionPlan for FileWriteCommitExec {
             }
             drop(input);
             if let Some(e) = read_error {
-                let files = guard.take_abandoned();
-                if !files.is_empty() {
-                    commit.remove(files).await;
-                }
+                guard.abort_abandoned().await;
                 return Err(e);
             }
             let (count, any_retried) = match outputs.finish().and_then(|res| {
@@ -1479,10 +1577,7 @@ impl ExecutionPlan for FileWriteCommitExec {
             }) {
                 Ok(res) => res,
                 Err(e) => {
-                    let files = guard.take_abandoned();
-                    if !files.is_empty() {
-                        commit.remove(files).await;
-                    }
+                    guard.abort_abandoned().await;
                     return Err(e);
                 }
             };
@@ -3221,7 +3316,12 @@ mod tests {
             let commit = write.write_commit(false);
             let ctx = write.context()?;
             let (input_ctx, in_process) = InProcessStagedFiles::attach(&ctx, commit.write_id);
-            let mut guard = CommitAbandonGuard::new(commit.clone(), in_process);
+            let mut guard = CommitAbandonGuard::new(
+                commit.publisher.clone(),
+                commit.table_path.clone(),
+                commit.write_id,
+                in_process,
+            );
             let writer_registry = InProcessStagedFiles::for_write(&input_ctx, &commit.write_id)
                 .ok_or_else(|| internal_datafusion_err!("missing in-process registry"))?;
 
@@ -3257,7 +3357,6 @@ mod tests {
         }
         Ok(())
     }
-
     #[tokio::test]
     async fn test_commit_on_local_filesystem_with_regular_file_at_table_root() -> Result<()> {
         let dir = tempfile::tempdir()?;

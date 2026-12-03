@@ -195,7 +195,6 @@ datafusion-common = { version = "56.0.0", features = ["object_store"] }
 datafusion-datasource = { version = "56.0.0" }
 datafusion-datasource-avro = { version = "56.0.0" }
 datafusion-datasource-json = { version = "56.0.0" }
-datafusion-datasource-parquet = { version = "56.0.0" }
 datafusion-expr = { version = "56.0.0", default-features = false }
 datafusion-expr-common = { version = "56.0.0" }
 datafusion-proto = { version = "56.0.0" }

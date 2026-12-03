@@ -40,7 +40,7 @@ use crate::listing::writer::task::{
 };
 
 /// The size in bytes of the parts in which a file is uploaded.
-const UPLOAD_PART_SIZE: usize = 10 * 1024 * 1024;
+pub(crate) const UPLOAD_PART_SIZE: usize = 10 * 1024 * 1024;
 
 /// The largest number of parts of a multipart upload that object stores accept.
 /// This is the limit of Amazon S3 and Google Cloud Storage.

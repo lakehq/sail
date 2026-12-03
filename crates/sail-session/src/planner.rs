@@ -51,6 +51,10 @@ use sail_data_source::formats::console::ConsolePhysicalPlanner;
 use sail_data_source::formats::noop::NoopPhysicalPlanner;
 use sail_data_source::formats::python::PythonPhysicalPlanner;
 use sail_data_source::listing::planner::ListingPhysicalPlanner;
+use sail_data_source::remote_checkpoint::{
+    CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
+    checkpoint_storage_schema,
+};
 use sail_delta_lake::logical::DeltaMetadataAggregateRewriter;
 use sail_delta_lake::physical::DeltaPhysicalPlanner;
 use sail_iceberg::IcebergPhysicalPlanner;
@@ -84,10 +88,6 @@ use sail_physical_plan::partition_layout::has_layout_or_sort_on_spine;
 use sail_physical_plan::range::RangeExec;
 use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
 use sail_physical_plan::range_sample::RangePartitionSampleExec;
-use sail_physical_plan::remote_checkpoint::{
-    CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
-    checkpoint_storage_schema,
-};
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::schema_pivot::SchemaPivotExec;
 use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};
@@ -348,11 +348,44 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
             let registry = session.extension::<RemoteCheckpointRegistry>()?;
             let (object_store_url, prefix) =
                 registry.resolve_relation(session.runtime_env().as_ref(), node.relation_id())?;
-            let storage_schema = checkpoint_storage_schema(node.logical_schema());
-            let output_partitioning =
+            let raw_storage_schema = checkpoint_storage_schema(node.logical_schema());
+            RemoteCheckpointWriteExec::validate_session_parquet_options(
+                session.config_options(),
+                &raw_storage_schema,
+            )?;
+            let (logical_schema, storage_schema) =
+                RemoteCheckpointWriteExec::normalize_checkpoint_schemas(
+                    node.logical_schema(),
+                    &raw_storage_schema,
+                );
+            let types_changed = storage_schema != raw_storage_schema;
+            let raw_partitioning =
                 checkpoint_schema_partitioning(input.output_partitioning(), &storage_schema)?;
+            let output_partitioning = match raw_partitioning {
+                Partitioning::Range(range) if types_changed => {
+                    Partitioning::UnknownPartitioning(range.partition_count())
+                }
+                Partitioning::Hash(exprs, n)
+                    if types_changed
+                        && !exprs.iter().all(|expr| {
+                            expr.downcast_ref::<Column>().is_some_and(|col| {
+                                raw_storage_schema
+                                    .fields()
+                                    .get(col.index())
+                                    .zip(storage_schema.fields().get(col.index()))
+                                    .is_some_and(|(raw, norm)| raw.data_type() == norm.data_type())
+                            })
+                        }) =>
+                {
+                    Partitioning::UnknownPartitioning(n)
+                }
+                other => other,
+            };
             let output_ordering = input
                 .output_ordering()
+                .filter(|ordering| {
+                    !types_changed || ordering.iter().all(|sort| sort.expr.is::<Column>())
+                })
                 .map(|ordering| checkpoint_schema_ordering(ordering, &storage_schema))
                 .transpose()?;
             let writer: Arc<dyn ExecutionPlan> = Arc::new(RemoteCheckpointWriteExec::try_new(
@@ -367,7 +400,7 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 node.relation_id().to_string(),
                 object_store_url,
                 prefix,
-                Arc::clone(node.logical_schema()),
+                logical_schema,
                 storage_schema,
                 output_partitioning,
                 output_ordering,

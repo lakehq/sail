@@ -36,6 +36,7 @@ use sail_catalog_system::physical_plan::SystemTableExec;
 use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::commit::FileWriteCommitExec;
+use sail_data_source::remote_checkpoint::RemoteCheckpointCommitExec;
 use sail_delta_lake::physical_plan::DeltaCommitExec;
 use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
@@ -48,7 +49,6 @@ use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
 use sail_physical_plan::range_split::{
     RangeChannelExec, RangeResampleDecisionExec, RangeResampleExec, RangeSplitPointsExec,
 };
-use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::scalar_subquery::reads_scalar_subquery;
 use sail_physical_plan::shared_cte::{
@@ -1783,11 +1783,11 @@ mod tests {
     use sail_celeborn::common::PartitionSplitMode;
     use sail_data_source::listing::commit::FileWriteCommitExec;
     use sail_data_source::listing::writer::exec::FileWriteExec;
+    use sail_data_source::remote_checkpoint::RemoteCheckpointCommitExec;
     use sail_physical_plan::barrier::BarrierExec;
     use sail_physical_plan::catalog_command::CatalogCommandExec;
     use sail_physical_plan::coalesce::CoalesceExec;
     use sail_physical_plan::key_distribution::KeyDistributionExec;
-    use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
     use sail_physical_plan::repartition::ExplicitRepartitionExec;
 
     use super::{JobGraph, JobGraphOptions, create_scalar_subquery_input};

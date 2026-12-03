@@ -20,7 +20,7 @@ use sail_common_datafusion::parquet_schema::sanitize_parquet_arrow_schema;
 /// their own, and can have more values together than narrow keys can refer to.
 /// The columns of the Parquet schema do not depend on the dictionaries,
 /// and the rows are written with the keys that they have.
-pub(super) fn file_schema(schema: &SchemaRef) -> SchemaRef {
+pub(crate) fn file_schema(schema: &SchemaRef) -> SchemaRef {
     sanitize_parquet_arrow_schema(schema).unwrap_or_else(|| Arc::clone(schema))
 }
 
@@ -30,7 +30,7 @@ pub(super) fn file_schema(schema: &SchemaRef) -> SchemaRef {
 /// and it fails or panics for them when the Parquet schema is created or
 /// when the first rows are encoded. A write is therefore rejected
 /// before it starts if one of its columns has such a data type.
-pub(super) fn check_file_columns<'a>(columns: impl IntoIterator<Item = &'a Field>) -> Result<()> {
+pub(crate) fn check_file_columns<'a>(columns: impl IntoIterator<Item = &'a Field>) -> Result<()> {
     for column in columns {
         if let Some(data_type) = find_unsupported_type(column.data_type()) {
             let name = column.name();

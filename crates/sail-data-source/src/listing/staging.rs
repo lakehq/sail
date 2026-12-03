@@ -168,7 +168,7 @@ pub(crate) fn staging_dir(local_fs_root: bool, table_path: &Path) -> Path {
 
 /// Maximum concurrent object-store requests when publishing or aborting staged files
 /// at job end, hiding per-request latency while bounding connection and prefix load.
-pub(crate) const PUBLISH_CONCURRENCY: usize = 64;
+const PUBLISH_CONCURRENCY: usize = 64;
 
 /// How a file that a writer task has uploaded becomes visible.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -424,6 +424,28 @@ impl Publisher {
         }
     }
 
+    /// Publishes all files concurrently, returning the indices of any files that
+    /// could not be published alongside their errors.
+    pub(crate) async fn publish_all(
+        &self,
+        table_path: &Path,
+        write_id: &Uuid,
+        files: &[StagedFile],
+    ) -> Vec<(usize, DataFusionError)> {
+        stream::iter(0..files.len())
+            .map(|i| async move {
+                let result = match files.get(i) {
+                    Some(file) => self.publish(table_path, write_id, file).await,
+                    None => internal_err!("missing staged file"),
+                };
+                result.err().map(|e| (i, e))
+            })
+            .buffer_unordered(PUBLISH_CONCURRENCY)
+            .filter_map(futures::future::ready)
+            .collect()
+            .await
+    }
+
     /// Removes what the files occupy before they are published.
     /// The requests are limited as the requests that publish files are.
     pub(crate) async fn abort_all(&self, table_path: &Path, write_id: &Uuid, files: &[StagedFile]) {
@@ -506,11 +528,19 @@ enum UploadState {
 }
 
 impl StagedUpload {
-    /// Creates an upload that writes the file to its location, for the tests
-    /// of the file writer that read the file without a commit.
-    #[cfg(test)]
-    pub(crate) fn direct(store: Arc<dyn ObjectStore>, location: Path, part_size: usize) -> Self {
-        let writer = BufWriter::with_capacity(store, location.clone(), part_size);
+    /// Creates an upload that writes the file directly to `location` without
+    /// staging under a hidden name or deferring multipart completion.
+    ///
+    /// Used for private checkpoint prefixes (which are invisible until registered
+    /// in `RemoteCheckpointRegistry`) and file writer unit tests.
+    pub(crate) fn direct(
+        store: Arc<dyn ObjectStore>,
+        location: Path,
+        part_size: usize,
+        max_concurrency: usize,
+    ) -> Self {
+        let writer = BufWriter::with_capacity(store, location.clone(), part_size)
+            .with_max_concurrency(max_concurrency);
         Self {
             inner: UploadState::Rename {
                 writer: Box::new(writer),
@@ -604,6 +634,19 @@ impl StagedUpload {
         };
         self.inner = UploadState::Finished(publish.clone());
         Ok(publish)
+    }
+}
+
+impl Drop for StagedUpload {
+    fn drop(&mut self) {
+        if let UploadState::Rename { mut writer, .. } =
+            std::mem::replace(&mut self.inner, UploadState::Failed)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = writer.abort().await;
+            });
+        }
     }
 }
 

@@ -219,7 +219,7 @@ fn file_writer(
     part_size: usize,
     resources: Arc<EncodeResources>,
 ) -> Result<ParquetFileWriter> {
-    let upload = StagedUpload::direct(store, location.clone(), part_size);
+    let upload = StagedUpload::direct(store, location.clone(), part_size, MAX_UPLOAD_CONCURRENCY);
     ParquetFileWriter::try_new(
         upload,
         location,

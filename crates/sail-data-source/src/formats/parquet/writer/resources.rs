@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
 use datafusion::parquet::errors::{ParquetError, Result};
 use datafusion::physical_plan::metrics::Time;
 use sail_common::process_memory::available_memory;
@@ -26,7 +26,7 @@ const QUEUE_PER_JOB: usize = 1;
 /// The smallest row-group byte limit imposed under memory pressure, and the
 /// smallest flushable row-group memory that triggers an early row-group flush
 /// at the process memory ceiling.
-pub(super) const MIN_DYNAMIC_ROW_GROUP_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MIN_DYNAMIC_ROW_GROUP_BYTES: usize = 4 * 1024 * 1024;
 
 /// The share of [`available_memory`] shared across active row groups when
 /// process writer memory exceeds half of that budget (`available_memory / 24`).
@@ -41,7 +41,7 @@ const RECLAIM_CEILING_DIVISOR: u64 = 8;
 /// their jobs that wait for that, the size of the input of a job, and the
 /// process memory bounds.
 #[derive(Debug)]
-pub(super) struct EncodeLimits {
+pub(crate) struct EncodeLimits {
     /// The largest size of the input that the jobs of a row group receive at a time.
     slab_bytes: usize,
     /// The size of the input that the job of a column receives at a time.
@@ -159,7 +159,7 @@ impl EncodeLimits {
     /// The limits that all files of this process share. The number of jobs
     /// that encode at the same time follows from the number of worker threads
     /// of the runtime that calls this first.
-    pub(super) fn of_process() -> Arc<Self> {
+    pub(crate) fn of_process() -> Arc<Self> {
         Arc::clone(PROCESS_LIMITS.get_or_init(Self::new))
     }
 
@@ -196,7 +196,7 @@ impl EncodeLimits {
 }
 
 /// What the files of a writer task share for encoding.
-pub(super) struct EncodeResources {
+pub(crate) struct EncodeResources {
     limits: Arc<EncodeLimits>,
     pool: Arc<dyn MemoryPool>,
     reserved: AtomicUsize,
@@ -211,7 +211,7 @@ impl Drop for EncodeResources {
 
 impl EncodeResources {
     /// Creates the resources of a writer task.
-    pub(super) fn new(
+    pub(crate) fn new(
         limits: Arc<EncodeLimits>,
         pool: Arc<dyn MemoryPool>,
         elapsed_compute: Time,
@@ -236,7 +236,7 @@ impl EncodeResources {
     }
 
     /// Updates the memory recorded for this task in [`EncodeLimits`].
-    pub(super) fn record_memory(&self, bytes: usize) {
+    pub(crate) fn record_memory(&self, bytes: usize) {
         let prev = self.reserved.swap(bytes, Ordering::AcqRel);
         if bytes >= prev {
             self.limits
@@ -250,7 +250,7 @@ impl EncodeResources {
     }
 
     /// Whether the memory recorded across the process exceeds the reclaim ceiling.
-    pub(super) fn is_over_ceiling(&self) -> bool {
+    pub(crate) fn is_over_ceiling(&self) -> bool {
         self.limits.used_bytes.load(Ordering::Acquire) > self.limits.reclaim_ceiling
     }
 
@@ -310,4 +310,25 @@ impl EncodeResources {
     pub(super) fn elapsed_compute(&self) -> &Time {
         &self.elapsed_compute
     }
+}
+
+/// Reserves the memory of files in the memory pool, and returns whether
+/// the memory pool has the memory.
+///
+/// The write fails when the memory that the files have needed since
+/// the last call is more than the memory pool has in total.
+pub(crate) fn try_reserve(
+    reservation: &MemoryReservation,
+    pool: &Arc<dyn MemoryPool>,
+    size: usize,
+) -> datafusion_common::Result<bool> {
+    let Err(error) = reservation.try_resize(size) else {
+        return Ok(true);
+    };
+    if let MemoryLimit::Finite(limit) = pool.memory_limit()
+        && size.saturating_sub(reservation.size()) > limit
+    {
+        return Err(error);
+    }
+    Ok(false)
 }

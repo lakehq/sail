@@ -134,6 +134,9 @@ use sail_data_source::formats::text::source::TextSource;
 use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_data_source::listing::writer::exec::{FileWriteExec, FileWriteSink};
 use sail_data_source::options::r#gen::RateReadOptions;
+use sail_data_source::remote_checkpoint::{
+    CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
+};
 use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
     DeltaCommitContext, DeltaCommitExec, DeltaDecodePath, DeltaDiscoveryExec, DeltaLogReplayExec,
@@ -337,9 +340,6 @@ use sail_physical_plan::range_sample::{RangePartitionResampleExec, RangePartitio
 use sail_physical_plan::range_split::{
     RangeChannelExec, RangeResampleDecisionExec, RangeResampleExec, RangeSampleOptions,
     RangeSplitPointsExec,
-};
-use sail_physical_plan::remote_checkpoint::{
-    CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
 };
 use sail_physical_plan::schema_pivot::SchemaPivotExec;
 use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};

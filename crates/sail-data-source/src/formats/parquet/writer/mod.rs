@@ -3,9 +3,9 @@
 mod encoder;
 pub(crate) mod file;
 mod list_view;
-mod resources;
-mod schema;
-mod sorting;
+pub(crate) mod resources;
+pub(crate) mod schema;
+pub(crate) mod sorting;
 #[cfg(test)]
 mod task;
 mod zstd_store;

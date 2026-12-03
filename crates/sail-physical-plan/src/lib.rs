@@ -15,7 +15,6 @@ pub mod range;
 pub mod range_repartition;
 pub mod range_sample;
 pub mod range_split;
-pub mod remote_checkpoint;
 pub mod repartition;
 pub mod scalar_subquery;
 pub mod schema_pivot;
