@@ -1204,3 +1204,198 @@ def test_parquet_write_rejects_invalid_arrow_decimal_at_plan_time(spark, tmp_pat
     with pytest.raises(Exception, match=ree_err_part):
         df_ree.write.partitionBy("r").parquet(str(out_ree_part))
     assert not out_ree_part.exists()
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Standalone DataFrameWriter.sortBy writes Parquet SortingColumn in Sail")
+def test_parquet_write_sort_by_metadata_and_row_order(spark, tmp_path):
+    df = spark.createDataFrame(
+        [(0, 30, "b"), (1, 10, "c"), (0, 10, "a"), (1, 20, "a"), (0, 20, "z")],
+        schema="p INT, x INT, y STRING",
+    )
+
+    # 1. Multi-column `sortBy("x", "y")` writes sorted rows and Parquet `SortingColumn` metadata.
+    out_plain = tmp_path / "sort_plain"
+    df.coalesce(1).write.sortBy("x", "y").parquet(str(out_plain))
+    (f_plain,) = data_files(out_plain)
+    pf_plain = pq.ParquetFile(out_plain / f_plain)
+    assert [(sc.column_index, sc.descending) for sc in pf_plain.metadata.row_group(0).sorting_columns] == [
+        (1, False),
+        (2, False),
+    ]
+    rows_plain = list(
+        zip(
+            pf_plain.read().column("x").to_pylist(),
+            pf_plain.read().column("y").to_pylist(),
+            strict=True,
+        )
+    )
+    assert rows_plain == sorted(rows_plain)
+
+    # 2. Case-insensitive `sortBy("X")` and column literally named `#0`.
+    out_ci = tmp_path / "sort_ci"
+    df.coalesce(1).write.sortBy("X").parquet(str(out_ci))
+    (f_ci,) = data_files(out_ci)
+    pf_ci = pq.ParquetFile(out_ci / f_ci)
+    assert [(sc.column_index, sc.descending) for sc in pf_ci.metadata.row_group(0).sorting_columns] == [(1, False)]
+    assert pf_ci.read().column("x").to_pylist() == [10, 10, 20, 20, 30]
+
+    out_hash = tmp_path / "sort_hash_col"
+    df.selectExpr("x AS `#0`", "y").coalesce(1).write.sortBy("#0").parquet(str(out_hash))
+    (f_hash,) = data_files(out_hash)
+    pf_hash = pq.ParquetFile(out_hash / f_hash)
+    assert [(sc.column_index, sc.descending) for sc in pf_hash.metadata.row_group(0).sorting_columns] == [(0, False)]
+    assert pf_hash.read().column("#0").to_pylist() == [10, 10, 20, 20, 30]
+
+    # 3. `partitionBy("p").sortBy("x")` and `partitionBy("p").sortBy("p", "x")` sort data within each file.
+    for sub, cols in [("sort_part_x", ("x",)), ("sort_part_px", ("p", "x"))]:
+        out_part = tmp_path / sub
+        df.write.partitionBy("p").sortBy(*cols).parquet(str(out_part))
+        files = data_files(out_part)
+        assert len(files) >= 2
+        for rel in files:
+            pf = pq.ParquetFile(out_part / rel)
+            assert [(sc.column_index, sc.descending) for sc in pf.metadata.row_group(0).sorting_columns] == [(0, False)]
+            vals = pf.read().column("x").to_pylist()
+            assert vals == sorted(vals)
+
+    # 4. Duplicate sort column (case-insensitive) raises `[COLUMN_ALREADY_EXISTS]`, and
+    #    missing names (including zero-arg SQL built-ins like `user` / `current_date`) raise `[UNRESOLVED_COLUMN]`.
+    with pytest.raises(Exception, match="COLUMN_ALREADY_EXISTS"):
+        df.write.sortBy("x", "X").parquet(str(tmp_path / "sort_dup"))
+    for missing in ["missing", "user", "current_date"]:
+        with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
+            df.write.sortBy(missing).parquet(str(tmp_path / f"sort_missing_{missing}"))
+
+    # 5. Narrow `Dictionary(Int8, Utf8)` input with >128 distinct values across files sorts cleanly
+    #    under both plain (`local` / `local-cluster`) and explicit `repartition` writes.
+    dict_src = tmp_path / "dict_int8_src"
+    dict_src.mkdir()
+    dict_type = pa.dictionary(pa.int8(), pa.string())
+    for batch_idx in range(3):
+        vals = [f"k_{batch_idx:02d}_{i:03d}" for i in range(90, -1, -1)]
+        arr = pa.DictionaryArray.from_arrays(
+            pa.array(range(len(vals)), type=pa.int8()), pa.array(vals, type=pa.string())
+        )
+        pq.write_table(pa.table({"x": arr.cast(dict_type)}), dict_src / f"part-{batch_idx}.parquet")
+    for sub, repart in [("sort_dict_plain", None), ("sort_dict_repart", 2)]:
+        dict_dst = tmp_path / sub
+        src_df = spark.read.parquet(str(dict_src))
+        if repart is not None:
+            src_df = src_df.repartition(repart)
+        src_df.write.sortBy("x").parquet(str(dict_dst))
+        all_vals = []
+        for rel in data_files(dict_dst):
+            pf = pq.ParquetFile(dict_dst / rel)
+            assert [(sc.column_index, sc.descending) for sc in pf.metadata.row_group(0).sorting_columns] == [(0, False)]
+            vals = pf.read().column("x").to_pylist()
+            assert vals == sorted(vals)
+            all_vals.extend(vals)
+        assert len(all_vals) == 273
+
+    # 6. `sortBy` also resolves cleanly for CSV, JSON, and Delta writes.
+    df.write.sortBy("x").csv(str(tmp_path / "sort_csv"))
+    df.write.sortBy("x").json(str(tmp_path / "sort_json"))
+    out_delta = tmp_path / "sort_delta"
+    df.select("x", "y").write.format("delta").sortBy("x").save(str(out_delta))
+    assert [r.x for r in spark.read.format("delta").load(str(out_delta)).orderBy("x", "y").collect()] == [
+        10,
+        10,
+        20,
+        20,
+        30,
+    ]
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Standalone DataFrameWriter.sortBy saveAsTable is a Sail extension")
+def test_save_as_table_sort_by_null_ordering_and_append_consistency(spark, tmp_path):
+    table = f"t_sort_by_nulls_{re.sub(r'[^a-zA-Z0-9_]', '_', tmp_path.name)}"
+    location = tmp_path / "tbl"
+    try:
+        df1 = spark.createDataFrame(
+            [(0, 30, "b"), (1, 10, "c"), (0, None, "z"), (0, 10, "a"), (1, 20, None)],
+            schema="p INT, x INT, y STRING",
+        )
+        df1.coalesce(1).write.mode("overwrite").format("parquet").option("path", str(location)).sortBy("x").saveAsTable(
+            table
+        )
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_first()).collect()] == [
+            None,
+            10,
+            10,
+            20,
+            30,
+        ]
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_last()).collect()] == [
+            10,
+            10,
+            20,
+            30,
+            None,
+        ]
+
+        df2 = spark.createDataFrame(
+            [(0, 99, "z"), (0, None, "m"), (0, 5, "a"), (0, 50, "k")],
+            schema="p INT, x INT, y STRING",
+        )
+        df2.coalesce(1).write.mode("append").format("parquet").saveAsTable(table)
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_first()).collect()] == [
+            None,
+            None,
+            5,
+            10,
+            10,
+            20,
+            30,
+            50,
+            99,
+        ]
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_last()).collect()] == [
+            5,
+            10,
+            10,
+            20,
+            30,
+            50,
+            99,
+            None,
+            None,
+        ]
+
+        spark.sql(f"INSERT INTO {table} VALUES (0, 42, 'q'), (0, NULL, 'n'), (0, 1, 'a')")  # noqa: S608
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_first()).collect()] == [
+            None,
+            None,
+            None,
+            1,
+            5,
+            10,
+            10,
+            20,
+            30,
+            42,
+            50,
+            99,
+        ]
+        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_last()).collect()] == [
+            1,
+            5,
+            10,
+            10,
+            20,
+            30,
+            42,
+            50,
+            99,
+            None,
+            None,
+            None,
+        ]
+        written = data_files(location)
+        assert len(written) >= 3
+        for rel in written:
+            pf = pq.ParquetFile(location / rel)
+            assert [
+                (sc.column_index, sc.descending, sc.nulls_first) for sc in pf.metadata.row_group(0).sorting_columns
+            ] == [(1, False, True)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

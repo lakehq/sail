@@ -335,10 +335,13 @@ impl WriterInputExec {
         };
 
         if has_query_partitions(&analyzed_input) {
-            let input = if partition_keys.is_empty() {
-                analyzed_input
-            } else {
+            let needs_plain_dicts = !partition_keys.is_empty()
+                || (*explicit_ordering
+                    && query_sort.as_ref().is_some_and(|s| s.surviving.is_some()));
+            let input = if needs_plain_dicts {
                 without_dictionary_columns(analyzed_input)?
+            } else {
+                analyzed_input
             };
             let (req, file_ord) = match query_sort {
                 Some(sort) => {
@@ -411,8 +414,13 @@ impl WriterInputExec {
                     file_ord,
                 )))
             } else {
+                let input = if *explicit_ordering && file_ord.is_some() {
+                    without_dictionary_columns(analyzed_input)?
+                } else {
+                    analyzed_input
+                };
                 Ok(Arc::new(Self::new(
-                    analyzed_input,
+                    input,
                     WriterInputMode::Passthrough,
                     req,
                     file_ord,
@@ -516,5 +524,54 @@ impl ExecutionPlan for WriterInputExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         self.input.execute(partition, context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::compute::SortOptions;
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    use super::*;
+
+    #[test]
+    fn explicit_sort_strips_dictionary_columns_across_all_modes() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "x",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("x", 0)),
+            SortOptions::default(),
+        )])
+        .ok_or_else(|| {
+            datafusion_common::internal_datafusion_err!("expected non-empty ordering")
+        })?;
+
+        // 1. SinglePartition (`local` plain write)
+        let local_input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let local_exec =
+            WriterInputExec::unresolved(local_input, vec![], 4, true, Some(ordering.clone()))
+                .resolve()?;
+        assert_eq!(local_exec.schema().field(0).data_type(), &DataType::Utf8);
+
+        // 2. Passthrough (`local-cluster` plain write)
+        let cluster_input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let cluster_exec =
+            WriterInputExec::unresolved(cluster_input, vec![], 4, false, Some(ordering.clone()))
+                .resolve()?;
+        assert_eq!(cluster_exec.schema().field(0).data_type(), &DataType::Utf8);
+
+        // 3. QueryPartitions (`repartition` / `coalesce` write)
+        let repart_input: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalesceExec::new(Arc::new(EmptyExec::new(schema)), 2));
+        let repart_exec =
+            WriterInputExec::unresolved(repart_input, vec![], 4, false, Some(ordering))
+                .resolve()?;
+        assert_eq!(repart_exec.schema().field(0).data_type(), &DataType::Utf8);
+        Ok(())
     }
 }
