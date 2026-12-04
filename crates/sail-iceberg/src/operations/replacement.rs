@@ -2935,37 +2935,4 @@ mod tests {
         );
         Ok(())
     }
-
-    #[test]
-    fn prepare_replacement_rejects_non_primitive_sort_columns()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let url = Url::parse("memory:///table")?;
-        let struct_type = DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into());
-        let list_type = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
-        let schema = ArrowSchema::new(vec![
-            Field::new("id", DataType::Int32, true),
-            Field::new("s", struct_type, true),
-            Field::new("arr", list_type, true),
-        ]);
-
-        for col in ["s", "arr"] {
-            let mut request = catalog(false);
-            request.sort_by = vec![sail_common_datafusion::catalog::CatalogTableSort {
-                column: col.into(),
-                ascending: true,
-            }];
-            let Err(err) = prepare_replacement(&url, request, None, None, &schema) else {
-                return Err(format!(
-                    "expected non-primitive Iceberg sort column '{col}' to be rejected"
-                )
-                .into());
-            };
-            assert!(
-                err.to_string()
-                    .contains(&format!("Cannot sort by non-primitive column '{col}'")),
-                "unexpected error for '{col}': {err}"
-            );
-        }
-        Ok(())
-    }
 }

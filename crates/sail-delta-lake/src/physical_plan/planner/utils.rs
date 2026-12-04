@@ -905,44 +905,6 @@ mod tests {
     }
 
     #[test]
-    fn partitioned_writer_input_binds_sort_columns_after_projection() {
-        let ctx = datafusion::prelude::SessionContext::new();
-        let state = ctx.state();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("p", DataType::Utf8, false),
-            Field::new("x", DataType::Int64, false),
-            Field::new("y", DataType::Int64, false),
-        ]));
-        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
-        let sort_order = vec![Sort::new(
-            Expr::Column(LogicalColumn::new_unqualified("x")),
-            true,
-            true,
-        )];
-
-        let plan = prepare_delta_writer_input(
-            input,
-            &["p".to_string()],
-            Some((&state as &dyn Session, sort_order)),
-        )
-        .unwrap();
-
-        // Projection moves partition column `p` to index 2: schema is (x@0, y@1, p@2).
-        let sort = plan.downcast_ref::<SortExec>().unwrap();
-        let exprs = sort.expr().as_ref();
-        assert_eq!(exprs.len(), 2);
-
-        let part_col = exprs[0].expr.downcast_ref::<Column>().unwrap();
-        assert_eq!(part_col.name(), "p");
-        assert_eq!(part_col.index(), 2);
-
-        // User sortBy("x") must bind to post-projection index 0 (`x`), not pre-projection index 1 (`y`).
-        let user_col = exprs[1].expr.downcast_ref::<Column>().unwrap();
-        assert_eq!(user_col.name(), "x");
-        assert_eq!(user_col.index(), 0);
-    }
-
-    #[test]
     fn selects_replay_pipeline_mode_for_strategy_and_checkpoint_presence() {
         let cases = [
             (

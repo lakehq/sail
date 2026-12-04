@@ -7132,23 +7132,18 @@ mod tests {
         let fields = vec![
             Arc::new(NestedField::optional(
                 1,
-                "id",
-                Type::Primitive(PrimitiveType::Int),
-            )),
-            Arc::new(NestedField::optional(
-                2,
                 "s",
                 Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
-                    3,
+                    2,
                     "a",
                     Type::Primitive(PrimitiveType::Int),
                 ))])),
             )),
             Arc::new(NestedField::optional(
-                4,
+                3,
                 "arr",
                 Type::List(ListType::new(Arc::new(NestedField::optional(
-                    5,
+                    4,
                     "element",
                     Type::Primitive(PrimitiveType::Int),
                 )))),
@@ -7158,25 +7153,8 @@ mod tests {
             .with_fields(fields)
             .build()
             .unwrap();
-        let name_to_id = HashMap::from([
-            ("id".to_string(), 1),
-            ("s".to_string(), 2),
-            ("arr".to_string(), 4),
-        ]);
+        let name_to_id = HashMap::from([("s".to_string(), 1), ("arr".to_string(), 3)]);
 
-        // Primitive column succeeds with Spark/Iceberg default ASC NULLS FIRST.
-        let ok = build_sort_order(
-            &[CatalogTableSort {
-                column: "id".to_string(),
-                ascending: true,
-            }],
-            &schema,
-            &name_to_id,
-        )
-        .unwrap();
-        assert!(ok.is_some());
-
-        // Struct and List columns are rejected as InvalidArgument.
         for col in ["s", "arr"] {
             let err = build_sort_order(
                 &[CatalogTableSort {

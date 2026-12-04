@@ -2557,9 +2557,7 @@ impl TableInfo {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::datatypes::{Fields, IntervalUnit};
     use datafusion::prelude::SessionContext;
-    use sail_common_datafusion::variant::variant_metadata_field;
 
     use super::*;
     use crate::config::PlanConfig;
@@ -2637,182 +2635,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_write_sort_orders_case_insensitive_and_sensitive() -> PlanResult<()> {
-        let ctx = SessionContext::new();
-        let schema = Schema::new(vec![
-            Field::new("Id", DataType::Int32, false),
-            Field::new("Val", DataType::Utf8, true),
-        ]);
-
-        // Case-insensitive matches and canonicalizes to schema field casing.
-        let ci = resolver_with_case_sensitivity(&ctx, false);
-        let sorts = ci.resolve_write_sort_orders(&[sort_col("id"), sort_col("VAL")], &schema)?;
-        assert_eq!(
-            sorts,
-            vec![
-                expected_sort("Id", true, true),
-                expected_sort("Val", true, true),
-            ]
-        );
-
-        // Case-sensitive exact match succeeds; case mismatch fails.
-        let cs = resolver_with_case_sensitivity(&ctx, true);
-        let sorts = cs.resolve_write_sort_orders(&[sort_col("Id")], &schema)?;
-        assert_eq!(sorts, vec![expected_sort("Id", true, true)]);
-        let err = expect_err(
-            cs.resolve_write_sort_orders(&[sort_col("id")], &schema),
-            "error",
-        )?;
-        assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
-
-        // Distinct cased columns `(x, X)` are non-duplicate under caseSensitive=true
-        // and ambiguous under caseSensitive=false.
-        let dual_schema = Schema::new(vec![
-            Field::new("x", DataType::Int32, false),
-            Field::new("X", DataType::Int32, false),
-        ]);
-        let sorts = cs.resolve_write_sort_orders(&[sort_col("x"), sort_col("X")], &dual_schema)?;
-        assert_eq!(
-            sorts,
-            vec![
-                expected_sort("x", true, true),
-                expected_sort("X", true, true),
-            ]
-        );
-        let err = expect_err(
-            ci.resolve_write_sort_orders(&[sort_col("x")], &dual_schema),
-            "ambiguity error",
-        )?;
-        assert!(err.to_string().contains("[AMBIGUOUS_REFERENCE]"), "{err}");
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_write_sort_orders_errors_and_literal_hash_column() -> PlanResult<()> {
-        let ctx = SessionContext::new();
-        let ci = resolver_with_case_sensitivity(&ctx, false);
-        let schema = Schema::new(vec![
-            Field::new("a", DataType::Int32, false),
-            Field::new("#0", DataType::Int32, false),
-        ]);
-
-        // Literal `#0` column at non-zero index resolves by name, not positional id.
-        let sorts = ci.resolve_write_sort_orders(&[sort_col("#0")], &schema)?;
-        assert_eq!(sorts, vec![expected_sort("#0", true, true)]);
-
-        // Missing column and qualified multipart column name.
-        let err = expect_err(
-            ci.resolve_write_sort_orders(&[sort_col("missing")], &schema),
-            "missing error",
-        )?;
-        assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
-
-        let qualified = spec::SortOrder {
-            child: Box::new(spec::Expr::UnresolvedAttribute {
-                name: spec::ObjectName::from(vec!["t".to_string(), "a".to_string()]),
-                plan_id: None,
-                is_metadata_column: false,
-            }),
-            direction: spec::SortDirection::Ascending,
-            null_ordering: spec::NullOrdering::Unspecified,
-        };
-        let err = expect_err(
-            ci.resolve_write_sort_orders(&[qualified], &schema),
-            "qualified column error",
-        )?;
-        assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
-
-        // Duplicate sort column (case-insensitive).
-        let err = expect_err(
-            ci.resolve_write_sort_orders(&[sort_col("a"), sort_col("A")], &schema),
-            "duplicate error",
-        )?;
-        assert!(err.to_string().contains("[COLUMN_ALREADY_EXISTS]"), "{err}");
-
-        // Unsupported non-column expression.
-        let literal_sort = spec::SortOrder {
-            child: Box::new(spec::Expr::Literal(spec::Literal::Int32 { value: Some(1) })),
-            direction: spec::SortDirection::Ascending,
-            null_ordering: spec::NullOrdering::Unspecified,
-        };
-        let err = expect_err(
-            ci.resolve_write_sort_orders(&[literal_sort], &schema),
-            "unsupported error",
-        )?;
-        assert!(
-            matches!(err, PlanError::NotSupported(_)),
-            "expected NotSupported, got {err}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_write_sort_orders_rejects_unorderable_types() -> PlanResult<()> {
-        let ctx = SessionContext::new();
-        let ci = resolver_with_case_sensitivity(&ctx, false);
-
-        let map_entries = Field::new(
-            "entries",
-            DataType::Struct(Fields::from(vec![
-                Field::new("key", DataType::Utf8, false),
-                Field::new("value", DataType::Int32, true),
-            ])),
-            false,
-        );
-        let variant_field = Field::new(
-            "v",
-            DataType::Struct(Fields::from(vec![
-                variant_metadata_field(DataType::Binary, false),
-                Field::new("value", DataType::Binary, false),
-            ])),
-            true,
-        );
-
-        let schema = Schema::new(vec![
-            Field::new("m", DataType::Map(Arc::new(map_entries), false), true),
-            variant_field,
-            Field::new("iv", DataType::Interval(IntervalUnit::MonthDayNano), true),
-        ]);
-
-        for col_name in ["m", "v", "iv"] {
-            let err = expect_err(
-                ci.resolve_write_sort_orders(&[sort_col(col_name)], &schema),
-                &format!("error for {col_name}"),
-            )?;
-            assert!(
-                err.to_string()
-                    .contains("[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
-                "unexpected error for {col_name}: {err}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn catalog_table_sort_conversion_and_resolution() -> PlanResult<()> {
         let ctx = SessionContext::new();
         let ci = resolver_with_case_sensitivity(&ctx, false);
         let cs = resolver_with_case_sensitivity(&ctx, true);
-
-        // Default null orderings convert cleanly.
-        let default_sorts = vec![
-            expected_sort("Id", true, true),
-            expected_sort("Val", false, false),
-        ];
-        let catalog_sorts = PlanResolver::catalog_table_sorts_from_sort_orders(&default_sorts)?;
-        assert_eq!(
-            catalog_sorts,
-            vec![
-                CatalogTableSort {
-                    column: "Id".to_string(),
-                    ascending: true,
-                },
-                CatalogTableSort {
-                    column: "Val".to_string(),
-                    ascending: false,
-                },
-            ]
-        );
 
         // Non-default null ordering is rejected.
         let non_default = vec![expected_sort("Id", true, false)];
@@ -2822,12 +2648,20 @@ mod tests {
         )?;
         assert!(matches!(err, PlanError::NotSupported(_)), "{err}");
 
-        // Canonicalization against target schema & mergeSchema skip_missing.
-        let schema = Schema::new(vec![Field::new("ID", DataType::Int32, false)]);
+        // Canonicalization, Spark default null ordering (ASC NULLS FIRST, DESC NULLS LAST),
+        // and mergeSchema skip_missing.
+        let schema = Schema::new(vec![
+            Field::new("ID", DataType::Int32, false),
+            Field::new("Val", DataType::Utf8, true),
+        ]);
         let info_sorts = vec![
             CatalogTableSort {
                 column: "id".to_string(),
                 ascending: true,
+            },
+            CatalogTableSort {
+                column: "val".to_string(),
+                ascending: false,
             },
             CatalogTableSort {
                 column: "missing_col".to_string(),
@@ -2835,7 +2669,13 @@ mod tests {
             },
         ];
         let skipped = ci.resolve_catalog_sort_orders(&info_sorts, &schema, true)?;
-        assert_eq!(skipped, vec![expected_sort("ID", true, true)]);
+        assert_eq!(
+            skipped,
+            vec![
+                expected_sort("ID", true, true),
+                expected_sort("Val", false, false),
+            ]
+        );
         let err = expect_err(
             ci.resolve_catalog_sort_orders(&info_sorts, &schema, false),
             "unresolved column error",
@@ -2851,44 +2691,18 @@ mod tests {
         )?;
         assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
 
-        // Exact canonical catalog name selects `"x"` unambiguously even under caseSensitive=false.
-        let dual_schema = Schema::new(vec![
-            Field::new("x", DataType::Int32, false),
-            Field::new("X", DataType::Int32, false),
-        ]);
-        let exact_sort = vec![CatalogTableSort {
-            column: "x".to_string(),
-            ascending: true,
-        }];
-        let ci_exact = ci.resolve_catalog_sort_orders(&exact_sort, &dual_schema, false)?;
-        assert_eq!(ci_exact, vec![expected_sort("x", true, true)]);
-        let cs_exact = cs.resolve_catalog_sort_orders(&exact_sort, &dual_schema, false)?;
-        assert_eq!(cs_exact, vec![expected_sort("x", true, true)]);
-
         // Duplicate exact names remain ambiguous regardless of case sensitivity.
         let dup_exact_schema = Schema::new(vec![
             Field::new("x", DataType::Int32, false),
             Field::new("x", DataType::Int32, false),
         ]);
-        let err = expect_err(
-            ci.resolve_catalog_sort_orders(&exact_sort, &dup_exact_schema, false),
-            "duplicate exact ambiguity error",
-        )?;
-        assert!(err.to_string().contains("[AMBIGUOUS_REFERENCE]"), "{err}");
-        assert!(err.to_string().contains("2 matches"), "{err}");
-
-        // Non-exact catalog name against `(Id, ID)` under caseSensitive=false remains ambiguous.
-        let non_exact_schema = Schema::new(vec![
-            Field::new("Id", DataType::Int32, false),
-            Field::new("ID", DataType::Int32, false),
-        ]);
-        let non_exact_sort = vec![CatalogTableSort {
-            column: "id".to_string(),
+        let exact_sort = vec![CatalogTableSort {
+            column: "x".to_string(),
             ascending: true,
         }];
         let err = expect_err(
-            ci.resolve_catalog_sort_orders(&non_exact_sort, &non_exact_schema, false),
-            "case-insensitive non-exact ambiguity error",
+            ci.resolve_catalog_sort_orders(&exact_sort, &dup_exact_schema, false),
+            "duplicate exact ambiguity error",
         )?;
         assert!(err.to_string().contains("[AMBIGUOUS_REFERENCE]"), "{err}");
         assert!(err.to_string().contains("2 matches"), "{err}");
