@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::common::Result;
-use datafusion::physical_expr::LexRequirement;
+use datafusion::logical_expr::expr::Sort;
 use datafusion::physical_plan::ExecutionPlan;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 
@@ -43,7 +43,7 @@ impl<'a> DeltaPhysicalPlanner<'a> {
         &self,
         input: Arc<dyn ExecutionPlan>,
         sink_mode: PhysicalSinkMode,
-        sort_order: Option<LexRequirement>,
+        sort_order: Vec<Sort>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         op_write::build_write_plan(&self.ctx, input, sink_mode, sort_order).await
     }

@@ -124,7 +124,7 @@ def test_create_table_sort_order_transforms(
         assert actual["source-id"] == field_ids[column]
         assert actual["transform"] == transform
         assert actual["direction"] == direction
-        assert actual["null-order"] == "nulls-last"
+        assert actual["null-order"] == ("nulls-first" if direction == "asc" else "nulls-last")
 
 
 @pytest.mark.parametrize(

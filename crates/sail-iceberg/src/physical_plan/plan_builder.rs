@@ -240,6 +240,10 @@ impl<'a> IcebergPlanBuilder<'a> {
     }
 
     fn add_sort_node(&self, input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        // IcebergWriterExec enforces write_context.sort_order via required_input_ordering().
+        if !self.table_config.write_context.sort_order.is_unsorted() {
+            return Ok(input);
+        }
         match self.sort_order.clone() {
             Some(sort_exprs) => {
                 let lex = LexOrdering::new(sort_exprs).ok_or_else(|| {
@@ -293,5 +297,110 @@ impl<'a> IcebergPlanBuilder<'a> {
             .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
             .with_overwrite_filter(self.overwrite_filter.clone()),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::compute::SortOptions;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::prelude::SessionContext;
+    use sail_common_datafusion::variant::VariantShreddingConfig;
+
+    use super::*;
+    use crate::datasource::type_converter::arrow_schema_to_iceberg;
+    use crate::spec::{NullOrder, SortDirection, SortField, SortOrder, Transform};
+
+    fn test_plan_builder<'a>(
+        input: Arc<dyn ExecutionPlan>,
+        sort_column: Option<&str>,
+        physical_sort: Option<Vec<PhysicalSortExpr>>,
+        session: &'a dyn Session,
+    ) -> Result<IcebergPlanBuilder<'a>> {
+        let writer_schema = arrow_schema_to_iceberg(&input.schema())?;
+        let sort_order = match sort_column {
+            Some(col) => {
+                let source_id = writer_schema.field_id_by_name(col).ok_or_else(|| {
+                    datafusion::common::DataFusionError::Internal(format!("missing field {col}"))
+                })?;
+                SortOrder {
+                    order_id: 1,
+                    fields: vec![SortField {
+                        source_id,
+                        source_ids: vec![],
+                        transform: Transform::Identity,
+                        direction: SortDirection::Ascending,
+                        null_order: NullOrder::First,
+                    }],
+                }
+            }
+            None => SortOrder::unsorted_order(),
+        };
+        let table_url = Url::parse("file:///tmp/iceberg-plan-builder-test/")
+            .map_err(|e| datafusion::common::DataFusionError::Plan(e.to_string()))?;
+        let write_context = IcebergWriteContext {
+            operation: None,
+            rewrite_lineage: false,
+            base_table: None,
+            writer_schema,
+            writer_partition_spec: None,
+            data_location: "file:///tmp/iceberg-plan-builder-test/data".to_string(),
+            commit_writer_schema: false,
+            commit_writer_partition_spec: false,
+            requirements: vec![],
+            variant_shredding: VariantShreddingConfig::default(),
+            sort_order,
+        };
+        let table_config = IcebergTableConfig {
+            table_url,
+            partition_columns: vec![],
+            table_exists: false,
+            options: IcebergWriterExecOptions::default(),
+            write_context,
+        };
+        Ok(IcebergPlanBuilder::new(
+            input,
+            table_config,
+            PhysicalSinkMode::Append,
+            physical_sort,
+            session,
+        ))
+    }
+
+    #[tokio::test]
+    async fn add_sort_node_skipped_when_write_context_has_sort_order() -> Result<()> {
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let physical_sort = vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("x", 0)),
+            SortOptions::default(),
+        )];
+
+        // When write_context.sort_order is unsorted, build_writer keeps the legacy SortExec.
+        let unsorted_writer = test_plan_builder(
+            Arc::clone(&input),
+            None,
+            Some(physical_sort.clone()),
+            &state,
+        )?
+        .build_writer()
+        .await?;
+        let writer_children = unsorted_writer.children();
+        assert_eq!(writer_children.len(), 1);
+        assert!(writer_children[0].is::<SortExec>());
+
+        // When write_context.sort_order is set, add_sort_node skips SortExec and
+        // IcebergWriterExec requests the sort order directly via required_input_ordering().
+        let sorted_writer = test_plan_builder(input, Some("x"), Some(physical_sort), &state)?
+            .build_writer()
+            .await?;
+        let sorted_children = sorted_writer.children();
+        assert_eq!(sorted_children.len(), 1);
+        assert!(!sorted_children[0].is::<SortExec>());
+        assert!(sorted_writer.required_input_ordering()[0].is_some());
+        Ok(())
     }
 }

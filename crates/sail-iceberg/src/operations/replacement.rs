@@ -270,14 +270,17 @@ pub(crate) fn prepare_replacement(
         .sort_by
         .iter()
         .map(|sort| {
-            let source_id = schema.field_id_by_name(&sort.column).ok_or_else(|| {
+            let field = schema.field_by_name(&sort.column).ok_or_else(|| {
                 DataFusionError::Plan(format!(
                     "replacement sort column not found: {}",
                     sort.column
                 ))
             })?;
+            if !field.field_type.is_primitive() {
+                return plan_err!("Cannot sort by non-primitive column '{}'", sort.column);
+            }
             Ok(SortField {
-                source_id,
+                source_id: field.id,
                 source_ids: vec![],
                 transform: Transform::Identity,
                 direction: if sort.ascending {
@@ -285,7 +288,11 @@ pub(crate) fn prepare_replacement(
                 } else {
                     SortDirection::Descending
                 },
-                null_order: NullOrder::Last,
+                null_order: if sort.ascending {
+                    NullOrder::First
+                } else {
+                    NullOrder::Last
+                },
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1667,6 +1674,7 @@ mod tests {
                 .ok_or("missing prepared order")?;
             assert_eq!(order.order_id, 1);
             assert_eq!(order.fields[0].direction, SortDirection::Ascending);
+            assert_eq!(order.fields[0].null_order, NullOrder::First);
             assert_eq!(
                 requirements.contains(&TableRequirement::DefaultSortOrderIdMatch {
                     default_sort_order_id: i64::from(base.default_sort_order_id.unwrap_or(0)),

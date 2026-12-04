@@ -5,7 +5,8 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, ToDFSchema};
 use datafusion::logical_expr::Expr;
-use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
+use datafusion::logical_expr::expr::Sort;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -31,7 +32,7 @@ pub async fn build_write_plan(
     ctx: &PlannerContext<'_>,
     input: Arc<dyn ExecutionPlan>,
     sink_mode: PhysicalSinkMode,
-    sort_order: Option<LexRequirement>,
+    sort_order: Vec<Sort>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     match sink_mode.clone() {
         PhysicalSinkMode::OverwriteIf { condition, source } => {
@@ -50,7 +51,7 @@ async fn build_standard_plan(
     ctx: &PlannerContext<'_>,
     input: Arc<dyn ExecutionPlan>,
     sink_mode: PhysicalSinkMode,
-    sort_order: Option<LexRequirement>,
+    sort_order: Vec<Sort>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     match sink_mode {
         PhysicalSinkMode::Overwrite => build_full_overwrite_plan(ctx, input, sort_order).await,
@@ -64,11 +65,15 @@ async fn build_standard_plan(
 async fn build_full_overwrite_plan(
     ctx: &PlannerContext<'_>,
     input: Arc<dyn ExecutionPlan>,
-    sort_order: Option<LexRequirement>,
+    sort_order: Vec<Sort>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
 
-    let plan = prepare_delta_writer_input(input, ctx.partition_columns(), sort_order)?;
+    let plan = prepare_delta_writer_input(
+        input,
+        ctx.partition_columns(),
+        Some((ctx.session(), sort_order)),
+    )?;
 
     let writer_schema = plan.schema();
     let write_context =
@@ -144,7 +149,7 @@ async fn build_overwrite_if_plan(
     input: Arc<dyn ExecutionPlan>,
     condition: ExprWithSource,
     source: Option<String>,
-    sort_order: Option<LexRequirement>,
+    sort_order: Vec<Sort>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let table = ctx.open_table().await?;
     let snapshot_state = table
@@ -203,7 +208,11 @@ async fn build_overwrite_if_plan(
     } else {
         UnionExec::try_new(vec![aligned_new, aligned_old])?
     };
-    let union_plan = prepare_delta_writer_input(union_plan, ctx.partition_columns(), sort_order)?;
+    let union_plan = prepare_delta_writer_input(
+        union_plan,
+        ctx.partition_columns(),
+        Some((ctx.session(), sort_order)),
+    )?;
 
     let input_schema = input.schema();
     let operation_override = Some(DeltaOperation::Write {

@@ -97,7 +97,7 @@ impl From<CatalogTableSort> for expr::Sort {
                 spans: Default::default(),
             }),
             asc: ascending,
-            nulls_first: false,
+            nulls_first: ascending,
         }
     }
 }

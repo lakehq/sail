@@ -499,7 +499,7 @@ impl PlanResolver<'_> {
             .collect())
     }
 
-    pub(in super::super) fn resolve_catalog_table_sort(
+    fn resolve_catalog_table_sort(
         &self,
         sort: Vec<spec::SortOrder>,
     ) -> PlanResult<Vec<CatalogTableSort>> {
