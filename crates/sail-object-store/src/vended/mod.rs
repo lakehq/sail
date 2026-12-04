@@ -630,7 +630,7 @@ impl VendedObjectStores {
         }
         lock_unpoisoned(&self.stores)
             .get(&Self::key(location))
-            .is_some_and(|store| store.has_route(&prefix, owner))
+            .is_some_and(|store| store.is_active_route(&prefix, owner))
     }
 
     /// Remembers for the given time that no credentials are issued for the storage
@@ -812,6 +812,7 @@ impl VendedObjectStores {
             return false;
         }
         let owner_key = owner.to_string();
+        let stores = lock_unpoisoned(&self.stores);
         let compatible = prepared.iter().all(|entry| {
             session
                 .routes
@@ -824,10 +825,14 @@ impl VendedObjectStores {
                             .as_ref()
                             .is_some_and(|k| k.is_for_storage_of(&entry.initial.credential))
                 })
+                && stores
+                    .get(&Self::key(&entry.location))
+                    .is_some_and(|store| store.is_active_route(&entry.prefix, owner))
         });
         if !compatible {
             return false;
         }
+        drop(stores);
         for entry in prepared {
             if let Some(credentials) = session
                 .routes

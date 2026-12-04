@@ -2242,13 +2242,17 @@ mod tests {
                 database: &Namespace,
                 table: &str,
             ) -> CatalogResult<TableStatus> {
-                self.inner.get_table(database, table).await
+                let mut status = self.inner.get_table(database, table).await?;
+                if let TableKind::Table { location, .. } = &mut status.kind {
+                    *location = Some(format!("{}/{table}", self.inner.location));
+                }
+                Ok(status)
             }
 
             async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
                 let mut out = Vec::with_capacity(self.tables.len());
                 for table in &self.tables {
-                    out.push(self.inner.get_table(database, table).await?);
+                    out.push(self.get_table(database, table).await?);
                 }
                 Ok(out)
             }
@@ -2318,6 +2322,16 @@ mod tests {
         let Ok(url) = url else {
             unreachable!();
         };
+        let src_url = url::Url::parse(&format!("{location}/src"));
+        assert!(src_url.is_ok());
+        let Ok(src_url) = src_url else {
+            unreachable!();
+        };
+        let dst_url = url::Url::parse(&format!("{location}/dst"));
+        assert!(dst_url.is_ok());
+        let Ok(dst_url) = dst_url else {
+            unreachable!();
+        };
         let vended = Arc::new(InMemory::new());
         let factory: VendedStoreFactory = {
             let vended = vended.clone();
@@ -2378,8 +2392,8 @@ mod tests {
         install(vec!["default".to_string(), "dst".to_string()]).await;
         let src_owner = format!("{:?}", vec!["iceberg", "default", "src"]);
         let dst_owner = format!("{:?}", vec!["iceberg", "default", "dst"]);
-        assert!(stores.contains(&url, &src_owner));
-        assert!(stores.contains(&url, &dst_owner));
+        assert!(stores.contains(&src_url, &src_owner));
+        assert!(stores.contains(&dst_url, &dst_owner));
 
         let rename = CatalogCommand::RenameTable {
             table: vec!["default".to_string(), "src".to_string()],
@@ -2388,14 +2402,14 @@ mod tests {
         };
         let res = rename.execute(ctx.task_ctx().as_ref(), &manager).await;
         assert!(res.is_ok(), "{res:?}");
-        assert!(!stores.contains(&url, &src_owner));
-        assert!(!stores.contains(&url, &dst_owner));
+        assert!(!stores.contains(&src_url, &src_owner));
+        assert!(!stores.contains(&dst_url, &dst_owner));
 
         // DropDatabase with cascade=true evicts credentials for tables in the schema.
         install(vec!["default".to_string(), "src".to_string()]).await;
         install(vec!["default".to_string(), "dst".to_string()]).await;
-        assert!(stores.contains(&url, &src_owner));
-        assert!(stores.contains(&url, &dst_owner));
+        assert!(stores.contains(&src_url, &src_owner));
+        assert!(stores.contains(&dst_url, &dst_owner));
 
         let drop_db = CatalogCommand::DropDatabase {
             database: vec!["default".to_string()],
@@ -2406,8 +2420,8 @@ mod tests {
         };
         let res = drop_db.execute(ctx.task_ctx().as_ref(), &manager).await;
         assert!(res.is_ok(), "{res:?}");
-        assert!(!stores.contains(&url, &src_owner));
-        assert!(!stores.contains(&url, &dst_owner));
+        assert!(!stores.contains(&src_url, &src_owner));
+        assert!(!stores.contains(&dst_url, &dst_owner));
     }
 
     #[tokio::test]
@@ -2853,6 +2867,7 @@ mod tests {
                 database: &Namespace,
                 table: &str,
             ) -> CatalogResult<TableStatus> {
+                let db = Vec::<String>::from(database.clone()).join("/");
                 Ok(TableStatus {
                     catalog: Some(self.name.to_string()),
                     database: database.clone().into(),
@@ -2861,7 +2876,7 @@ mod tests {
                         columns: vec![],
                         comment: None,
                         constraints: vec![],
-                        location: Some(self.location.to_string()),
+                        location: Some(format!("{}/{}/{db}/{table}", self.location, self.name)),
                         format: "iceberg".to_string(),
                         partition_by: vec![],
                         sort_by: vec![],
@@ -2975,6 +2990,9 @@ mod tests {
         ctx.runtime_env()
             .register_object_store(&url, Arc::new(InMemory::new()));
 
+        let table_url = |table: &[&str]| -> Result<url::Url, url::ParseError> {
+            url::Url::parse(&format!("{location}/{}", table.join("/")))
+        };
         let install = |table: Vec<String>| {
             let ctx = &ctx;
             let manager = &manager;
@@ -2983,6 +3001,7 @@ mod tests {
                 let resolved = manager
                     .resolve_lakehouse_table_status(&table, &status, LakehouseOperation::Read)
                     .await?;
+                let table_location = format!("{location}/{}", table.join("/"));
                 let creds = TableStorageCredentials {
                     credential: StorageCredential::S3 {
                         access_key_id: "KEY".to_string(),
@@ -2998,7 +3017,7 @@ mod tests {
                     &table,
                     &resolved,
                     InitialStorageCredentials::Provided(vec![ScopedTableStorageCredentials {
-                        location: location.to_string(),
+                        location: table_location,
                         credentials: creds,
                     }]),
                 )
@@ -3022,10 +3041,18 @@ mod tests {
         .await?;
         let sail_default_t2 = format!("{:?}", vec!["sail", "default", "t2"]);
         let sail_db2_t2 = format!("{:?}", vec!["sail", "db2", "t2_2p"]);
+        let sail_default_t2_url = table_url(&["sail", "default", "t2"])?;
+        let sail_db2_t2_url = table_url(&["sail", "db2", "t2_2p"])?;
+        assert!(stores.contains(&sail_default_t2_url, &sail_default_t2));
+        assert!(stores.contains(&sail_db2_t2_url, &sail_db2_t2));
 
         // 1. 1-part destination (`t2`) resolves relative to `ice.db1`.
         install(vec!["ice".to_string(), "db1".to_string(), "t1".to_string()]).await?;
         install(vec!["ice".to_string(), "db1".to_string(), "t2".to_string()]).await?;
+        let ice_db1_t1_url = table_url(&["ice", "db1", "t1"])?;
+        let ice_db1_t2_url = table_url(&["ice", "db1", "t2"])?;
+        assert!(stores.contains(&ice_db1_t1_url, &format!("{:?}", vec!["ice", "db1", "t1"])));
+        assert!(stores.contains(&ice_db1_t2_url, &format!("{:?}", vec!["ice", "db1", "t2"])));
         CatalogCommand::RenameTable {
             table: vec!["ice".to_string(), "db1".to_string(), "t1".to_string()],
             destination: vec!["t2".to_string()],
@@ -3033,9 +3060,10 @@ mod tests {
         }
         .execute(ctx.task_ctx().as_ref(), &manager)
         .await?;
-        assert!(!stores.contains(&url, &format!("{:?}", vec!["ice", "db1", "t1"])));
-        assert!(!stores.contains(&url, &format!("{:?}", vec!["ice", "db1", "t2"])));
-        assert!(stores.contains(&url, &sail_default_t2));
+        assert!(!stores.contains(&ice_db1_t1_url, &format!("{:?}", vec!["ice", "db1", "t1"])));
+        assert!(!stores.contains(&ice_db1_t2_url, &format!("{:?}", vec!["ice", "db1", "t2"])));
+        assert!(stores.contains(&sail_default_t2_url, &sail_default_t2));
+        assert!(stores.contains(&sail_db2_t2_url, &sail_db2_t2));
 
         // 2. 2-part destination (`db2.t2_2p`) resolves relative to `ice`.
         install(vec![
@@ -3050,6 +3078,16 @@ mod tests {
             "t2_2p".to_string(),
         ])
         .await?;
+        let ice_db1_t1_2p_url = table_url(&["ice", "db1", "t1_2p"])?;
+        let ice_db2_t2_2p_url = table_url(&["ice", "db2", "t2_2p"])?;
+        assert!(stores.contains(
+            &ice_db1_t1_2p_url,
+            &format!("{:?}", vec!["ice", "db1", "t1_2p"])
+        ));
+        assert!(stores.contains(
+            &ice_db2_t2_2p_url,
+            &format!("{:?}", vec!["ice", "db2", "t2_2p"])
+        ));
         CatalogCommand::RenameTable {
             table: vec!["ice".to_string(), "db1".to_string(), "t1_2p".to_string()],
             destination: vec!["db2".to_string(), "t2_2p".to_string()],
@@ -3057,9 +3095,16 @@ mod tests {
         }
         .execute(ctx.task_ctx().as_ref(), &manager)
         .await?;
-        assert!(!stores.contains(&url, &format!("{:?}", vec!["ice", "db1", "t1_2p"])));
-        assert!(!stores.contains(&url, &format!("{:?}", vec!["ice", "db2", "t2_2p"])));
-        assert!(stores.contains(&url, &sail_db2_t2));
+        assert!(!stores.contains(
+            &ice_db1_t1_2p_url,
+            &format!("{:?}", vec!["ice", "db1", "t1_2p"])
+        ));
+        assert!(!stores.contains(
+            &ice_db2_t2_2p_url,
+            &format!("{:?}", vec!["ice", "db2", "t2_2p"])
+        ));
+        assert!(stores.contains(&sail_default_t2_url, &sail_default_t2));
+        assert!(stores.contains(&sail_db2_t2_url, &sail_db2_t2));
 
         // 3. 3-part destination (`ice.db2.t2_3p`).
         install(vec![
@@ -3074,6 +3119,16 @@ mod tests {
             "t2_3p".to_string(),
         ])
         .await?;
+        let ice_db1_t1_3p_url = table_url(&["ice", "db1", "t1_3p"])?;
+        let ice_db2_t2_3p_url = table_url(&["ice", "db2", "t2_3p"])?;
+        assert!(stores.contains(
+            &ice_db1_t1_3p_url,
+            &format!("{:?}", vec!["ice", "db1", "t1_3p"])
+        ));
+        assert!(stores.contains(
+            &ice_db2_t2_3p_url,
+            &format!("{:?}", vec!["ice", "db2", "t2_3p"])
+        ));
         CatalogCommand::RenameTable {
             table: vec!["ice".to_string(), "db1".to_string(), "t1_3p".to_string()],
             destination: vec!["ice".to_string(), "db2".to_string(), "t2_3p".to_string()],
@@ -3081,8 +3136,16 @@ mod tests {
         }
         .execute(ctx.task_ctx().as_ref(), &manager)
         .await?;
-        assert!(!stores.contains(&url, &format!("{:?}", vec!["ice", "db1", "t1_3p"])));
-        assert!(!stores.contains(&url, &format!("{:?}", vec!["ice", "db2", "t2_3p"])));
+        assert!(!stores.contains(
+            &ice_db1_t1_3p_url,
+            &format!("{:?}", vec!["ice", "db1", "t1_3p"])
+        ));
+        assert!(!stores.contains(
+            &ice_db2_t2_3p_url,
+            &format!("{:?}", vec!["ice", "db2", "t2_3p"])
+        ));
+        assert!(stores.contains(&sail_default_t2_url, &sail_default_t2));
+        assert!(stores.contains(&sail_db2_t2_url, &sail_db2_t2));
         Ok(())
     }
 }
