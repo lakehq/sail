@@ -2,7 +2,10 @@
 
 use sail_common::actor::{Actor, ActorAction, ActorContext};
 
-use crate::task_runner::{TaskRunnerActor, TaskRunnerComponents, TaskRunnerMessage};
+use crate::task_runner::{
+    TaskRunnerActor, TaskRunnerComponents, TaskRunnerMessage, TaskRunnerPlacement,
+};
+use crate::worker::{WorkerStorageSessions, storage_credential_fetch};
 
 impl Actor for TaskRunnerActor {
     type Message = TaskRunnerMessage;
@@ -18,10 +21,22 @@ impl Actor for TaskRunnerActor {
             extensions,
             placement,
         } = options;
+        let storage_sessions = match &placement {
+            TaskRunnerPlacement::Driver { .. } => None,
+            TaskRunnerPlacement::Worker {
+                driver, runtime, ..
+            } => Some(WorkerStorageSessions::new(
+                runtime.clone(),
+                storage_credential_fetch(driver.core.clone()),
+            )),
+        };
         Self {
             session_id,
             signals: Default::default(),
+            deferred_running: Default::default(),
             tasks: Default::default(),
+            job_contexts: Default::default(),
+            storage_sessions,
             extensions,
             placement,
         }
@@ -47,7 +62,7 @@ impl Actor for TaskRunnerActor {
                 let _ = result.send(output);
                 ActorAction::Continue
             }
-            TaskRunnerMessage::StopTask { key } => self.handle_stop_task(key),
+            TaskRunnerMessage::StopTask { key } => self.handle_stop_task(ctx, key),
             TaskRunnerMessage::ReportTaskStatus {
                 key,
                 status,
@@ -64,7 +79,8 @@ impl Actor for TaskRunnerActor {
                 bounded,
                 schema,
                 result,
-            } => self.handle_create_local_stream(key, channels, replicas, bounded, schema, result),
+            } => self
+                .handle_create_local_stream(ctx, key, channels, replicas, bounded, schema, result),
             TaskRunnerMessage::CreateStorageStream {
                 key,
                 schema,

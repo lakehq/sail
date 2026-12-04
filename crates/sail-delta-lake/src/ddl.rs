@@ -307,9 +307,7 @@ fn replace_delta_type(
             updated = updated.with_nullable(new.is_nullable());
         }
         if let Some(comment) = new.metadata().get("comment") {
-            updated
-                .metadata_mut()
-                .insert("comment".into(), comment.clone());
+            updated.metadata_mut().insert("comment", comment.clone());
         }
         Ok(Arc::new(updated))
     }
@@ -767,7 +765,11 @@ async fn open_table_with_config(
     lakehouse: Option<&LakehouseExecutionContext>,
     require_files: bool,
 ) -> Result<DeltaTable> {
-    let url = crate::lake_source::parse_location_to_url(path)?;
+    let url = if lakehouse.is_some() {
+        crate::lake_source::parse_location_to_url(path)?
+    } else {
+        sail_data_source::resolve_table_url(path.to_string())?
+    };
     let store = ctx.runtime_env().object_store_registry.get_store(&url)?;
     let log_store = create_logstore_with_object_store(store, url.clone(), StorageConfig)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;

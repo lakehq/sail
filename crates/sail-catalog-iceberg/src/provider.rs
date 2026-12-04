@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
     DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace, PartitionTransform,
-    StageTableOptions,
+    RegisteredIcebergSnapshot, StageTableOptions,
 };
 use sail_catalog::utils::{get_property, quote_name_if_needed, quote_namespace_if_needed};
 use sail_common::utils::http::SAIL_USER_AGENT;
@@ -33,7 +33,7 @@ use sail_iceberg::{
 };
 use tokio::sync::OnceCell;
 
-use crate::r#gen::{ApiClient, ApiError};
+use crate::r#gen::{ApiClient, ApiError, PageToken};
 use crate::sigv4_state::{SigV4Options, SigV4State};
 
 pub const REST_CATALOG_PROP_URI: &str = "uri";
@@ -45,6 +45,8 @@ pub const REST_CATALOG_PROP_PREFIX: &str = "prefix";
 pub const REST_CATALOG_PROP_NAMESPACE_SEPARATOR: &str = "namespace-separator";
 
 pub const REST_CATALOG_PROP_ACCESS_DELEGATION: &str = "access-delegation";
+
+pub const REST_CATALOG_PROP_PAGE_SIZE: &str = "rest-page-size";
 
 const REST_CATALOG_DEFAULT_NAMESPACE_SEPARATOR: &str = "\x1F";
 // const REST_ACCESS_DELEGATION_VENDED_CREDENTIALS: &str = "vended-credentials";
@@ -128,6 +130,30 @@ impl CatalogConfig<'_> {
             result.push_str(s.as_ref());
         }
         Ok(result)
+    }
+
+    fn page_size(&self) -> CatalogResult<Option<i32>> {
+        match self
+            .properties
+            .get(REST_CATALOG_PROP_PAGE_SIZE)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            None => Ok(None),
+            Some(value) => {
+                let page_size = value.parse::<i32>().map_err(|_| {
+                    CatalogError::InvalidArgument(format!(
+                        "{REST_CATALOG_PROP_PAGE_SIZE} must be a positive 32-bit integer: {value}"
+                    ))
+                })?;
+                if page_size <= 0 {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "{REST_CATALOG_PROP_PAGE_SIZE} must be a positive 32-bit integer: {value}"
+                    )));
+                }
+                Ok(Some(page_size))
+            }
+        }
     }
 }
 
@@ -276,6 +302,145 @@ impl IcebergRestCatalogProvider {
             return Ok(call(client).await);
         }
         Ok(result)
+    }
+
+    /// Collect all pages of a paginated REST list endpoint.
+    ///
+    /// When `page_size` is configured (`rest-page-size`), the first request sends an empty
+    /// `pageToken` alongside `pageSize` to explicitly opt in to pagination as required by
+    /// the Iceberg REST specification. When `page_size` is `None`, the first request omits
+    /// both parameters, while still following `next-page-token` if the server paginates by
+    /// default.
+    ///
+    /// Pagination stops when `next-page-token` is `None` (absent or `null`) or empty. A
+    /// repeated `next-page-token` within the same listing is rejected to prevent infinite loops.
+    async fn collect_paginated<Item, Resp, Err, Fetch, Fut, Extract>(
+        &self,
+        operation: &str,
+        page_size: Option<i32>,
+        fetch_page: Fetch,
+        extract_page: Extract,
+    ) -> CatalogResult<Result<Vec<Item>, ApiError<Err>>>
+    where
+        Fetch: Fn(ApiClient, Option<PageToken>, Option<i32>) -> Fut,
+        Fut: std::future::Future<Output = Result<crate::r#gen::Response<Resp>, ApiError<Err>>>,
+        Extract: Fn(Resp) -> (Option<Vec<Item>>, Option<Box<PageToken>>),
+    {
+        let mut items = Vec::new();
+        let mut page_token = page_size.map(|_| PageToken(String::new()));
+        let mut seen_tokens = HashSet::new();
+
+        loop {
+            let current_token = page_token.clone();
+            let response = match self
+                .with_auth_retry(|client| {
+                    let token = current_token.clone();
+                    fetch_page(client, token, page_size)
+                })
+                .await?
+            {
+                Ok(response) => response.inner,
+                Err(error) => return Ok(Err(error)),
+            };
+
+            let (page_items, next_page_token) = extract_page(response);
+            if let Some(page_items) = page_items {
+                items.extend(page_items);
+            }
+
+            match next_page_token.map(|token| *token) {
+                None => break,
+                Some(token) if token.0.is_empty() => break,
+                Some(token) => {
+                    if !seen_tokens.insert(token.0.clone()) {
+                        return Err(CatalogError::External(format!(
+                            "Iceberg REST catalog returned duplicate next-page-token while listing {operation}"
+                        )));
+                    }
+                    page_token = Some(token);
+                }
+            }
+        }
+
+        Ok(Ok(items))
+    }
+
+    async fn list_all_namespaces(
+        &self,
+        catalog_config: &CatalogConfig<'_>,
+        parent: Option<String>,
+    ) -> CatalogResult<
+        Result<Vec<crate::r#gen::Namespace>, ApiError<crate::r#gen::ListNamespacesError>>,
+    > {
+        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let page_size = catalog_config.page_size()?;
+        self.collect_paginated(
+            "namespaces",
+            page_size,
+            |client, page_token, page_size| {
+                let prefix = prefix.clone();
+                let parent = parent.clone();
+                async move {
+                    client
+                        .list_namespaces(prefix, page_token, page_size, parent)
+                        .await
+                }
+            },
+            |response| (response.namespaces, response.next_page_token),
+        )
+        .await
+    }
+
+    async fn list_all_table_identifiers(
+        &self,
+        catalog_config: &CatalogConfig<'_>,
+        namespace: String,
+    ) -> CatalogResult<
+        Result<Vec<crate::r#gen::TableIdentifier>, ApiError<crate::r#gen::ListTablesError>>,
+    > {
+        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let page_size = catalog_config.page_size()?;
+        self.collect_paginated(
+            "tables",
+            page_size,
+            |client, page_token, page_size| {
+                let prefix = prefix.clone();
+                let namespace = namespace.clone();
+                async move {
+                    client
+                        .list_tables(prefix, namespace, page_token, page_size)
+                        .await
+                }
+            },
+            |response| (response.identifiers, response.next_page_token),
+        )
+        .await
+    }
+
+    async fn list_all_view_identifiers(
+        &self,
+        catalog_config: &CatalogConfig<'_>,
+        namespace: String,
+    ) -> CatalogResult<
+        Result<Vec<crate::r#gen::TableIdentifier>, ApiError<crate::r#gen::ListViewsError>>,
+    > {
+        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let page_size = catalog_config.page_size()?;
+        self.collect_paginated(
+            "views",
+            page_size,
+            |client, page_token, page_size| {
+                let prefix = prefix.clone();
+                let namespace = namespace.clone();
+                async move {
+                    client
+                        .list_views(prefix, namespace, page_token, page_size)
+                        .await
+                }
+            },
+            |response| (response.identifiers, response.next_page_token),
+        )
+        .await
     }
 
     fn commit_state_is_unknown<E>(error: &ApiError<E>) -> bool {
@@ -574,6 +739,41 @@ impl IcebergRestCatalogProvider {
             ));
         }
         Ok(())
+    }
+
+    async fn register_metadata_file(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<crate::r#gen::LoadTableResult> {
+        let config = self.resolved_catalog_config().await?;
+        let prefix = config.prefix().map(ToOwned::to_owned);
+        let namespace = config.namespace_string(database)?;
+        let request = crate::r#gen::RegisterTableRequest {
+            name: table.to_owned(),
+            metadata_location: metadata_file.to_owned(),
+            overwrite: Some(false),
+        };
+        self.with_auth_retry(|client| {
+            let prefix = prefix.clone();
+            let namespace = namespace.clone();
+            let request = request.clone();
+            async move { client.register_table(prefix, namespace, request).await }
+        })
+        .await?
+        .map(|response| response.inner)
+        .map_err(|error| {
+            if error.status() == Some(reqwest::StatusCode::CONFLICT) {
+                CatalogError::AlreadyExists(CatalogObject::Table, table.to_owned())
+            } else if Self::commit_state_is_unknown(&error) {
+                CatalogError::CommitStateUnknown(
+                    format!("Failed to confirm Iceberg table registration: {error}").into(),
+                )
+            } else {
+                CatalogError::External(format!("Failed to register Iceberg table: {error}"))
+            }
+        })
     }
 
     /// Converts an Iceberg REST API table load result into a catalog `TableStatus`.
@@ -1255,25 +1455,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let parent = prefix
             .map(|namespace| catalog_config.namespace_string(namespace))
             .transpose()?;
-        let request_prefix = catalog_config.prefix().map(ToOwned::to_owned);
 
-        let result = self
-            .with_auth_retry(|client| {
-                let request_prefix = request_prefix.clone();
-                let parent = parent.clone();
-                async move {
-                    client
-                        .list_namespaces(request_prefix, None, None, parent)
-                        .await
-                }
-            })
+        let namespaces = self
+            .list_all_namespaces(catalog_config, parent)
             .await?
-            .map(|response| response.inner)
             .map_err(|e| CatalogError::External(format!("Failed to list namespaces: {e}")))?;
 
-        Ok(result
-            .namespaces
-            .unwrap_or_default()
+        Ok(namespaces
             .into_iter()
             .map(|namespace| DatabaseStatus {
                 catalog: self.get_name().to_string(),
@@ -1317,15 +1505,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             // Each request re-reads the credential and retries once on a 401, so a token that rotates
             // partway through the cascade is recovered per request instead of leaving a partial drop.
             match self
-                .with_auth_retry(|client| {
-                    let prefix = prefix.clone();
-                    let ns_string = ns_string.clone();
-                    async move { client.list_tables(prefix, ns_string, None, None).await }
-                })
+                .list_all_table_identifiers(catalog_config, ns_string.clone())
                 .await?
             {
-                Ok(tables) => {
-                    for identifier in tables.inner.identifiers.unwrap_or_default() {
+                Ok(identifiers) => {
+                    for identifier in identifiers {
                         match self
                             .with_auth_retry(|client| {
                                 let prefix = prefix.clone();
@@ -1362,15 +1546,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 }
             }
             match self
-                .with_auth_retry(|client| {
-                    let prefix = prefix.clone();
-                    let ns_string = ns_string.clone();
-                    async move { client.list_views(prefix, ns_string, None, None).await }
-                })
+                .list_all_view_identifiers(catalog_config, ns_string.clone())
                 .await?
             {
-                Ok(views) => {
-                    for identifier in views.inner.identifiers.unwrap_or_default() {
+                Ok(identifiers) => {
+                    for identifier in identifiers {
                         match self
                             .with_auth_retry(|client| {
                                 let prefix = prefix.clone();
@@ -1418,6 +1598,40 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         drop_namespace().await
     }
 
+    async fn register_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        let result = self
+            .register_metadata_file(database, table, metadata_file)
+            .await?;
+        let metadata = result.metadata;
+        let current_snapshot_id = metadata
+            .refs
+            .as_ref()
+            .and_then(|refs| refs.0.get("main"))
+            .map(|reference| reference.snapshot_id)
+            .or(metadata.current_snapshot_id)
+            .filter(|id| *id != -1);
+        let Some(id) = current_snapshot_id else {
+            return Ok(None);
+        };
+        let snapshot = metadata
+            .snapshots
+            .into_iter()
+            .flatten()
+            .find(|snapshot| snapshot.snapshot_id == id)
+            .ok_or_else(|| {
+                CatalogError::RemoteProtocol(format!("Missing registered Iceberg snapshot {id}"))
+            })?;
+        Ok(Some(RegisteredIcebergSnapshot {
+            id,
+            summary: snapshot.summary.additional_properties,
+        }))
+    }
+
     async fn create_table(
         &self,
         database: &Namespace,
@@ -1446,8 +1660,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             )));
         }
 
-        let catalog_config = self.resolved_catalog_config().await?;
-
         if mode.ignore_if_exists()
             && let Ok(existing) = self.get_table(database, table).await
         {
@@ -1467,27 +1679,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     .map(|(key, value)| (key.as_str(), value.as_str())),
             )
         {
-            let request = crate::r#gen::RegisterTableRequest {
-                name: table.to_string(),
-                metadata_location: metadata_location.to_string(),
-                overwrite: Some(false),
-            };
-            let prefix = catalog_config.prefix().map(ToOwned::to_owned);
-            let namespace = catalog_config.namespace_string(database)?;
             let result = self
-                .with_auth_retry(|client| {
-                    let prefix = prefix.clone();
-                    let namespace = namespace.clone();
-                    let request = request.clone();
-                    async move { client.register_table(prefix, namespace, request).await }
-                })
-                .await?
-                .map_err(|error| {
-                    CatalogError::External(format!("Failed to register Iceberg table: {error}"))
-                })?;
-            return Self::load_table_result_to_status(&self.name, database, table, result.inner);
+                .register_metadata_file(database, table, metadata_location)
+                .await?;
+            return Self::load_table_result_to_status(&self.name, database, table, result);
         }
 
+        let catalog_config = self.resolved_catalog_config().await?;
         let format_version = requested_iceberg_format_version(&properties)?;
         let fields = columns_to_nested_fields(&columns, format_version)?;
 
@@ -1530,7 +1728,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             name: table.to_string(),
             location,
             schema: Box::new(crate::r#gen::Schema::try_from(schema)?),
-            partition_spec,
+            partition_spec: Some(Box::new(partition_spec)),
             write_order,
             stage_create: Some(false),
             properties: if props.is_empty() { None } else { Some(props) },
@@ -1573,13 +1771,18 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         };
         let StageTableOptions::Definition(options) = options else {
             return Err(CatalogError::UnsupportedCapability(
-                "shallow clone in the Iceberg REST catalog".into(),
+                "file-table migration or shallow clone in the Iceberg REST catalog".into(),
             ));
         };
         if !options.format.eq_ignore_ascii_case("iceberg")
-            || !options.mode.is_replace()
+            || !(options.mode.is_replace()
+                || options.mode == sail_catalog::provider::CreateTableMode::Create)
             || options.bucket_by.is_some()
             || !options.constraints.is_empty()
+            || options
+                .columns
+                .iter()
+                .any(|column| column.generated_always_as.is_some() || column.identity.is_some())
         {
             return Err(CatalogError::NotSupported(
                 "Iceberg REST replacement options".into(),
@@ -1594,12 +1797,27 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .load_table_result(database, table, config.access_delegation())
             .await;
         let (result, existing) = match loaded {
+            Ok(_) if !options.mode.is_replace() => {
+                return Err(CatalogError::AlreadyExists(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ));
+            }
             Ok(result) => (result, true),
             Err(CatalogError::NotFound(CatalogObject::Table, _))
                 if !options.mode.replace_requires_existing() =>
             {
                 let version = requested_iceberg_format_version(&property_updates)?;
-                let fields = columns_to_nested_fields(&options.columns, version)?;
+                let schema_version = if options
+                    .columns
+                    .iter()
+                    .any(|column| column.default.is_some())
+                {
+                    version.max(FormatVersion::V3)
+                } else {
+                    version
+                };
+                let fields = columns_to_nested_fields(&options.columns, schema_version)?;
                 let (names, _) = sail_iceberg::spec::SchemaBuilder::build_name_indexes(
                     &StructType::new(fields.clone()),
                 );
@@ -1619,11 +1837,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         (minimum.max(version) as i32).to_string(),
                     );
                 }
+                let partition_spec = build_partition_spec(&options.partition_by, None, &names)?;
                 let request = crate::r#gen::CreateTableRequest {
                     name: table.to_string(),
                     location: options.location.clone(),
                     schema: Box::new(crate::r#gen::Schema::try_from(schema)?),
-                    partition_spec: build_partition_spec(&options.partition_by, None, &names)?,
+                    partition_spec: Some(Box::new(partition_spec)),
                     write_order: build_sort_order(&options.sort_by, &names)?,
                     stage_create: Some(true),
                     properties: Some(properties),
@@ -1703,6 +1922,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             }
         };
         Ok(TableReplacement {
+            migration_backup: None,
             catalog_table,
             authority,
             require_existing: options.mode.replace_requires_existing(),
@@ -1710,7 +1930,20 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             columns: options
                 .columns
                 .into_iter()
-                .map(|column| {
+                .map(|mut column| {
+                    if let Some(comment) = column.comment {
+                        column.metadata.entry("comment".into()).or_insert(comment);
+                    }
+                    if let Some(default) = column.default {
+                        column
+                            .metadata
+                            .entry(
+                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                    .as_str()
+                                    .into(),
+                            )
+                            .or_insert(default);
+                    }
                     (
                         column.name,
                         column.data_type,
@@ -1736,22 +1969,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
         let catalog_config = self.resolved_catalog_config().await?;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
         let namespace = catalog_config.namespace_string(database)?;
 
-        let result = self
-            .with_auth_retry(|client| {
-                let prefix = prefix.clone();
-                let namespace = namespace.clone();
-                async move { client.list_tables(prefix, namespace, None, None).await }
-            })
+        let identifiers = self
+            .list_all_table_identifiers(catalog_config, namespace)
             .await?
-            .map(|response| response.inner)
             .map_err(|e| CatalogError::External(format!("Failed to list tables: {e}")))?;
 
-        Ok(result
-            .identifiers
-            .unwrap_or_default()
+        Ok(identifiers
             .into_iter()
             .map(|identifier| TableStatus {
                 catalog: Some(self.name.clone()),
@@ -2242,17 +2467,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
     async fn list_views(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
         let catalog_config = self.resolved_catalog_config().await?;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
         let namespace = catalog_config.namespace_string(database)?;
 
-        let result = self
-            .with_auth_retry(|client| {
-                let prefix = prefix.clone();
-                let namespace = namespace.clone();
-                async move { client.list_views(prefix, namespace, None, None).await }
-            })
+        let identifiers = self
+            .list_all_view_identifiers(catalog_config, namespace)
             .await?
-            .map(|response| response.inner)
             .map_err(|e| match e {
                 e if matches!(e.status(), Some(reqwest::StatusCode::NOT_FOUND)) => {
                     CatalogError::NotFound(
@@ -2271,9 +2490,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 _ => CatalogError::External(format!("Failed to list views: {e}")),
             })?;
         let catalog = &self.name;
-        Ok(result
-            .identifiers
-            .unwrap_or_default()
+        Ok(identifiers
             .into_iter()
             .map(|identifier| TableStatus {
                 catalog: Some(catalog.clone()),
@@ -2613,12 +2830,7 @@ fn columns_to_nested_fields(
         } = col;
 
         let arrow_field = arrow::datatypes::Field::new(name, data_type.clone(), *nullable)
-            .with_metadata(
-                metadata
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            );
+            .with_metadata(metadata.iter().collect::<arrow::datatypes::Metadata>());
         let field_type = arrow_field_to_iceberg(&arrow_field)
             .map_err(CatalogError::DataFusionError)?
             .field_type
@@ -2679,10 +2891,7 @@ fn build_partition_spec(
     partition_by: &[CatalogPartitionField],
     bucket_by: Option<&CatalogTableBucketBy>,
     name_to_id: &HashMap<String, i32>,
-) -> CatalogResult<Option<Box<crate::r#gen::PartitionSpec>>> {
-    if partition_by.is_empty() && bucket_by.is_none() {
-        return Ok(None);
-    }
+) -> CatalogResult<crate::r#gen::PartitionSpec> {
     let mut partition_spec_builder = sail_iceberg::PartitionSpec::builder();
     for field in partition_by {
         if let Some(&source_id) = name_to_id.get(&field.column) {
@@ -2738,7 +2947,7 @@ fn build_partition_spec(
         }
     }
     let spec = partition_spec_builder.build();
-    Ok(Some(Box::new(crate::r#gen::PartitionSpec {
+    Ok(crate::r#gen::PartitionSpec {
         spec_id: Some(spec.spec_id()),
         fields: spec
             .fields()
@@ -2750,7 +2959,7 @@ fn build_partition_spec(
                 transform: Box::new(crate::r#gen::Transform(f.transform.to_string())),
             })
             .collect(),
-    })))
+    })
 }
 
 fn build_sort_order(
@@ -6804,5 +7013,141 @@ mod tests {
         let catalog =
             IcebergRestCatalogProvider::new(String::new(), test_options(properties)).unwrap();
         catalog.list_databases(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_page_size_config_validation() {
+        // Blank server override clears a client page size back to None.
+        let cleared = load_merged_test_config(
+            HashMap::new(),
+            HashMap::from([(REST_CATALOG_PROP_PAGE_SIZE.to_string(), "10".to_string())]),
+            HashMap::from([(REST_CATALOG_PROP_PAGE_SIZE.to_string(), " ".to_string())]),
+            None,
+        )
+        .await;
+        assert_eq!(cleared.page_size().unwrap(), None);
+
+        // Invalid page size values fail validation on use.
+        for invalid in ["0", "-1", "2147483648", "not-a-number"] {
+            let config = load_merged_test_config(
+                HashMap::new(),
+                HashMap::from([(REST_CATALOG_PROP_PAGE_SIZE.to_string(), invalid.to_string())]),
+                HashMap::new(),
+                None,
+            )
+            .await;
+            assert!(
+                matches!(config.page_size(), Err(CatalogError::InvalidArgument(_))),
+                "expected InvalidArgument for {invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_rejects_duplicate_next_page_token() {
+        let ctx = TestContext::new(None).await;
+        let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/ns1/tables"))
+            .and(query_param_is_missing("pageToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "identifiers": [{ "namespace": ["ns1"], "name": "t1" }],
+                "next-page-token": "loop-token"
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/ns1/tables"))
+            .and(query_param("pageToken", "loop-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "identifiers": [{ "namespace": ["ns1"], "name": "t2" }],
+                "next-page-token": "loop-token"
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        let err = ctx.catalog.list_tables(&namespace).await.unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::External(msg) if msg.contains("duplicate next-page-token")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_paginated_recovers_when_token_rotates_between_pages() {
+        let dir = TempDir::new().unwrap();
+        let token_path = dir.path().join("token");
+        std::fs::write(&token_path, "token-a").unwrap();
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "defaults": {},
+                "overrides": {}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/ns1/tables"))
+            .and(query_param_is_missing("pageToken"))
+            .and(header("authorization", "Bearer token-a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "identifiers": [{ "namespace": ["ns1"], "name": "t1" }],
+                "next-page-token": "page-2"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let rotate_path = token_path.clone();
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/ns1/tables"))
+            .and(query_param("pageToken", "page-2"))
+            .and(header("authorization", "Bearer token-a"))
+            .respond_with(move |_req: &Request| {
+                std::fs::write(&rotate_path, "token-b").unwrap();
+                ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                    "error": {
+                        "message": "token expired",
+                        "type": "NotAuthorizedException",
+                        "code": 401
+                    }
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/ns1/tables"))
+            .and(query_param("pageToken", "page-2"))
+            .and(header("authorization", "Bearer token-b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "identifiers": [{ "namespace": ["ns1"], "name": "t2" }],
+                "next-page-token": null
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let props = HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]);
+        let options = IcebergRestCatalogOptions {
+            credentials: Arc::new(FileCatalogCredentials::new(&token_path)),
+            properties: props,
+            sigv4: None,
+        };
+        let catalog = IcebergRestCatalogProvider::new("rest".to_string(), options).unwrap();
+
+        let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+        let tables = catalog.list_tables(&namespace).await.unwrap();
+        let names: Vec<String> = tables.into_iter().map(|t| t.name).collect();
+        assert_eq!(names, vec!["t1", "t2"]);
     }
 }

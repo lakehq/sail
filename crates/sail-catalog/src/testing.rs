@@ -5,14 +5,19 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use sail_common_datafusion::catalog::delta::DELTA_UNITY_TABLE_ID_KEY;
+use sail_common_datafusion::catalog::delta::{
+    DELTA_UNITY_TABLE_ID_KEY, DeltaCatalogManaged, DeltaCatalogState,
+};
 use sail_common_datafusion::catalog::{
     DatabaseStatus, StorageAccess, StorageCredential, TableKind, TableStatus,
     TableStorageCredentials,
 };
 
 use crate::error::{CatalogError, CatalogResult};
-use crate::lakehouse::{LakehouseCapability, TableStorageCredentialsRequest};
+use crate::lakehouse::{
+    LakehouseCapability, LakehouseResolvedTable, ResolveLakehouseTableRequest,
+    TableStorageCredentialsRequest, resolve_lakehouse_table_status,
+};
 use crate::manager::{CatalogManager, CatalogManagerOptions};
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions,
@@ -28,6 +33,7 @@ pub type StorageCredentialsAnswer = fn() -> CatalogResult<Option<TableStorageCre
 pub struct ManagedDeltaCatalog {
     pub location: String,
     pub credentials: StorageCredentialsAnswer,
+    pub catalog_managed: DeltaCatalogManaged,
     /// The qualified table name and the request, in the order of the requests.
     pub credential_requests: Mutex<Vec<(String, TableStorageCredentialsRequest)>>,
 }
@@ -47,8 +53,14 @@ impl ManagedDeltaCatalog {
         Self {
             location: location.to_string(),
             credentials,
+            catalog_managed: DeltaCatalogManaged::Yes,
             credential_requests: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn with_catalog_managed(mut self, catalog_managed: DeltaCatalogManaged) -> Self {
+        self.catalog_managed = catalog_managed;
+        self
     }
 }
 
@@ -88,6 +100,27 @@ impl CatalogProvider for ManagedDeltaCatalog {
 
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         vec![LakehouseCapability::DeltaRatifiedCommits]
+    }
+
+    async fn resolve_lakehouse_table(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        status: &TableStatus,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<LakehouseResolvedTable> {
+        let mut resolved = resolve_lakehouse_table_status(
+            self.get_name(),
+            request.catalog_table,
+            status,
+            request.operation,
+            &self.lakehouse_capabilities(),
+        );
+        resolved.execution.delta = Some(DeltaCatalogState {
+            catalog_managed: self.catalog_managed,
+            ..Default::default()
+        });
+        Ok(resolved)
     }
 
     async fn get_table_storage_credentials(

@@ -40,6 +40,10 @@ pub enum DriverMessage {
         worker_id: WorkerId,
         peer_worker_ids: Vec<WorkerId>,
     },
+    WorkerKnownStorageRoutes {
+        worker_id: WorkerId,
+        version: u64,
+    },
     ProbePendingWorker {
         worker_id: WorkerId,
     },
@@ -78,6 +82,13 @@ pub enum DriverMessage {
     },
     ProbePendingTask {
         key: TaskKey,
+    },
+    /// The number of partitions that the driver has read from the split points of a
+    /// range shuffle.
+    RangeSplitPointsRead {
+        job_id: JobId,
+        shuffle: usize,
+        partitions: ExecutionResult<usize>,
     },
     FetchDriverStream {
         key: TaskStreamKey,
@@ -151,6 +162,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::RegisterWorker { .. } => "RegisterWorker",
             DriverMessage::WorkerHeartbeat { .. } => "WorkerHeartbeat",
             DriverMessage::WorkerKnownPeers { .. } => "WorkerKnownPeers",
+            DriverMessage::WorkerKnownStorageRoutes { .. } => "WorkerKnownStorageRoutes",
             DriverMessage::ProbePendingWorker { .. } => "ProbePendingWorker",
             DriverMessage::WorkerFailedToStart { .. } => "WorkerFailedToStart",
             DriverMessage::RetryWorkerDemand { .. } => "RetryWorkerDemand",
@@ -160,6 +172,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::CleanUpJob { .. } => "CleanUpJob",
             DriverMessage::UpdateTask { .. } => "UpdateTask",
             DriverMessage::ProbePendingTask { .. } => "ProbePendingTask",
+            DriverMessage::RangeSplitPointsRead { .. } => "RangeSplitPointsRead",
             DriverMessage::FetchDriverStream { .. } => "FetchDriverStream",
             DriverMessage::FetchWorkerStreams { .. } => "FetchWorkerStreams",
             DriverMessage::CelebornGetLifecycleManager { .. } => "CelebornGetLifecycleManager",
@@ -187,6 +200,10 @@ impl SpanAssociation for DriverMessage {
             | DriverMessage::WorkerKnownPeers {
                 worker_id,
                 peer_worker_ids: _,
+            }
+            | DriverMessage::WorkerKnownStorageRoutes {
+                worker_id,
+                version: _,
             }
             | DriverMessage::ProbePendingWorker { worker_id }
             | DriverMessage::WorkerFailedToStart {
@@ -255,6 +272,13 @@ impl SpanAssociation for DriverMessage {
                 p.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
                 p.push((SpanAttribute::EXECUTION_PARTITION, partition.to_string()));
                 p.push((SpanAttribute::EXECUTION_ATTEMPT, attempt.to_string()));
+            }
+            DriverMessage::RangeSplitPointsRead {
+                job_id,
+                shuffle: _,
+                partitions: _,
+            } => {
+                p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
             }
             DriverMessage::FetchDriverStream {
                 key:

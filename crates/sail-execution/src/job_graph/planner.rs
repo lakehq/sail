@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{JoinType, Result, internal_err, plan_datafusion_err};
+use datafusion::common::{JoinType, Result, Statistics, internal_err, plan_datafusion_err};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::ProjectionExpr;
@@ -16,6 +17,7 @@ use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode, PiecewiseMergeJoinExec,
@@ -28,19 +30,26 @@ use datafusion::physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqu
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, PlanProperties, replace_children_if_necessary,
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+    replace_children_if_necessary,
 };
 use sail_catalog_system::physical_plan::SystemTableExec;
 use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_data_source::listing::delete::FileDeleteExec;
 use sail_delta_lake::physical_plan::DeltaCommitExec;
 use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::coalesce::CoalesceExec;
+use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::range::RangeExec;
+use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
+use sail_physical_plan::range_split::{
+    RangeChannelExec, RangeResampleDecisionExec, RangeResampleExec, RangeSplitPointsExec,
+};
 use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::scalar_subquery::reads_scalar_subquery;
@@ -48,8 +57,8 @@ use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_graph::{
-    InputMode, JobGraph, JobGraphOptions, OutputDistribution, OutputMode, Stage, StageInput,
-    TaskPlacement,
+    InputMode, JobGraph, JobGraphOptions, OutputDistribution, OutputMode, RangeShuffle, Stage,
+    StageInput, TaskPlacement,
 };
 use crate::plan::{ShuffleConsumption, StageInputExec};
 use crate::shuffle::ShuffleBackendKind;
@@ -59,16 +68,30 @@ impl JobGraph {
         plan: Arc<dyn ExecutionPlan>,
         options: JobGraphOptions,
     ) -> ExecutionResult<Self> {
+        let plan = plan_range_samples(plan)?;
         let plan = ensure_single_input_partition_for_global_limit(plan)?;
         let plan = ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(plan)?;
         let plan = ensure_single_probe_partition_for_nested_loop_join(plan)?;
-        let plan = ensure_worker_input_for_lake_procedure(plan)?;
+        let plan = ensure_worker_input_for_driver_commit(plan)?;
         let mut graph = Self {
             stages: vec![],
             schema: plan.schema(),
             options,
+            range_shuffles: vec![],
         };
-        let last = build_job_graph(plan, PartitionUsage::Once, &mut graph)?.plan;
+        let root_on_driver = is_root_driver_stage_plan(&plan);
+        let driver_stage_handling = if root_on_driver {
+            DriverStageHandling::PreserveRoot
+        } else {
+            DriverStageHandling::CreateStage
+        };
+        let last = build_job_graph(
+            plan,
+            PartitionUsage::Once,
+            driver_stage_handling,
+            &mut graph,
+        )?
+        .plan;
         let (last, inputs) = rewrite_inputs(last)?;
         graph.stages.push(Stage {
             inputs,
@@ -76,13 +99,208 @@ impl JobGraph {
             group: String::new(),
             mode: OutputMode::Pipelined,
             distribution: OutputDistribution::RoundRobinBatch { channels: 1 },
-            placement: TaskPlacement::Worker,
+            placement: if root_on_driver {
+                TaskPlacement::Driver
+            } else {
+                TaskPlacement::Worker
+            },
         });
+        for shuffle in &mut graph.range_shuffles {
+            shuffle.find_stages(&graph.stages);
+        }
         Ok(graph)
     }
 }
 
-fn ensure_worker_input_for_lake_procedure(
+/// Makes the sample of each range repartitioning a part of the plan, so that the job
+/// samples the input in stages of its own, as Spark's `RangePartitioner` samples the
+/// input that the shuffle reads.
+///
+/// The repartitioning becomes a [`RangeShuffleExec`] of a [`RangeChannelExec`], whose
+/// second child picks the split points from a copy of the sample. As a child, the
+/// sample is planned like the input: it reads the stages of the shared CTEs and the
+/// scalar subqueries of the input, which are computed once for the sample and the
+/// shuffle.
+///
+/// The first sample is read twice: to select the imbalanced partitions once,
+/// and to pick the split points. So it
+/// is a shared CTE, which the job computes once.
+///
+/// The sample of a range repartitioning computes its input again, so it has copies of
+/// the range repartitionings in the input, which have the same sample. The split points
+/// are a shared CTE too, which every copy reads. The outermost range repartitioning
+/// defines the shared CTEs of all the range repartitionings inside it.
+fn plan_range_samples(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_down(|plan| {
+        let Some(range) = plan.downcast_ref::<RangeRepartitionExec>() else {
+            return Ok(Transformed::no(plan));
+        };
+        let mut producers = RangeProducers::default();
+        let channel = producers.channel(range)?;
+        let shuffle = RangeShuffleExec {
+            input: Arc::new(SharedCteExec::new(channel, producers.ctes)),
+            properties: Arc::clone(range.properties()),
+        };
+        // The range repartitionings inside it are planned already.
+        Ok(Transformed::new(
+            Arc::new(shuffle) as Arc<dyn ExecutionPlan>,
+            true,
+            TreeNodeRecursion::Jump,
+        ))
+    })
+    .data()
+}
+
+/// The samples and split points of the range repartitionings inside an outermost one.
+#[derive(Default)]
+struct RangeProducers {
+    /// The shared CTE of the split points of each sample, by the identity of the sample.
+    split_points: HashMap<*const RangeSample, Arc<dyn ExecutionPlan>>,
+    /// The shared CTEs, each after the shared CTEs that it reads.
+    ctes: Vec<(Arc<SharedCte>, Arc<dyn ExecutionPlan>)>,
+}
+
+impl RangeProducers {
+    /// The input of the shuffle of a range repartitioning, whose rows name their channel.
+    fn channel(&mut self, range: &RangeRepartitionExec) -> Result<Arc<dyn ExecutionPlan>> {
+        let input = self.plan(Arc::clone(range.input()))?;
+        let split_points = self.split_points(range.sample())?;
+        Ok(Arc::new(RangeChannelExec::try_new(
+            input,
+            split_points,
+            range.ordering().clone(),
+        )?))
+    }
+
+    /// Replaces each range repartitioning in the plan by a shuffle.
+    fn plan(&mut self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_down(|plan| {
+            let Some(range) = plan.downcast_ref::<RangeRepartitionExec>() else {
+                return Ok(Transformed::no(plan));
+            };
+            let shuffle = RangeShuffleExec {
+                input: self.channel(range)?,
+                properties: Arc::clone(range.properties()),
+            };
+            Ok(Transformed::new(
+                Arc::new(shuffle) as Arc<dyn ExecutionPlan>,
+                true,
+                TreeNodeRecursion::Jump,
+            ))
+        })
+        .data()
+    }
+
+    /// A reference to the split points of the sample, which are planned once.
+    fn split_points(&mut self, sample: &Arc<RangeSample>) -> Result<Arc<dyn ExecutionPlan>> {
+        let key = Arc::as_ptr(sample);
+        if let Some(scan) = self.split_points.get(&key) {
+            return Ok(Arc::clone(scan));
+        }
+        let options = sample.options();
+        let first_sample = self.plan(reset_plan_states(sample.plan())?)?;
+        // The resample computes the keys again.
+        let keys = self.plan(reset_plan_states(Arc::clone(sample.resample_input()))?)?;
+        let first_sample = self.share("range_sample", first_sample);
+        let first_sample = || Arc::new(CoalescePartitionsExec::new(Arc::clone(&first_sample)));
+        let decisions = RangeResampleDecisionExec::try_new(first_sample(), options.clone())?;
+        let resample = RangeResampleExec::try_new(keys, Arc::new(decisions))?;
+        let split_points = RangeSplitPointsExec::try_new(
+            first_sample(),
+            Arc::new(CoalescePartitionsExec::new(Arc::new(resample))),
+            options,
+        )?;
+        let scan = self.share("range_split_points", Arc::new(split_points));
+        self.split_points.insert(key, Arc::clone(&scan));
+        Ok(scan)
+    }
+
+    /// Makes the plan a shared CTE, and returns a reference to it.
+    fn share(&mut self, name: &str, plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        let cte = Arc::new(SharedCte::new(
+            self.ctes.len(),
+            name.to_string(),
+            plan.output_partitioning().clone(),
+        ));
+        let schema = plan.schema();
+        let statistics = Statistics::new_unknown(&schema);
+        let scan = SharedCteScanExec::new(Arc::clone(&cte), schema, &statistics, None);
+        self.ctes.push((cte, plan));
+        Arc::new(scan)
+    }
+}
+
+/// A range repartitioning whose input rows name their channel (see [`RangeChannelExec`]).
+/// Only the job graph planner creates it, and it becomes a shuffle, so it never runs.
+#[derive(Debug)]
+struct RangeShuffleExec {
+    input: Arc<dyn ExecutionPlan>,
+    /// The properties of the range repartitioning, whose rows have no channel.
+    properties: Arc<PlanProperties>,
+}
+
+impl DisplayAs for RangeShuffleExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "RangeShuffleExec: partitions={}",
+            self.properties.output_partitioning().partition_count()
+        )
+    }
+}
+
+impl ExecutionPlan for RangeShuffleExec {
+    fn name(&self) -> &'static str {
+        "RangeShuffleExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    #[expect(deprecated)]
+    fn replace_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: datafusion::physical_plan::ReplaceChildrenOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.with_new_children(children)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = children.as_slice() else {
+            return internal_err!("{} requires exactly one child", self.name());
+        };
+        Ok(Arc::new(Self {
+            input: Arc::clone(input),
+            properties: Arc::clone(&self.properties),
+        }))
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        internal_err!("{} runs only as a shuffle of a job", self.name())
+    }
+}
+
+fn ensure_worker_input_for_driver_commit(
     plan: Arc<dyn ExecutionPlan>,
 ) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
     fn has_exchange(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -101,7 +319,8 @@ fn ensure_worker_input_for_lake_procedure(
             {
                 procedure.input()
             } else {
-                None
+                plan.downcast_ref::<FileWriteCommitExec>()
+                    .map(|commit| commit.input())
             };
             let Some(input) = input else {
                 return Ok(Transformed::no(plan));
@@ -358,9 +577,10 @@ impl RebuiltSubtree {
 fn build_job_graph(
     plan: Arc<dyn ExecutionPlan>,
     usage: PartitionUsage,
+    driver_stage_handling: DriverStageHandling,
     graph: &mut JobGraph,
 ) -> ExecutionResult<PlannedSubtree> {
-    plan_job_graph_stages(plan, usage, graph, DriverStageHandling::CreateStage, None)
+    plan_job_graph_stages(plan, usage, graph, driver_stage_handling, None)
 }
 
 // Plain exchanges finish at a reusable input that every reading task receives in full,
@@ -374,6 +594,7 @@ fn is_plain_exchange(plan: &dyn ExecutionPlan) -> bool {
             .downcast_ref::<RepartitionExec>()
             .is_some_and(|repartition| repartition_ordering_to_restore(repartition).is_none())
         || plan.is::<ExplicitRepartitionExec>()
+        || plan.is::<KeyDistributionExec>()
         || plan.is::<CoalesceExec>()
         || plan
             .downcast_ref::<SortPreservingMergeExec>()
@@ -496,7 +717,13 @@ fn plan_job_graph_stages(
     }
 
     if let Some(barrier) = plan.downcast_ref::<BarrierExec>() {
-        return build_barrier_job_graph(barrier, usage, graph, scalar_context);
+        return build_barrier_job_graph(
+            barrier,
+            usage,
+            graph,
+            driver_stage_handling,
+            scalar_context,
+        );
     }
 
     // Recursively build the job graph for the children first
@@ -575,8 +802,37 @@ fn plan_job_graph_stages(
                 scalar_context,
             )?,
         ]
+    } else if plan.is::<RangeChannelExec>() || plan.is::<RangeResampleExec>() {
+        // Every task reads all of the second child, which is computed once: the split
+        // points of the shuffle, or the resampling decisions.
+        let (input, read_in_full) = plan.children().two()?;
+        let read_in_full = if plan.is::<RangeChannelExec>() {
+            create_split_points_input(read_in_full)?
+        } else {
+            let properties = Arc::clone(read_in_full.properties());
+            let read_in_full = plan_job_graph_stages(
+                Arc::clone(read_in_full),
+                PartitionUsage::Once,
+                graph,
+                DriverStageHandling::CreateStage,
+                scalar_context,
+            )?;
+            create_shared_input(read_in_full, graph, properties, scalar_context)?
+        };
+        vec![
+            plan_job_graph_stages(
+                Arc::clone(input),
+                usage,
+                graph,
+                DriverStageHandling::CreateStage,
+                scalar_context,
+            )?,
+            PlannedSubtree::without_pending_scalar_subquery_expr(read_in_full),
+        ]
     } else if plan.is::<RepartitionExec>()
         || plan.is::<ExplicitRepartitionExec>()
+        || plan.is::<KeyDistributionExec>()
+        || plan.is::<RangeShuffleExec>()
         || plan.is::<CoalescePartitionsExec>()
         || plan.is::<SortPreservingMergeExec>()
         || plan.is::<CoalesceExec>()
@@ -593,7 +849,7 @@ fn plan_job_graph_stages(
         )?]
     } else if matches!(driver_stage_handling, DriverStageHandling::PreserveRoot)
         && plan.is::<CooperativeExec>()
-        && is_driver_stage_plan(&plan)
+        && is_root_driver_stage_plan(&plan)
     {
         let child = plan.children().one()?;
         vec![plan_job_graph_stages(
@@ -685,6 +941,31 @@ fn plan_job_graph_stages(
             }
         };
         PlannedSubtree::without_pending_scalar_subquery_expr(plan)
+    } else if let Some(distribution) = subtree.plan.downcast_ref::<KeyDistributionExec>() {
+        let properties = distribution.properties().clone();
+        let child = subtree.only_child()?;
+        let plan = create_shuffle(child, graph, properties, consumption, scalar_context)?;
+        let has_pending_scalar_subquery_expr = reads_scalar_subquery(&plan)?;
+        PlannedSubtree::new(plan, has_pending_scalar_subquery_expr)
+    } else if let Some(shuffle) = subtree.plan.downcast_ref::<RangeShuffleExec>() {
+        // The rows name their channel, which the shuffle drops.
+        let properties = Arc::clone(&shuffle.properties);
+        let channels = properties.output_partitioning().partition_count();
+        let child = subtree.only_child()?;
+        let writer = graph.stages.len();
+        let plan = push_shuffle(
+            child,
+            graph,
+            OutputDistribution::Channel { channels },
+            properties,
+            consumption,
+            scalar_context,
+        )?;
+        let split_points = find_split_points_stage(graph, writer)?;
+        graph
+            .range_shuffles
+            .push(RangeShuffle::new(split_points, writer));
+        PlannedSubtree::without_pending_scalar_subquery_expr(plan)
     } else if let Some(coalesce) = subtree.plan.downcast_ref::<CoalescePartitionsExec>() {
         let properties = coalesce.properties().clone();
         let fetch = coalesce.fetch();
@@ -723,14 +1004,7 @@ fn plan_job_graph_stages(
             create_rescale_input(child, coalesce.output_partitions(), graph, scalar_context)?
         };
         PlannedSubtree::without_pending_scalar_subquery_expr(plan)
-    } else if subtree.plan.is::<SystemTableExec>()
-        || subtree.plan.is::<CatalogCommandExec>()
-        || is_coordinator_lake_procedure(&subtree.plan)
-        || subtree.plan.is::<FileDeleteExec>()
-        || subtree.plan.is::<DeltaCommitExec>()
-        || subtree.plan.is::<IcebergCommitExec>()
-        || subtree.plan.is::<RemoteCheckpointCommitExec>()
-    {
+    } else if is_driver_stage_node(&subtree.plan) {
         if matches!(driver_stage_handling, DriverStageHandling::PreserveRoot) {
             subtree.into_planned_subtree()
         } else {
@@ -843,6 +1117,15 @@ fn build_shared_cte_job_graph(
                 let Some(scan) = plan.downcast_ref::<SharedCteScanExec>() else {
                     return Ok(Transformed::no(plan));
                 };
+                // The plan of another shared CTE node, such as the first sample of a range
+                // repartitioning in a job, locates the references to its own CTEs.
+                if !shared
+                    .ctes()
+                    .iter()
+                    .any(|(cte, _)| Arc::ptr_eq(cte, scan.cte()))
+                {
+                    return Ok(Transformed::no(plan));
+                }
                 let Some(&stage) = stages.get(&Arc::as_ptr(scan.cte())) else {
                     return internal_err!("shared CTE {} is not planned", scan.cte().id());
                 };
@@ -870,6 +1153,10 @@ fn build_shared_cte_job_graph(
             scalar_context,
         )?;
         let plan = wrap_pending_scalar_subqueries(plan, scalar_context);
+        if plan.is::<RangeSplitPointsExec>() {
+            stages.insert(Arc::as_ptr(cte), push_split_points_stage(plan, graph)?);
+            continue;
+        }
         let distribution = match graph.options.shuffle_backend {
             // The shuffle service serves each partition of the CTE as a channel, which
             // keeps the partitioning of the CTE.
@@ -984,6 +1271,7 @@ fn build_barrier_job_graph(
     barrier: &BarrierExec,
     usage: PartitionUsage,
     graph: &mut JobGraph,
+    driver_stage_handling: DriverStageHandling,
     scalar_context: Option<ScalarSubqueryContext<'_>>,
 ) -> ExecutionResult<PlannedSubtree> {
     let preconditions = barrier
@@ -1006,29 +1294,24 @@ fn build_barrier_job_graph(
         .into_iter()
         .map(|precondition| precondition.plan)
         .collect::<Vec<_>>();
-    let plan_is_driver_stage = is_driver_stage_plan(barrier.plan());
-    let plan = if plan_is_driver_stage {
-        plan_job_graph_stages(
-            barrier.plan().clone(),
-            usage,
-            graph,
-            DriverStageHandling::PreserveRoot,
-            scalar_context,
-        )?
+    let plan_is_driver_stage = is_root_driver_stage_plan(barrier.plan());
+    let plan_driver_stage_handling = if plan_is_driver_stage {
+        DriverStageHandling::PreserveRoot
     } else {
-        plan_job_graph_stages(
-            barrier.plan().clone(),
-            usage,
-            graph,
-            DriverStageHandling::CreateStage,
-            scalar_context,
-        )?
+        DriverStageHandling::CreateStage
     };
+    let plan = plan_job_graph_stages(
+        barrier.plan().clone(),
+        usage,
+        graph,
+        plan_driver_stage_handling,
+        scalar_context,
+    )?;
     let barrier_has_pending_scalar_subquery_expr =
         preconditions_have_pending_scalar_subquery_expr || plan.has_pending_scalar_subquery_expr;
     let barrier = Arc::new(BarrierExec::new(preconditions, plan.plan)) as Arc<dyn ExecutionPlan>;
     let barrier = PlannedSubtree::new(barrier, barrier_has_pending_scalar_subquery_expr);
-    if plan_is_driver_stage {
+    if plan_is_driver_stage && !matches!(driver_stage_handling, DriverStageHandling::PreserveRoot) {
         Ok(PlannedSubtree::without_pending_scalar_subquery_expr(
             create_driver_stage(barrier, graph, scalar_context)?,
         ))
@@ -1037,11 +1320,26 @@ fn build_barrier_job_graph(
     }
 }
 
-fn is_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
-        return is_driver_stage_plan(cooperative.input());
+fn is_root_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut current = plan;
+    loop {
+        if is_driver_stage_node(current) {
+            return true;
+        } else if let Some(cooperative) = current.downcast_ref::<CooperativeExec>() {
+            current = cooperative.input();
+        } else if let Some(shared) = current.downcast_ref::<SharedCteExec>() {
+            current = shared.input();
+        } else if let Some(scalar) = current.downcast_ref::<ScalarSubqueryExec>() {
+            current = scalar.input();
+        } else if let Some(barrier) = current.downcast_ref::<BarrierExec>() {
+            current = barrier.plan();
+        } else {
+            return false;
+        }
     }
+}
 
+fn is_driver_stage_node(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<SystemTableExec>()
         || plan.is::<CatalogCommandExec>()
         || is_coordinator_lake_procedure(plan)
@@ -1049,6 +1347,7 @@ fn is_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<DeltaCommitExec>()
         || plan.is::<IcebergCommitExec>()
         || plan.is::<RemoteCheckpointCommitExec>()
+        || plan.is::<FileWriteCommitExec>()
 }
 
 fn is_coordinator_lake_procedure(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -1092,6 +1391,70 @@ fn create_shared_input(
         ShuffleConsumption::Multiple,
         scalar_context,
     )
+}
+
+/// The split points of a sample are picked on the driver, as in Spark, so that the
+/// driver can read their number before it runs the stages that read the shuffles (see
+/// [`RangeShuffle`]). They are a shared CTE, which every copy of the range
+/// repartitioning reads.
+fn push_split_points_stage(
+    plan: Arc<dyn ExecutionPlan>,
+    graph: &mut JobGraph,
+) -> ExecutionResult<usize> {
+    push_stage(
+        plan,
+        graph,
+        OutputDistribution::RoundRobinBatch { channels: 1 },
+        TaskPlacement::Driver,
+        OutputMode::Pipelined,
+    )
+}
+
+/// Every task of a range shuffle reads all the split points of its sample.
+fn create_split_points_input(
+    split_points: &Arc<dyn ExecutionPlan>,
+) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+    let Some(reference) = split_points.downcast_ref::<StageInputExec<SharedCteStage>>() else {
+        return Err(ExecutionError::InternalError(
+            "the split points of a range shuffle must be a shared CTE".to_string(),
+        ));
+    };
+    let properties = Arc::clone(split_points.properties());
+    Ok(stage_input_exec(
+        reference.input().stage,
+        InputMode::Broadcast,
+        properties,
+    ))
+}
+
+/// The stage that picks the split points of the range shuffle that the given stage writes.
+fn find_split_points_stage(graph: &JobGraph, writer: usize) -> ExecutionResult<usize> {
+    let stage = graph.stages.get(writer).ok_or_else(|| {
+        ExecutionError::InternalError(format!("range shuffle stage {writer} not found"))
+    })?;
+    let mut inputs = vec![];
+    stage.plan.apply(|plan| {
+        if let Some(channel) = plan.downcast_ref::<RangeChannelExec>()
+            && let Some(input) = channel
+                .split_points()
+                .downcast_ref::<StageInputExec<usize>>()
+        {
+            inputs.push(*input.input());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let [input] = inputs.as_slice() else {
+        return Err(ExecutionError::InternalError(format!(
+            "range shuffle stage {writer} must read one stage of split points"
+        )));
+    };
+    let split_points = stage.inputs[*input].stage;
+    if graph.stages[split_points].placement != TaskPlacement::Driver {
+        return Err(ExecutionError::InternalError(format!(
+            "the split points stage {split_points} must run on the driver"
+        )));
+    }
+    Ok(split_points)
 }
 
 fn create_merge_input(
@@ -1166,8 +1529,30 @@ fn create_shuffle(
             OutputDistribution::RoundRobinBatch { channels }
         }
         Partitioning::Hash(keys, channels) => OutputDistribution::Hash { keys, channels },
-        Partitioning::Range(partitioning) => OutputDistribution::Range { partitioning },
+        Partitioning::Range(partitioning) => OutputDistribution::Range {
+            channels: partitioning.partition_count(),
+            partitioning,
+        },
     };
+    push_shuffle(
+        plan,
+        graph,
+        distribution,
+        properties,
+        consumption,
+        scalar_context,
+    )
+}
+
+/// Creates a shuffle stage with the given distribution and returns its input for the consumer.
+fn push_shuffle(
+    plan: PlannedSubtree,
+    graph: &mut JobGraph,
+    distribution: OutputDistribution,
+    properties: Arc<PlanProperties>,
+    consumption: ShuffleConsumption,
+    scalar_context: Option<ScalarSubqueryContext<'_>>,
+) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
     let plan = wrap_pending_scalar_subqueries(plan, scalar_context);
     let stage = push_stage(
         plan,
@@ -1369,9 +1754,12 @@ mod tests {
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
     use sail_catalog::command::CatalogCommand;
     use sail_celeborn::common::PartitionSplitMode;
+    use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
+    use sail_data_source::listing::commit::FileWriteCommitExec;
     use sail_physical_plan::barrier::BarrierExec;
     use sail_physical_plan::catalog_command::CatalogCommandExec;
     use sail_physical_plan::coalesce::CoalesceExec;
+    use sail_physical_plan::key_distribution::KeyDistributionExec;
     use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
     use sail_physical_plan::repartition::ExplicitRepartitionExec;
 
@@ -2693,11 +3081,281 @@ mod tests {
             &graph.stages()[0].distribution,
             OutputDistribution::Range { .. }
         ));
-        let OutputDistribution::Range { partitioning } = &graph.stages()[0].distribution else {
+        let OutputDistribution::Range { partitioning, .. } = &graph.stages()[0].distribution else {
             return;
         };
         assert_eq!((*partitioning).clone(), range);
         assert_eq!(graph.stages()[0].distribution.channels(), 2);
+    }
+
+    fn range_repartition() -> Arc<dyn ExecutionPlan> {
+        range_repartition_of(empty_plan(), empty_plan())
+    }
+
+    /// A range repartitioning into four partitions by `id`, whose sample computes the
+    /// keys from `sample_input`.
+    fn range_repartition_of(
+        input: Arc<dyn ExecutionPlan>,
+        sample_input: Arc<dyn ExecutionPlan>,
+    ) -> Arc<dyn ExecutionPlan> {
+        use datafusion::arrow::compute::SortOptions;
+        use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
+        use sail_physical_plan::range_sample::RangePartitionSampleExec;
+
+        let schema = schema();
+        let ordering = [PhysicalSortExpr::new_default(col("id", &schema).unwrap())].into();
+        let sample = Arc::new(
+            RangeSample::try_new(
+                Arc::new(RangePartitionSampleExec::try_new(sample_input, 10).unwrap()),
+                80.0,
+                vec![SortOptions::default()],
+                4,
+            )
+            .unwrap(),
+        );
+        Arc::new(RangeRepartitionExec::try_new(input, sample, ordering).unwrap())
+    }
+
+    #[test]
+    fn range_repartition_samples_in_stages_of_the_job() {
+        use sail_physical_plan::range_split::CHANNEL_COLUMN;
+
+        for options in [flight_shuffle_options(), blocking_shuffle_options()] {
+            let graph = JobGraph::try_new(range_repartition(), options).unwrap();
+            let stage = |name: &str| {
+                let found = graph
+                    .stages()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, stage)| stage.plan.name() == name)
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>();
+                assert_eq!(found.len(), 1, "one {name} stage in\n{graph}");
+                found[0]
+            };
+            // The sample, the resample, the split points, and the shuffle that reads them.
+            let (sample, resample, split_points, shuffle) = (
+                stage("RangePartitionSampleExec"),
+                stage("RangeResampleExec"),
+                stage("RangeSplitPointsExec"),
+                stage("RangeChannelExec"),
+            );
+            let decision = stage("RangeResampleDecisionExec");
+            assert!(
+                sample < decision
+                    && decision < resample
+                    && resample < split_points
+                    && split_points < shuffle
+            );
+            let decision_plan = &graph.stages()[decision].plan;
+            assert_eq!(decision_plan.output_partitioning().partition_count(), 1);
+            // A blocking backend materializes the broadcast and forwards it to the resample.
+            let only_input = |stage: usize| {
+                let inputs = &graph.stages()[stage].inputs;
+                assert_eq!(inputs.len(), 1, "expected one input in\n{graph}");
+                &inputs[0]
+            };
+            let input = only_input(resample);
+            let source = if matches!(input.mode, InputMode::Forward) {
+                only_input(input.stage)
+            } else {
+                input
+            };
+            assert_eq!(source.stage, decision);
+            assert!(matches!(source.mode, InputMode::Broadcast));
+            // The first sample is computed once for the resample and the split points.
+            assert_eq!(reader_modes(&graph, sample).len(), 2, "in\n{graph}");
+            // Every task of the shuffle reads all the split points, which are picked once.
+            assert_eq!(
+                graph.stages()[split_points]
+                    .plan
+                    .output_partitioning()
+                    .partition_count(),
+                1
+            );
+            assert!(
+                matches!(
+                    reader_modes(&graph, split_points).as_slice(),
+                    [InputMode::Broadcast]
+                ),
+                "the split points are broadcast in\n{graph}"
+            );
+            assert!(matches!(
+                graph.stages()[shuffle].distribution,
+                OutputDistribution::Channel { channels: 4 }
+            ));
+            // The rows after the shuffle do not have the channel.
+            let last = graph.stages().last().unwrap();
+            assert!(
+                last.plan
+                    .schema()
+                    .column_with_name(CHANNEL_COLUMN)
+                    .is_none()
+            );
+            assert_eq!(last.plan.output_partitioning().partition_count(), 4);
+        }
+    }
+
+    #[test]
+    fn nested_range_repartitions_sample_each_input_once() {
+        use std::collections::HashSet;
+
+        // Each range repartitioning samples the one inside it, so the job has copies of
+        // the inner ones.
+        let inner = range_repartition();
+        let middle = range_repartition_of(Arc::clone(&inner), inner);
+        let outer = range_repartition_of(Arc::clone(&middle), middle);
+        for options in [
+            flight_shuffle_options(),
+            blocking_shuffle_options(),
+            celeborn_shuffle_options(),
+        ] {
+            let graph = JobGraph::try_new(Arc::clone(&outer), options).unwrap();
+            let count = |name: &str| {
+                graph
+                    .stages()
+                    .iter()
+                    .filter(|stage| stage.plan.name() == name)
+                    .count()
+            };
+            for name in [
+                "RangePartitionSampleExec",
+                "RangeResampleExec",
+                "RangeSplitPointsExec",
+            ] {
+                assert_eq!(count(name), 3, "{name} in\n{graph}");
+            }
+            // Every copy of a range repartitioning reads the split points of its sample.
+            let split_points = graph
+                .range_shuffles()
+                .iter()
+                .map(|shuffle| shuffle.split_points)
+                .collect::<HashSet<_>>();
+            assert_eq!(split_points.len(), 3, "in\n{graph}");
+            assert_eq!(graph.range_shuffles().len(), count("RangeChannelExec"));
+        }
+    }
+
+    #[test]
+    fn range_shuffle_waits_for_its_split_points_on_the_driver() {
+        for options in [
+            flight_shuffle_options(),
+            blocking_shuffle_options(),
+            celeborn_shuffle_options(),
+        ] {
+            let graph = JobGraph::try_new(range_repartition(), options).unwrap();
+            assert_eq!(graph.range_shuffles().len(), 1, "in\n{graph}");
+            let range = &graph.range_shuffles()[0];
+            let (split_points, writer) = (range.split_points, range.writer);
+            assert_eq!(
+                graph.stages()[split_points].plan.name(),
+                "RangeSplitPointsExec"
+            );
+            assert_eq!(
+                graph.stages()[split_points].placement,
+                TaskPlacement::Driver
+            );
+            assert_eq!(graph.stages()[writer].plan.name(), "RangeChannelExec");
+            // The driver reads the split points once, and each task of the shuffle reads them.
+            let shuffle_partitions = graph.stages()[writer]
+                .plan
+                .output_partitioning()
+                .partition_count();
+            assert_eq!(graph.replicas(split_points), shuffle_partitions + 1);
+            // The sample runs before the split points, and the shuffle after them.
+            for (s, stage) in graph.stages().iter().enumerate() {
+                if matches!(
+                    stage.plan.name(),
+                    "RangePartitionSampleExec" | "RangeResampleExec" | "RangeSplitPointsExec"
+                ) {
+                    assert!(
+                        !graph.waits_for_range_shuffle(s, 0),
+                        "stage {s} in\n{graph}"
+                    );
+                }
+            }
+            assert!(graph.waits_for_range_shuffle(writer, 0));
+            assert!(graph.waits_for_range_shuffle(graph.stages().len() - 1, 0));
+            assert!(graph.reads_after_range_split_points(split_points, writer));
+            assert!(!graph.bounded_output(split_points));
+        }
+    }
+
+    #[test]
+    fn range_shuffle_gives_its_partitions_to_the_stages_that_read_it() {
+        for options in [flight_shuffle_options(), blocking_shuffle_options()] {
+            let mut graph = JobGraph::try_new(range_repartition(), options).unwrap();
+            let writer = graph.range_shuffles()[0].writer;
+            let last = graph.stages().len() - 1;
+            let changed = graph.resize_range_shuffle(0, 2).unwrap();
+            assert!(matches!(
+                graph.stages()[writer].distribution,
+                OutputDistribution::Channel { channels: 2 }
+            ));
+            assert!(changed.contains(&last), "{changed:?} in\n{graph}");
+            assert!(changed.iter().all(|&s| graph.waits_for_range_shuffle(s, 0)));
+            assert_eq!(
+                graph.stages()[last]
+                    .plan
+                    .output_partitioning()
+                    .partition_count(),
+                2
+            );
+            // The shuffle cannot have more partitions than its channels.
+            assert!(graph.resize_range_shuffle(0, 3).is_err());
+        }
+    }
+
+    #[test]
+    fn coalesce_of_a_range_shuffle_has_no_more_partitions_than_the_shuffle() {
+        use sail_physical_plan::coalesce::CoalesceExec;
+
+        for (partitions, coalesced) in [(1, 1), (2, 2), (4, 3)] {
+            let plan = Arc::new(CoalesceExec::new(range_repartition(), 3));
+            let mut graph = JobGraph::try_new(plan, flight_shuffle_options()).unwrap();
+            graph.resize_range_shuffle(0, partitions).unwrap();
+            let last = graph.stages().last().unwrap();
+            assert_eq!(
+                last.plan.output_partitioning().partition_count(),
+                coalesced,
+                "in\n{graph}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_sample_reads_the_stage_of_a_shared_cte() {
+        use datafusion::common::tree_node::TreeNode;
+        use sail_physical_plan::shared_cte::{SharedCteScanExec, share_ctes};
+
+        let body = UnionExec::try_new(vec![empty_plan(); 2]).unwrap();
+        let (cte, scan) = shared_cte(0, &body);
+        let range = range_repartition_of(
+            UnionExec::try_new(vec![scan(), scan()]).unwrap(),
+            UnionExec::try_new(vec![scan(), scan()]).unwrap(),
+        );
+        let plan = share_ctes(range, vec![(cte, body)]).unwrap();
+        let graph = JobGraph::try_new(plan, flight_shuffle_options()).unwrap();
+        for stage in graph.stages() {
+            assert!(
+                !stage
+                    .plan
+                    .exists(|x| Ok(x.is::<SharedCteScanExec>()))
+                    .unwrap(),
+                "a stage reads the CTE without its stage in\n{graph}"
+            );
+        }
+        // The CTE is computed once. The shuffle, the first sample, and the resample each
+        // read its stage twice.
+        let ctes = graph
+            .stages()
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.inputs.is_empty() && x.plan.is::<UnionExec>())
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        assert_eq!(ctes.len(), 1, "one CTE stage in\n{graph}");
+        assert_eq!(reader_modes(&graph, ctes[0]).len(), 6);
     }
 
     #[test]
@@ -2733,6 +3391,37 @@ mod tests {
                     .unwrap();
                 assert!(input.properties().output_ordering().is_none());
             }
+        }
+    }
+
+    #[test]
+    fn test_key_distribution_is_a_hash_shuffle() {
+        for (options, stages) in [
+            (flight_shuffle_options(), 2),
+            (blocking_shuffle_options(), 3),
+        ] {
+            let keys = vec![col("id", &schema()).unwrap()];
+            let source = UnionExec::try_new(vec![empty_plan(); 2]).unwrap();
+            let partitioning = Partitioning::Hash(keys.clone(), 4);
+            let plan = Arc::new(KeyDistributionExec::new(source, keys, 4));
+            let graph = JobGraph::try_new(plan, options).unwrap();
+            assert_eq!(graph.stages().len(), stages);
+            // The stage of the input writes its rows to a channel for each partition.
+            assert!(matches!(
+                &graph.stages()[0].distribution,
+                OutputDistribution::Hash { .. }
+            ));
+            let OutputDistribution::Hash { keys, channels } = &graph.stages()[0].distribution
+            else {
+                return;
+            };
+            assert_eq!(*channels, 4);
+            assert_eq!(Partitioning::Hash(keys.clone(), *channels), partitioning);
+            assert!(graph.stages()[0].plan.is::<UnionExec>());
+            // The partitions are read from the channels, and the plan is not executed.
+            let output = &graph.stages().last().unwrap().plan;
+            assert!(output.is::<StageInputExec<usize>>());
+            assert_eq!(output.properties().output_partitioning(), &partitioning);
         }
     }
 
@@ -2797,6 +3486,7 @@ mod tests {
                 stages: vec![],
                 schema: schema(),
                 options,
+                range_shuffles: vec![],
             };
             let input = create_scalar_subquery_input(&empty_plan(), &mut graph).unwrap();
 
@@ -2973,16 +3663,112 @@ mod tests {
 
         let graph = JobGraph::try_new(commit, flight_shuffle_options()).unwrap();
 
-        assert_eq!(graph.stages().len(), 2);
+        assert_eq!(graph.stages().len(), 1);
         assert_eq!(graph.stages()[0].placement, TaskPlacement::Driver);
         assert!(graph.stages()[0].plan.is::<RemoteCheckpointCommitExec>());
+    }
+
+    fn parquet_write_plan(partitions: usize) -> Arc<dyn ExecutionPlan> {
+        use datafusion::common::config::TableParquetOptions;
+
+        let write_id = uuid::Uuid::from_u128(1);
+        let input = Arc::new(EmptyExec::new(schema()).with_partitions(partitions));
+        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(
+            ParquetWriteExec::try_new(
+                input,
+                ObjectStoreUrl::parse("memory://").unwrap(),
+                object_store::path::Path::from("table"),
+                write_id,
+                vec![],
+                TableParquetOptions::default(),
+                ".parquet".to_string(),
+                None,
+                false,
+                std::num::NonZeroUsize::MIN,
+            )
+            .unwrap(),
+        );
+        // The physical optimizer adds the exchange only for multiple writer partitions.
+        if partitions > 1 {
+            plan = Arc::new(CoalescePartitionsExec::new(plan));
+        }
+        Arc::new(FileWriteCommitExec::new(
+            plan,
+            ObjectStoreUrl::parse("memory://").unwrap(),
+            object_store::path::Path::from("table"),
+            write_id,
+        ))
+    }
+
+    /// Returns the index of the writer stage and the index of the commit stage.
+    fn assert_parquet_write_stages(graph: &JobGraph, partitions: usize) -> (usize, usize) {
+        use datafusion::common::tree_node::TreeNode;
+
+        let find = |predicate: fn(&Arc<dyn ExecutionPlan>) -> bool| {
+            let stages = graph
+                .stages()
+                .iter()
+                .enumerate()
+                .filter(|(_, stage)| stage.plan.exists(|plan| Ok(predicate(plan))).unwrap())
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            assert_eq!(stages.len(), 1);
+            stages[0]
+        };
+        let writer = find(|plan| plan.is::<ParquetWriteExec>());
+        let commit = find(|plan| plan.is::<FileWriteCommitExec>());
+        assert_ne!(writer, commit);
+
+        let stage = &graph.stages()[writer];
+        assert_eq!(stage.placement, TaskPlacement::Worker);
+        assert!(stage.plan.is::<ParquetWriteExec>());
+        assert_eq!(
+            stage.plan.output_partitioning().partition_count(),
+            partitions
+        );
+        assert!(stage.inputs.is_empty());
         assert!(matches!(
-            graph.stages()[1].inputs.as_slice(),
-            [StageInput {
-                stage: 0,
-                mode: InputMode::Forward,
-            }]
+            stage.distribution,
+            OutputDistribution::RoundRobinBatch { channels: 1 }
         ));
+
+        let stage = &graph.stages()[commit];
+        assert_eq!(stage.placement, TaskPlacement::Driver);
+        assert_eq!(stage.plan.output_partitioning().partition_count(), 1);
+        assert!(
+            stage
+                .inputs
+                .iter()
+                .any(|input| input.stage == writer && matches!(input.mode, InputMode::Shuffle))
+        );
+        (writer, commit)
+    }
+
+    #[test]
+    fn test_job_graph_places_file_write_commit_on_driver() {
+        // A single writer partition also runs on a worker, and no trailing worker
+        // pass-through stage is appended after the root `Driver` commit stage.
+        for partitions in [1, 2, 8] {
+            let graph = JobGraph::try_new(parquet_write_plan(partitions), flight_shuffle_options())
+                .unwrap();
+            let (writer, commit) = assert_parquet_write_stages(&graph, partitions);
+            assert_eq!(graph.stages().len(), 2);
+            assert_eq!((writer, commit), (0, 1));
+            assert!(graph.stages()[commit].plan.is::<FileWriteCommitExec>());
+
+            let storage_graph =
+                JobGraph::try_new(parquet_write_plan(partitions), blocking_shuffle_options())
+                    .unwrap();
+            assert_eq!(storage_graph.stages().len(), 3);
+            assert_eq!(storage_graph.stages()[0].placement, TaskPlacement::Worker);
+            assert_eq!(storage_graph.stages()[1].placement, TaskPlacement::Worker);
+            assert!(matches!(
+                storage_graph.stages()[1].mode,
+                OutputMode::Blocking
+            ));
+            assert_eq!(storage_graph.stages()[2].placement, TaskPlacement::Driver);
+            assert!(storage_graph.stages()[2].plan.is::<FileWriteCommitExec>());
+        }
     }
 
     #[test]
@@ -3001,7 +3787,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(graph.stages().len(), 3);
+        assert_eq!(graph.stages().len(), 2);
         assert_eq!(graph.stages()[1].placement, TaskPlacement::Driver);
         #[expect(clippy::expect_used)]
         let barrier = graph.stages()[1]
@@ -3019,13 +3805,6 @@ mod tests {
             [StageInput {
                 stage: 0,
                 mode: InputMode::Shuffle,
-            }]
-        ));
-        assert!(matches!(
-            graph.stages()[2].inputs.as_slice(),
-            [StageInput {
-                stage: 1,
-                mode: InputMode::Forward,
             }]
         ));
     }
@@ -3453,6 +4232,7 @@ mod tests {
             ],
             schema: schema(),
             options: flight_shuffle_options(),
+            range_shuffles: vec![],
         };
         // The stages with a single reader that takes the data as it comes.
         assert!(graph.bounded_output(0));

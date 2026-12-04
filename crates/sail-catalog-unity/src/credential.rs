@@ -5,8 +5,10 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
+use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT, HeaderValue};
@@ -76,23 +78,63 @@ impl Debug for CredentialProvider {
     }
 }
 
+const MAX_CACHED_OAUTH_CLIENTS: usize = 16;
+
+static OAUTH_CLIENTS: LazyLock<Mutex<HashMap<HeaderValue, Client>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn build_oauth_client(user_agent: HeaderValue) -> CatalogResult<Client> {
+    Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent(user_agent)
+        .build()
+        .map_err(|e| CatalogError::External(format!("Failed to build OAuth client: {e}")))
+}
+
+fn get_or_insert_oauth_client<F>(
+    cache: &Mutex<HashMap<HeaderValue, Client>>,
+    user_agent: Option<&str>,
+    build: F,
+) -> CatalogResult<Client>
+where
+    F: FnOnce(HeaderValue) -> CatalogResult<Client>,
+{
+    let user_agent = crate::config::user_agent_header_or_default(user_agent)?;
+    if let Some(client) = cache
+        .lock()
+        .ok()
+        .and_then(|clients| clients.get(&user_agent).cloned())
+    {
+        return Ok(client);
+    }
+    let client = build(user_agent.clone())?;
+    if let Ok(mut clients) = cache.lock() {
+        if let Some(existing) = clients.get(&user_agent) {
+            return Ok(existing.clone());
+        }
+        if clients.len() < MAX_CACHED_OAUTH_CLIENTS {
+            clients.insert(user_agent, client.clone());
+        }
+    }
+    Ok(client)
+}
+
+fn oauth_client(user_agent: Option<&str>) -> CatalogResult<Client> {
+    get_or_insert_oauth_client(&OAUTH_CLIENTS, user_agent, build_oauth_client)
+}
+
 #[async_trait::async_trait]
 impl CatalogCredentials for CredentialProvider {
     async fn retrieve(&self) -> CatalogResult<Option<String>> {
         match self {
             CredentialProvider::BearerToken(token) => Ok(Some(token.clone())),
             CredentialProvider::TokenCredential(cache, user_agent, cred) => {
-                let user_agent =
-                    crate::config::user_agent_header_or_default(user_agent.as_deref())?;
-                let builder = Client::builder()
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .timeout(REQUEST_TIMEOUT)
-                    .user_agent(user_agent);
-                let oauth_client = builder.build().map_err(|e| {
-                    CatalogError::External(format!("Failed to build OAuth client: {e}"))
-                })?;
                 let token = cache
-                    .get_or_insert_with(|| cred.fetch_token(&oauth_client))
+                    .get_or_insert_with(|| async {
+                        let oauth_client = oauth_client(user_agent.as_deref())?;
+                        cred.fetch_token(&oauth_client).await
+                    })
                     .await?;
                 Ok(Some(token))
             }
@@ -734,5 +776,143 @@ mod tests {
         let token = credential.fetch_token(&client).await.unwrap();
 
         assert_eq!(&token.token, "TOKEN");
+    }
+
+    #[test]
+    fn test_oauth_client_cache_reuses_client_and_respects_bound() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Mutex::new(HashMap::new());
+        let builds = AtomicUsize::new(0);
+        let build = |ua: HeaderValue| {
+            builds.fetch_add(1, Ordering::SeqCst);
+            build_oauth_client(ua)
+        };
+
+        // Repeated calls with the default user agent build the client once.
+        let _ = get_or_insert_oauth_client(&cache, None, build).unwrap();
+        let _ = get_or_insert_oauth_client(&cache, None, build).unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // A distinct user agent builds a separate client and reuses it on subsequent calls.
+        let _ = get_or_insert_oauth_client(&cache, Some("CustomAgent/1.0"), build).unwrap();
+        let _ = get_or_insert_oauth_client(&cache, Some("CustomAgent/1.0"), build).unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+        // An invalid user agent fails before building a client.
+        let err = get_or_insert_oauth_client(&cache, Some("bad\r\nagent"), build);
+        assert!(matches!(err, Err(CatalogError::InvalidArgument(_))));
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+        // Cache size never exceeds MAX_CACHED_OAUTH_CLIENTS.
+        for i in 0..(MAX_CACHED_OAUTH_CLIENTS + 4) {
+            let ua = format!("Agent/{i}");
+            let _ = get_or_insert_oauth_client(&cache, Some(&ua), build).unwrap();
+        }
+        assert_eq!(cache.lock().unwrap().len(), MAX_CACHED_OAUTH_CLIENTS);
+    }
+
+    #[tokio::test]
+    async fn test_credential_provider_retrieve_caches_token_and_sends_user_agent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .and(header("user-agent", "CustomAgent/2.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "cached-token",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = CredentialProvider::TokenCredential(
+            TokenCache::default(),
+            Some("CustomAgent/2.0".to_string()),
+            Box::new(WorkspaceOAuthProvider::new(
+                "client",
+                "secret",
+                server.uri(),
+            )),
+        );
+
+        assert_eq!(
+            provider.retrieve().await.unwrap(),
+            Some("cached-token".to_string())
+        );
+        // Second call hits TokenCache without sending another HTTP request.
+        assert_eq!(
+            provider.retrieve().await.unwrap(),
+            Some("cached-token".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_credential_provider_retrieve_skips_client_build_on_cache_hit() {
+        let cache = TokenCache::default();
+        let _ = cache
+            .get_or_insert_with(|| async {
+                Ok::<_, CatalogError>(TemporaryToken {
+                    token: "pre-cached".to_string(),
+                    expiry: None,
+                })
+            })
+            .await
+            .unwrap();
+
+        // Even with an unparseable user_agent, a TokenCache hit returns immediately without
+        // parsing user_agent or building an OAuth reqwest::Client.
+        let provider = CredentialProvider::TokenCredential(
+            cache,
+            Some("invalid\r\nheader".to_string()),
+            Box::new(AzureCliCredential::new()),
+        );
+        assert_eq!(
+            provider.retrieve().await.unwrap(),
+            Some("pre-cached".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_credential_provider_retrieve_refreshes_expired_token_with_default_user_agent() {
+        let default_ua = crate::config::user_agent_header_or_default(None)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .and(header("user-agent", default_ua.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "short-lived-token",
+                "token_type": "Bearer",
+                "expires_in": 60
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let provider = CredentialProvider::TokenCredential(
+            TokenCache::default(),
+            None,
+            Box::new(WorkspaceOAuthProvider::new(
+                "client",
+                "secret",
+                server.uri(),
+            )),
+        );
+
+        // expires_in=60 is inside the 300s refresh margin, so both calls fetch from the server
+        // while reusing the cached OAuth reqwest::Client.
+        assert_eq!(
+            provider.retrieve().await.unwrap(),
+            Some("short-lived-token".to_string())
+        );
+        assert_eq!(
+            provider.retrieve().await.unwrap(),
+            Some("short-lived-token".to_string())
+        );
     }
 }

@@ -432,6 +432,28 @@
       
   since: "1.5.0"
 
+- name: "from_base32"
+  scope: "sql_builtin"
+  group: "string_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.UnBase32"
+  signatures:
+    - "from_base32(str)"
+  usage: "from_base32(str) - Converts the argument from a base 32 string `str` to a binary."
+  arguments: |2-
+
+        Arguments:
+          * str - The base 32 string to decode to binary.
+            An expression that evaluates to a string.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT from_base32('MZXW6YTBOI======');
+           foobar
+      
+  since: "4.3.0"
+
 - name: "initcap"
   scope: "sql_builtin"
   group: "string_funcs"
@@ -456,15 +478,42 @@
   scope: "sql_builtin"
   group: "string_funcs"
   source: "built-in"
-  class_name: "org.apache.spark.sql.catalyst.expressions.StringInstr"
+  class_name: "org.apache.spark.sql.catalyst.expressions.StringInstrExpressionBuilder"
   signatures:
-    - "instr(str, substr)"
-  usage: "instr(str, substr) - Returns the (1-based) index of the first occurrence of `substr` in `str`."
+    - "instr(str, substr[, start[, occurrence]])"
+  usage: |2-
+
+        instr(str, substr[, start[, occurrence]]) - Returns the (1-based) index of the specified
+          occurrence of `substr` in `str`, starting the search from position `start`.
+          If `start` is positive, the search proceeds forward;
+          if `start` is negative, the search proceeds backward.
+          `start` = 0 returns 0.
+          If `start` is not specified, it defaults to 1.
+          `occurrence` must be a positive integer and defaults to 1.
+      
+  arguments: |2-
+
+        Arguments:
+          * str - The string to search within.
+            An expression that evaluates to a string.
+          * substr - The substring to search for.
+            An expression that evaluates to a string.
+          * start - The 1-based position from which to start the search.
+            An expression that evaluates to an integer.
+          * occurrence - Which occurrence of the substring to find.
+            An expression that evaluates to an integer.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT instr('SparkSQL', 'SQL');
            6
+          > SELECT instr('abcabc', 'b', 1);
+           2
+          > SELECT instr('abcabc', 'b', 1, 2);
+           5
+          > SELECT instr('abcabc', 'b', -1, 1);
+           5
       
   since: "1.5.0"
 
@@ -494,6 +543,34 @@
            false
       
   since: "4.0.0"
+
+- name: "jaro_winkler_similarity"
+  scope: "sql_builtin"
+  group: "string_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.JaroWinkler"
+  signatures:
+    - "jaro_winkler_similarity(str1, str2)"
+  usage: "jaro_winkler_similarity(str1, str2) - Returns the Jaro-Winkler similarity between the two given strings. The result is a double between 0 and 1, where 1 means identical."
+  arguments: |2-
+
+        Arguments:
+          * str1 - The first string to compare.
+            An expression that evaluates to a string.
+          * str2 - The second string to compare.
+            An expression that evaluates to a string.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT jaro_winkler_similarity('MARTHA', 'MARHTA');
+           0.9611111111111111
+          > SELECT jaro_winkler_similarity('kitten', 'sitting');
+           0.746031746031746
+          > SELECT jaro_winkler_similarity('ABC', 'XYZ');
+           0.0
+      
+  since: "4.3.0"
 
 - name: "lcase"
   scope: "sql_builtin"
@@ -907,14 +984,22 @@
   signatures:
     - "randstr(length[, seed])"
   usage: |2-
-    
+
         randstr(length[, seed]) - Returns a string of the specified length whose characters are chosen
           uniformly at random from the following pool of characters: 0-9, a-z, A-Z. The random seed is
-          optional. The string length must be a constant two-byte or four-byte integer (SMALLINT or INT,
-          respectively).
+          optional. The string length must be a non-negative constant two-byte or four-byte integer
+          (SMALLINT or INT, respectively).
+      
+  arguments: |2-
+
+        Arguments:
+          * length - The length of the random string to generate.
+            An expression that evaluates to a non-negative integer. Must be a constant.
+          * seed - The seed used to produce reproducible random results.
+            An expression that evaluates to an integer or long. Must be a constant.
       
   examples: |2-
-    
+
         Examples:
           > SELECT randstr(3, 0) AS result;
            ceV
@@ -1486,6 +1571,30 @@
       
   since: "1.5.0"
 
+- name: "to_base32"
+  scope: "sql_builtin"
+  group: "string_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.Base32"
+  signatures:
+    - "to_base32(bin)"
+  usage: "to_base32(bin) - Converts the argument from a binary `bin` to a base 32 string."
+  arguments: |2-
+
+        Arguments:
+          * bin - The binary value to encode as a base 32 string.
+            An expression that evaluates to a binary.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT to_base32('foobar');
+           MZXW6YTBOI======
+          > SELECT to_base32(x'666f6f626172');
+           MZXW6YTBOI======
+      
+  since: "4.3.0"
+
 - name: "to_binary"
   scope: "sql_builtin"
   group: "string_funcs"
@@ -1899,4 +2008,3 @@
            a
       
   since: "4.0.0"
-

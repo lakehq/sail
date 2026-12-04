@@ -5,7 +5,6 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
-use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
@@ -13,14 +12,13 @@ use crate::lakehouse::{
     DeltaRatifiedCommitResponse, LakehouseCommitOutcome, LakehouseCommitRequest,
     LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
     LakehouseScanPlanningRequest, LakehouseScanPlanningResponse, ResolveLakehouseTableRequest,
-    TableAccessSession, TableStorageCredentialsRequest, resolve_lakehouse_table_status,
+    TableAccessSession, TableStorageCredentialsRequest,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{
-    AlterTableOptions, CreateTableMetadataRequirement, CreateTableOptions, DropTableOptions,
-    Namespace, StageTableOptions,
+    AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
+    DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
-use crate::storage_credentials::install_table_storage_credentials;
 use crate::utils::match_pattern;
 
 fn owned_table<T: AsRef<str>>(table: &[T]) -> Vec<String> {
@@ -35,12 +33,72 @@ pub struct ResolvedCatalogTableReference {
 }
 
 impl ResolvedCatalogTableReference {
+    pub fn into_parts(self) -> Vec<String> {
+        let mut parts = vec![self.catalog.to_string()];
+        parts.extend(Vec::<String>::from(self.database));
+        parts.push(self.table.to_string());
+        parts
+    }
+
     pub fn catalog(&self) -> &str {
         &self.catalog
     }
 }
 
 impl CatalogManager {
+    /// Returns the session-local catalog provider for `catalog`, if that catalog is
+    /// session-local (see [`CatalogProvider::is_session_local`]).
+    pub fn session_local_catalog_provider(
+        &self,
+        catalog: &str,
+    ) -> CatalogResult<Option<Arc<dyn CatalogProvider>>> {
+        let provider = self.state()?.get_catalog(catalog)?;
+        Ok(provider.is_session_local().then_some(provider))
+    }
+
+    /// Returns whether `provider` is the exact catalog instance registered under `catalog` in
+    /// this session.
+    pub fn is_same_catalog_provider(
+        &self,
+        catalog: &str,
+        provider: &Arc<dyn CatalogProvider>,
+    ) -> CatalogResult<bool> {
+        let state = self.state()?;
+        Ok(state
+            .catalogs
+            .get(catalog)
+            .is_some_and(|current| Arc::ptr_eq(current, provider)))
+    }
+
+    /// In the delta namespace, an unqualified file name can also be a table name.
+    pub async fn delta_table_path<'a, T: AsRef<str>>(
+        &self,
+        name: &'a [T],
+    ) -> CatalogResult<Option<&'a str>> {
+        let [format, path] = name else {
+            return Ok(None);
+        };
+        if !format.as_ref().eq_ignore_ascii_case("delta") {
+            return Ok(None);
+        }
+        let path = path.as_ref();
+        if std::path::Path::new(path).is_absolute()
+            || path.contains(":/")
+            || path.starts_with("./")
+            || path.starts_with("../")
+        {
+            return Ok(Some(path));
+        }
+        match self
+            .get_database_by_qualifier(std::slice::from_ref(format))
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(CatalogError::NotFound(_, _)) => Ok(Some(path)),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn rename_table(
         &self,
         table: &[String],
@@ -80,6 +138,17 @@ impl CatalogManager {
     ) -> CatalogResult<TableStatus> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider.create_table(&database, &table, options).await
+    }
+
+    pub async fn register_iceberg_table(
+        &self,
+        table: &[String],
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .register_iceberg_table(&database, &table, metadata_file)
+            .await
     }
 
     pub async fn stage_table_replacement<T: AsRef<str>>(
@@ -159,18 +228,16 @@ impl CatalogManager {
     /// Like [`Self::get_lakehouse_table`], but only returns the lakehouse resolution.
     pub async fn resolve_lakehouse_table<T: AsRef<str>>(
         &self,
-        ctx: &(impl SessionExtensionAccessor + ?Sized),
         table: &[T],
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<LakehouseResolvedTable> {
-        let (_, resolved) = self.get_lakehouse_table(ctx, table, request).await?;
+        let (_, resolved) = self.get_lakehouse_table(table, request).await?;
         Ok(resolved)
     }
 
     /// Like [`Self::resolve_lakehouse_table`], but for a table whose status is known.
     pub async fn resolve_lakehouse_table_status<T: AsRef<str>>(
         &self,
-        ctx: &(impl SessionExtensionAccessor + ?Sized),
         table: &[T],
         status: &TableStatus,
         operation: sail_common_datafusion::catalog::LakehouseOperation,
@@ -182,46 +249,20 @@ impl CatalogManager {
             requested_format: None,
             options: vec![],
         };
-        let resolved = provider
+        provider
             .resolve_lakehouse_table(&database, &name, status, request)
-            .await?;
-        install_table_storage_credentials(ctx, &owned_table(table), &resolved).await?;
-        Ok(resolved)
+            .await
     }
 
-    /// Like [`Self::resolve_lakehouse_table_status`], but for a caller that does not
-    /// access the table, so the catalog is not asked for anything more than the status,
-    /// and no storage credentials are requested.
-    pub fn resolve_lakehouse_table_status_without_storage<T: AsRef<str>>(
-        &self,
-        table: &[T],
-        status: &TableStatus,
-        operation: sail_common_datafusion::catalog::LakehouseOperation,
-    ) -> CatalogResult<LakehouseResolvedTable> {
-        let (provider, _, _) = self.resolve_object(table)?;
-        Ok(resolve_lakehouse_table_status(
-            provider.get_name(),
-            owned_table(table),
-            status,
-            operation,
-            &provider.lakehouse_capabilities(),
-        ))
-    }
-
-    /// Plans the creation of the table, whose storage is accessed with the storage
-    /// credentials that the catalog issues for the planned table in the session `ctx`.
     pub async fn plan_lakehouse_create<T: AsRef<str>>(
         &self,
-        ctx: &(impl SessionExtensionAccessor + ?Sized),
         table: &[T],
         request: LakehouseCreateRequest,
     ) -> CatalogResult<LakehouseCreatePlan> {
         let (provider, database, name) = self.resolve_object(table)?;
-        let plan = provider
+        provider
             .plan_lakehouse_create(&database, &name, request)
-            .await?;
-        install_table_storage_credentials(ctx, &owned_table(table), &plan.table).await?;
-        Ok(plan)
+            .await
     }
 
     pub async fn begin_table_access<T: AsRef<str>>(
@@ -387,58 +428,15 @@ impl CatalogManager {
             .await
     }
 
-    pub async fn get_table_or_view<T: AsRef<str>>(
+    /// Returns the temporary view or global temporary view named by `reference`, or `None`
+    /// if `reference` does not name one (and is not in the global temporary view database).
+    pub async fn find_temporary_view<T: AsRef<str>>(
         &self,
         reference: &[T],
-    ) -> CatalogResult<TableStatus> {
-        self.get_table_or_view_with(reference, self.get_table(reference), |status| status)
-            .await
-    }
-
-    /// Returns a catalog table together with its lakehouse resolution, loaded from one
-    /// catalog response. The storage of the table is accessed with the storage credentials
-    /// that the catalog issues for the table in the session `ctx`.
-    pub async fn get_lakehouse_table<T: AsRef<str>>(
-        &self,
-        ctx: &(impl SessionExtensionAccessor + ?Sized),
-        table: &[T],
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        let (provider, database, name) = self.resolve_object(table)?;
-        let (status, resolved) = provider
-            .get_lakehouse_table(&database, &name, request)
-            .await?;
-        install_table_storage_credentials(ctx, &owned_table(table), &resolved).await?;
-        Ok((status, resolved))
-    }
-
-    /// Like [`Self::get_table_or_view`], but a catalog table also comes with its lakehouse
-    /// resolution, as returned by [`Self::get_lakehouse_table`].
-    pub async fn get_lakehouse_table_or_view<T: AsRef<str>>(
-        &self,
-        ctx: &(impl SessionExtensionAccessor + ?Sized),
-        reference: &[T],
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<(TableStatus, Option<LakehouseResolvedTable>)> {
-        let table = async {
-            let (status, resolved) = self.get_lakehouse_table(ctx, reference, request).await?;
-            Ok((status, Some(resolved)))
-        };
-        self.get_table_or_view_with(reference, table, |status| (status, None))
-            .await
-    }
-
-    /// Looks up temporary views, then the catalog table with `table`, then catalog views.
-    /// Views are converted with `view`.
-    async fn get_table_or_view_with<T: AsRef<str>, R>(
-        &self,
-        reference: &[T],
-        table: impl Future<Output = CatalogResult<R>>,
-        view: impl Fn(TableStatus) -> R,
-    ) -> CatalogResult<R> {
+    ) -> CatalogResult<Option<TableStatus>> {
         if let [name] = reference {
             match self.get_temporary_view(name.as_ref()).await {
-                Ok(x) => return Ok(view(x)),
+                Ok(x) => return Ok(Some(x)),
                 Err(CatalogError::NotFound(_, _)) => {}
                 Err(e) => return Err(e),
             }
@@ -449,8 +447,58 @@ impl CatalogManager {
             return self
                 .get_global_temporary_view(name.as_ref())
                 .await
-                .map(view);
+                .map(Some);
         }
+        Ok(None)
+    }
+
+    pub async fn get_table_or_view<T: AsRef<str>>(
+        &self,
+        reference: &[T],
+    ) -> CatalogResult<TableStatus> {
+        if let Some(view) = self.find_temporary_view(reference).await? {
+            return Ok(view);
+        }
+        self.get_catalog_table_or_view_with(reference, self.get_table(reference), |status| status)
+            .await
+    }
+
+    /// Returns a catalog table together with its lakehouse resolution, loaded from one
+    /// catalog response.
+    pub async fn get_lakehouse_table<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
+        let (provider, database, name) = self.resolve_object(table)?;
+        provider
+            .get_lakehouse_table(&database, &name, request)
+            .await
+    }
+
+    /// Looks up a table or view in the catalogs only, without temporary views. A catalog
+    /// table also comes with its lakehouse resolution, as returned by [`Self::get_lakehouse_table`].
+    pub async fn get_catalog_lakehouse_table_or_view<T: AsRef<str>>(
+        &self,
+        reference: &[T],
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<(TableStatus, Option<LakehouseResolvedTable>)> {
+        let table = async {
+            let (status, resolved) = self.get_lakehouse_table(reference, request).await?;
+            Ok((status, Some(resolved)))
+        };
+        self.get_catalog_table_or_view_with(reference, table, |status| (status, None))
+            .await
+    }
+
+    /// Looks up the catalog table with `table`, then catalog views.
+    /// Views are converted with `view`.
+    async fn get_catalog_table_or_view_with<T: AsRef<str>, R>(
+        &self,
+        reference: &[T],
+        table: impl Future<Output = CatalogResult<R>>,
+        view: impl Fn(TableStatus) -> R,
+    ) -> CatalogResult<R> {
         match table.await {
             Ok(x) => return Ok(x),
             Err(CatalogError::NotFound(_, _)) => {}
@@ -471,5 +519,146 @@ impl CatalogManager {
             )),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+
+    use crate::error::CatalogResult;
+    use crate::manager::{CatalogManager, CatalogManagerOptions};
+    use crate::provider::{
+        AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions,
+        CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+    };
+
+    struct NamedDummyCatalog(&'static str);
+
+    #[async_trait::async_trait]
+    impl CatalogProvider for NamedDummyCatalog {
+        fn get_name(&self) -> &str {
+            self.0
+        }
+
+        fn is_session_local(&self) -> bool {
+            true
+        }
+
+        async fn create_database(
+            &self,
+            _database: &Namespace,
+            _options: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            unimplemented!()
+        }
+
+        async fn get_database(&self, _database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            unimplemented!()
+        }
+
+        async fn list_databases(
+            &self,
+            _prefix: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_database(
+            &self,
+            _database: &Namespace,
+            _options: DropDatabaseOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn create_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn get_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: DropTableOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn alter_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn create_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn get_view(&self, _database: &Namespace, _view: &str) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: DropViewOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn test_is_same_catalog_provider_uses_registered_catalog_name() -> CatalogResult<()> {
+        let primary: Arc<dyn CatalogProvider> = Arc::new(NamedDummyCatalog("sail"));
+        let aliased: Arc<dyn CatalogProvider> = Arc::new(NamedDummyCatalog("sail"));
+        let manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([
+                ("sail".to_string(), Arc::clone(&primary)),
+                ("other".to_string(), Arc::clone(&aliased)),
+            ]),
+            default_catalog: "sail".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+        assert!(manager.is_same_catalog_provider("sail", &primary)?);
+        assert!(manager.is_same_catalog_provider("other", &aliased)?);
+        assert!(!manager.is_same_catalog_provider("sail", &aliased)?);
+        assert!(!manager.is_same_catalog_provider("other", &primary)?);
+        assert!(!manager.is_same_catalog_provider("missing", &primary)?);
+        Ok(())
     }
 }

@@ -50,7 +50,7 @@ pub struct LakeSourceClone {
 
 /// A column definition used when catalog DDL asks a lake source to create
 /// storage metadata before registering the catalog object.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 pub struct LakeSourceCreateTableColumn {
     pub metadata: std::collections::BTreeMap<String, String>,
     pub name: String,
@@ -63,8 +63,8 @@ pub struct LakeSourceCreateTableColumn {
 }
 
 /// Information needed by a lake source to initialize storage metadata for a
-/// plain catalog `CREATE TABLE`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// plain catalog `CREATE TABLE` or staged table creation write.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 pub struct LakeSourceCreateTableInfo {
     pub path: String,
     pub columns: Vec<LakeSourceCreateTableColumn>,
@@ -73,6 +73,8 @@ pub struct LakeSourceCreateTableInfo {
     pub properties: Vec<(String, String)>,
     pub replace: bool,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    /// The ID of the staging table allocated by the catalog, when creating a staged table.
+    pub staging_table_id: Option<String>,
     /// The Delta protocol that the catalog requires for the storage metadata of a table
     /// it staged.
     pub required_protocol: Option<DeltaProtocolInfo>,
@@ -196,6 +198,16 @@ pub trait LakeSource: DataSource {
         None
     }
 
+    /// Whether the read options select a version of the table instead of its current version.
+    fn selects_table_version(&self, _options: &[(String, String)]) -> bool {
+        false
+    }
+
+    /// Whether a read with the given options pins a table snapshot for the statement.
+    fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
+        !self.selects_table_version(options)
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         None
     }
@@ -235,19 +247,6 @@ pub trait LakeSource: DataSource {
         Ok(LakeSourceCreateTableResult::default())
     }
 
-    /// Returns the schema of a table that is created before the data of a write is
-    /// written, with the storage metadata that the table assigns to its columns, or
-    /// `None` when the lake source assigns none. The table metadata and the data files
-    /// are both created with the returned schema, so that they agree.
-    fn create_table_schema_for_write(
-        &self,
-        schema: &SchemaRef,
-        properties: &[(String, String)],
-    ) -> Result<Option<SchemaRef>> {
-        let _ = (schema, properties);
-        Ok(None)
-    }
-
     /// Prepares an independent log referencing the source snapshot's existing files.
     /// Resolve the source only when the destination requires a clone.
     async fn prepare_shallow_clone(
@@ -259,6 +258,19 @@ pub trait LakeSource: DataSource {
     ) -> Result<LakeSourceClone> {
         let _ = (ctx, source, destination, mode);
         not_impl_err!("SHALLOW CLONE is not supported for '{}'", self.name())
+    }
+
+    /// Atomically creates or replaces an empty lakehouse table from a staged catalog replacement.
+    async fn replace_empty_table(
+        &self,
+        ctx: &TaskContext,
+        replacement: crate::catalog::TableReplacement,
+    ) -> Result<()> {
+        let _ = (ctx, replacement);
+        not_impl_err!(
+            "empty table replacement is not supported for '{}'",
+            self.name()
+        )
     }
 
     /// Creates a logical plan for a row-level operation.

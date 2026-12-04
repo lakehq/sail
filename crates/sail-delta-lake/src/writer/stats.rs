@@ -27,23 +27,28 @@ use crate::spec::{
     Stats,
 };
 
+/// Column selection rules for collecting per-file Delta statistics.
+pub(crate) struct StatsSelection<'a> {
+    pub num_indexed_cols: i32,
+    pub stats_columns: &'a Option<Vec<ColumnName>>,
+    pub required_stats_columns: &'a [ColumnName],
+    pub required_stats_case_insensitive: bool,
+    pub stats_excluded_columns: &'a HashSet<String>,
+}
+
 /// Creates an [`Add`] log action struct with statistics.
-pub fn create_add(
+pub(crate) fn create_add(
     partition_values: &IndexMap<String, ScalarValue>,
     path: String,
     size: i64,
     file_metadata: &ParquetMetaData,
-    num_indexed_cols: i32,
-    stats_columns: &Option<Vec<ColumnName>>,
-    stats_excluded_columns: &HashSet<String>,
+    selection: &StatsSelection<'_>,
     repeated_null_counts: &HashMap<ColumnName, u64>,
 ) -> Result<Add, DeltaTableError> {
     let stats = stats_from_file_metadata(
         partition_values,
         file_metadata,
-        num_indexed_cols,
-        stats_columns,
-        stats_excluded_columns,
+        selection,
         repeated_null_counts,
     )?;
     let stats_string = stats
@@ -89,9 +94,7 @@ pub fn create_add(
 fn stats_from_file_metadata(
     partition_values: &IndexMap<String, ScalarValue>,
     file_metadata: &ParquetMetaData,
-    num_indexed_cols: i32,
-    stats_columns: &Option<Vec<ColumnName>>,
-    stats_excluded_columns: &HashSet<String>,
+    selection: &StatsSelection<'_>,
     repeated_null_counts: &HashMap<ColumnName, u64>,
 ) -> Result<Stats, DeltaTableError> {
     let schema_descriptor = file_metadata.file_metadata().schema_descr();
@@ -102,11 +105,24 @@ fn stats_from_file_metadata(
         Arc::new(schema_descriptor.clone()),
         row_group_metadata,
         file_metadata.file_metadata().num_rows(),
-        num_indexed_cols,
-        stats_columns,
-        stats_excluded_columns,
+        selection,
         repeated_null_counts,
     )
+}
+
+fn path_starts_with(column_path: &[String], prefix: &[String], case_insensitive: bool) -> bool {
+    !prefix.is_empty()
+        && column_path.len() >= prefix.len()
+        && column_path
+            .iter()
+            .zip(prefix)
+            .all(|(column_part, prefix_part)| {
+                if case_insensitive {
+                    column_part.eq_ignore_ascii_case(prefix_part)
+                } else {
+                    column_part == prefix_part
+                }
+            })
 }
 
 fn stats_from_metadata(
@@ -114,11 +130,10 @@ fn stats_from_metadata(
     schema_descriptor: Arc<SchemaDescriptor>,
     row_group_metadata: Vec<RowGroupMetaData>,
     num_rows: i64,
-    num_indexed_cols: i32,
-    stats_columns: &Option<Vec<ColumnName>>,
-    stats_excluded_columns: &HashSet<String>,
+    selection: &StatsSelection<'_>,
     repeated_null_counts: &HashMap<ColumnName, u64>,
 ) -> Result<Stats, DeltaTableError> {
+    let stats_excluded_columns = selection.stats_excluded_columns;
     let mut min_values: HashMap<String, ColumnValueStat> = HashMap::new();
     let mut max_values: HashMap<String, ColumnValueStat> = HashMap::new();
     let mut null_count: HashMap<String, ColumnCountStat> = HashMap::new();
@@ -176,33 +191,64 @@ fn stats_from_metadata(
         Ok(())
     };
 
-    // Statistics are collected for the first `num_indexed_cols` columns, and for the
-    // columns in `stats_columns` wherever they are.
-    let limit = if num_indexed_cols == -1 {
-        schema_descriptor.num_columns()
-    } else if num_indexed_cols >= 0 {
-        min(num_indexed_cols as usize, schema_descriptor.num_columns())
-    } else {
-        return Err(DeltaTableError::generic(
-            "delta.dataSkippingNumIndexedCols valid values are >=-1".to_string(),
-        ));
-    };
-    let idx_to_iterate: Vec<usize> = schema_descriptor
-        .columns()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, col)| {
-            let selected = index < limit
-                || stats_columns.as_ref().is_some_and(|stats_cols| {
+    // `delta.dataSkippingStatsColumns` overrides `delta.dataSkippingNumIndexedCols`.
+    // Required columns (e.g. clustering columns) always receive statistics in addition to
+    // whichever selection applies.
+    let num_columns = schema_descriptor.num_columns();
+    if let Some(stats_cols) = selection.stats_columns {
+        if !stats_cols.is_empty() || !selection.required_stats_columns.is_empty() {
+            for idx in 0..num_columns {
+                let selected = {
+                    let column_descr = schema_descriptor.column(idx);
+                    let parts = column_descr.path().parts();
                     stats_cols
                         .iter()
-                        .any(|configured| col.path().parts().starts_with(configured.path()))
-                });
-            selected.then_some(index)
-        })
-        .collect();
-    for idx in idx_to_iterate {
-        handle_column(idx)?;
+                        .any(|configured| path_starts_with(parts, configured.path(), false))
+                        || selection.required_stats_columns.iter().any(|required| {
+                            path_starts_with(
+                                parts,
+                                required.path(),
+                                selection.required_stats_case_insensitive,
+                            )
+                        })
+                };
+                if selected {
+                    handle_column(idx)?;
+                }
+            }
+        }
+    } else {
+        let limit = if selection.num_indexed_cols == -1 {
+            num_columns
+        } else if selection.num_indexed_cols >= 0 {
+            min(selection.num_indexed_cols as usize, num_columns)
+        } else {
+            return Err(DeltaTableError::generic(
+                "delta.dataSkippingNumIndexedCols valid values are >=-1".to_string(),
+            ));
+        };
+        if selection.required_stats_columns.is_empty() || limit == num_columns {
+            for idx in 0..limit {
+                handle_column(idx)?;
+            }
+        } else {
+            for idx in 0..num_columns {
+                let selected = idx < limit || {
+                    let column_descr = schema_descriptor.column(idx);
+                    let parts = column_descr.path().parts();
+                    selection.required_stats_columns.iter().any(|required| {
+                        path_starts_with(
+                            parts,
+                            required.path(),
+                            selection.required_stats_case_insensitive,
+                        )
+                    })
+                };
+                if selected {
+                    handle_column(idx)?;
+                }
+            }
+        }
     }
 
     apply_variant_stats_from_footer(
@@ -944,5 +990,24 @@ mod tests {
         let mut nulls = AggregatedStats::from((&complete, None));
         nulls += AggregatedStats::from((&missing_null_count, None));
         assert_eq!(nulls.null_count, None);
+    }
+
+    #[test]
+    fn path_starts_with_handles_case_sensitivity_and_empty_prefix() {
+        let column = vec!["Parent".to_string(), "Child".to_string()];
+        let same_case = vec!["Parent".to_string()];
+        let lower_case = vec!["parent".to_string(), "child".to_string()];
+        let too_long = vec![
+            "parent".to_string(),
+            "child".to_string(),
+            "leaf".to_string(),
+        ];
+
+        assert!(path_starts_with(&column, &same_case, false));
+        assert!(!path_starts_with(&column, &lower_case, false));
+        assert!(path_starts_with(&column, &lower_case, true));
+        assert!(!path_starts_with(&column, &too_long, true));
+        assert!(!path_starts_with(&column, &[], false));
+        assert!(!path_starts_with(&column, &[], true));
     }
 }

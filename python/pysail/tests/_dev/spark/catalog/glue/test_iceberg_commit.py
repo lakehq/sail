@@ -458,7 +458,6 @@ def test_copy_on_write_advances_glue_metadata_pointer(spark, moto_endpoint, tmp_
 def test_add_files_uses_registered_glue_partitions(spark, moto_endpoint, tmp_path):
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from pyarrow import orc
 
     database = "test_db"
     source = "glue_import_source"
@@ -479,22 +478,27 @@ def test_add_files_uses_registered_glue_partitions(spark, moto_endpoint, tmp_pat
         call = f"CALL system.add_files('{target}', '{database}.{source}'"
         assert tuple(spark.sql(f"{call})").first()) == (0, 0)
         client = _glue_client(moto_endpoint)
-        for value, row_id in [("a", 1), ("b", 2)]:
+        for value, row_id in [("a", 1), ("b", 2), ("orc", 3)]:
             location = tmp_path / f"part%20{value}"
             location.mkdir()
-            orc.write_table(pa.table({"id": [row_id]}), location / "part.orc")
+            descriptor = {"Location": location.as_uri().replace("%2520", "%20")}
+            if value != "orc":
+                pq.write_table(pa.table({"id": [row_id]}), location / "part.parquet")
+            if value == "b":
+                descriptor["InputFormat"] = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
+            elif value == "orc":
+                descriptor["InputFormat"] = "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"
             client.create_partition(
                 DatabaseName=database,
                 TableName=source,
                 PartitionInput={
                     "Values": ["zone", value],
-                    "StorageDescriptor": {
-                        "Location": location.as_uri().replace("%2520", "%20"),
-                        "InputFormat": "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat",
-                        "SerdeInfo": {"SerializationLibrary": "org.apache.hadoop.hive.ql.io.orc.OrcSerde"},
-                    },
+                    "StorageDescriptor": descriptor,
                 },
             )
+        with pytest.raises(Exception, match="Unsupported add_files partition format: orc"):
+            spark.sql(f"{call})").collect()
+        assert spark.table(target).count() == 0
         assert tuple(spark.sql(f"{call}, partition_filter => map('p', 'b'))").first()) == (1, None)
         assert [tuple(row) for row in spark.table(target).collect()] == [(2, "zone", "b")]
         assert tuple(spark.sql(f"{call}, partition_filter => map('p', 'a', 'area', 'zone'))").first()) == (1, None)
@@ -505,3 +509,265 @@ def test_add_files_uses_registered_glue_partitions(spark, moto_endpoint, tmp_pat
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {target}")
         spark.sql(f"DROP TABLE IF EXISTS {database}.{source}")
+
+
+def test_stats_procedures(spark, tmp_path, moto_endpoint):
+    from pysail.tests._dev.spark.catalog.stats_utils import check_iceberg_stats
+    from pysail.tests._dev.spark.iceberg.utils import _local_file_path
+
+    def read_metadata():
+        return json.loads(_local_file_path(_metadata_location(moto_endpoint, "test_db", "procedure_stats")).read_text())
+
+    check_iceberg_stats(spark, "test_db.procedure_stats", read_metadata, tmp_path / "stats")
+
+
+@pytest.mark.parametrize("transform", ["years(dt)", "months(dt)", "days(dt)", "hours(ts)", "bucket(16, id)"])
+def test_stats_for_glue_partition_transforms(spark, tmp_path, moto_endpoint, transform):
+    import pyarrow.parquet as pq
+
+    from pysail.tests._dev.spark.iceberg.test_iceberg_stats import _blobs
+    from pysail.tests._dev.spark.iceberg.utils import _local_file_path
+
+    name = "test_db.transform_stats"
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, dt DATE, ts TIMESTAMP) USING iceberg PARTITIONED BY ({transform}) "
+        f"LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+    )
+    try:
+        spark.sql(f"""INSERT INTO {name} VALUES
+            (1, DATE '2023-03-15', TIMESTAMP '2023-03-15 10:30:00'),
+            (2, DATE '2024-06-20', TIMESTAMP '2024-06-20 14:45:00')""")
+        stats = spark.sql(f"CALL system.compute_partition_stats('{name}')").first()[0]
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        pointer = _metadata_location(moto_endpoint, "test_db", "transform_stats")
+        metadata = json.loads(_local_file_path(pointer).read_text())
+        expected = {"years": "year", "months": "month", "days": "day", "hours": "hour", "bucket": "bucket[16]"}
+        assert metadata["partition-specs"][0]["fields"][0]["transform"] == expected[transform.split("(")[0]]
+        assert metadata["partition-statistics"][0]["statistics-path"] == stats
+        assert sum(r["data_record_count"] for r in pq.read_table(_local_file_path(stats)).to_pylist()) == 2
+        assert _blobs(metadata["statistics"][0])[1][0] == 2
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_snapshot_publication(spark, moto_endpoint, tmp_path):
+    from pysail.testing._dev.spark.iceberg import exercise_snapshot_publication
+
+    database = "glue_publication"
+    table = f"{database}.items"
+    spark.sql(f"CREATE DATABASE {database}")
+    try:
+        spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+
+        def load_table():
+            pointer = _metadata_location(moto_endpoint, database, "items")
+            return pointer, _load_metadata_json(pointer)
+
+        exercise_snapshot_publication(spark, table, load_table)
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+def test_create_or_replace_table_as_select_glue_iceberg(
+    spark: SparkSession,
+    moto_endpoint: str,
+    tmp_path: Path,
+) -> None:
+    database = "glue_iceberg_replace_db"
+    table = "replace_t"
+    table_fqn = f"{database}.{table}"
+    location = (tmp_path / "replace_t").as_uri()
+    other_location = (tmp_path / "other_t").as_uri()
+
+    spark.sql(f"CREATE DATABASE IF NOT EXISTS {database}")
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+
+        # 1. CREATE OR REPLACE TABLE ... AS SELECT on a non-existent table
+        spark.sql(
+            f"""
+            CREATE OR REPLACE TABLE {table_fqn}
+            USING ICEBERG
+            LOCATION '{location}'
+            AS SELECT 1 AS id, 'a' AS name
+            """
+        )
+        first_location = _metadata_location(moto_endpoint, database, table)
+        assert first_location.startswith(location)
+        _assert_uuid_metadata_location(first_location, 0)
+        first_metadata = _load_metadata_json(first_location)
+        rows = spark.sql(f"SELECT id, name FROM {table_fqn}").collect()
+        assert [(row.id, row.name) for row in rows] == [(1, "a")]
+
+        # 2. CREATE OR REPLACE TABLE ... AS SELECT on an existing table with new schema, partitioning, and properties
+        spark.sql(
+            f"""
+            CREATE OR REPLACE TABLE {table_fqn}
+            USING ICEBERG
+            PARTITIONED BY (p)
+            LOCATION '{location}'
+            TBLPROPERTIES ('custom.prop' = 'v2')
+            AS SELECT 2 AS id, 'x' AS p, 'b' AS label
+            """
+        )
+        second_params = _glue_parameters(moto_endpoint, database, table)
+        second_location = _metadata_location(moto_endpoint, database, table)
+        assert second_location != first_location
+        _assert_uuid_metadata_location(second_location, 1)
+        assert second_params.get("previous_metadata_location") == first_location
+        assert second_params.get("custom.prop") == "v2"
+        second_metadata = _load_metadata_json(second_location)
+        assert second_metadata["table-uuid"] == first_metadata["table-uuid"]
+        assert _current_schema_field_names(second_metadata) == ["id", "p", "label"]
+        assert len(second_metadata["snapshots"]) == 2
+        assert any(entry["metadata-file"] == first_location for entry in second_metadata["metadata-log"])
+        rows = spark.sql(f"SELECT id, p, label FROM {table_fqn}").collect()
+        assert [(row.id, row.p, row.label) for row in rows] == [(2, "x", "b")]
+
+        # 3. REPLACE TABLE ... AS SELECT without repeating LOCATION reuses existing table location
+        spark.sql(
+            f"""
+            REPLACE TABLE {table_fqn}
+            USING ICEBERG
+            AS SELECT 3 AS k
+            """
+        )
+        third_location = _metadata_location(moto_endpoint, database, table)
+        assert third_location != second_location
+        _assert_uuid_metadata_location(third_location, 2)
+        rows = spark.sql(f"SELECT k FROM {table_fqn}").collect()
+        assert [(row.k,) for row in rows] == [(3,)]
+
+        # 4. Relocating an existing table during replacement is rejected
+        with pytest.raises(Exception, match="relocating"):
+            spark.sql(
+                f"""
+                CREATE OR REPLACE TABLE {table_fqn}
+                USING ICEBERG
+                LOCATION '{other_location}'
+                AS SELECT 4 AS k
+                """
+            ).collect()
+
+        # 5. REPLACE TABLE on a missing table fails
+        with pytest.raises(Exception, match="missing_t"):
+            spark.sql(
+                f"""
+                REPLACE TABLE {database}.missing_t
+                USING ICEBERG
+                LOCATION '{other_location}'
+                AS SELECT 1 AS id
+                """
+            ).collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+        spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+def test_empty_create_or_replace_table_glue_iceberg(
+    spark: SparkSession,
+    moto_endpoint: str,
+    tmp_path: Path,
+) -> None:
+    database = "glue_iceberg_empty_replace_db"
+    table = "empty_replace_t"
+    table_fqn = f"{database}.{table}"
+    location = (tmp_path / "empty_replace_t").as_uri()
+
+    spark.sql(f"CREATE DATABASE IF NOT EXISTS {database}")
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+
+        # 1. CREATE OR REPLACE TABLE (cols) on a non-existent table
+        spark.sql(
+            f"""
+            CREATE OR REPLACE TABLE {table_fqn} (id INT NOT NULL, name STRING)
+            USING ICEBERG
+            LOCATION '{location}'
+            """
+        )
+        first_location = _metadata_location(moto_endpoint, database, table)
+        _assert_uuid_metadata_location(first_location, 0)
+        first_metadata = _load_metadata_json(first_location)
+        assert first_metadata.get("snapshots", []) == []
+        assert spark.sql(f"SELECT id, name FROM {table_fqn}").collect() == []
+
+        spark.sql(f"INSERT INTO {table_fqn} VALUES (1, 'old')")
+        assert [(r.id, r.name) for r in spark.sql(f"SELECT id, name FROM {table_fqn}").collect()] == [(1, "old")]
+
+        # 2. CREATE OR REPLACE TABLE (cols) on an existing table without repeating LOCATION
+        spark.sql(
+            f"""
+            CREATE OR REPLACE TABLE {table_fqn} (k BIGINT NOT NULL, p STRING)
+            USING ICEBERG
+            PARTITIONED BY (p)
+            TBLPROPERTIES ('custom.empty' = 'yes')
+            """
+        )
+        replaced_location = _metadata_location(moto_endpoint, database, table)
+        _assert_uuid_metadata_location(replaced_location, 2)
+        replaced_metadata = _load_metadata_json(replaced_location)
+        assert replaced_metadata["table-uuid"] == first_metadata["table-uuid"]
+        assert _current_schema_field_names(replaced_metadata) == ["k", "p"]
+        assert len(replaced_metadata["snapshots"]) == 1
+        assert spark.sql(f"SELECT k, p FROM {table_fqn}").collect() == []
+
+        spark.sql(f"INSERT INTO {table_fqn} VALUES (99, 'new')")
+        assert [(r.k, r.p) for r in spark.sql(f"SELECT k, p FROM {table_fqn}").collect()] == [(99, "new")]
+
+        # 3. REPLACE TABLE (cols) on an existing table
+        spark.sql(f"REPLACE TABLE {table_fqn} (z INT) USING ICEBERG")
+        assert spark.sql(f"SELECT z FROM {table_fqn}").collect() == []
+
+        # 4. REPLACE TABLE (cols) on a missing table fails
+        with pytest.raises(Exception, match="missing_empty_t"):
+            spark.sql(
+                f"""
+                REPLACE TABLE {database}.missing_empty_t (id INT)
+                USING ICEBERG
+                LOCATION '{(tmp_path / "missing_empty_t").as_uri()}'
+                """
+            ).collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+        spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+def test_dynamic_partition_overwrite_glue_catalog(
+    spark: SparkSession,
+    remote: str,
+    moto_endpoint: str,
+    tmp_path: Path,
+) -> None:
+    """Dynamic partition overwrites on Glue catalog preserve untouched partitions across sessions."""
+    from pyspark.sql import SparkSession as ConnectSparkSession
+    from pyspark.sql import functions as F  # noqa: N812
+
+    writers = 4
+    table = "test_db.glue_dyn_ow"
+    spark.sql(f"DROP TABLE IF EXISTS {table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table} (id BIGINT, part STRING)
+        USING iceberg
+        PARTITIONED BY (part)
+        LOCATION '{escape_sql_string_literal(str(tmp_path / "glue_dyn_ow"))}'
+        """
+    )
+    try:
+        parts = [f"p{i}" for i in range(writers)]
+        for part in parts:
+            session = ConnectSparkSession.builder.remote(remote).create()
+            try:
+                df = session.range(20).withColumn("part", F.lit(part))
+                df.writeTo(table).overwritePartitions()
+            finally:
+                session.stop()
+
+        _assert_uuid_metadata_location(_metadata_location(moto_endpoint, "test_db", "glue_dyn_ow"))
+        result = spark.table(table)
+        assert result.count() == writers * 20
+        observed_parts = sorted(row["part"] for row in result.select("part").distinct().collect())
+        assert observed_parts == parts
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

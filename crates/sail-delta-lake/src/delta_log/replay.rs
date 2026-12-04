@@ -175,12 +175,23 @@ pub(crate) async fn load_replayed_table_state(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderLoadMode {
+    /// May use `.crc` version checksum fast paths when available.
+    AllowChecksumFastPath,
+    /// Must resolve and validate the authoritative Delta log segment
+    /// (checkpoint + contiguous commits/compactions/catalog-managed commits)
+    /// without consulting `.crc` checksum files. Always replays header actions
+    /// (including `txn`) without materializing `add`/`remove` file lists.
+    AuthoritativeLogOnly,
+}
+
 pub(crate) async fn load_replayed_table_header(
     version: i64,
     log_store: &dyn LogStore,
     replay_hint: Option<&ReplayedTableHeader>,
     catalog_managed_commits: Option<&CatalogManagedCommitSet>,
-    require_transactions: bool,
+    mode: HeaderLoadMode,
 ) -> DeltaResult<Option<ReplayedTableHeader>> {
     if version < 0 {
         return Err(DeltaTableError::generic(format!(
@@ -188,13 +199,19 @@ pub(crate) async fn load_replayed_table_header(
         )));
     }
 
-    let resolver =
-        LogSegmentResolver::new(log_store, version, replay_hint, catalog_managed_commits);
-    let segment = if require_transactions {
-        // setTransactions is optional in version checksums.
-        resolver.resolve_for_full_state().await?
-    } else {
-        resolver.resolve_for_header().await?
+    let segment = match mode {
+        HeaderLoadMode::AuthoritativeLogOnly => {
+            // Ignore replay hints and `.crc` checksum files so the authoritative
+            // Delta log segment is always resolved and validated.
+            LogSegmentResolver::new(log_store, version, None, catalog_managed_commits)
+                .resolve_for_full_state()
+                .await?
+        }
+        HeaderLoadMode::AllowChecksumFastPath => {
+            LogSegmentResolver::new(log_store, version, replay_hint, catalog_managed_commits)
+                .resolve_for_header()
+                .await?
+        }
     };
     let (base, checkpoint, commit_files, compaction_files) = match segment {
         ResolvedLogSegment::ExactChecksum { header } => return Ok(Some(header)),
@@ -209,7 +226,9 @@ pub(crate) async fn load_replayed_table_header(
             commit_files,
             compaction_files,
             ..
-        } if require_transactions => (None, checkpoint, commit_files, compaction_files),
+        } if mode == HeaderLoadMode::AuthoritativeLogOnly => {
+            (None, checkpoint, commit_files, compaction_files)
+        }
         ResolvedLogSegment::FullReplay { .. } => return Ok(None),
     };
     let store = log_store.object_store(None);

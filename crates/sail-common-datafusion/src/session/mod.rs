@@ -3,7 +3,10 @@
 pub mod activity;
 pub mod config;
 pub mod job;
+pub mod multipart;
+pub mod parquet;
 pub mod plan;
 pub mod repartition;
 pub mod shared_cte;
 pub mod shuffle;
+pub mod time_zone;

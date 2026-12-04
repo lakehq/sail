@@ -150,6 +150,9 @@ impl Actor for DriverActor {
                 worker_id,
                 peer_worker_ids,
             } => self.handle_worker_known_peers(ctx, worker_id, peer_worker_ids),
+            DriverMessage::WorkerKnownStorageRoutes { worker_id, version } => {
+                self.handle_worker_known_storage_routes(ctx, worker_id, version)
+            }
             DriverMessage::ProbePendingWorker { worker_id } => {
                 self.handle_probe_pending_worker(ctx, worker_id)
             }
@@ -181,6 +184,11 @@ impl Actor for DriverActor {
                 sequence,
             } => self.handle_update_task(ctx, key, status, message, cause, sequence),
             DriverMessage::ProbePendingTask { key } => self.handle_probe_pending_task(ctx, key),
+            DriverMessage::RangeSplitPointsRead {
+                job_id,
+                shuffle,
+                partitions,
+            } => self.handle_range_split_points_read(ctx, job_id, shuffle, partitions),
             DriverMessage::FetchDriverStream { key, result } => {
                 self.handle_fetch_driver_stream(ctx, key, result)
             }

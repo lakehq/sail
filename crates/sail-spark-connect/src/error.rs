@@ -143,6 +143,9 @@ impl From<ExecutionError> for SparkError {
             ExecutionError::FlightTransportError(e) => SparkError::InternalError(e.to_string()),
             ExecutionError::TonicStatusError(e) => SparkError::InternalError(e.to_string()),
             ExecutionError::KubernetesError(e) => SparkError::InternalError(e.to_string()),
+            ExecutionError::RemoteError(e) => {
+                SparkError::DataFusionError(DataFusionError::External(Box::new(e)))
+            }
             ExecutionError::InternalError(e) => SparkError::InternalError(e),
         }
     }
@@ -480,12 +483,19 @@ impl From<CommonErrorCause> for SparkThrowable {
                     SparkThrowable::DateTimeException(x)
                 } else if is_array_index_out_of_bounds_error(&x) {
                     SparkThrowable::ArrayIndexOutOfBoundsException(x)
+                } else if x.starts_with("[NULL_MAP_KEY]") {
+                    SparkThrowable::SparkRuntimeException(x)
                 } else {
                     // TODO: handle situations where a different exception type is more appropriate.
                     SparkThrowable::AnalysisException(x)
                 }
             }
             CommonErrorCause::DeltaTable(x) => SparkThrowable::QueryExecutionException(x),
+            CommonErrorCause::StreamAborted(Some(cause))
+            | CommonErrorCause::NonRetryable(cause) => Self::from(*cause),
+            CommonErrorCause::StreamAborted(None) => {
+                SparkThrowable::SparkRuntimeException("task stream aborted".to_string())
+            }
         }
     }
 }
@@ -615,5 +625,30 @@ mod tests {
 
         assert!(matches!(&throwable, SparkThrowable::DateTimeException(_)));
         assert_eq!(throwable.class_name(), "java.time.DateTimeException");
+    }
+
+    #[test]
+    fn python_without_traceback_and_remote_wrapped_causes_map_cleanly() {
+        let throwable = SparkThrowable::from(CommonErrorCause::Python(PythonErrorCause {
+            summary: "ValueError: tiny budget".to_string(),
+            traceback: None,
+        }));
+        assert!(matches!(
+            &throwable,
+            SparkThrowable::PythonException(msg) if msg == "ValueError: tiny budget\n"
+        ));
+
+        let wrapped = ExecutionError::RemoteError(sail_common_datafusion::error::RemoteError {
+            cause: CommonErrorCause::StreamAborted(Some(Box::new(CommonErrorCause::NonRetryable(
+                Box::new(CommonErrorCause::InvalidArgument("bad arg".to_string())),
+            )))),
+        });
+        let spark_error = SparkError::from(wrapped);
+        let cause = CommonErrorCause::new::<PyErrExtractor>(&spark_error);
+        let throwable = SparkThrowable::from(cause);
+        assert!(matches!(
+            &throwable,
+            SparkThrowable::IllegalArgumentException(msg) if msg == "bad arg"
+        ));
     }
 }

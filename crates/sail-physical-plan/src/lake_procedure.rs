@@ -219,6 +219,7 @@ pub async fn prepare_lake_procedure_execution(
             sort_order: vec![],
             options: vec![],
             read_case_sensitive: true,
+            snapshot_pins: None,
         })),
         _ => {
             return Err(catalog_error(CatalogError::Conflict(format!(
@@ -269,7 +270,6 @@ async fn prepare_table_target(
 
     let resolved = manager
         .resolve_lakehouse_table(
-            context,
             table,
             ResolveLakehouseTableRequest {
                 catalog_table: table.clone(),
@@ -280,6 +280,11 @@ async fn prepare_table_target(
         )
         .await
         .map_err(catalog_error)?;
+    sail_catalog::storage_credentials::install_table_storage_credentials(
+        context, table, &resolved, None, None,
+    )
+    .await
+    .map_err(catalog_error)?;
     if !binding.matches_execution(&resolved.execution) {
         return Err(catalog_error(CatalogError::StaleMetadata(format!(
             "procedure target binding changed after planning: {}",
@@ -317,6 +322,7 @@ async fn prepare_table_target(
         sort_order: vec![],
         options: vec![OptionLayer::TablePropertyList { items: properties }],
         read_case_sensitive: true,
+        snapshot_pins: None,
     })))
 }
 

@@ -15,7 +15,7 @@ use parquet_variant_compute::VariantArray;
 
 use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::variant::utils::helper::{try_field_as_variant_array, try_parse_variant_scalar};
-use crate::utils::schema_inference::{InferredType, TypeMerger};
+use crate::utils::schema_inference::{InferredType, TypeMerger, merge_decimals};
 
 /// Returns the schema (type string) of a variant value using Spark type names.
 ///
@@ -167,8 +167,22 @@ pub(crate) fn merge_variant_types(left: InferredType, right: InferredType) -> In
 struct VariantTypeMerger;
 
 impl TypeMerger for VariantTypeMerger {
-    fn merge_atomic(&self, _left: InferredType, _right: InferredType) -> InferredType {
-        InferredType::Variant
+    fn merge_atomic(&self, left: InferredType, right: InferredType) -> InferredType {
+        use InferredType::*;
+
+        // Spark uses JsonInferSchema.compatibleType for numeric VARIANT values.
+        match (left, right) {
+            (Long, Float) | (Float, Long) => Float,
+            (Double, Long | Float | Decimal(_, _))
+            | (Long | Float | Decimal(_, _), Double)
+            | (Float, Decimal(_, _))
+            | (Decimal(_, _), Float) => Double,
+            // Every Variant integer is inferred as BIGINT. Spark reserves 20
+            // integral digits when combining BIGINT with a decimal schema.
+            (Long, Decimal(p, s)) | (Decimal(p, s), Long) => merge_decimals(20, 0, p, s),
+            (Decimal(p1, s1), Decimal(p2, s2)) => merge_decimals(p1, s1, p2, s2),
+            _ => Variant,
+        }
     }
 }
 
@@ -177,7 +191,11 @@ pub(crate) fn variant_type_to_spark_type(inferred: &InferredType) -> String {
 }
 
 /// Compute the decimal precision from the integer value and scale.
-fn decimal_type(integer: i128, scale: u8) -> InferredType {
+fn decimal_type(mut integer: i128, mut scale: u8) -> InferredType {
+    while scale > 0 && integer % 10 == 0 {
+        integer /= 10;
+        scale -= 1;
+    }
     let abs = integer.unsigned_abs();
     let int_digits = if abs == 0 {
         1u8

@@ -976,7 +976,7 @@
                         "nonTerminal": "Keyword(CurrentTimestamp)"
                       },
                       {
-                        "nonTerminal": "Option(Tuple(Operator(LeftParenthesis), Operator(RightParenthesis)))"
+                        "nonTerminal": "Option(Tuple(Operator(LeftParenthesis), Option(Sequence(Expression, Operator(Comma))), Operator(RightParenthesis)))"
                       }
                     ]
                   },
@@ -8658,6 +8658,14 @@
               }
             },
             {
+              "name": "Option(Tuple(Operator(LeftParenthesis), Option(Sequence(Expression, Operator(Comma))), Operator(RightParenthesis)))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Operator(LeftParenthesis), Option(Sequence(Expression, Operator(Comma))), Operator(RightParenthesis))"
+                }
+              }
+            },
+            {
               "name": "Option(Tuple(Operator(LeftParenthesis), PropertyKey, Operator(RightParenthesis)))",
               "node": {
                 "optional": {
@@ -9001,7 +9009,7 @@
                     "nonTerminal": "Keyword(For)"
                   },
                   {
-                    "nonTerminal": "IdentList"
+                    "nonTerminal": "Either(Identifier, IdentList)"
                   },
                   {
                     "nonTerminal": "Keyword(In)"
@@ -10437,6 +10445,19 @@
                         "nonTerminal": "Keyword(Use)"
                       },
                       {
+                        "nonTerminal": "Keyword(Catalog)"
+                      },
+                      {
+                        "nonTerminal": "Identifier"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Use)"
+                      },
+                      {
                         "nonTerminal": "DatabaseKeyword"
                       },
                       {
@@ -10450,10 +10471,7 @@
                         "nonTerminal": "Keyword(Use)"
                       },
                       {
-                        "nonTerminal": "Keyword(Catalog)"
-                      },
-                      {
-                        "nonTerminal": "Identifier"
+                        "nonTerminal": "ObjectName"
                       }
                     ]
                   },
@@ -12819,6 +12837,22 @@
                 "sequence": [
                   {
                     "nonTerminal": "Operator(LeftParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Operator(RightParenthesis)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Operator(LeftParenthesis), Option(Sequence(Expression, Operator(Comma))), Operator(RightParenthesis))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Operator(LeftParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Option(Sequence(Expression, Operator(Comma)))"
                   },
                   {
                     "nonTerminal": "Operator(RightParenthesis)"

@@ -87,9 +87,16 @@ impl PlanResolver<'_> {
             .collect::<Vec<_>>();
         let target = self.resolve_row_level_target(&table, state).await?;
         let target_identifier = if target.lakehouse_table.is_some() {
-            self.ctx
+            let mut fqn = self
+                .ctx
                 .extension::<CatalogManager>()?
-                .resolve_fully_qualified_object_name(table.parts())?
+                .resolve_fully_qualified_object_name(&target.table_name)?;
+            if target.table_name.len() < parsed_target_identifier.len()
+                && let Some(selector) = parsed_target_identifier.last()
+            {
+                fqn.push(selector.clone());
+            }
+            fqn
         } else {
             parsed_target_identifier
         };
@@ -161,7 +168,7 @@ impl PlanResolver<'_> {
                 PlanError::invalid("UPDATE target field is missing during assignment validation")
             })?;
             if target_format.eq_ignore_ascii_case("delta")
-                && ColumnFeatures::from_map(target_field.metadata())
+                && ColumnFeatures::from_field(target_field)
                     .identity()
                     .is_some()
             {

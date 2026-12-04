@@ -14,9 +14,8 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common::spec;
-use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseOperation, TableColumnStatus, TableKind,
-};
+use sail_common_datafusion::catalog::delta::DeltaCatalogManaged;
+use sail_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SinkInfo, SourceInfo, find_path_in_options,
@@ -207,6 +206,7 @@ impl PlanResolver<'_> {
             sort_order: vec![],
             options: vec![],
             read_case_sensitive: self.config.case_sensitive,
+            snapshot_pins: state.existing_lake_snapshot_pins(),
         };
         let metadata = match lake_source
             .infer_metadata(&self.ctx.state(), source_info)
@@ -263,6 +263,7 @@ impl PlanResolver<'_> {
         }
 
         let table_info = TableInfo {
+            catalog_table: None,
             default_values: Default::default(),
             lakehouse_table: info.lakehouse_table.clone(),
             columns,
@@ -272,6 +273,7 @@ impl PlanResolver<'_> {
             sort_by: vec![],
             bucket_by: None,
             properties: metadata.properties,
+            write_options: vec![],
         };
         info.identity_columns_to_track
             .extend(Self::omitted_identity_columns(
@@ -311,20 +313,31 @@ impl PlanResolver<'_> {
             }
             Err(e) => return Err(e.into()),
         };
-        // A Unity Catalog managed table is refused before the validation reads its storage.
-        let resolved = self
-            .ctx
-            .extension::<CatalogManager>()?
-            .resolve_lakehouse_table_status_without_storage(
-                table.parts(),
-                &status,
-                LakehouseOperation::Alter,
-            )?;
-        if resolved.execution.commit == CommitAuthority::DeltaRatifiedCommit {
+        // Refuse catalog-managed Delta tables before the validation reads storage;
+        // non-catalog-managed Unity Catalog managed Delta tables remain supported.
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let resolved = manager
+            .resolve_lakehouse_table_status(table.parts(), &status, LakehouseOperation::Alter)
+            .await?;
+        if resolved
+            .execution
+            .delta
+            .as_ref()
+            .is_some_and(|delta| delta.catalog_managed == DeltaCatalogManaged::Yes)
+        {
             return Err(PlanError::unsupported(
-                "ALTER TABLE ADD CONSTRAINT is not yet supported for Unity Catalog managed Delta tables",
+                "ALTER TABLE ADD CONSTRAINT is not yet supported for catalog-managed Delta tables",
             ));
         }
+        let table_parts: Vec<String> = table.clone().into();
+        sail_catalog::storage_credentials::install_table_storage_credentials(
+            self.ctx,
+            &table_parts,
+            &resolved,
+            None,
+            None,
+        )
+        .await?;
 
         let TableKind::Table {
             columns: _,
@@ -447,7 +460,7 @@ impl PlanResolver<'_> {
         if !is_delta_format(&info.format) {
             return Ok(input);
         }
-        let constraints = self.delta_constraints_from_table_info(info).await?;
+        let constraints = self.delta_constraints_from_table_info(info, state).await?;
         self.apply_delta_check_constraints(input, constraints, state)
             .await
     }
@@ -626,8 +639,9 @@ impl PlanResolver<'_> {
     async fn delta_constraints_from_table_info(
         &self,
         info: &TableInfo,
+        state: &PlanResolverState,
     ) -> PlanResult<Vec<DeltaCheckConstraint>> {
-        if let Some(metadata) = self.infer_existing_delta_metadata(info).await? {
+        if let Some(metadata) = self.infer_existing_delta_metadata(info, state).await? {
             return Ok(delta_constraints_from_schema_and_properties(
                 metadata.schema.fields().iter().map(|field| field.as_ref()),
                 &metadata.properties,
@@ -647,6 +661,7 @@ impl PlanResolver<'_> {
     async fn infer_existing_delta_metadata(
         &self,
         info: &TableInfo,
+        state: &PlanResolverState,
     ) -> PlanResult<Option<sail_common_datafusion::lakesource::LakeSourceMetadata>> {
         let Some(location) = info.location.as_ref() else {
             return Ok(None);
@@ -674,6 +689,7 @@ impl PlanResolver<'_> {
                 items: info.properties.clone(),
             }],
             read_case_sensitive: self.config.case_sensitive,
+            snapshot_pins: state.existing_lake_snapshot_pins(),
         };
         match lake_source.infer_metadata(&self.ctx.state(), source).await {
             Ok(metadata) => Ok(Some(metadata)),
@@ -923,9 +939,39 @@ mod tests {
             .to_string();
         assert!(
             error.contains(
-                "ALTER TABLE ADD CONSTRAINT is not yet supported for Unity Catalog managed Delta tables"
+                "ALTER TABLE ADD CONSTRAINT is not yet supported for catalog-managed Delta tables"
             ),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_constraint_to_non_catalog_managed_unity_table_is_not_refused_as_catalog_managed() {
+        let catalog = ManagedDeltaCatalog::new("memory:///missing/")
+            .with_catalog_managed(sail_common_datafusion::catalog::delta::DeltaCatalogManaged::No);
+        let manager = single_catalog_manager(Arc::new(catalog)).unwrap();
+        let ctx = SessionContext::new();
+        let mut state = ctx.state();
+        state.config_mut().set_extension(Arc::new(manager));
+        let ctx = SessionContext::new_with_state(state);
+        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new().unwrap()));
+        let error = resolver
+            .resolve_delta_add_check_constraint(
+                spec::ObjectName::from(vec!["unity", "default", "items"]),
+                false,
+                "positive_id".to_string(),
+                spec::ExprWithSource {
+                    expr: spec::Expr::Literal(spec::Literal::Boolean { value: Some(true) }),
+                    source: Some("true".to_string()),
+                },
+                &mut PlanResolverState::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !error.contains("catalog-managed Delta tables"),
+            "non-catalog-managed Unity managed table must not be refused: {error}"
         );
     }
 }

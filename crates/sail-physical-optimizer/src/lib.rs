@@ -5,6 +5,7 @@ use std::sync::Arc;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::aggregate_statistics::AggregateStatistics;
 use datafusion::physical_optimizer::combine_partial_final_agg::CombinePartialFinalAggregate;
+use datafusion::physical_optimizer::eliminate_constant_join::EliminateConstantJoin;
 use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::hash_join_buffering::HashJoinBuffering;
@@ -14,7 +15,6 @@ use datafusion::physical_optimizer::limit_pushdown_past_window::LimitPushPastWin
 use datafusion::physical_optimizer::limited_distinct_aggregation::LimitedDistinctAggregation;
 use datafusion::physical_optimizer::output_requirements::OutputRequirements;
 use datafusion::physical_optimizer::pushdown_sort::PushdownSort;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 use datafusion::physical_optimizer::topk_aggregation::TopKAggregation;
 use datafusion::physical_optimizer::topk_repartition::TopKRepartition;
 use datafusion::physical_optimizer::update_aggr_exprs::OptimizeAggregateOrder;
@@ -22,6 +22,7 @@ use datafusion::physical_optimizer::update_aggr_exprs::OptimizeAggregateOrder;
 use crate::barrier::EnforceBarrierPartitioning;
 use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::explicit_repartition::RewriteExplicitRepartition;
+pub use crate::explicit_repartition::SharedCteQueryPartitions;
 use crate::filter_pushdown::PostFilterPushdown;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
@@ -29,11 +30,13 @@ use crate::input_file_name::{
 };
 use crate::join_reorder::JoinReorder;
 pub use crate::join_reorder::{JoinReorderOptions, SharedCteRestrictions};
+use crate::key_distribution::RemoveSatisfiedKeyDistribution;
 use crate::offset::OffsetSafeRequirements;
 use crate::partition_sensitive::KeepPartitionSensitiveInputs;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
 use crate::window_topn::WindowTopN;
+use crate::writer_input::ResolveWriterInputs;
 
 mod barrier;
 mod collect_left;
@@ -42,6 +45,7 @@ mod explicit_repartition;
 mod filter_pushdown;
 mod input_file_name;
 mod join_reorder;
+mod key_distribution;
 mod mixed_numeric;
 mod offset;
 mod partition_sensitive;
@@ -49,6 +53,7 @@ mod projection_pushdown;
 mod scan_partitions;
 mod select_semi_join_build_side;
 mod window_topn;
+mod writer_input;
 
 #[derive(Debug, Clone, Default)]
 pub struct PhysicalOptimizerOptions {
@@ -65,6 +70,7 @@ pub fn get_physical_optimizers(
     // FIXME: DataFusion's CAST statistics can retain invalid exact bounds/null
     // counts. Fix their propagation for non-order-preserving and fallible casts.
     rules.push(Arc::new(AggregateStatistics::new()));
+    rules.push(Arc::new(EliminateConstantJoin::new()));
     if options.enable_join_reorder {
         rules.push(Arc::new(JoinReorder::new(options.join_reorder)));
     }
@@ -77,6 +83,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(WindowTopN::new()));
     rules.push(Arc::new(WrapInputFileMetadataSource::new()));
     rules.push(Arc::new(PushDownInputFileMetadata::new()));
+    rules.push(Arc::new(ResolveWriterInputs));
     rules.push(Arc::new(OffsetSafeRequirements));
     rules.push(Arc::new(scan_partitions::OptimizeScanPartitions));
     rules.push(Arc::new(CombinePartialFinalAggregate::new()));
@@ -97,10 +104,11 @@ pub fn get_physical_optimizers(
     // Explicit repartitions are rewritten to round-robin repartitions afterwards, and they
     // define the partitions that partition-sensitive operators keep.
     rules.push(Arc::new(KeepPartitionSensitiveInputs));
+    // The key distributions are removed where the executed partitions satisfy them.
+    rules.push(Arc::new(RemoveSatisfiedKeyDistribution));
     rules.push(Arc::new(RewriteExplicitRepartition::new()));
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
-    rules.push(Arc::new(SanityCheckPlan::new()));
 
     rules
 }

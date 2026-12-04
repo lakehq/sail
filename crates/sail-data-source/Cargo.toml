@@ -45,6 +45,7 @@ log = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
 lexical-core = { workspace = true, features = ["format", "power-of-two"] }
 icu_properties = { workspace = true }
 bigdecimal = { workspace = true }
@@ -56,6 +57,11 @@ dashmap = { workspace = true }
 once_cell = { workspace = true }
 thiserror = { workspace = true }
 educe = { workspace = true }
+uuid = { workspace = true }
+zstd = { workspace = true }
 
 [build-dependencies]
 sail-build-scripts = { path = "../sail-build-scripts" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

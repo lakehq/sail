@@ -261,21 +261,21 @@ impl WinningCommitSummary {
 }
 
 /// Checks if a failed commit may be committed after a conflicting winning commit
-pub(crate) struct ConflictChecker<'a> {
+pub(crate) struct ConflictChecker<'a, 'b> {
     /// transaction information for current transaction at start of check
-    txn_info: TransactionInfo<'a>,
+    txn_info: &'b TransactionInfo<'a>,
     /// Summary of the transaction, that has been committed ahead of the current transaction
     winning_commit_summary: WinningCommitSummary,
     /// Isolation level for the current transaction
     isolation_level: IsolationLevel,
 }
 
-impl<'a> ConflictChecker<'a> {
+impl<'a, 'b> ConflictChecker<'a, 'b> {
     pub fn new(
-        transaction_info: TransactionInfo<'a>,
+        transaction_info: &'b TransactionInfo<'a>,
         winning_commit_summary: WinningCommitSummary,
         operation: Option<&DeltaOperation>,
-    ) -> ConflictChecker<'a> {
+    ) -> ConflictChecker<'a, 'b> {
         let isolation_level = operation
             .and_then(|op| {
                 if can_downgrade_to_snapshot_isolation(

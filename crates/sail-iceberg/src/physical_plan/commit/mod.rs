@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::operations::SnapshotUpdateKind;
 use crate::spec::{DataFile, PartitionSpec, Schema, TableRequirement, TableUpdate};
+use crate::wap::SnapshotCommitTarget;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct IcebergCommitInfo {
@@ -25,7 +26,11 @@ pub struct IcebergCommitInfo {
     #[serde(default)]
     pub snapshot_properties: BTreeMap<String, String>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    #[serde(default)]
+    pub dynamic_partition_overwrite: bool,
     pub snapshot_update_kind: SnapshotUpdateKind,
+    #[serde(default)]
+    pub commit_target: SnapshotCommitTarget,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<Schema>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -141,6 +141,12 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "localtime",
+    "status": "not supported",
+    "note": "This is Spark SQL only (not available in PySpark)."
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "localtimestamp",
     "status": "supported"
   },
@@ -237,6 +243,36 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "time_from_micros",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "time_from_millis",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "time_from_seconds",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "time_to_micros",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "time_to_millis",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "time_to_seconds",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "time_trunc",
     "status": "supported"
   },
@@ -259,6 +295,11 @@
     "module": "pyspark.sql.functions",
     "function": "timestamp_millis",
     "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "timestamp_nanos",
+    "status": "not supported"
   },
   {
     "module": "pyspark.sql.functions",
@@ -322,6 +363,11 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "try_to_date",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "try_to_timestamp",
     "status": "supported"
   },
@@ -339,6 +385,11 @@
     "module": "pyspark.sql.functions",
     "function": "unix_millis",
     "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "unix_nanos",
+    "status": "not supported"
   },
   {
     "module": "pyspark.sql.functions",

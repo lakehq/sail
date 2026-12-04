@@ -34,6 +34,7 @@ pub enum LakehouseCapability {
     DeltaRatifiedCommits,
     IcebergRestCommit,
     IcebergRestScanPlanning,
+    IcebergImportRegistration,
     VersionedCatalogReferences,
     CrossFormatMetadata,
     GovernancePolicies,
@@ -47,8 +48,18 @@ pub struct ResolveLakehouseTableRequest {
     pub options: Vec<(String, String)>,
 }
 
+/// Storage defaults for a table whose file partitions are registered in the catalog.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct RegisteredFileTable {
+    pub read_options: Vec<(String, String)>,
+    /// The catalog identifies a file table even when its table-level reader is unavailable.
+    pub infer_reader_from_partitions: bool,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct LakehouseResolvedTable {
+    #[serde(default)]
+    pub registered_file_table: Option<RegisteredFileTable>,
     pub status: LakehouseStatusHints,
     pub execution: LakehouseExecutionContext,
     pub runtime: Option<LakehouseRuntimeAccess>,
@@ -58,10 +69,6 @@ pub struct LakehouseResolvedTable {
 pub struct LakehouseCreateRequest {
     pub catalog_table: Vec<String>,
     pub options: CreateTableOptions,
-    /// The table as the catalog returned it to the statement that asks for the plan,
-    /// when the statement has looked the table up and the table exists. The provider
-    /// looks the table up itself when it needs the table and this is `None`.
-    pub existing: Option<Box<TableStatus>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,10 +77,6 @@ pub struct LakehouseCreatePlan {
     pub materialization: LakehouseCreateMaterialization,
     /// The state of the table when the catalog stages it before it is created.
     pub staged: Option<Box<StagedTableCreate>>,
-    /// Whether the plan replaces an existing table that keeps its entry in the catalog.
-    /// The storage metadata of the plan, or the commit of the write, is then all that
-    /// replaces the table, and the catalog has no table to create.
-    pub replaces_in_place: bool,
 }
 
 // TODO: Replace this compatibility materialization shape with protocol-specific
@@ -127,6 +130,9 @@ pub struct TableStorageCredentialsRequest {
     /// The storage location of the table.
     pub location: String,
     pub access: StorageAccess,
+    /// The staging table ID allocated by the catalog, when the table has not been
+    /// registered yet.
+    pub staging_table_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -251,6 +257,7 @@ pub fn resolve_lakehouse_table_status(
         scan,
     );
     LakehouseResolvedTable {
+        registered_file_table: None,
         status: LakehouseStatusHints {
             lifecycle,
             format,
@@ -326,6 +333,7 @@ pub fn plan_lakehouse_create_from_requirement(
 
     LakehouseCreatePlan {
         table: LakehouseResolvedTable {
+            registered_file_table: None,
             status: LakehouseStatusHints {
                 lifecycle,
                 format,
@@ -338,7 +346,6 @@ pub fn plan_lakehouse_create_from_requirement(
         },
         materialization,
         staged: options.staged.clone(),
-        replaces_in_place: false,
     }
 }
 

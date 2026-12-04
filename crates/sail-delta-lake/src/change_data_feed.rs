@@ -620,7 +620,7 @@ fn read_compatible_field(historical: &Field, read: &Field) -> bool {
     if historical.is_nullable() && !read.is_nullable()
         || ["delta.columnMapping.id", "delta.columnMapping.physicalName"]
             .iter()
-            .any(|key| historical.metadata().get(*key) != read.metadata().get(*key))
+            .any(|key| historical.metadata().get(key) != read.metadata().get(key))
     {
         return false;
     }
@@ -738,8 +738,13 @@ async fn timestamp_bound(
     timestamp: i64,
     starting: bool,
 ) -> Result<i64> {
-    if starting && timestamp > cdf_version_timestamp(table, timestamps, latest).await? {
-        return plan_err!("startingTimestamp is after the latest Delta commit");
+    if timestamp > cdf_version_timestamp(table, timestamps, latest).await? {
+        let boundary = if starting {
+            "startingTimestamp"
+        } else {
+            "endingTimestamp"
+        };
+        return plan_err!("{boundary} is after the latest Delta commit");
     }
     let (mut low, mut high) = (0, latest);
     let mut result = if starting { latest + 1 } else { -1 };

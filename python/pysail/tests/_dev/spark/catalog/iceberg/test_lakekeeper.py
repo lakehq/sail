@@ -52,9 +52,10 @@ def namespace(spark: SparkSession) -> Generator[None, None, None]:
 def _load_lakekeeper_table(
     lakekeeper_endpoint: str,
     lakekeeper_warehouse_id: str,
+    name: str = TABLE,
 ) -> dict:
     namespace = urllib.parse.quote(NAMESPACE, safe="")
-    table = urllib.parse.quote(TABLE.rsplit(".", 1)[1], safe="")
+    table = urllib.parse.quote(name.rsplit(".", 1)[1], safe="")
     response = requests.get(
         f"{lakekeeper_endpoint}/catalog/v1/{lakekeeper_warehouse_id}/namespaces/{namespace}/tables/{table}",
         timeout=30,
@@ -118,3 +119,46 @@ def test_lakekeeper_remove_last_property(spark: SparkSession, lakekeeper_endpoin
         assert "custom" not in reference.refresh().properties
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_stats_procedures(spark, lakekeeper_endpoint, lakekeeper_warehouse_id):
+    from pysail.tests._dev.spark.catalog.stats_utils import check_iceberg_stats
+
+    table = f"sail.{NAMESPACE}.procedure_stats"
+    check_iceberg_stats(
+        spark, table, lambda: _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, table)["metadata"]
+    )
+
+
+def test_snapshot_publication(spark, lakekeeper_endpoint):
+    from pyiceberg.catalog.rest import RestCatalog
+
+    from pysail.testing._dev.spark.iceberg import exercise_snapshot_publication
+
+    catalog = RestCatalog("reference", uri=f"{lakekeeper_endpoint}/catalog", warehouse="demo")
+    table = f"{NAMESPACE}.publication"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg TBLPROPERTIES ('format-version'='2')")
+
+    def load_table():
+        loaded = catalog.load_table(table)
+        return loaded.metadata_location, loaded.metadata.model_dump(by_alias=True)
+
+    exercise_snapshot_publication(spark, table, load_table)
+
+
+def test_empty_replacement_publishes_current_snapshot(spark, lakekeeper_endpoint, lakekeeper_warehouse_id):
+    table = f"sail.{NAMESPACE}.replace_populated"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1)")  # noqa: S608
+        before = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, table)["metadata"]
+        spark.sql(f"REPLACE TABLE {table} (value BIGINT) USING iceberg")
+        after = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, table)["metadata"]
+        assert after["table-uuid"] == before["table-uuid"]
+        assert after["refs"]["main"]["snapshot-id"] == after["current-snapshot-id"] != before["current-snapshot-id"]
+        assert spark.table(table).select("value").collect() == []
+        assert spark.read.option("snapshot-id", before["current-snapshot-id"]).table(table).collect() == [(1,)]
+        spark.sql(f"INSERT INTO {table} VALUES (2)")  # noqa: S608
+        assert spark.table(table).select("value").collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE {table}")

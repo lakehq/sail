@@ -20,9 +20,7 @@ Feature: schema_of_variant
         | schema_of_variant string  | '"hello"' | STRING  |
         | schema_of_variant boolean | 'true'    | BOOLEAN |
 
-    # parquet-variant-json parses 3.14 as f64 (DOUBLE) instead of Decimal like Spark
-    @sail-bug
-    Scenario: schema_of_variant double
+    Scenario: schema_of_variant decimal
       When query
         """
         SELECT schema_of_variant(parse_json('3.14')) AS result
@@ -182,3 +180,32 @@ Feature: schema_of_variant
         root
          |-- result: string (nullable = true)
         """
+
+  Rule: Compatible numeric types widen without becoming VARIANT
+
+    Scenario Outline: Variant numeric schema widening: <case>
+      When query
+        """
+        SELECT schema_of_variant(parse_json('<json>')) AS strict_type,
+               schema_of_variant(try_parse_json('<json>')) AS safe_type
+        """
+      Then query result
+        | strict_type | safe_type |
+        | <type>      | <type>    |
+
+      Examples:
+        | case                  | json                                            | type                 |
+        | decimal and exponent  | [1.1,1e0]                                       | ARRAY<DOUBLE>        |
+        | normalized decimals   | [1.01,1.00]                                     | ARRAY<DECIMAL(3,2)>  |
+        | decimal range overflow | [1.1,11111111111111111111111111111111111111]     | ARRAY<DOUBLE>        |
+        | bigint scale limit    | [1,0.000000000000000001]                         | ARRAY<DECIMAL(38,18)> |
+        | bigint scale overflow | [1,0.0000000000000000001]                        | ARRAY<DOUBLE>        |
+
+    Scenario: Cast decimal arrays merge normalized element schemas
+      When query
+        """
+        SELECT schema_of_variant(CAST(array(1.01, 1.00) AS VARIANT)) AS schema
+        """
+      Then query result
+        | schema               |
+        | ARRAY<DECIMAL(3,2)>  |

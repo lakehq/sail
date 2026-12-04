@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! An in-memory object store for tests that records the reads and the lookups, fails lookups of
-//! chosen paths, can list keys out of order, and can let another writer write a path first.
+//! chosen paths, and can let another writer write a path first.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -25,7 +23,6 @@ pub(crate) struct ObservedStore {
     gets: Mutex<Vec<Path>>,
     heads: Mutex<Vec<Path>>,
     failing_lookups: Mutex<HashSet<Path>>,
-    reverse_listings: AtomicBool,
     racing_writes: Mutex<HashMap<Path, Bytes>>,
 }
 
@@ -42,12 +39,6 @@ impl ObservedStore {
         self.heads.lock().unwrap().clone()
     }
 
-    /// Makes the listings return keys in reverse lexicographic order, as an object store
-    /// that does not list keys in order may.
-    pub(crate) fn list_in_reverse_order(&self) {
-        self.reverse_listings.store(true, Ordering::Relaxed);
-    }
-
     /// Makes the lookups and reads of the path fail with a server error.
     #[expect(clippy::unwrap_used)]
     pub(crate) fn fail_lookups(&self, path: Path) {
@@ -58,22 +49,6 @@ impl ObservedStore {
     #[expect(clippy::unwrap_used)]
     pub(crate) fn write_first(&self, path: Path, bytes: Bytes) {
         self.racing_writes.lock().unwrap().insert(path, bytes);
-    }
-
-    fn ordered(
-        &self,
-        stream: BoxStream<'static, Result<ObjectMeta>>,
-    ) -> BoxStream<'static, Result<ObjectMeta>> {
-        if !self.reverse_listings.load(Ordering::Relaxed) {
-            return stream;
-        }
-        futures::stream::once(async move {
-            let mut entries = stream.try_collect::<Vec<_>>().await?;
-            entries.reverse();
-            Ok::<_, object_store::Error>(futures::stream::iter(entries.into_iter().map(Ok)))
-        })
-        .try_flatten()
-        .boxed()
     }
 }
 
@@ -133,7 +108,7 @@ impl ObjectStore for ObservedStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.ordered(self.inner.list(prefix))
+        self.inner.list(prefix)
     }
 
     fn list_with_offset(
@@ -141,7 +116,7 @@ impl ObjectStore for ObservedStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.ordered(self.inner.list_with_offset(prefix, offset))
+        self.inner.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseFormat, StorageAccess, TableStorageCredentials,
+    CommitAuthority, LakehouseExecutionContext, LakehouseFormat, StorageAccess,
+    TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_object_store::{StorageCredentialFetch, VendedObjectStores};
@@ -13,6 +14,7 @@ use url::Url;
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{LakehouseResolvedTable, TableStorageCredentialsRequest};
 use crate::manager::CatalogManager;
+use crate::provider::{CatalogProvider, Namespace};
 
 /// How long the session does not ask the catalog again for the storage credentials
 /// of a table, after the catalog did not issue them.
@@ -38,17 +40,48 @@ fn table_owner(manager: &CatalogManager, table: &[String]) -> CatalogResult<(Vec
 /// or refuses to issue them, or fails to issue them, in which case the storage is
 /// accessed with the credentials of the environment as before.
 /// Only Delta tables whose commits are coordinated by the catalog are considered.
-pub(crate) async fn install_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
+///
+/// When `initial` is provided (for example, credentials returned when creating a
+/// staging table), those credentials are installed immediately without an extra
+/// catalog request, and later refreshes pass `staging_table_id`.
+pub async fn install_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     table: &[String],
     resolved: &LakehouseResolvedTable,
+    staging_table_id: Option<String>,
+    initial: Option<TableStorageCredentials>,
 ) -> CatalogResult<()> {
-    if resolved.status.format != LakehouseFormat::Delta
-        || resolved.execution.commit != CommitAuthority::DeltaRatifiedCommit
+    install_execution_storage_credentials(
+        ctx,
+        table,
+        resolved.status.location.as_deref(),
+        &resolved.execution,
+        None,
+        staging_table_id,
+        initial,
+    )
+    .await
+}
+
+/// Accesses the storage location of a resolved lakehouse execution context with the
+/// storage credentials issued by its catalog. For a global temporary view over a
+/// session-local catalog from another session, `session_catalog` supplies that
+/// catalog provider directly.
+pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
+    ctx: &C,
+    table: &[String],
+    location: Option<&str>,
+    execution: &LakehouseExecutionContext,
+    session_catalog: Option<&Arc<dyn CatalogProvider>>,
+    staging_table_id: Option<String>,
+    initial: Option<TableStorageCredentials>,
+) -> CatalogResult<()> {
+    if execution.format != LakehouseFormat::Delta
+        || execution.commit != CommitAuthority::DeltaRatifiedCommit
     {
         return Ok(());
     }
-    let Some(location) = resolved.status.location.as_ref() else {
+    let Some(location) = location.or(execution.table_identity.table_uri.as_deref()) else {
         return Ok(());
     };
     let Ok(url) = Url::parse(location) else {
@@ -57,47 +90,104 @@ pub(crate) async fn install_table_storage_credentials<C: SessionExtensionAccesso
     let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
         return Ok(());
     };
-    let manager = ctx
-        .extension::<CatalogManager>()
-        .map_err(|e| CatalogError::Internal(e.to_string()))?;
-    // The table is identified as it is resolved now, so that the credentials are
-    // fetched for the same table later, even if the current database changes.
-    let (table, owner) = table_owner(&manager, table)?;
-    if stores.contains(&url, &owner) || stores.is_not_issued(&url, &owner) {
+    enum CredentialSource {
+        Manager {
+            manager: Arc<CatalogManager>,
+            table: Vec<String>,
+        },
+        Provider {
+            provider: Arc<dyn CatalogProvider>,
+            database: Namespace,
+            name: String,
+        },
+    }
+    let (owner, name, source) = if let Some(provider) = session_catalog {
+        let [_, db @ .., table_name] = table else {
+            return Ok(());
+        };
+        if db.is_empty() {
+            return Ok(());
+        }
+        let database = Namespace::try_from(db.to_vec())?;
+        let table_name = table_name.clone();
+        let owner = format!("{table:?}");
+        let display_name = table.join(".");
+        (
+            owner,
+            display_name,
+            CredentialSource::Provider {
+                provider: Arc::clone(provider),
+                database,
+                name: table_name,
+            },
+        )
+    } else {
+        let manager = ctx
+            .extension::<CatalogManager>()
+            .map_err(|e| CatalogError::Internal(e.to_string()))?;
+        // The table is identified as it is resolved now, so that the credentials are
+        // fetched for the same table later, even if the current database changes.
+        let (table, owner) = table_owner(&manager, table)?;
+        let display_name = table.join(".");
+        (
+            owner,
+            display_name,
+            CredentialSource::Manager { manager, table },
+        )
+    };
+    if initial.is_none() && (stores.contains(&url, &owner) || stores.is_not_issued(&url, &owner)) {
         return Ok(());
     }
-    let name = table.join(".");
+    let source = Arc::new(source);
     let get = {
-        let table = table.clone();
-        let location = location.clone();
+        let source = Arc::clone(&source);
+        let location = location.to_string();
         move |access: StorageAccess| {
-            let manager = Arc::clone(&manager);
-            let table = table.clone();
+            let source = Arc::clone(&source);
             let request = TableStorageCredentialsRequest {
                 location: location.clone(),
                 access,
+                staging_table_id: staging_table_id.clone(),
             };
-            async move { manager.get_table_storage_credentials(&table, request).await }
+            async move {
+                match source.as_ref() {
+                    CredentialSource::Manager { manager, table } => {
+                        manager.get_table_storage_credentials(table, request).await
+                    }
+                    CredentialSource::Provider {
+                        provider,
+                        database,
+                        name,
+                    } => {
+                        provider
+                            .get_table_storage_credentials(database, name, request)
+                            .await
+                    }
+                }
+            }
         }
     };
-    let initial = match get(StorageAccess::Read).await {
-        Ok(Some(initial)) => initial,
-        Ok(None) => {
-            stores.set_not_issued(&url, &owner, NOT_ISSUED_TTL);
-            return Ok(());
-        }
-        // The storage may be accessible with the credentials of the environment
-        // when the catalog refuses or fails to issue credentials. If it is not, the
-        // error of the storage has the answer of the catalog.
-        Err(
-            CatalogError::Unauthorized(message)
-            | CatalogError::Forbidden(message)
-            | CatalogError::CredentialUnavailable(message),
-        ) => return not_issued(ctx, &stores, &url, &owner, &name, &message, NOT_ISSUED_TTL),
-        Err(CatalogError::External(message)) => {
-            return not_issued(ctx, &stores, &url, &owner, &name, &message, FAILED_TTL);
-        }
-        Err(e) => return Err(e),
+    let initial = match initial {
+        Some(initial) => initial,
+        None => match get(StorageAccess::Read).await {
+            Ok(Some(initial)) => initial,
+            Ok(None) => {
+                stores.set_not_issued(&url, &owner, NOT_ISSUED_TTL);
+                return Ok(());
+            }
+            // The storage may be accessible with the credentials of the environment
+            // when the catalog refuses or fails to issue credentials. If it is not, the
+            // error of the storage has the answer of the catalog.
+            Err(
+                CatalogError::Unauthorized(message)
+                | CatalogError::Forbidden(message)
+                | CatalogError::CredentialUnavailable(message),
+            ) => return not_issued(ctx, &stores, &url, &owner, &name, &message, NOT_ISSUED_TTL),
+            Err(CatalogError::External(message)) => {
+                return not_issued(ctx, &stores, &url, &owner, &name, &message, FAILED_TTL);
+            }
+            Err(e) => return Err(e),
+        },
     };
     let fetch: StorageCredentialFetch = Arc::new(move |access| {
         let get = get(access);
@@ -156,7 +246,10 @@ fn not_issued<C: SessionExtensionAccessor + ?Sized>(
 
 /// Stops accessing the storage location of the table with the storage credentials
 /// that the catalog issued for the table, e.g. after the table is dropped.
-pub fn remove_table_storage_credentials<C: SessionExtensionAccessor>(ctx: &C, table: &[String]) {
+pub fn remove_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
+    ctx: &C,
+    table: &[String],
+) {
     let (Ok(stores), Ok(manager)) = (
         ctx.extension::<VendedObjectStores>(),
         ctx.extension::<CatalogManager>(),
@@ -243,6 +336,7 @@ mod tests {
             let table = vec!["default".to_string(), "items".to_string()];
             let reference = reference.iter().map(|x| x.to_string()).collect::<Vec<_>>();
             let resolved = LakehouseResolvedTable {
+                registered_file_table: None,
                 status: LakehouseStatusHints {
                     lifecycle: TableLifecycle::Managed,
                     format: LakehouseFormat::Delta,
@@ -268,7 +362,7 @@ mod tests {
                 ),
                 runtime: None,
             };
-            install_table_storage_credentials(&self.ctx, &reference, &resolved).await
+            install_table_storage_credentials(&self.ctx, &reference, &resolved, None, None).await
         }
 
         /// Whether the table location is accessed with the credentials issued by the catalog.
@@ -610,7 +704,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn storage_credentials_are_installed_when_the_catalog_resolves_the_table() {
+    async fn catalog_metadata_resolution_does_not_request_storage_credentials() {
         let table = ["items".to_string()];
         let resolve = TestSession::new(issued_storage_credentials, true);
         let manager = resolve.ctx.extension::<CatalogManager>().unwrap();
@@ -620,27 +714,59 @@ mod tests {
             requested_format: None,
             options: vec![],
         };
-        manager
-            .resolve_lakehouse_table(&resolve.ctx, &table, request)
+        let resolved = manager
+            .resolve_lakehouse_table(&table, request)
             .await
             .unwrap();
+        assert!(resolve.requests().is_empty());
+        assert!(!resolve.is_vended().await);
 
-        let resolve_status = TestSession::new(issued_storage_credentials, true);
-        let manager = resolve_status.ctx.extension::<CatalogManager>().unwrap();
-        let status = manager.get_table(&table).await.unwrap();
-        manager
-            .resolve_lakehouse_table_status(
-                &resolve_status.ctx,
+        // Explicit installation during table access installs the credentials.
+        install_table_storage_credentials(&resolve.ctx, &table, &resolved, None, None)
+            .await
+            .unwrap();
+        assert!(resolve.is_vended().await);
+        assert_eq!(resolve.requests(), vec![StorageAccess::Read]);
+    }
+
+    #[tokio::test]
+    async fn staging_credentials_are_installed_without_extra_request_and_refresh_with_staging_id() {
+        let table = ["items".to_string()];
+        let session = TestSession::new(issued_storage_credentials, true);
+        let manager = session.ctx.extension::<CatalogManager>().unwrap();
+        let resolved = manager
+            .resolve_lakehouse_table(
                 &table,
-                &status,
-                LakehouseOperation::Alter,
+                ResolveLakehouseTableRequest {
+                    catalog_table: table.to_vec(),
+                    operation: LakehouseOperation::Create,
+                    requested_format: None,
+                    options: vec![],
+                },
             )
             .await
             .unwrap();
+        let initial = issued_storage_credentials().unwrap().unwrap();
+        install_table_storage_credentials(
+            &session.ctx,
+            &table,
+            &resolved,
+            Some("staging-uuid-1".to_string()),
+            Some(initial),
+        )
+        .await
+        .unwrap();
+        assert!(session.is_vended().await);
+        assert!(session.requests().is_empty());
 
-        for session in [resolve, resolve_status] {
-            assert!(session.is_vended().await);
-            assert_eq!(session.requests(), vec![StorageAccess::Read]);
-        }
+        let fetch = session.fetch.lock().unwrap().clone().unwrap();
+        fetch(StorageAccess::ReadWrite).await.unwrap();
+        let requests = session.provider.credential_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1.access, StorageAccess::ReadWrite);
+        assert_eq!(
+            requests[0].1.staging_table_id.as_deref(),
+            Some("staging-uuid-1")
+        );
     }
 }

@@ -5,7 +5,7 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::TaskContext;
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::{
-    FunctionStatus, LakehouseExecutionContext, LakehouseOperation, TableKind, TableStatus,
+    FunctionStatus, LakehouseExecutionContext, LakehouseOperation, TableKind,
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -27,7 +27,10 @@ use crate::provider::{
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions,
     DropViewOptions,
 };
-use crate::storage_credentials::remove_table_storage_credentials;
+use crate::storage_credentials::{
+    install_execution_storage_credentials, install_table_storage_credentials,
+    remove_table_storage_credentials,
+};
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
 
 fn clone_result_schema() -> CatalogResult<SchemaRef> {
@@ -62,6 +65,9 @@ pub enum CatalogCommand {
     CurrentDatabase,
     SetCurrentDatabase {
         database: Vec<String>,
+    },
+    SetCurrentNamespace {
+        name: Vec<String>,
     },
     CreateDatabase {
         database: Vec<String>,
@@ -144,6 +150,7 @@ pub enum CatalogCommand {
     },
     GetFunction {
         function: Vec<String>,
+        system_functions: Vec<FunctionStatus>,
     },
     ListFunctions {
         database: Vec<String>,
@@ -214,6 +221,7 @@ impl CatalogCommand {
             CatalogCommand::ListCatalogs { .. } => "ListCatalogs",
             CatalogCommand::CurrentDatabase => "CurrentDatabase",
             CatalogCommand::SetCurrentDatabase { .. } => "SetCurrentDatabase",
+            CatalogCommand::SetCurrentNamespace { .. } => "SetCurrentNamespace",
             CatalogCommand::CreateDatabase { .. } => "CreateDatabase",
             CatalogCommand::DatabaseExists { .. } => "DatabaseExists",
             CatalogCommand::GetDatabase { .. } => "GetDatabase",
@@ -278,6 +286,7 @@ impl CatalogCommand {
             }
             CatalogCommand::SetCurrentCatalog { .. }
             | CatalogCommand::SetCurrentDatabase { .. }
+            | CatalogCommand::SetCurrentNamespace { .. }
             | CatalogCommand::RegisterFunction { .. }
             | CatalogCommand::RegisterTableFunction { .. } => display.empty().schema()?,
             CatalogCommand::CurrentCatalog | CatalogCommand::CurrentDatabase => {
@@ -343,6 +352,10 @@ impl CatalogCommand {
                 manager.set_default_database(database).await?;
                 display.empty().to_record_batch(vec![])?
             }
+            CatalogCommand::SetCurrentNamespace { name } => {
+                manager.set_current_namespace(name).await?;
+                display.empty().to_record_batch(vec![])?
+            }
             CatalogCommand::CreateDatabase { database, options } => {
                 manager.create_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
@@ -376,6 +389,113 @@ impl CatalogCommand {
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTable { table, options } => {
+                if options.format.eq_ignore_ascii_case("delta") && options.mode.is_replace() {
+                    match manager
+                        .stage_table_replacement(&table, options.clone())
+                        .await
+                    {
+                        Ok(replacement)
+                            if matches!(
+                                replacement.authority,
+                                sail_common_datafusion::catalog::ReplacementAuthority::DeltaInPlaceReplace { .. }
+                            ) =>
+                        {
+                            if let Some(execution) = replacement.authority.execution() {
+                                install_execution_storage_credentials(
+                                    ctx,
+                                    &table,
+                                    Some(&replacement.location),
+                                    execution,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await?;
+                            }
+                            let registry = ctx.extension::<DataSourceRegistry>().map_err(|e| {
+                                CatalogError::External(format!(
+                                    "missing DataSourceRegistry for empty Delta table replacement: {e}"
+                                ))
+                            })?;
+                            let lake_source = registry.get_lake_source("delta").map_err(|e| {
+                                CatalogError::External(format!("unknown lake source 'delta': {e}"))
+                            })?;
+                            lake_source.replace_empty_table(ctx, replacement).await?;
+                            return Ok(display.bools().to_record_batch(vec![true])?);
+                        }
+                        Ok(_) | Err(CatalogError::UnsupportedCapability(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                if options.format.eq_ignore_ascii_case("iceberg") && options.mode.is_replace() {
+                    if options
+                        .columns
+                        .iter()
+                        .any(|column| column.generated_always_as.is_some())
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "generated columns in Iceberg CREATE OR REPLACE TABLE".into(),
+                        ));
+                    }
+                    if options
+                        .columns
+                        .iter()
+                        .any(|column| column.identity.is_some())
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "identity columns in Iceberg CREATE OR REPLACE TABLE".into(),
+                        ));
+                    }
+                    let mut stage_options = options.clone();
+                    if !stage_options.is_external {
+                        let existing_table = manager.get_table_or_view(&table).await.ok();
+                        let is_rest = manager
+                            .plan_lakehouse_create(
+                                &table,
+                                LakehouseCreateRequest {
+                                    catalog_table: table.clone(),
+                                    options: CreateTableOptions {
+                                        is_write_precondition: true,
+                                        ..stage_options.clone()
+                                    },
+                                },
+                            )
+                            .await
+                            .is_ok_and(|plan| {
+                                matches!(
+                                    plan.table.execution.commit,
+                                    sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                                )
+                            });
+                        if is_rest {
+                            stage_options.location = None;
+                        } else if let Some(TableKind::Table {
+                            location: Some(existing_location),
+                            ..
+                        }) = existing_table.as_ref().map(|status| &status.kind)
+                        {
+                            stage_options.location = Some(existing_location.clone());
+                        }
+                    }
+                    let replacement = manager
+                        .stage_table_replacement(&table, stage_options)
+                        .await?;
+                    if !matches!(
+                        replacement.authority,
+                        sail_common_datafusion::catalog::ReplacementAuthority::Path { .. }
+                    ) {
+                        let registry = ctx.extension::<DataSourceRegistry>().map_err(|e| {
+                            CatalogError::External(format!(
+                                "missing DataSourceRegistry for empty Iceberg table replacement: {e}"
+                            ))
+                        })?;
+                        let lake_source = registry.get_lake_source("iceberg").map_err(|e| {
+                            CatalogError::External(format!("unknown lake source 'iceberg': {e}"))
+                        })?;
+                        lake_source.replace_empty_table(ctx, replacement).await?;
+                        return Ok(display.bools().to_record_batch(vec![true])?);
+                    }
+                }
                 let existed_before = if options.mode.ignore_if_exists() {
                     match manager.get_table_or_view(&table).await {
                         Ok(_) => true,
@@ -385,22 +505,23 @@ impl CatalogCommand {
                 } else {
                     false
                 };
-                let Some((options, create_plan, existing)) =
-                    prepare_create_table_storage_metadata(ctx, manager, &table, options).await?
+                let Some((options, create_plan)) = prepare_create_table_storage_metadata(
+                    ctx,
+                    manager,
+                    &table,
+                    options,
+                    existed_before,
+                )
+                .await?
                 else {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
-                // The storage metadata of a table that is created for the data of a
-                // write has the columns that the data is written with.
-                let write_columns = options
-                    .is_write_precondition
-                    .then(|| options.columns.clone())
-                    .filter(|columns| !columns.is_empty());
-                let status = match existing.filter(|_| create_plan.replaces_in_place) {
-                    // The table is replaced and keeps its entry in the catalog.
-                    Some(status) => status,
-                    None => manager.create_table(&table, options).await?,
-                };
+                let was_staged = options.staged.is_some();
+                let status = manager.create_table(&table, options).await;
+                if was_staged {
+                    remove_table_storage_credentials(ctx, &table);
+                }
+                let status = status?;
                 if !existed_before {
                     prepare_created_table_storage_metadata(
                         ctx,
@@ -408,7 +529,6 @@ impl CatalogCommand {
                         &table,
                         &status,
                         &create_plan,
-                        write_columns.as_deref(),
                     )
                     .await?;
                 }
@@ -537,6 +657,19 @@ impl CatalogCommand {
                 if_exists,
                 options,
             } => {
+                if matches!(
+                    options,
+                    AlterTableOptions::SetTableProperties { .. }
+                        | AlterTableOptions::UnsetTableProperties { .. }
+                ) && let Some(path) = manager.delta_table_path(&table).await?
+                {
+                    ctx.extension::<DataSourceRegistry>()?
+                        .get_lake_source("delta")?
+                        .alter_table(ctx, path, (&options).into(), None)
+                        .await?;
+                    return Ok(display.bools().to_record_batch(vec![true])?);
+                }
+
                 // Fetch the table status before altering so we can propagate
                 // property changes to the underlying storage (e.g. Delta log).
                 let table_status = match manager.get_table_or_view(&table).await {
@@ -653,12 +786,12 @@ impl CatalogCommand {
                     let storage_operation = (&options).into();
                     let resolved = manager
                         .resolve_lakehouse_table_status(
-                            ctx,
                             &table,
                             &table_status,
                             LakehouseOperation::Alter,
                         )
                         .await?;
+                    install_table_storage_credentials(ctx, &table, &resolved, None, None).await?;
                     let lakehouse_table = resolved.execution;
                     if !matches!(options, AlterTableOptions::AlterSnapshotReference { .. })
                         && matches!(lakehouse_table.commit,
@@ -809,8 +942,15 @@ impl CatalogCommand {
                 };
                 display.bools().to_record_batch(vec![value])?
             }
-            CatalogCommand::GetFunction { .. } => {
-                return Err(CatalogError::NotSupported("get function".to_string()));
+            CatalogCommand::GetFunction {
+                function,
+                system_functions,
+            } => {
+                // We are supposed to return an error if the function does not exist.
+                let status = manager
+                    .get_function_status(&function, &system_functions)
+                    .await?;
+                display.functions().to_record_batch(vec![status])?
             }
             CatalogCommand::ListFunctions {
                 database,
@@ -1056,43 +1196,64 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
     manager: &CatalogManager,
     table: &[String],
     mut options: CreateTableOptions,
-) -> CatalogResult<Option<(CreateTableOptions, LakehouseCreatePlan, Option<TableStatus>)>> {
-    // The catalog table that the statement replaces, which the catalog is asked for once.
-    let existing = match manager.get_table_or_view(table).await {
-        Ok(_) if options.mode.ignore_if_exists() => return Ok(None),
-        Ok(_) if !options.mode.is_replace() => {
-            return Err(CatalogError::AlreadyExists(
-                CatalogObject::Table,
-                table.join("."),
-            ));
+    existed_before: bool,
+) -> CatalogResult<Option<(CreateTableOptions, LakehouseCreatePlan)>> {
+    if options.mode.ignore_if_exists() && existed_before {
+        return Ok(None);
+    }
+    if !options.mode.ignore_if_exists() {
+        match manager.get_table_or_view(table).await {
+            Ok(_) if !options.mode.is_replace() => {
+                return Err(CatalogError::AlreadyExists(
+                    CatalogObject::Table,
+                    table.join("."),
+                ));
+            }
+            Ok(_) => {}
+            Err(CatalogError::NotFound(_, _)) if options.mode.replace_requires_existing() => {
+                return Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    table.join("."),
+                ));
+            }
+            Err(CatalogError::NotFound(_, _)) => {}
+            Err(err) => return Err(err),
         }
-        Ok(status) => Some(status).filter(|status| matches!(status.kind, TableKind::Table { .. })),
-        Err(CatalogError::NotFound(_, _)) if options.mode.replace_requires_existing() => {
-            return Err(CatalogError::NotFound(
-                CatalogObject::Table,
-                table.join("."),
-            ));
-        }
-        Err(CatalogError::NotFound(_, _)) => None,
-        Err(err) => return Err(err),
-    };
+    }
 
-    let create_plan = manager
+    let mut create_plan = manager
         .plan_lakehouse_create(
-            ctx,
             table,
             LakehouseCreateRequest {
                 catalog_table: table.to_vec(),
                 options: options.clone(),
-                existing: existing.clone().map(Box::new),
             },
         )
         .await?;
 
+    let (staging_table_id, initial_credentials) = create_plan
+        .staged
+        .as_mut()
+        .map(|staged| {
+            (
+                staged.staging_table_id.clone(),
+                staged.initial_credentials.take(),
+            )
+        })
+        .unwrap_or((None, None));
+    install_table_storage_credentials(
+        ctx,
+        table,
+        &create_plan.table,
+        staging_table_id,
+        initial_credentials,
+    )
+    .await?;
+
     let LakehouseCreateMaterialization::BeforeCatalogLakeSource { context, .. } =
         &create_plan.materialization
     else {
-        return Ok(Some((options, create_plan, existing)));
+        return Ok(Some((options, create_plan)));
     };
     // The catalog may plan the storage metadata at a location it allocated and, for a
     // staged table, with properties it requires.
@@ -1103,16 +1264,28 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
         options.properties = staged.properties.clone();
     }
     options.staged = create_plan.staged.clone();
-    let metadata = materialize_lake_source_create_metadata(
-        ctx,
-        &options.format,
-        lake_source_create_table_info(
-            &options,
-            options.mode.is_replace(),
-            context.as_deref().cloned(),
-        )?,
-    )
-    .await?;
+    let info = match lake_source_create_table_info(
+        &options,
+        options.mode.is_replace(),
+        context.as_deref().cloned(),
+    ) {
+        Ok(info) => info,
+        Err(err) => {
+            if options.staged.is_some() {
+                remove_table_storage_credentials(ctx, table);
+            }
+            return Err(err);
+        }
+    };
+    let metadata = match materialize_lake_source_create_metadata(ctx, &options.format, info).await {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            if options.staged.is_some() {
+                remove_table_storage_credentials(ctx, table);
+            }
+            return Err(err);
+        }
+    };
     if let Some(staged) = options.staged.as_mut() {
         staged.created_metadata = metadata.created_metadata;
     }
@@ -1121,28 +1294,7 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
             options.columns = schema
                 .fields()
                 .iter()
-                .map(|field| {
-                    let features =
-                        sail_common_datafusion::column_features::ColumnFeatures::from_field(field);
-                    crate::provider::CreateTableColumnOptions {
-                        metadata: field
-                            .metadata()
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect(),
-                        name: field.name().clone(),
-                        data_type: field.data_type().clone(),
-                        nullable: field.is_nullable(),
-                        comment: field
-                            .metadata()
-                            .get("comment")
-                            .or_else(|| field.metadata().get("doc"))
-                            .cloned(),
-                        default: features.current_default(),
-                        generated_always_as: features.generation_expression(),
-                        identity: features.identity(),
-                    }
-                })
+                .map(|field| crate::provider::CreateTableColumnOptions::from(field.as_ref()))
                 .collect();
         }
         if let Some(partition_by) = metadata.partition_by {
@@ -1150,7 +1302,7 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
         }
     }
     options.properties.extend(metadata.properties);
-    Ok(Some((options, create_plan, existing)))
+    Ok(Some((options, create_plan)))
 }
 
 async fn prepare_created_table_storage_metadata<C: SessionExtensionAccessor>(
@@ -1159,7 +1311,6 @@ async fn prepare_created_table_storage_metadata<C: SessionExtensionAccessor>(
     table: &[String],
     status: &sail_common_datafusion::catalog::TableStatus,
     create_plan: &LakehouseCreatePlan,
-    write_columns: Option<&[crate::provider::CreateTableColumnOptions]>,
 ) -> CatalogResult<()> {
     let LakehouseCreateMaterialization::AfterCatalogLakeSource { mode, .. } =
         &create_plan.materialization
@@ -1189,29 +1340,23 @@ async fn prepare_created_table_storage_metadata<C: SessionExtensionAccessor>(
     }
     let lakehouse_table = match *mode {
         crate::provider::LakeSourceCreateMetadataMode::PathManaged => None,
-        crate::provider::LakeSourceCreateMetadataMode::CatalogCoordinated => Some(
-            manager
+        crate::provider::LakeSourceCreateMetadataMode::CatalogCoordinated => {
+            let resolved = manager
                 .resolve_lakehouse_table_status(
-                    ctx,
                     table,
                     status,
                     sail_common_datafusion::catalog::LakehouseOperation::Create,
                 )
-                .await?
-                .execution,
-        ),
+                .await?;
+            install_table_storage_credentials(ctx, table, &resolved, None, None).await?;
+            Some(resolved.execution)
+        }
     };
 
-    let columns = match write_columns {
-        Some(columns) => columns
-            .iter()
-            .map(lake_source_create_table_column)
-            .collect(),
-        None => columns
-            .iter()
-            .map(lake_source_create_table_column)
-            .collect(),
-    };
+    let columns = columns
+        .iter()
+        .map(lake_source_create_table_column)
+        .collect();
     materialize_lake_source_create_metadata(
         ctx,
         format,
@@ -1223,6 +1368,7 @@ async fn prepare_created_table_storage_metadata<C: SessionExtensionAccessor>(
             properties: properties.clone(),
             replace: false,
             lakehouse_table,
+            staging_table_id: None,
             required_protocol: None,
         },
     )
@@ -1285,6 +1431,10 @@ fn lake_source_create_table_info(
         properties: options.properties.clone(),
         replace,
         lakehouse_table,
+        staging_table_id: options
+            .staged
+            .as_ref()
+            .and_then(|staged| staged.staging_table_id.clone()),
         required_protocol: options
             .staged
             .as_ref()

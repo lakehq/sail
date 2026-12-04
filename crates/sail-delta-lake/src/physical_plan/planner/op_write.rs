@@ -237,7 +237,6 @@ async fn build_overwrite_if_plan(
         ctx.table_exists(),
         &union_plan.schema(),
         None,
-        None,
         operation_override,
     )?;
     ctx.configure_write_commit(&mut write_context.commit_context);

@@ -1,0 +1,16 @@
+- name: "sql_keywords"
+  scope: "sql_builtin"
+  group: "generator_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.SQLKeywords"
+  signatures:
+    - "sql_keywords()"
+  usage: "sql_keywords() - Get Spark SQL keywords"
+  examples: |2-
+
+        Examples:
+          > SELECT * FROM sql_keywords() LIMIT 2;
+           ADD  false
+           AFTER  false
+      
+  since: "3.5.0"

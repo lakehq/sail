@@ -1,91 +1,101 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, LakehouseResolvedTable, ResolveLakehouseTableRequest,
-    TableAccessPurpose,
+    BeginTableAccessRequest, LakehouseResolvedTable, TableAccessPurpose,
 };
 use sail_catalog::manager::CatalogManager;
+use sail_catalog::provider::{CatalogProvider, Namespace};
 use sail_common_datafusion::catalog::{LakehouseExecutionContext, LakehouseOperation};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
-use crate::resolver::state::{CatalogTableLookup, CatalogTableLookupKey, PlanResolverState};
 
 impl PlanResolver<'_> {
-    /// Looks up a catalog table together with its lakehouse resolution, or a view when
-    /// `views` is set, reusing the successful lookups of the statement. Every reference
-    /// to a table in a statement, to read it or to write it, then has the same state of
-    /// the table, and the catalog is asked once.
-    pub(super) async fn lookup_catalog_table(
+    /// Begins access for `operation` to a table from a catalog table lookup of the query.
+    pub(super) async fn begin_resolved_table_access(
         &self,
-        manager: &CatalogManager,
-        reference: &[String],
-        views: bool,
-        state: &mut PlanResolverState,
-    ) -> Result<CatalogTableLookup, CatalogError> {
-        let key = CatalogTableLookupKey {
-            reference: reference.to_vec(),
-            views,
-        };
-        if let Some(lookup) = state.get_catalog_table_lookup(&key) {
-            return Ok(lookup);
-        }
-        // A lookup with views that found the catalog table is the lookup without views.
-        if !views
-            && let Some(lookup @ (_, Some(_))) =
-                state.get_catalog_table_lookup(&CatalogTableLookupKey {
-                    reference: reference.to_vec(),
-                    views: true,
-                })
-        {
-            return Ok(lookup);
-        }
-        let request = ResolveLakehouseTableRequest {
-            catalog_table: reference.to_vec(),
-            operation: LakehouseOperation::Read,
-            requested_format: None,
-            options: vec![],
-        };
-        let lookup = if views {
-            manager
-                .get_lakehouse_table_or_view(self.ctx, reference, request)
-                .await?
-        } else {
-            let (status, resolved) = manager
-                .get_lakehouse_table(self.ctx, reference, request)
-                .await?;
-            (status, Some(resolved))
-        };
-        state.insert_catalog_table_lookup(key, lookup.clone());
-        Ok(lookup)
+        resolved: &LakehouseResolvedTable,
+        operation: LakehouseOperation,
+    ) -> PlanResult<LakehouseExecutionContext> {
+        self.begin_lakehouse_table_access(
+            &resolved.execution.catalog_table,
+            None,
+            resolved.execution.for_operation(operation),
+            table_access_purpose(operation),
+        )
+        .await
     }
 
-    /// Begins access to a table that the catalog has already resolved.
+    /// Begins access to a table that the catalog has already resolved. For a global temporary
+    /// view over a session-local catalog from another session, `session_catalog` supplies
+    /// that catalog provider directly.
     pub(super) async fn begin_lakehouse_table_access(
         &self,
         table: &[String],
-        resolved: LakehouseResolvedTable,
+        session_catalog: Option<&Arc<dyn CatalogProvider>>,
+        execution: LakehouseExecutionContext,
         access_purpose: TableAccessPurpose,
     ) -> PlanResult<LakehouseExecutionContext> {
-        let execution = resolved.execution;
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        match manager
-            .begin_table_access(
-                table,
-                BeginTableAccessRequest {
-                    context: execution.clone(),
-                    purpose: access_purpose,
-                },
-            )
-            .await
-        {
+        sail_catalog::storage_credentials::install_execution_storage_credentials(
+            self.ctx,
+            table,
+            None,
+            &execution,
+            session_catalog,
+            None,
+            None,
+        )
+        .await?;
+        let request = BeginTableAccessRequest {
+            context: execution.clone(),
+            purpose: access_purpose,
+        };
+        let session = match session_catalog {
+            Some(provider) => {
+                let (database, name) = split_fqn_database_and_table(table)?;
+                provider.begin_table_access(&database, name, request).await
+            }
+            None => {
+                let manager = self.ctx.extension::<CatalogManager>()?;
+                manager.begin_table_access(table, request).await
+            }
+        };
+        match session {
             Ok(session) => Ok(session.context),
             Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
                 Ok(execution)
             }
             Err(error) => Err(error.into()),
+        }
+    }
+}
+
+pub(super) fn split_fqn_database_and_table(
+    table: &[String],
+) -> Result<(Namespace, &str), CatalogError> {
+    if table.len() < 3 {
+        return Err(CatalogError::Internal(format!(
+            "expected fully qualified table name [catalog, database..., table], got: {table:?}"
+        )));
+    }
+    let database = Namespace::try_from(table[1..table.len() - 1].to_vec())?;
+    let name = table[table.len() - 1].as_str();
+    Ok((database, name))
+}
+
+fn table_access_purpose(operation: LakehouseOperation) -> TableAccessPurpose {
+    match operation {
+        LakehouseOperation::Read => TableAccessPurpose::DataRead,
+        LakehouseOperation::Write
+        | LakehouseOperation::WritePrecondition
+        | LakehouseOperation::Create
+        | LakehouseOperation::Register => TableAccessPurpose::DataWrite,
+        LakehouseOperation::Alter | LakehouseOperation::Maintenance => {
+            TableAccessPurpose::MetadataRead
         }
     }
 }

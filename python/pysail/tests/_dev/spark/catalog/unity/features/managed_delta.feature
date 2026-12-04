@@ -491,6 +491,40 @@ Feature: Unity Catalog managed Delta table operations
     # commit, so version 2 is not published either.
     Then Unity Catalog Delta commit for table unity_table_test.managed_delta_overwrite_corrupt_published_t version 2 references staged Delta commit in location without published backfill
 
+  Scenario: INSERT OVERWRITE on managed Delta table that reads the table uses Unity ratified commit when published commit is corrupted
+    Given statement
+      """
+      CREATE TABLE unity_table_test.managed_delta_self_overwrite_corrupt_published_t (
+        id INT,
+        name STRING
+      )
+      USING delta
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_delta_self_overwrite_corrupt_published_t VALUES
+        (1, 'old'),
+        (2, 'old')
+      """
+    Given variable location for table unity_table_test.managed_delta_self_overwrite_corrupt_published_t
+    Given published Delta commit for version 1 in location is invalid JSON
+    Given statement
+      """
+      INSERT OVERWRITE TABLE unity_table_test.managed_delta_self_overwrite_corrupt_published_t
+      SELECT id + 10, 'new' FROM unity_table_test.managed_delta_self_overwrite_corrupt_published_t
+      """
+    When query
+      """
+      SELECT id, name FROM unity_table_test.managed_delta_self_overwrite_corrupt_published_t ORDER BY id
+      """
+    Then query result ordered
+      | id | name |
+      | 11 | new  |
+      | 12 | new  |
+    # Version 1 is not reported as published, since its published commit is not the ratified
+    # commit, so version 2 is not published either.
+    Then Unity Catalog Delta commit for table unity_table_test.managed_delta_self_overwrite_corrupt_published_t version 2 references staged Delta commit in location without published backfill
+
   Scenario: DELETE on managed Delta table uses Unity ratified commit when published commit is corrupted
     Given statement
       """

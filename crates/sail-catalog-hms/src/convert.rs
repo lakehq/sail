@@ -84,7 +84,30 @@ pub(crate) fn table_to_status(
         .as_ref()
         .ok_or_else(|| CatalogError::External("Table is missing a name".to_string()))?
         .to_string();
-    let properties = filter_spark_properties(map_to_vec(table.parameters.as_ref()));
+    let mut properties = filter_spark_properties(map_to_vec(table.parameters.as_ref()));
+    // Spark persists file-source OPTIONS in the storage descriptor's SerDe parameters.
+    if let Some(parameters) = table
+        .sd
+        .as_ref()
+        .and_then(|sd| sd.serde_info.as_ref())
+        .and_then(|serde| serde.parameters.as_ref())
+    {
+        for (key, value) in parameters {
+            if matches!(
+                key.to_ascii_lowercase().as_str(),
+                "pathglobfilter" | "path_glob_filter" | "recursivefilelookup" | "basepath"
+            ) {
+                let option = format!("option.{key}");
+                if !properties
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case(&option))
+                {
+                    properties.push((option, value.clone()));
+                }
+            }
+        }
+        properties.sort();
+    }
     let comment = extract_property(table.parameters.as_ref(), COMMENT_KEY);
     let storage = table.sd.as_ref();
     let partition_columns = table
@@ -125,7 +148,14 @@ pub(crate) fn table_to_status(
             format,
             partition_by,
             sort_by: vec![],
-            bucket_by: None,
+            bucket_by: storage.and_then(|sd| {
+                let columns = sd.bucket_cols.as_ref().filter(|cols| !cols.is_empty())?;
+                Some(sail_common_datafusion::catalog::CatalogTableBucketBy {
+                    columns: columns.clone(),
+                    num_buckets: usize::try_from(sd.num_buckets.unwrap_or_default())
+                        .unwrap_or_default(),
+                })
+            }),
             properties,
             is_external,
         },
@@ -539,7 +569,7 @@ fn get_case_insensitive<'a>(
         .map(|(_, value)| value.as_str())
 }
 
-fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
+pub(crate) fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
     parameters.is_some_and(|properties| {
         properties
             .iter()
@@ -804,7 +834,7 @@ pub(crate) fn map_to_vec(values: Option<&HashMap<String, String>>) -> Vec<(Strin
     values
 }
 
-fn build_columns(
+pub(crate) fn build_columns(
     columns: Vec<CreateTableColumnOptions>,
     partition_columns: &[String],
 ) -> CatalogResult<(Vec<FieldSchema>, Vec<FieldSchema>)> {

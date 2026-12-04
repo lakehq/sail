@@ -363,7 +363,7 @@ impl WinFunctionBuilder {
 
     pub fn unknown(name: &str) -> WinFunction {
         let name = name.to_string();
-        Arc::new(move |_| Err(PlanError::todo(format!("unknown window function: {name}"))))
+        Arc::new(move |_| Err(PlanError::todo(format!("window function: {name}"))))
     }
 }
 
@@ -376,6 +376,18 @@ impl WinFunctionBuilder {
 pub(crate) fn normalize_distinct_floats(argument: expr::Expr, data_type: &DataType) -> expr::Expr {
     if NormalizeFloatKeys::has_float(data_type) {
         ScalarUDF::from(NormalizeFloatKeys::new()).call(vec![argument])
+    } else {
+        argument
+    }
+}
+
+/// Normalizes NaN and `-0.0` in a range repartitioning key. Spark's ordering compares
+/// every NaN as equal and greater than any other value, and `-0.0` as equal to `0.0`,
+/// so all NaNs share the last partition and both zeros share a partition.
+/// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/SQLOrderingUtil.scala>
+pub(crate) fn normalize_range_floats(argument: expr::Expr, data_type: &DataType) -> expr::Expr {
+    if NormalizeFloatKeys::has_float(data_type) {
+        ScalarUDF::from(NormalizeFloatKeys::nan_and_zero()).call(vec![argument])
     } else {
         argument
     }

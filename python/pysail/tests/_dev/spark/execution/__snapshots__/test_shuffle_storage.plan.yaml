@@ -100,6 +100,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -146,6 +149,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -215,6 +221,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -261,6 +270,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
@@ -364,6 +376,9 @@ data:
     physical_plan after aggregate_statistics:
     SAME TEXT AS ABOVE
 
+    physical_plan after EliminateConstantJoin:
+    SAME TEXT AS ABOVE
+
     physical_plan after JoinReorder:
     SAME TEXT AS ABOVE
 
@@ -402,6 +417,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after PushDownInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ResolveWriterInputs:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -505,6 +523,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SortPreservingMergeExec: [#13@0 ASC]
       ProjectionExec: expr=[#12@0 as #13, count(Int64(1))@1 as #14, sum(#10)@2 as #15, sum(#11)@3 as #16]
@@ -527,9 +548,6 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
-    SAME TEXT AS ABOVE
-
-    physical_plan after SanityCheckPlan:
     SAME TEXT AS ABOVE
 
     physical_plan:

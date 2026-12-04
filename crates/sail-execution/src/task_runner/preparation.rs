@@ -17,6 +17,7 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use sail_common::actor::ActorHandle;
+use sail_common_datafusion::extension::{TaskAttemptNumber, task_context_with_extension};
 use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
 use sail_telemetry::telemetry::global_metrics;
 use sail_telemetry::{TracingExecOptions, trace_execution_plan};
@@ -58,6 +59,8 @@ impl TaskPreparation {
         canceled: &CancellationToken,
         context: Arc<TaskContext>,
     ) -> ExecutionResult<SendableRecordBatchStream> {
+        let context =
+            task_context_with_extension(&context, Arc::new(TaskAttemptNumber(key.attempt)));
         let plan = proto_to_physical_plan(&context, &RemoteExecutionCodec, proto)?;
         let plan = self.rewrite_file_scans(plan)?;
         let plan = self.rewrite_shuffle(
@@ -165,7 +168,12 @@ impl TaskPreparation {
         let plan = result.data()?;
         let schema = plan.schema();
         let partitioning = output.shuffle_partitioning(&context, &schema, &RemoteExecutionCodec)?;
-        let writer = streams.writer(key.clone(), output.clone(), schema.clone());
+        // The writer encodes the rows as they are written, without a channel column.
+        let writer = streams.writer(
+            key.clone(),
+            output.clone(),
+            partitioning.payload_schema(&schema),
+        );
         Ok(Arc::new(ShuffleWriteExec::new(plan, writer, partitioning)))
     }
 }

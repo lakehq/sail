@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::Session;
 use datafusion::common::config::TableParquetOptions;
@@ -19,17 +20,21 @@ use datafusion::physical_expr::{
 };
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::reset_plan_states;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{DFSchema, Statistics, internal_datafusion_err, internal_err};
+use datafusion_common::{
+    DFSchema, DataFusionError, Statistics, internal_datafusion_err, internal_err, not_impl_err,
+};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNode};
+use datafusion_expr::{LogicalPlan, SortExpr, UserDefinedLogicalNode};
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::{Partitioning, RangePartitioning, create_physical_sort_exprs};
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
@@ -37,6 +42,7 @@ use sail_catalog_system::planner::SystemTablePhysicalPlanner;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_rewriter::LogicalRewriter;
 use sail_common_datafusion::rename::physical_plan::rename_projected_physical_plan;
+use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::session::shared_cte::SharedCteConfig;
 use sail_common_datafusion::streaming::event::schema::{
     to_flow_event_field_names, to_flow_event_projection,
@@ -48,6 +54,7 @@ use sail_data_source::listing::planner::ListingPhysicalPlanner;
 use sail_delta_lake::logical::DeltaMetadataAggregateRewriter;
 use sail_delta_lake::physical::DeltaPhysicalPlanner;
 use sail_iceberg::IcebergPhysicalPlanner;
+use sail_logical_optimizer::rewrite_nested_nullability_casts;
 use sail_logical_plan::barrier::BarrierNode;
 use sail_logical_plan::map_partitions::MapPartitionsNode;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
@@ -67,13 +74,15 @@ use sail_logical_plan::streaming::limit::StreamLimitNode;
 use sail_logical_plan::streaming::source_adapter::StreamSourceAdapterNode;
 use sail_logical_plan::streaming::source_wrapper::StreamSourceWrapperNode;
 use sail_logical_plan::tail::TailNode;
-use sail_physical_optimizer::SharedCteRestrictions;
+use sail_physical_optimizer::{SharedCteQueryPartitions, SharedCteRestrictions};
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
 use sail_physical_plan::range::RangeExec;
+use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
+use sail_physical_plan::range_sample::RangePartitionSampleExec;
 use sail_physical_plan::remote_checkpoint::{
     CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
     checkpoint_storage_schema,
@@ -92,6 +101,7 @@ use sail_physical_plan::streaming::filter::StreamFilterExec;
 use sail_physical_plan::streaming::limit::StreamLimitExec;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
 use sail_physical_plan::tail::TailExec;
+use sail_physical_plan::writer_input::has_query_partitions;
 use sail_plan::catalog::CatalogCommandNode;
 use sail_plan::procedure::LakeProcedureNode;
 use sail_plan::shared_cte::SharedCteBody;
@@ -121,8 +131,15 @@ impl QueryPlanner for ExtensionQueryPlanner {
         let mut shared_ctes = SharedCtePlanner::default();
         let mut bodies = vec![];
         for body in shared_cte_bodies(logical_plan)? {
-            let plan = self.plan(body.plan(), session, &shared_ctes).await?;
-            shared_ctes.add(&body, body.name().to_string(), Arc::clone(&plan))?;
+            let (plan, query_partitions) = self
+                .plan_shared_cte(body.plan(), session, &shared_ctes)
+                .await?;
+            shared_ctes.add(
+                &body,
+                body.name().to_string(),
+                Arc::clone(&plan),
+                query_partitions,
+            )?;
             bodies.push((body, plan));
         }
         let plan = self.plan(logical_plan, session, &shared_ctes).await?;
@@ -186,6 +203,29 @@ fn decline_shared_ctes(
 }
 
 impl ExtensionQueryPlanner {
+    async fn plan_shared_cte(
+        &self,
+        logical_plan: &LogicalPlan,
+        session: &dyn Session,
+        shared_ctes: &SharedCtePlanner,
+    ) -> datafusion::common::Result<(Arc<dyn ExecutionPlan>, bool)> {
+        let Some(state) = session.as_any().downcast_ref::<SessionState>() else {
+            let plan = self.plan(logical_plan, session, shared_ctes).await?;
+            let query_partitions = has_query_partitions(&plan);
+            return Ok((plan, query_partitions));
+        };
+        let probe = SharedCteQueryPartitions::new();
+        let mut state = state.clone();
+        state
+            .config_mut()
+            .options_mut()
+            .extensions
+            .insert(probe.clone());
+        let plan = self.plan(logical_plan, &state, shared_ctes).await?;
+        let query_partitions = probe.get().unwrap_or_else(|| has_query_partitions(&plan));
+        Ok((plan, query_partitions))
+    }
+
     /// Plans again each shared CTE whose references all read only the rows of the keys
     /// of filtered join inputs (see [`SharedCteRestriction`]), so that it computes only
     /// the rows of the keys of all its references. The plan of a CTE remains as it is
@@ -261,6 +301,7 @@ impl ExtensionQueryPlanner {
             logical_plan = rewriter.rewrite(logical_plan, session).await?.data;
         }
         logical_plan = sail_plan::function::prepare_async_functions(logical_plan)?;
+        logical_plan = rewrite_nested_nullability_casts(logical_plan)?;
         let extension_planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
             Arc::new(DeltaPhysicalPlanner),
             Arc::new(IcebergPhysicalPlanner),
@@ -390,12 +431,13 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 ))))
             } else {
                 let parquet_options = TableParquetOptions {
-                    global: session.config().options().execution.parquet.clone(),
+                    global: session.config_options().execution.parquet.clone(),
                     ..Default::default()
                 };
-                let source =
-                    ParquetSource::new(TableSchema::from(Arc::clone(&descriptor.storage_schema)))
-                        .with_table_parquet_options(parquet_options);
+                let source = with_parquet_options(
+                    ParquetSource::new(TableSchema::from(Arc::clone(&descriptor.storage_schema))),
+                    parquet_options,
+                );
                 let file_groups = descriptor
                     .partitions
                     .iter()
@@ -652,17 +694,32 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                     "ExplicitRepartitionExec requires exactly one physical input"
                 );
             };
-            let partitioning = plan_explicit_partitioning(
-                planner,
-                UserDefinedLogicalNode::schema(node),
-                input.as_ref(),
-                node.num_partitions(),
-                node.kind(),
-                node.partitioning_expressions(),
-                session,
-                planning_ctx,
-            )?;
-            Arc::new(ExplicitRepartitionExec::new(input.clone(), partitioning))
+            if let ExplicitRepartitionKind::Range {
+                sorts,
+                sample_size_per_partition,
+            } = node.kind()
+            {
+                plan_range_repartition(
+                    node,
+                    input,
+                    sorts,
+                    *sample_size_per_partition,
+                    session,
+                    planning_ctx,
+                )
+                .await?
+            } else {
+                let partitioning = plan_explicit_partitioning(
+                    planner,
+                    UserDefinedLogicalNode::schema(node),
+                    input.as_ref(),
+                    node.num_partitions(),
+                    node.kind(),
+                    session,
+                    planning_ctx,
+                )?;
+                Arc::new(ExplicitRepartitionExec::new(input.clone(), partitioning))
+            }
         } else if node.as_any().is::<StreamSourceAdapterNode>() {
             let [input] = physical_inputs else {
                 return internal_err!("StreamSourceExec requires exactly one physical input");
@@ -677,7 +734,7 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 Some(names) => {
                     let names = to_flow_event_field_names(names);
                     let projection = node.projection().map(|x| to_flow_event_projection(x));
-                    rename_projected_physical_plan(plan, &names, projection.as_ref())?
+                    rename_projected_physical_plan(plan, &names, projection.as_deref())?
                 }
                 None => plan,
             }
@@ -811,16 +868,147 @@ fn checkpoint_schema_expression(
         .data()
 }
 
+/// Spark samples at most this many rows in total for range repartitioning.
+const RANGE_SAMPLE_SIZE_LIMIT: f64 = 1e6;
+
+/// Plans range repartitioning with split points from a sample of the input,
+/// like Spark's `RangePartitioner`.
+///
+/// The sample computes the planned input again, as in Spark. It runs when the
+/// query runs, not here, so planning and EXPLAIN do not read the input.
+/// <https://github.com/apache/spark/blob/v4.1.0/core/src/main/scala/org/apache/spark/Partitioner.scala>
+async fn plan_range_repartition(
+    node: &ExplicitRepartitionNode,
+    input: &Arc<dyn ExecutionPlan>,
+    sorts: &[SortExpr],
+    sample_size_per_partition: i32,
+    session: &dyn Session,
+    planning_ctx: &PhysicalPlanningContext,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    // Step 1: the number of partitions. The resolver uses `spark.sql.shuffle.partitions`
+    // when the count is omitted, and rejects zero, so both are internal errors here.
+    let num_partitions = match node.num_partitions() {
+        Some(0) => return internal_err!("number of explicit partitions cannot be zero"),
+        Some(num_partitions) => num_partitions,
+        None => return internal_err!("range repartitioning requires a partition count"),
+    };
+    // Step 2: the physical range ordering. The resolver removes repeated keys, but the
+    // optimizer can still make two keys equal, as it simplifies `id + 0` to `id`.
+    // A repeated key cannot break a tie, so `LexOrdering::new` keeps only its first
+    // sort order. The sample computes the keys of this ordering.
+    let ordering = create_physical_sort_exprs(
+        sorts,
+        UserDefinedLogicalNode::schema(node),
+        session.execution_props(),
+        planning_ctx,
+    )?;
+    let Some(ordering) = LexOrdering::new(ordering) else {
+        return internal_err!("range repartitioning requires at least one sort key");
+    };
+    // Step 3: the cases that need no sample. One partition needs no split points.
+    // The sample size is checked only when Sail samples, as in Spark.
+    // Sampling an unbounded input would never finish.
+    if num_partitions == 1 {
+        return Ok(Arc::new(ExplicitRepartitionExec::new(
+            Arc::clone(input),
+            Partitioning::UnknownPartitioning(1),
+        )));
+    }
+    if sample_size_per_partition <= 0 {
+        // Spark fails a `require`, which raises `IllegalArgumentException`.
+        // An Arrow invalid argument error reaches the client as that class. It is
+        // external because `CommonErrorCause::build` drops the class of
+        // `DataFusionError::ArrowError` (see the TODO there). Use that variant once it is fixed.
+        return Err(DataFusionError::External(Box::new(
+            ArrowError::InvalidArgumentError(format!(
+                "requirement failed: Sample points per partition must be greater than 0 but found {sample_size_per_partition}"
+            )),
+        )));
+    }
+    if input.boundedness().is_unbounded() {
+        return not_impl_err!("range repartitioning of unbounded input");
+    }
+    // Step 4: the node runs the sample when the query runs and picks the split points
+    // from it. The query then computes the planned input again and shuffles it.
+    let sample = plan_range_sample(
+        input,
+        &ordering,
+        num_partitions,
+        sample_size_per_partition,
+        session,
+    )?;
+    Ok(Arc::new(RangeRepartitionExec::try_new(
+        Arc::clone(input),
+        Arc::new(sample),
+        ordering,
+    )?))
+}
+
+/// Plans the sample of a range repartitioning from its planned input.
+fn plan_range_sample(
+    input: &Arc<dyn ExecutionPlan>,
+    ordering: &LexOrdering,
+    num_partitions: usize,
+    sample_size_per_partition: i32,
+    session: &dyn Session,
+) -> datafusion_common::Result<RangeSample> {
+    // Step 1: the sample projects the range keys from a copy of the input. The main
+    // query runs the input too, and a plan node can run only once, so the copy gets
+    // its own execution state. A range repartitioning in the input keeps its sample
+    // in the copy, so that sample still runs once.
+    let keys = ordering
+        .iter()
+        .enumerate()
+        .map(|(i, sort)| ProjectionExpr::new(Arc::clone(&sort.expr), format!("key_{i}")))
+        .collect::<Vec<_>>();
+    let sample: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+        keys,
+        reset_plan_states(Arc::clone(input))?,
+    )?);
+    // Step 2: the physical optimizer runs on the main query after this node is planned,
+    // and the sample is not part of it, so the sample is optimized here. This pushes
+    // the projection into the scan. The main query path also runs
+    // `ensure_scalar_subquery_nullability` after optimizing, so the sample does too.
+    let Some(state) = session.as_any().downcast_ref::<SessionState>() else {
+        return internal_err!("range repartitioning requires a session state");
+    };
+    let sample = state
+        .physical_optimizers()
+        .iter()
+        .try_fold(sample, |plan, rule| {
+            rule.optimize(plan, state.config_options())
+        })?;
+    let sample = ensure_scalar_subquery_nullability(sample)?;
+    // Step 3: the sample sizes, as in Spark. `sample_size` is the total number of rows
+    // wanted. Each input partition keeps `partition_sample_size` rows. For example,
+    // 200 partitions and 8 input partitions give 20,000 in total and 7,500 per partition.
+    let sample_size =
+        (f64::from(sample_size_per_partition) * num_partitions as f64).min(RANGE_SAMPLE_SIZE_LIMIT);
+    let input_partitions = sample.output_partitioning().partition_count().max(1);
+    // Spark samples three times as many rows as it needs, in case the input is uneven.
+    let partition_sample_size = (3.0 * sample_size / input_partitions as f64).ceil() as usize;
+    let sample = Arc::new(RangePartitionSampleExec::try_new(
+        sample,
+        partition_sample_size.max(1),
+    )?);
+    RangeSample::try_new(
+        sample,
+        sample_size,
+        ordering.iter().map(|x| x.options).collect(),
+        num_partitions,
+    )
+}
+
 /// Plans the explicit repartitioning emitted by the logical planner.
 /// Empty expressions keep round-robin explicit here, while hash repartitioning
 /// and `UnknownPartitioning(1)` are normalized later by `RewriteExplicitRepartition`.
+/// Range repartitioning needs a sample of the input, so `plan_range_repartition` plans it.
 fn plan_explicit_partitioning(
     planner: &dyn PhysicalPlanner,
     schema: &DFSchema,
     input: &dyn ExecutionPlan,
     num_partitions: Option<usize>,
-    kind: ExplicitRepartitionKind,
-    expressions: &[Expr],
+    kind: &ExplicitRepartitionKind,
     session: &dyn Session,
     planning_ctx: &PhysicalPlanningContext,
 ) -> datafusion_common::Result<Partitioning> {
@@ -840,18 +1028,25 @@ fn plan_explicit_partitioning(
                 internal_err!("explicit round-robin repartition requires a target partition count")
             }
         },
-        ExplicitRepartitionKind::Hash => {
+        ExplicitRepartitionKind::Range { .. } => {
+            internal_err!("range repartitioning must be planned with sampled split points")
+        }
+        ExplicitRepartitionKind::Hash(expressions) => {
             if expressions.is_empty() {
                 return internal_err!(
                     "explicit hash repartitioning requires at least one partitioning expression"
                 );
             }
+            // The resolver uses `spark.sql.shuffle.partitions` when the count is omitted.
             let num_partitions = match num_partitions {
                 Some(0) => return internal_err!("number of explicit partitions cannot be zero"),
                 Some(num_partitions) => num_partitions,
-                None => input_partition_count,
+                None => {
+                    return internal_err!(
+                        "explicit hash repartitioning requires a partition count"
+                    );
+                }
             };
-            let num_partitions = num_partitions.max(1);
             let expressions = expressions
                 .iter()
                 .map(|e| planner.create_physical_expr(e, schema, session, planning_ctx))
@@ -872,20 +1067,20 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
     use datafusion::catalog::TableFunctionArgs;
     use datafusion::datasource::{MemTable, provider_as_source};
-    use datafusion::execution::SessionStateBuilder;
     use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::execution::{SessionState, SessionStateBuilder};
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
-    use datafusion::physical_plan::{collect, displayable};
+    use datafusion::physical_plan::{collect, collect_partitioned, displayable};
     use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion_common::{ScalarValue, ToDFSchema};
     use datafusion_expr::{
-        AggregateUDF, ColumnarValue, LogicalPlanBuilder, ScalarUDF, TableSource, Volatility, cast,
-        col, create_udf, lit, rollup, scalar_subquery, when,
+        AggregateUDF, ColumnarValue, Expr, LogicalPlanBuilder, ScalarUDF, TableSource, Volatility,
+        cast, col, create_udf, lit, rollup, scalar_subquery, when,
     };
     use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
     use object_store::memory::InMemory;
@@ -1577,6 +1772,278 @@ mod tests {
         assert_eq!(ordering_column.index(), 0);
     }
 
+    /// Plans and runs a Parquet write of a range with two partitions to an
+    /// in-memory object store. Returns the plan text and the files written.
+    async fn write_range_to_parquet(
+        sort: Option<spec::SortDirection>,
+        mode: spec::SaveMode,
+        partition_by: &[&str],
+        store: Arc<InMemory>,
+    ) -> datafusion_common::Result<(String, Vec<String>)> {
+        use futures::TryStreamExt;
+        use object_store::ObjectStore;
+
+        let runtime_env = Arc::new(RuntimeEnv::default());
+        let object_store_url =
+            datafusion::execution::object_store::ObjectStoreUrl::parse("memory://")?;
+        runtime_env.register_object_store(object_store_url.as_ref(), store.clone());
+        let (display, _) =
+            write_range_in_session(SessionConfig::new(), runtime_env, sort, mode, partition_by)
+                .await?;
+        let mut files: Vec<String> = store
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await?;
+        files.sort();
+        Ok((display, files))
+    }
+
+    /// Plans and runs a Parquet write of a range with two partitions to
+    /// `memory:///table` in a session with the configuration and the runtime
+    /// environment. Returns the plan text and the session.
+    async fn write_range_in_session(
+        config: SessionConfig,
+        runtime_env: Arc<RuntimeEnv>,
+        sort: Option<spec::SortDirection>,
+        mode: spec::SaveMode,
+        partition_by: &[&str],
+    ) -> datafusion_common::Result<(String, SessionContext)> {
+        let registry = Arc::new(sail_common_datafusion::datasource::DataSourceRegistry::new());
+        registry.register_data_source(Arc::new(
+            sail_data_source::formats::parquet::ParquetDataSource::default(),
+        ))?;
+        let config = config.with_extension(registry).with_extension(Arc::new(
+            sail_common_datafusion::session::parquet::ParquetWriteConfig::new(
+                std::num::NonZeroUsize::MIN,
+            ),
+        ));
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_runtime_env(runtime_env)
+            .with_default_features()
+            .with_query_planner(new_query_planner())
+            .build();
+        let context = SessionContext::new_with_state(state);
+        let mut input = spec::QueryPlan::new(spec::QueryNode::Range(spec::Range {
+            start: Some(0),
+            end: 10,
+            step: 1,
+            num_partitions: Some(2),
+        }));
+        if let Some(direction) = sort {
+            input = spec::QueryPlan::new(spec::QueryNode::Sort {
+                input: Box::new(input),
+                order: vec![spec::SortOrder {
+                    child: Box::new(spec::Expr::UnresolvedAttribute {
+                        name: spec::ObjectName::bare("id"),
+                        plan_id: None,
+                        is_metadata_column: false,
+                    }),
+                    direction,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                }],
+                is_global: true,
+            });
+        }
+        let command = spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::Write(
+            spec::Write {
+                input: Box::new(input),
+                source: Some("parquet".to_string()),
+                save_type: spec::SaveType::Path("memory:///table".to_string()),
+                mode: Some(mode),
+                sort_columns: vec![],
+                partitioning_columns: partition_by
+                    .iter()
+                    .map(|name| spec::Expr::UnresolvedAttribute {
+                        name: spec::ObjectName::bare(*name),
+                        plan_id: None,
+                        is_metadata_column: false,
+                    })
+                    .collect(),
+                clustering_columns: vec![],
+                bucket_by: None,
+                options: vec![],
+            },
+        )));
+        let (physical, _) =
+            sail_plan::resolve_and_execute_plan(&context, Arc::new(PlanConfig::default()), command)
+                .await
+                .map_err(|error| internal_datafusion_err!("{error}"))?;
+        let display = displayable(physical.as_ref()).indent(true).to_string();
+        collect(physical, context.task_ctx()).await?;
+        Ok((display, context))
+    }
+
+    /// The object stores of a session of Sail come from its own registry,
+    /// which gives the multipart upload interface of the in-memory object
+    /// store, so the files of the write are multipart uploads that the commit
+    /// completes.
+    #[tokio::test]
+    async fn parquet_write_publishes_multipart_uploads_in_object_store_of_session()
+    -> datafusion_common::Result<()> {
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::prelude::ParquetReadOptions;
+        use futures::TryStreamExt;
+        use sail_common::config::AppConfig;
+        use sail_common::runtime::RuntimeHandle;
+        use sail_data_source::listing::staging::Publisher;
+
+        use crate::runtime::RuntimeEnvFactory;
+
+        let handle = tokio::runtime::Handle::current();
+        let config = AppConfig::load().map_err(|e| internal_datafusion_err!("{e}"))?;
+        let mut factory =
+            RuntimeEnvFactory::new(Arc::new(config), RuntimeHandle::new(handle.clone(), handle));
+        let (runtime_env, multipart) = factory.create(Ok)?;
+        let config = SessionConfig::new().with_extension(multipart);
+        let (display, context) = write_range_in_session(
+            config,
+            Arc::clone(&runtime_env),
+            None,
+            spec::SaveMode::Append,
+            &[],
+        )
+        .await?;
+        assert!(display.contains("FileWriteCommitExec"), "{display}");
+
+        let url = ObjectStoreUrl::parse("memory://")?;
+        let publisher = Publisher::try_new(&context.task_ctx(), &url)?;
+        assert!(matches!(publisher, Publisher::Multipart { .. }));
+        let mut files: Vec<String> = runtime_env
+            .object_store(&url)?
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await?;
+        files.sort();
+        assert_eq!(files.len(), 3, "{files:?}");
+        assert_eq!(files[0], "table/_SUCCESS");
+        assert!(
+            files[1..]
+                .iter()
+                .all(|file| file.starts_with("table/part-") && file.ends_with(".parquet")),
+            "{files:?}"
+        );
+        let rows = context
+            .read_parquet("memory:///table/", ParquetReadOptions::default())
+            .await?
+            .count()
+            .await?;
+        assert_eq!(rows, 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parquet_write_keeps_input_partitions_and_commits() -> datafusion_common::Result<()> {
+        let store = Arc::new(InMemory::new());
+        let (display, files) =
+            write_range_to_parquet(None, spec::SaveMode::Append, &[], store.clone()).await?;
+        assert!(display.contains("FileWriteCommitExec"), "{display}");
+        assert!(display.contains("CoalescePartitionsExec"), "{display}");
+        assert!(display.contains("ParquetWriteExec"), "{display}");
+        assert!(!display.contains("DataSinkExec"), "{display}");
+        assert!(!display.contains("RepartitionExec"), "{display}");
+        assert_eq!(files.len(), 3, "{files:?}");
+        assert_eq!(files[0], "table/_SUCCESS");
+        assert!(files[1].starts_with("table/part-00000-"), "{files:?}");
+        assert!(files[2].starts_with("table/part-00001-"), "{files:?}");
+        assert!(files[1].ends_with("-c000.zstd.parquet"), "{files:?}");
+        // All files of a write have the same identifier.
+        let id = |file: &str| file["table/part-00000-".len()..][..36].to_string();
+        assert_eq!(id(&files[1]), id(&files[2]));
+
+        // Another write to the same path replaces the files.
+        let (display, overwritten) =
+            write_range_to_parquet(None, spec::SaveMode::Overwrite, &[], store.clone()).await?;
+        // The commit replaces the files, so the plan does not delete them first.
+        assert!(
+            display.contains("FileWriteCommitExec: path=table, overwrite"),
+            "{display}"
+        );
+        assert!(!display.contains("FileDeleteExec"), "{display}");
+        assert!(!display.contains("BarrierExec"), "{display}");
+        assert_eq!(overwritten.len(), 3, "{overwritten:?}");
+        assert_eq!(overwritten[0], "table/_SUCCESS");
+        assert_ne!(id(&overwritten[1]), id(&files[1]));
+        assert_eq!(id(&overwritten[1]), id(&overwritten[2]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parquet_write_fails_when_all_columns_are_partition_columns()
+    -> datafusion_common::Result<()> {
+        use futures::TryStreamExt;
+        use object_store::ObjectStore;
+
+        let store = Arc::new(InMemory::new());
+        let (_, files) =
+            write_range_to_parquet(None, spec::SaveMode::Append, &[], store.clone()).await?;
+        assert_eq!(files.len(), 3, "{files:?}");
+        // The write fails when it has rows, and it leaves the table as it was,
+        // with its `_SUCCESS` file, also when the write overwrites.
+        assert_eq!(files[0], "table/_SUCCESS");
+        for (mode, expected) in [
+            (spec::SaveMode::Append, files.clone()),
+            (spec::SaveMode::Overwrite, files.clone()),
+        ] {
+            let result = write_range_to_parquet(None, mode, &["id"], store.clone()).await;
+            assert!(
+                matches!(&result, Err(e) if e.to_string().contains(
+                    "Parquet write does not support data whose columns are all partition columns"
+                )),
+                "{result:?}"
+            );
+            let mut remaining: Vec<String> = store
+                .list(None)
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect()
+                .await?;
+            remaining.sort();
+            assert_eq!(remaining, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parquet_write_keeps_the_sort_of_the_query() -> datafusion_common::Result<()> {
+        for mode in [spec::SaveMode::Append, spec::SaveMode::Overwrite] {
+            let store = Arc::new(InMemory::new());
+            let (display, files) = write_range_to_parquet(
+                Some(spec::SortDirection::Descending),
+                mode,
+                &[],
+                store.clone(),
+            )
+            .await?;
+            assert!(display.contains("Sort"), "{display}");
+            // The sorted rows are a single partition, which is written in order.
+            assert_eq!(files.len(), 2, "{files:?} {display}");
+            assert_eq!(files[0], "table/_SUCCESS");
+            assert!(files[1].starts_with("table/part-00000-"), "{files:?}");
+            let data = {
+                use object_store::ObjectStoreExt;
+                store
+                    .get(&object_store::path::Path::from(files[1].as_str()))
+                    .await?
+                    .bytes()
+                    .await?
+            };
+            let reader =
+                datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                    data,
+                )?
+                .build()?;
+            let mut values: Vec<i64> = vec![];
+            for batch in reader {
+                let batch = batch?;
+                values.extend(batch.column(0).as_primitive::<Int64Type>().values().iter());
+            }
+            assert_eq!(values, (0..10).rev().collect::<Vec<i64>>());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn checkpoint_command_optimizer_coalesces_writer_before_commit()
     -> datafusion_common::Result<()> {
@@ -1774,7 +2241,6 @@ mod tests {
         schema: &Arc<Schema>,
         num_partitions: Option<usize>,
         kind: ExplicitRepartitionKind,
-        expressions: &[Expr],
     ) -> datafusion_common::Result<Partitioning> {
         let planner = DefaultPhysicalPlanner::with_extension_planners(vec![]);
         let session_state = SessionContext::new().state();
@@ -1786,8 +2252,7 @@ mod tests {
             &df_schema,
             input,
             num_partitions,
-            kind,
-            expressions,
+            &kind,
             &session_state,
             &planning_ctx,
         )
@@ -1803,7 +2268,6 @@ mod tests {
             &schema,
             Some(3),
             ExplicitRepartitionKind::RoundRobin,
-            &[],
         )
         .unwrap();
 
@@ -1820,7 +2284,6 @@ mod tests {
             &schema,
             Some(1),
             ExplicitRepartitionKind::RoundRobin,
-            &[],
         )
         .unwrap();
 
@@ -1837,7 +2300,6 @@ mod tests {
             &schema,
             Some(0),
             ExplicitRepartitionKind::RoundRobin,
-            &[],
         )
         .unwrap_err();
 
@@ -1853,14 +2315,8 @@ mod tests {
         let schema = schema();
         let input = EmptyExec::new(Arc::clone(&schema));
 
-        let error = plan_partitioning(
-            &input,
-            &schema,
-            None,
-            ExplicitRepartitionKind::RoundRobin,
-            &[],
-        )
-        .unwrap_err();
+        let error = plan_partitioning(&input, &schema, None, ExplicitRepartitionKind::RoundRobin)
+            .unwrap_err();
 
         assert!(
             error
@@ -1873,14 +2329,13 @@ mod tests {
     fn test_plan_explicit_partitioning_returns_hash_for_single_partition_with_expressions() {
         let schema = schema();
         let input = EmptyExec::new(Arc::clone(&schema));
-        let expressions = [col("id")];
+        let expressions = vec![col("id")];
 
         let partitioning = plan_partitioning(
             &input,
             &schema,
             Some(1),
-            ExplicitRepartitionKind::Hash,
-            &expressions,
+            ExplicitRepartitionKind::Hash(expressions),
         )
         .unwrap();
 
@@ -1890,18 +2345,259 @@ mod tests {
         }
     }
 
+    /// Plans `repartitionByRange(num_partitions, k)` over keys in two input partitions.
+    /// The session has no job service, so planning cannot run a job.
+    async fn range_repartition_plan(
+        keys: Vec<i64>,
+        num_partitions: usize,
+        sample_size_per_partition: i32,
+    ) -> datafusion_common::Result<(Arc<dyn ExecutionPlan>, SessionState)> {
+        range_repartition_plan_with_sorts(
+            keys,
+            vec![col("k").sort(true, true)],
+            num_partitions,
+            sample_size_per_partition,
+        )
+        .await
+    }
+
+    /// Optimizes and plans `repartitionByRange` with the given sort keys over column `k`.
+    async fn range_repartition_plan_with_sorts(
+        keys: Vec<i64>,
+        sorts: Vec<SortExpr>,
+        num_partitions: usize,
+        sample_size_per_partition: i32,
+    ) -> datafusion_common::Result<(Arc<dyn ExecutionPlan>, SessionState)> {
+        let plan = range_repartition_node(
+            key_scan(keys)?,
+            sorts,
+            num_partitions,
+            sample_size_per_partition,
+        );
+        let state = range_repartition_state();
+        let physical = state.create_physical_plan(&plan).await?;
+        Ok((physical, state))
+    }
+
+    /// Scans column `k` with the keys in two input partitions.
+    fn key_scan(keys: Vec<i64>) -> datafusion_common::Result<LogicalPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let (left, right) = keys.split_at(keys.len() / 2);
+        let partitions = [left, right]
+            .into_iter()
+            .map(|keys| {
+                let array = Arc::new(Int64Array::from(keys.to_vec()));
+                Ok(vec![RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![array],
+                )?])
+            })
+            .collect::<datafusion_common::Result<Vec<_>>>()?;
+        LogicalPlanBuilder::scan(
+            "t",
+            provider_as_source(Arc::new(MemTable::try_new(schema, partitions)?)),
+            None,
+        )?
+        .build()
+    }
+
+    fn range_repartition_node(
+        input: LogicalPlan,
+        sorts: Vec<SortExpr>,
+        num_partitions: usize,
+        sample_size_per_partition: i32,
+    ) -> LogicalPlan {
+        LogicalPlan::Extension(datafusion_expr::Extension {
+            node: Arc::new(ExplicitRepartitionNode::new(
+                Arc::new(input),
+                Some(num_partitions),
+                ExplicitRepartitionKind::Range {
+                    sorts,
+                    sample_size_per_partition,
+                },
+            )),
+        })
+    }
+
+    fn range_repartition_state() -> SessionState {
+        SessionStateBuilder::new()
+            .with_config(SessionConfig::new())
+            .with_default_features()
+            .with_query_planner(new_query_planner())
+            .build()
+    }
+
+    #[tokio::test]
+    async fn nested_range_repartitions_sample_each_input_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // The key goes through a function that counts the rows it computes.
+        let rows = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&rows);
+        let count_rows = create_udf(
+            "count_rows",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(move |args: &[ColumnarValue]| {
+                if let ColumnarValue::Array(array) = &args[0] {
+                    counter.fetch_add(array.len(), Ordering::Relaxed);
+                }
+                Ok(args[0].clone())
+            }),
+        );
+        let input = LogicalPlanBuilder::from(key_scan((0..12).collect()).unwrap())
+            .project(vec![count_rows.call(vec![col("k")]).alias("k")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let inner = range_repartition_node(input, vec![col("k").sort(true, true)], 3, 100);
+        let outer = range_repartition_node(inner, vec![col("k").sort(false, false)], 2, 100);
+        let state = range_repartition_state();
+        let plan = state.create_physical_plan(&outer).await.unwrap();
+
+        assert_eq!(
+            partition_keys(plan, &state).await.unwrap(),
+            vec![(6..12).collect::<Vec<_>>(), (0..6).collect()]
+        );
+        // The inner sample, the inner repartitioning, and the outer sample each compute
+        // the input once. The outer sample reuses the split points of the inner sample.
+        assert_eq!(rows.load(Ordering::Relaxed), 36);
+    }
+
+    /// Runs the plan and returns the sorted keys of each output partition.
+    async fn partition_keys(
+        plan: Arc<dyn ExecutionPlan>,
+        state: &SessionState,
+    ) -> datafusion_common::Result<Vec<Vec<i64>>> {
+        let partitions = collect_partitioned(plan, state.task_ctx()).await?;
+        Ok(partitions
+            .iter()
+            .map(|batches| {
+                let mut keys = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_primitive::<Int64Type>()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect::<Vec<_>>();
+                keys.sort_unstable();
+                keys
+            })
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_treats_keys_equal_after_simplification_as_one_key() {
+        // The resolver removes repeated keys before optimization, so the planner gets
+        // two equal keys when a rule makes them equal, as simplifying `k + 0` to `k` does.
+        // The first sort order counts, so the descending order of the repeat is ignored.
+        let sorts = vec![col("k").sort(true, true), col("k").sort(false, false)];
+        let (plan, state) =
+            range_repartition_plan_with_sorts((0..12).rev().collect(), sorts, 3, 100)
+                .await
+                .unwrap();
+        let explain = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(explain.contains("ordering=[k@0 ASC]"), "{explain}");
+        assert_eq!(
+            partition_keys(plan, &state).await.unwrap(),
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10, 11]]
+        );
+    }
+
+    /// Runs the plan and returns the sorted keys of each output partition.
+    async fn range_repartition_output(
+        keys: Vec<i64>,
+        num_partitions: usize,
+    ) -> datafusion_common::Result<Vec<Vec<i64>>> {
+        let (plan, state) = range_repartition_plan(keys, num_partitions, 100).await?;
+        partition_keys(plan, &state).await
+    }
+
+    #[tokio::test]
+    async fn range_repartition_samples_when_the_plan_runs() {
+        let (plan, _) = range_repartition_plan((0..12).collect(), 3, 100)
+            .await
+            .unwrap();
+        let explain = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            explain.contains(
+                "RangeRepartitionExec: ordering=[k@0 ASC], partitions=3, split_points=sampled at execution"
+            ),
+            "{explain}"
+        );
+    }
+
+    #[tokio::test]
+    async fn range_repartition_splits_rows_by_the_sample() {
+        // Spark bounds for 0..12 in 3 partitions are 3 and 7: rows up to 3 go to the
+        // first partition and rows up to 7 to the second.
+        let partitions = range_repartition_output((0..12).rev().collect(), 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            partitions,
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10, 11]]
+        );
+    }
+
+    #[tokio::test]
+    async fn range_repartition_with_fewer_keys_than_partitions_leaves_partitions_empty() {
+        let partitions = range_repartition_output(vec![1, 1, 2, 2, 3, 3], 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            partitions,
+            vec![vec![1, 1], vec![2, 2], vec![3, 3], vec![], vec![]]
+        );
+    }
+
+    #[tokio::test]
+    async fn range_repartition_of_empty_input_returns_empty_partitions() {
+        let partitions = range_repartition_output(vec![], 4).await.unwrap();
+        assert_eq!(partitions, vec![Vec::<i64>::new(); 4]);
+    }
+
+    #[tokio::test]
+    async fn range_repartition_into_one_partition_does_not_sample() {
+        // The sample size is checked only when Sail samples, as in Spark.
+        let (plan, _) = range_repartition_plan((0..12).collect(), 1, 0)
+            .await
+            .unwrap();
+        let mut sampled = false;
+        plan.apply(|plan| {
+            sampled |= plan.is::<RangeRepartitionExec>();
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert!(!sampled);
+        assert_eq!(plan.output_partitioning().partition_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn range_repartition_rejects_a_non_positive_sample_size() {
+        let error = range_repartition_plan((0..12).collect(), 3, 0)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(
+            "requirement failed: Sample points per partition must be greater than 0 but found 0"
+        ));
+    }
+
     #[test]
     fn test_plan_explicit_partitioning_returns_hash_for_expressions() {
         let schema = schema();
         let input = EmptyExec::new(Arc::clone(&schema));
-        let expressions = [col("id")];
+        let expressions = vec![col("id")];
 
         let partitioning = plan_partitioning(
             &input,
             &schema,
             Some(3),
-            ExplicitRepartitionKind::Hash,
-            &expressions,
+            ExplicitRepartitionKind::Hash(expressions),
         )
         .unwrap();
 
@@ -1912,29 +2608,24 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_explicit_partitioning_uses_input_partition_count_for_hash_without_explicit_count()
-    {
+    fn test_plan_explicit_partitioning_requires_a_count_for_hash() {
+        // The resolver uses `spark.sql.shuffle.partitions` when the count is omitted.
         let schema = schema();
         let input = RepartitionExec::try_new(
             Arc::new(EmptyExec::new(Arc::clone(&schema))),
             Partitioning::RoundRobinBatch(4),
         )
         .unwrap();
-        let expressions = [col("id")];
+        let expressions = vec![col("id")];
 
-        let partitioning = plan_partitioning(
+        let result = plan_partitioning(
             &input,
             &schema,
             None,
-            ExplicitRepartitionKind::Hash,
-            &expressions,
-        )
-        .unwrap();
+            ExplicitRepartitionKind::Hash(expressions),
+        );
 
-        match partitioning {
-            Partitioning::Hash(expressions, 4) => assert_eq!(expressions.len(), 1),
-            other => panic!("expected hash partitioning with inherited count, got {other:?}"),
-        }
+        assert!(result.is_err(), "expected an error, got {result:?}");
     }
 
     #[test]
@@ -1946,14 +2637,8 @@ mod tests {
         )
         .unwrap();
 
-        let partitioning = plan_partitioning(
-            &input,
-            &schema,
-            Some(4),
-            ExplicitRepartitionKind::Coalesce,
-            &[],
-        )
-        .unwrap();
+        let partitioning =
+            plan_partitioning(&input, &schema, Some(4), ExplicitRepartitionKind::Coalesce).unwrap();
 
         assert!(matches!(partitioning, Partitioning::UnknownPartitioning(2)));
     }

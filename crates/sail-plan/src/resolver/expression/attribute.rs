@@ -291,10 +291,11 @@ impl PlanResolver<'_> {
 
     fn is_literal_function_name(name: &spec::ObjectName) -> bool {
         // The names in Spark's `LiteralFunctionResolution`.
-        const LITERAL_FUNCTION_NAMES: [&str; 7] = [
+        const LITERAL_FUNCTION_NAMES: [&str; 8] = [
             "current_date",
             "current_timestamp",
             "current_time",
+            "localtime",
             "current_user",
             "user",
             "session_user",

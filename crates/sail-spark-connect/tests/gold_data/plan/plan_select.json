@@ -1858,7 +1858,7 @@
     {
       "input": "SELECT * FROM events\nPIVOT (sum(amount) FOR category IN ('a', 'b'))\nBIN BY (\n  RANGE ts_start TO ts_end\n  BIN WIDTH INTERVAL '5' MINUTE\n  DISTRIBUTE UNIFORM (a, b)\n)",
       "output": {
-        "failure": "invalid argument: found category at 44:52 expected '('"
+        "failure": "invalid argument: found BY at 72:74 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {

@@ -14,6 +14,6 @@ pub use registry::DynamicObjectStoreRegistry;
 pub use vended::{
     PrefixRoutingObjectStore, SessionStorageCredentialFetch, StorageCredentialFetch,
     StorageCredentialsError, StorageCredentialsRequest, StorageRoute, StorageRoutes,
-    VendedCredential, VendedCredentialProvider, VendedObjectStores, VendedStoreFactory,
-    VendedStoreRequest,
+    VendedCredential, VendedCredentialProvider, VendedMultipartStoreFactory, VendedObjectStores,
+    VendedStoreFactory, VendedStoreRequest,
 };

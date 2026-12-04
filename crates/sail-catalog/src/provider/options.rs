@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_expr::LogicalPlan;
 pub use sail_common::spec::{ColumnChange, CreateTableMode};
 use sail_common_datafusion::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
 pub use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
-    TemporaryViewSource,
+    TableStorageCredentials, TemporaryViewSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,8 +55,11 @@ pub struct CreateTableOptions {
 /// The state of a table that the catalog stages before the table is created.
 /// The catalog plans it, and the storage metadata created for the table is added to it
 /// before the table is created in the catalog.
-#[derive(Debug, Clone, Default, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct StagedTableCreate {
+    /// The ID of the staging table allocated by the catalog, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_table_id: Option<String>,
     /// The table properties for the storage metadata and the table in the catalog,
     /// which include the properties that the catalog requires for the staged table.
     #[serde(default)]
@@ -62,10 +68,79 @@ pub struct StagedTableCreate {
     pub required_protocol: Option<DeltaProtocolInfo>,
     /// The first version of the Delta log created for the table.
     pub created_metadata: Option<DeltaCreatedVersion>,
+    /// Initial temporary storage credentials returned by the catalog when staging the
+    /// table. Never serialized into plans and always redacted in `Debug`.
+    #[serde(skip)]
+    pub initial_credentials: Option<TableStorageCredentials>,
+}
+
+impl fmt::Debug for StagedTableCreate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagedTableCreate")
+            .field("staging_table_id", &self.staging_table_id)
+            .field("properties", &self.properties)
+            .field("required_protocol", &self.required_protocol)
+            .field("created_metadata", &self.created_metadata)
+            .field(
+                "initial_credentials",
+                &self.initial_credentials.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for StagedTableCreate {
+    fn eq(&self, other: &Self) -> bool {
+        self.staging_table_id == other.staging_table_id
+            && self.properties == other.properties
+            && self.required_protocol == other.required_protocol
+            && self.created_metadata == other.created_metadata
+    }
+}
+
+impl Eq for StagedTableCreate {}
+
+impl Hash for StagedTableCreate {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.staging_table_id.hash(state);
+        self.properties.hash(state);
+        self.required_protocol.hash(state);
+        self.created_metadata.hash(state);
+    }
+}
+
+impl PartialOrd for StagedTableCreate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (
+            &self.staging_table_id,
+            &self.properties,
+            &self.required_protocol,
+            &self.created_metadata,
+        )
+            .partial_cmp(&(
+                &other.staging_table_id,
+                &other.properties,
+                &other.required_protocol,
+                &other.created_metadata,
+            ))
+    }
 }
 
 pub enum StageTableOptions {
     Definition(CreateTableOptions),
+    /// Replacing an existing table that the statement already resolved, avoiding a duplicate
+    /// catalog lookup and preserving the statement's resolved lakehouse context.
+    ResolvedReplace {
+        definition: CreateTableOptions,
+        existing: Box<sail_common_datafusion::catalog::TableStatus>,
+        resolved: Box<crate::lakehouse::LakehouseResolvedTable>,
+        replace_metadata: bool,
+    },
+    IcebergMigration {
+        definition: CreateTableOptions,
+        source: Box<sail_common_datafusion::catalog::TableKind>,
+        backup: sail_common_datafusion::catalog::MigrationBackup,
+    },
     ShallowClone {
         default_location: String,
         location: Option<String>,
@@ -121,6 +196,30 @@ pub struct CreateTableColumnOptions {
     pub default: Option<String>,
     pub generated_always_as: Option<String>,
     pub identity: Option<CatalogTableColumnIdentity>,
+}
+
+impl From<&Field> for CreateTableColumnOptions {
+    fn from(field: &Field) -> Self {
+        let features = sail_common_datafusion::column_features::ColumnFeatures::from_field(field);
+        Self {
+            metadata: field
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            name: field.name().clone(),
+            data_type: field.data_type().clone(),
+            nullable: field.is_nullable(),
+            comment: field
+                .metadata()
+                .get("comment")
+                .or_else(|| field.metadata().get("doc"))
+                .cloned(),
+            default: features.current_default(),
+            generated_always_as: features.generation_expression(),
+            identity: features.identity(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -345,10 +444,34 @@ impl From<&AlterTableOptions>
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum PartitionFileFormat {
+    Inherit,
+    Explicit(String),
+    /// Hive text input/output classes without a SerDe to distinguish CSV, JSON, or text.
+    HiveText,
+}
+
+impl PartitionFileFormat {
+    pub fn resolve(&self, table_format: &str) -> String {
+        let format = match self {
+            Self::Explicit(format) => format.as_str(),
+            Self::HiveText if !matches!(table_format, "csv" | "json") => "text",
+            Self::HiveText | Self::Inherit => table_format,
+        };
+        match format {
+            "textfile" => "text".to_string(),
+            format => format.to_string(),
+        }
+    }
+}
+
 /// A registered file-table partition. Values follow the table's partition-column order.
 #[derive(Debug, Clone)]
 pub struct CatalogFilePartition {
     pub values: Vec<String>,
     pub location: Option<String>,
-    pub format: String,
+    pub format: PartitionFileFormat,
+    /// Reader options declared in the partition storage descriptor.
+    pub read_options: Vec<(String, String)>,
 }

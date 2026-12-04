@@ -288,6 +288,13 @@ impl DeltaCommitExec {
                 DataFusionError::Internal("staged Delta table is missing its location".to_string())
             })?;
         let created = crate::lake_source::unity_create_commit(log_store.as_ref()).await?;
+        let staging_table_id = staged_table.table_identity.table_id.clone().or_else(|| {
+            created
+                .metadata
+                .configuration
+                .get(sail_common_datafusion::catalog::delta::DELTA_UNITY_TABLE_ID_KEY)
+                .cloned()
+        });
         let options = CreateTableOptions {
             columns: vec![],
             comment: created.metadata.description.clone(),
@@ -305,16 +312,22 @@ impl DeltaCommitExec {
             is_external: false,
             is_write_precondition: false,
             staged: Some(Box::new(StagedTableCreate {
+                staging_table_id,
                 properties: vec![],
                 required_protocol: None,
                 created_metadata: Some(created),
+                initial_credentials: None,
             })),
         };
-        context
+        let result = context
             .extension::<CatalogManager>()?
             .create_table(staged_table.catalog_table(), options)
             .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(|e| DataFusionError::External(Box::new(e)));
+        // Staging routes are scoped to the staging table ID and must be removed once
+        // registration finishes (whether it succeeded or failed).
+        remove_table_storage_credentials(context.as_ref(), staged_table.catalog_table());
+        result?;
         Ok(())
     }
 

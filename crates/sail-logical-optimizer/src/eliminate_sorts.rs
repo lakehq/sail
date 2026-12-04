@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::functions_aggregate::{average, bit_and_or_xor, bool_and_or, count, sum};
+use datafusion::functions_aggregate::{average, count, sum};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -11,9 +11,12 @@ use datafusion_expr::expr::{Cast, TryCast};
 use datafusion_expr::logical_plan::{Aggregate, Join, Partitioning};
 use datafusion_expr::{
     AggregateUDF, BinaryExpr, Expr, ExprSchemable, JoinType, LogicalPlan, Operator,
+    UserDefinedLogicalNodeCore,
 };
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
+use sail_function::aggregate::bit_and_or_xor::BitwiseOperation;
+use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
 use sail_function::aggregate::try_avg::TryAvg;
 use sail_logical_plan::repartition::ExplicitRepartitionNode;
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
@@ -306,12 +309,7 @@ fn remove_sorts(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                 Ok(Transformed::yes(remove_sorts(input)?.data))
             } else if node
                 .downcast_ref::<ExplicitRepartitionNode>()
-                .is_some_and(|repartition| {
-                    !repartition
-                        .partitioning_expressions()
-                        .iter()
-                        .any(Expr::is_volatile)
-                })
+                .is_some_and(|repartition| !repartition.expressions().iter().any(Expr::is_volatile))
             {
                 plan.map_children(remove_sorts)
             } else {
@@ -457,11 +455,9 @@ pub fn is_order_irrelevant_aggregate(
     if udf.inner().is::<Min>()
         || udf.inner().is::<Max>()
         || udf == count::count_udaf().as_ref()
-        || udf == bit_and_or_xor::bit_and_udaf().as_ref()
-        || udf == bit_and_or_xor::bit_or_udaf().as_ref()
-        || udf == bit_and_or_xor::bit_xor_udaf().as_ref()
-        || udf == bool_and_or::bool_and_udaf().as_ref()
-        || udf == bool_and_or::bool_or_udaf().as_ref()
+        || udf.inner().is::<BitwiseOperation>()
+        || udf.inner().is::<BoolAnd>()
+        || udf.inner().is::<BoolOr>()
     {
         return Ok(true);
     }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -190,11 +192,21 @@ pub trait MergeCapableSource: Send + Sync {
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
     ReplaceTable(Box<crate::catalog::TableReplacement>),
+    /// Creates a catalog-staged table with the first commit of the write and registers
+    /// it in the catalog after the commit succeeds.
+    CreateStagedTable {
+        info: Box<crate::lakesource::LakeSourceCreateTableInfo>,
+        /// When true (e.g. `SaveMode::Ignore`), concurrent table creation before
+        /// registration is ignored rather than failing with `AlreadyExists`.
+        ignore_if_exists: bool,
+    },
     ErrorIfExists,
     IgnoreIfExists,
     Append,
     Overwrite,
-    OverwriteIf { condition: Box<ExprWithSource> },
+    OverwriteIf {
+        condition: Box<ExprWithSource>,
+    },
     OverwritePartitions,
 }
 
@@ -219,6 +231,13 @@ pub struct BucketBy {
     pub num_buckets: usize,
 }
 
+/// A literal catalog location and its values in declared partition column order.
+#[derive(Debug, Clone)]
+pub struct RegisteredPartition {
+    pub location: Option<String>,
+    pub values: Vec<datafusion_common::ScalarValue>,
+}
+
 /// Information required to create a data source.
 #[derive(Debug, Clone)]
 pub struct SourceInfo {
@@ -240,6 +259,56 @@ pub struct SourceInfo {
     /// reconcile a requested schema against files on read (e.g. Parquet); it is
     /// inert for formats that resolve their schema from metadata.
     pub read_case_sensitive: bool,
+    /// The table snapshots that the reads of the statement share, for a read of the data
+    /// of a table.
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+}
+
+/// Per-statement table snapshot pins, keyed by format-specific key and snapshot types,
+/// so that all reads (and self-reading writes) of a table in one statement share one snapshot.
+#[derive(Debug, Default)]
+pub struct LakeSnapshotPins {
+    snapshots: Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+}
+
+impl LakeSnapshotPins {
+    /// Returns the pinned snapshot for `key`, if one was recorded in this statement.
+    pub fn get<K, V>(&self, key: &K) -> Result<Option<Arc<V>>>
+    where
+        K: Eq + Hash + Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
+        let snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| plan_datafusion_err!("lake snapshot pins poisoned"))?;
+        let Some(map) = snapshots.get(&TypeId::of::<(K, V)>()) else {
+            return Ok(None);
+        };
+        let Some(map) = map.downcast_ref::<HashMap<K, Arc<V>>>() else {
+            return Ok(None);
+        };
+        Ok(map.get(key).cloned())
+    }
+
+    /// Records the pinned snapshot for `key` in this statement.
+    pub fn insert<K, V>(&self, key: K, snapshot: Arc<V>) -> Result<()>
+    where
+        K: Eq + Hash + Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
+        let mut snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| plan_datafusion_err!("lake snapshot pins poisoned"))?;
+        let map = snapshots
+            .entry(TypeId::of::<(K, V)>())
+            .or_insert_with(|| Box::new(HashMap::<K, Arc<V>>::new()));
+        if let Some(map) = map.downcast_mut::<HashMap<K, Arc<V>>>() {
+            map.insert(key, snapshot);
+        }
+        Ok(())
+    }
 }
 
 impl SourceInfo {
@@ -268,17 +337,9 @@ pub struct SinkInfo {
     pub options: Vec<OptionLayer>,
     /// Unified lakehouse catalog context for catalog-coordinated writes.
     pub lakehouse_table: Option<LakehouseExecutionContext>,
-    /// The schema of the table that a precondition of the write creates, from
-    /// `LakeSource::create_table_schema_for_write`. The data is written with it.
-    pub create_table_schema: Option<SchemaRef>,
-    /// Whether the write replaces the definition of an existing table together with its
-    /// data, as `REPLACE TABLE ... AS SELECT` and the DataFrameWriterV2 `replace` and
-    /// `createOrReplace` do. An overwrite with `saveAsTable` replaces only the data.
-    pub replace_table_metadata: bool,
-    /// The definition of a table that the catalog staged for the write. The first commit
-    /// of the write creates the table at the staged location with this definition, and
-    /// the table is registered in the catalog after the commit.
-    pub create_table: Option<Box<crate::lakesource::LakeSourceCreateTableInfo>>,
+    /// The table snapshots that the reads of the statement read, so that a write that reads
+    /// its own table writes on the snapshot that it read.
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
 }
 
 impl SinkInfo {
@@ -502,6 +563,24 @@ pub trait DataSource: Send + Sync {
         info: SourceInfo,
     ) -> Result<Arc<dyn TableSource>>;
 
+    /// Whether catalog partition metadata controls ordinary reads of this data source.
+    fn supports_registered_partitions(&self) -> bool {
+        false
+    }
+
+    /// Creates a file source for registered partitions in one object store.
+    async fn create_partitioned_source(
+        &self,
+        _ctx: &dyn Session,
+        _info: SourceInfo,
+        _partitions: Vec<RegisteredPartition>,
+    ) -> Result<Arc<dyn TableSource>> {
+        Err(not_impl_datafusion_err!(
+            "registered partition reads for {}",
+            self.name()
+        ))
+    }
+
     /// Infers the logical schema for planning without requiring callers to construct a read source.
     async fn infer_schema(&self, ctx: &dyn Session, info: SourceInfo) -> Result<SchemaRef> {
         Ok(self.create_source(ctx, info).await?.schema())
@@ -535,6 +614,11 @@ impl DataSourceRegistry {
     }
 
     pub fn get_data_source(&self, name: &str) -> Result<Arc<dyn DataSource>> {
+        self.get_data_source_if_registered(name)?
+            .ok_or_else(|| missing_data_source_error(name))
+    }
+
+    pub fn get_data_source_if_registered(&self, name: &str) -> Result<Option<Arc<dyn DataSource>>> {
         let sources = self
             .sources
             .read()
@@ -549,10 +633,7 @@ impl DataSourceRegistry {
             | "org.apache.spark.sql.execution.datasources.json.jsonfileformat" => "json",
             _ => &normalized,
         };
-        sources
-            .get(canonical)
-            .cloned()
-            .ok_or_else(|| missing_data_source_error(name))
+        Ok(sources.get(canonical).cloned())
     }
 
     pub fn get_lake_source(&self, name: &str) -> Result<Arc<dyn LakeSource>> {
@@ -603,16 +684,17 @@ impl DataSourceRegistry {
 }
 
 fn missing_data_source_error(name: &str) -> datafusion::common::DataFusionError {
-    if name.eq_ignore_ascii_case("jdbc") {
-        plan_datafusion_err!(
-            "No data source found for: {name}. \
-             The JDBC data source is provided by pysail and must be registered before use: \
-             `from pysail.spark.datasource.jdbc import JdbcDataSource`; \
-             `spark.dataSource.register(JdbcDataSource)`"
-        )
-    } else {
-        plan_datafusion_err!("No data source found for: {name}")
-    }
+    let (module, class_name, label) = match name.to_ascii_lowercase().as_str() {
+        "jdbc" => ("jdbc", "JdbcDataSource", "JDBC"),
+        "kafka" => ("kafka", "KafkaDataSource", "Kafka"),
+        _ => return plan_datafusion_err!("No data source found for: {name}"),
+    };
+    plan_datafusion_err!(
+        "No data source found for: {name}. \
+         The {label} data source is provided by pysail and must be registered before use: \
+         `from pysail.spark.datasource.{module} import {class_name}`; \
+         `spark.dataSource.register({class_name})`"
+    )
 }
 
 fn missing_lake_source_error(name: &str) -> datafusion::common::DataFusionError {
@@ -768,6 +850,38 @@ mod tests {
     impl LakeSource for TestLakeSource {}
 
     #[test]
+    fn lake_snapshot_pins_separate_keys_and_value_types() -> Result<()> {
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct TestKey(&'static str, bool);
+
+        let pins = LakeSnapshotPins::default();
+        let location = "memory:///d/";
+        pins.insert(TestKey(location, false), Arc::new(1_i64))?;
+        pins.insert(TestKey(location, true), Arc::new(2_i64))?;
+        pins.insert(TestKey(location, false), Arc::new("other".to_string()))?;
+        assert_eq!(
+            pins.get::<_, i64>(&TestKey(location, false))?.as_deref(),
+            Some(&1)
+        );
+        assert_eq!(
+            pins.get::<_, i64>(&TestKey(location, true))?.as_deref(),
+            Some(&2)
+        );
+        assert_eq!(
+            pins.get::<_, String>(&TestKey(location, false))?
+                .as_deref()
+                .map(String::as_str),
+            Some("other")
+        );
+        assert!(pins.get::<_, String>(&TestKey(location, true))?.is_none());
+        assert!(
+            pins.get::<_, i64>(&TestKey("memory:///e/", false))?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn lake_source_registration_replaces_an_ordinary_source() -> Result<()> {
         let registry = DataSourceRegistry::new();
 
@@ -808,17 +922,24 @@ mod tests {
     }
 
     #[test]
-    fn missing_jdbc_data_source_error_includes_registration_hint() -> std::result::Result<(), String>
-    {
+    fn missing_python_data_source_error_includes_registration_hint()
+    -> std::result::Result<(), String> {
         let registry = DataSourceRegistry::new();
-        let error = match registry.get_data_source("jdbc") {
-            Ok(_) => return Err("expected missing jdbc data source error".to_string()),
-            Err(error) => error.to_string(),
-        };
-
-        assert!(error.contains("No data source found for: jdbc"));
-        assert!(error.contains("from pysail.spark.datasource.jdbc import JdbcDataSource"));
-        assert!(error.contains("spark.dataSource.register(JdbcDataSource)"));
+        for (name, module, class_name) in [
+            ("jdbc", "jdbc", "JdbcDataSource"),
+            ("kafka", "kafka", "KafkaDataSource"),
+            ("KAFKA", "kafka", "KafkaDataSource"),
+        ] {
+            let error = match registry.get_data_source(name) {
+                Ok(_) => return Err(format!("expected missing {name} data source error")),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains(&format!("No data source found for: {name}")));
+            assert!(error.contains(&format!(
+                "from pysail.spark.datasource.{module} import {class_name}"
+            )));
+            assert!(error.contains(&format!("spark.dataSource.register({class_name})")));
+        }
         Ok(())
     }
 

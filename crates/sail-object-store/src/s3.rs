@@ -106,7 +106,9 @@ impl S3CredentialProvider {
     }
 
     fn with_endpoint_without_credentials(mut self, endpoint: Option<&S3Endpoint>) -> Self {
-        self.endpoint_without_credentials = endpoint.map(|endpoint| endpoint.url.clone());
+        self.endpoint_without_credentials = endpoint
+            .filter(|endpoint| !endpoint.url.is_empty())
+            .map(|endpoint| endpoint.url.clone());
         self
     }
 }
@@ -214,7 +216,9 @@ pub(crate) async fn get_s3_object_store_with_credentials(
     }
 
     let mut builder = parse_s3_url(builder, url)?;
-    if let Some(endpoint) = endpoint {
+    if let Some(endpoint) = endpoint
+        && !endpoint.url.is_empty()
+    {
         return with_s3_endpoint(builder, endpoint).build();
     }
     let bucket = builder
@@ -225,6 +229,15 @@ pub(crate) async fn get_s3_object_store_with_credentials(
                 "S3 bucket name must be specified in url: {url}"
             )),
         })?;
+    // Honor a region hint from vended credentials even when no custom endpoint URL is set.
+    if let Some(region) = endpoint
+        .and_then(|e| e.region.as_deref())
+        .filter(|r| !r.is_empty())
+    {
+        debug!("S3 object store bucket: {bucket} using explicit credential region: {region}");
+        builder = builder.with_region(region);
+        return builder.build();
+    }
     let region = builder.get_config_value(&AmazonS3ConfigKey::Region);
     debug!("S3 object store bucket: {bucket} region from builder: {region:?}");
 
@@ -252,7 +265,11 @@ pub(crate) async fn get_s3_object_store_with_credentials(
 /// The region of the bucket is not discovered, since the bucket is not in AWS S3.
 fn with_s3_endpoint(builder: AmazonS3Builder, endpoint: &S3Endpoint) -> AmazonS3Builder {
     // The region of the environment is not for this storage.
-    let region = endpoint.region.as_deref().unwrap_or("us-east-1");
+    let region = endpoint
+        .region
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .unwrap_or("us-east-1");
     builder
         .with_endpoint(endpoint.url.as_str())
         .with_allow_http(endpoint.url.starts_with("http://"))
@@ -302,7 +319,7 @@ pub fn parse_s3_url(
     );
 
     match scheme {
-        "s3" | "s3a" | "oss" => {
+        "s3" | "s3a" | "s3n" | "oss" => {
             builder = builder.with_bucket_name(host);
             if let Some(bucket_prefix) = host.strip_suffix("--x-s3")
                 && let Some(_bucket_az) = bucket_prefix.rsplit_once("--")
@@ -414,6 +431,7 @@ mod tests {
         for (raw_url, discover) in [
             ("s3://bucket/path", true),
             ("s3a://bucket/path", true),
+            ("s3n://bucket/path", true),
             ("https://bucket.s3.amazonaws.com/path", true),
             ("https://s3.amazonaws.com/bucket/path", true),
             ("https://bucket.s3.ap-south-1.amazonaws.com/path", false),
@@ -634,5 +652,26 @@ mod tests {
             builder.get_config_value(&AmazonS3ConfigKey::Endpoint),
             Some("https://s3.oss-cn-hangzhou.aliyuncs.com:9443".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn s3_region_without_custom_endpoint_is_honored_without_discovery() {
+        use object_store::StaticCredentialProvider;
+
+        let url = Url::parse("s3://nonexistent-bucket-for-region-hint/table").unwrap();
+        let endpoint = S3Endpoint {
+            url: String::new(),
+            region: Some("eu-west-1".to_string()),
+        };
+        let credentials = Arc::new(StaticCredentialProvider::new(AwsCredential {
+            key_id: "vended-key".to_string(),
+            secret_key: "secret".to_string(),
+            token: None,
+        }));
+        // Succeeds without attempting network bucket region discovery for the nonexistent bucket.
+        let store =
+            get_s3_object_store_with_credentials(&url, Some(credentials), None, Some(&endpoint))
+                .await;
+        assert!(store.is_ok(), "{store:?}");
     }
 }

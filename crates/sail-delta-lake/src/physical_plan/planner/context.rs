@@ -10,7 +10,6 @@ use object_store::ObjectStore;
 use sail_common_datafusion::catalog::{CatalogTableColumnIdentity, LakehouseExecutionContext};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
-use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::Url;
 
 use super::log_segment::LogSegmentFiles;
@@ -20,7 +19,6 @@ use crate::physical_plan::{
     DeltaCommitContext, DeltaTableReplacement, DeltaWriteContext, DeltaWriterExecOptions,
     prepare_delta_write_context,
 };
-use crate::session_extension::DeltaTableCache;
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{Metadata, Protocol};
 use crate::table::{
@@ -57,9 +55,6 @@ pub struct DeltaPlannerConfig {
     pub identity_columns_to_track: Vec<String>,
     pub table_snapshot: Option<Arc<DeltaSnapshot>>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
-    /// The schema of a table that is created before the data is written, with the
-    /// column mapping that the data is written with.
-    pub create_table_schema: Option<SchemaRef>,
     /// The table definition that an overwrite gives the existing table that it replaces.
     pub replacement: Option<DeltaTableReplacement>,
     /// The protocol and the metadata of a table that the first commit of the write creates.
@@ -91,7 +86,6 @@ impl DeltaPlannerConfig {
             identity_columns_to_track: Vec::new(),
             table_snapshot: None,
             lakehouse_table: None,
-            create_table_schema: None,
             replacement: None,
             create_actions: None,
         }
@@ -125,11 +119,6 @@ impl DeltaPlannerConfig {
 
     pub fn with_metadata_schema(mut self, metadata_schema: Option<SchemaRef>) -> Self {
         self.metadata_schema = metadata_schema;
-        self
-    }
-
-    pub fn with_create_table_schema(mut self, create_table_schema: Option<SchemaRef>) -> Self {
-        self.create_table_schema = create_table_schema;
         self
     }
 
@@ -303,7 +292,6 @@ impl<'a> PlannerContext<'a> {
             sink_mode,
             self.table_exists(),
             input_schema,
-            self.config.create_table_schema.as_ref(),
             self.config.create_actions.as_ref(),
             operation_override,
         )?;
@@ -376,7 +364,7 @@ impl<'a> PlannerContext<'a> {
             table.state = Some(Arc::clone(snapshot));
             Ok(table)
         } else {
-            let table = open_catalog_table(
+            open_catalog_table(
                 &self.session,
                 self.config.lakehouse_table.as_ref(),
                 self.log_store()?,
@@ -384,11 +372,7 @@ impl<'a> PlannerContext<'a> {
                 None,
             )
             .await
-            .map_err(open_table_error)?;
-            if let Ok(cache) = self.session.extension::<DeltaTableCache>() {
-                cache.seed(&self.config.table_url, &table).await;
-            }
-            Ok(table)
+            .map_err(open_table_error)
         }
     }
 }

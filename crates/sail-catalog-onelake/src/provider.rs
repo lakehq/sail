@@ -10,12 +10,12 @@ use sail_catalog::lakehouse::{
     DeltaRatifiedCommitResponse, LakehouseCapability, LakehouseCommitOutcome,
     LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
     LakehouseScanPlanningRequest, LakehouseScanPlanningResponse, ResolveLakehouseTableRequest,
-    TableAccessSession,
+    TableAccessSession, TableStorageCredentialsRequest,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions, TablePublication,
 };
 use sail_catalog_iceberg::{
     IcebergRestCatalogOptions, IcebergRestCatalogProvider, REST_CATALOG_PROP_URI,
@@ -24,7 +24,9 @@ use sail_catalog_iceberg::{
 use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
 use sail_common::utils::http::SAIL_USER_AGENT;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableKind, TableStatus};
+use sail_common_datafusion::catalog::{
+    DatabaseStatus, ReplacementAuthority, TableKind, TableStatus, TableStorageCredentials,
+};
 use tokio::sync::OnceCell;
 use url::Url;
 
@@ -86,17 +88,22 @@ impl OneLakeCatalogProvider {
                     ONE_LAKE_DELTA_ENDPOINT, item_path
                 );
                 let catalog_name = onelake_catalog_name(&item_name, item_type.as_deref());
-                Arc::new(UnityCatalogProvider::new(
-                    name.clone(),
-                    UnityCatalogOptions {
-                        default_catalog: catalog_name,
-                        uri,
-                        credentials,
-                        // The default of the Unity Catalog provider names products for
-                        // Databricks, which do not concern OneLake.
-                        user_agent: Some(SAIL_USER_AGENT.to_string()),
-                    },
-                )?)
+                Arc::new(
+                    UnityCatalogProvider::new(
+                        name.clone(),
+                        UnityCatalogOptions {
+                            default_catalog: catalog_name,
+                            uri,
+                            credentials,
+                            // The default of the Unity Catalog provider names products for
+                            // Databricks, which do not concern OneLake.
+                            user_agent: Some(SAIL_USER_AGENT.to_string()),
+                        },
+                    )?
+                    // OneLake exposes the `/api/2.1/unity-catalog` table surface and does
+                    // not implement Unity Catalog's `/delta/v1` Delta REST API endpoints.
+                    .with_legacy_delta_api(),
+                )
             }
             OneLakeApiKind::Iceberg => {
                 let uri = ONE_LAKE_ICEBERG_ENDPOINT.to_string();
@@ -238,6 +245,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         &self.name
     }
 
+    fn default_namespace(&self) -> Namespace {
+        self.inner.default_namespace()
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,
@@ -276,6 +287,50 @@ impl CatalogProvider for OneLakeCatalogProvider {
     ) -> CatalogResult<TableStatus> {
         let status = self.inner.create_table(database, table, options).await?;
         Ok(self.normalize_table_status(status))
+    }
+
+    async fn register_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        self.inner
+            .register_iceberg_table(database, table, metadata_file)
+            .await
+    }
+
+    async fn stage_table_replacement(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: StageTableOptions,
+    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+        let mut replacement = self
+            .inner
+            .stage_table_replacement(database, table, options)
+            .await?;
+        if matches!(self.config.api, OneLakeApiKind::Delta)
+            && let Some(abfss) = normalize_onelake_location(&replacement.location)
+        {
+            replacement.location = abfss.clone();
+            if let ReplacementAuthority::DeltaInPlaceReplace { execution, .. } =
+                &mut replacement.authority
+            {
+                execution.table_identity.table_uri = Some(abfss);
+            }
+        }
+        Ok(replacement)
+    }
+
+    async fn publish_table_replacement(
+        &self,
+        replacement: sail_common_datafusion::catalog::TableReplacement,
+        publication: TablePublication,
+    ) -> CatalogResult<()> {
+        self.inner
+            .publish_table_replacement(replacement, publication)
+            .await
     }
 
     fn create_table_metadata_requirement(
@@ -334,6 +389,18 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner
             .begin_table_access(database, table, request)
             .await
+    }
+
+    async fn get_table_storage_credentials(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        // OneLake accesses `abfss://...@onelake.dfs.fabric.microsoft.com` using
+        // Microsoft Entra environment/session credentials rather than Unity Catalog
+        // vended storage credentials.
+        Ok(None)
     }
 
     async fn plan_lakehouse_scan(
@@ -564,6 +631,59 @@ mod tests {
         async fn drop_view(&self, _: &Namespace, _: &str, _: DropViewOptions) -> CatalogResult<()> {
             unreachable!()
         }
+
+        async fn stage_table_replacement(
+            &self,
+            database: &Namespace,
+            table: &str,
+            _options: StageTableOptions,
+        ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+            self.calls.lock().unwrap().push((
+                database.clone(),
+                table.into(),
+                database.clone(),
+                "stage".into(),
+            ));
+            self.result.lock().unwrap().take().unwrap()?;
+            Ok(sail_common_datafusion::catalog::TableReplacement {
+                migration_backup: None,
+                catalog_table: vec!["onelake".into(), database.head.to_string(), table.into()],
+                authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
+                    catalog_generation: 1,
+                    database_generation: 1,
+                    table_generation: 1,
+                },
+                require_existing: false,
+                existing: false,
+                columns: vec![],
+                location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t".into(),
+                format: "iceberg".into(),
+                partition_by: vec![],
+                sort_by: vec![],
+                properties: vec![],
+                property_updates: vec![],
+                is_external: false,
+            })
+        }
+
+        async fn publish_table_replacement(
+            &self,
+            replacement: sail_common_datafusion::catalog::TableReplacement,
+            publication: TablePublication,
+        ) -> CatalogResult<()> {
+            publication.await?;
+            let database = Namespace {
+                head: replacement.catalog_table[1].clone().into(),
+                tail: vec![],
+            };
+            self.calls.lock().unwrap().push((
+                database.clone(),
+                replacement.catalog_table[2].clone(),
+                database,
+                "publish".into(),
+            ));
+            self.result.lock().unwrap().take().unwrap()
+        }
     }
 
     async fn recorded_rename(api: OneLakeApiKind, result: CatalogResult<()>) -> CatalogResult<()> {
@@ -630,6 +750,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn table_replacement_forwards_stage_and_publish_to_inner() {
+        let inner = Arc::new(RecordingCatalog {
+            calls: Mutex::new(Vec::new()),
+            result: Mutex::new(Some(Ok(()))),
+        });
+        let provider = OneLakeCatalogProvider {
+            name: "onelake".into(),
+            config: OneLakeCatalogConfig {
+                workspace: "workspace".into(),
+                item_name: "item".into(),
+                item_type: Some("Lakehouse".into()),
+                api: OneLakeApiKind::Iceberg,
+            },
+            inner: inner.clone(),
+        };
+        let database = Namespace {
+            head: "dbo".into(),
+            tail: vec![],
+        };
+        let options = StageTableOptions::Definition(CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: None,
+            format: "iceberg".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            mode: sail_catalog::provider::CreateTableMode::CreateOrReplace,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: true,
+            staged: None,
+        });
+        let replacement = provider
+            .stage_table_replacement(&database, "orders", options)
+            .await
+            .unwrap();
+        *inner.result.lock().unwrap() = Some(Ok(()));
+        provider
+            .publish_table_replacement(replacement, Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        assert_eq!(
+            *inner.calls.lock().unwrap(),
+            vec![
+                (
+                    database.clone(),
+                    "orders".into(),
+                    database.clone(),
+                    "stage".into()
+                ),
+                (
+                    database.clone(),
+                    "orders".into(),
+                    database,
+                    "publish".into()
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn normalize_onelake_location_handles_each_form() {
         // Iceberg: workspace-relative namespace location -> abfss (the reported bug).
@@ -659,5 +842,44 @@ mod tests {
         // Degenerate inputs -> no conversion.
         assert_eq!(normalize_onelake_location("single-segment"), None);
         assert_eq!(normalize_onelake_location("ws/"), None);
+    }
+
+    #[tokio::test]
+    async fn get_table_storage_credentials_returns_none() {
+        for api in [OneLakeApiKind::Delta, OneLakeApiKind::Iceberg] {
+            let inner = Arc::new(RecordingCatalog {
+                calls: Mutex::new(Vec::new()),
+                result: Mutex::new(None),
+            });
+            let provider = OneLakeCatalogProvider {
+                name: "onelake".into(),
+                config: OneLakeCatalogConfig {
+                    workspace: "workspace".into(),
+                    item_name: "item".into(),
+                    item_type: Some("Lakehouse".into()),
+                    api,
+                },
+                inner,
+            };
+            let database = Namespace {
+                head: "dbo".into(),
+                tail: vec![],
+            };
+            let creds = provider
+                .get_table_storage_credentials(
+                    &database,
+                    "orders",
+                    TableStorageCredentialsRequest {
+                        location:
+                            "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/orders"
+                                .into(),
+                        access: sail_common_datafusion::catalog::StorageAccess::Read,
+                        staging_table_id: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(creds, None);
+        }
     }
 }

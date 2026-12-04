@@ -1,0 +1,1221 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arrow::datatypes::DataType;
+use sail_catalog::error::CatalogError;
+use sail_catalog::lakehouse::{LakehouseCreateMaterialization, LakehouseCreatePlan};
+use sail_catalog::provider::{
+    CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+    LakeSourceCreateMetadataMode, Namespace, StageTableOptions, StagedTableCreate,
+};
+use sail_common_datafusion::catalog::delta::{DELTA_UNITY_TABLE_ID_KEY, DeltaProtocolInfo};
+use sail_common_datafusion::catalog::{
+    CatalogTableColumnIdentity, CommitAuthority, LakehouseOperation, ReplacementAuthority,
+    identity_partition_fields,
+};
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::*;
+use crate::provider::staging::{
+    delta_create_table_request, is_delta_replace_carry_forward_property,
+};
+
+#[tokio::test]
+async fn test_managed_delta_create_uses_delta_api() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    mount_delta_staging_table(&server, delta_staging_table_json()).await;
+    mount_legacy_delta_table(&server).await;
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLES_PATH))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(delta_load_table_json(
+                DELTA_TABLE_ID,
+                None,
+                Some(0),
+            )),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let options = managed_delta_create_options(
+        vec![
+            ("owner", "sail"),
+            ("delta.enabledeletionvectors", "true"),
+            ("io.unitycatalog.tableId", "user-table-id"),
+        ],
+        false,
+    );
+    let plan = provider
+        .plan_lakehouse_create(&database, "events", lakehouse_create_request(options))
+        .await
+        .unwrap();
+    assert_eq!(plan.table.status.location.as_deref(), Some(DELTA_TABLE_URI));
+    assert_eq!(
+        plan.table.execution.table_identity.table_uri.as_deref(),
+        Some(DELTA_TABLE_URI)
+    );
+    assert!(matches!(
+        plan.materialization,
+        LakehouseCreateMaterialization::BeforeCatalogLakeSource {
+            mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
+            context: Some(_),
+        }
+    ));
+    let strings = |values: &[&str]| values.iter().map(|value| value.to_string()).collect();
+    let required_protocol = DeltaProtocolInfo {
+        min_reader_version: 3,
+        min_writer_version: 7,
+        reader_features: Some(strings(&[
+            "catalogManaged",
+            "deletionVectors",
+            "v2Checkpoint",
+        ])),
+        writer_features: Some(strings(&[
+            "catalogManaged",
+            "deletionVectors",
+            "inCommitTimestamp",
+            "v2Checkpoint",
+        ])),
+    };
+    assert_eq!(
+        plan.table.status.display_properties,
+        vec![
+            ("owner".to_string(), "sail".to_string()),
+            (
+                "delta.enabledeletionvectors".to_string(),
+                "true".to_string()
+            ),
+            ("delta.checkpointPolicy".to_string(), "v2".to_string()),
+            (
+                "io.unitycatalog.tableId".to_string(),
+                DELTA_TABLE_ID.to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        plan.staged,
+        Some(Box::new(StagedTableCreate {
+            staging_table_id: Some(DELTA_TABLE_ID.to_string()),
+            properties: plan.table.status.display_properties.clone(),
+            required_protocol: Some(required_protocol),
+            created_metadata: None,
+            initial_credentials: None,
+        }))
+    );
+
+    let status = provider
+        .create_table(&database, "events", staged_delta_create_options())
+        .await
+        .unwrap();
+    assert_eq!(status.name, "events");
+
+    // No redundant `GET /tables/main.default.events`: `TableStatus` is constructed
+    // directly from the `POST /delta/v1/.../tables` response.
+    assert_eq!(
+        received_targets(&server).await,
+        vec![
+            "GET /delta/v1/config?catalog=main&protocol-versions=1.0".to_string(),
+            format!("POST {DELTA_STAGING_PATH}"),
+            format!("POST {DELTA_TABLES_PATH}"),
+        ]
+    );
+    assert_eq!(
+        received_json_bodies(&server, DELTA_STAGING_PATH).await,
+        vec![serde_json::json!({"name": "events"})]
+    );
+    assert_eq!(
+        received_json_bodies(&server, DELTA_TABLES_PATH).await,
+        vec![serde_json::json!({
+            "name": "events",
+            "location": DELTA_TABLE_URI,
+            "table-type": "MANAGED",
+            "comment": "events table",
+            "columns": {
+                "type": "struct",
+                "fields": [
+                    {
+                        "name": "id",
+                        "type": "long",
+                        "nullable": false,
+                        "metadata": {"comment": "key"}
+                    },
+                    {
+                        "name": "tags",
+                        "type": {
+                            "type": "map",
+                            "key-type": "string",
+                            "value-type": {
+                                "type": "array",
+                                "element-type": {
+                                    "type": "struct",
+                                    "fields": [{
+                                        "name": "x",
+                                        "type": "decimal(10,2)",
+                                        "nullable": true,
+                                        "metadata": {}
+                                    }]
+                                },
+                                "contains-null": false
+                            },
+                            "value-contains-null": true
+                        },
+                        "nullable": true,
+                        "metadata": {}
+                    }
+                ]
+            },
+            "partition-columns": ["id"],
+            "protocol": {
+                "min-reader-version": 3,
+                "min-writer-version": 7,
+                "reader-features": ["catalogManaged", "deletionVectors"],
+                "writer-features": ["catalogManaged", "deletionVectors", "inCommitTimestamp"]
+            },
+            "properties": {
+                "delta.enableDeletionVectors": "true",
+                "io.unitycatalog.tableId": DELTA_TABLE_ID
+            },
+            "last-commit-timestamp-ms": 1700000000123i64
+        })]
+    );
+}
+
+#[test]
+fn test_delta_create_table_request_declares_row_tracking_domain() {
+    let mut create_commit = delta_create_commit();
+    let request =
+        delta_create_table_request("events", DELTA_TABLE_URI.to_string(), None, &create_commit)
+            .unwrap();
+    let body = serde_json::to_value(&request).unwrap();
+    assert!(body.get("domain-metadata").is_none());
+
+    create_commit.row_id_high_water_mark = Some(41);
+    let request =
+        delta_create_table_request("events", DELTA_TABLE_URI.to_string(), None, &create_commit)
+            .unwrap();
+    let body = serde_json::to_value(&request).unwrap();
+    assert_eq!(
+        body["domain-metadata"],
+        serde_json::json!({"delta.rowTracking": {"rowIdHighWaterMark": 41}})
+    );
+
+    // A clustered table has the clustering domain, also without clustering columns.
+    create_commit.clustering_columns = Some(vec![]);
+    let request =
+        delta_create_table_request("events", DELTA_TABLE_URI.to_string(), None, &create_commit)
+            .unwrap();
+    let body = serde_json::to_value(&request).unwrap();
+    assert_eq!(
+        body["domain-metadata"],
+        serde_json::json!({
+            "delta.rowTracking": {"rowIdHighWaterMark": 41},
+            "delta.clustering": {"clusteringColumns": []}
+        })
+    );
+}
+
+#[tokio::test]
+async fn test_managed_delta_create_uses_legacy_api() {
+    let server = MockServer::start().await;
+    mount_delta_config(&server, ResponseTemplate::new(404)).await;
+    Mock::given(method("POST"))
+        .and(path("/staging-tables"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "staging_location": DELTA_TABLE_URI
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tables"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "catalog_name": "main",
+            "schema_name": "default",
+            "name": "events",
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "table_id": DELTA_TABLE_ID,
+            "columns": []
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let after_catalog = LakehouseCreateMaterialization::AfterCatalogLakeSource {
+        mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
+    };
+
+    let options = managed_delta_create_options(vec![("owner", "sail")], false);
+    let plan = provider
+        .plan_lakehouse_create(
+            &database,
+            "events",
+            lakehouse_create_request(options.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.materialization, after_catalog);
+    assert_eq!(plan.table.status.location, options.location);
+    assert_eq!(plan.table.status.display_properties, options.properties);
+    provider
+        .create_table(&database, "events", options)
+        .await
+        .unwrap();
+
+    let options = managed_delta_create_options(vec![("owner", "sail")], true);
+    let plan = provider
+        .plan_lakehouse_create(
+            &database,
+            "events",
+            lakehouse_create_request(options.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.materialization, after_catalog);
+    assert_eq!(plan.table.status.location.as_deref(), Some(DELTA_TABLE_URI));
+    assert_eq!(plan.table.status.display_properties, options.properties);
+
+    assert_eq!(
+        received_targets(&server).await,
+        vec![
+            "GET /delta/v1/config?catalog=main&protocol-versions=1.0",
+            "GET /delta/v1/catalogs/main/schemas/default/tables/events",
+            "POST /staging-tables",
+            "POST /tables",
+            "POST /staging-tables",
+        ]
+    );
+    let bodies = received_json_bodies(&server, "/tables").await;
+    assert_eq!(bodies[0]["table_type"], "MANAGED");
+    assert_eq!(bodies[0]["storage_location"], DELTA_TABLE_URI);
+    assert_eq!(
+        bodies[0]["properties"],
+        serde_json::json!({"owner": "sail"})
+    );
+}
+
+fn replace_options(
+    mode: sail_catalog::provider::CreateTableMode,
+    is_write_precondition: bool,
+) -> CreateTableOptions {
+    CreateTableOptions {
+        mode,
+        ..managed_delta_create_options(vec![("owner", "sail")], is_write_precondition)
+    }
+}
+
+#[tokio::test]
+async fn test_replace_of_managed_delta_table_is_a_commit_to_the_existing_table() {
+    let server = MockServer::start().await;
+    mount_existing_table(&server, "MANAGED", "DELTA").await;
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    for mode in [CreateTableMode::CreateOrReplace, CreateTableMode::Replace] {
+        // Empty REPLACE / CREATE OR REPLACE stages an in-place Delta replacement.
+        let replacement = provider
+            .stage_table_replacement(
+                &database,
+                "events",
+                StageTableOptions::Definition(replace_options(mode, false)),
+            )
+            .await
+            .unwrap();
+        assert!(replacement.existing);
+        assert_eq!(
+            replacement.require_existing,
+            mode.replace_requires_existing()
+        );
+        assert_eq!(replacement.location, DELTA_TABLE_URI);
+        assert!(
+            matches!(
+                &replacement.authority,
+                ReplacementAuthority::DeltaInPlaceReplace {
+                    replace_metadata: true,
+                    execution,
+                } if execution.commit == CommitAuthority::DeltaRatifiedCommit
+                    && execution.operation == LakehouseOperation::Write
+                    && execution.table_identity.table_id.as_deref() == Some(DELTA_TABLE_ID)
+            ),
+            "unexpected authority: {:?}",
+            replacement.authority
+        );
+    }
+
+    // The table is neither staged, created, nor dropped. The first call probes `/delta/v1`
+    // once and caches `Preview`.
+    let targets = received_targets(&server).await;
+    let (tables, delta): (Vec<_>, Vec<_>) = targets
+        .iter()
+        .partition(|target| *target == "GET /tables/main.default.events");
+    assert_eq!(tables.len(), 2, "{targets:?}");
+    assert_eq!(delta.len(), 2, "{targets:?}");
+    assert!(
+        delta
+            .iter()
+            .all(|target| target.starts_with("GET /delta/v1/")),
+        "{targets:?}"
+    );
+
+    // `ResolvedReplace` reuses the already-resolved table with ZERO extra HTTP requests.
+    let (existing, resolved) = provider
+        .get_lakehouse_table(
+            &database,
+            "events",
+            lakehouse_table_request(LakehouseOperation::Write),
+        )
+        .await
+        .unwrap();
+    let count_before = received_targets(&server).await.len();
+    for replace_metadata in [false, true] {
+        let replacement = provider
+            .stage_table_replacement(
+                &database,
+                "events",
+                StageTableOptions::ResolvedReplace {
+                    definition: replace_options(CreateTableMode::CreateOrReplace, true),
+                    existing: Box::new(existing.clone()),
+                    resolved: Box::new(resolved.clone()),
+                    replace_metadata,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(replacement.existing);
+        assert!(
+            matches!(
+                &replacement.authority,
+                ReplacementAuthority::DeltaInPlaceReplace {
+                    replace_metadata: actual_replace_metadata,
+                    execution,
+                } if *actual_replace_metadata == replace_metadata
+                    && execution.table_identity.table_id.as_deref() == Some(DELTA_TABLE_ID)
+            ),
+            "unexpected authority: {:?}",
+            replacement.authority
+        );
+    }
+    assert_eq!(received_targets(&server).await.len(), count_before);
+}
+
+#[tokio::test]
+async fn test_replace_of_external_delta_table_is_a_commit_to_its_location() {
+    let server = MockServer::start().await;
+    // Mount an external Delta table with an existing `a: STRING` column.
+    Mock::given(method("GET"))
+        .and(path_regex("^/tables/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "catalog_name": "main",
+            "schema_name": "default",
+            "name": "events",
+            "table_type": "EXTERNAL",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "table_id": DELTA_TABLE_ID,
+            "columns": [{
+                "name": "a",
+                "type_name": "STRING",
+                "type_text": "string",
+                "position": 0,
+                "nullable": true
+            }]
+        })))
+        .mount(&server)
+        .await;
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    let external = |location: &str, is_write_precondition| CreateTableOptions {
+        location: Some(location.to_string()),
+        is_external: true,
+        ..replace_options(CreateTableMode::CreateOrReplace, is_write_precondition)
+    };
+    let replacement = provider
+        .stage_table_replacement(
+            &database,
+            "events",
+            StageTableOptions::Definition(external(&format!("{DELTA_TABLE_URI}/"), false)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &replacement.authority,
+            ReplacementAuthority::DeltaInPlaceReplace {
+                replace_metadata: true,
+                execution,
+            } if execution.commit == CommitAuthority::Filesystem
+        ),
+        "unexpected authority: {:?}",
+        replacement.authority
+    );
+
+    let result = provider
+        .stage_table_replacement(
+            &database,
+            "events",
+            StageTableOptions::Definition(external("s3://bucket/tables/other", false)),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(CatalogError::NotSupported(message)) if message.contains("different table location")),
+        "{result:?}"
+    );
+
+    // Changing columns of an external Delta table is rejected for empty REPLACE,
+    // CRTAS (`replace_metadata = true` even without `overwriteSchema`), and V1
+    // overwrite with `overwriteSchema = true`, while V1 overwrite without
+    // `overwriteSchema` (`replace_metadata = false`) is allowed.
+    let (existing, resolved) = provider
+        .get_lakehouse_table(
+            &database,
+            "events",
+            lakehouse_table_request(LakehouseOperation::Write),
+        )
+        .await
+        .unwrap();
+    let with_column =
+        |name: &str, data_type: DataType, is_write_precondition, properties: Vec<(&str, &str)>| {
+            let mut options = external(DELTA_TABLE_URI, is_write_precondition);
+            options.columns = vec![CreateTableColumnOptions {
+                metadata: Default::default(),
+                name: name.to_string(),
+                data_type,
+                nullable: true,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            }];
+            options.properties.extend(
+                properties
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string())),
+            );
+            options
+        };
+    for (stage_options, rejected) in [
+        // Empty REPLACE with changed column -> rejected.
+        (
+            StageTableOptions::Definition(with_column("id", DataType::Int64, false, vec![])),
+            true,
+        ),
+        // Empty REPLACE with identical column -> allowed.
+        (
+            StageTableOptions::Definition(with_column("a", DataType::Utf8, false, vec![])),
+            false,
+        ),
+        // CRTAS (`replace_metadata = true`, no `overwriteSchema`) with changed column -> rejected.
+        (
+            StageTableOptions::ResolvedReplace {
+                definition: with_column("id", DataType::Int64, true, vec![]),
+                existing: Box::new(existing.clone()),
+                resolved: Box::new(resolved.clone()),
+                replace_metadata: true,
+            },
+            true,
+        ),
+        // V1 saveAsTable(overwrite) with `overwriteSchema = true` and changed column -> rejected.
+        (
+            StageTableOptions::ResolvedReplace {
+                definition: with_column(
+                    "id",
+                    DataType::Int64,
+                    true,
+                    vec![("option.overwriteSchema", "true")],
+                ),
+                existing: Box::new(existing.clone()),
+                resolved: Box::new(resolved.clone()),
+                replace_metadata: false,
+            },
+            true,
+        ),
+        // V1 saveAsTable(overwrite) without `overwriteSchema` -> allowed.
+        (
+            StageTableOptions::ResolvedReplace {
+                definition: with_column("id", DataType::Int64, true, vec![]),
+                existing: Box::new(existing.clone()),
+                resolved: Box::new(resolved.clone()),
+                replace_metadata: false,
+            },
+            false,
+        ),
+    ] {
+        let result = provider
+            .stage_table_replacement(&database, "events", stage_options)
+            .await;
+        assert_eq!(
+            matches!(&result, Err(CatalogError::NotSupported(message)) if message.contains("cannot change the columns")),
+            rejected,
+            "{result:?}"
+        );
+        assert_eq!(result.is_ok(), !rejected, "{result:?}");
+    }
+    assert!(
+        received_targets(&server)
+            .await
+            .iter()
+            .all(|target| target == "GET /tables/main.default.events")
+    );
+}
+
+#[tokio::test]
+async fn test_replace_of_other_tables_and_missing_tables() {
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    let server = MockServer::start().await;
+    mount_existing_table(&server, "EXTERNAL", "PARQUET").await;
+    let provider = mock_provider(&server, "main");
+    for is_write_precondition in [false, true] {
+        let options = replace_options(CreateTableMode::CreateOrReplace, is_write_precondition);
+        let result = provider
+            .stage_table_replacement(&database, "events", StageTableOptions::Definition(options))
+            .await;
+        assert!(
+            matches!(&result, Err(CatalogError::NotSupported(message)) if message.contains("Delta tables only")),
+            "{result:?}"
+        );
+    }
+
+    // A missing table is `NotFound` for `REPLACE` and `UnsupportedCapability` (falling through
+    // to normal create) for `CREATE OR REPLACE`.
+    let server = MockServer::start().await;
+    mount_delta_config(&server, ResponseTemplate::new(404)).await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/tables/"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/staging-tables"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "staging_location": DELTA_TABLE_URI
+        })))
+        .mount(&server)
+        .await;
+    let provider = mock_provider(&server, "main");
+    let result = provider
+        .stage_table_replacement(
+            &database,
+            "events",
+            StageTableOptions::Definition(replace_options(CreateTableMode::Replace, false)),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(CatalogError::NotFound(_, _))),
+        "{result:?}"
+    );
+    let result = provider
+        .stage_table_replacement(
+            &database,
+            "events",
+            StageTableOptions::Definition(replace_options(CreateTableMode::CreateOrReplace, false)),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(CatalogError::UnsupportedCapability(_))),
+        "{result:?}"
+    );
+    let result = provider
+        .plan_lakehouse_create(
+            &database,
+            "events",
+            lakehouse_create_request(replace_options(CreateTableMode::Replace, false)),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(CatalogError::NotFound(_, _))),
+        "{result:?}"
+    );
+    let plan = provider
+        .plan_lakehouse_create(
+            &database,
+            "events",
+            lakehouse_create_request(replace_options(CreateTableMode::CreateOrReplace, true)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.materialization,
+        LakehouseCreateMaterialization::AfterCatalogLakeSource {
+            mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
+        }
+    );
+    assert_eq!(plan.table.status.location.as_deref(), Some(DELTA_TABLE_URI));
+}
+
+#[tokio::test]
+async fn test_managed_delta_create_with_required_properties() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    let mut response = delta_staging_table_json();
+    response["required-properties"]["delta.generatedProperty"] = serde_json::Value::Null;
+    mount_delta_staging_table(&server, response).await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let plan = |properties| {
+        let options = managed_delta_create_options(properties, false);
+        provider.plan_lakehouse_create(&database, "events", lakehouse_create_request(options))
+    };
+    let has_generated_property = |plan: &LakehouseCreatePlan| {
+        let properties = &plan.table.status.display_properties;
+        properties
+            .iter()
+            .find(|(key, _)| key == "delta.generatedProperty")
+            .map(|(_, value)| value.clone())
+    };
+
+    // The value of a required property without a value is generated by the writer of
+    // version 0 of the table, so the property is not required from the user and is
+    // not set here.
+    let created = plan(vec![]).await.unwrap();
+    assert_eq!(has_generated_property(&created), None);
+    assert!(created.table.status.display_properties.contains(&(
+        "delta.enableDeletionVectors".to_string(),
+        "true".to_string()
+    )));
+
+    // The value that the user sets is kept.
+    let created = plan(vec![("delta.generatedProperty", "value")])
+        .await
+        .unwrap();
+    assert_eq!(has_generated_property(&created), Some("value".to_string()));
+
+    // A required property with a value cannot have another value.
+    let error = plan(vec![("delta.enableDeletionVectors", "false")])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CatalogError::InvalidArgument(_)),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("delta.enableDeletionVectors=true")
+    );
+}
+
+/// The protocol that the staging table requires is forwarded as it is, without feature
+/// lists that the response does not have.
+#[tokio::test]
+async fn test_managed_delta_create_forwards_the_required_protocol() {
+    for (required, expected) in [
+        (
+            serde_json::json!({"min-reader-version": 1, "min-writer-version": 2}),
+            DeltaProtocolInfo {
+                min_reader_version: 1,
+                min_writer_version: 2,
+                reader_features: None,
+                writer_features: None,
+            },
+        ),
+        (
+            serde_json::json!({
+                "min-reader-version": 1,
+                "min-writer-version": 7,
+                "writer-features": ["catalogManaged"]
+            }),
+            DeltaProtocolInfo {
+                min_reader_version: 1,
+                min_writer_version: 7,
+                reader_features: None,
+                writer_features: Some(vec!["catalogManaged".to_string()]),
+            },
+        ),
+    ] {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        let mut response = delta_staging_table_json();
+        response["required-protocol"] = required;
+        mount_delta_staging_table(&server, response).await;
+        let provider = mock_provider(&server, "main");
+        let database = Namespace::try_from(vec!["default"]).unwrap();
+        let options = managed_delta_create_options(vec![], false);
+        let plan = provider
+            .plan_lakehouse_create(&database, "events", lakehouse_create_request(options))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.staged.and_then(|staged| staged.required_protocol),
+            Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_managed_delta_create_staging_table_errors() {
+    for (status, body) in [
+        (409, "TableAlreadyExists message"),
+        (403, "Forbidden message"),
+    ] {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_STAGING_PATH))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .mount(&server)
+            .await;
+
+        let provider = mock_provider(&server, "main");
+        let database = Namespace::try_from(vec!["default"]).unwrap();
+        let options = managed_delta_create_options(vec![], false);
+        let error = provider
+            .plan_lakehouse_create(&database, "events", lakehouse_create_request(options))
+            .await
+            .unwrap_err();
+        if status == 409 {
+            // The existing table is planned if the table is created only if it
+            // does not exist.
+            mount_legacy_delta_table(&server).await;
+            let mut options = managed_delta_create_options(vec![], true);
+            options.mode = sail_catalog::provider::CreateTableMode::CreateIfNotExists;
+            let plan = provider
+                .plan_lakehouse_create(&database, "events", lakehouse_create_request(options))
+                .await
+                .unwrap();
+            assert_eq!(plan.table.status.location.as_deref(), Some(DELTA_TABLE_URI));
+            assert_eq!(plan.materialization, LakehouseCreateMaterialization::None);
+            assert_eq!(plan.staged, None);
+            assert!(
+                matches!(error, CatalogError::AlreadyExists(_, _)),
+                "{error:?}"
+            );
+        } else {
+            assert!(matches!(error, CatalogError::Forbidden(_)), "{error:?}");
+            assert!(error.to_string().contains(body), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_managed_delta_create_table_errors_and_recovery() {
+    // (create table status, table ID of the loaded table, whether the table is created)
+    let cases = [
+        (500, Some(DELTA_TABLE_ID.to_ascii_uppercase()), true),
+        (500, Some("another-table-id".to_string()), false),
+        (500, None, false),
+        (400, Some(DELTA_TABLE_ID.to_string()), false),
+        (409, Some(DELTA_TABLE_ID.to_string()), false),
+    ];
+    for (status, loaded_table_id, created) in cases {
+        let server = MockServer::start().await;
+        mount_legacy_delta_table(&server).await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLES_PATH))
+            .respond_with(ResponseTemplate::new(status).set_body_string("server message"))
+            .mount(&server)
+            .await;
+        let load_table = match &loaded_table_id {
+            Some(table_id) => ResponseTemplate::new(200).set_body_json(delta_load_table_json(
+                table_id,
+                None,
+                Some(0),
+            )),
+            None => ResponseTemplate::new(404),
+        };
+        mount_load_table(&server, load_table).await;
+
+        let provider = mock_provider(&server, "main");
+        let database = Namespace::try_from(vec!["default"]).unwrap();
+        let result = provider
+            .create_table(&database, "events", staged_delta_create_options())
+            .await;
+        let case = format!("{status} {loaded_table_id:?}");
+        let mut targets = vec![format!("POST {DELTA_TABLES_PATH}")];
+        if status == 500 {
+            targets.push(format!("GET {DELTA_TABLE_PATH}"));
+        }
+        match result {
+            Ok(status) => {
+                assert!(created, "{case}");
+                assert_eq!(status.name, "events");
+            }
+            Err(error) => {
+                assert!(!created, "{case}");
+                if status == 409 {
+                    assert!(
+                        matches!(error, CatalogError::AlreadyExists(_, _)),
+                        "{case}: {error:?}"
+                    );
+                } else {
+                    assert!(
+                        match status {
+                            400 => matches!(error, CatalogError::InvalidArgument(_)),
+                            _ => matches!(error, CatalogError::External(_)),
+                        },
+                        "{case}: {error:?}"
+                    );
+                    assert!(error.to_string().contains("server message"), "{case}");
+                }
+            }
+        }
+        assert_eq!(received_targets(&server).await, targets, "{case}");
+    }
+}
+
+/// Staged `CREATE TABLE IF NOT EXISTS` sends `POST /delta/v1/.../tables` directly without a
+/// pre-emptive `GET /tables/{name}`, falling back to `GET /tables/{name}` only on 409 conflict.
+#[tokio::test]
+async fn test_managed_delta_create_if_not_exists_avoids_preemptive_get_table() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLES_PATH))
+        .respond_with(
+            ResponseTemplate::new(409)
+                .set_body_json(delta_api_error_json("AlreadyExistsException", 409)),
+        )
+        .mount(&server)
+        .await;
+    mount_legacy_delta_table(&server).await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let mut options = staged_delta_create_options();
+    options.mode = CreateTableMode::CreateIfNotExists;
+    let status = provider
+        .create_table(&database, "events", options)
+        .await
+        .unwrap();
+    assert_eq!(status.name, "events");
+    assert_eq!(
+        received_targets(&server).await,
+        vec![
+            format!("POST {DELTA_TABLES_PATH}"),
+            "GET /tables/main.default.events".to_string(),
+        ]
+    );
+}
+
+/// Non-catalog-managed managed UC Delta tables (`DeltaCatalogManaged::No` on a V1 server)
+/// MUST enforce `ensure_replace_keeps_columns` so UC metadata does not drift from `_delta_log`.
+#[tokio::test]
+async fn test_stage_table_replacement_checks_columns_on_non_catalog_managed_managed_table() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/tables/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "catalog_name": "main",
+            "schema_name": "default",
+            "name": "events",
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "table_id": DELTA_TABLE_ID,
+            "columns": [{
+                "name": "a",
+                "type_name": "STRING",
+                "type_text": "string",
+                "position": 0,
+                "nullable": true
+            }]
+        })))
+        .mount(&server)
+        .await;
+    // V1 load_table without `delta.feature.catalogManaged = supported` => `DeltaCatalogManaged::No`.
+    let mut non_cm = delta_load_table_json(DELTA_TABLE_ID, None, Some(0));
+    non_cm["metadata"]["properties"] = serde_json::json!({"owner": "team"});
+    mount_load_table(&server, ResponseTemplate::new(200).set_body_json(non_cm)).await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let mut options = replace_options(CreateTableMode::Replace, false);
+    options.columns = vec![CreateTableColumnOptions {
+        metadata: Default::default(),
+        name: "b".to_string(),
+        data_type: DataType::Int64,
+        nullable: true,
+        comment: None,
+        default: None,
+        generated_always_as: None,
+        identity: None,
+    }];
+    let err = provider
+        .stage_table_replacement(&database, "events", StageTableOptions::Definition(options))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::NotSupported(msg) if msg.contains("cannot change the columns")),
+        "{err:?}"
+    );
+}
+
+/// External Delta table with an unknown UC column type (`GEOGRAPHY`, causing
+/// `table_info_to_table_status` to clear `columns` to `[]` while keeping `partition_by`)
+/// allows schema-preserving REPLACE with matching partitioning and rejects changed partitioning.
+#[tokio::test]
+async fn test_stage_table_replacement_handles_unknown_column_type_geography() {
+    let server = MockServer::start().await;
+    let mut table = unknown_type_table_json("events", "DELTA");
+    table["table_type"] = serde_json::json!("EXTERNAL");
+    Mock::given(method("GET"))
+        .and(path_regex("^/tables/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(table))
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    let mut matching_partition = replace_options(CreateTableMode::CreateOrReplace, false);
+    matching_partition.is_external = true;
+    matching_partition.location = Some(DELTA_TABLE_URI.to_string());
+    matching_partition.columns = vec![CreateTableColumnOptions {
+        metadata: Default::default(),
+        name: "id".to_string(),
+        data_type: DataType::Int64,
+        nullable: true,
+        comment: None,
+        default: None,
+        generated_always_as: None,
+        identity: None,
+    }];
+    matching_partition.partition_by = identity_partition_fields(&["day".to_string()]);
+    assert!(
+        provider
+            .stage_table_replacement(
+                &database,
+                "events",
+                StageTableOptions::Definition(matching_partition.clone()),
+            )
+            .await
+            .is_ok()
+    );
+
+    let mut different_partition = matching_partition;
+    different_partition.partition_by = vec![];
+    let err = provider
+        .stage_table_replacement(
+            &database,
+            "events",
+            StageTableOptions::Definition(different_partition),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::NotSupported(msg) if msg.contains("cannot change the columns")),
+        "{err:?}"
+    );
+}
+
+/// Dynamic `delta.*` carry-forward on REPLACE matches upstream `UCDeltaCatalogClientImpl`:
+/// carries forward non-derived `delta.*` properties with caller-wins precedence, drops
+/// derived/engine-managed keys and non-`delta.*` user properties, and rejects `LOCATION`
+/// on managed UC tables.
+#[tokio::test]
+async fn test_stage_table_replacement_carries_forward_delta_properties_and_encodes_features() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    mount_legacy_table(
+        &server,
+        "MANAGED",
+        "DELTA",
+        Some(DELTA_TABLE_ID),
+        serde_json::json!({
+            "delta.columnMapping.mode": "name",
+            "delta.columnMapping.maxColumnId": "42",
+            "delta.enableTypeWidening": "true",
+            "delta.appendOnly": "true",
+            "delta.targetFileSize": "1048576",
+            "delta.feature.catalogManaged": "supported",
+            "delta.feature.clustering": "supported",
+            "delta.clusteringColumns": "[[\"id\"]]",
+            "delta.minReaderVersion": "3",
+            "delta.minWriterVersion": "7",
+            "delta.rowTracking.materializedRowIdColumnName": "_row-id-col-1",
+            "delta.rowTracking.materializedRowCommitVersionColumnName": "_row-ver-col-1",
+            "delta.rowTracking.rowIdHighWaterMark": "99",
+            "delta.lastUpdateVersion": "5",
+            "delta.lastCommitTimestamp": "1700000000",
+            "legacy_user_prop": "dropped"
+        }),
+    )
+    .await;
+    mount_load_table(
+        &server,
+        ResponseTemplate::new(200).set_body_json(delta_load_table_json(
+            DELTA_TABLE_ID,
+            None,
+            Some(5),
+        )),
+    )
+    .await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let mut options = replace_options(CreateTableMode::Replace, false);
+    options.comment = Some("replaced table comment".to_string());
+    options.properties = vec![
+        ("delta.targetFileSize".to_string(), "2097152".to_string()),
+        ("new_user_prop".to_string(), "kept".to_string()),
+    ];
+    options.columns = vec![CreateTableColumnOptions {
+        metadata: Default::default(),
+        name: "id".to_string(),
+        data_type: DataType::Int64,
+        nullable: false,
+        comment: Some("pk".to_string()),
+        default: Some("0".to_string()),
+        generated_always_as: Some("1 + 1".to_string()),
+        identity: Some(CatalogTableColumnIdentity {
+            start: 1,
+            step: 2,
+            allow_explicit_insert: false,
+            high_water_mark: Some(10),
+        }),
+    }];
+
+    let replacement = provider
+        .stage_table_replacement(&database, "events", StageTableOptions::Definition(options))
+        .await
+        .unwrap();
+
+    // Verify column features and comment were encoded into `TableReplacement.columns`.
+    assert_eq!(replacement.columns.len(), 1);
+    let (name, _, nullable, metadata) = &replacement.columns[0];
+    assert_eq!(name, "id");
+    assert!(!nullable);
+    assert_eq!(metadata.get("comment").map(String::as_str), Some("pk"));
+    assert_eq!(
+        metadata.get("CURRENT_DEFAULT").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        metadata
+            .get("delta.generationExpression")
+            .map(String::as_str),
+        Some("1 + 1")
+    );
+    assert_eq!(
+        metadata.get("delta.identity.start").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        metadata.get("delta.identity.step").map(String::as_str),
+        Some("2")
+    );
+
+    // Verify dynamic `delta.*` carry-forward + caller-wins + table comment + skip-list.
+    let props: std::collections::HashMap<_, _> = replacement.property_updates.into_iter().collect();
+    assert_eq!(
+        props.get("comment").map(String::as_str),
+        Some("replaced table comment")
+    );
+    assert_eq!(
+        props.get("delta.targetFileSize").map(String::as_str),
+        Some("2097152"),
+        "caller property must win"
+    );
+    assert_eq!(
+        props.get("delta.columnMapping.mode").map(String::as_str),
+        Some("name")
+    );
+    assert_eq!(
+        props.get("delta.enableTypeWidening").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        props.get("delta.appendOnly").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(props.get("new_user_prop").map(String::as_str), Some("kept"));
+    for skipped in [
+        "legacy_user_prop",
+        "delta.columnMapping.maxColumnId",
+        "delta.feature.catalogManaged",
+        "delta.feature.clustering",
+        "delta.clusteringColumns",
+        "delta.minReaderVersion",
+        "delta.minWriterVersion",
+        "delta.rowTracking.materializedRowIdColumnName",
+        "delta.rowTracking.materializedRowCommitVersionColumnName",
+        "delta.rowTracking.rowIdHighWaterMark",
+        "delta.lastUpdateVersion",
+        "delta.lastCommitTimestamp",
+    ] {
+        assert!(
+            !props.contains_key(skipped),
+            "should not carry forward {skipped}: {props:?}"
+        );
+    }
+
+    // Specifying LOCATION on a managed UC table during REPLACE is rejected.
+    let mut with_location = replace_options(CreateTableMode::Replace, false);
+    with_location.is_external = true;
+    with_location.location = Some(DELTA_TABLE_URI.to_string());
+    let err = provider
+        .stage_table_replacement(
+            &database,
+            "events",
+            StageTableOptions::Definition(with_location),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::NotSupported(msg) if msg.contains("LOCATION on a managed Delta table")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_managed_delta_create_accepts_case_insensitive_boolean_required_property() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    mount_delta_staging_table(&server, delta_staging_table_json()).await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let options =
+        managed_delta_create_options(vec![("delta.enableDeletionVectors", "TRUE")], false);
+    let plan = provider
+        .plan_lakehouse_create(&database, "events", lakehouse_create_request(options))
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.staged
+            .as_ref()
+            .and_then(|s| s.staging_table_id.as_deref()),
+        Some(DELTA_TABLE_ID)
+    );
+}
+
+#[test]
+fn test_delta_create_table_request_filters_derived_properties() {
+    let mut commit = delta_create_commit();
+    commit.metadata.configuration.insert(
+        "delta.clusteringColumns".to_string(),
+        r#"[["id"]]"#.to_string(),
+    );
+    commit.metadata.configuration.insert(
+        "delta.feature.catalogManaged".to_string(),
+        "supported".to_string(),
+    );
+    let request =
+        delta_create_table_request("events", DELTA_TABLE_URI.to_string(), None, &commit).unwrap();
+    assert!(!request.properties.contains_key("delta.clusteringColumns"));
+    assert!(
+        !request
+            .properties
+            .contains_key("delta.feature.catalogManaged")
+    );
+    assert_eq!(
+        request
+            .properties
+            .get(DELTA_UNITY_TABLE_ID_KEY)
+            .map(String::as_str),
+        Some(DELTA_TABLE_ID)
+    );
+    assert!(is_delta_replace_carry_forward_property(
+        "delta.columnMapping.mode"
+    ));
+    assert!(!is_delta_replace_carry_forward_property(
+        "delta.clusteringColumns"
+    ));
+    assert!(!is_delta_replace_carry_forward_property("owner"));
+}

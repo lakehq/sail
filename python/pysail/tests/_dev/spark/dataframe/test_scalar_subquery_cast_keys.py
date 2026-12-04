@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import re
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
@@ -71,6 +72,54 @@ def test_cast_correlation_keeps_aliased_window_partition_keys(spark, cast_below_
         (1, 10, 1 if cast_below_window else 3),
         (2, 10, None),
     ]
+
+
+@pytest.mark.spark(version=">=4", reason="Uses DataFrame.scalar")
+def test_double_to_decimal_correlation_groups_by_the_rounded_key(spark):
+    previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    try:
+        outer = spark.sql("SELECT CAST(k AS DECIMAL(10,2)) AS k FROM VALUES (0.14), (0.15), (0.16) AS o(k)").alias("o")
+        inner = spark.sql("SELECT * FROM VALUES (0.141D), (0.144D), (0.145D), (0.149D) AS i(d)").alias("i")
+        matching = inner.where(F.col("i.d").cast("decimal(10,2)") == F.col("o.k").outer())
+        result = outer.select("k", matching.select(F.count("*")).scalar().alias("n")).orderBy("k")
+        assert [tuple(row) for row in result.collect()] == [
+            (Decimal("0.14"), 2),
+            (Decimal("0.15"), 2),
+            (Decimal("0.16"), 0),
+        ]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
+
+
+@pytest.mark.spark(version=">=4", reason="Uses DataFrame.scalar")
+@pytest.mark.parametrize("cast_below_window", [True, False])
+def test_double_to_decimal_correlation_keeps_aliased_window_partition_keys(spark, cast_below_window):
+    previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    try:
+        outer = spark.sql(
+            "SELECT CAST(k AS DECIMAL(10,2)) AS k, g FROM VALUES (0.14, 10), (0.14, 20), (0.15, 10), (0.16, 10) AS o(k, g)"
+        ).alias("o")
+        inner = spark.sql(
+            "SELECT * FROM VALUES (0.141D, 10, 1), (0.144D, 10, 2), (0.141D, 20, 3), (0.144D, 20, 4), (0.145D, 10, 5)"
+            " AS i(d, g, v)"
+        ).alias("i")
+        matching = inner.where(F.col("i.g") == F.col("o.g").outer())
+        if cast_below_window:
+            matching = matching.where(F.col("i.d").cast("decimal(10,2)") == F.col("o.k").outer())
+        matching = matching.alias("a").withColumn("w", F.row_number().over(Window.orderBy("v")))
+        if not cast_below_window:
+            matching = matching.where(F.col("a.d").cast("decimal(10,2)") == F.col("o.k").outer())
+        result = outer.select("k", "g", matching.select(F.max("w")).scalar().alias("n")).orderBy("k", "g")
+        assert [tuple(row) for row in result.collect()] == [
+            (Decimal("0.14"), 10, 2),
+            (Decimal("0.14"), 20, 2),
+            (Decimal("0.15"), 10, 1 if cast_below_window else 3),
+            (Decimal("0.16"), 10, None),
+        ]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
 
 
 @pytest.mark.spark(version=">=4", reason="Uses DataFrame.scalar")
@@ -331,7 +380,8 @@ def test_injective_cast_correlation_keeps_grouping_flags(spark):
         FROM VALUES ('1'), ('2'), ('3'), (CAST(NULL AS STRING)) AS o(id)
         ORDER BY o.id NULLS FIRST
     """
-    assert [tuple(row) for row in spark.sql(query).collect()] == [(None, None), ("1", 41), ("2", 21), ("3", None)]
+    # Sail emits the empty subtotal for a missing binding, as it does for the literal-bound query.
+    assert [tuple(row) for row in spark.sql(query).collect()] == [(None, 1), ("1", 41), ("2", 21), ("3", 1)]
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Sail-specific plan shape")
@@ -1232,7 +1282,8 @@ def test_direct_correlation_on_grouping_column_keeps_grouping_of_subtotal(spark)
         FROM VALUES (2), (3), (4) AS o(id)
         ORDER BY 1
     """
-    assert [tuple(row) for row in spark.sql(query).collect()] == [(2, 1), (3, 1), (4, None)]
+    # Sail emits the empty subtotal for a missing binding, as it does for the literal-bound query.
+    assert [tuple(row) for row in spark.sql(query).collect()] == [(2, 1), (3, 1), (4, 1)]
 
 
 @pytest.mark.parametrize("function", ["grouping(c1)", "grouping_id()"])
@@ -1248,9 +1299,7 @@ def test_grouping_functions_over_permuted_duplicate_sets_of_eight_columns(spark,
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark rejects this correlated grouping-set shape")
-def test_cast_correlation_with_grouping_id_and_outer_value_in_having_plans(spark):
-    # TODO: the values are not Spark's yet; the rule declines rather than mask a grouping
-    #  ID that native pull-up compares with the outer query, which it cannot decorrelate.
+def test_cast_correlation_with_grouping_id_and_outer_value_in_having(spark):
     query = """
         SELECT o.id, o.x,
           (SELECT count(*) FROM (
@@ -1261,7 +1310,7 @@ def test_cast_correlation_with_grouping_id_and_outer_value_in_having_plans(spark
           )) AS n
         FROM VALUES (1L, 0L), (2L, 1L) AS o(id, x)
     """
-    spark.sql(query).collect()
+    assert sorted(tuple(row) for row in spark.sql(query).collect()) == [(1, 0, 6), (2, 1, 1)]
 
 
 @pytest.mark.spark(
@@ -1479,3 +1528,57 @@ def test_float_string_correlation_normalizes_private_keys_and_preserves_raw_valu
     finally:
         spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
         spark.catalog.dropTempView("scalar_float_string_payloads")
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "SELECT k, (SELECT max(v) FROM i WHERE CAST(i.d AS DECIMAL(10,2)) = o.k AND uuid() <> '') FROM o",
+            [(Decimal("1.50"), 30), (Decimal("2.25"), 20), (Decimal("3.00"), None)],
+        ),
+        (
+            "SELECT k FROM o WHERE k IN"
+            " (SELECT max(CAST(d AS DECIMAL(10,2))) FROM i WHERE CAST(i.d AS DECIMAL(10,2)) = o.k)",
+            [(Decimal("1.50"),), (Decimal("2.25"),)],
+        ),
+        (
+            "SELECT k FROM o WHERE k IN"
+            " (SELECT max(CAST(d AS DECIMAL(10,2))) FROM i WHERE CAST(i.d AS DECIMAL(10,2)) = o.k GROUP BY i.g)",
+            [(Decimal("1.50"),), (Decimal("2.25"),)],
+        ),
+        (
+            "SELECT k FROM o WHERE EXISTS"
+            " (SELECT count(*) FROM i WHERE CAST(i.d AS DECIMAL(10,2)) = o.k HAVING count(*) > 1)",
+            [(Decimal("1.50"),)],
+        ),
+    ],
+    ids=["scalar_with_volatile_filter", "in_aggregate", "in_grouped_aggregate", "exists_having"],
+)
+def test_double_to_decimal_correlation_key_that_is_not_lifted(spark, query, expected):
+    previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    try:
+        spark.sql(
+            "SELECT * FROM VALUES (1.5D, 1, 10), (2.25D, 1, 20), (1.5D, 2, 30) AS i(d, g, v)"
+        ).createOrReplaceTempView("i")
+        spark.sql(
+            "SELECT CAST(k AS DECIMAL(10,2)) AS k FROM VALUES (1.50), (2.25), (3.00) AS o(k)"
+        ).createOrReplaceTempView("o")
+        assert sorted(tuple(row) for row in spark.sql(query).collect()) == expected
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
+        spark.catalog.dropTempView("i")
+        spark.catalog.dropTempView("o")
+
+
+def test_count_over_volatile_window_input_always_has_a_value(spark):
+    outer_rows = ", ".join(f"({i})" for i in range(48))
+    rows = spark.sql(f"""
+        SELECT (SELECT count(c) FROM (
+            SELECT count(*) OVER (PARTITION BY g) AS c FROM VALUES (0), (1) AS i(g)
+            WHERE i.g = o.x % 2 + CAST(pmod(xxhash64(uuid()), 2) AS INT)
+        )) AS n FROM VALUES {outer_rows} AS o(x)
+    """).collect()  # noqa: S608
+    assert len(rows) == 48
+    assert all(row.n in (0, 1, 2) for row in rows)

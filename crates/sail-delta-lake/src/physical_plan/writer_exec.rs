@@ -765,11 +765,21 @@ impl DeltaWriterExec {
                 Self::effective_protocol_and_metadata(&write_context);
             // The files of a clustered table have statistics for the clustering columns,
             // whatever the columns that the table collects statistics for.
+            // `REPLACE TABLE` without `CLUSTER BY` resets clustering columns to empty, so old
+            // clustering columns do not carry over to the replacement write.
+            let is_replace_table = matches!(
+                operation.as_ref(),
+                Some(DeltaOperation::Create {
+                    mode: crate::spec::SaveMode::Overwrite,
+                    ..
+                })
+            );
             let clustering_columns = match (
+                is_replace_table,
                 effective_protocol,
                 write_context.commit_context.base_snapshot.as_ref(),
             ) {
-                (Some(protocol), Some(snapshot)) => {
+                (false, Some(protocol), Some(snapshot)) => {
                     crate::transaction::clustering::clustering_columns(
                         protocol,
                         &snapshot.domain_metadata,
@@ -809,18 +819,6 @@ impl DeltaWriterExec {
                 }
             };
 
-            let stats_columns = if clustering_columns.is_empty() {
-                stats_columns
-            } else {
-                Some(
-                    stats_columns
-                        .into_iter()
-                        .flatten()
-                        .chain(clustering_columns)
-                        .collect(),
-                )
-            };
-
             let writer_config = WriterConfig::new(
                 writer_schema.clone(),
                 partition_columns.clone(),
@@ -832,6 +830,10 @@ impl DeltaWriterExec {
                 stats_columns,
                 stats_excluded_columns,
                 variant_shredding,
+            )
+            .with_required_stats_columns(
+                clustering_columns,
+                kernel_mode == ColumnMappingMode::None,
             );
 
             let writer_path = object_store::path::Path::from_url_path(table_url.path())?;
@@ -926,7 +928,7 @@ impl DeltaWriterExec {
                             &change_data_schema(&writer_schema),
                             logical_cdc_schema.as_ref(),
                             kernel_mode,
-                            timezone.as_deref(),
+                            timezone.as_ref().map(|tz| tz.as_str()),
                         )?;
                         change_writer
                             .write(&change)
@@ -970,7 +972,7 @@ impl DeltaWriterExec {
                     &writer_schema,
                     logical_schema_for_mapping.as_ref(),
                     kernel_mode,
-                    timezone.as_deref(),
+                    timezone.as_ref().map(|tz| tz.as_str()),
                 )?;
 
                 writer

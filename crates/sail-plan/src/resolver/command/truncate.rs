@@ -16,7 +16,7 @@ use sail_logical_plan::barrier::BarrierNode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::{CatalogTableLookupKey, PlanResolverState};
+use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_command_truncate(
@@ -33,59 +33,76 @@ impl PlanResolver<'_> {
         };
         // Resolve views before format paths, including temporary views shadowing tables.
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let mut table = table;
-        // The target is looked up once in the statement.
         let reference: Vec<String> = table.clone().into();
-        let transactional = match self
-            .lookup_catalog_table(&manager, &reference, true, state)
+        let lookup_table = match Self::lookup_catalog_table_or_view(&manager, &reference, state)
             .await
         {
-            Ok(lookup) => match &lookup.0.kind {
-                TableKind::Table { format, .. } => {
-                    let transactional = registry
-                        .get_lake_source(&format.to_ascii_lowercase())
-                        .is_ok();
-                    // A namespace named delta/iceberg is not a format path. Preserve
-                    // the catalog resolution for both target metadata and its read plan,
-                    // which resolve the name of the table in the catalog with this lookup.
-                    if path_format.is_some() {
-                        let status = &lookup.0;
-                        let name = status
-                            .catalog
-                            .iter()
-                            .chain(&status.database)
-                            .chain(std::iter::once(&status.name))
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        state.insert_catalog_table_lookup(
-                            CatalogTableLookupKey {
-                                reference: name.clone(),
-                                views: true,
-                            },
-                            lookup.clone(),
-                        );
-                        table = spec::ObjectName::from(name);
+            Ok(lookup) => {
+                let status = &lookup.0;
+                match &status.kind {
+                    TableKind::Table { format, .. } => {
+                        let canonical_name = || {
+                            status
+                                .catalog
+                                .clone()
+                                .into_iter()
+                                .chain(status.database.clone())
+                                .chain(std::iter::once(status.name.clone()))
+                                .collect::<Vec<_>>()
+                        };
+                        if registry
+                            .get_lake_source(&format.to_ascii_lowercase())
+                            .is_err()
+                        {
+                            return self.resolve_catalog_command(CatalogCommand::TruncateTable {
+                                table: canonical_name(),
+                            });
+                        }
+                        // A namespace named delta/iceberg is not a format path. Preserve
+                        // the catalog resolution for both target metadata and its read plan.
+                        match &lookup.1 {
+                            Some(resolved) => {
+                                spec::ObjectName::from(resolved.execution.catalog_table.clone())
+                            }
+                            None => spec::ObjectName::from(canonical_name()),
+                        }
                     }
-                    transactional
+                    _ => {
+                        return Err(PlanError::unsupported(format!(
+                            "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'TRUNCATE TABLE' expects a table but `{}` is a view.",
+                            status.name
+                        )));
+                    }
                 }
-                _ => {
-                    return Err(PlanError::unsupported(format!(
-                        "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'TRUNCATE TABLE' expects a table but `{}` is a view.",
-                        lookup.0.name
-                    )));
+            }
+            Err(CatalogError::NotFound(_, _)) if path_format.is_some() => table,
+            Err(error @ CatalogError::NotFound(_, _))
+            | Err(error @ CatalogError::NotSupported(_)) => {
+                if let Some((candidate_name, base_reference)) = reference.split_last()
+                    && !base_reference.is_empty()
+                    && let Ok(base_lookup) =
+                        Self::lookup_catalog_table_or_view(&manager, base_reference, state).await
+                    && let TableKind::Table { format, .. } = &base_lookup.0.kind
+                    && let Some(lake_source) = registry.get_lake_source_if_supported(format)?
+                    && let Some(relation_provider) = lake_source.relation_provider()
+                    && !matches!(
+                        relation_provider.resolve_relation(candidate_name),
+                        sail_common_datafusion::lakerelation::LakeRelationResolution::Unrecognized
+                    )
+                {
+                    table
+                } else {
+                    return Err(error.into());
                 }
-            },
-            Err(CatalogError::NotFound(_, _)) if path_format.is_some() => true,
+            }
             Err(error) => return Err(error.into()),
         };
-        if !transactional {
-            return self.resolve_catalog_command(CatalogCommand::TruncateTable {
-                table: table.into(),
-            });
-        }
-        let target = self.resolve_row_level_target(&table, state).await?;
+        let target = self.resolve_row_level_target(&lookup_table, state).await?;
         let source = registry.get_lake_source(&target.format)?;
-        let target_plan = Arc::new(self.resolve_row_level_table_plan(table, state).await?);
+        let target_plan = Arc::new(
+            self.resolve_row_level_table_plan(lookup_table, state)
+                .await?,
+        );
         let truncate = source
             .plan_row_level_operation(
                 &self.ctx.state(),

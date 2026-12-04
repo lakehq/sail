@@ -38,7 +38,9 @@ use sail_common_datafusion::parquet_schema::{
     SAIL_PARQUET_STORAGE_METADATA_KEY, is_parquet_integer_target, normalize_parquet_field,
     parquet_integer_cast_wraps, parquet_temporal_storage_cast, validate_parquet_field,
 };
-use sail_common_datafusion::scan::load_parquet_scan_metadata_with_validation;
+use sail_common_datafusion::scan::{
+    load_parquet_scan_metadata_with_validation, with_parquet_options,
+};
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastMode, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
@@ -77,18 +79,17 @@ fn dictionary_value_type(data_type: &DataType) -> &DataType {
     }
 }
 
-fn int96_read_type(options: &TableParquetOptions) -> Result<Option<DataType>> {
-    options
-        .global
-        .coerce_int96
-        .as_deref()
-        .map(|setting| {
-            Ok(DataType::Timestamp(
-                parse_coerce_int96_string(setting)?,
-                options.global.coerce_int96_tz.as_deref().map(Arc::from),
-            ))
-        })
-        .transpose()
+fn int96_read_type(options: &TableParquetOptions) -> Option<DataType> {
+    options.global.coerce_int96.map(|unit| {
+        DataType::Timestamp(
+            unit.into(),
+            options
+                .global
+                .coerce_int96_tz
+                .as_ref()
+                .map(|tz| Arc::from(tz.as_str())),
+        )
+    })
 }
 
 // Wrapping integer casts and reading decimal storage as bytes or text can change value order.
@@ -438,10 +439,10 @@ impl ReadFormat for ParquetReadFormat {
         files: &[ListingFileSample<'_>],
         _compression: CompressionTypeVariant,
     ) -> Result<SchemaRef> {
-        let options = self.options.clone().into_table_options();
+        let options = self.options.clone().into_table_options()?;
         fail_for_encryption_factory(&options)?;
 
-        let int96_type = int96_read_type(&options)?;
+        let int96_type = int96_read_type(&options);
 
         let metadata_cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
         let metadata_size_hint = options.global.metadata_size_hint;
@@ -498,7 +499,8 @@ impl ReadFormat for ParquetReadFormat {
             .config_options()
             .execution
             .time_zone
-            .as_deref()
+            .as_ref()
+            .map(|tz| tz.as_str())
             .unwrap_or("UTC");
         let merge_schema = self.options.merge_schema == Some(true);
         // Spark merges adjusted-to-UTC timestamps in the session timezone regardless of the
@@ -561,7 +563,7 @@ impl ReadFormat for ParquetReadFormat {
         file_schema: SchemaRef,
         _compression: CompressionTypeVariant,
     ) -> Result<ListingFileMeta> {
-        let options = self.options.clone().into_table_options();
+        let options = self.options.clone().into_table_options()?;
         let metadata_cache = scoped_file_metadata_cache(
             ctx.runtime_env().cache_manager.get_file_metadata_cache(),
             object_store_url,
@@ -696,10 +698,10 @@ impl ReadFormat for ParquetReadFormat {
     // SPDX-License-Identifier: Apache-2.0
     // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/eae7bf4fa1c037c0a065d1f36d0669f5bb97a9cf/datafusion/datasource-parquet/src/file_format.rs
     async fn scan(&self, ctx: &dyn Session, mut input: ListingScanInput) -> Result<FileScanConfig> {
-        let options = self.options.clone().into_table_options();
+        let options = self.options.clone().into_table_options()?;
         fail_for_encryption_factory(&options)?;
 
-        let int96_type = int96_read_type(&options)?;
+        let int96_type = int96_read_type(&options);
 
         // Partition columns have no physical field. Validate only projected file columns.
         let file_schema = input.schema.file_schema();
@@ -710,8 +712,8 @@ impl ReadFormat for ParquetReadFormat {
                 .collect(),
             None => file_schema.fields().clone(),
         };
-        let mut source =
-            ParquetSource::new(input.schema).with_table_parquet_options(options.clone());
+        let metadata_size_hint = options.global.metadata_size_hint;
+        let mut source = with_parquet_options(ParquetSource::new(input.schema), options);
 
         let metadata_cache = scoped_file_metadata_cache(
             ctx.runtime_env().cache_manager.get_file_metadata_cache(),
@@ -724,7 +726,7 @@ impl ReadFormat for ParquetReadFormat {
             input.file_groups,
             &store,
             &metadata_cache,
-            options.global.metadata_size_hint,
+            metadata_size_hint,
             ctx.config_options().execution.meta_fetch_concurrency.into(),
             |file, metadata| {
                 // Physical projection pushdown selects nested leaves after this pass.
@@ -765,10 +767,6 @@ impl ReadFormat for ParquetReadFormat {
             CachedParquetFileReaderFactory::new(store, metadata_cache),
         ));
         source = source.with_parquet_file_reader_factory(cached_parquet_read_factory);
-
-        if let Some(metadata_size_hint) = options.global.metadata_size_hint {
-            source = source.with_metadata_size_hint(metadata_size_hint)
-        }
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
             .with_file_groups(input.file_groups)
@@ -995,21 +993,6 @@ fn clear_metadata(schema: Schema, has_spark_schema: bool) -> Schema {
     Schema::new(fields)
 }
 // SPDX-SnippetEnd
-
-/// Parses `coerce_int96` setting into an Arrow [`TimeUnit`].
-///
-/// This is adapted from DataFusion's Parquet data source implementation.
-pub fn parse_coerce_int96_string(setting: &str) -> Result<TimeUnit> {
-    match setting.to_lowercase().as_str() {
-        "ns" => Ok(TimeUnit::Nanosecond),
-        "us" => Ok(TimeUnit::Microsecond),
-        "ms" => Ok(TimeUnit::Millisecond),
-        "s" => Ok(TimeUnit::Second),
-        _ => Err(DataFusionError::Configuration(format!(
-            "Unknown or unsupported parquet `coerce_int96` setting: {setting}. Valid values are: ns, us, ms, and s."
-        ))),
-    }
-}
 
 #[cfg(test)]
 mod tests {

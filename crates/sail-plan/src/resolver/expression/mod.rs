@@ -21,6 +21,7 @@ mod literal;
 mod misc;
 mod predicate;
 mod sort;
+mod struct_comparison;
 mod subquery;
 mod udf;
 mod wildcard;

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::config::TableParquetOptions;
+use datafusion::datasource::file_format::ensure_unique_field_names;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::object_store::ObjectStoreUrl;
@@ -12,7 +15,7 @@ use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, transform_binary_to_string, transform_schema_to_view,
 };
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
@@ -24,8 +27,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use sail_cache::scope::scoped_file_metadata_cache;
+use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema::{clear_metadata, mark_partially_present_fields_nullable};
-use sail_data_source::formats::parquet::parse_coerce_int96_string;
 
 use super::context::PlannerContext;
 use crate::datasource::create_object_store_url;
@@ -157,21 +160,17 @@ async fn head_many(
 /// file metadata cache.
 ///
 /// This mirrors `ParquetFormat::infer_schema()` at the DataFusion commit credited above, with the
-/// default format options, except that it reads the footers through `file_metadata_cache` instead
-/// of the runtime's unscoped file metadata cache.
+/// default format options except the session's metadata size hint. It reads the footers through
+/// `file_metadata_cache` instead of the runtime's unscoped file metadata cache.
 async fn infer_parquet_checkpoint_schema(
     state: &dyn Session,
     store: &Arc<dyn ObjectStore>,
     file_metadata_cache: &Arc<FileMetadataCache>,
     objects: &[ObjectMeta],
 ) -> Result<SchemaRef> {
-    let format = ParquetFormat::default();
-    // TODO: Uncomment after DataFusion 56
-    // let coerce_int96 = format.coerce_int96().map(datafusion::arrow::datatypes::TimeUnit::from);
-    let coerce_int96 = format
-        .coerce_int96()
-        .map(|time_unit| parse_coerce_int96_string(&time_unit))
-        .transpose()?;
+    let format = ParquetFormat::default()
+        .with_metadata_size_hint(state.config_options().execution.parquet.metadata_size_hint);
+    let coerce_int96 = format.coerce_int96().map(Into::into);
     let coerce_int96_tz = format
         .options()
         .global
@@ -191,12 +190,7 @@ async fn infer_parquet_checkpoint_schema(
                 .with_file_metadata_cache(Some(Arc::clone(file_metadata_cache)))
                 .with_coerce_int96(coerce_int96)
                 .with_coerce_int96_tz(coerce_int96_tz.clone())
-                // TODO: Uncomment together with the `uniform_dict_schemas` branch below, which
-                //   must be ported first.
-                // .with_enable_rle_to_dictionary(
-                //     format.options().global.enable_rle_to_dictionary,
-                // )
-                ;
+                .with_enable_rle_to_dictionary(format.options().global.enable_rle_to_dictionary);
             // Body of `fetch_schema_with_location()` (crate-private in DataFusion 55.2 and 56).
             let result = (object.location.clone(), meta.fetch_schema().await?);
             Ok::<_, DataFusionError>(result)
@@ -221,28 +215,22 @@ async fn infer_parquet_checkpoint_schema(
     // https://github.com/apache/datafusion/pull/6629
     schemas.sort_unstable_by(|(location1, _), (location2, _)| location1.cmp(location2));
 
-    // TODO: Uncomment after DataFusion 56
-    // let mut seen = HashSet::new();
-    // for (location, schema) in &schemas {
-    //     ensure_unique_field_names(schema, &mut seen).map_err(|err| {
-    //         DataFusionError::Context(
-    //             format!("Error when processing Parquet file {location}"),
-    //             Box::new(err),
-    //         )
-    //     })?;
-    // }
-    // drop(seen);
+    let mut seen = HashSet::new();
+    for (location, schema) in &schemas {
+        ensure_unique_field_names(schema, &mut seen).map_err(|err| {
+            DataFusionError::Context(
+                format!("Error when processing Parquet file {location}"),
+                Box::new(err),
+            )
+        })?;
+    }
+    drop(seen);
 
     // Normalize dict-promoted schemas before merging so mixed dict/plain files merge cleanly.
-    // TODO: Uncomment together with the `uniform_dict_schemas` branch below.
-    // let mut schemas: Vec<Schema> =
-    //     schemas.into_iter().map(|(_, schema)| schema).collect();
-    let schemas: Vec<Schema> = schemas.into_iter().map(|(_, schema)| schema).collect();
-    // TODO: `uniform_dict_schemas` is private in DataFusion 56; port it before enabling
-    //   `enable_rle_to_dictionary`.
-    // if format.options().global.enable_rle_to_dictionary {
-    //     schemas = crate::schema_coercion::uniform_dict_schemas(schemas);
-    // }
+    let mut schemas: Vec<Schema> = schemas.into_iter().map(|(_, schema)| schema).collect();
+    if format.options().global.enable_rle_to_dictionary {
+        schemas = crate::schema_coercion::uniform_dict_schemas(schemas);
+    }
 
     let source_schemas = schemas.clone();
     let schema = if format.skip_metadata() {
@@ -513,8 +501,16 @@ pub async fn build_delta_log_datasource_scans_with_options(
         .build();
 
     let parquet_checkpoint_scan: Option<Arc<dyn ExecutionPlan>> = {
+        // Keep the hint in the options so that it survives encoding for workers.
+        let mut parquet_options = TableParquetOptions::default();
+        parquet_options.global.metadata_size_hint = ctx
+            .session()
+            .config_options()
+            .execution
+            .parquet
+            .metadata_size_hint;
         let mut source =
-            datafusion::datasource::physical_plan::ParquetSource::new(table_schema.clone())
+            with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
                 .with_parquet_file_reader_factory(Arc::new(CachedParquetFileReaderFactory::new(
                     Arc::clone(&store),
                     metadata_cache,

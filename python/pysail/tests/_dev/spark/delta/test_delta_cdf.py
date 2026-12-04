@@ -643,3 +643,118 @@ def test_cdf_generated_columns_preserve_column_names(spark, tmp_path):
         ) == [(2, 4, "update_preimage"), (5, 10, "update_postimage")]
     finally:
         spark.sql("DROP TABLE cdf_generated_names")
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L133-L204
+def test_cdf_table_functions(spark, tmp_path):
+    path = tmp_path / "cdf"
+    location = escape_sql_string_literal(str(path))
+    spark.sql(
+        f"CREATE TABLE cdf_sql_test (id INT) USING delta LOCATION '{location}' "
+        "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+    )
+    try:
+        spark.sql("INSERT INTO cdf_sql_test VALUES (11)")
+        spark.sql("INSERT INTO cdf_sql_test VALUES (22)")
+        query = "SELECT * FROM TaBlE_ChAnGeS('default.`cdf_sql_test`', 0L + 1, 1L) AS c WHERE c.id > 10"
+        changes = spark.sql(query)
+        assert changes.columns == ["id", "_change_type", "_commit_version", "_commit_timestamp"]
+        assert changes.schema["_commit_timestamp"].dataType == TimestampType()
+        assert changes.select("id", "_change_type", "_commit_version").collect() == [(11, "insert", 1)]
+        for source in [f"TaBlE_ChAnGeS_By_PaTh('{location}', 2)", f"table_changes('delta.`{location}`', 2)"]:
+            assert spark.sql(f"SELECT id, _commit_version FROM {source}").collect() == [(22, 2)]  # noqa: S608
+        assert (
+            spark.sql(
+                "SELECT count(*) FROM table_changes(:table, :start + 0L)",
+                args={"table": "cdf_sql_test", "start": 1},
+            ).first()[0]
+            == 2
+        )
+        assert {row.function for row in spark.sql("SHOW SYSTEM FUNCTIONS LIKE 'table_changes*'").collect()} == {
+            "table_changes",
+            "table_changes_by_path",
+        }
+    finally:
+        spark.sql("DROP TABLE cdf_sql_test")
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L327-L376
+def test_cdf_table_function_timestamp_boundaries(spark, tmp_path):
+    path = tmp_path / "cdf_time"
+    spark.range(1).write.format("delta").option("delta.enableChangeDataFeed", "true").save(str(path))
+    spark.range(1, 2).write.format("delta").mode("append").save(str(path))
+    for version in range(2):
+        timestamp = 1_700_000_000 + version * 10
+        os.utime(path / "_delta_log" / f"{version:020}.json", (timestamp, timestamp))
+    source = f"table_changes_by_path('{escape_sql_string_literal(str(path))}',"
+    zone = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+    try:
+        for bounds in [
+            "'2023-11-14 14:13:30', 1",
+            "1, TIMESTAMP '2023-11-14 14:13:30'",
+            "'2023-11-14T22:13:29Z', '2023-11-14T22:13:30Z'",
+        ]:
+            assert spark.sql(f"SELECT id, _commit_version FROM {source} {bounds})").collect() == [(1, 1)]  # noqa: S608
+        with pytest.raises(Exception, match="endingTimestamp is after the latest"):
+            spark.sql(f"SELECT * FROM {source} 0, current_timestamp())").collect()  # noqa: S608
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", zone)
+
+
+@pytest.mark.parametrize(
+    ("boundary", "instant"),
+    [
+        ("2023", "2023-01-01T08:00:00+00:00"),
+        ("2023-11-05 01:30:00", "2023-11-05T08:30:00+00:00"),
+    ],
+)
+def test_cdf_table_function_local_timestamp(spark, tmp_path, boundary, instant):
+    path = tmp_path / "local_timestamp"
+    spark.range(1).write.format("delta").option("delta.enableChangeDataFeed", "true").save(str(path))
+    spark.range(1, 2).write.format("delta").mode("append").save(str(path))
+    for version in range(2):
+        # The second commit is one hour later, the other occurrence of 01:30 during the fall overlap.
+        timestamp = datetime.fromisoformat(instant).timestamp() + 3600 * version
+        os.utime(path / "_delta_log" / f"{version:020}.json", (timestamp, timestamp))
+    zone = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+    try:
+        rows = spark.sql(
+            "SELECT id, _commit_version FROM table_changes_by_path(:path, :boundary, :boundary)",
+            args={"path": str(path), "boundary": boundary},
+        ).collect()
+        assert rows == [(0, 0)]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", zone)
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L206-L292
+@pytest.mark.parametrize(
+    ("call", "message"),
+    [
+        ("table_changes('tbl')", "requires 2 or 3 arguments"),
+        ("table_changes_by_path('path', 0, 1, 2)", "requires 2 or 3 arguments"),
+        ("table_changes(concat('t', 'bl'), 0)", "string literal"),
+        ("table_changes_by_path(1, 0)", "string literal"),
+        ("table_changes('tbl', CAST(NULL AS INT))", "starting boundary cannot be NULL"),
+        ("table_changes_by_path('path', 0, NULL)", "ending boundary cannot be NULL"),
+        ("table_changes('tbl', 1.5)", "boundary must be"),
+        ("table_changes('tbl', (SELECT 1))", "constant starting boundary"),
+        ("table_changes('tbl', 0, MAX(1))", "constant ending boundary"),
+    ],
+)
+def test_cdf_table_function_invalid_arguments(spark, call, message):
+    with pytest.raises(Exception, match=message):
+        spark.sql(f"SELECT * FROM {call}").collect()  # noqa: S608
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L444-L464
+def test_cdf_table_function_requires_delta(spark, tmp_path):
+    location = escape_sql_string_literal(str(tmp_path / "parquet"))
+    spark.sql(f"CREATE TABLE cdf_non_delta (id INT) USING parquet LOCATION '{location}'")
+    try:
+        with pytest.raises(Exception, match="not a delta table"):
+            spark.sql("SELECT * FROM table_changes('cdf_non_delta', 0)").collect()
+    finally:
+        spark.sql("DROP TABLE cdf_non_delta")

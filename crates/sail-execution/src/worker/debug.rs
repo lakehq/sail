@@ -4,7 +4,7 @@ use std::fmt::{Debug, Formatter};
 
 use sail_common::utils::debug::DebugBinary;
 
-use crate::worker::r#gen::{RunTaskBatchRequest, StorageRoutes};
+use crate::worker::r#gen::{JobSession, RunTaskBatchRequest, StorageRoutes};
 
 impl Debug for StorageRoutes {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -29,6 +29,7 @@ impl Debug for RunTaskBatchRequest {
             tasks,
             definition,
             peers,
+            session,
             storage_routes,
         } = self;
         f.debug_struct("RunTaskBatchRequest")
@@ -37,7 +38,25 @@ impl Debug for RunTaskBatchRequest {
             .field("tasks", tasks)
             .field("definition", &DebugBinary::from(definition))
             .field("peers", peers)
+            .field("session", session)
             .field("storage_routes", storage_routes)
+            .finish()
+    }
+}
+
+impl Debug for JobSession {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let JobSession {
+            options,
+            parquet,
+            spark_time_zone,
+            unset_options,
+        } = self;
+        f.debug_struct("JobSession")
+            .field("options", options)
+            .field("parquet", &DebugBinary::from(parquet))
+            .field("spark_time_zone", spark_time_zone)
+            .field("unset_options", unset_options)
             .finish()
     }
 }

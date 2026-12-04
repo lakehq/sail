@@ -20,7 +20,7 @@ use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogCommit, DeltaCatalogCommitInfo, DeltaCommitActions, DeltaDomainMetadataInfo,
 };
-use sail_common_datafusion::error::CommitStateUnknownError;
+use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use uuid::Uuid;
 
@@ -139,7 +139,14 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
             if (unknown || matches!(answer, Ok(DeltaCommitOutcome::Throttled(_))))
                 && resends < MAX_COMMIT_RESENDS
             {
-                tokio::time::sleep(COMMIT_RESEND_BACKOFF * (1 << resends)).await;
+                let base = COMMIT_RESEND_BACKOFF.saturating_mul(1u32 << resends);
+                let retry_after = match &answer {
+                    Ok(DeltaCommitOutcome::Throttled(message)) => {
+                        parse_retry_after_from_message(message)
+                    }
+                    _ => None,
+                };
+                tokio::time::sleep(retry_backoff_with_jitter(base, retry_after)).await;
                 resends += 1;
                 continue;
             }
@@ -222,12 +229,14 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                 }
                 // The commit that blocks the backfill must be repaired before the catalog
                 // accepts another commit.
-                (Ok(DeltaCommitOutcome::BackfillRequired(message)), Some(failure)) => {
-                    Err(DataFusionError::External(Box::new(
+                (Ok(DeltaCommitOutcome::BackfillRequired(message)), Some(failure)) => Err(
+                    NonRetryableError::wrap(DataFusionError::External(Box::new(
                         CatalogError::ResourceExhausted(format!("{message}; {failure}")),
-                    )))
-                }
-                (answer, _) => Err(DataFusionError::External(Box::new(refusal(answer)))),
+                    ))),
+                ),
+                (answer, _) => Err(NonRetryableError::wrap(DataFusionError::External(
+                    Box::new(refusal(answer)),
+                ))),
             };
         }
     }
@@ -404,6 +413,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         )
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let replay_hint = snapshot.replay_hint();
         let snapshot = DeltaSnapshot::try_new(
             log_store.as_ref(),
             DeltaSnapshotConfig {
@@ -412,7 +422,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                 ..Default::default()
             },
             Some(latest_version),
-            None,
+            Some(&replay_hint),
         )
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -427,6 +437,34 @@ const MAX_COMMIT_RESENDS: u32 = 3;
 /// The time before a commit request is sent again for the first time. The time doubles for
 /// each of the following requests.
 const COMMIT_RESEND_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Maximum `Retry-After` delay honored on throttled commit responses.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+fn parse_retry_after_from_message(message: &str) -> Option<Duration> {
+    let lower = message.to_ascii_lowercase();
+    let (_, rest) = lower.split_once("retry-after")?;
+    let rest = rest.trim_start_matches(|c: char| c == ':' || c == '=' || c.is_ascii_whitespace());
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let secs = digits.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+fn retry_backoff_with_jitter(base: Duration, retry_after: Option<Duration>) -> Duration {
+    let [random_byte, ..] = *Uuid::new_v4().as_bytes();
+    let random_byte = u64::from(random_byte);
+    if let Some(retry_after) = retry_after {
+        let floor_ms = u64::try_from(retry_after.max(base).as_millis()).unwrap_or(u64::MAX);
+        // Honor Retry-After as a floor, adding [0, 25%] jitter to spread concurrent retries.
+        let jitter_ms = floor_ms.saturating_mul(random_byte) / (255 * 4);
+        Duration::from_millis(floor_ms.saturating_add(jitter_ms).max(1))
+    } else {
+        let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+        let half = base_ms / 2;
+        let jitter_ms = half.saturating_mul(random_byte) / 255;
+        Duration::from_millis(half.saturating_add(jitter_ms).max(1))
+    }
+}
 
 /// What the catalog decided about a staged commit.
 enum StagedCommitOutcome {
@@ -464,7 +502,7 @@ async fn staged_commit_state_in(
     // The file name of a published commit does not tell whose commit it is.
     let store = log_store.object_store(None);
     let published = read_object(&store, &path).await?;
-    if is_ratified_commit(&published, &read_object(&store, &staged.staged_path).await?) {
+    if is_ratified_commit(&published, &staged.log_bytes) {
         Ok(StagedCommitState::Ratified)
     } else {
         Ok(StagedCommitState::Lost)
@@ -500,7 +538,9 @@ fn refusal(answer: CatalogResult<DeltaCommitOutcome>) -> CatalogError {
 }
 
 pub(crate) fn commit_conflict_error(message: &str) -> DataFusionError {
-    DataFusionError::Execution(format!("Delta catalog commit conflict: {message}"))
+    NonRetryableError::wrap(DataFusionError::Execution(format!(
+        "Delta catalog commit conflict: {message}"
+    )))
 }
 
 fn commit_state_unknown_error(
@@ -652,6 +692,29 @@ async fn publish_ratified_commits_before(
     response: &DeltaRatifiedCommitResponse,
     version: i64,
 ) -> PublishedCommits {
+    if response.latest_table_version < 0 && response.commits.is_empty() {
+        if version <= 0 {
+            return PublishedCommits {
+                version: None,
+                failure: None,
+            };
+        }
+        // When the catalog reports no latest version (`-1`) and no unbackfilled commits,
+        // avoid an O(N) HEAD scan across `0..version`; probe only the immediate predecessor.
+        let predecessor = version - 1;
+        let published = match log_store
+            .object_store(None)
+            .head(&commit_path(predecessor))
+            .await
+        {
+            Ok(_) => Some(predecessor),
+            Err(_) => None,
+        };
+        return PublishedCommits {
+            version: published,
+            failure: None,
+        };
+    }
     let mut published = response
         .commits
         .iter()
@@ -765,7 +828,14 @@ async fn publish_ratified_commit(
         );
         return false;
     }
-    if let Err(error) = publish_commit(log_store, &staged.staged_path, staged.version).await {
+    if let Err(error) = publish_commit_bytes(
+        log_store,
+        &staged.staged_path,
+        staged.version,
+        staged.log_bytes.clone(),
+    )
+    .await
+    {
         warn!(
             "Failed to publish catalog-managed Delta commit version {} after catalog ratification: {error}",
             staged.version
@@ -847,6 +917,22 @@ async fn publish_commit(log_store: &LogStoreRef, path: &Path, version: i64) -> R
     }
     let store = log_store.object_store(None);
     let bytes = read_object(&store, path).await?;
+    publish_commit_bytes(log_store, path, version, bytes).await
+}
+
+/// Publishes already-serialized ratified commit bytes to `_delta_log/{version}.json`
+/// without re-reading the staged file from object storage.
+async fn publish_commit_bytes(
+    log_store: &LogStoreRef,
+    path: &Path,
+    version: i64,
+    bytes: Bytes,
+) -> Result<()> {
+    let published = commit_path(version);
+    if *path == published {
+        return Ok(());
+    }
+    let store = log_store.object_store(None);
     let options = PutOptions {
         mode: PutMode::Create,
         ..Default::default()
@@ -1099,6 +1185,7 @@ mod tests {
             file_modification_timestamp: 3,
             in_commit_timestamp: 4,
             staged_path: object_store::path::Path::from("t/_delta_log/_staged_commits/1.json"),
+            log_bytes: Bytes::from_static(b"{}\n"),
             domain_metadata: vec![],
             metrics: Default::default(),
         };
@@ -1554,13 +1641,14 @@ mod tests {
             Arc::new(object_store::memory::InMemory::new());
         let url = test_table_url()?;
         let log_store = default_logstore(store.clone(), store.clone(), &url, &StorageConfig);
-        let staged = |id: &str| CatalogManagedStagedCommit {
+        let staged = |id: &str, txn_id: &str| CatalogManagedStagedCommit {
             version: 1,
             file_name: format!("{:020}.{id}.json", 1),
             file_size: 1,
             file_modification_timestamp: 1,
             in_commit_timestamp: 1,
             staged_path: log_file(&format!("1.{id}")),
+            log_bytes: Bytes::from(commit_bytes(Some(txn_id), 1)),
             domain_metadata: vec![],
             metrics: Default::default(),
         };
@@ -1587,18 +1675,145 @@ mod tests {
                 .await
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             assert_eq!(
-                staged_commit_state_in(&log_store, &response(1), &staged("a")).await?,
+                staged_commit_state_in(&log_store, &response(1), &staged("a", "t1")).await?,
                 StagedCommitState::Ratified
             );
             assert_eq!(
-                staged_commit_state_in(&log_store, &response(1), &staged("b")).await?,
+                staged_commit_state_in(&log_store, &response(1), &staged("b", "t2")).await?,
                 StagedCommitState::Lost
             );
         }
         assert_eq!(
-            staged_commit_state_in(&log_store, &response(0), &staged("b")).await?,
+            staged_commit_state_in(&log_store, &response(0), &staged("b", "t2")).await?,
             StagedCommitState::Pending
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_ratified_commit_uses_in_memory_log_bytes_without_reading_staged_file()
+    -> Result<()> {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::test_store::ObservedStore;
+
+        let store = Arc::new(ObservedStore::default());
+        let object_store = store.clone() as Arc<dyn object_store::ObjectStore>;
+        let url = test_table_url()?;
+        let log_store = default_logstore(object_store.clone(), object_store, &url, &StorageConfig);
+        let bytes = Bytes::from(commit_bytes(Some("t1"), 1));
+        let staged = CatalogManagedStagedCommit {
+            version: 1,
+            file_name: format!("{:020}.a.json", 1),
+            file_size: i64::try_from(bytes.len()).unwrap_or(0),
+            file_modification_timestamp: 1,
+            in_commit_timestamp: 1,
+            staged_path: log_file("1.a"),
+            log_bytes: bytes.clone(),
+            domain_metadata: vec![],
+            metrics: Default::default(),
+        };
+        assert!(publish_ratified_commit(&log_store, &staged, Some(0)).await);
+        // Zero GET requests: the staged file was not re-read from storage.
+        assert!(
+            store.gets().is_empty(),
+            "unexpected GETs: {:?}",
+            store.gets()
+        );
+        let published = read_object(
+            &(store as Arc<dyn object_store::ObjectStore>),
+            &commit_path(1),
+        )
+        .await?;
+        assert_eq!(published, bytes);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_ratified_commits_before_does_single_head_when_catalog_omits_latest_version()
+    -> Result<()> {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::test_store::ObservedStore;
+
+        let store = Arc::new(ObservedStore::default());
+        store
+            .put(&commit_path(49), "49\n".into())
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let object_store = store.clone() as Arc<dyn object_store::ObjectStore>;
+        let url = test_table_url()?;
+        let log_store = default_logstore(object_store.clone(), object_store, &url, &StorageConfig);
+        let response = ratified(-1, &[]);
+        let published = publish_ratified_commits_before(&log_store, &response, 50).await;
+        assert_eq!(published.version, Some(49));
+        assert_eq!(published.failure, None);
+        assert_eq!(store.heads(), vec![commit_path(49)]);
+        Ok(())
+    }
+
+    #[test]
+    fn commit_errors_preserve_non_retryable_and_commit_state_unknown_causes() {
+        use sail_common_datafusion::error::{
+            CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
+        };
+
+        struct NoPythonError;
+        impl PythonErrorCauseExtractor for NoPythonError {
+            fn extract(_: &(dyn std::error::Error + 'static)) -> Option<PythonErrorCause> {
+                None
+            }
+        }
+
+        let conflict = commit_conflict_error("version 2 taken");
+        let cause = CommonErrorCause::new::<NoPythonError>(&conflict);
+        assert!(!cause.is_retryable());
+        assert!(
+            cause
+                .to_string()
+                .contains("Delta catalog commit conflict: version 2 taken"),
+            "{cause}"
+        );
+
+        let staged = CatalogManagedStagedCommit {
+            version: 2,
+            file_name: format!("{:020}.a.json", 2),
+            file_size: 2,
+            file_modification_timestamp: 1,
+            in_commit_timestamp: 1,
+            staged_path: log_file("2.a"),
+            log_bytes: Bytes::from_static(b"{}\n"),
+            domain_metadata: vec![],
+            metrics: Default::default(),
+        };
+        let unknown = commit_state_unknown_error(&staged, CatalogError::External("timeout".into()));
+        let cause = CommonErrorCause::new::<NoPythonError>(&unknown);
+        assert!(
+            matches!(cause, CommonErrorCause::CommitStateUnknown(_)),
+            "{cause:?}"
+        );
+        assert!(!cause.is_retryable());
+    }
+
+    #[test]
+    fn retry_backoff_honors_retry_after_and_applies_jitter() {
+        assert_eq!(
+            parse_retry_after_from_message("HTTP 429 Too Many Requests (Retry-After: 5)"),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_retry_after_from_message("throttled retry-after=120"),
+            Some(MAX_RETRY_AFTER)
+        );
+        assert_eq!(parse_retry_after_from_message("HTTP 429 throttled"), None);
+
+        let base = Duration::from_millis(200);
+        for _ in 0..16 {
+            let d = retry_backoff_with_jitter(base, None);
+            assert!(d >= Duration::from_millis(100) && d <= base, "{d:?}");
+            let with_ra = retry_backoff_with_jitter(base, Some(Duration::from_secs(2)));
+            assert!(
+                with_ra >= Duration::from_secs(2) && with_ra <= Duration::from_millis(2500),
+                "{with_ra:?}"
+            );
+        }
     }
 }

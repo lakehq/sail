@@ -214,3 +214,12 @@ Feature: schema_of_variant_agg
       Then query result
         | result                       |
         | OBJECT<`a, b`: DECIMAL(3,2)> |
+
+    Scenario: schema_of_variant_agg widens decimal and double values
+      When query
+        """
+        SELECT schema_of_variant_agg(parse_json(v)) AS result FROM VALUES ('1.1'), ('1e0') AS t(v)
+        """
+      Then query result
+        | result |
+        | DOUBLE |

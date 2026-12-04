@@ -17,11 +17,11 @@ use crate::delta_log::LogStore;
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::schema::{
     ColumnMappingBase, add_type_widening_metadata, assign_column_mapping, collect_type_changes,
-    column_mapping_metadata_only, column_mapping_mode, evolve_schema, format_type_change_path,
-    get_physical_schema, inject_default_expressions, inject_generation_expressions,
-    inject_identity_columns, is_supported_type_change_for_schema_evolution,
-    metadata_for_create_with_struct_type, normalize_delta_schema, protocol_can_write_type_widening,
-    protocol_for_metadata, schema_contains_type_widening_metadata, strip_column_mapping_metadata,
+    column_mapping_mode, evolve_schema, format_type_change_path, get_physical_schema,
+    inject_default_expressions, inject_generation_expressions, inject_identity_columns,
+    is_supported_type_change_for_schema_evolution, metadata_for_create_with_struct_type,
+    normalize_delta_schema, protocol_can_write_type_widening, protocol_for_metadata,
+    schema_contains_type_widening_metadata, strip_column_mapping_metadata,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
@@ -299,7 +299,6 @@ pub fn prepare_delta_write_context(
     sink_mode: &PhysicalSinkMode,
     table_exists: bool,
     input_schema: &SchemaRef,
-    create_table_schema: Option<&SchemaRef>,
     create_actions: Option<&(Protocol, Metadata)>,
     operation_override: Option<DeltaOperation>,
 ) -> Result<DeltaWriteContext> {
@@ -381,21 +380,10 @@ pub fn prepare_delta_write_context(
 
             let mut configuration = metadata_configuration.clone();
             let metadata_schema = if !matches!(effective_mode, ColumnMappingMode::None) {
-                // A table that is created before the data is written has the column
-                // mapping of the schema that it is created with.
-                let assigned = create_table_schema
-                    .map(|schema| {
-                        StructType::try_from(normalize_delta_schema(schema))
-                            .map(|schema| column_mapping_metadata_only(&schema))
-                    })
-                    .transpose()
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 let annotated_schema = assign_column_mapping(
                     &kernel_schema,
                     effective_mode,
-                    assigned
-                        .as_ref()
-                        .map_or(ColumnMappingBase::After(0), ColumnMappingBase::Assigned),
+                    ColumnMappingBase::After(0),
                     &mut configuration,
                 );
                 annotated_schema_opt = Some(annotated_schema.clone());
@@ -1062,7 +1050,6 @@ mod tests {
                 &PhysicalSinkMode::Overwrite,
                 true,
                 &input,
-                None,
                 None,
                 None,
             )?;

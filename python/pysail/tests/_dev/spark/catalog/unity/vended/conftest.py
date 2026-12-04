@@ -11,6 +11,7 @@ credentials of its own, so every storage request that succeeds used credentials 
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -25,6 +26,7 @@ import requests
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWaitStrategy
 
+from pysail.testing._dev.containers.unity import pull_image
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 
@@ -127,14 +129,20 @@ class VendedStorage:
                     (api.get("name"), api.get("object", ""), api.get("statusCode"), audit.get("accessKey"))
                 )
 
+    def has_requests(self) -> bool:
+        with self.lock:
+            return bool(self.requests)
+
     def settled(self) -> tuple[list, list]:
         """Returns the credentials issued and the storage requests, once no more requests are reported."""
         count = -1
-        while count != len(self.requests):
-            count = len(self.requests)
+        while True:
+            with self.lock:
+                current = len(self.requests)
+                if current == count:
+                    return list(self.issued), list(self.requests)
+            count = current
             time.sleep(0.5)
-        with self.lock:
-            return list(self.issued), list(self.requests)
 
 
 def _handler(storage: VendedStorage) -> type[BaseHTTPRequestHandler]:
@@ -177,40 +185,49 @@ def _wait_for(url: str) -> None:
 @pytest.fixture(scope="module")
 def vended_storage() -> Generator[VendedStorage, None, None]:
     """Start the object store, which reports each request to the test."""
+    pull_image(_STORE_IMAGE)
     storage = VendedStorage()
     server = ThreadingHTTPServer(("0.0.0.0", 0), _handler(storage))  # noqa: S104
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    hook = f"http://{_HOST}:{server.server_address[1]}"
-    container = (
-        DockerContainer(_STORE_IMAGE)
-        .with_exposed_ports(9000)
-        .with_env("MINIO_ROOT_USER", _STORE_USER)
-        .with_env("MINIO_ROOT_PASSWORD", _STORE_PASSWORD)
-        .with_env("MINIO_AUDIT_WEBHOOK_ENABLE_test", "on")
-        .with_env("MINIO_AUDIT_WEBHOOK_ENDPOINT_test", f"{hook}/audit")
-        .with_command("server /data")
-        .with_kwargs(extra_hosts={_HOST: "host-gateway"})
-        .waiting_for(HttpWaitStrategy(9000, "/minio/health/ready").with_startup_timeout(120))
-    )
-    with container:
-        host = container.get_container_host_ip()
-        host = "127.0.0.1" if host in {"localhost", "::1"} else host
-        storage.endpoint = f"http://{host}:{container.get_exposed_port(9000)}"
-        storage.client("s3").create_bucket(Bucket=_BUCKET)
-        storage.hook = hook
-        # The object store reports the request above to the test. Without the report, the
-        # containers cannot reach the test, so the storage requests and the credentials
-        # cannot be observed, and Unity Catalog cannot get credentials either.
-        deadline = time.monotonic() + _HOOK_TIMEOUT_SECONDS
-        while not storage.requests and time.monotonic() < deadline:
-            time.sleep(0.5)
-        if not storage.requests:
-            pytest.skip(
-                f"the containers cannot reach the test process at {hook} "
-                "(host.docker.internal is not routed to this host, or a firewall blocks it)"
-            )
-        yield storage
-    server.shutdown()
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    try:
+        hook = f"http://{_HOST}:{server.server_address[1]}"
+        container = (
+            DockerContainer(_STORE_IMAGE)
+            .with_exposed_ports(9000)
+            .with_env("MINIO_ROOT_USER", _STORE_USER)
+            .with_env("MINIO_ROOT_PASSWORD", _STORE_PASSWORD)
+            .with_env("MINIO_AUDIT_WEBHOOK_ENABLE_test", "on")
+            .with_env("MINIO_AUDIT_WEBHOOK_ENDPOINT_test", f"{hook}/audit")
+            .with_command("server /data")
+            .with_kwargs(extra_hosts={_HOST: "host-gateway"})
+            .waiting_for(HttpWaitStrategy(9000, "/minio/health/ready").with_startup_timeout(120))
+        )
+        with container:
+            host = container.get_container_host_ip()
+            host = "127.0.0.1" if host in {"localhost", "::1"} else host
+            storage.endpoint = f"http://{host}:{container.get_exposed_port(9000)}"
+            storage.client("s3").create_bucket(Bucket=_BUCKET)
+            storage.hook = hook
+            # The object store reports the request above to the test. Without the report, the
+            # containers cannot reach the test, so the storage requests and the credentials
+            # cannot be observed, and Unity Catalog cannot get credentials either.
+            deadline = time.monotonic() + _HOOK_TIMEOUT_SECONDS
+            while not storage.has_requests() and time.monotonic() < deadline:
+                time.sleep(0.5)
+            if not storage.has_requests():
+                message = (
+                    f"the containers cannot reach the test process at {hook} "
+                    "(host.docker.internal is not routed to this host, or a firewall blocks it)"
+                )
+                if os.environ.get("CI"):
+                    pytest.fail(message)
+                pytest.skip(message)
+            yield storage
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=5)
 
 
 @pytest.fixture(scope="module")
@@ -237,6 +254,7 @@ def vended_unity_url(
             ).with_startup_timeout(120)
         )
     )
+    pull_image(_UNITY_IMAGE)
     with container:
         url = f"http://{container.get_container_host_ip()}:{container.get_exposed_port(8080)}/api/2.1/unity-catalog"
         _wait_for(f"{url}/catalogs")

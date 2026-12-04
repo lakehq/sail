@@ -86,7 +86,27 @@ message ExtendedPhysicalPlanNode {
     TailExecNode tail = 69;
     IcebergImportedExecNode iceberg_imported = 70;
     bytes unsupported_iceberg_row_scan_schema = 71;
+    RangePartitionSampleExecNode range_partition_sample = 72;
+    RangePartitionResampleExecNode range_partition_resample = 73;
+    RangeSplitPointsExecNode range_split_points = 74;
+    RangeChannelExecNode range_channel = 75;
+    RangeResampleExecNode range_resample = 76;
+    RangeResampleDecisionExecNode range_resample_decision = 77;
+    HivePartitionWriteExecNode hive_partition_write = 78;
+    ParquetWriteExecNode parquet_write = 79;
+    FileWriteCommitExecNode file_write_commit = 80;
+    ArrowSinkExecNode arrow_sink = 81;
+    EmptyGroupingSetsExecNode empty_grouping_sets = 82;
   }
+}
+
+// The child is the native aggregate. Its flattened group masks lose the number of empty sets.
+message EmptyGroupingSetsExecNode {
+  uint64 group_count = 1;
+}
+
+message HivePartitionWriteExecNode {
+  bytes input = 1;
 }
 
 message IdentityGenerateExecNode {
@@ -317,6 +337,7 @@ message ExtendedScalarUdf {
     SparkSchemaOfXmlUdf spark_schema_of_xml = 43;
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
+    SparkFloatToDecimalUdf spark_float_to_decimal = 46;
   }
 }
 
@@ -425,6 +446,12 @@ message SparkSequenceUdf {
 
 message SparkToStringUdf {
   optional string timezone = 1;
+}
+
+message SparkFloatToDecimalUdf {
+  uint32 precision = 1;
+  int32 scale = 2;
+  bool null_on_overflow = 3;
 }
 
 message SparkDateFormatUdf {
@@ -838,6 +865,7 @@ message ParquetExecNode {
 
 message ArrowExecNode {
   bytes base_config = 1;
+  StructFieldMatching struct_field_matching = 2;
 }
 
 message TextExecNode {
@@ -853,6 +881,7 @@ message BinarySourceExecNode {
 
 message AvroExecNode {
   bytes base_config = 1;
+  StructFieldMatching struct_field_matching = 2;
 }
 
 message WorkTableExecNode {
@@ -889,12 +918,14 @@ message PartitionedTopKExecNode {
   uint64 partition_prefix_len = 2;
   uint64 fetch = 3;
   PartitionedTopKWindowFnKind window_fn_kind = 4;
+  optional bytes ranking_field = 5;
 }
 
 enum PartitionedTopKWindowFnKind {
   PARTITIONED_TOP_K_WINDOW_FN_KIND_UNSPECIFIED = 0;
   PARTITIONED_TOP_K_WINDOW_FN_KIND_ROW_NUMBER = 1;
   PARTITIONED_TOP_K_WINDOW_FN_KIND_RANK = 2;
+  PARTITIONED_TOP_K_WINDOW_FN_KIND_DENSE_RANK = 3;
 }
 
 message AppendMode {}
@@ -995,11 +1026,13 @@ message DeltaScanByAddsExecNode {
   optional bytes pushdown_filter = 8;
   int64 version = 9;
   optional bytes statistics = 10;
+  reserved 11;
+  reserved "lakehouse_table_json";
   // The catalog commits that the snapshot of the plan was loaded with, for a catalog-managed
   // table. The scan loads the table with them.
-  string catalog_managed_commits_json = 11;
-  repeated PhysicalProjectionExpr input_file_projection = 12;
-  bool preserve_file_groups = 13;
+  string catalog_managed_commits_json = 12;
+  repeated PhysicalProjectionExpr input_file_projection = 13;
+  bool preserve_file_groups = 14;
   // TODO: Consider snapshot hints (partition columns, kernel schema) to avoid worker log reads.
 }
 
@@ -1054,9 +1087,42 @@ message TextSinkExecNode {
   optional PhysicalSortExprNodeCollection sort_order = 6;
 }
 
+// The input is carried by the enclosing extension node.
+message ArrowSinkExecNode {
+  bytes base_config = 1;
+  string compression = 2;
+  optional int32 compression_level = 3;
+  uint64 alignment = 4;
+  optional PhysicalSortExprNodeCollection sort_order = 5;
+}
+
 message FileDeleteExecNode {
   string object_store_url = 1;
   string path = 2;
+}
+
+message ParquetWriteExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string table_path = 3;
+  string write_id = 4;
+  repeated string partition_columns = 5;
+  bytes options = 6;
+  string file_suffix = 7;
+  LexOrdering ordering = 8;
+  bool write_sorting_columns = 9;
+  uint64 max_open_files_per_task = 10;
+  bytes schema = 11;
+  uint64 max_records_per_file = 12;
+}
+
+message FileWriteCommitExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string table_path = 3;
+  string write_id = 4;
+  bool overwrite = 5;
+  bool write_success_file = 6;
 }
 
 message StreamCollectorExecNode {
@@ -1112,6 +1178,46 @@ message SeededRandomColumn {
 enum PartitionSeed {
   PARTITION_SEED_OFFSET = 0;
   PARTITION_SEED_JAVA_RANDOM = 1;
+}
+
+message RangePartitionSampleExecNode {
+  bytes input = 1;
+  uint64 sample_size = 2;
+}
+
+message RangePartitionResampleExecNode {
+  bytes input = 1;
+  double fraction = 2;
+  repeated uint64 partitions = 3;
+}
+
+message RangeSampleOptions {
+  repeated SortOptions sort_options = 1;
+  uint64 num_partitions = 2;
+  double sample_size = 3;
+  uint64 partition_sample_size = 4;
+}
+
+message RangeSplitPointsExecNode {
+  bytes sample = 1;
+  bytes resample = 2;
+  RangeSampleOptions options = 3;
+}
+
+message RangeResampleDecisionExecNode {
+  bytes sample = 1;
+  RangeSampleOptions options = 2;
+}
+
+message RangeResampleExecNode {
+  bytes input = 1;
+  bytes decisions = 2;
+}
+
+message RangeChannelExecNode {
+  bytes input = 1;
+  bytes split_points = 2;
+  LexOrdering ordering = 3;
 }
 
 message CoalesceExecNode {
@@ -1219,6 +1325,18 @@ message IcebergCommitExecNode {
   }
   // Typed private replacement metadata and staged catalog identity, never a live guard.
   optional string table_replacement_json = 11;
+  // Target branch name for branch commits; absent means "main".
+  optional string target_branch = 12;
+  // Stage the snapshot only without advancing any branch ref (spark.wap.id).
+  bool stage_only = 13;
+  // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
+  bool create_branch_if_missing = 14;
+  optional IcebergOverwriteFilter overwrite_filter = 15;
+}
+
+message IcebergOverwriteFilter {
+  bytes predicate = 1;
+  bytes probe_schema = 2;
 }
 
 message IcebergRewriteDataFilesOutput {
@@ -1393,6 +1511,8 @@ message IcebergProcedureExecNode {
   bytes input = 3;
   // JSON-encoded RewriteDataFilesPlan. Empty for other procedures.
   string rewrite_data_files = 4;
+  // JSON-encoded Iceberg Predicate for procedure filtering. Empty when omitted.
+  string predicate = 5;
 }
 
 message BarrierExecNode {
