@@ -1999,3 +1999,145 @@ async fn test_create_table_variant_column_depends_on_delta_api() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_get_table_preserves_variant_extension_for_top_level_and_nested_column_mapping()
+-> CatalogResult<()> {
+    let server = MockServer::start().await;
+    let struct_type_json = serde_json::json!({
+        "name": "s",
+        "type": {
+            "type": "struct",
+            "fields": [{
+                "name": "nv",
+                "type": "variant",
+                "nullable": true,
+                "metadata": {}
+            }]
+        },
+        "nullable": true,
+        "metadata": {}
+    })
+    .to_string();
+    let array_type_json = serde_json::json!({
+        "name": "a",
+        "type": {
+            "type": "array",
+            "elementType": "variant",
+            "containsNull": true
+        },
+        "nullable": true,
+        "metadata": {}
+    })
+    .to_string();
+    let map_type_json = serde_json::json!({
+        "name": "m",
+        "type": {
+            "type": "map",
+            "keyType": "string",
+            "valueType": "variant",
+            "valueContainsNull": true
+        },
+        "nullable": true,
+        "metadata": {}
+    })
+    .to_string();
+    Mock::given(method("GET"))
+        .and(path_regex("^/tables/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "nested_variants",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "table_id": DELTA_TABLE_ID,
+            "properties": {
+                "delta.columnMapping.mode": "name",
+                "delta.feature.catalogManaged": "supported",
+                "io.unitycatalog.tableId": DELTA_TABLE_ID
+            },
+            "columns": [
+                {
+                    "name": "v",
+                    "type_name": "VARIANT",
+                    "type_text": "variant",
+                    "type_json": "{\"name\":\"v\",\"type\":\"variant\",\"nullable\":true,\"metadata\":{}}",
+                    "nullable": true,
+                    "position": 0
+                },
+                {
+                    "name": "s",
+                    "type_name": "STRUCT",
+                    "type_text": "struct<nv:variant>",
+                    "type_json": struct_type_json,
+                    "nullable": true,
+                    "position": 1
+                },
+                {
+                    "name": "a",
+                    "type_name": "ARRAY",
+                    "type_text": "array<variant>",
+                    "type_json": array_type_json,
+                    "nullable": true,
+                    "position": 2
+                },
+                {
+                    "name": "m",
+                    "type_name": "MAP",
+                    "type_text": "map<string,variant>",
+                    "type_json": map_type_json,
+                    "nullable": true,
+                    "position": 3
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"])?;
+    let status = provider.get_table(&database, "nested_variants").await?;
+    let TableKind::Table { columns, .. } = status.kind else {
+        return Err(CatalogError::Internal("expected table status".to_string()));
+    };
+    assert_eq!(columns.len(), 4);
+
+    let v_field = columns[0].field();
+    assert!(
+        sail_common_datafusion::variant::is_variant_arrow_field(&v_field),
+        "top-level variant column missing extension metadata: {v_field:?}"
+    );
+
+    let DataType::Struct(s_fields) = columns[1].field().data_type().clone() else {
+        return Err(CatalogError::Internal("expected struct column".to_string()));
+    };
+    assert!(
+        sail_common_datafusion::variant::is_variant_arrow_field(s_fields[0].as_ref()),
+        "struct<nv: variant> missing extension metadata: {:?}",
+        s_fields[0]
+    );
+
+    let DataType::List(a_element) = columns[2].field().data_type().clone() else {
+        return Err(CatalogError::Internal("expected array column".to_string()));
+    };
+    assert!(
+        sail_common_datafusion::variant::is_variant_arrow_field(a_element.as_ref()),
+        "array<variant> element missing extension metadata: {a_element:?}"
+    );
+
+    let DataType::Map(m_entries, _) = columns[3].field().data_type().clone() else {
+        return Err(CatalogError::Internal("expected map column".to_string()));
+    };
+    let DataType::Struct(m_fields) = m_entries.data_type() else {
+        return Err(CatalogError::Internal(
+            "expected map entries struct".to_string(),
+        ));
+    };
+    assert!(
+        sail_common_datafusion::variant::is_variant_arrow_field(m_fields[1].as_ref()),
+        "map<string, variant> value missing extension metadata: {:?}",
+        m_fields[1]
+    );
+    Ok(())
+}

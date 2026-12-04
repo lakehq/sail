@@ -603,8 +603,16 @@ impl DeltaSnapshot {
                 .cmp(&right.app_id)
                 .then(left.version.cmp(&right.version))
         });
-        let mut domain_metadata = self.domain_metadata.values().cloned().collect::<Vec<_>>();
+        let mut domain_metadata = self
+            .domain_metadata
+            .values()
+            .filter(|d| !d.removed)
+            .cloned()
+            .collect::<Vec<_>>();
         domain_metadata.sort_by(|left, right| left.domain.cmp(&right.domain));
+        let domain_metadata = (self.protocol.may_have_domain_metadata()
+            || !domain_metadata.is_empty())
+        .then_some(domain_metadata);
 
         Ok(Some(VersionChecksum {
             txn_id,
@@ -614,7 +622,7 @@ impl DeltaSnapshot {
             num_protocol: 1,
             in_commit_timestamp_opt,
             set_transactions: (!set_transactions.is_empty()).then_some(set_transactions),
-            domain_metadata: (!domain_metadata.is_empty()).then_some(domain_metadata),
+            domain_metadata,
             metadata: self.metadata.clone(),
             protocol: self.protocol.clone(),
             // TODO(protocol-hardening): Populate optional protocol fields when we can do so
@@ -2112,6 +2120,32 @@ mod tests {
             }],
         );
         assert_eq!(active_snapshot.row_tracking_high_water_mark()?, Some(42));
+        Ok(())
+    }
+
+    #[test]
+    fn version_checksum_serializes_empty_domain_metadata_array_when_feature_enabled()
+    -> crate::spec::DeltaResult<()> {
+        let domain_protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::DomainMetadata]));
+        let domain_snapshot = test_snapshot(domain_protocol, test_metadata([]), Vec::new());
+        let domain_crc = domain_snapshot
+            .build_version_checksum(None, None)?
+            .ok_or_else(|| crate::spec::DeltaError::generic("expected checksum"))?;
+        assert_eq!(domain_crc.domain_metadata, Some(vec![]));
+        let domain_json = serde_json::to_value(&domain_crc)?;
+        assert_eq!(
+            domain_json.get("domainMetadata"),
+            Some(&serde_json::json!([]))
+        );
+
+        let plain_protocol = Protocol::new(1, 2, None, None);
+        let plain_snapshot = test_snapshot(plain_protocol, test_metadata([]), Vec::new());
+        let plain_crc = plain_snapshot
+            .build_version_checksum(None, None)?
+            .ok_or_else(|| crate::spec::DeltaError::generic("expected checksum"))?;
+        assert_eq!(plain_crc.domain_metadata, None);
+        let plain_json = serde_json::to_value(&plain_crc)?;
+        assert!(plain_json.get("domainMetadata").is_none());
         Ok(())
     }
 }

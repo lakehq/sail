@@ -110,10 +110,21 @@ impl DataSource for IcebergLakeSource {
     }
 
     fn validate_write_options(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<()> {
-        let (clean_options, _) =
+        let (clean_options, table_properties) =
             split_iceberg_write_options_and_table_properties(options.to_vec())?;
+        let variant_shredding_option_presence =
+            IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
         let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
         validate_overwrite_mode(iceberg_options.overwrite_mode.as_deref())?;
+        let (_, properties) =
+            crate::properties::metadata_properties_from_table_properties(&table_properties)?;
+        crate::operations::replacement::validate_replacement_properties(&properties)?;
+        crate::table::metadata_loader::MetadataFileCodec::from_properties(&properties)?;
+        let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
+        writer_options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
+        writer_options.target_file_size(&properties)?;
+        writer_options.parquet_properties(&properties)?;
+        writer_options.variant_shredding_config(&properties)?;
         Ok(())
     }
 
@@ -2371,6 +2382,75 @@ mod tests {
             }];
             source.validate_write_options(&state, &valid)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_write_options_rejects_invalid_table_write_properties() -> Result<()> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let state = ctx.state();
+        let source = IcebergLakeSource;
+
+        let cases = [
+            (
+                "write.parquet.compression-codec",
+                "bogus_codec",
+                "Unsupported Iceberg Parquet compression codec: bogus_codec",
+            ),
+            (
+                "write.format.default",
+                "avro",
+                "unsupported Iceberg replacement file format avro for write.format.default; only parquet is supported",
+            ),
+            (
+                "write.delete.format.default",
+                "orc",
+                "unsupported Iceberg replacement file format orc for write.delete.format.default; only parquet is supported",
+            ),
+            (
+                "write.metadata.compression-codec",
+                "lz4",
+                "Unsupported Iceberg metadata compression codec: lz4",
+            ),
+            (
+                "format-version",
+                "99",
+                "cannot use unsupported Iceberg table format version v99",
+            ),
+        ];
+
+        for (key, value, expected) in cases {
+            let layers = vec![OptionLayer::TablePropertyList {
+                items: vec![(key.to_string(), value.to_string())],
+            }];
+            match source.validate_write_options(&state, &layers) {
+                Err(err) => assert!(
+                    err.to_string().contains(expected),
+                    "key={key} value={value}: expected `{expected}`, got `{err}`"
+                ),
+                Ok(()) => return plan_err!("expected invalid property {key}={value} to fail"),
+            }
+        }
+
+        let valid = vec![OptionLayer::TablePropertyList {
+            items: vec![
+                ("format-version".to_string(), "2".to_string()),
+                ("write.format.default".to_string(), "parquet".to_string()),
+                (
+                    "write.delete.format.default".to_string(),
+                    "PARQUET".to_string(),
+                ),
+                (
+                    "write.parquet.compression-codec".to_string(),
+                    "zstd".to_string(),
+                ),
+                (
+                    "write.metadata.compression-codec".to_string(),
+                    "gzip".to_string(),
+                ),
+            ],
+        }];
+        source.validate_write_options(&state, &valid)?;
         Ok(())
     }
 }

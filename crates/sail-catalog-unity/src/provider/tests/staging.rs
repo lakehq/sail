@@ -1422,3 +1422,69 @@ async fn test_legacy_plan_lakehouse_create_honors_ignore_if_exists_on_concurrent
         "expected AlreadyExists for strict legacy create, got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn test_non_delta_replace_rejected_with_not_supported() {
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let expected = "Unity Catalog supports REPLACE for Delta tables only";
+
+    // Covers both existing and non-existent targets (server has no mocks mounted, proving
+    // rejection happens before any network call).
+    let server = MockServer::start().await;
+    let provider = mock_provider(&server, "main");
+
+    for (mode, is_write_precondition, is_external) in [
+        // REPLACE TABLE ... USING parquet (DDL and AS SELECT)
+        (CreateTableMode::Replace, false, false),
+        (CreateTableMode::Replace, true, false),
+        (CreateTableMode::Replace, false, true),
+        // CREATE OR REPLACE TABLE ... USING parquet (DDL, AS SELECT, existing & non-existent)
+        (CreateTableMode::CreateOrReplace, false, false),
+        (CreateTableMode::CreateOrReplace, false, true),
+        // df.write.format("parquet").mode("overwrite").saveAsTable(...)
+        (CreateTableMode::CreateOrReplace, true, false),
+        (CreateTableMode::CreateOrReplace, true, true),
+    ] {
+        let mut options = replace_options(mode, is_write_precondition);
+        options.format = "parquet".to_string();
+        options.is_external = is_external;
+        if is_external {
+            options.location = Some("s3://bucket/parquet_table".to_string());
+        }
+
+        let err = provider
+            .create_table_metadata_requirement(&options)
+            .unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::NotSupported(message) if message == expected),
+            "create_table_metadata_requirement({mode:?}, precondition={is_write_precondition}, external={is_external}): {err:?}"
+        );
+
+        let err = provider
+            .plan_lakehouse_create(
+                &database,
+                "pq_table",
+                lakehouse_create_request(options.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::NotSupported(message) if message == expected),
+            "plan_lakehouse_create({mode:?}, precondition={is_write_precondition}, external={is_external}): {err:?}"
+        );
+
+        let err = provider
+            .create_table(&database, "pq_table", options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::NotSupported(message) if message == expected),
+            "create_table({mode:?}, precondition={is_write_precondition}, external={is_external}): {err:?}"
+        );
+    }
+
+    assert!(
+        received_targets(&server).await.is_empty(),
+        "non-Delta REPLACE must not issue Unity Catalog HTTP requests"
+    );
+}

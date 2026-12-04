@@ -33,6 +33,9 @@ use sail_common_datafusion::catalog::{
     CommitAuthority, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement, TableStatus,
     TableStorageCredentials, identity_partition_fields,
 };
+use sail_common_datafusion::variant::{
+    is_marked_variant_storage_type, with_variant_extension_if_marked_storage,
+};
 use tokio::sync::OnceCell;
 
 use self::delta_api::DeltaCommitApi;
@@ -323,11 +326,25 @@ impl UnityCatalogProvider {
                     type_scale,
                     type_interval_type,
                 )?;
+                let nullable = nullable.unwrap_or(true);
+                let metadata = if is_marked_variant_storage_type(&data_type) {
+                    with_variant_extension_if_marked_storage(Field::new(
+                        &name,
+                        data_type.clone(),
+                        nullable,
+                    ))
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+                } else {
+                    Default::default()
+                };
                 Ok(TableColumnStatus {
-                    metadata: Default::default(),
+                    metadata,
                     name,
                     data_type,
-                    nullable: nullable.unwrap_or(true),
+                    nullable,
                     comment,
                     default: None,
                     generated_always_as: None,
@@ -972,6 +989,12 @@ impl CatalogProvider for UnityCatalogProvider {
         &self,
         options: &CreateTableOptions,
     ) -> CatalogResult<CreateTableMetadataRequirement> {
+        if options.mode.is_replace() && !options.format.eq_ignore_ascii_case("delta") {
+            return Err(CatalogError::NotSupported(
+                "Unity Catalog supports REPLACE for Delta tables only".to_string(),
+            ));
+        }
+
         if !options.sort_by.is_empty() {
             return Err(CatalogError::NotSupported(
                 "Open source Unity Catalog does not support SORT BY option".to_string(),

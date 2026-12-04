@@ -1161,3 +1161,130 @@ fn vended_gcs_and_azure_builders_rewrite_gcs_scheme_and_disable_skip_signature()
     );
     azure_builder.build().unwrap();
 }
+
+#[tokio::test]
+async fn invalidate_not_issued_from_error_matches_only_reporting_table() {
+    let session = registry();
+    let (stores, _, _, _) = memory_stores();
+    let loc_a = Url::parse("memory:///warehouse/t_a").unwrap();
+    let loc_b = Url::parse("memory:///warehouse/t_b").unwrap();
+    let reason_a = "the catalog did not issue storage credentials for table uc.default.t_a, so the storage credentials of the environment were used: UC_REFUSED_WRITE_403";
+    let reason_b = "the catalog did not issue storage credentials for table uc.default.t_b, so the storage credentials of the environment were used: UC_REFUSED_OTHER";
+
+    stores.set_not_issued(
+        &loc_a,
+        "owner_a",
+        StorageAccess::Read,
+        Duration::from_secs(300),
+    );
+    stores.set_not_issued(
+        &loc_a,
+        "owner_a",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    stores
+        .install_not_issued(&session, &loc_a, "owner_a", reason_a)
+        .unwrap();
+
+    stores.set_not_issued(
+        &loc_b,
+        "owner_b",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    stores
+        .install_not_issued(&session, &loc_b, "owner_b", reason_b)
+        .unwrap();
+
+    // Unrelated worker failure does not invalidate any negative cache entry.
+    assert!(!stores.invalidate_not_issued_from_error("task error: division by zero"));
+    assert!(stores.is_not_issued(&loc_a, "owner_a", StorageAccess::Read));
+    assert!(stores.is_not_issued(&loc_a, "owner_a", StorageAccess::ReadWrite));
+    assert!(stores.is_not_issued(&loc_b, "owner_b", StorageAccess::ReadWrite));
+
+    // Worker 403 containing `({reason_a})` invalidates `owner_a` (Read and ReadWrite) only.
+    let worker_error = format!(
+        "task error: External: PermissionDenied: Error performing PUT ... 403 Forbidden ({reason_a})"
+    );
+    assert!(stores.invalidate_not_issued_from_error(&worker_error));
+    assert!(!stores.is_not_issued(&loc_a, "owner_a", StorageAccess::Read));
+    assert!(!stores.is_not_issued(&loc_a, "owner_a", StorageAccess::ReadWrite));
+    assert!(stores.is_not_issued(&loc_b, "owner_b", StorageAccess::ReadWrite));
+
+    // Repeated call with the same error is a no-op once already invalidated.
+    assert!(!stores.invalidate_not_issued_from_error(&worker_error));
+}
+
+#[tokio::test]
+async fn prefix_routing_matches_percent_encoded_and_decoded_paths_for_spaces_and_utf8() {
+    let default_store = Arc::new(InMemory::new());
+    let ancestor_store = Arc::new(InMemory::new());
+    let space_store = Arc::new(InMemory::new());
+    let utf8_store = Arc::new(InMemory::new());
+    let routing = PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
+
+    let ancestor_url = Url::parse("s3://bucket/ice/db").unwrap();
+    let space_url = Url::parse("s3://bucket/ice/db/sp4/my table").unwrap();
+    let utf8_url = Url::parse("s3://bucket/ice/db/sp5/café").unwrap();
+
+    routing.set_route(
+        Path::from_url_path(ancestor_url.path()).unwrap(),
+        "ancestor",
+        Arc::clone(&ancestor_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&ancestor_store) as Arc<dyn ObjectStore>,
+    );
+    routing.set_route(
+        Path::from_url_path(space_url.path()).unwrap(),
+        "space_tbl",
+        Arc::clone(&space_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&space_store) as Arc<dyn ObjectStore>,
+    );
+    routing.set_route(
+        Path::from_url_path(utf8_url.path()).unwrap(),
+        "utf8_tbl",
+        Arc::clone(&utf8_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&utf8_store) as Arc<dyn ObjectStore>,
+    );
+
+    // 1. Delta-style decoded path (`Path::from_url_path`) routes to `space_store` / `utf8_store`.
+    let delta_space = Path::from_url_path("/ice/db/sp4/my%20table/part-0.parquet").unwrap();
+    routing
+        .put(&delta_space, "delta-space".into())
+        .await
+        .unwrap();
+    assert!(space_store.get(&delta_space).await.is_ok());
+    assert!(ancestor_store.get(&delta_space).await.is_err());
+
+    let delta_utf8 = Path::from_url_path("/ice/db/sp5/caf%C3%A9/part-0.parquet").unwrap();
+    routing.put(&delta_utf8, "delta-utf8".into()).await.unwrap();
+    assert!(utf8_store.get(&delta_utf8).await.is_ok());
+    assert!(ancestor_store.get(&delta_utf8).await.is_err());
+
+    // 2. Iceberg-style percent-preserved path (`Path::parse`) ALSO routes to the more-specific
+    //    `space_store` / `utf8_store` rather than falling back to `ancestor_store` or `default_store`.
+    let iceberg_space = Path::parse("ice/db/sp4/my%20table/metadata/v1.metadata.json").unwrap();
+    routing
+        .put(&iceberg_space, "ice-space".into())
+        .await
+        .unwrap();
+    assert!(space_store.get(&iceberg_space).await.is_ok());
+    assert!(ancestor_store.get(&iceberg_space).await.is_err());
+    assert!(default_store.get(&iceberg_space).await.is_err());
+    assert_eq!(read_bytes(&routing, &iceberg_space).await, b"ice-space");
+
+    let iceberg_utf8 = Path::parse("ice/db/sp5/caf%C3%A9/metadata/v1.metadata.json").unwrap();
+    routing.put(&iceberg_utf8, "ice-utf8".into()).await.unwrap();
+    assert!(utf8_store.get(&iceberg_utf8).await.is_ok());
+    assert!(ancestor_store.get(&iceberg_utf8).await.is_err());
+    assert!(default_store.get(&iceberg_utf8).await.is_err());
+
+    // 3. Encoded dot-traversal (`%2e%2e`) fails `Path::from_url_path` and never hijacks another route.
+    let traversal = Path::parse("other/%2e%2e/ice/db/sp4/my%20table/x.parquet").unwrap();
+    routing
+        .put(&traversal, "default-only".into())
+        .await
+        .unwrap();
+    assert!(default_store.get(&traversal).await.is_ok());
+    assert!(space_store.get(&traversal).await.is_err());
+}

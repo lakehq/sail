@@ -12,16 +12,21 @@ use sail_common::spec::{
     self, SAIL_LIST_FIELD_NAME, SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME,
     SAIL_MAP_VALUE_FIELD_NAME, SAIL_SPARK_UDT_METADATA_KEY, SPARK_METADATA_JSON_KEY,
 };
-use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_type};
+use sail_common_datafusion::variant::{
+    is_marked_variant_storage_type, is_variant_storage_type,
+    with_variant_extension_if_marked_storage,
+};
 
 use crate::r#gen;
 
 const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
 const ARROW_EXTENSION_METADATA_KEY: &str = "ARROW:extension:metadata";
+const ARROW_PARQUET_VARIANT_EXTENSION_NAME: &str = "arrow.parquet.variant";
 const PARQUET_VARIANT_EXTENSION_NAME: &str = "parquet.variant";
 
 /// Whether an Arrow field/type represents a Variant, either via Sail's internal storage
-/// marker or standard Arrow extension metadata (`ARROW:extension:name = parquet.variant`).
+/// marker or standard Arrow extension metadata (`ARROW:extension:name = arrow.parquet.variant`
+/// or `parquet.variant`).
 pub(crate) fn is_variant_type_with_metadata<'a>(
     data_type: &DataType,
     mut metadata: impl Iterator<Item = (&'a str, &'a str)>,
@@ -29,7 +34,11 @@ pub(crate) fn is_variant_type_with_metadata<'a>(
     is_marked_variant_storage_type(data_type)
         || (is_variant_storage_type(data_type)
             && metadata.any(|(key, value)| {
-                key == ARROW_EXTENSION_NAME_KEY && value == PARQUET_VARIANT_EXTENSION_NAME
+                key == ARROW_EXTENSION_NAME_KEY
+                    && matches!(
+                        value,
+                        ARROW_PARQUET_VARIANT_EXTENSION_NAME | PARQUET_VARIANT_EXTENSION_NAME
+                    )
             }))
 }
 
@@ -879,8 +888,10 @@ pub(crate) fn parse_complex_type_from_json_object(
                 }
             };
             Ok(DataType::List(Arc::new(
-                Field::new(SAIL_LIST_FIELD_NAME, element_type, contains_null)
-                    .with_metadata(metadata),
+                with_variant_extension_if_marked_storage(
+                    Field::new(SAIL_LIST_FIELD_NAME, element_type, contains_null)
+                        .with_metadata(metadata),
+                ),
             )))
         }
         "map" => {
@@ -934,8 +945,16 @@ pub(crate) fn parse_complex_type_from_json_object(
                     Field::new(
                         SAIL_MAP_FIELD_NAME,
                         DataType::Struct(Fields::from(vec![
-                            Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
-                            Field::new(SAIL_MAP_VALUE_FIELD_NAME, value_type, value_contains_null),
+                            with_variant_extension_if_marked_storage(Field::new(
+                                SAIL_MAP_KEY_FIELD_NAME,
+                                key_type,
+                                false,
+                            )),
+                            with_variant_extension_if_marked_storage(Field::new(
+                                SAIL_MAP_VALUE_FIELD_NAME,
+                                value_type,
+                                value_contains_null,
+                            )),
                         ])),
                         false,
                     )
@@ -987,9 +1006,9 @@ pub(crate) fn parse_complex_type_from_json_object(
                     }
                 };
 
-                fields.push(
+                fields.push(with_variant_extension_if_marked_storage(
                     Field::new(field_name, field_type, nullable).with_metadata(field_metadata),
-                );
+                ));
             }
 
             Ok(DataType::Struct(Fields::from(fields)))
@@ -1350,17 +1369,100 @@ mod tests {
             .map_err(|e| CatalogError::Internal(e.to_string()))?;
         assert!(matches!(type_name, r#gen::ColumnTypeName::Variant));
 
-        // The variant type is parsed when it is nested in complex types.
+        // The variant type is parsed when it is nested in complex types, and the nested
+        // Arrow field carries the Parquet variant extension metadata so Delta schema
+        // evolution under column mapping recognizes it as Variant rather than a plain struct.
         let field = json!({
             "name": "a",
             "type": {"type": "array", "elementType": "variant", "containsNull": true},
             "nullable": true,
-            "metadata": {}
+            "metadata": {
+                "delta.columnMapping.id": 4,
+                "delta.columnMapping.physicalName": "col-array"
+            }
         });
         let DataType::List(element) = parse_unity_type_json(&field.to_string())? else {
             return Err(CatalogError::Internal("expected a list".to_string()));
         };
         assert_eq!(element.data_type(), &data_type);
+        assert!(
+            sail_common_datafusion::variant::is_variant_arrow_field(element.as_ref()),
+            "array element missing variant extension: {element:?}"
+        );
+
+        for nv_metadata in [
+            json!({
+                "delta.columnMapping.id": 3,
+                "delta.columnMapping.physicalName": "col-nv"
+            }),
+            json!({}),
+        ] {
+            let struct_field = json!({
+                "name": "s",
+                "type": {
+                    "type": "struct",
+                    "fields": [{
+                        "name": "nv",
+                        "type": "variant",
+                        "nullable": true,
+                        "metadata": nv_metadata
+                    }]
+                },
+                "nullable": true,
+                "metadata": {
+                    "delta.columnMapping.id": 2,
+                    "delta.columnMapping.physicalName": "col-s"
+                }
+            });
+            let DataType::Struct(fields) = parse_unity_type_json(&struct_field.to_string())? else {
+                return Err(CatalogError::Internal("expected a struct".to_string()));
+            };
+            let nv = &fields[0];
+            assert_eq!(nv.name(), "nv");
+            assert_eq!(nv.data_type(), &data_type);
+            assert!(
+                sail_common_datafusion::variant::is_variant_arrow_field(nv.as_ref()),
+                "struct child missing variant extension: {nv:?}"
+            );
+            if nv_metadata
+                .get("delta.columnMapping.physicalName")
+                .is_some()
+            {
+                assert_eq!(
+                    nv.metadata()
+                        .get("delta.columnMapping.physicalName")
+                        .map(String::as_str),
+                    Some("col-nv")
+                );
+            }
+        }
+
+        let map_field = json!({
+            "name": "m",
+            "type": {
+                "type": "map",
+                "keyType": "string",
+                "valueType": "variant",
+                "valueContainsNull": true
+            },
+            "nullable": true,
+            "metadata": {
+                "delta.columnMapping.id": 5,
+                "delta.columnMapping.physicalName": "col-map"
+            }
+        });
+        let DataType::Map(entries, _) = parse_unity_type_json(&map_field.to_string())? else {
+            return Err(CatalogError::Internal("expected a map".to_string()));
+        };
+        let DataType::Struct(entry_fields) = entries.data_type() else {
+            return Err(CatalogError::Internal("expected map struct".to_string()));
+        };
+        assert_eq!(entry_fields[1].data_type(), &data_type);
+        assert!(
+            sail_common_datafusion::variant::is_variant_arrow_field(entry_fields[1].as_ref()),
+            "map value missing variant extension: {:?}",
+            entry_fields[1]
+        );
 
         // The variant type is a struct of its storage fields when a table is created
         // in a server that is not known to have the variant type.
@@ -1412,6 +1514,16 @@ mod tests {
             ),
             ("comment".to_string(), "payload".to_string()),
         ]);
+        let arrow_ext_metadata = Metadata::from([(
+            ARROW_EXTENSION_NAME_KEY.to_string(),
+            ARROW_PARQUET_VARIANT_EXTENSION_NAME.to_string(),
+        )]);
+        assert!(is_variant_type_with_metadata(
+            &unmarked_variant_storage,
+            arrow_ext_metadata
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        ));
 
         // Top-level column marked solely with `ARROW:extension:name = parquet.variant`.
         let unity_type = data_type_to_unity_type_with_metadata(

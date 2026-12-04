@@ -295,6 +295,11 @@ impl DriverActor {
                 self.reconcile_worker_demands(ctx);
             }
             TaskStatus::Failed => {
+                if let Some(stores) = self.vended_object_stores.as_ref()
+                    && let Some(error_message) = message.as_deref()
+                {
+                    stores.invalidate_not_issued_from_error(error_message);
+                }
                 // Some canceled tasks may report failed status due to closed streams,
                 // but it is fine to handle them as failed tasks again.
                 self.job_scheduler
@@ -1432,6 +1437,67 @@ mod tests {
             store.list_count() <= 3,
             "expected at most 3 LISTs, got {}",
             store.list_count()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_worker_task_invalidates_driver_not_issued_negative_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        use datafusion::execution::context::SessionConfig;
+        use sail_common_datafusion::catalog::StorageAccess;
+        use sail_object_store::{VendedObjectStores, VendedStoreFactory};
+
+        let mut system = ActorSystem::new();
+        let sink = system.spawn::<DriverActor>(test_driver_args("driver-not-issued-sink")?);
+        let mut ctx = ActorContext::new(&sink);
+        let mut actor = DriverActor::new(test_driver_args("driver-not-issued")?);
+
+        let factory: VendedStoreFactory =
+            Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
+        let stores = Arc::new(VendedObjectStores::with_factory(factory));
+        let session = SessionContext::new_with_config(
+            SessionConfig::new().with_extension(Arc::clone(&stores)),
+        );
+        let location = Url::parse("memory://test/wh/t_neg_w")?;
+        session.register_object_store(&location, Arc::new(InMemory::new()));
+
+        let reason = "the catalog did not issue storage credentials for table uc.default.t_neg_w, so the storage credentials of the environment were used: UC_REFUSED_WRITE_403";
+        stores.set_not_issued(
+            &location,
+            "owner_neg_w",
+            StorageAccess::ReadWrite,
+            Duration::from_secs(300),
+        );
+        stores.install_not_issued(
+            session.runtime_env().object_store_registry.as_ref(),
+            &location,
+            "owner_neg_w",
+            reason,
+        )?;
+        assert!(stores.is_not_issued(&location, "owner_neg_w", StorageAccess::ReadWrite));
+
+        actor.vended_object_stores = Some(Arc::clone(&stores));
+        let _ = actor.handle_update_task(
+            &mut ctx,
+            TaskKey {
+                job_id: 1.into(),
+                stage: 0,
+                partition: 0,
+                attempt: 0,
+            },
+            TaskStatus::Failed,
+            Some(format!(
+                "task error: External: PermissionDenied: 403 Forbidden ({reason})"
+            )),
+            None,
+            Some(1),
+        );
+        assert!(
+            !stores.is_not_issued(&location, "owner_neg_w", StorageAccess::ReadWrite),
+            "driver must invalidate negative cache when a worker task fails on a NotIssued route"
         );
         Ok(())
     }

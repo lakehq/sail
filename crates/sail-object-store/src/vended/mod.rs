@@ -671,6 +671,47 @@ impl VendedObjectStores {
             .is_some_and(|store| store.not_issued_failed(&prefix, owner))
     }
 
+    /// Invalidates cached `not_issued` entries whose catalog refusal reason appears
+    /// in a failed task error message (formatted as `({reason})` by `NotIssued`).
+    ///
+    /// In cluster mode, worker tasks execute against their own [`VendedObjectStores`]
+    /// instance and cannot directly flip the driver's local `not_issued_failed` flag.
+    /// Calling this on the driver when a task fails restores parity with local mode
+    /// so the next statement asks the catalog again immediately.
+    pub fn invalidate_not_issued_from_error(&self, error_message: &str) -> bool {
+        if self.routes_version.load(Ordering::Acquire) == 0 || error_message.is_empty() {
+            return false;
+        }
+        if lock_unpoisoned(&self.not_issued).is_empty() {
+            return false;
+        }
+        let matched: Vec<SessionRouteKey> = {
+            let session = self.session();
+            session
+                .routes
+                .iter()
+                .filter_map(|(key, route)| {
+                    route
+                        .not_issued
+                        .as_deref()
+                        .filter(|reason| error_contains_not_issued_reason(error_message, reason))
+                        .map(|_| key.clone())
+                })
+                .collect()
+        };
+        if matched.is_empty() {
+            return false;
+        }
+        let mut not_issued = lock_unpoisoned(&self.not_issued);
+        let before = not_issued.len();
+        not_issued.retain(|(owner, (scheme, authority), path, _), _| {
+            !matched.iter().any(|(m_owner, (m_scheme, m_auth, m_path))| {
+                m_owner == owner && m_scheme == scheme && m_auth == authority && m_path == path
+            })
+        });
+        not_issued.len() < before
+    }
+
     fn clear_not_issued_state(&self, owner: &str) {
         lock_unpoisoned(&self.not_issued).retain(|(x, _, _, _), _| x != owner);
         lock_unpoisoned(&self.reported_refused).remove(owner);
@@ -1442,6 +1483,17 @@ fn remove_owner_routes(stores: &HashMap<StoreKey, Arc<PrefixRoutingObjectStore>>
     for store in stores.values() {
         store.remove_routes(owner);
     }
+}
+
+fn error_contains_not_issued_reason(error_message: &str, reason: &str) -> bool {
+    if reason.is_empty() {
+        return false;
+    }
+    let bytes = error_message.as_bytes();
+    error_message.match_indices(reason).any(|(idx, _)| {
+        idx.checked_sub(1).and_then(|i| bytes.get(i)) == Some(&b'(')
+            && idx.checked_add(reason.len()).and_then(|end| bytes.get(end)) == Some(&b')')
+    })
 }
 
 fn session_fetch_callback(credentials: Arc<SessionCredentials>) -> StorageCredentialFetch {

@@ -1217,7 +1217,7 @@ impl PlanResolver<'_> {
         let lookup = Self::lookup_catalog_table(&manager, &catalog_table, state).await;
         let (lookup, write_options) = match lookup {
             Ok(x) => (x, Vec::new()),
-            Err(CatalogError::NotFound(_, _) | CatalogError::NotSupported(_)) => {
+            Err(CatalogError::NotFound(_, _)) => {
                 if !allow_lake_relation {
                     return Ok(None);
                 }
@@ -2798,5 +2798,244 @@ mod tests {
             .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
             .await;
         assert_eq!(credential_accesses(&catalog), vec![StorageAccess::Read]);
+    }
+
+    struct NotSupportedTableCatalog {
+        plan_create_calls: std::sync::atomic::AtomicUsize,
+        create_table_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl NotSupportedTableCatalog {
+        fn new() -> Self {
+            Self {
+                plan_create_calls: std::sync::atomic::AtomicUsize::new(0),
+                create_table_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl sail_catalog::provider::CatalogProvider for NotSupportedTableCatalog {
+        fn get_name(&self) -> &str {
+            "unity"
+        }
+
+        async fn get_database(
+            &self,
+            database: &sail_catalog::provider::Namespace,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::DatabaseStatus>
+        {
+            Ok(sail_common_datafusion::catalog::DatabaseStatus {
+                catalog: self.get_name().to_string(),
+                database: database.clone().into(),
+                comment: None,
+                location: None,
+                properties: vec![],
+            })
+        }
+
+        async fn get_table(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+            _table: &str,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
+            Err(CatalogError::NotSupported(
+                "Unity Catalog object unity.default.nt_view of type VIEW cannot be read or written as a table"
+                    .to_string(),
+            ))
+        }
+
+        async fn plan_lakehouse_create(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+            _table: &str,
+            _request: sail_catalog::lakehouse::LakehouseCreateRequest,
+        ) -> sail_catalog::error::CatalogResult<sail_catalog::lakehouse::LakehouseCreatePlan>
+        {
+            self.plan_create_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(CatalogError::Internal(
+                "plan_lakehouse_create should not be called".to_string(),
+            ))
+        }
+
+        async fn create_database(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+            _options: sail_catalog::provider::CreateDatabaseOptions,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::DatabaseStatus>
+        {
+            Err(CatalogError::NotSupported("unused".to_string()))
+        }
+
+        async fn list_databases(
+            &self,
+            _prefix: Option<&sail_catalog::provider::Namespace>,
+        ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::DatabaseStatus>>
+        {
+            Err(CatalogError::NotSupported("unused".to_string()))
+        }
+
+        async fn drop_database(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+            _options: sail_catalog::provider::DropDatabaseOptions,
+        ) -> sail_catalog::error::CatalogResult<()> {
+            Err(CatalogError::NotSupported("unused".to_string()))
+        }
+
+        async fn create_table(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+            _table: &str,
+            _options: sail_catalog::provider::CreateTableOptions,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
+            self.create_table_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(CatalogError::Internal(
+                "create_table should not be called".to_string(),
+            ))
+        }
+
+        async fn list_tables(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+        ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::TableStatus>>
+        {
+            Err(CatalogError::NotSupported("unused".to_string()))
+        }
+
+        async fn drop_table(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+            _table: &str,
+            _options: sail_catalog::provider::DropTableOptions,
+        ) -> sail_catalog::error::CatalogResult<()> {
+            Err(CatalogError::NotSupported("unused".to_string()))
+        }
+
+        async fn alter_table(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+            _table: &str,
+            _options: sail_catalog::provider::AlterTableOptions,
+        ) -> sail_catalog::error::CatalogResult<()> {
+            Err(CatalogError::NotSupported("unused".to_string()))
+        }
+
+        async fn create_view(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+            _view: &str,
+            _options: sail_catalog::provider::CreateViewOptions,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
+            Err(CatalogError::NotSupported("unused".to_string()))
+        }
+
+        async fn get_view(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+            _view: &str,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
+            Err(CatalogError::NotSupported("unused".to_string()))
+        }
+
+        async fn list_views(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+        ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::TableStatus>>
+        {
+            Err(CatalogError::NotSupported("unused".to_string()))
+        }
+
+        async fn drop_view(
+            &self,
+            _database: &sail_catalog::provider::Namespace,
+            _view: &str,
+            _options: sail_catalog::provider::DropViewOptions,
+        ) -> sail_catalog::error::CatalogResult<()> {
+            Err(CatalogError::NotSupported("unused".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_target_propagates_not_supported_instead_of_swallowing() -> PlanResult<()> {
+        let catalog = Arc::new(NotSupportedTableCatalog::new());
+        let manager = single_catalog_manager(catalog.clone())?;
+        let config = SessionConfig::new().with_extension(Arc::new(manager));
+        let ctx = SessionContext::new_with_config(config);
+        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new()?));
+        let table = spec::ObjectName::from(vec!["unity", "default", "nt_view"]);
+
+        for allow_lake_relation in [false, true] {
+            let Err(err) = resolver
+                .resolve_table_info_with_relation(
+                    &table,
+                    allow_lake_relation,
+                    LakehouseOperation::Write,
+                    &mut PlanResolverState::new(),
+                )
+                .await
+            else {
+                return Err(PlanError::internal(format!(
+                    "allow_lake_relation={allow_lake_relation}: expected NotSupported error"
+                )));
+            };
+            assert!(
+                matches!(&err, PlanError::NotSupported(msg) if msg.contains("cannot be read or written as a table")),
+                "allow_lake_relation={allow_lake_relation}: expected NotSupported, got {err:?}"
+            );
+        }
+
+        for mode in [
+            WriteMode::Append {
+                error_if_absent: true,
+            },
+            WriteMode::Append {
+                error_if_absent: false,
+            },
+            WriteMode::Truncate,
+            WriteMode::Replace {
+                error_if_absent: false,
+            },
+            WriteMode::SaveAsTableOverwrite {
+                replace_where: None,
+            },
+        ] {
+            let builder = WritePlanBuilder::new()
+                .with_target(WriteTarget::Table {
+                    table: table.clone(),
+                    column_match: WriteColumnMatch::ByPosition,
+                })
+                .with_mode(mode);
+            let Err(err) = resolver
+                .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
+                .await
+            else {
+                return Err(PlanError::internal("expected NotSupported error"));
+            };
+            assert!(
+                matches!(&err, PlanError::NotSupported(msg) if msg.contains("cannot be read or written as a table")),
+                "expected NotSupported, got {err:?}"
+            );
+        }
+
+        assert_eq!(
+            catalog
+                .plan_create_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            catalog
+                .create_table_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        Ok(())
     }
 }
