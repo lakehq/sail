@@ -28,7 +28,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 use partitioning::partition_ranges;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
-use stats::create_add;
+use stats::{StatsSelection, create_add};
 use uuid::Uuid;
 use variant_shredding::{
     VariantShreddingConfig, VariantShreddingPlan, apply_variant_shredding_plan,
@@ -75,8 +75,14 @@ pub struct WriterConfig {
     pub write_batch_size: usize,
     /// Number of indexed columns for statistics
     pub num_indexed_cols: i32,
-    /// Specific columns to collect stats from
+    /// Specific columns to collect stats from (overrides `num_indexed_cols`)
     pub stats_columns: Option<Vec<ColumnName>>,
+    /// Columns that must always have stats collected (e.g. clustering columns),
+    /// in addition to `stats_columns` or the first `num_indexed_cols` columns.
+    pub required_stats_columns: Vec<ColumnName>,
+    /// Whether `required_stats_columns` should be matched case-insensitively
+    /// (true when column mapping is disabled).
+    pub required_stats_case_insensitive: bool,
     /// Top-level data columns that must not appear in Delta stats.
     pub stats_excluded_columns: HashSet<String>,
     /// Variant shredding behavior for data files written by this writer.
@@ -113,9 +119,22 @@ impl WriterConfig {
             write_batch_size,
             num_indexed_cols,
             stats_columns,
+            required_stats_columns: Vec::new(),
+            required_stats_case_insensitive: false,
             stats_excluded_columns,
             variant_shredding,
         }
+    }
+
+    /// Configure columns that must always have statistics collected (such as clustering columns).
+    pub fn with_required_stats_columns(
+        mut self,
+        required_stats_columns: Vec<ColumnName>,
+        case_insensitive: bool,
+    ) -> Self {
+        self.required_stats_columns = required_stats_columns;
+        self.required_stats_case_insensitive = case_insensitive;
+        self
     }
 
     /// Schema of files written to disk (without partition columns)
@@ -282,7 +301,11 @@ impl DeltaWriter {
             self.config.num_indexed_cols,
             self.config.stats_columns.clone(),
             self.config.stats_excluded_columns.clone(),
-        )?;
+        )?
+        .with_required_stats_columns(
+            self.config.required_stats_columns.clone(),
+            self.config.required_stats_case_insensitive,
+        );
 
         self.current_writer = Some(writer);
         Ok(())
@@ -360,6 +383,8 @@ pub struct PartitionWriter {
     files_written: Vec<Add>,
     num_indexed_cols: i32,
     stats_columns: Option<Vec<ColumnName>>,
+    required_stats_columns: Vec<ColumnName>,
+    required_stats_case_insensitive: bool,
     stats_excluded_columns: HashSet<String>,
     repeated_null_counts: HashMap<ColumnName, u64>,
 }
@@ -389,6 +414,8 @@ impl PartitionWriter {
             files_written: Vec::new(),
             num_indexed_cols,
             stats_columns,
+            required_stats_columns: Vec::new(),
+            required_stats_case_insensitive: false,
             stats_excluded_columns,
             repeated_null_counts: HashMap::new(),
         };
@@ -396,6 +423,16 @@ impl PartitionWriter {
             writer.reset_writer()?;
         }
         Ok(writer)
+    }
+
+    pub fn with_required_stats_columns(
+        mut self,
+        required_stats_columns: Vec<ColumnName>,
+        case_insensitive: bool,
+    ) -> Self {
+        self.required_stats_columns = required_stats_columns;
+        self.required_stats_case_insensitive = case_insensitive;
+        self
     }
 
     pub async fn write(&mut self, batch: &RecordBatch) -> Result<(), DeltaTableError> {
@@ -703,14 +740,19 @@ impl PartitionWriter {
         file_size: i64,
         metadata: &ParquetMetaData,
     ) -> Result<Add, DeltaTableError> {
+        let selection = StatsSelection {
+            num_indexed_cols: self.num_indexed_cols,
+            stats_columns: &self.stats_columns,
+            required_stats_columns: &self.required_stats_columns,
+            required_stats_case_insensitive: self.required_stats_case_insensitive,
+            stats_excluded_columns: &self.stats_excluded_columns,
+        };
         create_add(
             &self.config.partition_values,
             path.to_string(),
             file_size,
             metadata,
-            self.num_indexed_cols,
-            &self.stats_columns,
-            &self.stats_excluded_columns,
+            &selection,
             &self.repeated_null_counts,
         )
     }
@@ -850,6 +892,275 @@ mod tests {
             VariantShreddingConfig::default(),
         );
         Ok(DeltaWriter::new(object_store, table_path, config))
+    }
+
+    /// `delta.dataSkippingStatsColumns` overrides `delta.dataSkippingNumIndexedCols`, while
+    /// required columns (such as clustering columns) always receive statistics in addition to
+    /// whichever selection applies.
+    #[tokio::test]
+    async fn writer_stats_columns_override_num_indexed_cols_and_include_required_columns()
+    -> Result<(), DeltaTableError> {
+        use datafusion::arrow::array::Int64Array;
+
+        use crate::spec::ColumnName;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+            Field::new("c", DataType::Int64, true),
+        ]));
+        let column = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![column(vec![1, 2]), column(vec![3, 4]), column(vec![5, 6])],
+        )
+        .map_err(DeltaTableError::generic_err)?;
+
+        type StatsSelectionCase<'a> = (i32, Option<Vec<&'a str>>, Vec<&'a str>, Vec<&'a str>);
+
+        let cases: Vec<StatsSelectionCase<'_>> = vec![
+            // num_indexed_cols only (fast path)
+            (1, None, vec![], vec!["a"]),
+            // num_indexed_cols union required_stats_columns
+            (1, None, vec!["c"], vec!["a", "c"]),
+            (0, None, vec!["b", "c"], vec!["b", "c"]),
+            (-1, None, vec!["c"], vec!["a", "b", "c"]),
+            // stats_columns overrides num_indexed_cols (must NOT include 0..num_indexed_cols)
+            (32, Some(vec!["c"]), vec![], vec!["c"]),
+            (-1, Some(vec!["c"]), vec![], vec!["c"]),
+            (32, Some(vec![]), vec![], vec![]),
+            // stats_columns union required_stats_columns (still must NOT include 0..num_indexed_cols)
+            (32, Some(vec!["c"]), vec!["b"], vec!["b", "c"]),
+            (32, Some(vec![]), vec!["c"], vec!["c"]),
+        ];
+
+        for (num_indexed_cols, stats_columns, required_columns, expected) in cases {
+            let config = WriterConfig::new(
+                schema.clone(),
+                vec![],
+                vec![],
+                None,
+                1024 * 1024,
+                1024,
+                num_indexed_cols,
+                stats_columns.as_ref().map(|columns| {
+                    columns
+                        .iter()
+                        .map(|column| ColumnName::new([*column]))
+                        .collect()
+                }),
+                Default::default(),
+                VariantShreddingConfig::default(),
+            )
+            .with_required_stats_columns(
+                required_columns
+                    .iter()
+                    .map(|column| ColumnName::new([*column]))
+                    .collect(),
+                true,
+            );
+            let mut writer =
+                DeltaWriter::new(Arc::new(InMemory::new()), Path::from("delta_table"), config);
+            writer.write(&batch).await?;
+            let adds = writer.close().await?;
+            assert_eq!(adds.len(), 1);
+            let stats: serde_json::Value =
+                serde_json::from_str(adds[0].stats.as_deref().unwrap_or_default())
+                    .map_err(DeltaTableError::generic_err)?;
+            for key in ["minValues", "maxValues", "nullCount"] {
+                let mut columns = stats[key]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|columns| columns.keys())
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                columns.sort_unstable();
+                assert_eq!(
+                    columns, expected,
+                    "{key} num_indexed_cols={num_indexed_cols} stats_columns={stats_columns:?} required={required_columns:?}"
+                );
+            }
+            assert!(adds[0].clustering_provider.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_stats_columns_does_not_collect_first_32_columns() -> Result<(), DeltaTableError>
+    {
+        use datafusion::arrow::array::Int64Array;
+
+        use crate::spec::ColumnName;
+
+        let fields = (0..35)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int64, true))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(fields));
+        let arrays = (0..35)
+            .map(|i| Arc::new(Int64Array::from(vec![i as i64, (i + 1) as i64])) as ArrayRef)
+            .collect::<Vec<_>>();
+        let batch =
+            RecordBatch::try_new(schema.clone(), arrays).map_err(DeltaTableError::generic_err)?;
+
+        // With delta.dataSkippingStatsColumns = 'c34' and default num_indexed_cols = 32,
+        // columns c0..c31 must NOT have stats collected.
+        let config = WriterConfig::new(
+            schema.clone(),
+            vec![],
+            vec![],
+            None,
+            1024 * 1024,
+            1024,
+            32,
+            Some(vec![ColumnName::new(["c34"])]),
+            Default::default(),
+            VariantShreddingConfig::default(),
+        );
+        let mut writer =
+            DeltaWriter::new(Arc::new(InMemory::new()), Path::from("delta_table"), config);
+        writer.write(&batch).await?;
+        let adds = writer.close().await?;
+        assert_eq!(adds.len(), 1);
+        let stats: serde_json::Value =
+            serde_json::from_str(adds[0].stats.as_deref().unwrap_or_default())
+                .map_err(DeltaTableError::generic_err)?;
+        for key in ["minValues", "maxValues", "nullCount"] {
+            let columns = stats[key]
+                .as_object()
+                .into_iter()
+                .flat_map(|columns| columns.keys())
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            assert_eq!(columns, vec!["c34"], "{key}");
+        }
+
+        // Adding a clustering column c33 still collects ONLY c33 and c34, never c0..c31.
+        let config = WriterConfig::new(
+            schema,
+            vec![],
+            vec![],
+            None,
+            1024 * 1024,
+            1024,
+            32,
+            Some(vec![ColumnName::new(["c34"])]),
+            Default::default(),
+            VariantShreddingConfig::default(),
+        )
+        .with_required_stats_columns(vec![ColumnName::new(["C33"])], true);
+        let mut writer =
+            DeltaWriter::new(Arc::new(InMemory::new()), Path::from("delta_table"), config);
+        writer.write(&batch).await?;
+        let adds = writer.close().await?;
+        assert_eq!(adds.len(), 1);
+        let stats: serde_json::Value =
+            serde_json::from_str(adds[0].stats.as_deref().unwrap_or_default())
+                .map_err(DeltaTableError::generic_err)?;
+        for key in ["minValues", "maxValues", "nullCount"] {
+            let mut columns = stats[key]
+                .as_object()
+                .into_iter()
+                .flat_map(|columns| columns.keys())
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            columns.sort_unstable();
+            assert_eq!(columns, vec!["c33", "c34"], "{key}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_required_stats_columns_case_sensitivity() -> Result<(), DeltaTableError> {
+        use datafusion::arrow::array::{Int64Array, StructArray};
+        use datafusion::arrow::datatypes::Fields;
+
+        use crate::spec::ColumnName;
+
+        let nested_fields = Fields::from(vec![Field::new("SubField", DataType::Int64, true)]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("First", DataType::Int64, true),
+            Field::new("Id", DataType::Int64, true),
+            Field::new("StructCol", DataType::Struct(nested_fields.clone()), true),
+        ]));
+        let struct_array = StructArray::try_new(
+            nested_fields,
+            vec![Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef],
+            None,
+        )
+        .map_err(DeltaTableError::generic_err)?;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![3, 4])) as ArrayRef,
+                Arc::new(struct_array) as ArrayRef,
+            ],
+        )
+        .map_err(DeltaTableError::generic_err)?;
+
+        // Unmapped table: case-insensitive matching includes `Id` and nested `StructCol.SubField`.
+        let unmapped_config = WriterConfig::new(
+            schema.clone(),
+            vec![],
+            vec![],
+            None,
+            1024 * 1024,
+            1024,
+            0,
+            None,
+            Default::default(),
+            VariantShreddingConfig::default(),
+        )
+        .with_required_stats_columns(
+            vec![
+                ColumnName::new(["id"]),
+                ColumnName::new(["structcol", "subfield"]),
+            ],
+            true,
+        );
+        let mut writer = DeltaWriter::new(
+            Arc::new(InMemory::new()),
+            Path::from("delta_table"),
+            unmapped_config,
+        );
+        writer.write(&batch).await?;
+        let adds = writer.close().await?;
+        let stats: serde_json::Value =
+            serde_json::from_str(adds[0].stats.as_deref().unwrap_or_default())
+                .map_err(DeltaTableError::generic_err)?;
+        assert_eq!(stats["minValues"]["Id"], serde_json::json!(3));
+        assert_eq!(
+            stats["minValues"]["StructCol"]["SubField"],
+            serde_json::json!(10)
+        );
+        assert!(stats["minValues"].get("First").is_none());
+
+        // Column-mapped table: case-sensitive matching ignores mismatched case.
+        let mapped_config = WriterConfig::new(
+            schema,
+            vec![],
+            vec![],
+            None,
+            1024 * 1024,
+            1024,
+            0,
+            None,
+            Default::default(),
+            VariantShreddingConfig::default(),
+        )
+        .with_required_stats_columns(vec![ColumnName::new(["id"])], false);
+        let mut writer = DeltaWriter::new(
+            Arc::new(InMemory::new()),
+            Path::from("delta_table"),
+            mapped_config,
+        );
+        writer.write(&batch).await?;
+        let adds = writer.close().await?;
+        let stats: serde_json::Value =
+            serde_json::from_str(adds[0].stats.as_deref().unwrap_or_default())
+                .map_err(DeltaTableError::generic_err)?;
+        assert!(stats["minValues"].get("Id").is_none());
+        Ok(())
     }
 
     #[tokio::test]
