@@ -53,6 +53,15 @@ fn prefixed(scope: PathPart<'_>, path: &Path) -> Path {
     std::iter::once(scope).chain(path.parts()).collect()
 }
 
+/// Returns the table reference that scopes file listing cache entries on `object_store_url`
+/// in the session with `session_id`.
+pub(crate) fn listing_cache_scope(
+    object_store_url: &ObjectStoreUrl,
+    session_id: &str,
+) -> TableReference {
+    TableReference::bare(cache_scope(object_store_url, session_id).as_ref())
+}
+
 /// Returns the table reference that scopes the file listing cache entries of `url` to its
 /// object store in the session with `session_id`.
 ///
@@ -60,7 +69,7 @@ fn prefixed(scope: PathPart<'_>, path: &Path) -> Path {
 /// listing prefix, so every listing of a prefix must use this reference for the same store.
 /// This scopes the list files cache (DataFusion's `ListFilesCache`) keys.
 pub fn listing_table_ref(url: &ListingTableUrl, session_id: &str) -> TableReference {
-    TableReference::bare(cache_scope(&url.object_store(), session_id).as_ref())
+    listing_cache_scope(&url.object_store(), session_id)
 }
 
 /// Returns `url` with the table reference that scopes its file listing cache entries to its
@@ -81,7 +90,7 @@ pub fn invalidate_listing_cache_prefix(
     session_id: &str,
     prefix: &Path,
 ) {
-    let scope = TableReference::bare(cache_scope(object_store_url, session_id).as_ref());
+    let scope = listing_cache_scope(object_store_url, session_id);
     for key in cache.list_entries().into_keys() {
         let same_scope = key.table.is_none() || key.table.as_ref() == Some(&scope);
         if same_scope && (key.path.prefix_matches(prefix) || prefix.prefix_matches(&key.path)) {

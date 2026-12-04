@@ -30,6 +30,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use sail_cache::file_listing_cache::MokaFileListingCache;
 use sail_cache::scope::invalidate_listing_cache_prefix;
 use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
 use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
@@ -486,8 +487,14 @@ async fn remove_leftover_objects(store: &Arc<dyn ObjectStore>, table_path: &Path
 }
 
 #[derive(Clone)]
+enum ListingCacheTarget {
+    Indexed(Arc<MokaFileListingCache>),
+    Generic(Arc<ListFilesCache>),
+}
+
+#[derive(Clone)]
 struct ListingCacheInvalidation {
-    cache: Arc<ListFilesCache>,
+    target: ListingCacheTarget,
     object_store_url: ObjectStoreUrl,
     session_id: String,
 }
@@ -506,12 +513,23 @@ struct InvalidateCacheOnDrop<'a>(&'a WriteCommit);
 impl Drop for InvalidateCacheOnDrop<'_> {
     fn drop(&mut self) {
         if let Some(inv) = &self.0.cache_invalidation {
-            invalidate_listing_cache_prefix(
-                inv.cache.as_ref(),
-                &inv.object_store_url,
-                &inv.session_id,
-                &self.0.table_path,
-            );
+            match &inv.target {
+                ListingCacheTarget::Indexed(cache) => {
+                    cache.invalidate_prefix(
+                        &inv.object_store_url,
+                        &inv.session_id,
+                        &self.0.table_path,
+                    );
+                }
+                ListingCacheTarget::Generic(cache) => {
+                    invalidate_listing_cache_prefix(
+                        cache.as_ref(),
+                        &inv.object_store_url,
+                        &inv.session_id,
+                        &self.0.table_path,
+                    );
+                }
+            }
         }
     }
 }
@@ -1589,10 +1607,21 @@ impl FileWriteCommitExec {
             .runtime_env()
             .cache_manager
             .get_list_files_cache()
-            .map(|cache| ListingCacheInvalidation {
-                cache,
-                object_store_url: self.object_store_url.clone(),
-                session_id: context.session_id(),
+            .map(|runtime_cache| {
+                let target = match context
+                    .session_config()
+                    .get_extension::<MokaFileListingCache>()
+                    .filter(|indexed| {
+                        std::ptr::addr_eq(Arc::as_ptr(indexed), Arc::as_ptr(&runtime_cache))
+                    }) {
+                    Some(indexed) => ListingCacheTarget::Indexed(indexed),
+                    None => ListingCacheTarget::Generic(runtime_cache),
+                };
+                ListingCacheInvalidation {
+                    target,
+                    object_store_url: self.object_store_url.clone(),
+                    session_id: context.session_id(),
+                }
             });
         Ok(WriteCommit {
             publisher,
@@ -1765,7 +1794,6 @@ mod tests {
     use datafusion::prelude::SessionConfig;
     use futures::stream::BoxStream;
     use object_store::multipart::MultipartStore;
-    use sail_cache::file_listing_cache::MokaFileListingCache;
     use sail_cache::scope::listing_table_ref;
     use sail_common_datafusion::error::{
         CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
@@ -4161,6 +4189,7 @@ mod tests {
         url: &ObjectStoreUrl,
         store: Arc<dyn ObjectStore>,
         cache: Arc<MokaFileListingCache>,
+        extension_cache: Option<Arc<MokaFileListingCache>>,
     ) -> Result<Arc<TaskContext>> {
         let cache_config =
             CacheManagerConfig::default().with_list_files_cache(Some(cache as Arc<ListFilesCache>));
@@ -4168,10 +4197,14 @@ mod tests {
             .with_cache_manager(cache_config)
             .build_arc()?;
         runtime_env.register_object_store(url.as_ref(), store);
+        let mut session_config = SessionConfig::new();
+        if let Some(ext) = extension_cache {
+            session_config = session_config.with_extension(ext);
+        }
         Ok(Arc::new(TaskContext::new(
             None,
             session_id.to_string(),
-            SessionConfig::new(),
+            session_config,
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
@@ -4200,7 +4233,8 @@ mod tests {
         let memory_listing = ListingTableUrl::parse("memory:///")?;
         let session_id = "sess-1";
 
-        for overwrite in [false, true] {
+        for (overwrite, indexed_ext) in [(false, true), (true, true), (false, false), (true, false)]
+        {
             let write = TestWrite::new(Mode::Rename);
             write.put("table/old.parquet").await?;
             let cache = Arc::new(MokaFileListingCache::new(None, None));
@@ -4209,6 +4243,7 @@ mod tests {
                 &memory_url,
                 Arc::clone(&write.store) as Arc<dyn ObjectStore>,
                 Arc::clone(&cache),
+                indexed_ext.then(|| Arc::clone(&cache)),
             )?;
 
             let parent_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "");
@@ -4222,7 +4257,18 @@ mod tests {
 
             let staged = write.stage("table/a.parquet").await?;
             let input = TestInput::new(vec![vec![staged]], End::Ends);
-            let plan = commit_exec(&input, overwrite)?;
+            let commit_plan =
+                FileWriteCommitExec::new(input, memory_url.clone(), Path::from("table"), WRITE_ID)
+                    .with_overwrite(overwrite);
+            let write_commit = commit_plan.write_commit(&ctx)?;
+            assert_eq!(
+                matches!(
+                    write_commit.cache_invalidation.as_ref().map(|i| &i.target),
+                    Some(ListingCacheTarget::Indexed(_))
+                ),
+                indexed_ext
+            );
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_plan);
             assert_eq!(count(plan.execute(0, ctx)?).await?, vec![10]);
             assert_eq!(
                 write
@@ -4234,12 +4280,60 @@ mod tests {
                 !overwrite
             );
 
-            assert!(!cache.contains_key(&parent_key), "overwrite={overwrite}");
-            assert!(!cache.contains_key(&exact_key), "overwrite={overwrite}");
-            assert!(!cache.contains_key(&child_key), "overwrite={overwrite}");
-            assert!(cache.contains_key(&sibling_key), "overwrite={overwrite}");
-            assert!(cache.contains_key(&other_sess_key), "overwrite={overwrite}");
+            assert!(
+                !cache.contains_key(&parent_key),
+                "overwrite={overwrite}, indexed_ext={indexed_ext}"
+            );
+            assert!(
+                !cache.contains_key(&exact_key),
+                "overwrite={overwrite}, indexed_ext={indexed_ext}"
+            );
+            assert!(
+                !cache.contains_key(&child_key),
+                "overwrite={overwrite}, indexed_ext={indexed_ext}"
+            );
+            assert!(
+                cache.contains_key(&sibling_key),
+                "overwrite={overwrite}, indexed_ext={indexed_ext}"
+            );
+            assert!(
+                cache.contains_key(&other_sess_key),
+                "overwrite={overwrite}, indexed_ext={indexed_ext}"
+            );
         }
+
+        // A distinct `MokaFileListingCache` on `SessionConfig` must fail the `addr_eq` check and
+        // fall back to invalidating the `RuntimeEnv` cache without touching the unrelated one.
+        let write = TestWrite::new(Mode::Rename);
+        let runtime_cache = Arc::new(MokaFileListingCache::new(None, None));
+        let unrelated_cache = Arc::new(MokaFileListingCache::new(None, None));
+        let ctx = task_context_with_listing_cache(
+            session_id,
+            &memory_url,
+            Arc::clone(&write.store) as Arc<dyn ObjectStore>,
+            Arc::clone(&runtime_cache),
+            Some(Arc::clone(&unrelated_cache)),
+        )?;
+        let runtime_key =
+            put_listing_cache_entry(&runtime_cache, &memory_listing, session_id, "table");
+        let unrelated_key =
+            put_listing_cache_entry(&unrelated_cache, &memory_listing, session_id, "table");
+        let staged = write.stage("table/a.parquet").await?;
+        let input = TestInput::new(vec![vec![staged]], End::Ends);
+        let commit_plan =
+            FileWriteCommitExec::new(input, memory_url, Path::from("table"), WRITE_ID);
+        assert!(matches!(
+            commit_plan
+                .write_commit(&ctx)?
+                .cache_invalidation
+                .as_ref()
+                .map(|i| &i.target),
+            Some(ListingCacheTarget::Generic(_))
+        ));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_plan);
+        assert_eq!(count(plan.execute(0, ctx)?).await?, vec![10]);
+        assert!(!runtime_cache.contains_key(&runtime_key));
+        assert!(unrelated_cache.contains_key(&unrelated_key));
         Ok(())
     }
 
@@ -4258,6 +4352,7 @@ mod tests {
             &memory_url,
             Arc::clone(&write.store) as Arc<dyn ObjectStore>,
             Arc::clone(&cache),
+            Some(Arc::clone(&cache)),
         )?;
         let parent_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "");
         let exact_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table");
@@ -4297,7 +4392,7 @@ mod tests {
             write_success_file: false,
             local_fs_root: false,
             cache_invalidation: Some(ListingCacheInvalidation {
-                cache: Arc::clone(&panic_cache) as Arc<ListFilesCache>,
+                target: ListingCacheTarget::Indexed(Arc::clone(&panic_cache)),
                 object_store_url: memory_url,
                 session_id: session_id.to_string(),
             }),
@@ -4334,6 +4429,7 @@ mod tests {
             &file_url,
             Arc::clone(&write.store) as Arc<dyn ObjectStore>,
             Arc::clone(&cache),
+            Some(Arc::clone(&cache)),
         )?;
         assert_eq!(count(plan.execute(0, ctx_b)?).await?, vec![10]);
 
