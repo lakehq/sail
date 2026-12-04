@@ -296,6 +296,14 @@ fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
         "delta.randomizefileprefixes" => Some("delta.randomizeFilePrefixes"),
         "delta.enabledeletionvectors" => Some("delta.enableDeletionVectors"),
         "delta.enablechangedatafeed" => Some("delta.enableChangeDataFeed"),
+        "delta.enablerowtracking" => Some("delta.enableRowTracking"),
+        "delta.rowtrackingsuspended" => Some("delta.rowTrackingSuspended"),
+        "delta.rowtracking.materializedrowidcolumnname" => {
+            Some("delta.rowTracking.materializedRowIdColumnName")
+        }
+        "delta.rowtracking.materializedrowcommitversioncolumnname" => {
+            Some("delta.rowTracking.materializedRowCommitVersionColumnName")
+        }
         "delta.checkpointinterval" | "checkpoint_interval" | "checkpointinterval" => {
             Some("delta.checkpointInterval")
         }
@@ -395,6 +403,8 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
         | "delta.enableExpiredLogCleanup"
         | "delta.enableDeletionVectors"
         | "delta.enableChangeDataFeed"
+        | "delta.enableRowTracking"
+        | "delta.rowTrackingSuspended"
         | "delta.randomizeFilePrefixes" => parse_bool(value).map(|_| ()).ok_or_else(|| {
             DeltaTableError::generic(format!("invalid boolean value for {key}: {value}"))
         }),
@@ -744,5 +754,74 @@ mod tests {
         assert_eq!(props.in_commit_timestamp_enablement_version(), Some(3));
         assert_eq!(props.in_commit_timestamp_enablement_timestamp(), Some(123));
         assert_eq!(props.in_commit_timestamp_enablement(), Some((3, 123)));
+    }
+
+    #[test]
+    fn test_row_tracking_properties_canonicalize_and_validate() -> DeltaResult<()> {
+        let created = canonicalize_and_validate_table_properties([
+            ("delta.enablerowtracking", "true"),
+            ("DELTA.ROWTRACKINGSUSPENDED", "false"),
+            ("delta.rowtracking.materializedrowidcolumnname", "_rid"),
+            (
+                "DELTA.ROWTRACKING.MATERIALIZEDROWCOMMITVERSIONCOLUMNNAME",
+                "_rcv",
+            ),
+        ])?;
+        assert_eq!(
+            created.get("delta.enableRowTracking"),
+            Some(&"true".to_string())
+        );
+        assert_eq!(
+            created.get("delta.rowTrackingSuspended"),
+            Some(&"false".to_string())
+        );
+        assert_eq!(
+            created.get("delta.rowTracking.materializedRowIdColumnName"),
+            Some(&"_rid".to_string())
+        );
+        assert_eq!(
+            created.get("delta.rowTracking.materializedRowCommitVersionColumnName"),
+            Some(&"_rcv".to_string())
+        );
+
+        let altered = canonicalize_and_validate_alter_table_properties(
+            &[
+                ("delta.enablerowtracking", "false"),
+                ("delta.rowTrackingSuspended", "true"),
+            ],
+            false,
+        )?;
+        assert_eq!(
+            altered.get("delta.enableRowTracking"),
+            Some(&"false".to_string())
+        );
+        assert_eq!(
+            altered.get("delta.rowTrackingSuspended"),
+            Some(&"true".to_string())
+        );
+
+        for key in ["delta.enableRowTracking", "delta.rowTrackingSuspended"] {
+            let create_err = canonicalize_and_validate_table_properties([(key, "not_a_bool")]);
+            assert!(
+                matches!(&create_err, Err(err) if err.to_string().contains("invalid boolean value")),
+                "expected boolean validation error on create for {key}: {create_err:?}"
+            );
+            let alter_err =
+                canonicalize_and_validate_alter_table_properties(&[(key, "not_a_bool")], false);
+            assert!(
+                matches!(&alter_err, Err(err) if err.to_string().contains("invalid boolean value")),
+                "expected boolean validation error on alter for {key}: {alter_err:?}"
+            );
+        }
+
+        assert_eq!(
+            route_table_property_key("delta.enablerowtracking"),
+            Some("delta.enableRowTracking".to_string())
+        );
+        assert_eq!(
+            route_table_property_key("DELTA.ROWTRACKINGSUSPENDED"),
+            Some("delta.rowTrackingSuspended".to_string())
+        );
+        Ok(())
     }
 }
