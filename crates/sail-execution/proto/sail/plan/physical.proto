@@ -1328,6 +1328,12 @@ message IcebergCommitExecNode {
   bool stage_only = 13;
   // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
   bool create_branch_if_missing = 14;
+  optional IcebergOverwriteFilter overwrite_filter = 15;
+}
+
+message IcebergOverwriteFilter {
+  bytes predicate = 1;
+  bytes probe_schema = 2;
 }
 
 message IcebergRewriteDataFilesOutput {

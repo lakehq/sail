@@ -39,6 +39,7 @@ pub struct IcebergPlanBuilder<'a> {
     table_replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
     removed_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
+    overwrite_filter: Option<crate::operations::conflict::OverwriteFilter>,
     preserve_input_partitions: bool,
     #[expect(unused)]
     session: &'a dyn Session,
@@ -63,6 +64,7 @@ impl<'a> IcebergPlanBuilder<'a> {
             table_replacement: None,
             removed_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
+            overwrite_filter: None,
             preserve_input_partitions: false,
             session,
         }
@@ -98,6 +100,14 @@ impl<'a> IcebergPlanBuilder<'a> {
 
     pub fn with_dynamic_partition_overwrite(mut self, enabled: bool) -> Self {
         self.dynamic_partition_overwrite = enabled;
+        self
+    }
+
+    pub fn with_overwrite_filter(
+        mut self,
+        overwrite_filter: Option<crate::operations::conflict::OverwriteFilter>,
+    ) -> Self {
+        self.overwrite_filter = overwrite_filter;
         self
     }
 
@@ -280,7 +290,8 @@ impl<'a> IcebergPlanBuilder<'a> {
             .with_table_replacement(self.table_replacement.clone())
             .with_expected_snapshot_id(self.expected_snapshot_id)
             .with_removed_data_file_paths(self.removed_data_file_paths.clone())
-            .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite),
+            .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
+            .with_overwrite_filter(self.overwrite_filter.clone()),
         ))
     }
 }

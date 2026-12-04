@@ -2100,6 +2100,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 dynamic_partition_overwrite,
                 removed_data_file_paths,
                 output,
+                overwrite_filter,
                 target_branch,
                 stage_only,
                 create_branch_if_missing,
@@ -2111,6 +2112,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
                 let snapshot_update_kind =
                     Self::try_decode_iceberg_snapshot_update_kind(snapshot_update_kind)?;
+                let overwrite_filter = overwrite_filter
+                    .map(|filter| -> Result<_> {
+                        let probe_schema = Arc::new(try_decode_schema(&filter.probe_schema)?);
+                        let predicate = try_decode_physical_expr_with_converter(
+                            ctx,
+                            self,
+                            proto_converter,
+                            &filter.predicate,
+                            probe_schema.as_ref(),
+                        )?;
+                        Ok(sail_iceberg::operations::conflict::OverwriteFilter::new(
+                            predicate,
+                            probe_schema,
+                        ))
+                    })
+                    .transpose()?;
                 let commit_target = if stage_only {
                     sail_iceberg::wap::SnapshotCommitTarget::StageOnly
                 } else if let Some(branch) = target_branch {
@@ -2129,6 +2146,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             validate_read_snapshot.then_some(expected_snapshot_id),
                         )
                         .with_dynamic_partition_overwrite(dynamic_partition_overwrite)
+                        .with_overwrite_filter(overwrite_filter)
                         .with_removed_data_file_paths(removed_data_file_paths)
                         .with_table_replacement(
                             table_replacement_json
@@ -3793,6 +3811,19 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
                 table_replacement_json: iceberg_commit_exec.table_replacement().map(serde_json::to_string)
                     .transpose().map_err(|error| plan_datafusion_err!("failed to encode Iceberg replacement: {error}"))?,
+                overwrite_filter: iceberg_commit_exec
+                    .overwrite_filter()
+                    .map(|filter| -> Result<_> {
+                        Ok(r#gen::IcebergOverwriteFilter {
+                            predicate: try_encode_physical_expr_with_converter(
+                                self,
+                                proto_converter,
+                                &filter.predicate,
+                            )?,
+                            probe_schema: try_encode_schema(filter.probe_schema.as_ref())?,
+                        })
+                    })
+                    .transpose()?,
                 target_branch,
                 stage_only,
                 create_branch_if_missing,
@@ -8556,6 +8587,49 @@ mod tests {
                 assert_eq!(commit.removed_data_file_paths(), &["data/old.parquet"]);
             }
         }
+        // Also verify overwrite_filter round-trips cleanly.
+        let probe_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("part", DataType::Utf8, true),
+        ]));
+        let predicate: Arc<dyn PhysicalExpr> =
+            Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
+                Arc::new(datafusion::physical_expr::expressions::Column::new(
+                    "part", 1,
+                )),
+                datafusion::logical_expr::Operator::Eq,
+                Arc::new(datafusion::physical_expr::expressions::Literal::new(
+                    datafusion::common::ScalarValue::Utf8(Some("p1".to_string())),
+                )),
+            ));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            IcebergCommitExec::new(
+                input,
+                Url::parse("file:///tmp/iceberg-commit-codec-filter/")
+                    .map_err(|error| plan_datafusion_err!("{error}"))?,
+                None,
+                SnapshotUpdateKind::CopyOnWrite,
+            )
+            .with_expected_snapshot_id(Some(Some(7)))
+            .with_overwrite_filter(Some(
+                sail_iceberg::operations::conflict::OverwriteFilter::new(
+                    predicate.clone(),
+                    probe_schema.clone(),
+                ),
+            )),
+        );
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let commit = decoded
+            .downcast_ref::<IcebergCommitExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergCommitExec"))?;
+        let filter = commit
+            .overwrite_filter()
+            .ok_or_else(|| plan_datafusion_err!("decoded commit is missing overwrite_filter"))?;
+        assert_eq!(filter.probe_schema, probe_schema);
+        assert_eq!(filter.predicate.to_string(), predicate.to_string());
         Ok(())
     }
 

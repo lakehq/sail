@@ -731,3 +731,43 @@ def test_empty_create_or_replace_table_glue_iceberg(
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+def test_dynamic_partition_overwrite_glue_catalog(
+    spark: SparkSession,
+    remote: str,
+    moto_endpoint: str,
+    tmp_path: Path,
+) -> None:
+    """Dynamic partition overwrites on Glue catalog preserve untouched partitions across sessions."""
+    from pyspark.sql import SparkSession as ConnectSparkSession
+    from pyspark.sql import functions as F  # noqa: N812
+
+    writers = 4
+    table = "test_db.glue_dyn_ow"
+    spark.sql(f"DROP TABLE IF EXISTS {table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table} (id BIGINT, part STRING)
+        USING iceberg
+        PARTITIONED BY (part)
+        LOCATION '{escape_sql_string_literal(str(tmp_path / "glue_dyn_ow"))}'
+        """
+    )
+    try:
+        parts = [f"p{i}" for i in range(writers)]
+        for part in parts:
+            session = ConnectSparkSession.builder.remote(remote).create()
+            try:
+                df = session.range(20).withColumn("part", F.lit(part))
+                df.writeTo(table).overwritePartitions()
+            finally:
+                session.stop()
+
+        _assert_uuid_metadata_location(_metadata_location(moto_endpoint, "test_db", "glue_dyn_ow"))
+        result = spark.table(table)
+        assert result.count() == writers * 20
+        observed_parts = sorted(row["part"] for row in result.select("part").distinct().collect())
+        assert observed_parts == parts
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

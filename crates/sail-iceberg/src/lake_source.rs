@@ -1118,14 +1118,8 @@ pub(crate) async fn plan_iceberg_write(
             iceberg_options.branch.as_deref(),
         )?
     };
-    let expected_snapshot_id = table.as_ref().map(|table| {
-        crate::wap::planned_expected_snapshot_id(
-            table.metadata(),
-            &resolved_write_target.commit_target,
-        )
-    });
     validate_scoped_overwrite_table(&mode, table.is_some())?;
-    let removed_data_file_paths = if let PhysicalSinkMode::OverwriteIf {
+    let (removed_data_file_paths, overwrite_filter) = if let PhysicalSinkMode::OverwriteIf {
         condition: Some(condition),
         ..
     } = &mode
@@ -1142,12 +1136,33 @@ pub(crate) async fn plan_iceberg_write(
         {
             read_options.branch = Some(branch.to_string());
         }
-        table
+        let (paths, filter) = table
             .new_scan(&read_options)?
             .predicate_overwrite_paths(ctx, &condition.expr)
-            .await?
+            .await?;
+        (paths, Some(filter))
     } else {
-        Vec::new()
+        (Vec::new(), None)
+    };
+
+    let expected_snapshot_id = if overwrite_filter.is_some()
+        || matches!(mode, PhysicalSinkMode::OverwritePartitions)
+    {
+        // A new WAP branch inherits main's snapshot as its overwrite validation base.
+        table
+            .as_ref()
+            .map(|table| {
+                crate::wap::target_snapshot(table.metadata(), &resolved_write_target.commit_target)
+                    .map(|snapshot| snapshot.map(Snapshot::snapshot_id))
+            })
+            .transpose()?
+    } else {
+        table.as_ref().map(|table| {
+            crate::wap::planned_expected_snapshot_id(
+                table.metadata(),
+                &resolved_write_target.commit_target,
+            )
+        })
     };
 
     if let Some(existing_partitions) = &existing_partition_columns
@@ -1344,7 +1359,8 @@ pub(crate) async fn plan_iceberg_write(
     } else if matches!(mode, PhysicalSinkMode::OverwriteIf { .. }) {
         builder = builder
             .with_expected_snapshot_id(expected_snapshot_id)
-            .with_removed_data_file_paths(removed_data_file_paths);
+            .with_removed_data_file_paths(removed_data_file_paths)
+            .with_overwrite_filter(overwrite_filter);
     } else if matches!(mode, PhysicalSinkMode::OverwritePartitions) {
         builder = builder
             .with_expected_snapshot_id(expected_snapshot_id)
