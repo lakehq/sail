@@ -703,7 +703,11 @@ fn query_plan_with_table_modifier(
                 .into_items()
                 .map(from_ast_named_expression)
                 .collect::<SqlResult<Vec<_>>>()?;
-            let columns = from_ast_identifier_list(columns)?
+            let columns = match columns {
+                Either::Left(Ident { value, .. }) => vec![value.into()],
+                Either::Right(x @ IdentList { .. }) => from_ast_identifier_list(x)?,
+            };
+            let columns = columns
                 .into_iter()
                 .map(|c| spec::Expr::UnresolvedAttribute {
                     name: spec::ObjectName::bare(c),
