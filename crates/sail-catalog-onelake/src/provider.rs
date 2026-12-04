@@ -293,9 +293,18 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: StageTableOptions,
     ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
-        self.inner
+        let mut replacement = self
+            .inner
             .stage_table_replacement(database, table, options)
-            .await
+            .await?;
+        if let sail_common_datafusion::catalog::ReplacementAuthority::IcebergRestExisting {
+            retain_main_ref,
+            ..
+        } = &mut replacement.authority
+        {
+            *retain_main_ref = true;
+        }
+        Ok(replacement)
     }
 
     async fn publish_table_replacement(

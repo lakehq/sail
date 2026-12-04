@@ -784,7 +784,15 @@ pub(crate) fn rest_table_changes(
             updates: properties,
         });
     }
+    let retain_main_ref = matches!(
+        authority,
+        ReplacementAuthority::IcebergRestExisting {
+            retain_main_ref: true,
+            ..
+        }
+    );
     if !create
+        && !retain_main_ref
         && (base.refs.contains_key(MAIN_BRANCH)
             || base.current_snapshot_id.is_some_and(|id| id >= 0))
     {
@@ -1028,13 +1036,12 @@ async fn register_replacement_layout(
 }
 
 async fn commit_rest_replacement(
-    context: &Arc<TaskContext>,
+    context: &TaskContext,
     table_url: &Url,
     store: &StoreContext,
     mut replacement: IcebergTableReplacement,
     commit: &IcebergCommitInfo,
 ) -> Result<()> {
-    use crate::catalog_support::commit::{CatalogCommitOutcome, IcebergCatalogCommitCoordinator};
     let mut base: TableMetadata = serde_json::from_str(
         replacement
             .catalog
@@ -1065,9 +1072,29 @@ async fn commit_rest_replacement(
     } else {
         commit
     };
-    let (requirements, mut updates) = rest_replacement_changes(&replacement, &base)?;
-    let mut snapshot =
-        prepare_bootstrap_snapshot(table_url, store, commit, &replacement.metadata).await?;
+    publish_rest_replacement_snapshot(context, table_url, store, replacement, &base, Some(commit))
+        .await
+}
+
+async fn publish_rest_replacement_snapshot(
+    context: &TaskContext,
+    table_url: &Url,
+    store: &StoreContext,
+    replacement: IcebergTableReplacement,
+    base: &TableMetadata,
+    commit: Option<&IcebergCommitInfo>,
+) -> Result<()> {
+    use crate::catalog_support::commit::{CatalogCommitOutcome, commit_catalog_updates};
+
+    let manager = context.extension::<CatalogManager>()?;
+    let (requirements, mut updates) = rest_replacement_changes(&replacement, base)?;
+    let mut snapshot = crate::operations::bootstrap::prepare_bootstrap_snapshot_for_commit(
+        table_url,
+        store,
+        commit,
+        &replacement.metadata,
+    )
+    .await?;
     updates.extend(snapshot.action_commit().updates().iter().cloned());
     let execution = replacement
         .catalog
@@ -1077,12 +1104,10 @@ async fn commit_rest_replacement(
         .ok_or_else(|| {
             DataFusionError::Plan("Missing REST replacement execution binding".into())
         })?;
-    let context = context.clone();
     // This task owns publication and cleanup. A cancelled caller cannot delete committed manifests.
     tokio::spawn(async move {
-        let coordinator = IcebergCatalogCommitCoordinator::new(context.as_ref(), &replacement.catalog.catalog_table);
         snapshot.publication_started();
-        match coordinator.commit(&execution, requirements, updates).await {
+        match commit_catalog_updates(&manager, &replacement.catalog.catalog_table, &execution, requirements, updates).await {
             Ok(CatalogCommitOutcome::Committed(response)) => {
                 snapshot.commit_succeeded();
                 let metadata = response.payload().and_then(|payload| payload.get("metadata"))
@@ -1221,14 +1246,32 @@ pub(crate) async fn commit_empty_replacement(
         ReplacementAuthority::IcebergRestExisting {
             metadata_json,
             execution,
+            retain_main_ref,
             ..
         } => {
+            let retain_main_ref = *retain_main_ref;
             let mut base: TableMetadata = serde_json::from_str(metadata_json)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             let execution = execution.clone();
             let mut replacement =
                 prepare_replacement(&table_url, catalog, None, Some(&base), &input_schema)?;
             register_replacement_layout(context, &mut replacement, &mut base).await?;
+            if retain_main_ref && base.current_snapshot_id.is_some_and(|id| id >= 0) {
+                let object_store = context
+                    .runtime_env()
+                    .object_store_registry
+                    .get_store(&table_url)?;
+                let store = StoreContext::new(object_store, &table_url)?;
+                return publish_rest_replacement_snapshot(
+                    context,
+                    &table_url,
+                    &store,
+                    replacement,
+                    &base,
+                    None,
+                )
+                .await;
+            }
             let (requirements, updates) = rest_replacement_changes(&replacement, &base)?;
             let coordinator =
                 IcebergCatalogCommitCoordinator::new(context, &replacement.catalog.catalog_table);
@@ -1424,6 +1467,7 @@ mod tests {
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         catalog.authority = if existing {
             ReplacementAuthority::IcebergRestExisting {
+                retain_main_ref: false,
                 metadata_json,
                 metadata_location: "memory:///table/metadata/catalog.json".into(),
                 execution,
@@ -1546,7 +1590,7 @@ mod tests {
             Field::new("replacement", DataType::Int64, false),
         ]);
         let request = rest_catalog(true, &base)?;
-        let replacement = prepare_replacement(
+        let mut replacement = prepare_replacement(
             &Url::parse("memory:///table")?,
             request,
             None,
@@ -1588,9 +1632,10 @@ mod tests {
         );
         assert!(updates.contains(&TableUpdate::SetCurrentSchema { schema_id: -1 }));
         assert!(updates.contains(&TableUpdate::SetDefaultSortOrder { sort_order_id: -1 }));
-        assert!(updates.contains(&TableUpdate::RemoveSnapshotRef {
-            ref_name: MAIN_BRANCH.into()
-        }));
+        let remove_main = TableUpdate::RemoveSnapshotRef {
+            ref_name: MAIN_BRANCH.into(),
+        };
+        assert!(updates.contains(&remove_main));
         let properties = updates
             .iter()
             .find_map(|update| match update {
@@ -1603,6 +1648,21 @@ mod tests {
             update,
             TableUpdate::SetLocation { .. } | TableUpdate::AssignUuid { .. }
         )));
+        let ReplacementAuthority::IcebergRestExisting {
+            retain_main_ref, ..
+        } = &mut replacement.catalog.authority
+        else {
+            return Err("expected existing REST table".into());
+        };
+        *retain_main_ref = true;
+        let (retained_requirements, retained_updates) =
+            rest_replacement_changes(&replacement, &base)?;
+        assert_eq!(retained_requirements, requirements);
+        let expected = updates
+            .into_iter()
+            .filter(|update| update != &remove_main)
+            .collect::<Vec<_>>();
+        assert_eq!(retained_updates, expected);
         Ok(())
     }
 

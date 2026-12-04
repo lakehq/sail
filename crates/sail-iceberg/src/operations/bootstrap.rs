@@ -157,6 +157,16 @@ pub(crate) async fn prepare_bootstrap_snapshot(
     commit_info: &IcebergCommitInfo,
     table_metadata: &TableMetadata,
 ) -> Result<PreparedSnapshotCommit> {
+    prepare_bootstrap_snapshot_for_commit(table_url, store_ctx, Some(commit_info), table_metadata)
+        .await
+}
+
+pub(crate) async fn prepare_bootstrap_snapshot_for_commit(
+    table_url: &Url,
+    store_ctx: &StoreContext,
+    commit_info: Option<&IcebergCommitInfo>,
+    table_metadata: &TableMetadata,
+) -> Result<PreparedSnapshotCommit> {
     let iceberg_schema = table_metadata
         .current_schema()
         .cloned()
@@ -196,29 +206,37 @@ pub(crate) async fn prepare_bootstrap_snapshot(
         crate::spec::ManifestContentType::Data,
     );
 
-    let snapshot_producer = SnapshotProducer::new(
+    let mut snapshot_producer = SnapshotProducer::new(
         &transaction,
-        commit_info.data_files.clone(),
+        commit_info
+            .map(|info| info.data_files.clone())
+            .unwrap_or_default(),
         Some(store_ctx.clone()),
         Some(manifest_metadata),
     )
     .with_bootstrap(true)
-    .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
-    .with_snapshot_properties(commit_info.snapshot_properties.clone())
-    .with_action_summary_properties(
-        commit_info
-            .action_summary
-            .as_ref()
-            .map(|summary| summary.properties())
-            .unwrap_or_default(),
-    )
-    .with_added_delete_files(commit_info.delete_files.clone())
     .with_partition_specs(table_metadata.partition_specs.clone())
     .with_row_lineage_start_row_id(row_lineage_start_row_id)
     .with_write_path_mode(WritePathMode::Absolute);
 
+    let update_kind = if let Some(commit_info) = commit_info {
+        snapshot_producer = snapshot_producer
+            .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
+            .with_snapshot_properties(commit_info.snapshot_properties.clone())
+            .with_action_summary_properties(
+                commit_info
+                    .action_summary
+                    .as_ref()
+                    .map(|summary| summary.properties())
+                    .unwrap_or_default(),
+            )
+            .with_added_delete_files(commit_info.delete_files.clone());
+        commit_info.snapshot_update_kind
+    } else {
+        crate::operations::SnapshotUpdateKind::FullOverwrite
+    };
     snapshot_producer
-        .prepare(commit_info.snapshot_update_kind)
+        .prepare(update_kind)
         .await
         .map_err(DataFusionError::Execution)
 }

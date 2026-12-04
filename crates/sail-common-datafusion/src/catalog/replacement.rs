@@ -47,6 +47,9 @@ pub enum ReplacementAuthority {
         table_generation: u64,
     },
     IcebergRestExisting {
+        /// The catalog requires main to remain bound when replacing a populated table.
+        #[serde(default)]
+        retain_main_ref: bool,
         metadata_json: String,
         metadata_location: String,
         execution: LakehouseExecutionContext,
