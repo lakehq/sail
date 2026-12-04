@@ -3029,10 +3029,10 @@ mod tests {
         Ok(())
     }
 
-    /// Regression test for A3-CR1 (P4.1): when `.crc` omits optional `domainMetadata` on a
-    /// `domainMetadata`-enabled table, a fresh-session append must fall back to log replay,
-    /// assign contiguous `baseRowId`s, advance `rowIdHighWaterMark`, collect clustering stats,
-    /// and write all live domains into the next `.crc`.
+    /// When `.crc` omits optional `domainMetadata` on a `domainMetadata`-enabled table,
+    /// a fresh-session append must fall back to log replay, assign contiguous `baseRowId`s,
+    /// advance `rowIdHighWaterMark`, collect clustering stats, and write all live domains
+    /// into the next `.crc`.
     #[tokio::test]
     async fn crc_omitting_domain_metadata_falls_back_to_log_replay_on_fresh_append() -> Result<()> {
         use object_store::ObjectStoreExt;
@@ -3041,7 +3041,7 @@ mod tests {
 
         let (store, table_url, log_store) =
             setup_row_tracking_clustered_table_with_omitted_crc_domain_metadata(
-                "memory:///crc-omitted-p4-1/",
+                "memory:///crc-omitted-append/",
             )
             .await?;
 
@@ -3112,10 +3112,10 @@ mod tests {
         Ok(())
     }
 
-    /// Regression test for A3-CR1 (P4.3): when `.crc` omits optional `domainMetadata`, a
-    /// full-replay `UPDATE` must preserve all pre-existing live domains in the newly written
-    /// `.crc` rather than overwriting it with only `delta.rowTracking`, so a subsequent
-    /// fresh-session append still collects clustering stats and preserves all domains.
+    /// When `.crc` omits optional `domainMetadata`, a full-replay `UPDATE` must preserve
+    /// all pre-existing live domains in the newly written `.crc` rather than overwriting it
+    /// with only `delta.rowTracking`, so a subsequent fresh-session append still collects
+    /// clustering stats and preserves all domains.
     #[tokio::test]
     async fn crc_omitting_domain_metadata_preserves_all_domains_across_full_replay_update_and_append()
     -> Result<()> {
@@ -3125,7 +3125,7 @@ mod tests {
 
         let (store, table_url, log_store) =
             setup_row_tracking_clustered_table_with_omitted_crc_domain_metadata(
-                "memory:///crc-omitted-p4-3/",
+                "memory:///crc-omitted-update-append/",
             )
             .await?;
 
