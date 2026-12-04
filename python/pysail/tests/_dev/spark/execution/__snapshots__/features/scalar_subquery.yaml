@@ -670,15 +670,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -691,7 +682,33 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SortPreservingMergeExec: [#9@0 ASC]
+      ProjectionExec: expr=[#2@0 as #9, #3@1 as #10]
+        SortExec: expr=[#2@0 ASC], preserve_partitioning=[true]
+          HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #8@0)]
+            RepartitionExec: partitioning=Hash([#2@0, #3@1], 4), input_partitions=1
+              ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+            RepartitionExec: partitioning=Hash([#6@1, #8@0], 4), input_partitions=4
+              ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
+                AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                  RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                    AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                      ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                        DataSourceExec: partitions=1, partition_sizes=[1]
+
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -699,15 +716,17 @@ data:
       SortPreservingMergeExec: [#9@0 ASC]
         ProjectionExec: expr=[#2@0 as #9, #3@1 as #10]
           SortExec: expr=[#2@0 ASC], preserve_partitioning=[true]
-            HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #8@0)]
-              ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-                DataSourceExec: partitions=1, partition_sizes=[1]
-              ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
-                AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                  RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
-                    AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                      ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
+            HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #8@0)]
+              RepartitionExec: partitioning=Hash([#2@0, #3@1], 4), input_partitions=1
+                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+              RepartitionExec: partitioning=Hash([#6@1, #8@0], 4), input_partitions=4
+                ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
+                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
 
 
     == Physical Plan ==
@@ -715,15 +734,17 @@ data:
       SortPreservingMergeExec: [#9@0 ASC]
         ProjectionExec: expr=[#2@0 as #9, #3@1 as #10]
           SortExec: expr=[#2@0 ASC], preserve_partitioning=[true]
-            HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #8@0)]
-              ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-                DataSourceExec: partitions=1, partition_sizes=[1]
-              ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
-                AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                  RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
-                    AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                      ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
+            HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #8@0)]
+              RepartitionExec: partitioning=Hash([#2@0, #3@1], 4), input_partitions=1
+                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+              RepartitionExec: partitioning=Hash([#6@1, #8@0], 4), input_partitions=4
+                ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
+                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
 
 
     == Distributed Plan ==
@@ -1296,15 +1317,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -1317,7 +1329,33 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SortPreservingMergeExec: [#9@0 ASC, #10@1 ASC]
+      SortExec: expr=[#9@0 ASC, #10@1 ASC], preserve_partitioning=[true]
+        ProjectionExec: expr=[#2@0 as #9, #3@1 as #10, #8@2 as #11]
+          HashJoinExec: mode=Partitioned, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #8@2]
+            RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
+              ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+            RepartitionExec: partitioning=Hash([#6@1], 4), input_partitions=4
+              ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
+                AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                  RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                    AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                      ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                        DataSourceExec: partitions=1, partition_sizes=[1]
+
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -1325,15 +1363,17 @@ data:
       SortPreservingMergeExec: [#9@0 ASC, #10@1 ASC]
         SortExec: expr=[#9@0 ASC, #10@1 ASC], preserve_partitioning=[true]
           ProjectionExec: expr=[#2@0 as #9, #3@1 as #10, #8@2 as #11]
-            HashJoinExec: mode=CollectLeft, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #8@2]
-              ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-                DataSourceExec: partitions=1, partition_sizes=[1]
-              ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
-                AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                  RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
-                    AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                      ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
+            HashJoinExec: mode=Partitioned, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #8@2]
+              RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
+                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+              RepartitionExec: partitioning=Hash([#6@1], 4), input_partitions=4
+                ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
+                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
 
 
     == Physical Plan ==
@@ -1341,15 +1381,17 @@ data:
       SortPreservingMergeExec: [#9@0 ASC, #10@1 ASC]
         SortExec: expr=[#9@0 ASC, #10@1 ASC], preserve_partitioning=[true]
           ProjectionExec: expr=[#2@0 as #9, #3@1 as #10, #8@2 as #11]
-            HashJoinExec: mode=CollectLeft, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #8@2]
-              ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-                DataSourceExec: partitions=1, partition_sizes=[1]
-              ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
-                AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                  RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
-                    AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                      ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
+            HashJoinExec: mode=Partitioned, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #8@2]
+              RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
+                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+              RepartitionExec: partitioning=Hash([#6@1], 4), input_partitions=4
+                ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
+                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
 
 
     == Distributed Plan ==
@@ -1922,15 +1964,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -1943,7 +1976,33 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SortPreservingMergeExec: [#9@0 ASC]
+      SortExec: expr=[#9@0 ASC], preserve_partitioning=[true]
+        ProjectionExec: expr=[#2@0 as #9, #3@1 as #10, #8@2 as #11]
+          HashJoinExec: mode=Partitioned, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #8@2]
+            RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
+              ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+            RepartitionExec: partitioning=Hash([#6@1], 4), input_partitions=4
+              ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
+                AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                  RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                    AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                      ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                        DataSourceExec: partitions=1, partition_sizes=[1]
+
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -1951,15 +2010,17 @@ data:
       SortPreservingMergeExec: [#9@0 ASC]
         SortExec: expr=[#9@0 ASC], preserve_partitioning=[true]
           ProjectionExec: expr=[#2@0 as #9, #3@1 as #10, #8@2 as #11]
-            HashJoinExec: mode=CollectLeft, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #8@2]
-              ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-                DataSourceExec: partitions=1, partition_sizes=[1]
-              ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
-                AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                  RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
-                    AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                      ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
+            HashJoinExec: mode=Partitioned, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #8@2]
+              RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
+                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+              RepartitionExec: partitioning=Hash([#6@1], 4), input_partitions=4
+                ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
+                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
 
 
     == Physical Plan ==
@@ -1967,15 +2028,17 @@ data:
       SortPreservingMergeExec: [#9@0 ASC]
         SortExec: expr=[#9@0 ASC], preserve_partitioning=[true]
           ProjectionExec: expr=[#2@0 as #9, #3@1 as #10, #8@2 as #11]
-            HashJoinExec: mode=CollectLeft, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #8@2]
-              ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-                DataSourceExec: partitions=1, partition_sizes=[1]
-              ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
-                AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                  RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
-                    AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                      ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
+            HashJoinExec: mode=Partitioned, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #8@2]
+              RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
+                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+              RepartitionExec: partitioning=Hash([#6@1], 4), input_partitions=4
+                ProjectionExec: expr=[max(inner_t.#7)@1 as #8, #6@0 as #6]
+                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
 
 
     == Distributed Plan ==
@@ -2832,15 +2895,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -2853,7 +2907,38 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    ScalarSubqueryExec: subqueries=1
+      SortPreservingMergeExec: [#12@0 ASC]
+        ProjectionExec: expr=[#2@0 as #12, #3@1 as #13]
+          SortExec: expr=[#2@0 ASC], preserve_partitioning=[true]
+            HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #11@0)]
+              RepartitionExec: partitioning=Hash([#2@0, #3@1], 4), input_partitions=1
+                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+              RepartitionExec: partitioning=Hash([#6@1, #11@0], 4), input_partitions=4
+                ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
+                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
+      ProjectionExec: expr=[min(u.#9)@0 as #10]
+        AggregateExec: mode=Single, gby=[], aggr=[min(u.#9)]
+          ProjectionExec: expr=[column1@0 as #9]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -2862,15 +2947,17 @@ data:
         SortPreservingMergeExec: [#12@0 ASC]
           ProjectionExec: expr=[#2@0 as #12, #3@1 as #13]
             SortExec: expr=[#2@0 ASC], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #11@0)]
-                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-                  DataSourceExec: partitions=1, partition_sizes=[1]
-                ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
-                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
-                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
+              HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #11@0)]
+                RepartitionExec: partitioning=Hash([#2@0, #3@1], 4), input_partitions=1
+                  ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                    DataSourceExec: partitions=1, partition_sizes=[1]
+                RepartitionExec: partitioning=Hash([#6@1, #11@0], 4), input_partitions=4
+                  ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
+                    AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                      RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                        AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                          ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                            DataSourceExec: partitions=1, partition_sizes=[1]
         ProjectionExec: expr=[min(u.#9)@0 as #10]
           AggregateExec: mode=Single, gby=[], aggr=[min(u.#9)]
             ProjectionExec: expr=[column1@0 as #9]
@@ -2883,15 +2970,17 @@ data:
         SortPreservingMergeExec: [#12@0 ASC]
           ProjectionExec: expr=[#2@0 as #12, #3@1 as #13]
             SortExec: expr=[#2@0 ASC], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #11@0)]
-                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-                  DataSourceExec: partitions=1, partition_sizes=[1]
-                ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
-                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
-                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
+              HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #11@0)]
+                RepartitionExec: partitioning=Hash([#2@0, #3@1], 4), input_partitions=1
+                  ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                    DataSourceExec: partitions=1, partition_sizes=[1]
+                RepartitionExec: partitioning=Hash([#6@1, #11@0], 4), input_partitions=4
+                  ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
+                    AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                      RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                        AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                          ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                            DataSourceExec: partitions=1, partition_sizes=[1]
         ProjectionExec: expr=[min(u.#9)@0 as #10]
           AggregateExec: mode=Single, gby=[], aggr=[min(u.#9)]
             ProjectionExec: expr=[column1@0 as #9]
@@ -3592,15 +3681,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -3613,7 +3693,38 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    ScalarSubqueryExec: subqueries=1
+      SortPreservingMergeExec: [#12@0 ASC, #13@1 ASC]
+        SortExec: expr=[#12@0 ASC, #13@1 ASC], preserve_partitioning=[true]
+          ProjectionExec: expr=[#2@0 as #12, #3@1 as #13, #11@2 as #14]
+            HashJoinExec: mode=Partitioned, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #11@2]
+              RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
+                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+              RepartitionExec: partitioning=Hash([#6@1], 4), input_partitions=4
+                ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
+                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
+      ProjectionExec: expr=[min(u.#9)@0 as #10]
+        AggregateExec: mode=Single, gby=[], aggr=[min(u.#9)]
+          ProjectionExec: expr=[column1@0 as #9]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -3622,15 +3733,17 @@ data:
         SortPreservingMergeExec: [#12@0 ASC, #13@1 ASC]
           SortExec: expr=[#12@0 ASC, #13@1 ASC], preserve_partitioning=[true]
             ProjectionExec: expr=[#2@0 as #12, #3@1 as #13, #11@2 as #14]
-              HashJoinExec: mode=CollectLeft, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #11@2]
-                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-                  DataSourceExec: partitions=1, partition_sizes=[1]
-                ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
-                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
-                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
+              HashJoinExec: mode=Partitioned, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #11@2]
+                RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
+                  ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                    DataSourceExec: partitions=1, partition_sizes=[1]
+                RepartitionExec: partitioning=Hash([#6@1], 4), input_partitions=4
+                  ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
+                    AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                      RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                        AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                          ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                            DataSourceExec: partitions=1, partition_sizes=[1]
         ProjectionExec: expr=[min(u.#9)@0 as #10]
           AggregateExec: mode=Single, gby=[], aggr=[min(u.#9)]
             ProjectionExec: expr=[column1@0 as #9]
@@ -3643,15 +3756,17 @@ data:
         SortPreservingMergeExec: [#12@0 ASC, #13@1 ASC]
           SortExec: expr=[#12@0 ASC, #13@1 ASC], preserve_partitioning=[true]
             ProjectionExec: expr=[#2@0 as #12, #3@1 as #13, #11@2 as #14]
-              HashJoinExec: mode=CollectLeft, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #11@2]
-                ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-                  DataSourceExec: partitions=1, partition_sizes=[1]
-                ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
-                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                    RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
-                      AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-                        ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
+              HashJoinExec: mode=Partitioned, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #11@2]
+                RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
+                  ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                    DataSourceExec: partitions=1, partition_sizes=[1]
+                RepartitionExec: partitioning=Hash([#6@1], 4), input_partitions=4
+                  ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
+                    AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                      RepartitionExec: partitioning=Hash([#6@0], 4), input_partitions=1
+                        AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+                          ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
+                            DataSourceExec: partitions=1, partition_sizes=[1]
         ProjectionExec: expr=[min(u.#9)@0 as #10]
           AggregateExec: mode=Single, gby=[], aggr=[min(u.#9)]
             ProjectionExec: expr=[column1@0 as #9]
@@ -4150,15 +4265,6 @@ data:
           RangeExec: start=0, end=0, step=1, num_partitions=1, projection=[0]
 
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -4171,7 +4277,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -4680,15 +4798,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -4701,7 +4810,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -5252,15 +5373,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -5273,7 +5385,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -5871,15 +5995,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -5892,7 +6007,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -6425,15 +6552,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -6446,7 +6564,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -6957,15 +7087,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -6978,7 +7099,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -7551,15 +7684,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -7572,7 +7696,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -8131,15 +8267,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -8152,7 +8279,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -8692,15 +8831,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -8713,7 +8843,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -9240,15 +9382,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -9261,7 +9394,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -9813,15 +9958,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -9834,7 +9970,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -10453,15 +10601,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -10474,7 +10613,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -11048,15 +11199,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -11069,7 +11211,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -11619,15 +11773,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -11640,7 +11785,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -12166,15 +12323,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -12187,7 +12335,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -12681,15 +12841,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -12702,7 +12853,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -13216,15 +13379,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -13237,7 +13391,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -13767,15 +13933,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -13788,7 +13945,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -14334,15 +14503,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -14355,7 +14515,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:

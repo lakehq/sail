@@ -1230,7 +1230,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         self,
                         proto_converter,
                         &pred_bytes,
-                        &output_schema,
+                        &table_schema,
                     )?;
                     Some(predicate)
                 } else {
@@ -1328,10 +1328,42 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 checkpoint_files,
                 commit_files,
                 replay_input,
+                pruning_table_schema,
+                pruning_column_mapping_mode_json,
+                pruning_predicate,
             }) => {
                 let table_url = Url::parse(&table_url)
                     .map_err(|e| plan_datafusion_err!("failed to parse table URL: {e}"))?;
-                match replay_input.ok_or_else(|| {
+                let pruning = if let (Some(schema_bytes), Some(pred_bytes)) =
+                    (pruning_table_schema, pruning_predicate)
+                {
+                    let table_schema = Arc::new(try_decode_schema(&schema_bytes)?);
+                    let column_mapping_mode = match pruning_column_mapping_mode_json {
+                        Some(json) if !json.is_empty() => {
+                            serde_json::from_str(&json).map_err(|e| {
+                                plan_datafusion_err!(
+                                    "failed to decode Delta column mapping mode: {e}"
+                                )
+                            })?
+                        }
+                        _ => sail_delta_lake::spec::ColumnMappingMode::None,
+                    };
+                    let predicate = try_decode_physical_expr_with_converter(
+                        ctx,
+                        self,
+                        proto_converter,
+                        &pred_bytes,
+                        &table_schema,
+                    )?;
+                    Some(sail_delta_lake::physical_plan::LogReplayPruning {
+                        table_schema,
+                        column_mapping_mode,
+                        predicate,
+                    })
+                } else {
+                    None
+                };
+                let replay = match replay_input.ok_or_else(|| {
                     plan_datafusion_err!("Delta log replay requires a replay input")
                 })? {
                     r#gen::delta_log_replay_exec_node::ReplayInput::HashInputs(inputs) => {
@@ -1347,14 +1379,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             proto_converter,
                             &inputs.commits_input,
                         )?;
-                        Ok(Arc::new(DeltaLogReplayExec::try_new_hash(
+                        DeltaLogReplayExec::try_new_hash(
                             checkpoint_input,
                             commits_input,
                             table_url,
                             version,
                             checkpoint_files,
                             commit_files,
-                        )?))
+                        )?
                     }
                     r#gen::delta_log_replay_exec_node::ReplayInput::SortInput(input) => {
                         let input = try_decode_physical_plan_with_converter(
@@ -1363,13 +1395,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             proto_converter,
                             &input,
                         )?;
-                        Ok(Arc::new(DeltaLogReplayExec::new(
+                        DeltaLogReplayExec::new(
                             input,
                             table_url,
                             version,
                             checkpoint_files,
                             commit_files,
-                        )))
+                        )
                     }
                     r#gen::delta_log_replay_exec_node::ReplayInput::HashCommitsInput(input) => {
                         let commits = try_decode_physical_plan_with_converter(
@@ -1378,15 +1410,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             proto_converter,
                             &input,
                         )?;
-                        Ok(Arc::new(DeltaLogReplayExec::new_hash_commits(
+                        DeltaLogReplayExec::new_hash_commits(
                             commits,
                             table_url,
                             version,
                             checkpoint_files,
                             commit_files,
-                        )))
+                        )
                     }
-                }
+                };
+                Ok(Arc::new(replay.with_pruning(pruning)))
             }
             NodeKind::ConsoleSink(r#gen::ConsoleSinkExecNode { input }) => {
                 let input =
@@ -2008,6 +2041,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 table_url,
                 snapshot_json,
                 pruning_json,
+                dynamic_pruning_file_schema,
+                dynamic_pruning_predicate,
             }) => {
                 let snapshot: sail_iceberg::spec::Snapshot = serde_json::from_str(&snapshot_json)
                     .map_err(|e| {
@@ -2016,9 +2051,28 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let pruning = serde_json::from_str(&pruning_json).map_err(|error| {
                     plan_datafusion_err!("failed to decode Iceberg pruning: {error}")
                 })?;
-                Ok(Arc::new(IcebergManifestScanExec::new(
-                    table_url, snapshot, pruning,
-                )))
+                let dynamic_pruning = if let (Some(schema_bytes), Some(pred_bytes)) =
+                    (dynamic_pruning_file_schema, dynamic_pruning_predicate)
+                {
+                    let file_schema = Arc::new(try_decode_schema(&schema_bytes)?);
+                    let predicate = try_decode_physical_expr_with_converter(
+                        ctx,
+                        self,
+                        proto_converter,
+                        &pred_bytes,
+                        &file_schema,
+                    )?;
+                    Some(sail_iceberg::physical_plan::ManifestDynamicPruning {
+                        file_schema,
+                        predicate,
+                    })
+                } else {
+                    None
+                };
+                Ok(Arc::new(
+                    IcebergManifestScanExec::new(table_url, snapshot, pruning)
+                        .with_dynamic_pruning(dynamic_pruning),
+                ))
             }
             NodeKind::IcebergDiscovery(r#gen::IcebergDiscoveryExecNode {
                 input,
@@ -2173,6 +2227,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 table_url,
                 iceberg_schema_json,
                 input_file_projection,
+                prune_meta_json,
+                predicate,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -2194,6 +2250,25 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     ctx,
                     proto_converter,
                 )?;
+                let prune_meta = prune_meta_json
+                    .filter(|s| !s.is_empty())
+                    .map(|json| {
+                        serde_json::from_str(&json).map_err(|e| {
+                            plan_datafusion_err!("failed to decode Iceberg file prune meta: {e}")
+                        })
+                    })
+                    .transpose()?;
+                let predicate = predicate
+                    .map(|pred_bytes| {
+                        try_decode_physical_expr_with_converter(
+                            ctx,
+                            self,
+                            proto_converter,
+                            &pred_bytes,
+                            input.schema().as_ref(),
+                        )
+                    })
+                    .transpose()?;
                 Ok(Arc::new(
                     IcebergDeleteApplyExec::new(
                         input,
@@ -2203,6 +2278,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         table_url,
                         iceberg_schema,
                     )
+                    .with_prune_meta(prune_meta)
+                    .with_predicate(predicate)
                     .with_input_file_projection(input_file_projection)?,
                 ))
             }
@@ -3198,12 +3275,35 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     return plan_err!("DeltaLogReplayExec children do not match its replay mode");
                 }
             };
+            let (pruning_table_schema, pruning_column_mapping_mode_json, pruning_predicate) =
+                if let Some(pruning) = delta_log_replay_exec.pruning() {
+                    (
+                        Some(try_encode_schema(pruning.table_schema.as_ref())?),
+                        Some(
+                            serde_json::to_string(&pruning.column_mapping_mode).map_err(|e| {
+                                plan_datafusion_err!(
+                                    "failed to encode Delta column mapping mode: {e}"
+                                )
+                            })?,
+                        ),
+                        Some(try_encode_physical_expr_with_converter(
+                            self,
+                            proto_converter,
+                            &pruning.predicate,
+                        )?),
+                    )
+                } else {
+                    (None, None, None)
+                };
             NodeKind::DeltaLogReplay(r#gen::DeltaLogReplayExecNode {
                 table_url: delta_log_replay_exec.table_url().to_string(),
                 version: delta_log_replay_exec.version(),
                 checkpoint_files: delta_log_replay_exec.checkpoint_files().to_vec(),
                 commit_files: delta_log_replay_exec.commit_files().to_vec(),
                 replay_input: Some(replay_input),
+                pruning_table_schema,
+                pruning_column_mapping_mode_json,
+                pruning_predicate,
             })
         } else if let Some(console_sink) = node.downcast_ref::<ConsoleSinkExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -3634,12 +3734,27 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(manifest_scan) = node.downcast_ref::<IcebergManifestScanExec>() {
             let snapshot_json = serde_json::to_string(manifest_scan.snapshot())
                 .map_err(|e| plan_datafusion_err!("failed to encode Iceberg snapshot: {e}"))?;
+            let (dynamic_pruning_file_schema, dynamic_pruning_predicate) =
+                if let Some(dp) = manifest_scan.dynamic_pruning() {
+                    (
+                        Some(try_encode_schema(dp.file_schema.as_ref())?),
+                        Some(try_encode_physical_expr_with_converter(
+                            self,
+                            proto_converter,
+                            &dp.predicate,
+                        )?),
+                    )
+                } else {
+                    (None, None)
+                };
             NodeKind::IcebergManifestScan(r#gen::IcebergManifestScanExecNode {
                 table_url: manifest_scan.table_url().to_string(),
                 snapshot_json,
                 pruning_json: serde_json::to_string(manifest_scan.pruning()).map_err(|error| {
                     plan_datafusion_err!("failed to encode Iceberg pruning: {error}")
                 })?,
+                dynamic_pruning_file_schema,
+                dynamic_pruning_predicate,
             })
         } else if let Some(discovery) = node.downcast_ref::<IcebergDiscoveryExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -3750,6 +3865,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 delete_apply.input_file_projection(),
                 proto_converter,
             )?;
+            let prune_meta_json = delete_apply
+                .prune_meta()
+                .map(|m| {
+                    serde_json::to_string(m).map_err(|e| {
+                        plan_datafusion_err!("failed to encode Iceberg file prune meta: {e}")
+                    })
+                })
+                .transpose()?;
+            let predicate = delete_apply
+                .predicate()
+                .map(|pred| try_encode_physical_expr_with_converter(self, proto_converter, pred))
+                .transpose()?;
             NodeKind::IcebergDeleteApply(r#gen::IcebergDeleteApplyExecNode {
                 input,
                 data_file_path: delete_apply.data_file_path().to_string(),
@@ -3758,6 +3885,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 table_url: delete_apply.table_url().to_string(),
                 iceberg_schema_json,
                 input_file_projection,
+                prune_meta_json,
+                predicate,
             })
         } else if node.is::<UnsupportedIcebergRowScanExec>() {
             NodeKind::UnsupportedIcebergRowScanSchema(try_encode_schema(node.schema().as_ref())?)
@@ -7527,6 +7656,7 @@ mod tests {
                         spec_id: group,
                         identity_partition_defaults: partition_defaults.clone(),
                         rewrite_scan_context: None,
+                        prune_meta: None,
                     }]
                 })
                 .collect(),
@@ -11759,6 +11889,150 @@ mod tests {
 
         assert!(decoded.inner().downcast_ref::<DatePart>().is_some());
         assert_eq!(decoded.name(), "date_part");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_lakehouse_dynamic_pruning_nodes() -> Result<()> {
+        use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+        use datafusion::physical_plan::empty::EmptyExec;
+        use sail_delta_lake::physical_plan::LogReplayPruning;
+        use sail_delta_lake::spec::ColumnMappingMode;
+        use sail_iceberg::datasource::pruning::{DataFilePruneMeta, PruneBound};
+        use sail_iceberg::physical_plan::ManifestDynamicPruning;
+        use sail_iceberg::physical_plan::manifest_scan_exec::ManifestPruning;
+        use sail_iceberg::spec::snapshots::{Operation, SnapshotBuilder, Summary};
+        use sail_iceberg::spec::{PartitionSpec, PrimitiveLiteral, PrimitiveType};
+
+        let codec = RemoteExecutionCodec;
+        let ctx = TaskContext::default();
+
+        // 1. DeltaLogReplayExec(pruning) + DeltaScanByAddsExec with narrower projected output_schema
+        //    and pushdown_filter referencing column index 1 in table_schema!
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let projected_output_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let dyn_filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("b", 1))],
+            lit(true),
+        ));
+        let replay_input: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![
+                Field::new("path", DataType::Utf8, false),
+                Field::new("__sail_delta_replay_path", DataType::Utf8, false),
+                Field::new("__sail_delta_is_remove", DataType::Boolean, true),
+                Field::new("__sail_delta_log_version", DataType::Int64, false),
+            ]))));
+        let table_url = Url::parse("file:///tmp/delta_pruning_codec")
+            .map_err(|e| plan_datafusion_err!("{e}"))?;
+        let replay = DeltaLogReplayExec::new(replay_input, table_url.clone(), 0, vec![], vec![])
+            .with_pruning(Some(LogReplayPruning {
+                table_schema: Arc::clone(&table_schema),
+                column_mapping_mode: ColumnMappingMode::Name,
+                predicate: Arc::clone(&dyn_filter),
+            }));
+        let delta_scan: Arc<dyn ExecutionPlan> = Arc::new(DeltaScanByAddsExec::new(
+            Arc::new(replay),
+            table_url,
+            0,
+            Arc::clone(&table_schema),
+            projected_output_schema,
+            Default::default(),
+            Some(vec![0]),
+            None,
+            Some(Arc::clone(&dyn_filter)),
+            None,
+            None,
+        ));
+        let delta_bytes = crate::proto::encode_remote_physical_plan(&codec, delta_scan)?;
+        let decoded_delta = crate::proto::decode_remote_physical_plan(&ctx, &codec, &delta_bytes)?;
+        let decoded_scan = decoded_delta
+            .downcast_ref::<DeltaScanByAddsExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected DeltaScanByAddsExec"))?;
+        let decoded_scan_df = decoded_scan
+            .pushdown_filter()
+            .and_then(|p| p.downcast_ref::<DynamicFilterPhysicalExpr>())
+            .ok_or_else(|| plan_datafusion_err!("missing DeltaScanByAddsExec dynamic filter"))?;
+        let decoded_replay = decoded_scan
+            .input()
+            .downcast_ref::<DeltaLogReplayExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected DeltaLogReplayExec"))?;
+        let replay_pruning = decoded_replay
+            .pruning()
+            .ok_or_else(|| plan_datafusion_err!("missing LogReplayPruning"))?;
+        assert_eq!(replay_pruning.column_mapping_mode, ColumnMappingMode::Name);
+        let decoded_replay_df = replay_pruning
+            .predicate
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .ok_or_else(|| plan_datafusion_err!("missing replay dynamic filter"))?;
+        assert_eq!(
+            decoded_scan_df.expression_id(),
+            decoded_replay_df.expression_id()
+        );
+
+        // 2. IcebergManifestScanExec(dynamic_pruning) + IcebergDeleteApplyExec(prune_meta, predicate)
+        let snapshot = SnapshotBuilder::new()
+            .with_snapshot_id(1)
+            .with_sequence_number(1)
+            .with_manifest_list("metadata/snap.avro")
+            .with_summary(Summary::new(Operation::Append))
+            .build()
+            .map_err(|e| plan_datafusion_err!("{e}"))?;
+        let manifest_scan: Arc<dyn ExecutionPlan> = Arc::new(
+            IcebergManifestScanExec::new(
+                "file:///tmp/ice_codec".to_string(),
+                snapshot,
+                ManifestPruning::unfiltered(vec![PartitionSpec::unpartitioned_spec()], None),
+            )
+            .with_dynamic_pruning(Some(ManifestDynamicPruning {
+                file_schema: Arc::clone(&table_schema),
+                predicate: Arc::clone(&dyn_filter),
+            })),
+        );
+        let ms_bytes = crate::proto::encode_remote_physical_plan(&codec, manifest_scan)?;
+        let decoded_ms = crate::proto::decode_remote_physical_plan(&ctx, &codec, &ms_bytes)?;
+        let decoded_ms = decoded_ms
+            .downcast_ref::<IcebergManifestScanExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected IcebergManifestScanExec"))?;
+        assert!(decoded_ms.dynamic_pruning().is_some());
+
+        let mut prune_meta = DataFilePruneMeta {
+            record_count: 42,
+            ..Default::default()
+        };
+        prune_meta.lower_bounds.insert(
+            2,
+            PruneBound {
+                r#type: PrimitiveType::Long,
+                literal: PrimitiveLiteral::Long(10),
+            },
+        );
+        let ice_schema = sail_iceberg::spec::Schema::builder()
+            .build()
+            .map_err(|e| plan_datafusion_err!("{e}"))?;
+        let delete_apply: Arc<dyn ExecutionPlan> = Arc::new(
+            IcebergDeleteApplyExec::new(
+                Arc::new(EmptyExec::new(Arc::clone(&table_schema))),
+                "data/f.parquet".to_string(),
+                vec![],
+                vec![],
+                "file:///tmp/ice_codec".to_string(),
+                ice_schema,
+            )
+            .with_prune_meta(Some(prune_meta.clone()))
+            .with_predicate(Some(Arc::clone(&dyn_filter))),
+        );
+        let da_bytes = crate::proto::encode_remote_physical_plan(&codec, delete_apply)?;
+        let decoded_da = crate::proto::decode_remote_physical_plan(&ctx, &codec, &da_bytes)?;
+        let decoded_da = decoded_da
+            .downcast_ref::<IcebergDeleteApplyExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected IcebergDeleteApplyExec"))?;
+        assert_eq!(decoded_da.prune_meta(), Some(&prune_meta));
+        assert!(decoded_da.predicate().is_some());
 
         Ok(())
     }

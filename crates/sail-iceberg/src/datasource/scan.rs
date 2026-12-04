@@ -55,7 +55,7 @@ use crate::row_level_metadata::{
 use crate::spec::delete_index::{DeleteFileRef, EqualityDeleteFile, PositionDeleteFile};
 use crate::spec::transform::Transform;
 use crate::spec::types::values::{Datum, Literal};
-use crate::spec::{DataFile, DataFileFormat, ManifestContentType, PartitionSpec, Schema, Snapshot};
+use crate::spec::{DataFile, DataFileFormat, PartitionSpec, Schema, Snapshot};
 use crate::utils::conversions::{primitive_to_scalar_default, to_scalar};
 use crate::utils::get_object_store_from_session;
 
@@ -1273,7 +1273,9 @@ impl IcebergScan {
             branches.push(create_data_scan(session, config).await?);
         }
 
-        // One branch per file with applicable deletes.
+        // One branch per file with applicable deletes (sharing one EqualityDeleteCache across branches).
+        let eq_delete_cache =
+            Arc::new(crate::physical_plan::delete_apply_exec::EqualityDeleteCache::default());
         for (df, added_snapshot_id, pos_deletes, eq_deletes) in dirty_units {
             let delete_scan = self.equality_scan(&eq_deletes)?;
             let partitioned = delete_scan
@@ -1293,20 +1295,29 @@ impl IcebergScan {
                 create_data_scan(session, file_scan_config).await?;
             let data_file_raw_path = df.file_path().to_string();
             // Wrap with DeleteApply.
-            let apply: Arc<dyn ExecutionPlan> = Arc::new(IcebergDeleteApplyExec::new(
-                data_scan,
-                data_file_raw_path,
-                pos_deletes
-                    .iter()
-                    .map(|delete| PositionDeleteFile::try_from(&delete.data_file))
-                    .collect::<Result<_>>()?,
-                eq_deletes
-                    .iter()
-                    .map(|delete| EqualityDeleteFile::try_from(&delete.data_file))
-                    .collect::<Result<_>>()?,
-                self.table_uri.clone(),
-                delete_scan.schema.clone(),
-            ));
+            let prune_meta = crate::datasource::pruning::DataFilePruneMeta::from_data_file(
+                &df,
+                &self.partition_specs,
+                Some(&self.schema),
+            );
+            let apply: Arc<dyn ExecutionPlan> = Arc::new(
+                IcebergDeleteApplyExec::new(
+                    data_scan,
+                    data_file_raw_path,
+                    pos_deletes
+                        .iter()
+                        .map(|delete| PositionDeleteFile::try_from(&delete.data_file))
+                        .collect::<Result<_>>()?,
+                    eq_deletes
+                        .iter()
+                        .map(|delete| EqualityDeleteFile::try_from(&delete.data_file))
+                        .collect::<Result<_>>()?,
+                    self.table_uri.clone(),
+                    delete_scan.schema.clone(),
+                )
+                .with_prune_meta(Some(prune_meta))
+                .with_equality_delete_cache(Arc::clone(&eq_delete_cache)),
+            );
             branches.push(self.project_scan_schema(apply, &self.arrow_schema)?);
         }
 
@@ -1667,24 +1678,6 @@ impl IcebergScan {
             self.table_uri
         );
 
-        let table_url = Url::parse(&self.table_uri)
-            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
-        let base_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(base_store, &table_url)?;
-        let manifest_list = self.load_manifest_list(&store_ctx).await?;
-        if manifest_list
-            .entries()
-            .iter()
-            .any(|mf| mf.content == ManifestContentType::Deletes)
-        {
-            let mut read_scan = self.clone();
-            read_scan.metadata_as_data_read = false;
-            return Box::pin(
-                read_scan.create_physical_plan(session, projection, filters, limit, None),
-            )
-            .await;
-        }
-
         let snapshot = self.snapshot.as_ref().ok_or_else(|| {
             datafusion::common::DataFusionError::Plan(
                 "Iceberg table has no current snapshot".to_string(),
@@ -1704,6 +1697,10 @@ impl IcebergScan {
                     .map(|field| iceberg_field_id(field).ok().flatten())
                     .collect(),
                 specs: self.partition_specs.clone(),
+                iceberg_schema: Some(self.schema.clone()),
+                format_version: self.format_version,
+                schema_history: self.schema_history.clone(),
+                name_mapping: self.name_mapping.clone(),
             },
         ));
 
@@ -1714,7 +1711,8 @@ impl IcebergScan {
             false, // full data file scan, not partition-only
         )?);
 
-        let predicate = conjunction(filters.iter().cloned())
+        let (_, parquet_pushdown_filters) = self.separate_filters(filters);
+        let predicate = conjunction(parquet_pushdown_filters)
             .map(|predicate| {
                 simplify_expr(
                     session,

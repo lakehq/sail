@@ -1921,15 +1921,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -2035,6 +2026,15 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -3213,7 +3213,7 @@ data:
                     ProjectionExec: expr=[column1@0 as __sail_src_id]
                       DataSourceExec: partitions=1, partition_sizes=[1]
                     ProjectionExec: expr=[id@0 as id, __sail_file_path@1 as __sail_file_path, __sail_file_row_index@2 as __sail_file_row_index]
-                      DeltaScanByAddsExec(table_path=file://<tmp>/merge_dv_partition_pruning/, version=1, projection=Some([0, 3, 4, 1]), limit=None, pushdown=false)
+                      DeltaScanByAddsExec(table_path=file://<tmp>/merge_dv_partition_pruning/, version=1, projection=Some([0, 3, 4, 1]), limit=None, pushdown=true)
                         DataSourceExec: partitions=1, partition_sizes=[1]
             RepartitionExec: partitioning=Hash([delta_decode_path(__sail_file_path@0)], 4), input_partitions=4
               DeltaDiscoveryExec(table_path=file://<tmp>/merge_dv_partition_pruning/)

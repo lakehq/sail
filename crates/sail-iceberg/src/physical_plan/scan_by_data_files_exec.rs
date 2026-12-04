@@ -10,7 +10,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
@@ -24,18 +24,23 @@ use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
+    FilterPushdownPropagation, PushedDown,
+};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    PlanProperties, SendableRecordBatchStream,
+    PlanProperties, SendableRecordBatchStream, replace_children_if_necessary,
 };
 use datafusion_common::{DataFusionError, Result, Statistics, internal_err};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use object_store::ObjectMeta;
 use sail_cache::scope::scoped_file_metadata_cache;
 use sail_common_datafusion::input_file::{
-    InputFileMetadataSource, projection_references_input_file_metadata,
+    InputFileMetadata, InputFileMetadataSource, expression_references_input_file_metadata,
+    project_input_file_metadata_stream, projection_references_input_file_metadata,
 };
 use sail_common_datafusion::scan::{load_parquet_scan_metadata, with_parquet_options};
 use sail_common_datafusion::schema_evolution::{
@@ -49,15 +54,22 @@ use crate::datasource::imported_source::IcebergImportedFileSource;
 use crate::datasource::partition_defaults::{
     IdentityPartitionDefaults, create_data_scan_with_partition_defaults,
 };
+use crate::datasource::pruning::{
+    DataFilePruneMeta, is_iceberg_pruning_always_true, prune_iceberg_files_by_physical_predicate,
+};
 use crate::io::StoreContext;
 use crate::physical_plan::action_schema::parse_data_file_format;
-use crate::physical_plan::delete_apply_exec::IcebergDeleteApplyExec;
+use crate::physical_plan::delete_apply_exec::{
+    EqualityDeleteCache, IcebergDeleteApplyExec, is_infallible_pruning_expr,
+    map_and_validate_delete_apply_filter, resolve_equality_key_fields,
+};
 use crate::physical_plan::file_tasks_exec::{
-    COL_IDENTITY_PARTITION_DEFAULTS, COL_REWRITE_SCAN_CONTEXT, RewriteScanContext,
+    COL_FILE_PRUNE_META, COL_IDENTITY_PARTITION_DEFAULTS, COL_REWRITE_SCAN_CONTEXT,
+    RewriteScanContext,
 };
 use crate::physical_plan::manifest_scan_exec::{
     COL_ADDED_SNAPSHOT_ID, COL_FILE_FORMAT, COL_FILE_PATH, COL_FILE_SIZE_IN_BYTES, COL_NAN_FREE,
-    COL_PARTITION_SPEC_ID, COL_RECORD_COUNT,
+    COL_PARTITION_SPEC_ID, COL_RECORD_COUNT, IcebergManifestScanExec, ManifestDynamicPruning,
 };
 use crate::physical_plan::merge_metadata_exec::IcebergMergeMetadataExec;
 use crate::spec::DataFileFormat;
@@ -72,6 +84,7 @@ struct ScanFile {
     added_snapshot_id: Option<i64>,
     defaults: IdentityPartitionDefaults,
     rewrite: Option<RewriteScanContext>,
+    prune_meta: Option<DataFilePruneMeta>,
 }
 
 /// State machine for the streaming scan-by-data-files loop.
@@ -82,6 +95,8 @@ struct ScanByDataFilesState {
     context: Arc<TaskContext>,
     /// Table URL for object store resolution.
     table_url: Url,
+    /// Schema after scan projection, before optional `input_file_projection`.
+    scan_output_schema: SchemaRef,
     /// The Arrow schema of the actual user data.
     output_schema: SchemaRef,
     file_schema: SchemaRef,
@@ -89,8 +104,11 @@ struct ScanByDataFilesState {
     predicate: Option<Arc<dyn PhysicalExpr>>,
     limit: Option<usize>,
     input_file_projection: Option<ProjectionExprs>,
+    eq_delete_cache: Arc<EqualityDeleteCache>,
     /// Pending file entries accumulated from the metadata stream.
     pending_files: VecDeque<ScanFile>,
+    /// Last dynamic filter snapshot generation applied to `pending_files`.
+    last_pruned_generation: Option<u64>,
     /// Currently active data file scan.
     current_scan: Option<SendableRecordBatchStream>,
     /// Whether we've emitted at least one (possibly empty) batch.
@@ -108,13 +126,16 @@ impl ScanByDataFilesState {
             input,
             context,
             table_url,
+            scan_output_schema: plan.scan_output_schema.clone(),
             output_schema: plan.output_schema.clone(),
             file_schema: plan.file_schema.clone(),
             projection: plan.projection.clone(),
             predicate: plan.predicate.clone(),
             limit: plan.limit,
             input_file_projection: plan.input_file_projection.clone(),
+            eq_delete_cache: Arc::clone(&plan.eq_delete_cache),
             pending_files: VecDeque::new(),
+            last_pruned_generation: None,
             current_scan: None,
             emitted_batch: false,
         }
@@ -187,9 +208,39 @@ impl ScanByDataFilesState {
                     })
             })
             .transpose()?;
+        let prune_meta_col = batch
+            .column_by_name(COL_FILE_PRUNE_META)
+            .map(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("Invalid Iceberg file prune meta".into())
+                    })
+            })
+            .transpose()?;
         let mut files = Vec::with_capacity(path_col.len());
         for i in 0..path_col.len() {
             if !path_col.is_null(i) {
+                let parsed_defaults: IdentityPartitionDefaults = defaults
+                    .filter(|column| !column.is_null(i))
+                    .map(|column| serde_json::from_str(column.value(i)))
+                    .transpose()
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?
+                    .unwrap_or_default();
+                let parsed_prune_meta: Option<DataFilePruneMeta> = prune_meta_col
+                    .filter(|column| !column.is_null(i))
+                    .map(|column| serde_json::from_str::<DataFilePruneMeta>(column.value(i)))
+                    .transpose()
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?
+                    .map(|m| m.with_fallback_defaults(&parsed_defaults))
+                    .or_else(|| {
+                        (!parsed_defaults.is_empty()).then(|| DataFilePruneMeta {
+                            record_count: rows.value(i),
+                            identity_partitions: parsed_defaults.clone(),
+                            ..Default::default()
+                        })
+                    });
                 files.push(ScanFile {
                     format: parse_data_file_format(formats.value(i))?,
                     path: path_col.value(i).to_string(),
@@ -204,36 +255,62 @@ impl ScanByDataFilesState {
                         .map(|column| serde_json::from_str(column.value(i)))
                         .transpose()
                         .map_err(|error| DataFusionError::External(Box::new(error)))?,
-                    defaults: defaults
-                        .map(|column| serde_json::from_str(column.value(i)))
-                        .transpose()
-                        .map_err(|error| DataFusionError::External(Box::new(error)))?
-                        .unwrap_or_default(),
+                    defaults: parsed_defaults,
+                    prune_meta: parsed_prune_meta,
                 });
             }
         }
         Ok(files)
     }
 
+    fn prune_scan_files(&mut self, files: Vec<ScanFile>) -> Result<Vec<ScanFile>> {
+        if files.is_empty() {
+            return Ok(files);
+        }
+        let Some(predicate) = self.predicate.as_ref().map(Arc::clone) else {
+            return Ok(files);
+        };
+        let current_gen =
+            datafusion::physical_expr_common::physical_expr::snapshot_generation(&predicate);
+        self.last_pruned_generation = Some(current_gen);
+        if is_iceberg_pruning_always_true(&self.file_schema, &predicate) {
+            return Ok(files);
+        }
+        let metas: Vec<Option<&DataFilePruneMeta>> =
+            files.iter().map(|f| f.prune_meta.as_ref()).collect();
+        if metas.iter().all(Option::is_none) {
+            return Ok(files);
+        }
+        let keep =
+            prune_iceberg_files_by_physical_predicate(&metas, &self.file_schema, &predicate)?;
+        Ok(files
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(file, k)| k.then_some(file))
+            .collect())
+    }
+
     fn object_store_url(&self) -> Result<ObjectStoreUrl> {
         ObjectStoreUrl::parse(&self.table_url[..url::Position::BeforePath])
     }
 
-    /// Build an ordered whole-file scan before applying deletes or materializing lineage.
-    fn build_rewrite_scan(&self, file: ScanFile) -> Result<Arc<dyn ExecutionPlan>> {
+    /// Build an ordered whole-file scan for compaction (`emit_merge_metadata == true`) or
+    /// streaming MoR query execution (`emit_merge_metadata == false`).
+    fn build_rewrite_scan(&self, file: ScanFile) -> Result<SendableRecordBatchStream> {
         let store = self
             .context
             .runtime_env()
             .object_store_registry
             .get_store(&self.table_url)?;
         let store_ctx = StoreContext::new(Arc::clone(&store), &self.table_url)?;
+        let emit_merge_metadata = file.rewrite.as_ref().is_some_and(|r| r.emit_merge_metadata);
         let schema = file
             .rewrite
             .as_ref()
             .map(|rewrite| Arc::new(rewrite.read_schema.clone()))
             .unwrap_or_else(|| Arc::clone(&self.file_schema));
         let mut table_schema = TableSchema::builder(Arc::clone(&schema));
-        if file.rewrite.is_some() {
+        if emit_merge_metadata {
             table_schema = table_schema.with_virtual_columns(vec![
                 crate::row_level_metadata::parquet_row_position_field(&schema),
             ]);
@@ -264,6 +341,71 @@ impl ScanByDataFilesState {
             table_reference: None,
         };
         let object_store_url = self.object_store_url()?;
+        let input_file_metadata = self
+            .input_file_projection
+            .as_ref()
+            .filter(|_| !emit_merge_metadata)
+            .map(|_| InputFileMetadata::try_new(&object_store_url, &partitioned))
+            .transpose()?;
+
+        // Partition `self.predicate` into MoR-safe pushdown conjuncts vs post-delete conjuncts
+        // when running an ordinary MoR read (`!emit_merge_metadata`).
+        let parquet_opts = crate::datasource::parquet::parquet_options(
+            &schema,
+            !emit_merge_metadata && file.nan_free,
+            self.context
+                .session_config()
+                .options()
+                .execution
+                .parquet
+                .clone(),
+        );
+        let mut safe_mor_predicate: Option<Arc<dyn PhysicalExpr>> = None;
+        let mut post_delete_predicate: Option<Arc<dyn PhysicalExpr>> = None;
+        if !emit_merge_metadata
+            && let (Some(pred), Some(rewrite)) = (&self.predicate, file.rewrite.as_ref())
+        {
+            let has_row_deletes =
+                !rewrite.equality_deletes.is_empty() || !rewrite.positional_deletes.is_empty();
+            let mut safe_conjuncts = Vec::new();
+            let mut post_conjuncts = Vec::new();
+            for conjunct in datafusion::physical_expr::utils::split_conjunction(pred) {
+                let Some((rebound, had_cast)) =
+                    rebind_expr_to_read_schema(conjunct, &self.file_schema, &schema)?
+                else {
+                    continue;
+                };
+                if !had_cast
+                    && let Some(safe) = map_and_validate_delete_apply_filter(
+                        &rebound,
+                        None,
+                        &schema,
+                        &rewrite.iceberg_schema,
+                        has_row_deletes,
+                    )?
+                {
+                    let is_dynamic = safe
+                        .exists(|e| {
+                            Ok(e.is::<datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr>())
+                        })
+                        .unwrap_or(false);
+                    if !parquet_opts.global.pushdown_filters && !is_dynamic {
+                        post_conjuncts.push(Arc::clone(&rebound));
+                    }
+                    safe_conjuncts.push(safe);
+                } else {
+                    post_conjuncts.push(rebound);
+                }
+            }
+            if !safe_conjuncts.is_empty() {
+                safe_mor_predicate = Some(datafusion::physical_expr::conjunction(safe_conjuncts));
+            }
+            if !post_conjuncts.is_empty() {
+                post_delete_predicate =
+                    Some(datafusion::physical_expr::conjunction(post_conjuncts));
+            }
+        }
+
         let reader = Arc::new(CachedParquetFileReaderFactory::new(
             store,
             scoped_file_metadata_cache(
@@ -275,22 +417,65 @@ impl ScanByDataFilesState {
                 &self.context.session_id(),
             ),
         ));
-        let source = with_parquet_options(
-            ParquetSource::new(table_schema),
-            crate::datasource::parquet::parquet_options(
-                &schema,
-                false,
-                self.context
-                    .session_config()
-                    .options()
-                    .execution
-                    .parquet
-                    .clone(),
-            ),
-        )
-        .with_parquet_file_reader_factory(reader);
+        // For ordinary MoR reads (`!emit_merge_metadata`), push down column projection to
+        // `ParquetSource` so unused wide columns are skipped at the Parquet column-chunk level
+        // while still retaining equality-delete key columns and predicate columns.
+        let mor_projection: Option<Vec<usize>> = if !emit_merge_metadata {
+            let mut needed = std::collections::BTreeSet::new();
+            for field in self.scan_output_schema.fields() {
+                if let Ok(idx) = schema.index_of(field.name()) {
+                    needed.insert(idx);
+                }
+            }
+            if let Some(rewrite) = file.rewrite.as_ref() {
+                for eq in &rewrite.equality_deletes {
+                    for kf in
+                        resolve_equality_key_fields(&rewrite.iceberg_schema, &eq.equality_ids)?
+                    {
+                        if let Some(root) = kf.data_column_path.first()
+                            && let Ok(idx) = schema.index_of(root)
+                        {
+                            needed.insert(idx);
+                        }
+                    }
+                }
+            }
+            for expr in safe_mor_predicate
+                .iter()
+                .chain(post_delete_predicate.iter())
+            {
+                expr.apply(|node| {
+                    if let Some(col) = node.downcast_ref::<Column>() {
+                        needed.insert(col.index());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+            if needed.is_empty() && !schema.fields().is_empty() {
+                needed.insert(0);
+            }
+            (needed.len() < schema.fields().len()).then(|| needed.into_iter().collect())
+        } else {
+            None
+        };
+
+        let delete_apply_predicate = match (&safe_mor_predicate, &mor_projection) {
+            (Some(pred), Some(indices)) => Some(remap_columns_after_projection(pred, indices)?),
+            (Some(pred), None) => Some(Arc::clone(pred)),
+            (None, _) => None,
+        };
+        if let (Some(pred), Some(indices)) = (&mut post_delete_predicate, &mor_projection) {
+            *pred = remap_columns_after_projection(pred, indices)?;
+        }
+
+        let mut source = with_parquet_options(ParquetSource::new(table_schema), parquet_opts)
+            .with_parquet_file_reader_factory(reader);
+        if let Some(pred) = &safe_mor_predicate {
+            source = source.with_predicate(Arc::clone(pred));
+        }
         let config = FileScanConfigBuilder::new(object_store_url, Arc::new(source))
             .with_file_groups(vec![FileGroup::from(vec![partitioned])])
+            .with_projection_indices(mor_projection)?
             .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)))
             .with_preserve_order(true)
             .with_expr_adapter(Some(Arc::new(
@@ -301,89 +486,129 @@ impl ScanByDataFilesState {
             .build();
         let mut scan = create_data_scan_with_partition_defaults(config)?;
         if let Some(rewrite) = file.rewrite {
-            let lineage = rewrite
-                .preserve_lineage
-                .then_some(crate::row_lineage::RowLineage {
-                    first_row_id: rewrite.first_row_id,
-                    data_sequence_number: rewrite.data_sequence_number,
-                });
-            scan = Arc::new(IcebergMergeMetadataExec::try_new(
-                scan,
-                file.path.clone(),
-                file.spec_id,
-                String::new(),
-                None,
-                None,
-                lineage,
-            )?);
-            if !rewrite.positional_deletes.is_empty() || !rewrite.equality_deletes.is_empty() {
-                scan = Arc::new(IcebergDeleteApplyExec::new(
+            if rewrite.emit_merge_metadata {
+                let lineage = rewrite
+                    .preserve_lineage
+                    .then_some(crate::row_lineage::RowLineage {
+                        first_row_id: rewrite.first_row_id,
+                        data_sequence_number: rewrite.data_sequence_number,
+                    });
+                scan = Arc::new(IcebergMergeMetadataExec::try_new(
                     scan,
-                    file.path,
-                    rewrite.positional_deletes,
-                    rewrite.equality_deletes,
-                    self.table_url.to_string(),
-                    rewrite.iceberg_schema,
-                ));
+                    file.path.clone(),
+                    file.spec_id,
+                    String::new(),
+                    None,
+                    None,
+                    lineage,
+                )?);
+            }
+            if !rewrite.positional_deletes.is_empty() || !rewrite.equality_deletes.is_empty() {
+                scan = Arc::new(
+                    IcebergDeleteApplyExec::new(
+                        scan,
+                        file.path,
+                        rewrite.positional_deletes,
+                        rewrite.equality_deletes,
+                        self.table_url.to_string(),
+                        rewrite.iceberg_schema,
+                    )
+                    .with_prune_meta(file.prune_meta)
+                    .with_predicate(delete_apply_predicate)
+                    .with_equality_delete_cache(Arc::clone(&self.eq_delete_cache)),
+                );
             }
         }
+        if let Some(post_pred) = post_delete_predicate {
+            scan = Arc::new(datafusion::physical_plan::filter::FilterExec::try_new(
+                post_pred, scan,
+            )?);
+        }
+        let target_schema = if emit_merge_metadata {
+            &self.output_schema
+        } else {
+            &self.scan_output_schema
+        };
         // Historical equality keys may also be nested inside a still-visible struct.
         let read_schema = scan.schema();
-        let expressions = self
-            .output_schema
-            .fields()
-            .iter()
-            .map(|field| {
-                let index = read_schema.index_of(field.name())?;
-                let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-                let expression = if read_schema.field(index).data_type() == field.data_type()
-                    && read_schema.field(index).is_nullable() == field.is_nullable()
-                {
-                    column
-                } else {
-                    Arc::new(SchemaEvolutionCastColumnExpr::new_with_matching(
-                        column,
-                        read_schema.fields()[index].clone(),
-                        field.clone(),
-                        None,
-                        StructFieldMatching::FieldId,
-                    ))
-                };
-                Ok((expression, field.name().clone()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Arc::new(ProjectionExec::try_new(expressions, scan)?))
+        if &read_schema != target_schema {
+            let expressions = target_schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    let index = read_schema.index_of(field.name())?;
+                    let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
+                    let expression = if read_schema.field(index).data_type() == field.data_type()
+                        && read_schema.field(index).is_nullable() == field.is_nullable()
+                    {
+                        column
+                    } else {
+                        Arc::new(SchemaEvolutionCastColumnExpr::new_with_matching(
+                            column,
+                            read_schema.fields()[index].clone(),
+                            field.clone(),
+                            None,
+                            StructFieldMatching::FieldId,
+                        ))
+                    };
+                    Ok((expression, field.name().clone()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            scan = Arc::new(ProjectionExec::try_new(expressions, scan)?);
+        }
+        let stream = scan.execute(0, Arc::clone(&self.context))?;
+        match (&self.input_file_projection, input_file_metadata) {
+            (Some(proj), Some(meta)) if !emit_merge_metadata => {
+                project_input_file_metadata_stream(stream, proj, &meta)
+            }
+            _ => Ok(stream),
+        }
     }
 
     /// Scan consecutive entries of the same format using the matching reader.
     async fn build_next_scan(&mut self) -> Result<()> {
+        if let Some(predicate) = self.predicate.as_ref().map(Arc::clone)
+            && !self.pending_files.is_empty()
+        {
+            let current_gen =
+                datafusion::physical_expr_common::physical_expr::snapshot_generation(&predicate);
+            if self
+                .last_pruned_generation
+                .is_none_or(|prev| prev != current_gen)
+            {
+                let buffered: Vec<ScanFile> = self.pending_files.drain(..).collect();
+                let kept = self.prune_scan_files(buffered)?;
+                self.pending_files.extend(kept);
+            }
+        }
+        let Some(front_has_rewrite) = self
+            .pending_files
+            .front()
+            .map(|file| file.rewrite.is_some())
+        else {
+            return Ok(());
+        };
+        if front_has_rewrite {
+            let Some(file) = self.pending_files.pop_front() else {
+                return Ok(());
+            };
+            let stream = self.build_rewrite_scan(file)?;
+            self.current_scan = Some(Box::pin(RecordBatchStreamAdapter::new(
+                self.output_schema.clone(),
+                stream,
+            )));
+            return Ok(());
+        }
         let Some(format) = self.pending_files.front().map(|file| file.format) else {
             return Ok(());
         };
         let count = self
             .pending_files
             .iter()
-            .take_while(|file| file.format == format)
+            .take_while(|file| file.format == format && file.rewrite.is_none())
             .count();
         let files: Vec<_> = self.pending_files.drain(..count).collect();
-        if files.iter().any(|file| file.rewrite.is_some()) {
-            let scans = files
-                .into_iter()
-                .map(|file| {
-                    self.build_rewrite_scan(file)?
-                        .execute(0, Arc::clone(&self.context))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let combined = stream::iter(scans)
-                .map(Ok::<_, DataFusionError>)
-                .try_flatten();
-            self.current_scan = Some(Box::pin(RecordBatchStreamAdapter::new(
-                self.output_schema.clone(),
-                combined,
-            )));
-            return Ok(());
-        }
-        if self.output_schema.fields().is_empty() {
+        if self.output_schema.fields().is_empty() && self.predicate.is_none() {
             let rows = files
                 .iter()
                 .try_fold(0usize, |rows, file| {
@@ -596,6 +821,7 @@ pub struct IcebergScanByDataFilesExec {
     predicate: Option<Arc<dyn PhysicalExpr>>,
     limit: Option<usize>,
     input_file_projection: Option<ProjectionExprs>,
+    eq_delete_cache: Arc<EqualityDeleteCache>,
     /// Whether each upstream partition owns a complete rewrite group.
     preserve_file_groups: bool,
     /// Cached plan properties.
@@ -632,6 +858,7 @@ impl IcebergScanByDataFilesExec {
             predicate,
             limit,
             input_file_projection: None,
+            eq_delete_cache: Arc::new(EqualityDeleteCache::default()),
             preserve_file_groups: false,
             cache,
         })
@@ -802,6 +1029,96 @@ impl ExecutionPlan for IcebergScanByDataFilesExec {
         vec![!self.preserve_file_groups]
     }
 
+    fn gather_filters_for_pushdown(
+        &self,
+        _phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<FilterDescription> {
+        // Upstream produces manifest/task metadata rows, not data rows.
+        Ok(FilterDescription::new()
+            .with_child(ChildFilterDescription::all_unsupported(&parent_filters)))
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let num_filters = child_pushdown_result.parent_filters.len();
+        let unsupported = vec![PushedDown::No; num_filters];
+        if num_filters == 0 || self.limit.is_some() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                unsupported,
+            ));
+        }
+
+        let existing_conjuncts: Vec<Arc<dyn PhysicalExpr>> = self
+            .predicate
+            .as_ref()
+            .map(|p| {
+                datafusion::physical_expr::utils::split_conjunction(p)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut accepted = Vec::new();
+        for item in child_pushdown_result.parent_filters {
+            let filter = item.filter;
+            let is_volatile = filter.exists(|e| Ok(e.is_volatile_node())).unwrap_or(true);
+            if is_volatile || expression_references_input_file_metadata(&filter) {
+                continue;
+            }
+            let Some(mapped) = map_iceberg_output_filter_to_file_schema(
+                &filter,
+                self.input_file_projection.as_ref(),
+                self.projection.as_deref(),
+                &self.file_schema,
+            )?
+            else {
+                continue;
+            };
+            if !is_infallible_pruning_expr(&mapped) {
+                continue;
+            }
+            if existing_conjuncts
+                .iter()
+                .chain(accepted.iter())
+                .any(|existing| existing.as_ref() == mapped.as_ref())
+            {
+                continue;
+            }
+            accepted.push(mapped);
+        }
+
+        if accepted.is_empty() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                unsupported,
+            ));
+        }
+
+        let combined = match &self.predicate {
+            Some(existing) => datafusion::physical_expr::conjunction(
+                std::iter::once(Arc::clone(existing)).chain(accepted),
+            ),
+            None => datafusion::physical_expr::conjunction(accepted),
+        };
+
+        let updated_input =
+            propagate_pruning_to_manifest_scan(&self.input, &self.file_schema, &combined)?;
+
+        let mut updated = self.clone();
+        updated.input = updated_input;
+        updated.predicate = Some(combined);
+        Ok(
+            FilterPushdownPropagation::with_parent_pushdown_result(unsupported)
+                .with_updated_node(Arc::new(updated)),
+        )
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -852,6 +1169,7 @@ impl ExecutionPlan for IcebergScanByDataFilesExec {
                             continue;
                         }
                         let files = st.extract_file_info(&batch)?;
+                        let files = st.prune_scan_files(files)?;
                         st.pending_files.extend(files);
                         continue;
                     }
@@ -872,4 +1190,165 @@ impl ExecutionPlan for IcebergScanByDataFilesExec {
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(output_schema, s)))
     }
+}
+
+fn remap_columns_after_projection(
+    expr: &Arc<dyn PhysicalExpr>,
+    projected_indices: &[usize],
+) -> Result<Arc<dyn PhysicalExpr>> {
+    Ok(Arc::clone(expr)
+        .transform_up(|node| {
+            if let Some(col) = node.downcast_ref::<Column>() {
+                let new_idx = projected_indices.binary_search(&col.index()).map_err(|_| {
+                    DataFusionError::Internal(format!(
+                        "Column {}@{} missing from MoR projection {:?}",
+                        col.name(),
+                        col.index(),
+                        projected_indices
+                    ))
+                })?;
+                return Ok(Transformed::yes(
+                    Arc::new(Column::new(col.name(), new_idx)) as _
+                ));
+            }
+            Ok(Transformed::no(node))
+        })?
+        .data)
+}
+
+fn rebind_expr_to_read_schema(
+    expr: &Arc<dyn PhysicalExpr>,
+    file_schema: &SchemaRef,
+    read_schema: &SchemaRef,
+) -> Result<Option<(Arc<dyn PhysicalExpr>, bool)>> {
+    let mut invalid = false;
+    let mut had_cast = false;
+    let rebound = Arc::clone(expr)
+        .transform_up(|node| {
+            if let Some(col) = node.downcast_ref::<Column>() {
+                if col.index() >= file_schema.fields().len() {
+                    invalid = true;
+                    return Ok(Transformed::no(node));
+                }
+                let target_field = file_schema.field(col.index());
+                let Ok(read_idx) = read_schema.index_of(target_field.name()) else {
+                    invalid = true;
+                    return Ok(Transformed::no(node));
+                };
+                let read_field = &read_schema.fields()[read_idx];
+                let col_expr: Arc<dyn PhysicalExpr> =
+                    Arc::new(Column::new(read_field.name(), read_idx));
+                if read_field.data_type() == target_field.data_type()
+                    && read_field.is_nullable() == target_field.is_nullable()
+                {
+                    return Ok(Transformed::yes(col_expr));
+                }
+                had_cast = true;
+                return Ok(Transformed::yes(Arc::new(
+                    SchemaEvolutionCastColumnExpr::new_with_matching(
+                        col_expr,
+                        read_field.clone(),
+                        Arc::clone(&file_schema.fields()[col.index()]),
+                        None,
+                        StructFieldMatching::FieldId,
+                    ),
+                ) as _));
+            }
+            Ok(Transformed::no(node))
+        })?
+        .data;
+    if invalid {
+        return Ok(None);
+    }
+    Ok(Some((rebound, had_cast)))
+}
+
+fn map_iceberg_output_filter_to_file_schema(
+    filter: &Arc<dyn PhysicalExpr>,
+    input_file_projection: Option<&ProjectionExprs>,
+    projection: Option<&[usize]>,
+    file_schema: &SchemaRef,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    let scan_filter = if let Some(proj) = input_file_projection {
+        let mut invalid = false;
+        let rewritten = Arc::clone(filter)
+            .transform_up(|node| {
+                if let Some(col) = node.downcast_ref::<Column>() {
+                    let Some(pe) = proj.as_ref().get(col.index()) else {
+                        invalid = true;
+                        return Ok(Transformed::no(node));
+                    };
+                    if expression_references_input_file_metadata(&pe.expr) {
+                        invalid = true;
+                        return Ok(Transformed::no(node));
+                    }
+                    return Ok(Transformed::yes(Arc::clone(&pe.expr)));
+                }
+                Ok(Transformed::no(node))
+            })?
+            .data;
+        if invalid || expression_references_input_file_metadata(&rewritten) {
+            return Ok(None);
+        }
+        rewritten
+    } else {
+        Arc::clone(filter)
+    };
+
+    let mut invalid = false;
+    let mapped = scan_filter
+        .transform_up(|node| {
+            if let Some(col) = node.downcast_ref::<Column>() {
+                let file_idx = match projection {
+                    Some(indices) => {
+                        let Some(&idx) = indices.get(col.index()) else {
+                            invalid = true;
+                            return Ok(Transformed::no(node));
+                        };
+                        idx
+                    }
+                    None => col.index(),
+                };
+                if file_idx >= file_schema.fields().len() {
+                    invalid = true;
+                    return Ok(Transformed::no(node));
+                }
+                let field = file_schema.field(file_idx);
+                return Ok(Transformed::yes(
+                    Arc::new(Column::new(field.name(), file_idx)) as _,
+                ));
+            }
+            Ok(Transformed::no(node))
+        })?
+        .data;
+
+    if invalid {
+        return Ok(None);
+    }
+    Ok(Some(mapped))
+}
+
+fn propagate_pruning_to_manifest_scan(
+    plan: &Arc<dyn ExecutionPlan>,
+    file_schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if let Some(manifest_scan) = plan.downcast_ref::<IcebergManifestScanExec>() {
+        let updated = manifest_scan
+            .clone()
+            .with_dynamic_pruning(Some(ManifestDynamicPruning {
+                file_schema: Arc::clone(file_schema),
+                predicate: Arc::clone(predicate),
+            }));
+        return Ok(Arc::new(updated));
+    }
+    let children = plan.children();
+    if children.len() != 1 {
+        return Ok(Arc::clone(plan));
+    }
+    let new_child = propagate_pruning_to_manifest_scan(children[0], file_schema, predicate)?;
+    if Arc::ptr_eq(&new_child, children[0]) {
+        return Ok(Arc::clone(plan));
+    }
+    replace_children_if_necessary(Arc::clone(plan), vec![new_child])
 }

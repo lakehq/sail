@@ -749,7 +749,45 @@ impl ExecutionPlan for ExplicitRepartitionExec {
         ))))
     }
 
-    // Do not implement Filter pushdown, as its evaluation can be potentially
-    // expensive, and the presence of explicit repartitioning indicates that
-    // the user wants to evaluate the filters after repartitioning.
+    // Static Pre-phase filters stay above explicit repartitioning to preserve user-specified
+    // repartitioning before expensive predicates, while Post-phase dynamic filters pass through
+    // unconditionally to prune upstream scans.
+    fn gather_filters_for_pushdown(
+        &self,
+        phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<datafusion::physical_plan::filter_pushdown::FilterDescription> {
+        match phase {
+            datafusion::physical_plan::filter_pushdown::FilterPushdownPhase::Pre => Ok(
+                datafusion::physical_plan::filter_pushdown::FilterDescription::all_unsupported(
+                    &parent_filters,
+                    &self.children(),
+                ),
+            ),
+            datafusion::physical_plan::filter_pushdown::FilterPushdownPhase::Post => {
+                datafusion::physical_plan::filter_pushdown::FilterDescription::from_children(
+                    parent_filters,
+                    &self.children(),
+                )
+            }
+        }
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+        child_pushdown_result: datafusion::physical_plan::filter_pushdown::ChildPushdownResult,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<
+        datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<
+            Arc<dyn ExecutionPlan>,
+        >,
+    > {
+        Ok(
+            datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation::if_all(
+                child_pushdown_result,
+            ),
+        )
+    }
 }

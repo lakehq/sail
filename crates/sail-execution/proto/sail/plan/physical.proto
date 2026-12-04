@@ -1321,6 +1321,8 @@ message IcebergManifestScanExecNode {
   // Iceberg Snapshot serialized as JSON.
   string snapshot_json = 2;
   string pruning_json = 3;
+  optional bytes dynamic_pruning_file_schema = 4;
+  optional bytes dynamic_pruning_predicate = 5;
 }
 
 message IcebergDiscoveryExecNode {
@@ -1354,6 +1356,8 @@ message IcebergDeleteApplyExecNode {
   string table_url = 5;
   string iceberg_schema_json = 6;
   repeated PhysicalProjectionExpr input_file_projection = 7;
+  optional string prune_meta_json = 8;
+  optional bytes predicate = 9;
 }
 
 message IcebergRowLineage {
@@ -1397,6 +1401,9 @@ message DeltaLogReplayExecNode {
     DeltaLogReplayHashInputs hash_inputs = 6;
     bytes hash_commits_input = 7;
   }
+  optional bytes pruning_table_schema = 8;
+  optional string pruning_column_mapping_mode_json = 9;
+  optional bytes pruning_predicate = 10;
 }
 
 enum DeletionVectorRowOperationMode {

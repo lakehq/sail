@@ -7,7 +7,6 @@ use datafusion::physical_optimizer::aggregate_statistics::AggregateStatistics;
 use datafusion::physical_optimizer::combine_partial_final_agg::CombinePartialFinalAggregate;
 use datafusion::physical_optimizer::eliminate_constant_join::EliminateConstantJoin;
 use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
-use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::hash_join_buffering::HashJoinBuffering;
 use datafusion::physical_optimizer::join_selection::JoinSelection;
 use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
@@ -20,10 +19,11 @@ use datafusion::physical_optimizer::topk_repartition::TopKRepartition;
 use datafusion::physical_optimizer::update_aggr_exprs::OptimizeAggregateOrder;
 
 use crate::barrier::EnforceBarrierPartitioning;
+use crate::cluster_topology::NormalizeClusterTopology;
 use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::explicit_repartition::RewriteExplicitRepartition;
 pub use crate::explicit_repartition::SharedCteQueryPartitions;
-use crate::filter_pushdown::PostFilterPushdown;
+pub use crate::filter_pushdown::{PostFilterPushdown, PreFilterPushdown};
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
@@ -39,6 +39,7 @@ use crate::window_topn::WindowTopN;
 use crate::writer_input::ResolveWriterInputs;
 
 mod barrier;
+mod cluster_topology;
 mod collect_left;
 mod correlation_cast;
 mod explicit_repartition;
@@ -59,6 +60,7 @@ mod writer_input;
 pub struct PhysicalOptimizerOptions {
     pub enable_join_reorder: bool,
     pub join_reorder: JoinReorderOptions,
+    pub cluster: bool,
 }
 
 pub fn get_physical_optimizers(
@@ -78,7 +80,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(SelectSemiJoinBuildSide));
     rules.push(Arc::new(LimitedDistinctAggregation::new()));
     rules.push(Arc::new(correlation_cast::OptimizeCorrelationCasts));
-    rules.push(Arc::new(FilterPushdown::new()));
+    rules.push(Arc::new(PreFilterPushdown::new()));
     // WindowTopN checks DataFusion's `enable_window_topn` option.
     rules.push(Arc::new(WindowTopN::new()));
     rules.push(Arc::new(WrapInputFileMetadataSource::new()));
@@ -98,17 +100,19 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(PushdownSort::new()));
     rules.push(Arc::new(EnsureCooperative::new()));
-    rules.push(Arc::new(PostFilterPushdown));
-    rules.push(Arc::new(PushDownStreamedJoinInputFileMetadata));
-    rules.push(Arc::new(RewriteInputFileMetadataFallback::new()));
-    // Explicit repartitions are rewritten to round-robin repartitions afterwards, and they
-    // define the partitions that partition-sensitive operators keep.
+    // Converge partition and cluster exchange topology BEFORE `PostFilterPushdown` so
+    // dynamic filters and streamed-join metadata pushdown see the final executed topology.
     rules.push(Arc::new(KeepPartitionSensitiveInputs));
-    // The key distributions are removed where the executed partitions satisfy them.
     rules.push(Arc::new(RemoveSatisfiedKeyDistribution));
     rules.push(Arc::new(RewriteExplicitRepartition::new()));
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
+    if options.cluster {
+        rules.push(Arc::new(NormalizeClusterTopology::new()));
+    }
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
+    rules.push(Arc::new(PostFilterPushdown));
+    rules.push(Arc::new(PushDownStreamedJoinInputFileMetadata));
+    rules.push(Arc::new(RewriteInputFileMetadataFallback::new()));
 
     rules
 }

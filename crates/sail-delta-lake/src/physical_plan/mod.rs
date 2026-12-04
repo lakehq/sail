@@ -40,7 +40,7 @@ pub use discovery_exec::DeltaDiscoveryExec;
 pub use dv_writer_exec::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
 };
-pub use log_replay_exec::{DeltaLogReplayExec, DeltaLogReplayMode};
+pub use log_replay_exec::{DeltaLogReplayExec, DeltaLogReplayMode, LogReplayPruning};
 pub use metadata_stats_exec::DeltaMetadataStatsExec;
 pub use path_decode::DeltaDecodePath;
 pub use path_key::DeltaPathKey;

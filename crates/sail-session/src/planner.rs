@@ -18,6 +18,7 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     LexOrdering, OrderingRequirements, PhysicalExpr, PhysicalSortExpr,
 };
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
@@ -74,7 +75,9 @@ use sail_logical_plan::streaming::limit::StreamLimitNode;
 use sail_logical_plan::streaming::source_adapter::StreamSourceAdapterNode;
 use sail_logical_plan::streaming::source_wrapper::StreamSourceWrapperNode;
 use sail_logical_plan::tail::TailNode;
-use sail_physical_optimizer::{SharedCteQueryPartitions, SharedCteRestrictions};
+use sail_physical_optimizer::{
+    PostFilterPushdown, SharedCteQueryPartitions, SharedCteRestrictions,
+};
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
@@ -148,7 +151,13 @@ impl QueryPlanner for ExtensionQueryPlanner {
             self.restrict_shared_ctes(session, &plan, &mut bodies, &mut shared_ctes)
                 .await?;
         }
-        shared_ctes.finish(plan)
+        let has_ctes = !bodies.is_empty();
+        let plan = shared_ctes.finish(plan)?;
+        if has_ctes {
+            PostFilterPushdown.optimize(plan, session.config_options())
+        } else {
+            Ok(plan)
+        }
     }
 }
 

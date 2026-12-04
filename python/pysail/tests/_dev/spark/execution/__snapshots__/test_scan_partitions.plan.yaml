@@ -580,15 +580,6 @@ data:
             RangeExec: start=0, end=600, step=1, num_partitions=8, projection=[0]
 
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -602,6 +593,15 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -1136,15 +1136,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -1158,6 +1149,15 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -1699,15 +1699,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -1721,6 +1712,15 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -2268,15 +2268,6 @@ data:
             RangeExec: start=0, end=600, step=1, num_partitions=8, projection=[0]
 
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -2289,7 +2280,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -2824,15 +2827,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -2845,7 +2839,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -3387,15 +3393,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -3408,7 +3405,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -3956,15 +3965,6 @@ data:
             RangeExec: start=0, end=600, step=1, num_partitions=8, projection=[0]
 
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -3977,7 +3977,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -4512,15 +4524,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -4533,7 +4536,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -5075,15 +5090,6 @@ data:
     physical_plan after EnsureCooperative:
     SAME TEXT AS ABOVE
 
-    physical_plan after FilterPushdown(Post):
-    SAME TEXT AS ABOVE
-
-    physical_plan after PushDownStreamedJoinInputFileMetadata:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteInputFileMetadataFallback:
-    SAME TEXT AS ABOVE
-
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
@@ -5096,7 +5102,19 @@ data:
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
+    physical_plan after NormalizeClusterTopology:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after FilterPushdown(Post):
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStreamedJoinInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteInputFileMetadataFallback:
     SAME TEXT AS ABOVE
 
     physical_plan:

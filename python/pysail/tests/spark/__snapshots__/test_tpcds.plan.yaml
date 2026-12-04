@@ -19,7 +19,7 @@ data:
                             ProjectionExec: expr=[_0@0 as #51]
                               FilterExec: _24@1 = TN, projection=[_0@0]
                                 DataSourceExec: partitions=1, partition_sizes=[1]
-                      SharedCteScanExec: cte=customer_total_return#0, projection=[0, 1, 2]
+                      SharedCteScanExec: cte=customer_total_return#0, projection=[0, 1, 2], predicate=DynamicFilter [ empty ]
                   ProjectionExec: expr=[_0@0 as #80, _1@1 as #81, CAST(_0@0 AS Float64) as CAST(customer.#80 AS Float64)]
                     DataSourceExec: partitions=1, partition_sizes=[1]
                 ProjectionExec: expr=[avg(ctr2.#100)@1 * 1.2 as #101, #99@0 as #99]
@@ -27,7 +27,7 @@ data:
                     RepartitionExec: partitioning=Hash([#99@0], 4), input_partitions=4
                       AggregateExec: mode=Partial, gby=[#99@0 as #99], aggr=[avg(#100) as avg(ctr2.#100)]
                         ProjectionExec: expr=[#49@0 as #99, #50@1 as #100]
-                          SharedCteScanExec: cte=customer_total_return#0, projection=[1, 2]
+                          SharedCteScanExec: cte=customer_total_return#0, projection=[1, 2], predicate=DynamicFilter [ empty ]
         ProjectionExec: expr=[#3@0 as #48, #7@1 as #49, sum(store_returns.#13)@2 as #50]
           AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3, #7@1 as #7], aggr=[sum(store_returns.#13)]
             RepartitionExec: partitioning=Hash([#3@0, #7@1], 4), input_partitions=4
@@ -58,7 +58,7 @@ data:
                           FilterExec: _6@1 = 2000, projection=[_4@0]
                             RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                               DataSourceExec: partitions=1, partition_sizes=[1]
-                      SharedCteScanExec: cte=wswscs#0, projection=[0, 1, 2, 3, 4, 5, 6, 7]
+                      SharedCteScanExec: cte=wswscs#0, projection=[0, 1, 2, 3, 4, 5, 6, 7], predicate=DynamicFilter [ empty ]
                 ProjectionExec: expr=[#146@0 as #182, #147@1 as #183, #148@2 as #184, #149@3 as #185, #150@4 as #186, #151@5 as #187, #152@6 as #188, #153@7 as #189, #146@0 - 53 as z.#182 - Int64(53)]
                   HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#158@0, #146@0)], projection=[#146@1, #147@2, #148@3, #149@4, #150@5, #151@6, #152@7, #153@8]
                     CoalescePartitionsExec
@@ -67,7 +67,7 @@ data:
                           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                             DataSourceExec: partitions=1, partition_sizes=[1]
                     ProjectionExec: expr=[#102@0 as #146, #103@1 as #147, #104@2 as #148, #105@3 as #149, #106@4 as #150, #107@5 as #151, #108@6 as #152, #109@7 as #153]
-                      SharedCteScanExec: cte=wswscs#0, projection=[0, 1, 2, 3, 4, 5, 6, 7]
+                      SharedCteScanExec: cte=wswscs#0, projection=[0, 1, 2, 3, 4, 5, 6, 7], predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ]
         ProjectionExec: expr=[#78@0 as #102, sum(CASE WHEN date_dim.#88 = Utf8("Sunday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END)@1 as #103, sum(CASE WHEN date_dim.#88 = Utf8("Monday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END)@2 as #104, sum(CASE WHEN date_dim.#88 = Utf8("Tuesday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END)@3 as #105, sum(CASE WHEN date_dim.#88 = Utf8("Wednesday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END)@4 as #106, sum(CASE WHEN date_dim.#88 = Utf8("Thursday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END)@5 as #107, sum(CASE WHEN date_dim.#88 = Utf8("Friday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END)@6 as #108, sum(CASE WHEN date_dim.#88 = Utf8("Saturday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END)@7 as #109]
           AggregateExec: mode=FinalPartitioned, gby=[#78@0 as #78], aggr=[sum(CASE WHEN date_dim.#88 = Sunday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Sunday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END), sum(CASE WHEN date_dim.#88 = Monday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Monday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END), sum(CASE WHEN date_dim.#88 = Tuesday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Tuesday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END), sum(CASE WHEN date_dim.#88 = Wednesday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Wednesday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END), sum(CASE WHEN date_dim.#88 = Thursday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Thursday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END), sum(CASE WHEN date_dim.#88 = Friday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Friday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END), sum(CASE WHEN date_dim.#88 = Saturday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Saturday") THEN wscs.#73 WHEN Boolean(true) THEN NULL END)]
             RepartitionExec: partitioning=Hash([#78@0], 4), input_partitions=4
@@ -1944,7 +1944,7 @@ data:
                     RepartitionExec: partitioning=Hash([#100@0], 4), input_partitions=4
                       AggregateExec: mode=Partial, gby=[#100@0 as #100], aggr=[avg(#101) as avg(ctr2.#101)]
                         ProjectionExec: expr=[#66@0 as #100, #67@1 as #101]
-                          SharedCteScanExec: cte=customer_total_return#0, projection=[1, 2]
+                          SharedCteScanExec: cte=customer_total_return#0, projection=[1, 2], predicate=DynamicFilter [ empty ]
         ProjectionExec: expr=[#7@0 as #65, #60@1 as #66, sum(web_returns.#15)@2 as #67]
           AggregateExec: mode=FinalPartitioned, gby=[#7@0 as #7, #60@1 as #60], aggr=[sum(web_returns.#15)]
             RepartitionExec: partitioning=Hash([#7@0, #60@1], 4), input_partitions=4
@@ -2794,9 +2794,9 @@ data:
                                                               DataSourceExec: partitions=1, partition_sizes=[1]
                                                     DataSourceExec: partitions=1, partition_sizes=[1]
                     ProjectionExec: expr=[#104@0 as #113, #105@1 as #114, #106@2 as #115, #107@3 as #116, #110@4 as #119, CAST(rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@5 AS Int32) + 1 as v1_lag.#121 + Int32(1)]
-                      SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4, 5]
+                      SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4, 5], predicate=DynamicFilter [ empty ]
                 ProjectionExec: expr=[#104@0 as #122, #105@1 as #123, #106@2 as #124, #107@3 as #125, #110@4 as #128, CAST(rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@5 AS Int32) - 1 as v1_lead.#130 - Int32(1)]
-                  SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4, 5]
+                  SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4, 5], predicate=DynamicFilter [ empty ]
         ProjectionExec: expr=[#12@0 as #104, #8@1 as #105, #78@2 as #106, #90@3 as #107, sum(store_sales.#35)@6 as #110, rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@7 as rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
           BoundedWindowAggExec: wdw=[rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
             SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #78@2 ASC NULLS LAST, #90@3 ASC NULLS LAST, #51@4 ASC, #53@5 ASC], preserve_partitioning=[true]
@@ -3318,9 +3318,9 @@ data:
                                                       RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                                         DataSourceExec: partitions=1, partition_sizes=[1]
                     ProjectionExec: expr=[#117@0 as #125, #118@1 as #126, #119@2 as #127, #122@3 as #130, CAST(rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 AS Int32) + 1 as v1_lag.#132 + Int32(1)]
-                      SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4]
+                      SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4], predicate=DynamicFilter [ empty ]
                 ProjectionExec: expr=[#117@0 as #133, #118@1 as #134, #119@2 as #135, #122@3 as #138, CAST(rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 AS Int32) - 1 as v1_lead.#140 - Int32(1)]
-                  SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4]
+                  SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4], predicate=DynamicFilter [ empty ]
         ProjectionExec: expr=[#12@0 as #117, #8@1 as #118, #90@2 as #119, sum(catalog_sales.#43)@5 as #122, rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@6 as rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
           BoundedWindowAggExec: wdw=[rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
             SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #90@2 ASC NULLS LAST, #62@3 ASC, #64@4 ASC], preserve_partitioning=[true]
@@ -3441,7 +3441,7 @@ data:
                         HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(store.#60 AS Float64)@3, #52@1)], projection=[#51@4, #53@6, #54@7, #55@8, #56@9, #57@10, #58@11, #59@12, #61@1, #65@2]
                           ProjectionExec: expr=[_0@0 as #60, _1@1 as #61, _5@2 as #65, CAST(_0@0 AS Float64) as CAST(store.#60 AS Float64)]
                             DataSourceExec: partitions=1, partition_sizes=[1]
-                          SharedCteScanExec: cte=wss#0, projection=[0, 1, 2, 3, 4, 5, 6, 7, 8]
+                          SharedCteScanExec: cte=wss#0, projection=[0, 1, 2, 3, 4, 5, 6, 7, 8], predicate=DynamicFilter [ empty ]
                       ProjectionExec: expr=[_4@0 as #93]
                         FilterExec: _3@0 >= 1206 AND _3@0 <= 1217, projection=[_4@1]
                           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
@@ -3453,7 +3453,7 @@ data:
                         ProjectionExec: expr=[_0@0 as #136, _1@1 as #137, CAST(_0@0 AS Float64) as CAST(store.#136 AS Float64)]
                           DataSourceExec: partitions=1, partition_sizes=[1]
                         ProjectionExec: expr=[#51@0 as #127, #52@1 as #128, #53@2 as #129, #54@3 as #130, #55@4 as #131, #56@5 as #132, #57@6 as #133, #58@7 as #134, #59@8 as #135]
-                          SharedCteScanExec: cte=wss#0, projection=[0, 1, 2, 3, 4, 5, 6, 7, 8]
+                          SharedCteScanExec: cte=wss#0, projection=[0, 1, 2, 3, 4, 5, 6, 7, 8], predicate=DynamicFilter [ empty ]
                     ProjectionExec: expr=[_4@0 as #169]
                       FilterExec: _3@0 >= 1218 AND _3@0 <= 1229, projection=[_4@1]
                         RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
@@ -4928,7 +4928,7 @@ data:
                     RepartitionExec: partitioning=Hash([#103@0], 4), input_partitions=4
                       AggregateExec: mode=Partial, gby=[#103@0 as #103], aggr=[avg(#104) as avg(ctr2.#104)]
                         ProjectionExec: expr=[#69@0 as #103, #70@1 as #104]
-                          SharedCteScanExec: cte=customer_total_return#0, projection=[1, 2]
+                          SharedCteScanExec: cte=customer_total_return#0, projection=[1, 2], predicate=DynamicFilter [ empty ]
         ProjectionExec: expr=[#7@0 as #68, #63@1 as #69, sum(catalog_returns.#20)@2 as #70]
           AggregateExec: mode=FinalPartitioned, gby=[#7@0 as #7, #63@1 as #63], aggr=[sum(catalog_returns.#20)]
             RepartitionExec: partitioning=Hash([#7@0, #63@1], 4), input_partitions=4

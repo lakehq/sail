@@ -16,6 +16,7 @@ pub mod shutdown;
 mod tests {
     mod catalog_table_lookup;
     mod clone;
+    mod lakehouse_filter_pushdown;
 
     use std::collections::HashMap;
     use std::sync::Arc;

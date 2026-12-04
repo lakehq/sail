@@ -25,6 +25,7 @@ use sail_common_datafusion::input_file::{
     is_input_file_metadata_function, projection_references_input_file_metadata,
     rewrite_input_file_metadata_projection,
 };
+use sail_physical_plan::coalesce::CoalesceExec;
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::seeded_random::SeededRandomExec;
@@ -429,6 +430,12 @@ fn push_metadata_through_file_context(
         return Ok(Transformed::yes(Arc::new(ExplicitRepartitionExec::new(
             project(repartition.input())?,
             repartition.properties().output_partitioning().clone(),
+        ))));
+    }
+    if let Some(coalesce) = projection.input().downcast_ref::<CoalesceExec>() {
+        return Ok(Transformed::yes(Arc::new(CoalesceExec::new(
+            project(coalesce.input())?,
+            coalesce.output_partitions(),
         ))));
     }
     Ok(Transformed::no(plan))

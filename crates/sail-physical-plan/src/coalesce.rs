@@ -173,6 +173,35 @@ impl ExecutionPlan for CoalesceExec {
     fn cardinality_effect(&self) -> CardinalityEffect {
         CardinalityEffect::Equal
     }
+
+    fn gather_filters_for_pushdown(
+        &self,
+        _phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<datafusion::physical_plan::filter_pushdown::FilterDescription> {
+        datafusion::physical_plan::filter_pushdown::FilterDescription::from_children(
+            parent_filters,
+            &self.children(),
+        )
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase,
+        child_pushdown_result: datafusion::physical_plan::filter_pushdown::ChildPushdownResult,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<
+        datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<
+            Arc<dyn ExecutionPlan>,
+        >,
+    > {
+        Ok(
+            datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation::if_all(
+                child_pushdown_result,
+            ),
+        )
+    }
 }
 
 // Keep coalescing deterministic by assigning each output partition a contiguous range.

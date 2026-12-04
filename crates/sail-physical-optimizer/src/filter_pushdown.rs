@@ -6,11 +6,43 @@ use datafusion::common::Result;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::filter_pushdown::FilterPushdownPhase;
+use sail_physical_plan::filter_pushdown::push_down_filters;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
+pub struct PreFilterPushdown;
+
+impl PreFilterPushdown {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl PhysicalOptimizerRule for PreFilterPushdown {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(
+            push_down_filters(&Arc::clone(&plan), vec![], config, FilterPushdownPhase::Pre)?
+                .updated_node
+                .unwrap_or(plan),
+        )
+    }
+
+    fn name(&self) -> &str {
+        "FilterPushdown"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct PostFilterPushdown;
 
 impl PhysicalOptimizerRule for PostFilterPushdown {
@@ -34,7 +66,14 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
             // removing the workaround: https://github.com/apache/datafusion/issues/25147
             config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
         }
-        let plan = FilterPushdown::new_post_optimization().optimize(plan, &config)?;
+        let plan = push_down_filters(
+            &Arc::clone(&plan),
+            vec![],
+            &config,
+            FilterPushdownPhase::Post,
+        )?
+        .updated_node
+        .unwrap_or(plan);
         crate::mixed_numeric::specialize(plan, &config)
     }
 

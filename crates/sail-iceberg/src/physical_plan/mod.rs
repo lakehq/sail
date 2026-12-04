@@ -28,7 +28,7 @@ pub use delete_apply_exec::IcebergDeleteApplyExec;
 pub use discovery_exec::IcebergDiscoveryExec;
 pub use equality_delete_writer_exec::IcebergEqualityDeleteWriterExec;
 pub use file_tasks_exec::IcebergFileTasksExec;
-pub use manifest_scan_exec::IcebergManifestScanExec;
+pub use manifest_scan_exec::{IcebergManifestScanExec, ManifestDynamicPruning};
 pub use merge_metadata_exec::IcebergMergeMetadataExec;
 pub use metadata_relation_exec::IcebergMetadataRelationExec;
 pub use metadata_scan_exec::IcebergMetadataScanExec;

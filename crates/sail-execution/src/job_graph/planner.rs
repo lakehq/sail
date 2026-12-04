@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{JoinType, Result, Statistics, internal_err, plan_datafusion_err};
+use datafusion::common::{Result, Statistics, internal_err, plan_datafusion_err};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
@@ -39,7 +39,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_data_source::listing::delete::FileDeleteExec;
 use sail_delta_lake::physical_plan::DeltaCommitExec;
-use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
+use sail_iceberg::physical_plan::IcebergCommitExec;
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::coalesce::CoalesceExec;
@@ -69,10 +69,7 @@ impl JobGraph {
         options: JobGraphOptions,
     ) -> ExecutionResult<Self> {
         let plan = plan_range_samples(plan)?;
-        let plan = ensure_single_input_partition_for_global_limit(plan)?;
-        let plan = ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(plan)?;
-        let plan = ensure_single_probe_partition_for_nested_loop_join(plan)?;
-        let plan = ensure_worker_input_for_driver_commit(plan)?;
+        let plan = sail_physical_plan::cluster_topology::normalize_cluster_topology(plan)?;
         let mut graph = Self {
             stages: vec![],
             schema: plan.schema(),
@@ -282,198 +279,6 @@ impl ExecutionPlan for RangeShuffleExec {
     ) -> Result<SendableRecordBatchStream> {
         internal_err!("{} runs only as a shuffle of a job", self.name())
     }
-}
-
-fn ensure_worker_input_for_driver_commit(
-    plan: Arc<dyn ExecutionPlan>,
-) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
-    fn has_exchange(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
-            return has_exchange(cooperative.input());
-        }
-        plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>()
-    }
-
-    Ok(plan
-        .transform_up(|plan| {
-            let input = if let Some(procedure) = plan.downcast_ref::<IcebergProcedureExec>() {
-                procedure.input()
-            } else if let Some(procedure) =
-                plan.downcast_ref::<sail_delta_lake::physical_plan::DeltaMaintenanceExec>()
-            {
-                procedure.input()
-            } else {
-                plan.downcast_ref::<FileWriteCommitExec>()
-                    .map(|commit| commit.input())
-            };
-            let Some(input) = input else {
-                return Ok(Transformed::no(plan));
-            };
-            if has_exchange(input) {
-                return Ok(Transformed::no(plan));
-            }
-            // A single writer partition still belongs on a worker. Insert the exchange after
-            // physical optimization so redundant-coalesce removal cannot erase this boundary.
-            let input = Arc::new(CoalescePartitionsExec::new(Arc::clone(input)));
-            Ok(Transformed::yes(replace_children_if_necessary(
-                plan,
-                vec![input],
-            )?))
-        })?
-        .data)
-}
-
-fn ensure_single_probe_partition_for_nested_loop_join(
-    plan: Arc<dyn ExecutionPlan>,
-) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
-    let result = plan.transform_up(|plan| {
-        let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() else {
-            return Ok(Transformed::no(plan));
-        };
-        if !matches!(
-            join.join_type(),
-            JoinType::Left
-                | JoinType::LeftAnti
-                | JoinType::LeftSemi
-                | JoinType::LeftMark
-                | JoinType::Full
-        ) || join.right().output_partitioning().partition_count() == 1
-        {
-            return Ok(Transformed::no(plan));
-        }
-
-        // Build-side output needs a match bitmap shared by all probe partitions.
-        // Workers cannot share that state, so one task must consume the whole probe side.
-        let children = vec![
-            Arc::clone(join.left()),
-            Arc::new(CoalescePartitionsExec::new(Arc::clone(join.right()))),
-        ];
-        Ok(Transformed::yes(replace_children_if_necessary(
-            plan, children,
-        )?))
-    })?;
-    Ok(result.data)
-}
-
-fn ensure_single_input_partition_for_global_limit(
-    plan: Arc<dyn ExecutionPlan>,
-) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
-    // Rewrite *all* `GlobalLimitExec` nodes in the tree to ensure their input is single-partition.
-    let result = plan.transform(|node| {
-        if let Some(gl) = node.downcast_ref::<GlobalLimitExec>() {
-            let skip = gl.skip();
-            let fetch = gl.fetch();
-            let input = gl.input();
-            if fetch.is_none() && skip == 0 {
-                // If there is neither LIMIT nor OFFSET, return the node as is.
-                Ok(Transformed::no(node))
-            } else if input.output_partitioning().partition_count() > 1 {
-                // Keep `LocalLimitExec` (if any) to preserve the per-partition top-k optimization,
-                // but make sure the input to `GlobalLimitExec` is single-partition.
-                let input = Arc::new(CoalescePartitionsExec::new(input.clone()));
-                Ok(Transformed::yes(Arc::new(GlobalLimitExec::new(
-                    input, skip, fetch,
-                ))))
-            } else {
-                Ok(Transformed::no(node))
-            }
-        } else {
-            Ok(Transformed::no(node))
-        }
-    });
-    Ok(result.data()?)
-}
-
-fn ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(
-    plan: Arc<dyn ExecutionPlan>,
-) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
-    fn repartition(
-        plan: Arc<dyn ExecutionPlan>,
-        exprs: Vec<Arc<dyn PhysicalExpr>>,
-        count: usize,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        // We have to remove unnecessary repartitioning explicitly here
-        // since no physical optimizer will run afterward.
-        let plan = if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>()
-            && coalesce.fetch().is_none()
-        {
-            Arc::clone(coalesce.input())
-        } else if let Some(repartition) = plan.downcast_ref::<RepartitionExec>() {
-            Arc::clone(repartition.input())
-        } else {
-            plan
-        };
-        Ok(Arc::new(RepartitionExec::try_new(
-            plan,
-            Partitioning::Hash(exprs, count),
-        )?))
-    }
-
-    let result = plan.transform_up(|plan| {
-        let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
-            return Ok(Transformed::no(plan));
-        };
-
-        if join.mode != PartitionMode::CollectLeft {
-            return Ok(Transformed::no(plan));
-        }
-
-        if join.null_aware {
-            // NULL and empty-input decisions require the entire probe side, and workers
-            // cannot share DataFusion's probe flags or build-side match bitmap.
-            let children = join
-                .children()
-                .into_iter()
-                .map(|input| {
-                    if input.output_partitioning().partition_count() > 1 {
-                        Arc::new(CoalescePartitionsExec::new(Arc::clone(input)))
-                            as Arc<dyn ExecutionPlan>
-                    } else {
-                        Arc::clone(input)
-                    }
-                })
-                .collect();
-            return Ok(Transformed::yes(replace_children_if_necessary(
-                plan, children,
-            )?));
-        }
-
-        if !matches!(
-            join.join_type,
-            JoinType::Left
-                | JoinType::LeftAnti
-                | JoinType::LeftSemi
-                | JoinType::LeftMark
-                | JoinType::Full
-        ) {
-            // `LEFT` or `FULL` joins need to emit unmatched rows from the build side.
-            // This is not yet possible in distributed execution since the bitmap for
-            // row matching is not shared across partitions.
-            // So we need to turn the join into a partitioned hash join for now.
-            return Ok(Transformed::no(plan));
-        }
-
-        // Convert the join to a partitioned hash join with explicit repartitioning on both sides,
-        // so each output partition can be executed independently in the distributed engine.
-        let partition_count = join.right.output_partitioning().partition_count();
-
-        let (left_exprs, right_exprs): (Vec<_>, Vec<_>) = join
-            .on
-            .iter()
-            .map(|(l, r)| (Arc::clone(l), Arc::clone(r)))
-            .unzip();
-
-        let left = repartition(Arc::clone(&join.left), left_exprs, partition_count)?;
-        let right = repartition(Arc::clone(&join.right), right_exprs, partition_count)?;
-        let join = join
-            .builder()
-            .with_new_children(vec![left, right])?
-            .with_partition_mode(PartitionMode::Partitioned)
-            .build_exec()?;
-        Ok(Transformed::yes(join))
-    })?;
-
-    Ok(result.data)
 }
 
 /// A flag to indicate how the partitions from physical plan execution are used.
@@ -1118,11 +923,18 @@ fn build_shared_cte_job_graph(
                     stage,
                     projection: scan.projection().map(|x| x.to_vec()),
                 };
-                Ok(Transformed::yes(Arc::new(StageInputExec::new(
-                    input,
-                    Arc::clone(plan.properties()),
-                ))
-                    as Arc<dyn ExecutionPlan>))
+                let stage_input: Arc<dyn ExecutionPlan> =
+                    Arc::new(StageInputExec::new(input, Arc::clone(plan.properties())));
+                let rewritten = match scan.predicate() {
+                    Some(predicate) => {
+                        Arc::new(datafusion::physical_plan::filter::FilterExec::try_new(
+                            Arc::clone(predicate),
+                            stage_input,
+                        )?) as Arc<dyn ExecutionPlan>
+                    }
+                    None => stage_input,
+                };
+                Ok(Transformed::yes(rewritten))
             })
             .data()
     };
@@ -4340,5 +4152,105 @@ mod tests {
         );
         let others = &stages[..stages.len() - 1];
         assert_eq!(others.iter().flatten().collect::<Vec<_>>(), [&(true, true)]);
+    }
+
+    #[test]
+    fn test_job_graph_range_repartition_and_shared_cte_filter_pushdown()
+    -> datafusion::common::Result<()> {
+        use datafusion::common::Statistics;
+        use datafusion::physical_plan::filter_pushdown::FilterPushdownPhase;
+        use sail_physical_plan::filter_pushdown::push_down_filters;
+        use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
+        use sail_physical_plan::range_sample::RangePartitionSampleExec;
+        use sail_physical_plan::shared_cte::{SharedCte, SharedCteScanExec, share_ctes};
+
+        let ordering = LexOrdering::new(vec![
+            datafusion::physical_expr::PhysicalSortExpr::new_default(col("id", &schema())?),
+        ])
+        .unwrap();
+        let part_sample = Arc::new(RangePartitionSampleExec::try_new(source(), 10)?);
+        let sample = Arc::new(RangeSample::try_new(
+            part_sample,
+            10.0,
+            ordering.iter().map(|e| e.options).collect(),
+            2,
+        )?);
+        let range_rep: Arc<dyn ExecutionPlan> =
+            Arc::new(RangeRepartitionExec::try_new(source(), sample, ordering)?);
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            source(),
+            range_rep,
+            vec![(col("id", &schema())?, col("id", &schema())?)],
+            None,
+            &datafusion::common::JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let cfg = datafusion::config::ConfigOptions::default();
+        let optimized = push_down_filters(&join, vec![], &cfg, FilterPushdownPhase::Post)?
+            .updated_node
+            .unwrap_or(join);
+        let graph = JobGraph::try_new(optimized, flight_shuffle_options()).unwrap();
+        assert!(graph.stages().len() >= 3);
+
+        // SharedCteScanExec holding an intercepted predicate (self-join cycle) wraps StageInputExec
+        // in FilterExec during JobGraph planning!
+        let cte = Arc::new(SharedCte::new(
+            1,
+            "c".to_string(),
+            datafusion::physical_expr::Partitioning::UnknownPartitioning(1),
+        ));
+        let s1: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
+            Arc::clone(&cte),
+            schema(),
+            &Statistics::new_unknown(&schema()),
+            None,
+        ));
+        let s2: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
+            Arc::clone(&cte),
+            schema(),
+            &Statistics::new_unknown(&schema()),
+            None,
+        ));
+        let self_join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            s1,
+            s2,
+            vec![(col("id", &schema())?, col("id", &schema())?)],
+            None,
+            &datafusion::common::JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let shared = share_ctes(self_join, vec![(cte, source())])?;
+        let shared_opt = push_down_filters(&shared, vec![], &cfg, FilterPushdownPhase::Post)?
+            .updated_node
+            .unwrap_or(shared);
+        use datafusion::common::tree_node::TreeNode;
+        let cte_graph = JobGraph::try_new(shared_opt, flight_shuffle_options()).unwrap();
+        assert_eq!(cte_graph.stages().len(), 4);
+        let mut saw_filtered_stage_input = false;
+        for stage in cte_graph.stages() {
+            stage
+                .plan
+                .apply(|node| {
+                    if let Some(filter) =
+                        node.downcast_ref::<datafusion::physical_plan::filter::FilterExec>()
+                        && filter.input().name() == "StageInputExec"
+                    {
+                        saw_filtered_stage_input = true;
+                    }
+                    Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+        }
+        assert!(
+            saw_filtered_stage_input,
+            "intercepted SharedCteScanExec::predicate must wrap StageInputExec in FilterExec"
+        );
+        Ok(())
     }
 }

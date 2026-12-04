@@ -190,6 +190,63 @@ pub(crate) fn partition_filter_mask(
         })
 }
 
+/// Rebind any physical-named or differently-indexed `Column` references onto `table_schema`'s
+/// logical field names and indices so `PruningPredicateBuilder` resolves them against `table_schema`.
+fn rebind_predicate_to_table_schema(
+    predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+    table_schema: &SchemaRef,
+    column_mapping_mode: ColumnMappingMode,
+) -> Result<Arc<dyn datafusion_physical_expr::PhysicalExpr>> {
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+    use datafusion_physical_expr::expressions::Column as PhysicalColumn;
+
+    Ok(predicate
+        .transform_up(|node| {
+            let Some(col) = node.downcast_ref::<PhysicalColumn>() else {
+                return Ok(Transformed::no(node));
+            };
+            if let Ok(idx) = table_schema.index_of(col.name()) {
+                let field = table_schema.field(idx);
+                if idx == col.index() && field.name() == col.name() {
+                    return Ok(Transformed::no(node));
+                }
+                return Ok(Transformed::yes(
+                    Arc::new(PhysicalColumn::new(field.name(), idx)) as _,
+                ));
+            }
+            if column_mapping_mode != ColumnMappingMode::None
+                && let Some((idx, field)) =
+                    table_schema.fields().iter().enumerate().find(|(_, f)| {
+                        arrow_field_physical_name(f, column_mapping_mode) == col.name()
+                    })
+            {
+                return Ok(Transformed::yes(
+                    Arc::new(PhysicalColumn::new(field.name(), idx)) as _,
+                ));
+            }
+            Ok(Transformed::no(node))
+        })?
+        .data)
+}
+
+/// Returns `true` when the current snapshot of `predicate` cannot prune any file
+/// (for example, an unpopulated `DynamicFilterPhysicalExpr` still holding `lit(true)`).
+pub(crate) fn is_pruning_predicate_always_true(
+    table_schema: &SchemaRef,
+    predicate: &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+    column_mapping_mode: ColumnMappingMode,
+) -> bool {
+    let Ok(rebound) =
+        rebind_predicate_to_table_schema(Arc::clone(predicate), table_schema, column_mapping_mode)
+    else {
+        return false;
+    };
+    datafusion::physical_optimizer::pruning::PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(table_schema))
+        .try_build(rebound)
+        .is_ok_and(|p| p.always_true())
+}
+
 /// Prune a set of `Add` actions using a DataFusion physical predicate and per-file stats.
 ///
 /// Returns a boolean mask aligned with `adds` where `true` means "keep".
@@ -203,17 +260,24 @@ pub(crate) fn prune_adds_by_physical_predicate(
         return Ok(vec![]);
     }
 
-    let referenced_columns = crate::datasource::collect_physical_columns(&predicate);
+    let predicate =
+        rebind_predicate_to_table_schema(predicate, &table_schema, column_mapping_mode)?;
+    let pruning_predicate = PruningPredicateBuilder::new()
+        .with_file_schema(table_schema.clone())
+        .try_build(predicate)?;
+    if pruning_predicate.always_true() {
+        return Ok(vec![true; adds.len()]);
+    }
+
+    let referenced_columns =
+        crate::datasource::collect_physical_columns(pruning_predicate.orig_expr());
     let stats = AddStatsPruningStatistics::try_new(
-        table_schema.clone(),
+        table_schema,
         adds,
         referenced_columns,
         column_mapping_mode,
     )?;
 
-    let pruning_predicate = PruningPredicateBuilder::new()
-        .with_file_schema(table_schema)
-        .try_build(predicate)?;
     pruning_predicate.prune(&stats)
 }
 
