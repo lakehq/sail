@@ -592,6 +592,18 @@ fn is_csv_writer_compatible_option(key: &str) -> bool {
     )
 }
 
+fn parse_bool_option(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn normalize_quote_option(value: &str) -> &str {
+    if value.is_empty() { "\"" } else { value }
+}
+
 fn normalize_compression_option(value: &str) -> String {
     let trimmed = value.trim();
     match trimmed.to_ascii_lowercase().as_str() {
@@ -1920,7 +1932,15 @@ impl CatalogProvider for GlueCatalogProvider {
                                 .map(|(_, v)| v.as_str());
                             let matches = if key.eq_ignore_ascii_case("header") {
                                 writer_val.is_some_and(|v| {
-                                    v.trim().eq_ignore_ascii_case(partition_val.trim())
+                                    match (parse_bool_option(v), parse_bool_option(partition_val)) {
+                                        (Some(a), Some(b)) => a == b,
+                                        _ => v.trim().eq_ignore_ascii_case(partition_val.trim()),
+                                    }
+                                })
+                            } else if key.eq_ignore_ascii_case("quote") {
+                                writer_val.is_some_and(|v| {
+                                    normalize_quote_option(v)
+                                        == normalize_quote_option(partition_val)
                                 })
                             } else if key.eq_ignore_ascii_case("compression") {
                                 writer_val.is_some_and(|v| {
@@ -2773,5 +2793,8 @@ mod tests {
         assert_eq!(super::normalize_compression_option("gz"), "GZIP");
         assert_eq!(super::normalize_compression_option("bz2"), "BZIP2");
         assert_eq!(super::normalize_compression_option("zst"), "ZSTD");
+        assert_eq!(super::parse_bool_option("1"), Some(true));
+        assert_eq!(super::parse_bool_option("0"), Some(false));
+        assert_eq!(super::normalize_quote_option(""), "\"");
     }
 }

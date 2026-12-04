@@ -1072,10 +1072,16 @@ async fn infer_partition_compression(
     format: &str,
     values: &[String],
 ) -> Result<Option<CompressionTypeVariant>> {
-    let mut objects = store.list(Some(dir));
+    // Match `list_partition_files` by listing direct children and skipping directory
+    // marker objects (`location == dir`), staged objects, and hidden entries.
+    let listed = match store.list_with_delimiter(Some(dir)).await {
+        Ok(listed) => listed,
+        Err(err) if is_not_found_or_not_dir_error(&err) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     let mut inferred: Option<CompressionTypeVariant> = None;
-    while let Some(object) = objects.try_next().await? {
-        if is_staged_object(&object.location) {
+    for object in listed.objects {
+        if &object.location == dir || is_staged_object(&object.location) {
             continue;
         }
         let Some(filename) = object.location.filename() else {
@@ -1139,6 +1145,18 @@ fn is_writer_compatible_option(format: &str, key: &str) -> bool {
     }
 }
 
+fn parse_bool_option(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn normalize_quote_option(value: &str) -> &str {
+    if value.is_empty() { "\"" } else { value }
+}
+
 fn validate_format_partition_options(
     format: &str,
     values: &[String],
@@ -1157,7 +1175,14 @@ fn validate_format_partition_options(
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.as_str());
         let matches = if key.eq_ignore_ascii_case("header") {
-            actual.is_some_and(|v| v.trim().eq_ignore_ascii_case(expected.trim()))
+            actual.is_some_and(
+                |v| match (parse_bool_option(v), parse_bool_option(expected)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => v.trim().eq_ignore_ascii_case(expected.trim()),
+                },
+            )
+        } else if key.eq_ignore_ascii_case("quote") {
+            actual.is_some_and(|v| normalize_quote_option(v) == normalize_quote_option(expected))
         } else if key.eq_ignore_ascii_case("compression") {
             actual.is_some_and(|v| {
                 normalize_compression_option(v) == normalize_compression_option(expected)
@@ -1441,7 +1466,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn infer_partition_compression_handles_non_ascii_utf8_paths() {
+    async fn infer_partition_compression_handles_non_ascii_and_markers() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let dir = Path::from("tbl/p=1");
         let non_ascii = Path::from("tbl/p=1/data_é.c");
@@ -1462,5 +1487,44 @@ mod tests {
         assert_eq!(super::normalize_compression_option("gz"), "GZIP");
         assert_eq!(super::normalize_compression_option("bz2"), "BZIP2");
         assert_eq!(super::normalize_compression_option("zst"), "ZSTD");
+
+        // Directory marker object (`location == dir`) and hidden/nested subdirectories must be ignored.
+        let gz_dir = Path::from("tbl/p=2");
+        store.put(&gz_dir, b"".as_slice().into()).await.unwrap();
+        store
+            .put(
+                &Path::from("tbl/p=2/_temporary/0/part-0.csv"),
+                b"1\n".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &Path::from("tbl/p=2/part-0.csv.gz"),
+                b"gz".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        let gz_inferred = super::infer_partition_compression(&store, &gz_dir, "csv", &["2".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            gz_inferred,
+            Some(datafusion_common::parsers::CompressionTypeVariant::GZIP)
+        );
+
+        // Numeric boolean header and empty quote options normalize cleanly.
+        assert!(
+            super::validate_format_partition_options(
+                "csv",
+                &["1".into()],
+                &[("header".into(), "1".into()), ("quote".into(), "".into())],
+                &[
+                    ("header".into(), "true".into()),
+                    ("quote".into(), "\"".into())
+                ],
+            )
+            .is_ok()
+        );
     }
 }
