@@ -138,24 +138,28 @@ impl fmt::Write for BoundedFmtWriter {
 }
 
 fn raw_cause_exceeds(mut cause: &CommonErrorCause, mut limit: usize) -> bool {
+    const STREAM_ABORTED_NONE_JSON_LEN: usize = r#"{"streamAborted":null}"#.len();
+    const STREAM_ABORTED_WRAP_JSON_LEN: usize = r#"{"streamAborted":}"#.len();
+    const NON_RETRYABLE_WRAP_JSON_LEN: usize = r#"{"nonRetryable":}"#.len();
+
     let mut depth = 0usize;
     loop {
         match cause {
-            CommonErrorCause::StreamAborted(None) => return 22 > limit,
+            CommonErrorCause::StreamAborted(None) => return STREAM_ABORTED_NONE_JSON_LEN > limit,
             CommonErrorCause::StreamAborted(Some(inner)) => {
-                if depth >= MAX_CAUSE_DEPTH || limit < 18 {
+                if depth >= MAX_CAUSE_DEPTH || limit < STREAM_ABORTED_WRAP_JSON_LEN {
                     return true;
                 }
                 depth += 1;
-                limit -= 18;
+                limit -= STREAM_ABORTED_WRAP_JSON_LEN;
                 cause = inner;
             }
             CommonErrorCause::NonRetryable(inner) => {
-                if depth >= MAX_CAUSE_DEPTH || limit < 17 {
+                if depth >= MAX_CAUSE_DEPTH || limit < NON_RETRYABLE_WRAP_JSON_LEN {
                     return true;
                 }
                 depth += 1;
-                limit -= 17;
+                limit -= NON_RETRYABLE_WRAP_JSON_LEN;
                 cause = inner;
             }
             CommonErrorCause::Unknown(x)
@@ -251,9 +255,7 @@ fn bounded_display(cause: &CommonErrorCause, limit: usize) -> String {
     let mut writer = BoundedFmtWriter::new(limit);
     let _ = match (outermost_aborted, leaf) {
         (true, Some(leaf)) => fmt::write(&mut writer, format_args!("task stream aborted: {leaf}")),
-        (true, None) | (false, None) => {
-            fmt::write(&mut writer, format_args!("task stream aborted"))
-        }
+        (_, None) => fmt::write(&mut writer, format_args!("task stream aborted")),
         (false, Some(leaf)) => fmt::write(&mut writer, format_args!("{leaf}")),
     };
     writer.buf
@@ -486,6 +488,14 @@ fn serialize_bounded_cause(cause: &CommonErrorCause) -> Option<String> {
     })
 }
 
+fn status_with_cause(code: Code, reason: &str, message: &str, json: String) -> Status {
+    let mut metadata = HashMap::new();
+    metadata.insert("cause".into(), json);
+    let mut details = ErrorDetails::new();
+    details.set_error_info(reason, "sail", metadata);
+    Status::with_error_details(code, message, details)
+}
+
 #[derive(Debug, Clone)]
 pub enum TaskStreamError {
     Aborted(StreamAbortedError),
@@ -572,21 +582,18 @@ impl TaskStreamError {
             if let Some(inner) = inner
                 && let Some(json) = serialize_bounded_cause(inner)
             {
-                let mut metadata = HashMap::new();
-                metadata.insert("cause".into(), json);
-                let mut details = ErrorDetails::new();
-                details.set_error_info("task stream aborted", "sail", metadata);
-                return Status::with_error_details(Code::Aborted, "task stream aborted", details);
+                return status_with_cause(
+                    Code::Aborted,
+                    "task stream aborted",
+                    "task stream aborted",
+                    json,
+                );
             }
             return Status::aborted("task stream aborted");
         }
 
         if let Some(json) = serialize_bounded_cause(cause) {
-            let mut metadata = HashMap::new();
-            metadata.insert("cause".into(), json);
-            let mut details = ErrorDetails::new();
-            details.set_error_info("task stream", "sail", metadata);
-            return Status::with_error_details(Code::Internal, "task stream error", details);
+            return status_with_cause(Code::Internal, "task stream", "task stream error", json);
         }
 
         Status::internal(bounded_display(cause, MAX_STATUS_MESSAGE_BYTES))

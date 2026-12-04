@@ -392,6 +392,42 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
     Ok(())
 }
 
+async fn spawn_flight_client(
+    name: &'static str,
+    fetcher: Box<dyn TaskStreamFetcher<TaskStreamKeySet>>,
+) -> Result<
+    (
+        TaskStreamFlightClient,
+        AbortOnDropHandle<Result<(), String>>,
+    ),
+    TestError,
+> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(fetcher, ShuffleCompression::None);
+    let service = FlightServiceServer::new(server);
+    let handle = AbortOnDropHandle::new(tokio::spawn(async move {
+        ServerBuilder::new(name, server_options())
+            .add_service(service, None)
+            .await
+            .serve(listener, std::future::pending())
+            .await
+            .map_err(|e| e.to_string())
+    }));
+    let options = ClientOptions {
+        enable_tls: false,
+        host: address.ip().to_string(),
+        port: address.port(),
+        flight_connection_count: NonZeroUsize::MIN,
+        flight_initial_stream_window_size: None,
+        flight_initial_connection_window_size: None,
+    };
+    Ok((
+        TaskStreamFlightClient::new(options, TaskStreamOwner::Worker),
+        handle,
+    ))
+}
+
 #[tokio::test]
 async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
 -> Result<(), TestError> {
@@ -419,30 +455,8 @@ async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
             }),
         }),
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
-            Box::new(AbortedFetcher(remote.clone())),
-            ShuffleCompression::None,
-        );
-        let service = FlightServiceServer::new(server);
-        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
-            ServerBuilder::new("test", server_options())
-                .add_service(service, None)
-                .await
-                .serve(listener, std::future::pending())
-                .await
-                .map_err(|e| e.to_string())
-        }));
-        let options = ClientOptions {
-            enable_tls: false,
-            host: address.ip().to_string(),
-            port: address.port(),
-            flight_connection_count: NonZeroUsize::MIN,
-            flight_initial_stream_window_size: None,
-            flight_initial_connection_window_size: None,
-        };
-        let client = TaskStreamFlightClient::new(options, TaskStreamOwner::Worker);
+        let (client, _server) =
+            spawn_flight_client("test", Box::new(AbortedFetcher(remote.clone()))).await?;
         let keys = TaskStreamKeySet::from(TaskStreamKey {
             job_id: JobId::from(1),
             stage: 0,
@@ -456,7 +470,7 @@ async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
         let next = stream.next().await;
         match (&remote, next) {
             (None, Some(Err(err @ TaskStreamError::Aborted(StreamAbortedError(None))))) => {
-                let df_err = datafusion::common::DataFusionError::External(Box::new(err));
+                let df_err = DataFusionError::External(Box::new(err));
                 assert!(matches!(
                     CommonErrorCause::new::<PyErrExtractor>(&df_err),
                     CommonErrorCause::StreamAborted(None)
@@ -470,7 +484,7 @@ async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
                     }))),
                 )),
             ) => {
-                let df_err = datafusion::common::DataFusionError::External(Box::new(err));
+                let df_err = DataFusionError::External(Box::new(err));
                 assert!(matches!(
                     CommonErrorCause::new::<PyErrExtractor>(&df_err),
                     CommonErrorCause::StreamAborted(Some(inner))
@@ -570,7 +584,7 @@ async fn oversized_aborted_cause_does_not_overflow_flight_or_break_concurrent_st
                     Box::pin(futures::stream::iter([Err(err)]))
                 }
                 other => {
-                    return Err(crate::error::ExecutionError::InvalidArgument(format!(
+                    return Err(ExecutionError::InvalidArgument(format!(
                         "unexpected job id {other}"
                     )));
                 }
@@ -582,36 +596,16 @@ async fn oversized_aborted_cause_does_not_overflow_flight_or_break_concurrent_st
 
     let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
     let release_healthy = Arc::new(tokio::sync::Notify::new());
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
+    // Force a single shared HTTP/2 connection so any header-list overflow would tear down
+    // the concurrent healthy stream.
+    let (client, _server) = spawn_flight_client(
+        "test",
         Box::new(MultiplexedAbortFetcher {
             schema: schema.clone(),
             release_healthy: release_healthy.clone(),
         }),
-        ShuffleCompression::None,
-    );
-    let service = FlightServiceServer::new(server);
-    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
-        ServerBuilder::new("test", server_options())
-            .add_service(service, None)
-            .await
-            .serve(listener, std::future::pending())
-            .await
-            .map_err(|e| e.to_string())
-    }));
-
-    // Force a single shared HTTP/2 connection so any header-list overflow would tear down
-    // the concurrent healthy stream.
-    let options = ClientOptions {
-        enable_tls: false,
-        host: address.ip().to_string(),
-        port: address.port(),
-        flight_connection_count: NonZeroUsize::MIN,
-        flight_initial_stream_window_size: None,
-        flight_initial_connection_window_size: None,
-    };
-    let client = TaskStreamFlightClient::new(options, TaskStreamOwner::Worker);
+    )
+    .await?;
     let key_for = |job_id| {
         TaskStreamKeySet::from(TaskStreamKey {
             job_id: JobId::from(job_id),
@@ -981,33 +975,13 @@ impl LocalStreamFlightHarness {
         let manager = LocalStreamManager::new((&options).into());
         let state = Arc::new(Mutex::new((manager, ctx)));
 
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
+        let (client, _server) = spawn_flight_client(
+            name,
             Box::new(LocalStreamManagerFetcher {
                 state: Arc::clone(&state),
             }),
-            ShuffleCompression::None,
-        );
-        let service = FlightServiceServer::new(server);
-        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
-            ServerBuilder::new(name, server_options())
-                .add_service(service, None)
-                .await
-                .serve(listener, std::future::pending())
-                .await
-                .map_err(|e| e.to_string())
-        }));
-
-        let client_options = ClientOptions {
-            enable_tls: false,
-            host: address.ip().to_string(),
-            port: address.port(),
-            flight_connection_count: NonZeroUsize::MIN,
-            flight_initial_stream_window_size: None,
-            flight_initial_connection_window_size: None,
-        };
-        let client = TaskStreamFlightClient::new(client_options, TaskStreamOwner::Worker);
+        )
+        .await?;
 
         Ok(Self {
             client,

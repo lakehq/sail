@@ -158,7 +158,13 @@ impl TaskMonitor {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::common::DataFusionError;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::future;
+    use sail_common_datafusion::error::RemoteError;
 
     use super::*;
     use crate::id::JobId;
@@ -166,13 +172,7 @@ mod tests {
     #[tokio::test]
     async fn preserves_unknown_commit_cause_through_task_status_and_remote_error()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::Arc;
-
-        use datafusion::arrow::datatypes::Schema;
-        use datafusion::common::DataFusionError;
-        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
         use sail_catalog::error::CatalogError;
-        use sail_common_datafusion::error::RemoteError;
 
         let error = DataFusionError::Collection(vec![
             DataFusionError::Execution("another failure".into()),
@@ -209,12 +209,7 @@ mod tests {
     #[tokio::test]
     async fn preserves_replanning_cause_through_task_status_and_remote_error()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::Arc;
-
-        use datafusion::arrow::datatypes::Schema;
-        use datafusion::common::DataFusionError;
-        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-        use sail_common_datafusion::error::{CommitRequiresReplanningError, RemoteError};
+        use sail_common_datafusion::error::CommitRequiresReplanningError;
 
         let stream = RecordBatchStreamAdapter::new(
             Arc::new(Schema::empty()),
@@ -300,12 +295,7 @@ mod tests {
     #[tokio::test]
     async fn bounds_huge_message_and_cause_while_preserving_variant_and_retryability()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::Arc;
-
-        use datafusion::arrow::datatypes::Schema;
-        use datafusion::common::DataFusionError;
-        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-        use sail_common_datafusion::error::{RemoteError, StreamAbortedError};
+        use sail_common_datafusion::error::StreamAbortedError;
 
         use crate::stream::error::{MAX_STATUS_CAUSE_JSON_BYTES, MAX_STATUS_MESSAGE_BYTES};
 

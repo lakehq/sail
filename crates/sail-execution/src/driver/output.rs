@@ -1100,7 +1100,7 @@ mod tests {
 
     #[test]
     fn remote_stream_aborted_from_extend_job_output_buffers_until_retry() -> Result<()> {
-        use sail_common_datafusion::error::{CommonErrorCause, RemoteError};
+        use sail_common_datafusion::error::RemoteError;
 
         use crate::error::ExecutionError;
 

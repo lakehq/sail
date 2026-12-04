@@ -1360,11 +1360,10 @@ fn early_preparation_failure_retains_cause_for_unfetched_channels_after_late_sto
 #[tokio::test]
 async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver()
 -> Result<(), TestError> {
-    use std::sync::Mutex;
-
     use sail_common::config::GRPC_MAX_MESSAGE_LENGTH_DEFAULT;
     use sail_common::server::ServerBuilder;
     use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
     use tokio_util::task::AbortOnDropHandle;
     use tonic::codec::CompressionEncoding;
     use tonic::{Request, Response, Status};
@@ -1380,7 +1379,7 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
     use crate::stream::error::{MAX_STATUS_CAUSE_JSON_BYTES, MAX_STATUS_MESSAGE_BYTES};
 
     struct CapturingDriverService {
-        tx: Mutex<Option<oneshot::Sender<ReportTaskStatusRequest>>>,
+        tx: mpsc::UnboundedSender<ReportTaskStatusRequest>,
     }
 
     #[tonic::async_trait]
@@ -1410,14 +1409,7 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
             &self,
             request: Request<ReportTaskStatusRequest>,
         ) -> Result<Response<ReportTaskStatusResponse>, Status> {
-            if let Some(tx) = self
-                .tx
-                .lock()
-                .map_err(|_| Status::internal("poisoned"))?
-                .take()
-            {
-                let _ = tx.send(request.into_inner());
-            }
+            let _ = self.tx.send(request.into_inner());
             Ok(Response::new(ReportTaskStatusResponse {}))
         }
 
@@ -1432,15 +1424,13 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
     with_timeout(async {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let (tx, rx) = oneshot::channel();
-        let service = DriverServiceServer::new(CapturingDriverService {
-            tx: Mutex::new(Some(tx)),
-        })
-        .max_decoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)
-        .accept_compressed(CompressionEncoding::Gzip)
-        .accept_compressed(CompressionEncoding::Zstd)
-        .send_compressed(CompressionEncoding::Gzip)
-        .send_compressed(CompressionEncoding::Zstd);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let service = DriverServiceServer::new(CapturingDriverService { tx })
+            .max_decoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)
+            .accept_compressed(CompressionEncoding::Gzip)
+            .accept_compressed(CompressionEncoding::Zstd)
+            .send_compressed(CompressionEncoding::Gzip)
+            .send_compressed(CompressionEncoding::Zstd);
         let _server = AbortOnDropHandle::new(tokio::spawn(async move {
             ServerBuilder::new("test-driver-capture", server_options())
                 .add_service(service, None)
@@ -1473,7 +1463,7 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
             Some(raw_cause),
         );
 
-        let request = rx.await?;
+        let request = rx.recv().await.ok_or("missing first task status report")?;
         let captured_message = request
             .message
             .ok_or("expected captured ReportTaskStatusRequest message")?;
@@ -1537,12 +1527,26 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
             )),
             Some(raw_aborted),
         );
+        let request2 = rx.recv().await.ok_or("missing second task status report")?;
+        let captured_message2 = request2
+            .message
+            .ok_or("expected captured ReportTaskStatusRequest message for key2")?;
+        assert!(captured_message2.len() <= MAX_STATUS_MESSAGE_BYTES);
+        assert!(captured_message2.starts_with("ABT_MSG_HEAD:"));
+        assert!(captured_message2.contains("\n[truncated]\n"));
+        assert!(captured_message2.ends_with(":ABT_MSG_TAIL"));
+
+        let captured_cause_json2 = request2
+            .cause
+            .ok_or("expected captured ReportTaskStatusRequest cause for key2")?;
+        assert!(captured_cause_json2.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+
         let Some(Err(p1_ch0_err)) = p1_ch0.next().await else {
             return Err("partition 1 channel 0 waiter must wake on TaskStatus::Failed".into());
         };
         let p1_ch0_cause = CommonErrorCause::from(p1_ch0_err);
         let p1_ch0_json = serde_json::to_string(&p1_ch0_cause)?;
-        assert!(p1_ch0_json.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+        assert_eq!(captured_cause_json2, p1_ch0_json);
         assert!(!p1_ch0_cause.is_retryable());
         assert!(matches!(
             p1_ch0_cause,
@@ -1559,7 +1563,7 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
         else {
             return Err("late fetch of partition 1 channel 1 must return RemoteError".into());
         };
-        assert_eq!(serde_json::to_string(&p1_ch1_cause)?, p1_ch0_json);
+        assert_eq!(serde_json::to_string(&p1_ch1_cause)?, captured_cause_json2);
         Ok(())
     })
     .await
