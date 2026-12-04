@@ -14,7 +14,7 @@ mod write;
 
 pub use read::ArrowReadFormat;
 pub use source::ArrowSource;
-pub use write::ArrowWriteFormat;
+pub use write::{ArrowSink, ArrowWriteFormat};
 
 pub type ArrowDataSource = ListingDataSource<ArrowFormatFactory>;
 

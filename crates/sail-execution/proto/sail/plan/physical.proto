@@ -95,7 +95,14 @@ message ExtendedPhysicalPlanNode {
     HivePartitionWriteExecNode hive_partition_write = 78;
     ParquetWriteExecNode parquet_write = 79;
     FileWriteCommitExecNode file_write_commit = 80;
+    ArrowSinkExecNode arrow_sink = 81;
+    EmptyGroupingSetsExecNode empty_grouping_sets = 82;
   }
+}
+
+// The child is the native aggregate. Its flattened group masks lose the number of empty sets.
+message EmptyGroupingSetsExecNode {
+  uint64 group_count = 1;
 }
 
 message HivePartitionWriteExecNode {
@@ -1075,6 +1082,15 @@ message TextSinkExecNode {
   bytes line_sep = 4;
   CompressionTypeVariant compression_type_variant = 5;
   optional PhysicalSortExprNodeCollection sort_order = 6;
+}
+
+// The input is carried by the enclosing extension node.
+message ArrowSinkExecNode {
+  bytes base_config = 1;
+  string compression = 2;
+  optional int32 compression_level = 3;
+  uint64 alignment = 4;
+  optional PhysicalSortExprNodeCollection sort_order = 5;
 }
 
 message FileDeleteExecNode {
