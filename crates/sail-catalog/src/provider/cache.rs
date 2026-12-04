@@ -427,6 +427,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             .await
     }
 
+    fn tracks_file_partitions(&self) -> bool {
+        self.inner.tracks_file_partitions()
+    }
+
     async fn list_file_partitions(
         &self,
         database: &Namespace,
@@ -435,6 +439,30 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<Option<Vec<super::CatalogFilePartition>>> {
         self.inner
             .list_file_partitions(database, table, partition_values)
+            .await
+    }
+
+    async fn create_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partitions: Vec<super::CreateFilePartitionOptions>,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        self.inner
+            .create_file_partitions(database, table, partitions, if_not_exists)
+            .await
+    }
+
+    async fn drop_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: Vec<Vec<String>>,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        self.inner
+            .drop_file_partitions(database, table, partition_values, if_exists)
             .await
     }
 

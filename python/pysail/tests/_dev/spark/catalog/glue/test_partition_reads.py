@@ -489,3 +489,105 @@ def test_view_over_one_scan_rejects_dropped_column_when_table_expands_to_several
         for view in queries:
             spark.sql(f"DROP VIEW IF EXISTS {view}")
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_read_spark_hive_provider_and_crawler_csv_table(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "crawler_hive_csv"
+    part_dir = tmp_path / "p=alpha"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text("id|label\n1|first\n2|second\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "spark.sql.sources.provider": "hive",
+                "classification": "csv",
+                "skip.header.line.count": "1",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                    "Parameters": {
+                        "field.delim": "|",
+                        "path": tmp_path.as_uri(),
+                    },
+                },
+            },
+            "PartitionKeys": [{"Name": "p"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["alpha"],
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
+            },
+        )
+        df = spark.table(f"test_db.{name}")
+        rows = df.orderBy("id").collect()
+        assert rows == [(1, "first", "alpha"), (2, "second", "alpha")]
+        assert spark.table(f"test_db.{name}").where("p = 'alpha'").count() == 2
+        assert spark.table(f"test_db.{name}").where("NULL").collect() == []
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_read_binary_and_tinyint_ansi_overflow_partition(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "binary_and_tinyint_part"
+    part_dir = tmp_path / "part"
+    part_dir.mkdir()
+    pq.write_table(pa.table({"id": pa.array([1], type=pa.int32())}), part_dir / "data.parquet")
+
+    spark.sql(
+        f"CREATE TABLE test_db.{name} (id INT, b BINARY, t TINYINT) USING parquet "
+        f"PARTITIONED BY (b, t) LOCATION '{tmp_path.as_uri()}'"
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["hello", "7"],
+                "StorageDescriptor": {"Location": part_dir.as_uri()},
+            },
+        )
+        rows = spark.table(f"test_db.{name}").collect()
+        assert rows == [(1, bytearray(b"hello"), 7)]
+
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["overflow", "200"],
+                "StorageDescriptor": {"Location": part_dir.as_uri()},
+            },
+        )
+        ansi = "spark.sql.ansi.enabled"
+        previous = spark.conf.get(ansi)
+        try:
+            spark.conf.set(ansi, "true")
+            with pytest.raises(Exception, match=r"overflow|CAST|TINYINT|Int8|200"):
+                spark.table(f"test_db.{name}").collect()
+            spark.conf.set(ansi, "false")
+            rows = sorted(
+                ((r.id, bytes(r.b), r.t) for r in spark.table(f"test_db.{name}").collect()),
+                key=lambda x: x[1],
+            )
+            assert rows == [(1, b"hello", 7), (1, b"overflow", None)]
+        finally:
+            spark.conf.set(ansi, previous)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS test_db.{name}")

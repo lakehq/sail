@@ -293,6 +293,10 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
             })?
     }
 
+    fn tracks_file_partitions(&self) -> bool {
+        self.inner.tracks_file_partitions()
+    }
+
     async fn list_file_partitions(
         &self,
         database: &Namespace,
@@ -312,6 +316,50 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
             .await
             .map_err(|e| {
                 CatalogError::External(format!("Failed to execute list_file_partitions: {e}"))
+            })?
+    }
+
+    async fn create_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partitions: Vec<super::CreateFilePartitionOptions>,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        let inner = self.inner.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        self.handle
+            .spawn(async move {
+                inner
+                    .create_file_partitions(&database, &table, partitions, if_not_exists)
+                    .await
+            })
+            .await
+            .map_err(|e| {
+                CatalogError::External(format!("Failed to execute create_file_partitions: {e}"))
+            })?
+    }
+
+    async fn drop_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: Vec<Vec<String>>,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        let inner = self.inner.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        self.handle
+            .spawn(async move {
+                inner
+                    .drop_file_partitions(&database, &table, partition_values, if_exists)
+                    .await
+            })
+            .await
+            .map_err(|e| {
+                CatalogError::External(format!("Failed to execute drop_file_partitions: {e}"))
             })?
     }
 

@@ -287,7 +287,7 @@ fn replace_columns_with_partitions(
 
     use crate::data_type::arrow_to_glue_type;
     let mut columns = Vec::new();
-    let mut partitions = Vec::new();
+    let mut partition_slots: Vec<Option<Column>> = vec![None; partition_names.len()];
     for field in updated.fields() {
         let column = Column::builder()
             .name(field.name())
@@ -303,15 +303,16 @@ fn replace_columns_with_partitions(
             ))
             .build()
             .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
-        if partition_names
+        if let Some(index) = partition_names
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(field.name()))
+            .position(|name| name.eq_ignore_ascii_case(field.name()))
         {
-            partitions.push(column);
+            partition_slots[index] = Some(column);
         } else {
             columns.push(column);
         }
     }
+    let partitions = partition_slots.into_iter().flatten().collect();
     let storage = input
         .storage_descriptor
         .as_mut()

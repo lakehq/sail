@@ -39,7 +39,7 @@ impl HiveStorageFormat {
         match format.trim().to_ascii_lowercase().as_str() {
             "parquet" => Ok(Self::parquet()),
             "csv" => Ok(Self::csv()),
-            "textfile" => Ok(Self::textfile()),
+            "text" | "textfile" => Ok(Self::textfile()),
             "json" => Ok(Self::json()),
             "orc" => Ok(Self::orc()),
             "avro" => Ok(Self::avro()),
@@ -122,6 +122,10 @@ impl HiveCatalogFormat {
             "csv" => Ok(Self {
                 logical_format: "csv",
                 storage_format: HiveStorageFormat::csv(),
+            }),
+            "text" => Ok(Self {
+                logical_format: "text",
+                storage_format: HiveStorageFormat::textfile(),
             }),
             "textfile" => Ok(Self {
                 logical_format: "textfile",

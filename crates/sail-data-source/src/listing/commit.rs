@@ -483,6 +483,53 @@ async fn remove_leftover_objects(store: &Arc<dyn ObjectStore>, table_path: &Path
     }
 }
 
+/// How a listing file write replaces existing objects in the table directory.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Hash, PartialOrd)]
+pub enum FileWriteOverwriteMode {
+    /// Append new files without deleting existing files.
+    #[default]
+    None,
+    /// Replace all content under the table directory.
+    Full,
+    /// Replace only content under `table_path / prefix`.
+    Static { prefix: Path },
+    /// Replace only existing files in the partition directories that receive new files.
+    Dynamic,
+}
+
+impl FileWriteOverwriteMode {
+    pub fn is_overwrite(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// The output schema of a commit that reports written files for catalog partition sync.
+pub fn written_files_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("partition_path", DataType::Utf8, false),
+        Field::new("file_path", DataType::Utf8, false),
+    ]))
+}
+
+/// Builds a batch of relative `(partition_path, file_path)` pairs for published files.
+pub(crate) fn written_files_batch(table_path: &Path, locations: &[Path]) -> Result<RecordBatch> {
+    let mut partition_paths = StringBuilder::with_capacity(locations.len(), locations.len() * 32);
+    let mut file_paths = StringBuilder::with_capacity(locations.len(), locations.len() * 48);
+    for location in locations {
+        let rel = relative_location(table_path, location)?;
+        let partition = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+        partition_paths.append_value(partition);
+        file_paths.append_value(rel);
+    }
+    Ok(RecordBatch::try_new(
+        written_files_schema(),
+        vec![
+            Arc::new(partition_paths.finish()),
+            Arc::new(file_paths.finish()),
+        ],
+    )?)
+}
+
 /// The commit of a write: the work that makes the staged files of the writer
 /// tasks visible, or that removes them.
 #[derive(Debug, Clone)]
@@ -490,8 +537,8 @@ struct WriteCommit {
     publisher: Publisher,
     table_path: Path,
     write_id: Uuid,
-    /// Whether the write replaces the content of the table directory.
-    overwrite: bool,
+    /// How the write replaces existing content in the table directory.
+    overwrite: FileWriteOverwriteMode,
     /// Whether the `_SUCCESS` file is written.
     write_success_file: bool,
     /// Whether the store is the root local file system (`file:///`).
@@ -533,14 +580,59 @@ impl WriteCommit {
         let success_file = self.table_path.clone().join(SUCCESS_FILE_NAME);
         let mut has_success_file = false;
         let mut locations = vec![];
-        let mut objects = self.publisher.store().list(Some(&self.table_path));
-        while let Some(object) = objects.try_next().await? {
-            if object.location == success_file {
-                has_success_file = true;
-            } else if !object.location.filename().is_some_and(is_staged_name)
-                && !own.contains(&object.location)
-            {
-                locations.push(object.location);
+        match &self.overwrite {
+            FileWriteOverwriteMode::None => return Ok((locations, false)),
+            FileWriteOverwriteMode::Full => {
+                let mut objects = self.publisher.store().list(Some(&self.table_path));
+                while let Some(object) = objects.try_next().await? {
+                    if object.location == success_file {
+                        has_success_file = true;
+                    } else if !object.location.filename().is_some_and(is_staged_name)
+                        && !own.contains(&object.location)
+                    {
+                        locations.push(object.location);
+                    }
+                }
+            }
+            FileWriteOverwriteMode::Static { prefix } => {
+                let target = if prefix.as_ref().is_empty() {
+                    self.table_path.clone()
+                } else {
+                    resolve_location(&self.table_path, prefix.as_ref())?
+                };
+                let mut objects = self.publisher.store().list(Some(&target));
+                while let Some(object) = objects.try_next().await? {
+                    if !object.location.filename().is_some_and(is_staged_name)
+                        && !own.contains(&object.location)
+                    {
+                        locations.push(object.location);
+                    }
+                }
+            }
+            FileWriteOverwriteMode::Dynamic => {
+                let mut partition_dirs: HashSet<Path> = HashSet::new();
+                for file in files {
+                    if let Some(parent) = file.location.parent()
+                        && parent != self.table_path
+                    {
+                        partition_dirs.insert(parent);
+                    }
+                }
+                for dir in partition_dirs {
+                    let listing = self
+                        .publisher
+                        .store()
+                        .list_with_delimiter(Some(&dir))
+                        .await?;
+                    for object in listing.objects {
+                        if object.location != dir
+                            && !object.location.filename().is_some_and(is_staged_name)
+                            && !own.contains(&object.location)
+                        {
+                            locations.push(object.location);
+                        }
+                    }
+                }
             }
         }
         Ok((locations, has_success_file))
@@ -724,7 +816,7 @@ impl WriteCommit {
                     file.location
                 );
             }
-            if !self.overwrite {
+            if !self.overwrite.is_overwrite() {
                 return Ok((vec![], false, vec![]));
             }
             let (mut old_content, has_success_file) = self.list_old_content(&files).await?;
@@ -1476,49 +1568,75 @@ pub struct FileWriteCommitExec {
     object_store_url: ObjectStoreUrl,
     table_path: Path,
     write_id: Uuid,
-    /// Whether the write replaces the content of the table directory.
-    overwrite: bool,
+    /// How the write replaces existing content in the table directory.
+    overwrite: FileWriteOverwriteMode,
     /// Whether the `_SUCCESS` file is written.
     write_success_file: bool,
+    /// Whether to emit written `(partition_path, file_path)` rows instead of row counts.
+    emit_written_files: bool,
     properties: Arc<PlanProperties>,
 }
 
 impl FileWriteCommitExec {
-    pub fn new(
-        input: Arc<dyn ExecutionPlan>,
-        object_store_url: ObjectStoreUrl,
-        table_path: Path,
-        write_id: Uuid,
-    ) -> Self {
-        let properties = Arc::new(
+    fn build_properties(emit_written_files: bool) -> Arc<PlanProperties> {
+        let schema = if emit_written_files {
+            written_files_schema()
+        } else {
+            count_schema()
+        };
+        Arc::new(
             PlanProperties::new(
-                EquivalenceProperties::new(count_schema()),
+                EquivalenceProperties::new(schema),
                 Partitioning::UnknownPartitioning(1),
                 EmissionType::Final,
                 Boundedness::Bounded,
             )
             .with_evaluation_type(EvaluationType::Eager)
             .with_scheduling_type(SchedulingType::Cooperative),
-        );
+        )
+    }
+
+    pub fn new(
+        input: Arc<dyn ExecutionPlan>,
+        object_store_url: ObjectStoreUrl,
+        table_path: Path,
+        write_id: Uuid,
+    ) -> Self {
+        let properties = Self::build_properties(false);
         Self {
             input,
             object_store_url,
             table_path,
             write_id,
-            overwrite: false,
+            overwrite: FileWriteOverwriteMode::None,
             write_success_file: true,
+            emit_written_files: false,
             properties,
         }
     }
 
     /// Sets whether the write replaces the content of the table directory.
     pub fn with_overwrite(mut self, overwrite: bool) -> Self {
+        self.overwrite = if overwrite {
+            FileWriteOverwriteMode::Full
+        } else {
+            FileWriteOverwriteMode::None
+        };
+        self
+    }
+
+    /// Sets the overwrite mode for replacing existing files.
+    pub fn with_overwrite_mode(mut self, overwrite: FileWriteOverwriteMode) -> Self {
         self.overwrite = overwrite;
         self
     }
 
     pub fn overwrite(&self) -> bool {
-        self.overwrite
+        matches!(self.overwrite, FileWriteOverwriteMode::Full)
+    }
+
+    pub fn overwrite_mode(&self) -> &FileWriteOverwriteMode {
+        &self.overwrite
     }
 
     /// Sets whether the `_SUCCESS` file is written when the write is completed.
@@ -1529,6 +1647,17 @@ impl FileWriteCommitExec {
 
     pub fn write_success_file(&self) -> bool {
         self.write_success_file
+    }
+
+    /// Sets whether to emit written `(partition_path, file_path)` rows instead of row counts.
+    pub fn with_emit_written_files(mut self, emit_written_files: bool) -> Self {
+        self.emit_written_files = emit_written_files;
+        self.properties = Self::build_properties(emit_written_files);
+        self
+    }
+
+    pub fn emit_written_files(&self) -> bool {
+        self.emit_written_files
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -1552,7 +1681,7 @@ impl FileWriteCommitExec {
             publisher: Publisher::try_new(context, &self.object_store_url)?,
             table_path: self.table_path.clone(),
             write_id: self.write_id,
-            overwrite: self.overwrite,
+            overwrite: self.overwrite.clone(),
             write_success_file: self.write_success_file,
             local_fs_root: self.object_store_url.as_str() == "file:///",
         })
@@ -1578,8 +1707,13 @@ fn count_batch(count: u64) -> Result<RecordBatch> {
 impl DisplayAs for FileWriteCommitExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "{}: path={}", self.name(), self.table_path)?;
-        if self.overwrite {
-            write!(f, ", overwrite")?;
+        match &self.overwrite {
+            FileWriteOverwriteMode::None => {}
+            FileWriteOverwriteMode::Full => write!(f, ", overwrite")?,
+            FileWriteOverwriteMode::Static { prefix } => {
+                write!(f, ", overwrite_static={prefix}")?;
+            }
+            FileWriteOverwriteMode::Dynamic => write!(f, ", overwrite_dynamic")?,
         }
         Ok(())
     }
@@ -1636,8 +1770,9 @@ impl ExecutionPlan for FileWriteCommitExec {
                 self.table_path.clone(),
                 self.write_id,
             )
-            .with_overwrite(self.overwrite)
-            .with_success_file(self.write_success_file),
+            .with_overwrite_mode(self.overwrite.clone())
+            .with_success_file(self.write_success_file)
+            .with_emit_written_files(self.emit_written_files),
         ))
     }
 
@@ -1654,6 +1789,7 @@ impl ExecutionPlan for FileWriteCommitExec {
             );
         }
         let commit = self.write_commit(&context)?;
+        let emit_written_files = self.emit_written_files;
         let gate = WriteCommitGates::for_write(&context, &commit.write_id);
         let (input_context, in_process) = InProcessStagedFiles::attach(&context, commit.write_id);
         let input_context = task_context_with_extension(&input_context, Arc::new(EagerShuffleRead));
@@ -1700,8 +1836,17 @@ impl ExecutionPlan for FileWriteCommitExec {
                 }
             };
             let files = guard.disarm();
+            let published_locations = if emit_written_files {
+                files.iter().map(|file| file.location.clone()).collect()
+            } else {
+                vec![]
+            };
             commit.commit_files(files, any_retried).await?;
-            count_batch(count)
+            if emit_written_files {
+                written_files_batch(&commit.table_path, &published_locations)
+            } else {
+                count_batch(count)
+            }
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
     }
@@ -1798,7 +1943,11 @@ mod tests {
                 publisher: self.publisher.clone(),
                 table_path: Path::from("table"),
                 write_id: WRITE_ID,
-                overwrite,
+                overwrite: if overwrite {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    FileWriteOverwriteMode::None
+                },
                 write_success_file: self.success_file,
                 local_fs_root: false,
             }
@@ -2677,7 +2826,11 @@ mod tests {
                     publisher: publisher.clone(),
                     table_path: table.clone(),
                     write_id: WRITE_ID,
-                    overwrite,
+                    overwrite: if overwrite {
+                        FileWriteOverwriteMode::Full
+                    } else {
+                        FileWriteOverwriteMode::None
+                    },
                     write_success_file: true,
                     local_fs_root: true,
                 };
@@ -2796,7 +2949,11 @@ mod tests {
             publisher: publisher.clone(),
             table_path: table.clone(),
             write_id: WRITE_ID,
-            overwrite,
+            overwrite: if overwrite {
+                FileWriteOverwriteMode::Full
+            } else {
+                FileWriteOverwriteMode::None
+            },
             write_success_file: true,
             local_fs_root: true,
         };

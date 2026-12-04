@@ -377,7 +377,7 @@ impl PartitionFileFormat {
     }
 }
 
-/// A registered file-table partition. Values follow the table's partition-column order.
+/// A registered file-table partition. Values follow the table partition column order.
 #[derive(Debug, Clone)]
 pub struct CatalogFilePartition {
     pub values: Vec<String>,
@@ -385,4 +385,13 @@ pub struct CatalogFilePartition {
     pub format: PartitionFileFormat,
     /// Reader options declared in the partition storage descriptor.
     pub read_options: Vec<(String, String)>,
+}
+
+/// Input for registering a file-table partition in a catalog.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct CreateFilePartitionOptions {
+    /// Raw partition values in the table partition column order.
+    pub values: Vec<String>,
+    /// Partition storage location.
+    pub location: Option<String>,
 }

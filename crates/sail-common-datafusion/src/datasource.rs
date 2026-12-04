@@ -330,6 +330,10 @@ pub struct SinkInfo {
     /// The table snapshots that the reads of the statement read, so that a write that reads
     /// its own table writes on the snapshot that it read.
     pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+    /// Static partition `(column, formatted_value)` prefix for listing static partition overwrite.
+    pub overwrite_static_partition: Vec<(String, String)>,
+    /// Whether listing file commits emit written `(partition_path, file_path)` rows for catalog sync.
+    pub emit_written_files: bool,
 }
 
 impl SinkInfo {
@@ -621,6 +625,25 @@ impl DataSourceRegistry {
             | "org.apache.spark.sql.execution.datasources.json"
             | "org.apache.spark.sql.execution.datasources.json.defaultsource"
             | "org.apache.spark.sql.execution.datasources.json.jsonfileformat" => "json",
+            "org.apache.spark.sql.parquet"
+            | "org.apache.spark.sql.parquet.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.parquet"
+            | "org.apache.spark.sql.execution.datasources.parquet.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.parquet.parquetfileformat" => "parquet",
+            "org.apache.spark.sql.csv"
+            | "org.apache.spark.sql.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv"
+            | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv.csvfileformat" => "csv",
+            "textfile"
+            | "org.apache.spark.sql.text"
+            | "org.apache.spark.sql.text.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.text"
+            | "org.apache.spark.sql.execution.datasources.text.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.text.textfileformat" => "text",
+            "org.apache.spark.sql.avro"
+            | "org.apache.spark.sql.avro.defaultsource"
+            | "org.apache.spark.sql.avro.avrofileformat" => "avro",
             _ => &normalized,
         };
         Ok(sources.get(canonical).cloned())

@@ -7720,6 +7720,7 @@ dependencies = [
  "log",
  "object_store",
  "parquet",
+ "percent-encoding",
  "rand 0.10.4",
  "sail-cache",
  "sail-catalog",
@@ -7730,6 +7731,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "url",
  "uuid",
 ]
 

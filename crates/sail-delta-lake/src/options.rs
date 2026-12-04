@@ -262,6 +262,8 @@ mod tests {
             }],
             lakehouse_table: None,
             snapshot_pins: None,
+            overwrite_static_partition: vec![],
+            emit_written_files: false,
         };
         let checked = DeltaLakeSource.create_writer(&state, info.clone()).await?;
         *provider.value.lock().unwrap() = Some("false".to_string());

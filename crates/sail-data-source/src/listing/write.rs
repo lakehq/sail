@@ -11,6 +11,7 @@ use sail_common_datafusion::catalog::CatalogPartitionField;
 use sail_common_datafusion::utils::items::ItemTaker;
 use url::Url;
 
+use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::source::WriteFormat;
 
 #[derive(Clone, Debug, Educe)]
@@ -19,7 +20,8 @@ pub struct FileWriteOptions {
     #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub format: Arc<dyn WriteFormat>,
     pub url: Url,
-    pub overwrite: bool,
+    pub overwrite: FileWriteOverwriteMode,
+    pub emit_written_files: bool,
     pub partition_by: Vec<CatalogPartitionField>,
     pub sort_by: Vec<Sort>,
 }

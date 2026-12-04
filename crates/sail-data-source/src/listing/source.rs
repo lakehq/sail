@@ -30,6 +30,7 @@ use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use url::Url;
 use uuid::Uuid;
 
+use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
 };
@@ -152,9 +153,11 @@ pub struct ListingSinkInput {
     pub sort_order: Option<LexRequirement>,
     /// The identifier of the write, shared by all files that the write produces.
     pub write_id: Uuid,
-    /// Whether the write replaces the content of the table directory.
+    /// How the write replaces existing content in the table directory.
     /// This is for the formats that replace the content themselves.
-    pub overwrite: bool,
+    pub overwrite: FileWriteOverwriteMode,
+    /// Whether the commit emits written `(partition_path, file_path)` rows for catalog sync.
+    pub emit_written_files: bool,
 }
 
 /// A trait for format-specific logic for writing listing files.
@@ -491,6 +494,8 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             sql_insert: _,
             identity_columns_to_track: _,
             snapshot_pins: _,
+            overwrite_static_partition,
+            emit_written_files,
         } = info;
         let catalog_managed = lakehouse_table.is_some();
         if bucket_by.is_some() {
@@ -507,16 +512,34 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 {
                     return plan_err!("listing table path already exists: {path}");
                 }
-                false
+                FileWriteOverwriteMode::None
             }
             SinkMode::IgnoreIfExists => {
                 if listing_target_exists(ctx, &url).await? {
                     return LogicalPlanBuilder::empty(false).build();
                 }
-                false
+                FileWriteOverwriteMode::None
             }
-            SinkMode::Append => false,
-            SinkMode::Overwrite => true,
+            SinkMode::Append => FileWriteOverwriteMode::None,
+            SinkMode::Overwrite => {
+                if overwrite_static_partition.is_empty() {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    let prefix = overwrite_static_partition
+                        .into_iter()
+                        .fold(object_store::path::Path::default(), |acc, (col, val)| {
+                            acc.join(format!("{col}={val}"))
+                        });
+                    FileWriteOverwriteMode::Static { prefix }
+                }
+            }
+            SinkMode::OverwritePartitions => {
+                if partition_by.is_empty() {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    FileWriteOverwriteMode::Dynamic
+                }
+            }
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
         let write_format = T::write(ctx, options)?;
@@ -527,6 +550,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     format: Arc::new(write_format),
                     url,
                     overwrite,
+                    emit_written_files,
                     partition_by,
                     sort_by: sort_order,
                 },

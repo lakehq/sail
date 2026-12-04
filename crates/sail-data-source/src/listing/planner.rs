@@ -46,11 +46,13 @@ use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_physical_plan::barrier::BarrierExec;
 use uuid::Uuid;
 
+use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::delete::FileDeleteExec;
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
+use crate::listing::staged_commit::{StagedFileWriteCommitExec, staging_directory_path};
 use crate::listing::table::ListingTableSource;
 use crate::listing::utils::{
     has_hidden_path_component, in_partition_directories, is_direct_input, is_metadata_file,
@@ -248,20 +250,41 @@ async fn plan_file_write(
         format,
         url,
         overwrite,
+        emit_written_files,
         partition_by,
         sort_by,
     } = node.options();
     let table_path = ListingTableUrl::try_new(url.clone(), None)?;
     let object_store_url = table_path.object_store();
-    // We do not need to specify the exact data type for partition columns,
-    // since the type is inferred from the record batch during writing.
+    let input_schema = physical_input.schema();
+    // Resolve partition column names against the input schema (case-insensitive fallback)
+    // while keeping the declared partition_by order.
     let table_partition_cols = partition_by
         .iter()
-        .map(|field| (field.column.clone(), DataType::Null))
+        .map(|field| {
+            let resolved_name = input_schema
+                .fields()
+                .iter()
+                .find(|f| f.name() == &field.column)
+                .or_else(|| {
+                    input_schema
+                        .fields()
+                        .iter()
+                        .find(|f| f.name().eq_ignore_ascii_case(&field.column))
+                })
+                .map_or_else(|| field.column.clone(), |f| f.name().clone());
+            (resolved_name, DataType::Null)
+        })
         .collect::<Vec<_>>();
     // The file sink of DataFusion takes the values of the partition columns
     // as the strings that it writes in the names of the partition directories.
     let writes_table_directory = format.writes_table_directory();
+    let use_staged_commit = !writes_table_directory
+        && (*emit_written_files
+            || matches!(
+                overwrite,
+                FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic
+            ));
     let physical_input = if table_partition_cols.is_empty() || writes_table_directory {
         physical_input
     } else {
@@ -290,11 +313,29 @@ async fn plan_file_write(
             .collect::<datafusion_common::Result<Vec<_>>>()?;
         Arc::new(ProjectionExec::try_new(exprs, physical_input)?)
     };
+    let write_id = Uuid::new_v4();
+    let (sink_url, sink_table_path) = if use_staged_commit {
+        let mut staged_url = url.clone();
+        let staging_dir = staging_directory_path(table_path.prefix(), &write_id);
+        let staging_name = staging_dir.filename().unwrap_or_default().to_string();
+        {
+            let mut segments = staged_url.path_segments_mut().map_err(|_| {
+                datafusion_common::plan_datafusion_err!("invalid output URL: {url}")
+            })?;
+            segments.pop_if_empty();
+            segments.push(&staging_name);
+            segments.push("");
+        }
+        let staged_listing = ListingTableUrl::try_new(staged_url.clone(), None)?;
+        (staged_url, staged_listing)
+    } else {
+        (url.clone(), table_path.clone())
+    };
     let conf = FileSinkConfig {
-        original_url: url.to_string(),
+        original_url: sink_url.to_string(),
         object_store_url: object_store_url.clone(),
         file_group: Default::default(),
-        table_paths: vec![table_path.clone()],
+        table_paths: vec![sink_table_path],
         output_schema: physical_input.schema(),
         table_partition_cols,
         insert_op: InsertOp::Append,
@@ -303,7 +344,6 @@ async fn plan_file_write(
         file_output_mode: FileOutputMode::Automatic,
     };
     let sort_order = create_sort_order(session, sort_by.clone(), logical_input.schema())?;
-    let write_id = Uuid::new_v4();
     let plan = format
         .sink(
             session,
@@ -312,7 +352,8 @@ async fn plan_file_write(
                 sink: conf,
                 sort_order,
                 write_id,
-                overwrite: *overwrite,
+                overwrite: overwrite.clone(),
+                emit_written_files: *emit_written_files,
             },
         )
         .await?;
@@ -321,7 +362,16 @@ async fn plan_file_write(
     } else {
         Arc::new(HivePartitionWriteExec::new(plan))
     };
-    if *overwrite && !writes_table_directory {
+    if use_staged_commit {
+        Ok(Arc::new(StagedFileWriteCommitExec::new(
+            plan,
+            object_store_url,
+            table_path.prefix().clone(),
+            write_id,
+            overwrite.clone(),
+            *emit_written_files,
+        )))
+    } else if matches!(overwrite, FileWriteOverwriteMode::Full) && !writes_table_directory {
         let delete = Arc::new(FileDeleteExec::new(
             object_store_url,
             table_path.prefix().clone(),

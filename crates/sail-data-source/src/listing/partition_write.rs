@@ -16,7 +16,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, internal_err, plan_err};
+use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
 
 /// Returns whether `new_empty_array(data_type)` can construct an empty Arrow
 /// array without panicking on a malformed Arrow IPC schema.
@@ -116,6 +116,13 @@ pub(crate) fn is_string_partition_key(data_type: &DataType) -> bool {
         DataType::Dictionary(_, value) => is_string_partition_key(value),
         _ => data_type.is_string(),
     }
+}
+
+/// Formats a single scalar partition value using the same rules as listing partition writers.
+pub fn format_partition_scalar_value(data_type: &DataType, value: &ScalarValue) -> Result<String> {
+    let array = value.to_array_of_size(1)?;
+    let names = partition_directory_values(data_type, &array)?;
+    Ok(names.value(0).to_string())
 }
 
 /// Formats the values of a partition column as the strings that the file sink

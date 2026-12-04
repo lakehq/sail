@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Hive-style table creation logic for AWS Glue Data Catalog.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use aws_sdk_glue::Client;
 use aws_sdk_glue::types::{SerDeInfo, StorageDescriptor, TableInput};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveStorageFormat};
 use sail_catalog::provider::{
-    CatalogProvider, CreateTableColumnOptions, CreateTableOptions, Namespace, PartitionTransform,
+    CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions, Namespace,
+    PartitionTransform,
 };
 use sail_common_datafusion::catalog::TableStatus;
 
@@ -24,7 +25,7 @@ pub(crate) struct ValidatedHiveOptions {
     pub location: Option<String>,
     pub format: String,
     pub partition_by: Vec<String>,
-    pub if_not_exists: bool,
+    pub mode: CreateTableMode,
     pub properties: Vec<(String, String)>,
 }
 
@@ -44,7 +45,7 @@ pub(crate) async fn create_hive_table(
         location,
         format,
         partition_by,
-        if_not_exists,
+        mode,
         properties,
     } = validate_hive_options(options)?;
 
@@ -67,6 +68,57 @@ pub(crate) async fn create_hive_table(
         format_info.logical_format,
     )?;
 
+    if mode.is_replace() {
+        let existing = client
+            .get_table()
+            .set_catalog_id(provider.catalog_id())
+            .database_name(&database_name)
+            .name(table)
+            .send()
+            .await;
+        match existing {
+            Ok(output) => {
+                if let Some(existing_table) = output.table()
+                    && existing_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
+                {
+                    return Err(CatalogError::AlreadyExists(
+                        CatalogObject::View,
+                        table.to_string(),
+                    ));
+                }
+                client
+                    .delete_table()
+                    .set_catalog_id(provider.catalog_id())
+                    .database_name(&database_name)
+                    .name(table)
+                    .send()
+                    .await
+                    .map_err(|sdk_err| {
+                        CatalogError::External(format!(
+                            "Failed to drop existing table during replace: {}",
+                            sdk_err.into_service_error()
+                        ))
+                    })?;
+            }
+            Err(sdk_err) => {
+                let service_err = sdk_err.into_service_error();
+                if service_err.is_entity_not_found_exception() {
+                    if mode.replace_requires_existing() {
+                        return Err(CatalogError::NotFound(
+                            CatalogObject::Table,
+                            table.to_string(),
+                        ));
+                    }
+                } else {
+                    return Err(CatalogError::External(format!(
+                        "Failed to get table during replace: {service_err}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let if_not_exists = mode.ignore_if_exists();
     let result = client
         .create_table()
         .set_catalog_id(provider.catalog_id())
@@ -101,7 +153,7 @@ pub(crate) async fn create_hive_table(
 pub(crate) fn validate_hive_create_table_options(
     options: &CreateTableOptions,
 ) -> CatalogResult<()> {
-    if options.mode.is_replace() {
+    if options.mode.is_replace() && !options.is_write_precondition {
         return Err(CatalogError::NotSupported(
             "AWS Glue catalog does not support REPLACE".to_string(),
         ));
@@ -162,12 +214,13 @@ fn validate_hive_options(options: CreateTableOptions) -> CatalogResult<Validated
         location,
         format,
         partition_by: partition_columns,
-        if_not_exists: mode.ignore_if_exists(),
+        mode,
         properties,
     })
 }
 
 /// Builds Glue columns from CreateTableColumnOptions, separating regular and partition columns.
+/// Partition columns are ordered according to `partition_by` rather than input schema order.
 fn build_glue_columns(
     columns: Vec<CreateTableColumnOptions>,
     partition_by: &[String],
@@ -175,10 +228,19 @@ fn build_glue_columns(
     Vec<aws_sdk_glue::types::Column>,
     Vec<aws_sdk_glue::types::Column>,
 )> {
-    let partition_set: HashSet<_> = partition_by.iter().map(|s| s.to_lowercase()).collect();
+    let mut partition_order = HashMap::with_capacity(partition_by.len());
+    for (index, name) in partition_by.iter().enumerate() {
+        let lower = name.to_lowercase();
+        if partition_order.insert(lower, index).is_some() {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Duplicate partition column: {name}"
+            )));
+        }
+    }
 
     let mut regular_columns = Vec::new();
-    let mut partition_columns = Vec::new();
+    let mut partition_slots: Vec<Option<aws_sdk_glue::types::Column>> =
+        vec![None; partition_by.len()];
 
     for col in columns {
         let glue_type = arrow_to_glue_type(&col.data_type)?;
@@ -194,11 +256,27 @@ fn build_glue_columns(
             .build()
             .map_err(|e| CatalogError::External(format!("Failed to build column: {e}")))?;
 
-        if partition_set.contains(&col.name.to_lowercase()) {
-            partition_columns.push(glue_col);
+        if let Some(&index) = partition_order.get(&col.name.to_lowercase()) {
+            if partition_slots[index].is_some() {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Duplicate partition column: {}",
+                    col.name
+                )));
+            }
+            partition_slots[index] = Some(glue_col);
         } else {
             regular_columns.push(glue_col);
         }
+    }
+
+    let mut partition_columns = Vec::with_capacity(partition_by.len());
+    for (name, slot) in partition_by.iter().zip(partition_slots) {
+        let Some(column) = slot else {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Partition column '{name}' not found in table schema"
+            )));
+        };
+        partition_columns.push(column);
     }
 
     Ok((regular_columns, partition_columns))
@@ -263,4 +341,76 @@ fn build_table_input(
     builder
         .build()
         .map_err(|e| CatalogError::InvalidArgument(format!("Failed to build table input: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used)]
+
+    use arrow::datatypes::DataType;
+    use sail_catalog::provider::{
+        CatalogPartitionField, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+    };
+
+    use super::{build_glue_columns, validate_hive_create_table_options};
+
+    fn column(name: &str, data_type: DataType) -> CreateTableColumnOptions {
+        CreateTableColumnOptions {
+            name: name.to_string(),
+            data_type,
+            nullable: true,
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+            metadata: Default::default(),
+        }
+    }
+
+    #[test]
+    fn build_glue_columns_preserves_partition_by_order() {
+        let columns = vec![
+            column("p1", DataType::Int32),
+            column("id", DataType::Int64),
+            column("p2", DataType::Utf8),
+        ];
+        let (regular, partitions) =
+            build_glue_columns(columns, &["p2".to_string(), "p1".to_string()]).unwrap();
+        assert_eq!(regular.len(), 1);
+        assert_eq!(regular[0].name(), "id");
+        let names: Vec<&str> = partitions.iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["p2", "p1"]);
+    }
+
+    #[test]
+    fn build_glue_columns_rejects_duplicate_and_missing_partitions() {
+        let columns = vec![column("id", DataType::Int64), column("p", DataType::Utf8)];
+        assert!(build_glue_columns(columns.clone(), &["p".into(), "P".into()]).is_err());
+        assert!(build_glue_columns(columns, &["missing".into()]).is_err());
+    }
+
+    #[test]
+    fn validate_hive_create_table_allows_replace_only_for_write_precondition() {
+        let base = CreateTableOptions {
+            columns: vec![column("id", DataType::Int64)],
+            comment: None,
+            constraints: vec![],
+            location: Some("file:///tmp/t".to_string()),
+            format: "parquet".to_string(),
+            partition_by: vec![CatalogPartitionField {
+                column: "id".to_string(),
+                transform: None,
+            }],
+            sort_by: vec![],
+            bucket_by: None,
+            mode: CreateTableMode::CreateOrReplace,
+            properties: vec![],
+            is_external: true,
+            is_write_precondition: false,
+        };
+        assert!(validate_hive_create_table_options(&base).is_err());
+        let mut precondition = base;
+        precondition.is_write_precondition = true;
+        assert!(validate_hive_create_table_options(&precondition).is_ok());
+    }
 }

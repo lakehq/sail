@@ -38,10 +38,12 @@ use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_data_source::listing::delete::FileDeleteExec;
+use sail_data_source::listing::staged_commit::StagedFileWriteCommitExec;
 use sail_delta_lake::physical_plan::DeltaCommitExec;
 use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
+use sail_physical_plan::catalog_partition_commit::CatalogPartitionCommitExec;
 use sail_physical_plan::coalesce::CoalesceExec;
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
@@ -318,8 +320,10 @@ fn ensure_worker_input_for_driver_commit(
                 plan.downcast_ref::<sail_delta_lake::physical_plan::DeltaMaintenanceExec>()
             {
                 procedure.input()
+            } else if let Some(commit) = plan.downcast_ref::<FileWriteCommitExec>() {
+                Some(commit.input())
             } else {
-                plan.downcast_ref::<FileWriteCommitExec>()
+                plan.downcast_ref::<StagedFileWriteCommitExec>()
                     .map(|commit| commit.input())
             };
             let Some(input) = input else {
@@ -1342,12 +1346,14 @@ fn is_root_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
 fn is_driver_stage_node(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<SystemTableExec>()
         || plan.is::<CatalogCommandExec>()
+        || plan.is::<CatalogPartitionCommitExec>()
         || is_coordinator_lake_procedure(plan)
         || plan.is::<FileDeleteExec>()
         || plan.is::<DeltaCommitExec>()
         || plan.is::<IcebergCommitExec>()
         || plan.is::<RemoteCheckpointCommitExec>()
         || plan.is::<FileWriteCommitExec>()
+        || plan.is::<StagedFileWriteCommitExec>()
 }
 
 fn is_coordinator_lake_procedure(plan: &Arc<dyn ExecutionPlan>) -> bool {

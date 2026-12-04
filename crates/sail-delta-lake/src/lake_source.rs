@@ -162,6 +162,8 @@ impl DataSource for DeltaLakeSource {
             options,
             lakehouse_table,
             snapshot_pins,
+            overwrite_static_partition: _,
+            emit_written_files: _,
         } = info;
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Delta format");

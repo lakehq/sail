@@ -56,6 +56,7 @@ use sail_delta_lake::physical::DeltaPhysicalPlanner;
 use sail_iceberg::IcebergPhysicalPlanner;
 use sail_logical_optimizer::rewrite_nested_nullability_casts;
 use sail_logical_plan::barrier::BarrierNode;
+use sail_logical_plan::catalog_partition_commit::CatalogPartitionCommitNode;
 use sail_logical_plan::map_partitions::MapPartitionsNode;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::range::RangeNode;
@@ -77,6 +78,7 @@ use sail_logical_plan::tail::TailNode;
 use sail_physical_optimizer::{SharedCteQueryPartitions, SharedCteRestrictions};
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
+use sail_physical_plan::catalog_partition_commit::CatalogPartitionCommitExec;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
@@ -769,6 +771,20 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
         } else if let Some(node) = node.as_any().downcast_ref::<CatalogCommandNode>() {
             let schema = node.schema().inner().clone();
             Arc::new(CatalogCommandExec::new(node.command().clone(), schema))
+        } else if let Some(node) = node.as_any().downcast_ref::<CatalogPartitionCommitNode>() {
+            let [input] = physical_inputs else {
+                return internal_err!(
+                    "CatalogPartitionCommitExec requires exactly one physical input"
+                );
+            };
+            Arc::new(CatalogPartitionCommitExec::new(
+                Arc::clone(input),
+                node.catalog_table().to_vec(),
+                node.table_url().to_string(),
+                node.partition_columns().to_vec(),
+                node.static_partition().to_vec(),
+                node.mode(),
+            ))
         } else if let Some(node) = node.as_any().downcast_ref::<LakeProcedureNode>() {
             let [input] = physical_inputs else {
                 return internal_err!("LakeProcedure requires exactly one physical input");

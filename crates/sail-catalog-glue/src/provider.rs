@@ -7,7 +7,8 @@ use aws_credential_types::Credentials;
 use aws_sdk_glue::Client;
 use aws_sdk_glue::config::Region;
 use aws_sdk_glue::types::{
-    Partition, StorageDescriptor, Table, TableInput, ViewDefinitionInput, ViewRepresentationInput,
+    Partition, PartitionInput, PartitionValueList, StorageDescriptor, Table, TableInput,
+    ViewDefinitionInput, ViewRepresentationInput,
 };
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveDetectedFormat, HiveStorageFormat};
@@ -17,10 +18,10 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
-    CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
-    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
-    DropViewOptions, LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat,
-    StageTableOptions, TablePublication,
+    CreateFilePartitionOptions, CreateTableColumnOptions, CreateTableMetadataRequirement,
+    CreateTableMode, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
+    DropDatabaseOptions, DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode,
+    Namespace, PartitionFileFormat, StageTableOptions, TablePublication,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
@@ -211,25 +212,59 @@ impl GlueCatalogProvider {
         // Get storage descriptor info
         let storage = table.storage_descriptor();
 
-        // Extract location
-        let location = storage.and_then(|sd| sd.location()).map(|s| s.to_string());
+        // Extract location, falling back to Spark datasource SerDe path parameter.
+        let location = storage
+            .and_then(|sd| sd.location())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                storage
+                    .and_then(|sd| sd.serde_info())
+                    .and_then(|si| si.parameters())
+                    .and_then(|params| {
+                        params
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                            .map(|(_, v)| v.as_str())
+                    })
+                    .filter(|s| !s.is_empty())
+            })
+            .map(|s| s.to_string());
 
         let format = if iceberg::is_iceberg_parameters(table.parameters()) {
             "iceberg".to_string()
         } else if let Some(provider) = table_provider_format(table.parameters()) {
             provider
         } else {
-            hive_storage_format(storage)
+            let detected = hive_storage_format(storage);
+            if matches!(detected.as_str(), "textfile" | "unknown")
+                && let Some(classification) = table_classification_format(table.parameters())
+            {
+                classification
+            } else {
+                detected
+            }
         };
 
-        // Extract columns from storage descriptor
+        // Extract partition keys
+        let partition_keys: Vec<String> = table
+            .partition_keys()
+            .iter()
+            .map(|pk| pk.name().to_string())
+            .collect();
+
+        // Extract columns from storage descriptor, skipping duplicates of partition keys.
         let mut columns: Vec<TableColumnStatus> = storage
             .map(|sd| sd.columns())
             .unwrap_or_default()
             .iter()
+            .filter(|col| {
+                !partition_keys
+                    .iter()
+                    .any(|pk| pk.eq_ignore_ascii_case(col.name()))
+            })
             .filter_map(|col| {
                 let name = col.name().to_string();
-                let type_str = col.r#type()?;
+                let type_str = col.r#type().filter(|s| !s.is_empty()).unwrap_or("string");
                 let data_type = glue_type_to_arrow(type_str).ok()?;
                 Some(TableColumnStatus {
                     metadata: Default::default(),
@@ -250,42 +285,52 @@ impl GlueCatalogProvider {
             })
             .collect();
 
-        // Extract partition keys
-        let partition_keys: Vec<String> = table
-            .partition_keys()
-            .iter()
-            .map(|pk| pk.name().to_string())
-            .collect();
-
-        // Add partition columns
+        // Add partition columns in partition key order.
         for pk in table.partition_keys() {
-            if let Some(type_str) = pk.r#type()
-                && let Ok(data_type) = glue_type_to_arrow(type_str)
-            {
-                columns.push(TableColumnStatus {
-                    metadata: Default::default(),
-                    name: pk.name().to_string(),
-                    data_type,
-                    nullable: true,
-                    comment: pk.comment().map(|s| s.to_string()),
-                    default: pk
-                        .parameters()
-                        .and_then(|p| p.get("CURRENT_DEFAULT"))
-                        .cloned(),
-                    generated_always_as: None,
-                    identity: None,
-                    is_partition: true,
-                    is_bucket: false,
-                    is_cluster: false,
-                });
-            }
+            let type_str = pk.r#type().filter(|s| !s.is_empty()).unwrap_or("string");
+            let data_type = glue_type_to_arrow(type_str)?;
+            columns.push(TableColumnStatus {
+                metadata: Default::default(),
+                name: pk.name().to_string(),
+                data_type,
+                nullable: true,
+                comment: pk.comment().map(|s| s.to_string()),
+                default: pk
+                    .parameters()
+                    .and_then(|p| p.get("CURRENT_DEFAULT"))
+                    .cloned(),
+                generated_always_as: None,
+                identity: None,
+                is_partition: true,
+                is_bucket: false,
+                is_cluster: false,
+            });
         }
 
-        // Extract properties
-        let properties: Vec<(String, String)> = table
+        // Extract properties and Spark datasource SerDe file options.
+        let mut properties: Vec<(String, String)> = table
             .parameters()
             .map(|p| p.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
+        if let Some(serde_params) = storage
+            .and_then(|sd| sd.serde_info())
+            .and_then(|si| si.parameters())
+        {
+            for (key, value) in serde_params {
+                if matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "pathglobfilter" | "path_glob_filter" | "recursivefilelookup" | "basepath"
+                ) {
+                    let option = format!("option.{key}");
+                    if !properties
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(&option))
+                    {
+                        properties.push((option, value.clone()));
+                    }
+                }
+            }
+        }
 
         Ok(TableStatus {
             catalog: Some(self.name.clone()),
@@ -473,36 +518,93 @@ fn hive_storage_format(storage: Option<&StorageDescriptor>) -> String {
     .to_string()
 }
 
-fn csv_read_options(storage: Option<&StorageDescriptor>) -> Vec<(String, String)> {
+fn csv_read_options(
+    storage: Option<&StorageDescriptor>,
+    table_parameters: Option<&HashMap<String, String>>,
+    is_csv_table: bool,
+) -> Vec<(String, String)> {
     let serde = storage.and_then(|sd| sd.serde_info());
-    let csv_parameters = serde
-        .filter(|serde| {
-            serde
-                .serialization_library()
-                .is_none_or(|s| s == "org.apache.hadoop.hive.serde2.OpenCSVSerde")
-        })
-        .and_then(|serde| serde.parameters());
-    [
-        ("separatorChar", "delimiter"),
-        ("quoteChar", "quote"),
-        ("escapeChar", "escape"),
-    ]
-    .into_iter()
-    .filter_map(|(property, option)| {
-        csv_parameters?
-            .get(property)
-            .map(|value| (option.to_string(), value.clone()))
-    })
-    .collect()
+    let serde_lib = serde
+        .and_then(|si| si.serialization_library())
+        .filter(|s| !s.is_empty());
+    let serde_params = serde.and_then(|si| si.parameters());
+
+    let mut options = Vec::new();
+    let is_open_csv = serde_lib.is_none_or(|s| s == "org.apache.hadoop.hive.serde2.OpenCSVSerde");
+    let is_lazy_simple = serde_lib.is_some_and(|s| {
+        s == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"
+            || s == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerde"
+    });
+
+    if let Some(params) = serde_params {
+        if is_open_csv {
+            for (property, option) in [
+                ("separatorChar", "delimiter"),
+                ("quoteChar", "quote"),
+                ("escapeChar", "escape"),
+            ] {
+                if let Some(value) = params.get(property) {
+                    options.push((option.to_string(), value.clone()));
+                }
+            }
+        } else if is_csv_table && is_lazy_simple {
+            for (property, option) in [
+                ("field.delim", "delimiter"),
+                ("quoteChar", "quote"),
+                ("escape.delim", "escape"),
+            ] {
+                if let Some(value) = params.get(property) {
+                    options.push((option.to_string(), value.clone()));
+                }
+            }
+        }
+        if is_csv_table {
+            for (property, option) in [
+                ("delimiter", "delimiter"),
+                ("sep", "delimiter"),
+                ("quote", "quote"),
+                ("escape", "escape"),
+                ("header", "header"),
+                ("nullValue", "nullValue"),
+            ] {
+                if let Some((_, value)) = params
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(property))
+                    && !options.iter().any(|(k, _)| k.eq_ignore_ascii_case(option))
+                {
+                    options.push((option.to_string(), value.clone()));
+                }
+            }
+        }
+    }
+
+    if is_csv_table
+        && let Some(params) = table_parameters
+        && params
+            .get("skip.header.line.count")
+            .is_some_and(|v| v.trim() == "1")
+        && !options
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("header"))
+    {
+        options.push(("header".to_string(), "true".to_string()));
+    }
+
+    options
 }
 
 fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
     let storage = partition.storage_descriptor();
     let serde = storage
         .and_then(|sd| sd.serde_info())
-        .and_then(|s| s.serialization_library());
-    let input = storage.and_then(|sd| sd.input_format());
-    let output = storage.and_then(|sd| sd.output_format());
+        .and_then(|s| s.serialization_library())
+        .filter(|s| !s.is_empty());
+    let input = storage
+        .and_then(|sd| sd.input_format())
+        .filter(|s| !s.is_empty());
+    let output = storage
+        .and_then(|sd| sd.output_format())
+        .filter(|s| !s.is_empty());
     let text = HiveStorageFormat::textfile();
     let format = if serde.is_none() && input.is_none() && output.is_none() {
         PartitionFileFormat::Inherit
@@ -510,16 +612,29 @@ fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
         && input.is_none_or(|i| i == text.input_format)
         && output.is_none_or(|o| o == text.output_format)
     {
-        PartitionFileFormat::HiveText
+        if let Some(classification) = table_classification_format(partition.parameters()) {
+            PartitionFileFormat::Explicit(classification)
+        } else {
+            PartitionFileFormat::HiveText
+        }
     } else {
-        PartitionFileFormat::Explicit(hive_storage_format(storage))
+        let detected = hive_storage_format(storage);
+        if matches!(detected.as_str(), "textfile" | "unknown")
+            && let Some(classification) = table_classification_format(partition.parameters())
+        {
+            PartitionFileFormat::Explicit(classification)
+        } else {
+            PartitionFileFormat::Explicit(detected)
+        }
     };
+    let is_csv_partition = matches!(&format, PartitionFileFormat::Explicit(fmt) if fmt == "csv");
     CatalogFilePartition {
-        read_options: csv_read_options(storage),
+        read_options: csv_read_options(storage, partition.parameters(), is_csv_partition),
         format,
         location: partition
             .storage_descriptor
             .and_then(|sd| sd.location)
+            .filter(|s| !s.is_empty())
             .map(sail_catalog::hive_format::file_source_location),
         values: partition.values.unwrap_or_default(),
     }
@@ -530,7 +645,52 @@ fn table_provider_format(parameters: Option<&HashMap<String, String>>) -> Option
         .get(hive::SPARK_DATASOURCE_PROVIDER_KEY)?
         .trim()
         .to_ascii_lowercase();
-    Some(provider)
+    if provider.is_empty() || provider == "hive" {
+        None
+    } else {
+        Some(provider)
+    }
+}
+
+fn table_classification_format(parameters: Option<&HashMap<String, String>>) -> Option<String> {
+    let classification = parameters?
+        .get("classification")?
+        .trim()
+        .to_ascii_lowercase();
+    match classification.as_str() {
+        "csv" | "json" | "parquet" | "avro" | "orc" => Some(classification),
+        _ => None,
+    }
+}
+
+fn is_file_provider_for_partition_inference(provider: &str) -> bool {
+    HiveStorageFormat::from_format(provider).is_ok()
+        || matches!(
+            provider,
+            "org.apache.spark.sql.json"
+                | "org.apache.spark.sql.json.defaultsource"
+                | "org.apache.spark.sql.execution.datasources.json"
+                | "org.apache.spark.sql.execution.datasources.json.defaultsource"
+                | "org.apache.spark.sql.execution.datasources.json.jsonfileformat"
+                | "org.apache.spark.sql.parquet"
+                | "org.apache.spark.sql.parquet.defaultsource"
+                | "org.apache.spark.sql.execution.datasources.parquet"
+                | "org.apache.spark.sql.execution.datasources.parquet.defaultsource"
+                | "org.apache.spark.sql.execution.datasources.parquet.parquetfileformat"
+                | "org.apache.spark.sql.csv"
+                | "org.apache.spark.sql.csv.defaultsource"
+                | "org.apache.spark.sql.execution.datasources.csv"
+                | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
+                | "org.apache.spark.sql.execution.datasources.csv.csvfileformat"
+                | "org.apache.spark.sql.text"
+                | "org.apache.spark.sql.text.defaultsource"
+                | "org.apache.spark.sql.execution.datasources.text"
+                | "org.apache.spark.sql.execution.datasources.text.defaultsource"
+                | "org.apache.spark.sql.execution.datasources.text.textfileformat"
+                | "org.apache.spark.sql.avro"
+                | "org.apache.spark.sql.avro.defaultsource"
+                | "org.apache.spark.sql.avro.avrofileformat"
+        )
 }
 
 #[async_trait::async_trait]
@@ -1215,6 +1375,10 @@ impl CatalogProvider for GlueCatalogProvider {
         }
     }
 
+    fn tracks_file_partitions(&self) -> bool {
+        true
+    }
+
     async fn list_file_partitions(
         &self,
         database: &Namespace,
@@ -1286,6 +1450,154 @@ impl CatalogProvider for GlueCatalogProvider {
         Ok(Some(partitions))
     }
 
+    async fn create_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partitions: Vec<CreateFilePartitionOptions>,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        if partitions.is_empty() {
+            return Ok(());
+        }
+        // AWS Glue BatchCreatePartition accepts at most 100 partitions per request.
+        const BATCH_SIZE: usize = 100;
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+        let glue_table = self.fetch_table(database, table).await?;
+        let base_sd = glue_table
+            .storage_descriptor
+            .unwrap_or_else(|| StorageDescriptor::builder().build());
+        let partition_parameters = glue_table
+            .parameters
+            .as_ref()
+            .and_then(|params| params.get("classification"))
+            .map(|value| HashMap::from([("classification".to_string(), value.clone())]));
+
+        let inputs: Vec<PartitionInput> = partitions
+            .into_iter()
+            .map(|partition| {
+                let mut sd = base_sd.clone();
+                if let Some(location) = partition.location {
+                    if let Some(serde) = sd.serde_info.as_mut()
+                        && let Some(params) = serde.parameters.as_mut()
+                        && params.contains_key("path")
+                    {
+                        params.insert("path".to_string(), location.clone());
+                    }
+                    sd.location = Some(location);
+                }
+                PartitionInput::builder()
+                    .set_values(Some(partition.values))
+                    .storage_descriptor(sd)
+                    .set_parameters(partition_parameters.clone())
+                    .build()
+            })
+            .collect();
+
+        for chunk in inputs.chunks(BATCH_SIZE) {
+            let output = client
+                .batch_create_partition()
+                .set_catalog_id(self.catalog_id())
+                .database_name(&database_name)
+                .table_name(table)
+                .set_partition_input_list(Some(chunk.to_vec()))
+                .send()
+                .await
+                .map_err(|sdk_err| {
+                    CatalogError::External(format!(
+                        "Failed to create Glue partitions: {}",
+                        sdk_err.into_service_error()
+                    ))
+                })?;
+
+            for error in output.errors() {
+                let code = error
+                    .error_detail()
+                    .and_then(|detail| detail.error_code())
+                    .unwrap_or_default();
+                if if_not_exists && code == "AlreadyExistsException" {
+                    continue;
+                }
+                let message = error
+                    .error_detail()
+                    .and_then(|detail| detail.error_message())
+                    .unwrap_or("unknown error");
+                return Err(CatalogError::External(format!(
+                    "Failed to create Glue partition {:?} ({code}): {message}",
+                    error.partition_values()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn drop_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: Vec<Vec<String>>,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        if partition_values.is_empty() {
+            return Ok(());
+        }
+        // AWS Glue BatchDeletePartition accepts at most 25 partitions per request.
+        const BATCH_SIZE: usize = 25;
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+
+        let items: Vec<PartitionValueList> = partition_values
+            .into_iter()
+            .map(|values| {
+                PartitionValueList::builder()
+                    .set_values(Some(values))
+                    .build()
+                    .map_err(|e| {
+                        CatalogError::InvalidArgument(format!(
+                            "Failed to build Glue partition value list: {e}"
+                        ))
+                    })
+            })
+            .collect::<CatalogResult<Vec<_>>>()?;
+
+        for chunk in items.chunks(BATCH_SIZE) {
+            let output = client
+                .batch_delete_partition()
+                .set_catalog_id(self.catalog_id())
+                .database_name(&database_name)
+                .table_name(table)
+                .set_partitions_to_delete(Some(chunk.to_vec()))
+                .send()
+                .await
+                .map_err(|sdk_err| {
+                    CatalogError::External(format!(
+                        "Failed to drop Glue partitions: {}",
+                        sdk_err.into_service_error()
+                    ))
+                })?;
+
+            for error in output.errors() {
+                let code = error
+                    .error_detail()
+                    .and_then(|detail| detail.error_code())
+                    .unwrap_or_default();
+                if if_exists && code == "EntityNotFoundException" {
+                    continue;
+                }
+                let message = error
+                    .error_detail()
+                    .and_then(|detail| detail.error_message())
+                    .unwrap_or("unknown error");
+                return Err(CatalogError::External(format!(
+                    "Failed to drop Glue partition {:?} ({code}): {message}",
+                    error.partition_values()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
         self.table_to_status(database, &self.fetch_table(database, table).await?)
     }
@@ -1307,10 +1619,18 @@ impl CatalogProvider for GlueCatalogProvider {
         );
         if !table.partition_keys().is_empty() && !iceberg::is_iceberg_parameters(table.parameters())
         {
+            let is_csv_table = matches!(
+                &status.kind,
+                TableKind::Table { format, .. } if format.eq_ignore_ascii_case("csv")
+            );
             resolved.registered_file_table = Some(RegisteredFileTable {
-                read_options: csv_read_options(table.storage_descriptor()),
+                read_options: csv_read_options(
+                    table.storage_descriptor(),
+                    table.parameters(),
+                    is_csv_table,
+                ),
                 infer_reader_from_partitions: table_provider_format(table.parameters())
-                    .is_none_or(|provider| HiveStorageFormat::from_format(&provider).is_ok()),
+                    .is_none_or(|provider| is_file_provider_for_partition_inference(&provider)),
             });
         }
         Ok((status, resolved))
@@ -1800,5 +2120,117 @@ mod tests {
         {
             panic!("Athena view should be readable: {e}");
         }
+    }
+
+    #[test]
+    fn table_to_status_handles_hive_provider_and_crawler_csv_and_serde_path() {
+        let provider = GlueCatalogProvider::new("glue".to_string(), GlueCatalogConfig::default());
+        let storage = StorageDescriptor::builder()
+            .columns(view_column())
+            .columns(
+                aws_sdk_glue::types::Column::builder()
+                    .name("p")
+                    .r#type("string")
+                    .build()
+                    .unwrap(),
+            )
+            .input_format("org.apache.hadoop.mapred.TextInputFormat")
+            .output_format("org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat")
+            .serde_info(
+                SerDeInfo::builder()
+                    .serialization_library("org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe")
+                    .set_parameters(Some(HashMap::from([
+                        ("field.delim".to_string(), "|".to_string()),
+                        ("path".to_string(), "s3://bucket/crawler_csv".to_string()),
+                    ])))
+                    .build(),
+            )
+            .build();
+        let table = Table::builder()
+            .name("crawler_csv")
+            .storage_descriptor(storage)
+            .partition_keys(
+                aws_sdk_glue::types::Column::builder()
+                    .name("p")
+                    .build()
+                    .unwrap(),
+            )
+            .set_parameters(Some(HashMap::from([
+                (
+                    hive::SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
+                    "hive".to_string(),
+                ),
+                ("classification".to_string(), "csv".to_string()),
+                ("skip.header.line.count".to_string(), "1".to_string()),
+            ])))
+            .build()
+            .unwrap();
+
+        let status = provider
+            .table_to_status(&vec!["db".to_string()].try_into().unwrap(), &table)
+            .unwrap();
+        let TableKind::Table {
+            format,
+            location,
+            columns,
+            partition_by,
+            ..
+        } = status.kind
+        else {
+            panic!("expected table");
+        };
+        assert_eq!(format, "csv");
+        assert_eq!(location.as_deref(), Some("s3://bucket/crawler_csv"));
+        assert_eq!(
+            columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["id", "p"]
+        );
+        assert_eq!(
+            partition_by
+                .iter()
+                .map(|p| p.column.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p"]
+        );
+        let options = super::csv_read_options(table.storage_descriptor(), table.parameters(), true);
+        assert!(options.contains(&("delimiter".to_string(), "|".to_string())));
+        assert!(options.contains(&("header".to_string(), "true".to_string())));
+    }
+
+    #[test]
+    fn registered_file_partition_respects_classification_and_ignores_empty_strings() {
+        let partition = aws_sdk_glue::types::Partition::builder()
+            .values("2025")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .location("")
+                    .input_format("org.apache.hadoop.mapred.TextInputFormat")
+                    .serde_info(
+                        SerDeInfo::builder()
+                            .serialization_library(
+                                "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                            )
+                            .set_parameters(Some(HashMap::from([(
+                                "field.delim".to_string(),
+                                ";".to_string(),
+                            )])))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .set_parameters(Some(HashMap::from([(
+                "classification".to_string(),
+                "csv".to_string(),
+            )])))
+            .build();
+        let registered = super::registered_file_partition(partition);
+        assert_eq!(registered.values, vec!["2025".to_string()]);
+        assert_eq!(registered.location, None);
+        assert_eq!(registered.format.resolve("parquet"), "csv");
+        assert!(
+            registered
+                .read_options
+                .contains(&("delimiter".to_string(), ";".to_string()))
+        );
     }
 }
