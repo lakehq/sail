@@ -115,7 +115,9 @@ pub(super) fn decode_task_stream(
 ) -> TaskStreamSource {
     // Poll the gRPC body on the primary runtime. Decoding, decompression,
     // and schema casting run on the consumer runtime.
-    let stream = runtime.primary().spawn_stream(stream);
+    let stream = runtime.primary().spawn_stream(stream, |e| {
+        tonic::Status::internal(format!("task stream fetch failed: {e}"))
+    });
     let stream = stream.map_err(|e| e.into());
     let stream = FlightRecordBatchStream::new_from_flight_data(stream).map_err(|e| e.into());
     // The Flight data encoder may have issue with the `LargeList` data type, causing

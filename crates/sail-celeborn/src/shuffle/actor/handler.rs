@@ -445,6 +445,7 @@ impl ShuffleClientActor {
                     }
                 })
                 .flatten(),
+            |e| CelebornError::Application(format!("shuffle read stream task failed: {e}")),
         );
         let _ = reply.send(stream);
         ActorAction::Continue

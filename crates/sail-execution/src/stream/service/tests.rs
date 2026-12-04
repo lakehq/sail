@@ -367,6 +367,36 @@ fn flight_encoding_runs_on_compute_runtime() -> Result<(), TestError> {
     Ok(())
 }
 
+#[test]
+#[expect(clippy::panic)]
+fn flight_encoding_panic_is_reported_as_status_error() -> Result<(), TestError> {
+    use tokio::runtime::Runtime;
+
+    let primary = Runtime::new()?;
+    let compute = Runtime::new()?;
+    let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
+    async fn panic_item() -> Result<RecordBatch, TaskStreamError> {
+        panic!("encoder stream panic");
+    }
+
+    let source = Box::pin(futures::stream::once(panic_item())) as TaskStreamSource;
+    let result = primary.block_on(async {
+        let data = encode_task_stream(source, ShuffleCompression::None, &runtime)?;
+        data.try_collect::<Vec<_>>().await
+    });
+    match result {
+        Err(status) => {
+            assert_eq!(status.code(), tonic::Code::Internal);
+            assert!(
+                status.message().contains("encoder stream panic"),
+                "unexpected status: {status}"
+            );
+            Ok(())
+        }
+        Ok(_) => Err("expected internal status after compute panic".into()),
+    }
+}
+
 /// A fetcher of streams that have no data. It counts the requests.
 struct EmptyStreamFetcher(Arc<AtomicUsize>);
 

@@ -48,7 +48,9 @@ impl RuntimeAwareObjectStore {
 
     fn wrap_get_result(&self, mut result: GetResult) -> GetResult {
         if let GetResultPayload::Stream(stream) = result.payload {
-            result.payload = GetResultPayload::Stream(self.handle.spawn_stream(stream));
+            result.payload = GetResultPayload::Stream(
+                self.handle.spawn_stream(stream, object_store::Error::from),
+            );
         }
         result
     }
@@ -119,16 +121,20 @@ impl ObjectStore for RuntimeAwareObjectStore {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        self.handle
-            .spawn_stream_with(self.inner.clone(), move |store| {
-                store.delete_stream(locations)
-            })
+        self.handle.spawn_stream_with(
+            self.inner.clone(),
+            move |store| store.delete_stream(locations),
+            object_store::Error::from,
+        )
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         let prefix = prefix.cloned();
-        self.handle
-            .spawn_stream_with(self.inner.clone(), move |store| store.list(prefix.as_ref()))
+        self.handle.spawn_stream_with(
+            self.inner.clone(),
+            move |store| store.list(prefix.as_ref()),
+            object_store::Error::from,
+        )
     }
 
     fn list_with_offset(
@@ -138,10 +144,11 @@ impl ObjectStore for RuntimeAwareObjectStore {
     ) -> BoxStream<'static, Result<ObjectMeta>> {
         let prefix = prefix.cloned();
         let offset = offset.clone();
-        self.handle
-            .spawn_stream_with(self.inner.clone(), move |store| {
-                store.list_with_offset(prefix.as_ref(), &offset)
-            })
+        self.handle.spawn_stream_with(
+            self.inner.clone(),
+            move |store| store.list_with_offset(prefix.as_ref(), &offset),
+            object_store::Error::from,
+        )
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {

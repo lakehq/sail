@@ -136,7 +136,9 @@ pub(super) fn encode_task_stream(
         .with_options(options)
         .build(stream)
         .map_err(Status::from);
-    Ok(runtime.compute().spawn_stream(stream))
+    Ok(runtime.compute().spawn_stream(stream, |e| {
+        Status::internal(format!("task stream encoding failed: {e}"))
+    }))
 }
 
 #[async_trait]

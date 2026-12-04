@@ -210,7 +210,9 @@ impl ExecutionPlan for SocketSourceExec {
         let chunks = context
             .runtime_handle()
             .primary()
-            .spawn_stream(read_socket_lines(options));
+            .spawn_stream(read_socket_lines(options), |e| {
+                exec_datafusion_err!("socket reader task failed: {e}")
+            });
         let projected_schema = self.projected_schema.clone();
         let output = chunks.map(move |lines| {
             let lines = lines?;

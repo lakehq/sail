@@ -19,8 +19,9 @@
 //!   or eager work).
 //! - [`HandleExt::spawn_detached`]: spawns a task that runs to completion even if the caller drops
 //!   the handle (for writes, commits, and `Drop` cleanup).
-//! - [`HandleExt::spawn_stream`] and [`HandleExt::spawn_stream_with`]: lazily poll a stream on
-//!   the target runtime from the first read and cancel the producer on drop.
+//! - [`HandleExt::spawn_stream`] and [`HandleExt::spawn_stream_with`]: lazily poll a fallible
+//!   stream on the target runtime from the first read, cancel the producer on drop, and convert
+//!   producer task failures into terminal error items.
 
 use std::future::Future;
 
@@ -140,20 +141,37 @@ pub trait HandleExt {
         F: Future + Send + 'static,
         F::Output: Send + 'static;
 
-    /// Start polling a stream on this runtime at the first read.
+    /// Start polling a fallible stream on this runtime at the first read.
     /// Dropping the receiver cancels the producer, including when it is waiting for I/O.
-    fn spawn_stream<T, S>(&self, stream: S) -> BoxStream<'static, T>
+    /// Producer task failures (such as panics or runtime shutdown) are yielded as an error
+    /// item produced by `on_join_error`.
+    fn spawn_stream<T, E, S, M>(
+        &self,
+        stream: S,
+        on_join_error: M,
+    ) -> BoxStream<'static, Result<T, E>>
     where
         T: Send + 'static,
-        S: Stream<Item = T> + Send + 'static;
+        E: Send + 'static,
+        S: Stream<Item = Result<T, E>> + Send + 'static,
+        M: FnOnce(JoinError) -> E + Send + 'static;
 
-    /// Start polling a stream opened from owned `args` on this runtime at the first read.
+    /// Start polling a fallible stream opened from owned `args` on this runtime at the first read.
     /// Dropping the receiver cancels the producer, including when it is waiting for I/O.
-    fn spawn_stream_with<T, A, F>(&self, args: A, open: F) -> BoxStream<'static, T>
+    /// Producer task failures (such as panics or runtime shutdown) are yielded as an error
+    /// item produced by `on_join_error`.
+    fn spawn_stream_with<T, E, A, F, M>(
+        &self,
+        args: A,
+        open: F,
+        on_join_error: M,
+    ) -> BoxStream<'static, Result<T, E>>
     where
         T: Send + 'static,
+        E: Send + 'static,
         A: Send + 'static,
-        F: FnOnce(&A) -> BoxStream<'_, T> + Send + 'static;
+        F: FnOnce(&A) -> BoxStream<'_, Result<T, E>> + Send + 'static,
+        M: FnOnce(JoinError) -> E + Send + 'static;
 }
 
 impl HandleExt for Handle {
@@ -187,19 +205,32 @@ impl HandleExt for Handle {
         }
     }
 
-    fn spawn_stream<T, S>(&self, stream: S) -> BoxStream<'static, T>
+    fn spawn_stream<T, E, S, M>(
+        &self,
+        stream: S,
+        on_join_error: M,
+    ) -> BoxStream<'static, Result<T, E>>
     where
         T: Send + 'static,
-        S: Stream<Item = T> + Send + 'static,
+        E: Send + 'static,
+        S: Stream<Item = Result<T, E>> + Send + 'static,
+        M: FnOnce(JoinError) -> E + Send + 'static,
     {
-        self.spawn_stream_with((), move |_| Box::pin(stream))
+        self.spawn_stream_with((), move |_| Box::pin(stream), on_join_error)
     }
 
-    fn spawn_stream_with<T, A, F>(&self, args: A, open: F) -> BoxStream<'static, T>
+    fn spawn_stream_with<T, E, A, F, M>(
+        &self,
+        args: A,
+        open: F,
+        on_join_error: M,
+    ) -> BoxStream<'static, Result<T, E>>
     where
         T: Send + 'static,
+        E: Send + 'static,
         A: Send + 'static,
-        F: FnOnce(&A) -> BoxStream<'_, T> + Send + 'static,
+        F: FnOnce(&A) -> BoxStream<'_, Result<T, E>> + Send + 'static,
+        M: FnOnce(JoinError) -> E + Send + 'static,
     {
         let handle = self.clone();
         let creation_parent = SpanContext::current_local_parent();
@@ -226,10 +257,8 @@ impl HandleExt for Handle {
             while let Some(item) = rx.recv().await {
                 yield item;
             }
-            if let Err(error) = task.await
-                && error.is_panic()
-            {
-                std::panic::resume_unwind(error.into_panic());
+            if let Err(error) = task.await {
+                yield Err(on_join_error(error));
             }
         }
         .boxed()

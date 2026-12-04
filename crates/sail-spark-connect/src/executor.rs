@@ -208,10 +208,10 @@ impl Executor {
         let initial_schema = matches!(mode, ExecutorMode::Query)
             .then(|| to_spark_schema(stream.schema()).map(Box::new));
         // Keep the batch stream and command completion on the compute runtime across reattachments.
-        let output_stream =
-            runtime
-                .compute()
-                .spawn_stream(Self::output_stream(stream, mode, reattachable));
+        let output_stream = runtime.compute().spawn_stream(
+            Self::output_stream(stream, mode, reattachable),
+            SparkError::from,
+        );
         let buffer = if metadata.reattachable {
             ExecutorBuffer::new(EXECUTOR_BUFFER_CAPACITY)
         } else {
@@ -330,8 +330,6 @@ impl Executor {
         }
     }
 
-    // TODO: Report a task panic as an error on `tx` so non-reattachable
-    // ExecutePlan streams do not end cleanly after the schema response.
     async fn run(
         mut context: ExecutorTaskContext,
         listener: oneshot::Receiver<()>,
@@ -521,36 +519,56 @@ mod tests {
 
     #[test]
     #[expect(clippy::panic)]
-    fn pause_after_compute_panic_transitions_to_failed() -> Result<(), Box<dyn std::error::Error>> {
+    fn compute_panic_is_reported_as_stream_error_and_transitions_to_failed()
+    -> Result<(), Box<dyn std::error::Error>> {
         let primary = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()?;
         let compute = Builder::new_multi_thread().worker_threads(1).build()?;
-        let input = RecordBatchStreamAdapter::new(
-            Arc::new(Schema::empty()),
-            stream::once(async move {
-                panic!("compute stream panic");
-            }),
-        );
-        let executor = Executor::new(
-            ExecutorMetadata {
-                operation_id: "test-panic".into(),
-                tags: vec![],
-                reattachable: true,
-            },
-            Box::pin(input),
-            Duration::from_secs(5),
-            ExecutorMode::Query,
-            RuntimeHandle::new(primary.handle().clone(), compute.handle().clone()),
-        );
-        let mut responses = executor.start()?;
-        primary.block_on(async {
-            // Drain initial schema and wait until the panicked run drops the sender.
-            while responses.next().await.is_some() {}
-            executor.pause_if_running().await?;
-            assert!(executor.start().is_err());
-            Ok(())
-        })
+        let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
+        for reattachable in [false, true] {
+            let input = RecordBatchStreamAdapter::new(
+                Arc::new(Schema::empty()),
+                stream::once(async move {
+                    panic!("compute stream panic");
+                }),
+            );
+            let executor = Executor::new(
+                ExecutorMetadata {
+                    operation_id: format!("test-panic-{reattachable}"),
+                    tags: vec![],
+                    reattachable,
+                },
+                Box::pin(input),
+                Duration::from_secs(5),
+                ExecutorMode::Query,
+                runtime.clone(),
+            );
+            let mut responses = executor.start()?;
+            primary.block_on(async {
+                let first = responses
+                    .next()
+                    .await
+                    .ok_or("missing initial schema response")??;
+                assert!(matches!(first.batch, ExecutorBatch::Schema(_)));
+                let second = responses
+                    .next()
+                    .await
+                    .ok_or("missing panic error response")?;
+                let error = second
+                    .err()
+                    .ok_or("expected error response after compute panic")?;
+                assert!(
+                    error.to_string().contains("compute stream panic"),
+                    "unexpected error: {error}"
+                );
+                assert!(responses.next().await.is_none());
+                executor.pause_if_running().await?;
+                assert!(executor.start().is_err());
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })?;
+        }
+        Ok(())
     }
 }

@@ -243,7 +243,9 @@ impl FlightSqlService for SailFlightSqlService {
             .session_manager
             .runtime()
             .compute()
-            .spawn_stream(output);
+            .spawn_stream(output, |e| {
+                Status::internal(format!("query stream task failed: {e}"))
+            });
 
         Ok(Response::new(Box::pin(shutdown::cancel_stream(
             self.session_manager.query_cancellation(),

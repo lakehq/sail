@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::{PlanType, StringifiedPlan};
 use futures::StreamExt;
-use sail_common::runtime::RuntimeHandle;
+use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_python_udf::error::PyErrExtractor;
+use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 
 use crate::error::{SparkError, SparkResult, SparkThrowable};
@@ -33,8 +35,11 @@ impl StreamingQuery {
         let (signal_tx, signal_rx) = oneshot::channel();
         let (error_tx, error_rx) = watch::channel(None);
         let (stopped_tx, stopped_rx) = watch::channel(false);
-        runtime.compute().spawn(async move {
-            Self::run(signal_rx, error_tx, stopped_tx, stream).await;
+        let compute = runtime.compute().clone();
+        // Keep stop supervision on primary so control commands remain responsive
+        // when compute is saturated, while polling query batches on compute.
+        runtime.primary().spawn(async move {
+            Self::run(signal_rx, error_tx, stopped_tx, stream, compute).await;
         });
         Self {
             name,
@@ -70,21 +75,30 @@ impl StreamingQuery {
         error: watch::Sender<Option<SparkThrowable>>,
         stopped: watch::Sender<bool>,
         mut stream: SendableRecordBatchStream,
+        compute: Handle,
     ) {
-        let task = async move {
+        let error = Arc::new(error);
+        let task_error = Arc::clone(&error);
+        let task = compute.spawn_abortable(async move {
             while let Some(x) = stream.next().await {
                 match x {
                     Ok(_) => {}
                     Err(e) => {
                         let cause = CommonErrorCause::new::<PyErrExtractor>(&e);
-                        let _ = error.send(Some(cause.into()));
+                        let _ = task_error.send(Some(cause.into()));
                     }
                 }
             }
-        };
+        });
         tokio::select! {
             _ = signal => {}
-            _ = task => {}
+            result = task => {
+                if let Err(e) = result {
+                    let cause =
+                        CommonErrorCause::Internal(format!("streaming query task failed: {e}"));
+                    let _ = error.send(Some(cause.into()));
+                }
+            }
         }
         let _ = stopped.send(true);
     }
@@ -319,5 +333,58 @@ impl StreamingQueryAwaitHandleSet {
         } else {
             next.await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use futures::stream;
+    use tokio::runtime::Builder;
+
+    use super::*;
+
+    #[test]
+    fn stop_completes_while_compute_is_saturated() -> Result<(), Box<dyn std::error::Error>> {
+        let primary = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let compute = Builder::new_multi_thread().worker_threads(1).build()?;
+        let (started, ready) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let busy = compute.spawn(async move {
+            let _ = started.send(());
+            blocked.recv_timeout(Duration::from_secs(10))
+        });
+        primary.block_on(ready)?;
+
+        let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
+        let stream = RecordBatchStreamAdapter::new(Arc::new(Schema::empty()), stream::pending());
+        let id = StreamingQueryId {
+            query_id: "q1".to_string(),
+            run_id: "r1".to_string(),
+        };
+        let mut manager = StreamingQueryManager::new();
+        manager.add_query(
+            id.clone(),
+            StreamingQuery::new("test".to_string(), vec![], Box::pin(stream), &runtime),
+        );
+        let await_handle = manager
+            .await_query(&id)?
+            .ok_or("expected await handle for active streaming query")?;
+        manager.stop_query(&id)?;
+
+        primary.block_on(async {
+            let terminated =
+                tokio::time::timeout(Duration::from_secs(5), await_handle.terminated(None))
+                    .await??;
+            assert!(terminated);
+            assert!(!manager.get_query_status(&id)?.is_active);
+            release.send(())?;
+            busy.await??;
+            Ok(())
+        })
     }
 }
