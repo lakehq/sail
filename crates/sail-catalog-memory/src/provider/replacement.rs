@@ -172,11 +172,13 @@ impl MemoryCatalogProvider {
         let database = Namespace::try_from(namespace)?;
         let table = table.clone();
         let databases = self.databases.clone();
+        let cleanup_gate = self.cleanup_gate.clone();
         let namespace_gate = self.namespace_gate(&database);
         let table_gate = self.table_gate(&database, &table);
         // Only this short final publication is reserved, not worker execution. Dropping the
         // caller's JoinHandle detaches this task; publication and status installation continue.
         tokio::spawn(async move {
+            let _cleanup = cleanup_gate.read_owned().await;
             // Reserve the whole namespace only when the publication also installs a backup name.
             let (_shared, _exclusive) = if replacement.migration_backup.is_some() {
                 (None, Some(namespace_gate.write_owned().await))

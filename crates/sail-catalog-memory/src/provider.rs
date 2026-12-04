@@ -67,6 +67,7 @@ pub struct MemoryCatalogProvider {
     databases: Arc<DashMap<Namespace, MemoryDatabase>>,
     generation: u64,
     gate_acquisitions: AtomicU64,
+    cleanup_gate: Arc<RwLock<()>>,
     namespace_gates: DashMap<Namespace, Arc<RwLock<()>>>,
     table_gates: DashMap<(Namespace, String), Arc<RwLock<()>>>,
 }
@@ -100,6 +101,7 @@ impl MemoryCatalogProvider {
             databases: Arc::new(databases),
             generation: next_generation(),
             gate_acquisitions: AtomicU64::new(0),
+            cleanup_gate: Arc::new(RwLock::new(())),
             namespace_gates: DashMap::new(),
             table_gates: DashMap::new(),
             default_namespace: initial_database,
@@ -518,6 +520,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
+        let _cleanup = self.cleanup_gate.read().await;
         let _access = self.table_access(database, table).await;
         let CreateTableOptions {
             columns,
@@ -722,6 +725,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         cleanup: sail_catalog::provider::ManagedTableCleanup,
     ) -> CatalogResult<()> {
         let databases = self.databases.clone();
+        let cleanup_gate = self.cleanup_gate.clone();
         let namespace_gate = self.namespace_gate(database);
         let table_gate = self.table_gate(database, table);
         let database = database.clone();
@@ -729,6 +733,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         // Run cleanup and metadata removal in a spawned task owning the lifecycle guards so
         // cancelling the caller cannot release locks while storage deletion is still in flight.
         tokio::spawn(async move {
+            let _cleanup = cleanup_gate.write_owned().await;
             let _namespace = namespace_gate.write_owned().await;
             let _table = table_gate.write_owned().await;
             let DropTableOptions {
@@ -775,7 +780,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
             };
             let cleanup_location = cleanup_location.filter(|location| {
-                let target = location.trim_end_matches('/');
+                let target = canonical_location_key(location);
                 !databases.iter().any(|entry| {
                     let other_db = entry.key();
                     entry
@@ -791,7 +796,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                                 TableKind::Table {
                                     location: Some(other_loc),
                                     ..
-                                } if other_loc.trim_end_matches('/') == target
+                                } if canonical_location_key(other_loc) == target
                             )
                         })
                 })
@@ -872,6 +877,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         options: AlterTableOptions,
         schema: SchemaRef,
     ) -> CatalogResult<()> {
+        let _cleanup = self.cleanup_gate.read().await;
         let _access = self.table_access(database, table).await;
         self.apply_table_alterations(database, table, vec![options], Some(schema.as_ref()))
     }
@@ -882,6 +888,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
+        let _cleanup = self.cleanup_gate.read().await;
         let _access = self.table_access(database, table).await;
         self.apply_table_alterations(database, table, options, None)
     }
@@ -1012,6 +1019,51 @@ impl CatalogProvider for MemoryCatalogProvider {
             }
         }
     }
+}
+
+fn canonical_location_key(location: &str) -> String {
+    let trimmed = location.trim();
+    if trimmed
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        && let Ok(parsed) = url::Url::parse(trimmed)
+        && let Ok(path) = parsed.to_file_path()
+    {
+        return format_local_location_key(path);
+    }
+    if trimmed.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    }) {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            let path = parsed.path().trim_end_matches('/');
+            return format!(
+                "url:{}://{}{}",
+                parsed.scheme().to_ascii_lowercase(),
+                parsed.authority().to_ascii_lowercase(),
+                path,
+            );
+        }
+        return format!("raw:{}", trimmed.trim_end_matches('/'));
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    let abs = if path.is_absolute() {
+        path
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path
+    };
+    format_local_location_key(abs)
+}
+
+fn format_local_location_key(path: std::path::PathBuf) -> String {
+    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+    let s = resolved.to_string_lossy();
+    format!("local:{}", s.trim_end_matches('/'))
 }
 
 #[cfg(test)]
@@ -1164,13 +1216,14 @@ mod tests {
             .unwrap();
         assert!(!backup_cleaned.load(Ordering::SeqCst));
 
-        // 2. Shared location across two tables must not delete while another table references it.
+        // 2. Shared location across two tables (including bare path vs file:// URI alias)
+        // must not delete while another table references it.
         provider
             .create_table(&db, "a", make_opts("/tmp/shared_loc", vec![]))
             .await
             .unwrap();
         provider
-            .create_table(&db, "b", make_opts("/tmp/shared_loc/", vec![]))
+            .create_table(&db, "b", make_opts("file:///tmp/shared_loc/", vec![]))
             .await
             .unwrap();
         let shared_cleaned = Arc::new(AtomicBool::new(false));
@@ -1193,5 +1246,97 @@ mod tests {
             .await
             .unwrap();
         assert!(!shared_cleaned.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn drop_table_with_cleanup_blocks_cross_namespace_registration_until_cleanup_finishes() {
+        let provider = Arc::new(MemoryCatalogProvider::new(
+            "spark_catalog".to_string(),
+            Namespace::try_from(vec!["db1".to_string()]).unwrap(),
+            None,
+        ));
+        let db1 = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let db2 = Namespace::try_from(vec!["db2".to_string()]).unwrap();
+        provider
+            .create_database(
+                &db2,
+                CreateDatabaseOptions {
+                    comment: None,
+                    location: None,
+                    if_not_exists: false,
+                    properties: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let make_opts = || CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: Some("/tmp/cross_ns_shared".to_string()),
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            mode: CreateTableMode::Create,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: false,
+        };
+        provider.create_table(&db1, "t", make_opts()).await.unwrap();
+
+        let cleanup_started = Arc::new(Notify::new());
+        let release_cleanup = Arc::new(Notify::new());
+        let cleanup_done = Arc::new(AtomicBool::new(false));
+        let create_saw_cleanup_done = Arc::new(AtomicBool::new(false));
+
+        let drop_provider = provider.clone();
+        let drop_db = db1.clone();
+        let started = cleanup_started.clone();
+        let release = release_cleanup.clone();
+        let done = cleanup_done.clone();
+        let drop_task = tokio::spawn(async move {
+            drop_provider
+                .drop_table_with_cleanup(
+                    &drop_db,
+                    "t",
+                    DropTableOptions {
+                        if_exists: false,
+                        purge: false,
+                    },
+                    Box::new(move |_| {
+                        Box::pin(async move {
+                            started.notify_one();
+                            release.notified().await;
+                            done.store(true, Ordering::SeqCst);
+                            Ok(())
+                        })
+                    }),
+                )
+                .await
+                .unwrap();
+        });
+
+        cleanup_started.notified().await;
+
+        let create_provider = provider.clone();
+        let create_db = db2.clone();
+        let done_check = cleanup_done.clone();
+        let saw_done = create_saw_cleanup_done.clone();
+        let create_task = tokio::spawn(async move {
+            create_provider
+                .create_table(&create_db, "other", make_opts())
+                .await
+                .unwrap();
+            saw_done.store(done_check.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+
+        tokio::task::yield_now().await;
+        assert!(!create_task.is_finished());
+        release_cleanup.notify_one();
+
+        drop_task.await.unwrap();
+        create_task.await.unwrap();
+        assert!(create_saw_cleanup_done.load(Ordering::SeqCst));
     }
 }

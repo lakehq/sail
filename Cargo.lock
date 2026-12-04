@@ -7099,6 +7099,7 @@ dependencies = [
  "sail-catalog",
  "sail-common-datafusion",
  "tokio",
+ "url",
 ]
 
 [[package]]
