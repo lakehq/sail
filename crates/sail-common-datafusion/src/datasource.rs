@@ -20,6 +20,7 @@ use datafusion_common::{
 use datafusion_expr::expr::Sort;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
+use serde::{Deserialize, Serialize};
 
 use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
 use crate::extension::SessionExtension;
@@ -309,6 +310,22 @@ impl SourceInfo {
     }
 }
 
+/// Configuration for synchronizing external catalog table and partition metadata
+/// during a listing file write commit.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct CatalogFileCommit {
+    pub catalog_table: Vec<String>,
+    pub table_url: String,
+    /// Canonical data source format being written (e.g., `"parquet"`, `"csv"`, `"json"`, `"text"`).
+    pub write_format: String,
+    /// Partition column names in table partition key order.
+    pub partition_columns: Vec<String>,
+    /// Static partition values in table partition key order (`None` for dynamic columns).
+    pub static_partition: Vec<Option<String>>,
+    /// JSON-serialized `CreateTableOptions` when replacing a Hive-style table on commit.
+    pub replace_table_json: Option<String>,
+}
+
 /// Information required to create a data writer.
 #[derive(Debug, Clone)]
 pub struct SinkInfo {
@@ -332,8 +349,8 @@ pub struct SinkInfo {
     pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
     /// Static partition `(column, formatted_value)` prefix for listing static partition overwrite.
     pub overwrite_static_partition: Vec<(String, String)>,
-    /// Whether listing file commits emit written `(partition_path, file_path)` rows for catalog sync.
-    pub emit_written_files: bool,
+    /// External catalog table and partition commit metadata for listing file writes.
+    pub catalog_commit: Option<CatalogFileCommit>,
 }
 
 impl SinkInfo {

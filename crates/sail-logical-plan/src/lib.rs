@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod barrier;
-pub mod catalog_partition_commit;
 pub mod check_constraints;
 pub mod identity_generate;
 pub mod map_partitions;

@@ -228,6 +228,15 @@ def test_static_and_mixed_partition_insert_and_overwrite(spark, moto_endpoint, t
         assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("1", "d"), ("2", "x")}
         assert sorted(spark.table(table).collect()) == [(20, 2, "x")]
 
+        # Empty full-static append registers the empty static partition in Glue.
+        spark.sql(f"INSERT INTO {table} PARTITION (p1=3, p2='empty_append') SELECT 1 WHERE false")
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {
+            ("1", "d"),
+            ("2", "x"),
+            ("3", "empty_append"),
+        }
+        assert sorted(spark.table(table).collect()) == [(20, 2, "x")]
+
         # Empty full-table overwrite drops all partitions from Glue.
         spark.sql(f"INSERT OVERWRITE {table} SELECT 1 AS id, 1 AS p1, 'x' AS p2 WHERE false")
         assert _list_glue_partitions(glue, name) == []
@@ -275,12 +284,32 @@ def test_dynamic_partition_overwrite_modes(spark, moto_endpoint, tmp_path, file_
         assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("a",), ("b",), ("c",)}
         assert sorted(spark.table(table).collect()) == [(20, "b"), (30, "c")]
 
-        # Explicit write option overrides static session config.
-        spark.conf.set(conf_key, "static")
+        # insertInto follows the session overwrite mode even when a writer option specifies static.
         df_opt = spark.createDataFrame([(200, "b"), (400, "d")], "id INT, p STRING")
-        df_opt.write.option("partitionOverwriteMode", "dynamic").insertInto(table, overwrite=True)
+        df_opt.write.option("partitionOverwriteMode", "static").insertInto(table, overwrite=True)
         assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("a",), ("b",), ("c",), ("d",)}
         assert sorted(spark.table(table).collect()) == [(30, "c"), (200, "b"), (400, "d")]
+
+        # With session config set to static, insertInto performs a static overwrite even with dynamic option.
+        spark.conf.set(conf_key, "static")
+        df_static = spark.createDataFrame([(500, "e")], "id INT, p STRING")
+        df_static.write.option("partitionOverwriteMode", "dynamic").insertInto(table, overwrite=True)
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("e",)}
+        assert spark.table(table).collect() == [(500, "e")]
+
+        # Explicit partitionOverwriteMode option still overrides static session config for path writes.
+        ds_dir = tmp_path / f"ds_dynamic_{file_format}"
+        spark.createDataFrame([(1, "a"), (2, "b")], "id INT, p STRING").write.format(file_format).partitionBy("p").save(
+            ds_dir.as_uri()
+        )
+        spark.createDataFrame([(20, "b"), (30, "c")], "id INT, p STRING").write.format(file_format).mode(
+            "overwrite"
+        ).option("partitionOverwriteMode", "dynamic").partitionBy("p").save(ds_dir.as_uri())
+        assert sorted(spark.read.format(file_format).schema("id INT, p STRING").load(ds_dir.as_uri()).collect()) == [
+            (1, "a"),
+            (20, "b"),
+            (30, "c"),
+        ]
     finally:
         spark.conf.set(conf_key, previous)
         spark.sql(f"DROP TABLE IF EXISTS {table}")
@@ -383,3 +412,223 @@ def test_custom_partition_locations_append_and_overwrite(spark, moto_endpoint, t
     finally:
         spark.conf.set(conf_key, previous)
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("file_format", ["parquet", "json"])
+def test_custom_location_collision_and_nested_stale_files_dynamic_overwrite(
+    spark, moto_endpoint, tmp_path, file_format
+):
+    glue = _glue_client(moto_endpoint)
+    name = f"custom_collision_{file_format}"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+    dir_pb = root / "p=b"
+    dir_custom_b = tmp_path / f"custom_b_{file_format}"
+    nested_stale = dir_custom_b / "nested"
+    dir_pb.mkdir(parents=True)
+    nested_stale.mkdir(parents=True)
+
+    if file_format == "parquet":
+        pq.write_table(pa.table({"id": pa.array([1], type=pa.int32())}), dir_pb / "a.parquet")
+        pq.write_table(pa.table({"id": pa.array([2], type=pa.int32())}), dir_custom_b / "b.parquet")
+        pq.write_table(pa.table({"id": pa.array([99], type=pa.int32())}), nested_stale / "old.parquet")
+    else:
+        (dir_pb / "a.json").write_text('{"id":1}\n')
+        (dir_custom_b / "b.json").write_text('{"id":2}\n')
+        (nested_stale / "old.json").write_text('{"id":99}\n')
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, p STRING) USING {file_format} PARTITIONED BY (p) LOCATION '{root.as_uri()}'"
+    )
+    conf_key = "spark.sql.sources.partitionOverwriteMode"
+    previous = spark.conf.get(conf_key)
+    try:
+        # Partition 'a' lives at root/p=b and partition 'b' lives at a separate custom location.
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["a"], "StorageDescriptor": {"Location": f"file://{dir_pb}"}},
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["b"], "StorageDescriptor": {"Location": f"file://{dir_custom_b}"}},
+        )
+        spark.conf.set(conf_key, "dynamic")
+        spark.sql(f"INSERT OVERWRITE {table} VALUES (20, 'b')")
+
+        # Partition 'a' at root/p=b must remain intact, while nested stale files under 'b' are removed.
+        assert sorted(spark.table(table).collect()) == [(1, "a"), (20, "b")]
+        assert list(nested_stale.glob("*")) == []
+    finally:
+        spark.conf.set(conf_key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_staged_overwrite_preserves_old_files_on_publish_failure(spark, tmp_path):
+    name = "staged_rollback_json"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+
+    spark.sql(f"CREATE TABLE {table} (id INT, p STRING) USING json PARTITIONED BY (p) LOCATION '{root.as_uri()}'")
+    conf_key = "spark.sql.sources.partitionOverwriteMode"
+    previous = spark.conf.get(conf_key)
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
+        dir_b = root / "p=b"
+        orig_mode = dir_b.stat().st_mode
+        dir_b.chmod(0o555)
+        try:
+            spark.conf.set(conf_key, "dynamic")
+            with pytest.raises(Exception, match=r"(?i)permission|denied|unable"):
+                spark.sql(f"INSERT OVERWRITE {table} VALUES (10, 'a'), (20, 'b')")
+        finally:
+            dir_b.chmod(orig_mode)
+        # Original files in both 'a' and 'b' must remain intact after the failed publish.
+        assert sorted(spark.table(table).collect()) == [(1, "a"), (2, "b")]
+    finally:
+        spark.conf.set(conf_key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_save_as_table_overwrite_preserves_existing_table_on_runtime_error(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "replace_runtime_error"
+    table = f"test_db.{name}"
+    location = tmp_path / name
+
+    df1 = spark.createDataFrame([(1, "a")], "id INT, p STRING")
+    df1.write.format("parquet").mode("overwrite").partitionBy("p").option("path", location.as_uri()).saveAsTable(table)
+    try:
+        bad_df = spark.sql(
+            "SELECT CASE WHEN id = 1 THEN raise_error('boom') ELSE id END AS id, 'b' AS p FROM VALUES (1) AS t(id)"
+        )
+        with pytest.raises(Exception, match="boom"):
+            bad_df.write.format("parquet").mode("overwrite").partitionBy("p").option(
+                "path", location.as_uri()
+            ).saveAsTable(table)
+
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("a",)}
+        assert spark.table(table).collect() == [(1, "a")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_reject_incompatible_existing_partition_format(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "mixed_format_guard"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+    json_dir = tmp_path / "json_p1"
+    json_dir.mkdir()
+    (json_dir / "data.json").write_text('{"id":1}\n')
+
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING parquet PARTITIONED BY (p) LOCATION '{root.as_uri()}'")
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Location": json_dir.as_uri(),
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "SerdeInfo": {"SerializationLibrary": "org.openx.data.jsonserde.JsonSerDe"},
+                },
+            },
+        )
+        with pytest.raises(Exception, match="incompatible format"):
+            spark.sql(f"INSERT INTO {table} VALUES (2, 1)")
+        assert spark.table(table).collect() == [(1, 1)]
+        assert list(json_dir.glob("*.parquet")) == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_crawler_csv_table_write_uses_delimiter_and_header(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "crawler_csv_write"
+    part_a = tmp_path / "p=alpha"
+    part_a.mkdir(parents=True)
+    (part_a / "data.csv").write_text("id|label\n1|first\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "spark.sql.sources.provider": "hive",
+                "classification": "csv",
+                "skip.header.line.count": "1",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                    "Parameters": {
+                        "field.delim": "|",
+                        "path": tmp_path.as_uri(),
+                    },
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "string"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["alpha"],
+                "StorageDescriptor": {"Location": f"file://{part_a}"},
+            },
+        )
+        spark.sql(f"INSERT INTO test_db.{name} VALUES (3, 'three', 'beta')")
+        written_files = list((tmp_path / "p=beta").glob("*.csv"))
+        assert len(written_files) == 1
+        assert written_files[0].read_text().splitlines() == ["id|label", "3|three"]
+        assert spark.table(f"test_db.{name}").orderBy("id").collect() == [
+            (1, "first", "alpha"),
+            (3, "three", "beta"),
+        ]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_partition_column_name_with_equals_and_case_sensitive_resolution(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "equals_col_name"
+    table = f"test_db.{name}"
+    location = tmp_path / name
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, `a=b` STRING) USING parquet "
+        f"PARTITIONED BY (`a=b`) LOCATION '{location.as_uri()}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'west')")
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("west",)}
+        assert spark.table(table).collect() == [(1, "west")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+    cs_key = "spark.sql.caseSensitive"
+    prev_cs = spark.conf.get(cs_key)
+    try:
+        spark.conf.set(cs_key, "true")
+        df = spark.createDataFrame([(1, "x")], "id INT, p STRING")
+        with pytest.raises(Exception, match="does not exist"):
+            df.write.format("parquet").partitionBy("P").save((tmp_path / "case_sens_path").as_uri())
+        with pytest.raises(Exception, match="does not exist"):
+            df.write.format("parquet").mode("overwrite").partitionBy("P").option(
+                "path", (tmp_path / "case_sens_tbl").as_uri()
+            ).saveAsTable("test_db.case_sens_tbl")
+    finally:
+        spark.conf.set(cs_key, prev_cs)
+        spark.sql("DROP TABLE IF EXISTS test_db.case_sens_tbl")

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Formatter;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -29,11 +29,17 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use sail_common_datafusion::datasource::CatalogFileCommit;
 use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
 use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use crate::listing::catalog_commit::{
+    PreparedCatalogCommit, delete_objects_by_store, execute_catalog_table_replace,
+    finalize_catalog_partitions, move_object_across_stores, prepare_catalog_commit,
+};
+use crate::listing::staged_commit::{AbortedStagedWriteCleanup, StagedFileWriteCommitExec};
 use crate::listing::staging::{
     PUBLISH_CONCURRENCY, Publish, Publisher, StagedFile, is_staged_name, is_staged_name_of_write,
     staged_file_path,
@@ -503,33 +509,6 @@ impl FileWriteOverwriteMode {
     }
 }
 
-/// The output schema of a commit that reports written files for catalog partition sync.
-pub fn written_files_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("partition_path", DataType::Utf8, false),
-        Field::new("file_path", DataType::Utf8, false),
-    ]))
-}
-
-/// Builds a batch of relative `(partition_path, file_path)` pairs for published files.
-pub(crate) fn written_files_batch(table_path: &Path, locations: &[Path]) -> Result<RecordBatch> {
-    let mut partition_paths = StringBuilder::with_capacity(locations.len(), locations.len() * 32);
-    let mut file_paths = StringBuilder::with_capacity(locations.len(), locations.len() * 48);
-    for location in locations {
-        let rel = relative_location(table_path, location)?;
-        let partition = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
-        partition_paths.append_value(partition);
-        file_paths.append_value(rel);
-    }
-    Ok(RecordBatch::try_new(
-        written_files_schema(),
-        vec![
-            Arc::new(partition_paths.finish()),
-            Arc::new(file_paths.finish()),
-        ],
-    )?)
-}
-
 /// The commit of a write: the work that makes the staged files of the writer
 /// tasks visible, or that removes them.
 #[derive(Debug, Clone)]
@@ -619,14 +598,11 @@ impl WriteCommit {
                     }
                 }
                 for dir in partition_dirs {
-                    let listing = self
-                        .publisher
-                        .store()
-                        .list_with_delimiter(Some(&dir))
-                        .await?;
-                    for object in listing.objects {
-                        if object.location != dir
-                            && !object.location.filename().is_some_and(is_staged_name)
+                    // List recursively so stale nested files under a touched partition
+                    // directory are removed during dynamic overwrite, matching Spark.
+                    let mut objects = self.publisher.store().list(Some(&dir));
+                    while let Some(object) = objects.try_next().await? {
+                        if !object.location.filename().is_some_and(is_staged_name)
                             && !own.contains(&object.location)
                         {
                             locations.push(object.location);
@@ -996,6 +972,239 @@ impl WriteCommit {
         .await
         .map_err(NonRetryableError::wrap)
     }
+
+    async fn publish_with_catalog(
+        self,
+        context: Arc<TaskContext>,
+        table_store_url: ObjectStoreUrl,
+        files: Vec<StagedFile>,
+        prepared: PreparedCatalogCommit,
+    ) -> Result<()> {
+        let table_store = Arc::clone(self.publisher.store());
+        let success_file = self.table_path.clone().join(SUCCESS_FILE_NAME);
+
+        if let Some(file) = files.iter().find(|file| !self.publisher.accepts(file)) {
+            let loc = file.location.clone();
+            self.remove(files).await;
+            return internal_err!(
+                "the file {} is staged in another way than the commit publishes files: \
+                the sessions of the writer tasks and of the commit do not have \
+                the same kind of object store",
+                loc
+            );
+        }
+
+        if prepared.has_success_file
+            && let Err(e) = delete_files(&table_store, vec![success_file.clone()]).await
+        {
+            self.remove(files).await;
+            return Err(e);
+        }
+
+        let mut published: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
+        let mut remaining: Vec<StagedFile> = Vec::new();
+        let mut publish_error: Option<DataFusionError> = None;
+
+        for (idx, (file, (dest_store_url, dest_path))) in
+            files.iter().zip(prepared.destinations.iter()).enumerate()
+        {
+            if publish_error.is_some() {
+                remaining.push(file.clone());
+                continue;
+            }
+            let step_result = if dest_store_url == &table_store_url && dest_path == &file.location {
+                self.publisher
+                    .publish(&self.table_path, &self.write_id, file)
+                    .await
+            } else if dest_store_url == &table_store_url
+                && matches!(file.publish, Publish::Rename(_))
+            {
+                let mut relocated = file.clone();
+                relocated.location = dest_path.clone();
+                self.publisher
+                    .publish(&self.table_path, &self.write_id, &relocated)
+                    .await
+            } else {
+                let dest_store = if dest_store_url == &table_store_url {
+                    Arc::clone(&table_store)
+                } else {
+                    match context.runtime_env().object_store(dest_store_url) {
+                        Ok(store) => store,
+                        Err(e) => {
+                            remaining.extend(files[idx..].iter().cloned());
+                            publish_error = Some(e);
+                            break;
+                        }
+                    }
+                };
+                match &file.publish {
+                    Publish::Rename(id) => {
+                        let staged_src = staged_file_path(&self.table_path, &self.write_id, id);
+                        move_object_across_stores(
+                            &table_store,
+                            &table_store_url,
+                            &staged_src,
+                            &dest_store,
+                            dest_store_url,
+                            dest_path,
+                        )
+                        .await
+                    }
+                    Publish::Multipart { .. } => {
+                        match self
+                            .publisher
+                            .publish(&self.table_path, &self.write_id, file)
+                            .await
+                        {
+                            Ok(()) => {
+                                let moved = move_object_across_stores(
+                                    &table_store,
+                                    &table_store_url,
+                                    &file.location,
+                                    &dest_store,
+                                    dest_store_url,
+                                    dest_path,
+                                )
+                                .await;
+                                if moved.is_err() {
+                                    let _ = table_store.delete(&file.location).await;
+                                }
+                                moved
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+            };
+
+            match step_result {
+                Ok(()) => {
+                    published
+                        .entry(dest_store_url.clone())
+                        .or_default()
+                        .push(dest_path.clone());
+                }
+                Err(e) => {
+                    remaining.push(file.clone());
+                    publish_error = Some(e);
+                }
+            }
+        }
+
+        if let Some(error) = publish_error {
+            let extra_published = self
+                .publisher
+                .abort_unpublished(&self.table_path, &self.write_id, &remaining)
+                .await;
+            if !extra_published.is_empty() {
+                published
+                    .entry(table_store_url.clone())
+                    .or_default()
+                    .extend(extra_published);
+            }
+            let deleted = delete_objects_by_store(&context, &published).await;
+            let restored = match (deleted, prepared.has_success_file) {
+                (Ok(()), true) => table_store
+                    .put(&success_file, PutPayload::default())
+                    .await
+                    .map(|_| ())
+                    .map_err(DataFusionError::from),
+                (other, _) => other,
+            };
+            return Err(match restored {
+                Ok(()) => error,
+                Err(restore_err) => {
+                    let _ = delete_files(&table_store, vec![success_file]).await;
+                    commit_state_unknown(
+                        format!(
+                            "the files of the write could not be published ({error}), \
+                            and the partial publication could not be undone"
+                        ),
+                        restore_err,
+                    )
+                }
+            });
+        }
+
+        if let Err(error) = execute_catalog_table_replace(&context, &prepared).await {
+            let deleted = delete_objects_by_store(&context, &published).await;
+            let restored = match (deleted, prepared.has_success_file) {
+                (Ok(()), true) => table_store
+                    .put(&success_file, PutPayload::default())
+                    .await
+                    .map(|_| ())
+                    .map_err(DataFusionError::from),
+                (other, _) => other,
+            };
+            return Err(match restored {
+                Ok(()) => error,
+                Err(restore_err) => commit_state_unknown(
+                    format!(
+                        "the table replacement failed ({error}), \
+                        and the newly published files could not be removed"
+                    ),
+                    restore_err,
+                ),
+            });
+        }
+
+        delete_objects_by_store(&context, &prepared.old_files)
+            .await
+            .map_err(|e| {
+                commit_state_unknown(
+                    "the files of the write are published, but the old content \
+                    could not be deleted",
+                    e,
+                )
+            })?;
+
+        if self.write_success_file {
+            table_store
+                .put(&success_file, PutPayload::default())
+                .await
+                .map_err(|e| {
+                    commit_state_unknown(
+                        "the files of the write are published, \
+                        but the _SUCCESS file could not be written",
+                        e.into(),
+                    )
+                })?;
+        }
+
+        finalize_catalog_partitions(&context, &prepared)
+            .await
+            .map_err(|e| {
+                commit_state_unknown(
+                    "the files of the write are published, but catalog partition metadata \
+                    could not be synchronized",
+                    e,
+                )
+            })?;
+        Ok(())
+    }
+
+    async fn commit_files_with_catalog(
+        &self,
+        context: Arc<TaskContext>,
+        table_store_url: ObjectStoreUrl,
+        files: Vec<StagedFile>,
+        any_retried: bool,
+        prepared: PreparedCatalogCommit,
+    ) -> Result<()> {
+        let commit = self.clone();
+        run_to_end(async move {
+            let result = commit
+                .clone()
+                .publish_with_catalog(context, table_store_url, files, prepared)
+                .await;
+            if any_retried {
+                commit.remove_leftover().await;
+            }
+            result
+        })
+        .await
+        .map_err(NonRetryableError::wrap)
+    }
 }
 
 /// Returns the error of a commit that has changed the table directory and
@@ -1041,7 +1250,7 @@ struct WriteCommitGateState {
 }
 
 #[derive(Debug)]
-struct WriteCommitGate {
+pub(crate) struct WriteCommitGate {
     write_id: Uuid,
     /// Whether this commit reads from a blocking upstream stage in a separate
     /// retry region whose staged files must survive a commit-stage attempt retry.
@@ -1066,7 +1275,7 @@ impl WriteCommitGate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn begin_publish(&self) -> Result<()> {
+    pub(crate) fn begin_publish(&self) -> Result<()> {
         let mut state = self.state();
         match state.phase {
             CommitGatePhase::Staging => {
@@ -1104,10 +1313,13 @@ impl WriteCommitGate {
 }
 
 #[derive(Debug)]
-struct WriteCommitGates(HashMap<Uuid, Arc<WriteCommitGate>>);
+pub(crate) struct WriteCommitGates(HashMap<Uuid, Arc<WriteCommitGate>>);
 
 impl WriteCommitGates {
-    fn for_write(context: &TaskContext, write_id: &Uuid) -> Option<Arc<WriteCommitGate>> {
+    pub(crate) fn for_write(
+        context: &TaskContext,
+        write_id: &Uuid,
+    ) -> Option<Arc<WriteCommitGate>> {
         context
             .session_config()
             .get_extension::<Self>()
@@ -1278,6 +1490,7 @@ pub struct AbortedWriteCleanup {
     table_path: Path,
     write_id: Uuid,
     gate: Arc<WriteCommitGate>,
+    staged: Option<AbortedStagedWriteCleanup>,
 }
 
 impl AbortedWriteCleanup {
@@ -1285,6 +1498,16 @@ impl AbortedWriteCleanup {
     /// given `(commit, persisted_input)` pairs.
     pub fn from_writes<'a>(
         writes: impl IntoIterator<Item = (&'a FileWriteCommitExec, bool)>,
+        context: &Arc<TaskContext>,
+    ) -> Result<(Arc<TaskContext>, Vec<Self>)> {
+        Self::from_writes_and_staged(writes, std::iter::empty(), context)
+    }
+
+    /// Registers aborted-write cleanup targets and shared publish gates for both
+    /// Parquet [`FileWriteCommitExec`] and staged [`StagedFileWriteCommitExec`] commits.
+    pub fn from_writes_and_staged<'a>(
+        writes: impl IntoIterator<Item = (&'a FileWriteCommitExec, bool)>,
+        staged_writes: impl IntoIterator<Item = &'a StagedFileWriteCommitExec>,
         context: &Arc<TaskContext>,
     ) -> Result<(Arc<TaskContext>, Vec<Self>)> {
         let mut cleanups = Vec::new();
@@ -1300,6 +1523,23 @@ impl AbortedWriteCleanup {
                 table_path: write.table_path.clone(),
                 write_id: write.write_id,
                 gate,
+                staged: None,
+            });
+        }
+        for write in staged_writes {
+            let publisher = Publisher::try_new(context, write.object_store_url())?;
+            let staged_cleanup = AbortedStagedWriteCleanup::from_exec(write, context)?;
+            let write_id = *write.write_id();
+            let gate = gates
+                .entry(write_id)
+                .or_insert_with(|| Arc::new(WriteCommitGate::new(write_id, false)))
+                .clone();
+            cleanups.push(Self {
+                publisher,
+                table_path: write.table_path().clone(),
+                write_id,
+                gate,
+                staged: Some(staged_cleanup),
             });
         }
         let context = if cleanups.is_empty() {
@@ -1315,8 +1555,9 @@ impl AbortedWriteCleanup {
     }
 
     /// Atomically marks the write as aborted unless publication has already started.
-    /// Returns `true` when post-close cleanup work is needed (always for rename stores,
-    /// and for multipart stores when earlier commit attempts recorded deferred aborts).
+    /// Returns `true` when post-close cleanup work is needed (always for rename stores
+    /// or staged directory writes, and for multipart stores when earlier commit attempts
+    /// recorded deferred aborts).
     pub fn mark_aborted(&self) -> bool {
         let mut state = self.gate.state();
         match state.phase {
@@ -1326,12 +1567,18 @@ impl AbortedWriteCleanup {
             CommitGatePhase::Aborted => {}
             CommitGatePhase::Publishing => return false,
         }
-        matches!(self.publisher, Publisher::Rename { .. }) || !state.deferred_multipart.is_empty()
+        self.staged.is_some()
+            || matches!(self.publisher, Publisher::Rename { .. })
+            || !state.deferred_multipart.is_empty()
     }
 
     /// Returns whether a late terminal worker status should trigger another
-    /// rename-store directory sweep after the initial post-`CloseJob` sweep started.
+    /// directory sweep after the initial post-`CloseJob` sweep started.
     pub fn needs_late_sweep(&self) -> bool {
+        if self.staged.is_some() {
+            let state = self.gate.state();
+            return state.phase == CommitGatePhase::Aborted;
+        }
         if !matches!(self.publisher, Publisher::Rename { .. }) {
             return false;
         }
@@ -1412,6 +1659,14 @@ impl AbortedWriteCleanup {
             );
             return;
         };
+        if let Some(staged) = self.staged.clone() {
+            if self.mark_aborted() {
+                runtime.spawn(async move {
+                    staged.cleanup().await;
+                });
+            }
+            return;
+        }
         let table_path = self.table_path.clone();
         let write_id = self.write_id;
         match self.begin_cleanup(false) {
@@ -1438,6 +1693,12 @@ impl AbortedWriteCleanup {
     pub fn run(&self) -> BoxFuture<'static, ()> {
         let cleanup = self.clone();
         async move {
+            if let Some(staged) = cleanup.staged.clone() {
+                if cleanup.mark_aborted() {
+                    staged.cleanup().await;
+                }
+                return;
+            }
             let table_path = cleanup.table_path.clone();
             let write_id = cleanup.write_id;
             match cleanup.begin_cleanup(true) {
@@ -1572,21 +1833,16 @@ pub struct FileWriteCommitExec {
     overwrite: FileWriteOverwriteMode,
     /// Whether the `_SUCCESS` file is written.
     write_success_file: bool,
-    /// Whether to emit written `(partition_path, file_path)` rows instead of row counts.
-    emit_written_files: bool,
+    /// Optional external catalog table and partition commit configuration.
+    catalog_commit: Option<CatalogFileCommit>,
     properties: Arc<PlanProperties>,
 }
 
 impl FileWriteCommitExec {
-    fn build_properties(emit_written_files: bool) -> Arc<PlanProperties> {
-        let schema = if emit_written_files {
-            written_files_schema()
-        } else {
-            count_schema()
-        };
+    fn build_properties() -> Arc<PlanProperties> {
         Arc::new(
             PlanProperties::new(
-                EquivalenceProperties::new(schema),
+                EquivalenceProperties::new(count_schema()),
                 Partitioning::UnknownPartitioning(1),
                 EmissionType::Final,
                 Boundedness::Bounded,
@@ -1602,7 +1858,7 @@ impl FileWriteCommitExec {
         table_path: Path,
         write_id: Uuid,
     ) -> Self {
-        let properties = Self::build_properties(false);
+        let properties = Self::build_properties();
         Self {
             input,
             object_store_url,
@@ -1610,7 +1866,7 @@ impl FileWriteCommitExec {
             write_id,
             overwrite: FileWriteOverwriteMode::None,
             write_success_file: true,
-            emit_written_files: false,
+            catalog_commit: None,
             properties,
         }
     }
@@ -1649,15 +1905,14 @@ impl FileWriteCommitExec {
         self.write_success_file
     }
 
-    /// Sets whether to emit written `(partition_path, file_path)` rows instead of row counts.
-    pub fn with_emit_written_files(mut self, emit_written_files: bool) -> Self {
-        self.emit_written_files = emit_written_files;
-        self.properties = Self::build_properties(emit_written_files);
+    /// Sets external catalog table and partition commit configuration.
+    pub fn with_catalog_commit(mut self, catalog_commit: Option<CatalogFileCommit>) -> Self {
+        self.catalog_commit = catalog_commit;
         self
     }
 
-    pub fn emit_written_files(&self) -> bool {
-        self.emit_written_files
+    pub fn catalog_commit(&self) -> Option<&CatalogFileCommit> {
+        self.catalog_commit.as_ref()
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -1772,7 +2027,7 @@ impl ExecutionPlan for FileWriteCommitExec {
             )
             .with_overwrite_mode(self.overwrite.clone())
             .with_success_file(self.write_success_file)
-            .with_emit_written_files(self.emit_written_files),
+            .with_catalog_commit(self.catalog_commit.clone()),
         ))
     }
 
@@ -1789,7 +2044,8 @@ impl ExecutionPlan for FileWriteCommitExec {
             );
         }
         let commit = self.write_commit(&context)?;
-        let emit_written_files = self.emit_written_files;
+        let table_store_url = self.object_store_url.clone();
+        let catalog_commit = self.catalog_commit.clone();
         let gate = WriteCommitGates::for_write(&context, &commit.write_id);
         let (input_context, in_process) = InProcessStagedFiles::attach(&context, commit.write_id);
         let input_context = task_context_with_extension(&input_context, Arc::new(EagerShuffleRead));
@@ -1836,17 +2092,50 @@ impl ExecutionPlan for FileWriteCommitExec {
                 }
             };
             let files = guard.disarm();
-            let published_locations = if emit_written_files {
-                files.iter().map(|file| file.location.clone()).collect()
+            if let Some(config) = catalog_commit {
+                let rel_files = match files
+                    .iter()
+                    .map(|file| {
+                        relative_location(&commit.table_path, &file.location).map(str::to_string)
+                    })
+                    .collect::<Result<Vec<_>>>()
+                {
+                    Ok(rel_files) => rel_files,
+                    Err(e) => {
+                        commit.remove(files).await;
+                        return Err(e);
+                    }
+                };
+                let prepared = match prepare_catalog_commit(
+                    &context,
+                    &config,
+                    &table_store_url,
+                    &commit.table_path,
+                    &commit.overwrite,
+                    &rel_files,
+                    Some(SUCCESS_FILE_NAME),
+                )
+                .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        commit.remove(files).await;
+                        return Err(e);
+                    }
+                };
+                commit
+                    .commit_files_with_catalog(
+                        context,
+                        table_store_url,
+                        files,
+                        any_retried,
+                        prepared,
+                    )
+                    .await?;
             } else {
-                vec![]
-            };
-            commit.commit_files(files, any_retried).await?;
-            if emit_written_files {
-                written_files_batch(&commit.table_path, &published_locations)
-            } else {
-                count_batch(count)
+                commit.commit_files(files, any_retried).await?;
             }
+            count_batch(count)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
     }

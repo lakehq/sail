@@ -126,7 +126,7 @@ impl DataSource for IcebergLakeSource {
             lakehouse_table,
             snapshot_pins: _,
             overwrite_static_partition: _,
-            emit_written_files: _,
+            catalog_commit: _,
         } = info;
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Iceberg format");

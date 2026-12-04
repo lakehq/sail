@@ -2,7 +2,6 @@
 
 pub mod barrier;
 pub mod catalog_command;
-pub mod catalog_partition_commit;
 pub mod coalesce;
 pub mod data_source;
 pub mod identity_generate;

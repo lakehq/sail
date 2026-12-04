@@ -53,7 +53,7 @@ impl WriteFormat for ParquetWriteFormat {
             sort_order,
             write_id,
             overwrite,
-            emit_written_files,
+            catalog_commit,
         } = input;
         let table_path = sink
             .table_paths
@@ -104,7 +104,7 @@ impl WriteFormat for ParquetWriteFormat {
             FileWriteCommitExec::new(writer, sink.object_store_url, table_path, write_id)
                 .with_overwrite_mode(overwrite)
                 .with_success_file(write_success_file)
-                .with_emit_written_files(emit_written_files),
+                .with_catalog_commit(catalog_commit),
         ))
     }
 

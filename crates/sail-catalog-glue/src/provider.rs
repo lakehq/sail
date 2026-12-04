@@ -332,6 +332,21 @@ impl GlueCatalogProvider {
             }
         }
 
+        if is_csv_format(&format) {
+            for (key, value) in csv_read_options(storage, table.parameters(), true) {
+                let option = format!("option.{key}");
+                let has_existing = properties.iter().any(|(k, _)| {
+                    k.eq_ignore_ascii_case(&option)
+                        || (key == "delimiter" && k.eq_ignore_ascii_case("option.sep"))
+                        || (key.eq_ignore_ascii_case("nullValue")
+                            && k.eq_ignore_ascii_case("option.null_value"))
+                });
+                if !has_existing {
+                    properties.push((option, value));
+                }
+            }
+        }
+
         Ok(TableStatus {
             catalog: Some(self.name.clone()),
             database: database.clone().into(),
@@ -605,10 +620,14 @@ fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
     let output = storage
         .and_then(|sd| sd.output_format())
         .filter(|s| !s.is_empty());
+    let is_lazy_simple = serde.is_some_and(|s| {
+        s == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"
+            || s == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerde"
+    });
     let text = HiveStorageFormat::textfile();
     let format = if serde.is_none() && input.is_none() && output.is_none() {
         PartitionFileFormat::Inherit
-    } else if serde.is_none()
+    } else if (serde.is_none() || is_lazy_simple)
         && input.is_none_or(|i| i == text.input_format)
         && output.is_none_or(|o| o == text.output_format)
     {
@@ -627,9 +646,12 @@ fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
             PartitionFileFormat::Explicit(detected)
         }
     };
-    let is_csv_partition = matches!(&format, PartitionFileFormat::Explicit(fmt) if fmt == "csv");
+    let allow_csv_options = matches!(
+        &format,
+        PartitionFileFormat::Inherit | PartitionFileFormat::HiveText
+    ) || matches!(&format, PartitionFileFormat::Explicit(fmt) if is_csv_format(fmt));
     CatalogFilePartition {
-        read_options: csv_read_options(storage, partition.parameters(), is_csv_partition),
+        read_options: csv_read_options(storage, partition.parameters(), allow_csv_options),
         format,
         location: partition
             .storage_descriptor
@@ -661,6 +683,18 @@ fn table_classification_format(parameters: Option<&HashMap<String, String>>) -> 
         "csv" | "json" | "parquet" | "avro" | "orc" => Some(classification),
         _ => None,
     }
+}
+
+fn is_csv_format(format: &str) -> bool {
+    matches!(
+        format.trim().to_ascii_lowercase().as_str(),
+        "csv"
+            | "org.apache.spark.sql.csv"
+            | "org.apache.spark.sql.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv"
+            | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv.csvfileformat"
+    )
 }
 
 fn is_file_provider_for_partition_inference(provider: &str) -> bool {
@@ -1481,9 +1515,15 @@ impl CatalogProvider for GlueCatalogProvider {
                 if let Some(location) = partition.location {
                     if let Some(serde) = sd.serde_info.as_mut()
                         && let Some(params) = serde.parameters.as_mut()
-                        && params.contains_key("path")
                     {
-                        params.insert("path".to_string(), location.clone());
+                        let path_keys: Vec<String> = params
+                            .keys()
+                            .filter(|k| k.eq_ignore_ascii_case("path"))
+                            .cloned()
+                            .collect();
+                        for key in path_keys {
+                            params.insert(key, location.clone());
+                        }
                     }
                     sd.location = Some(location);
                 }
@@ -1621,7 +1661,7 @@ impl CatalogProvider for GlueCatalogProvider {
         {
             let is_csv_table = matches!(
                 &status.kind,
-                TableKind::Table { format, .. } if format.eq_ignore_ascii_case("csv")
+                TableKind::Table { format, .. } if is_csv_format(format)
             );
             resolved.registered_file_table = Some(RegisteredFileTable {
                 read_options: csv_read_options(

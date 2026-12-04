@@ -16,6 +16,7 @@ use sail_common::actor::ActorContext;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::listing::commit::{AbortedWriteCleanup, FileWriteCommitExec};
+use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
@@ -136,13 +137,25 @@ impl JobScheduler {
         context: &Arc<TaskContext>,
     ) -> ExecutionResult<(Arc<TaskContext>, Vec<JobAbortCleanup>)> {
         let mut writes = Vec::new();
+        let mut staged_writes = Vec::new();
         let mut writer_stages: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        let mut staged_writer_stages: HashMap<object_store::path::Path, Vec<usize>> =
+            HashMap::new();
         for (s, stage) in graph.stages().iter().enumerate() {
             stage.plan.apply(|node| {
                 if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
                     writes.push((write, Self::is_persisted_commit_input(graph, s, write)));
+                } else if let Some(write) = node.downcast_ref::<StagedFileWriteCommitExec>() {
+                    staged_writes.push(write);
                 } else if let Some(writer) = node.downcast_ref::<ParquetWriteExec>() {
                     let stages = writer_stages.entry(*writer.write_id()).or_default();
+                    if !stages.contains(&s) {
+                        stages.push(s);
+                    }
+                } else if let Some(writer) = node.downcast_ref::<StagedFileWriteExec>() {
+                    let stages = staged_writer_stages
+                        .entry(writer.staging_path().clone())
+                        .or_default();
                     if !stages.contains(&s) {
                         stages.push(s);
                     }
@@ -150,7 +163,20 @@ impl JobScheduler {
                 Ok(TreeNodeRecursion::Continue)
             })?;
         }
-        let (context, cleanups) = AbortedWriteCleanup::from_writes(writes, context)?;
+        for write in &staged_writes {
+            let staging_dir = sail_data_source::listing::staged_commit::staging_directory_path(
+                write.table_path(),
+                write.write_id(),
+            );
+            if let Some(stages) = staged_writer_stages.get(&staging_dir) {
+                writer_stages
+                    .entry(*write.write_id())
+                    .or_default()
+                    .extend(stages.iter().copied());
+            }
+        }
+        let (context, cleanups) =
+            AbortedWriteCleanup::from_writes_and_staged(writes, staged_writes, context)?;
         let abort_cleanups = cleanups
             .into_iter()
             .map(|cleanup| {

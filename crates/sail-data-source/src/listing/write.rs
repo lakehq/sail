@@ -8,6 +8,7 @@ use datafusion_expr::expr::Sort;
 use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use educe::Educe;
 use sail_common_datafusion::catalog::CatalogPartitionField;
+use sail_common_datafusion::datasource::CatalogFileCommit;
 use sail_common_datafusion::utils::items::ItemTaker;
 use url::Url;
 
@@ -21,7 +22,7 @@ pub struct FileWriteOptions {
     pub format: Arc<dyn WriteFormat>,
     pub url: Url,
     pub overwrite: FileWriteOverwriteMode,
-    pub emit_written_files: bool,
+    pub catalog_commit: Option<CatalogFileCommit>,
     pub partition_by: Vec<CatalogPartitionField>,
     pub sort_by: Vec<Sort>,
 }

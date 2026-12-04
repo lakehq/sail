@@ -116,7 +116,7 @@ use sail_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, PartitionTransform,
 };
 use sail_common_datafusion::command::CommandOutput;
-use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_common_datafusion::datasource::{CatalogFileCommit, PhysicalSinkMode};
 use sail_common_datafusion::input_file::{
     InputFileBlockLengthFunc, InputFileBlockStartFunc, InputFileMetadataSource,
 };
@@ -146,7 +146,7 @@ use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
 use sail_data_source::listing::commit::{FileWriteCommitExec, FileWriteOverwriteMode};
 use sail_data_source::listing::delete::FileDeleteExec;
 use sail_data_source::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
-use sail_data_source::listing::staged_commit::StagedFileWriteCommitExec;
+use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
 use sail_data_source::options::r#gen::RateReadOptions;
 use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
@@ -336,12 +336,10 @@ use sail_iceberg::physical_plan::{
 };
 use sail_iceberg::spec::Transform as IcebergTransform;
 use sail_iceberg::{IcebergWriteContext, IcebergWriterExecOptions, SnapshotUpdateKind};
-use sail_logical_plan::catalog_partition_commit::CatalogPartitionWriteMode;
 use sail_logical_plan::range::Range;
 use sail_logical_plan::show_string::{ShowStringFormat, ShowStringStyle};
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
-use sail_physical_plan::catalog_partition_commit::CatalogPartitionCommitExec;
 use sail_physical_plan::coalesce::CoalesceExec;
 use sail_physical_plan::data_source::RemoteDataSourceExec;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
@@ -1720,7 +1718,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 write_success_file,
                 overwrite_mode,
                 overwrite_static_prefix,
-                emit_written_files,
+                catalog_commit,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1746,12 +1744,41 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     },
                     r#gen::FileWriteOverwriteMode::Dynamic => FileWriteOverwriteMode::Dynamic,
                 };
+                let catalog_commit = catalog_commit.map(|commit| CatalogFileCommit {
+                    catalog_table: commit.catalog_table,
+                    table_url: commit.table_url,
+                    write_format: commit.write_format,
+                    partition_columns: commit.partition_columns,
+                    static_partition: commit
+                        .static_partition
+                        .into_iter()
+                        .map(|item| item.value)
+                        .collect(),
+                    replace_table_json: commit.replace_table_json,
+                });
                 Ok(Arc::new(
                     FileWriteCommitExec::new(input, object_store_url, table_path, write_id)
                         .with_overwrite_mode(overwrite_mode)
                         .with_success_file(write_success_file)
-                        .with_emit_written_files(emit_written_files),
+                        .with_catalog_commit(catalog_commit),
                 ))
+            }
+            NodeKind::StagedFileWrite(r#gen::StagedFileWriteExecNode {
+                input,
+                object_store_url,
+                staging_path,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let object_store_url =
+                    datafusion::execution::object_store::ObjectStoreUrl::parse(object_store_url)?;
+                let staging_path = object_store::path::Path::parse(staging_path)
+                    .map_err(|e| plan_datafusion_err!("invalid staged file write path: {e}"))?;
+                Ok(Arc::new(StagedFileWriteExec::new(
+                    input,
+                    object_store_url,
+                    staging_path,
+                )))
             }
             NodeKind::StagedFileWriteCommit(r#gen::StagedFileWriteCommitExecNode {
                 input,
@@ -1760,7 +1787,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 write_id,
                 overwrite_mode,
                 overwrite_static_prefix,
-                emit_written_files,
+                catalog_commit,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1785,47 +1812,25 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     },
                     r#gen::FileWriteOverwriteMode::Dynamic => FileWriteOverwriteMode::Dynamic,
                 };
+                let catalog_commit = catalog_commit.map(|commit| CatalogFileCommit {
+                    catalog_table: commit.catalog_table,
+                    table_url: commit.table_url,
+                    write_format: commit.write_format,
+                    partition_columns: commit.partition_columns,
+                    static_partition: commit
+                        .static_partition
+                        .into_iter()
+                        .map(|item| item.value)
+                        .collect(),
+                    replace_table_json: commit.replace_table_json,
+                });
                 Ok(Arc::new(StagedFileWriteCommitExec::new(
                     input,
                     object_store_url,
                     table_path,
                     write_id,
                     overwrite_mode,
-                    emit_written_files,
-                )))
-            }
-            NodeKind::CatalogPartitionCommit(r#gen::CatalogPartitionCommitExecNode {
-                input,
-                catalog_table,
-                table_url,
-                partition_columns,
-                static_partition,
-                mode,
-            }) => {
-                let input =
-                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
-                let mode = match r#gen::CatalogPartitionWriteMode::try_from(mode).map_err(|_| {
-                    plan_datafusion_err!("invalid catalog partition write mode: {mode}")
-                })? {
-                    r#gen::CatalogPartitionWriteMode::Append => CatalogPartitionWriteMode::Append,
-                    r#gen::CatalogPartitionWriteMode::OverwriteStatic => {
-                        CatalogPartitionWriteMode::OverwriteStatic
-                    }
-                    r#gen::CatalogPartitionWriteMode::OverwriteDynamic => {
-                        CatalogPartitionWriteMode::OverwriteDynamic
-                    }
-                };
-                let static_partition = static_partition
-                    .into_iter()
-                    .map(|item| item.value)
-                    .collect();
-                Ok(Arc::new(CatalogPartitionCommitExec::new(
-                    input,
-                    catalog_table,
-                    table_url,
-                    partition_columns,
-                    static_partition,
-                    mode,
+                    catalog_commit,
                 )))
             }
             NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input }) => {
@@ -4326,6 +4331,20 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     (r#gen::FileWriteOverwriteMode::Dynamic as i32, String::new())
                 }
             };
+            let catalog_commit = commit.catalog_commit().map(|c| r#gen::CatalogFileCommit {
+                catalog_table: c.catalog_table.clone(),
+                table_url: c.table_url.clone(),
+                write_format: c.write_format.clone(),
+                partition_columns: c.partition_columns.clone(),
+                static_partition: c
+                    .static_partition
+                    .iter()
+                    .map(|value| r#gen::OptionalPartitionValue {
+                        value: value.clone(),
+                    })
+                    .collect(),
+                replace_table_json: c.replace_table_json.clone(),
+            });
             NodeKind::FileWriteCommit(r#gen::FileWriteCommitExecNode {
                 input: try_encode_physical_plan_with_converter(
                     self,
@@ -4339,7 +4358,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 write_success_file: commit.write_success_file(),
                 overwrite_mode,
                 overwrite_static_prefix,
-                emit_written_files: commit.emit_written_files(),
+                catalog_commit,
+            })
+        } else if let Some(writer) = node.downcast_ref::<StagedFileWriteExec>() {
+            NodeKind::StagedFileWrite(r#gen::StagedFileWriteExecNode {
+                input: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    writer.input().clone(),
+                )?,
+                object_store_url: writer.object_store_url().as_str().to_string(),
+                staging_path: writer.staging_path().to_string(),
             })
         } else if let Some(commit) = node.downcast_ref::<StagedFileWriteCommitExec>() {
             let (overwrite_mode, overwrite_static_prefix) = match commit.overwrite_mode() {
@@ -4357,6 +4386,20 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     (r#gen::FileWriteOverwriteMode::Dynamic as i32, String::new())
                 }
             };
+            let catalog_commit = commit.catalog_commit().map(|c| r#gen::CatalogFileCommit {
+                catalog_table: c.catalog_table.clone(),
+                table_url: c.table_url.clone(),
+                write_format: c.write_format.clone(),
+                partition_columns: c.partition_columns.clone(),
+                static_partition: c
+                    .static_partition
+                    .iter()
+                    .map(|value| r#gen::OptionalPartitionValue {
+                        value: value.clone(),
+                    })
+                    .collect(),
+                replace_table_json: c.replace_table_json.clone(),
+            });
             NodeKind::StagedFileWriteCommit(r#gen::StagedFileWriteCommitExecNode {
                 input: try_encode_physical_plan_with_converter(
                     self,
@@ -4368,37 +4411,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 write_id: commit.write_id().as_hyphenated().to_string(),
                 overwrite_mode,
                 overwrite_static_prefix,
-                emit_written_files: commit.emit_written_files(),
-            })
-        } else if let Some(commit) = node.downcast_ref::<CatalogPartitionCommitExec>() {
-            let mode = match commit.mode() {
-                CatalogPartitionWriteMode::Append => {
-                    r#gen::CatalogPartitionWriteMode::Append as i32
-                }
-                CatalogPartitionWriteMode::OverwriteStatic => {
-                    r#gen::CatalogPartitionWriteMode::OverwriteStatic as i32
-                }
-                CatalogPartitionWriteMode::OverwriteDynamic => {
-                    r#gen::CatalogPartitionWriteMode::OverwriteDynamic as i32
-                }
-            };
-            NodeKind::CatalogPartitionCommit(r#gen::CatalogPartitionCommitExecNode {
-                input: try_encode_physical_plan_with_converter(
-                    self,
-                    proto_converter,
-                    commit.input().clone(),
-                )?,
-                catalog_table: commit.catalog_table().to_vec(),
-                table_url: commit.table_url().to_string(),
-                partition_columns: commit.partition_columns().to_vec(),
-                static_partition: commit
-                    .static_partition()
-                    .iter()
-                    .map(|value| r#gen::OptionalPartitionValue {
-                        value: value.clone(),
-                    })
-                    .collect(),
-                mode,
+                catalog_commit,
             })
         } else if let Some(barrier_exec) = node.downcast_ref::<BarrierExec>() {
             let preconditions = barrier_exec
@@ -10926,6 +10939,15 @@ mod tests {
         let table_path = object_store::path::Path::from("warehouse/t");
         let empty = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
 
+        let catalog_config = CatalogFileCommit {
+            catalog_table: vec!["glue".into(), "db".into(), "t".into()],
+            table_url: "s3://bucket/warehouse/t/".into(),
+            write_format: "parquet".into(),
+            partition_columns: vec!["p1".into(), "p2".into()],
+            static_partition: vec![Some("1".into()), None],
+            replace_table_json: Some("{\"mode\":\"CreateOrReplace\"}".into()),
+        };
+
         for mode in [
             FileWriteOverwriteMode::None,
             FileWriteOverwriteMode::Full,
@@ -10941,22 +10963,27 @@ mod tests {
                 write_id,
             )
             .with_overwrite_mode(mode.clone())
-            .with_emit_written_files(true);
+            .with_catalog_commit(Some(catalog_config.clone()));
             let bytes = try_encode_physical_plan(&codec, Arc::new(file_commit))?;
             let decoded = try_decode_physical_plan(&ctx, &codec, &bytes)?;
             let decoded = decoded
                 .downcast_ref::<FileWriteCommitExec>()
                 .ok_or_else(|| plan_datafusion_err!("expected FileWriteCommitExec"))?;
             assert_eq!(decoded.overwrite_mode(), &mode);
-            assert!(decoded.emit_written_files());
+            assert_eq!(decoded.catalog_commit(), Some(&catalog_config));
 
-            let staged_commit = StagedFileWriteCommitExec::new(
+            let staged_writer = Arc::new(StagedFileWriteExec::new(
                 Arc::clone(&empty) as Arc<dyn ExecutionPlan>,
+                store_url.clone(),
+                object_store::path::Path::from("warehouse/t/._sail_staging_test"),
+            ));
+            let staged_commit = StagedFileWriteCommitExec::new(
+                staged_writer,
                 store_url.clone(),
                 table_path.clone(),
                 write_id,
                 mode.clone(),
-                true,
+                Some(catalog_config.clone()),
             );
             let bytes = try_encode_physical_plan(&codec, Arc::new(staged_commit))?;
             let decoded = try_decode_physical_plan(&ctx, &codec, &bytes)?;
@@ -10964,28 +10991,17 @@ mod tests {
                 .downcast_ref::<StagedFileWriteCommitExec>()
                 .ok_or_else(|| plan_datafusion_err!("expected StagedFileWriteCommitExec"))?;
             assert_eq!(decoded.overwrite_mode(), &mode);
-            assert!(decoded.emit_written_files());
+            assert_eq!(decoded.catalog_commit(), Some(&catalog_config));
             assert_eq!(decoded.table_path(), &table_path);
+            let decoded_writer = decoded
+                .input()
+                .downcast_ref::<StagedFileWriteExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected StagedFileWriteExec"))?;
+            assert_eq!(
+                decoded_writer.staging_path(),
+                &object_store::path::Path::from("warehouse/t/._sail_staging_test")
+            );
         }
-
-        let catalog_commit = CatalogPartitionCommitExec::new(
-            empty,
-            vec!["glue".into(), "db".into(), "t".into()],
-            "s3://bucket/warehouse/t/".into(),
-            vec!["p1".into(), "p2".into()],
-            vec![Some("1".into()), None],
-            CatalogPartitionWriteMode::OverwriteStatic,
-        );
-        let bytes = try_encode_physical_plan(&codec, Arc::new(catalog_commit))?;
-        let decoded = try_decode_physical_plan(&ctx, &codec, &bytes)?;
-        let decoded = decoded
-            .downcast_ref::<CatalogPartitionCommitExec>()
-            .ok_or_else(|| plan_datafusion_err!("expected CatalogPartitionCommitExec"))?;
-        assert_eq!(decoded.catalog_table(), ["glue", "db", "t"]);
-        assert_eq!(decoded.table_url(), "s3://bucket/warehouse/t/");
-        assert_eq!(decoded.partition_columns(), ["p1", "p2"]);
-        assert_eq!(decoded.static_partition(), [Some("1".to_string()), None]);
-        assert_eq!(decoded.mode(), CatalogPartitionWriteMode::OverwriteStatic);
         Ok(())
     }
 

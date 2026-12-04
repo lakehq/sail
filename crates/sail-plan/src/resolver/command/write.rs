@@ -12,7 +12,7 @@ use datafusion_expr::{
     Projection, ScalarUDF, col, lit, when,
 };
 use sail_catalog::command::CatalogCommand;
-use sail_catalog::error::CatalogError;
+use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::lakehouse::LakehouseCreateRequest;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
@@ -28,7 +28,8 @@ use sail_common_datafusion::column_features::{
     ColumnFeatures, ColumnFeaturesBuilder, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
 };
 use sail_common_datafusion::datasource::{
-    BucketBy, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo, find_path_in_options,
+    BucketBy, CatalogFileCommit, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo,
+    find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_expr::ExprWithSource;
@@ -40,9 +41,6 @@ use sail_data_source::{parse_absolute_directory_url, resolve_listing_writer_url}
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
-use sail_logical_plan::catalog_partition_commit::{
-    CatalogPartitionCommitNode, CatalogPartitionWriteMode,
-};
 
 use super::delta::parse_delta_generation_expr;
 use crate::error::{PlanError, PlanResult};
@@ -295,6 +293,7 @@ impl PlanResolver<'_> {
             return Err(PlanError::todo("CLUSTER BY for write"));
         }
         let input_schema = input.schema().inner().clone();
+        let is_data_source_target = matches!(target, WriteTarget::DataSource);
         let is_overwrite_candidate = matches!(mode, WriteMode::Truncate)
             || matches!(
                 (&target, &mode),
@@ -321,13 +320,14 @@ impl PlanResolver<'_> {
             lakehouse_table: None,
             snapshot_pins: None,
             overwrite_static_partition: vec![],
-            emit_written_files: false,
+            catalog_commit: None,
         };
         let mut preconditions = vec![];
         let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
         let mut target_catalog_table: Option<Vec<String>> = None;
         let mut static_partition_filter: Vec<Option<String>> = vec![];
+        let mut deferred_replace_table_json: Option<String> = None;
         match target {
             WriteTarget::DataSource => {
                 if !table_properties.is_empty() {
@@ -338,6 +338,11 @@ impl PlanResolver<'_> {
                 if write_format.is_empty() {
                     write_format = self.config.default_table_file_format.clone();
                 }
+                sink_info.partition_by = Self::resolve_partition_columns_against_schema(
+                    sink_info.partition_by,
+                    input_schema.as_ref(),
+                    self.config.case_sensitive,
+                );
                 let should_rewrite_existing_delta_table_features =
                     !(matches!(&mode, WriteMode::ErrorIfExists | WriteMode::IgnoreIfExists)
                         || matches!(&mode, WriteMode::Replace { .. })
@@ -821,16 +826,41 @@ impl PlanResolver<'_> {
                         table_replacement = Some(replacement);
                     }
                     if table_replacement.is_none() {
-                        // A retried Delta overwrite may be a no-op. In that case
-                        // preserve the existing catalog entry as well as the data.
-                        skip_preconditions_on_empty_exec = info.is_some()
-                            && write_format.eq_ignore_ascii_case("delta")
-                            && matches!(mode, WriteMode::Replace { .. });
-                        let command = CatalogCommand::CreateTable {
-                            table: catalog_table,
-                            options: create_options,
-                        };
-                        preconditions.push(Arc::new(self.resolve_catalog_command(command)?));
+                        let manager = self.ctx.extension::<CatalogManager>()?;
+                        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                        let defer_file_table_replace = create_mode.is_replace()
+                            && manager.tracks_file_partitions(&catalog_table)?
+                            && registry
+                                .get_data_source_if_registered(&write_format)?
+                                .is_some_and(|source| source.supports_registered_partitions());
+                        if defer_file_table_replace {
+                            if info.is_none() && manager.get_view(&catalog_table).await.is_ok() {
+                                let name = catalog_table
+                                    .last()
+                                    .cloned()
+                                    .unwrap_or_else(|| catalog_table.join("."));
+                                return Err(
+                                    CatalogError::AlreadyExists(CatalogObject::View, name).into()
+                                );
+                            }
+                            deferred_replace_table_json =
+                                Some(serde_json::to_string(&create_options).map_err(|e| {
+                                    PlanError::internal(format!(
+                                        "failed to serialize table replacement options: {e}"
+                                    ))
+                                })?);
+                        } else {
+                            // A retried Delta overwrite may be a no-op. In that case
+                            // preserve the existing catalog entry as well as the data.
+                            skip_preconditions_on_empty_exec = info.is_some()
+                                && write_format.eq_ignore_ascii_case("delta")
+                                && matches!(mode, WriteMode::Replace { .. });
+                            let command = CatalogCommand::CreateTable {
+                                table: catalog_table,
+                                options: create_options,
+                            };
+                            preconditions.push(Arc::new(self.resolve_catalog_command(command)?));
+                        }
                     }
                 }
 
@@ -859,10 +889,15 @@ impl PlanResolver<'_> {
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let data_source = registry.get_data_source(&write_format)?;
         if data_source.supports_registered_partitions() {
-            let explicit_overwrite_mode =
-                Self::take_listing_partition_overwrite_mode(&mut sink_info.options)?;
-            let dynamic_overwrite =
-                explicit_overwrite_mode.unwrap_or(self.config.dynamic_partition_overwrite);
+            let explicit_overwrite_mode = Self::take_listing_partition_overwrite_mode(
+                &mut sink_info.options,
+                is_data_source_target,
+            )?;
+            let dynamic_overwrite = if is_data_source_target {
+                explicit_overwrite_mode.unwrap_or(self.config.dynamic_partition_overwrite)
+            } else {
+                self.config.dynamic_partition_overwrite
+            };
             if is_overwrite_candidate
                 && matches!(sink_info.mode, SinkMode::Overwrite)
                 && !sink_info.partition_by.is_empty()
@@ -891,19 +926,14 @@ impl PlanResolver<'_> {
         }
         sink_info.input = input;
         sink_info.snapshot_pins = state.existing_lake_snapshot_pins();
-        let catalog_commit = if let Some(catalog_table) = target_catalog_table
+        if let Some(catalog_table) = target_catalog_table
             && data_source.supports_registered_partitions()
-            && !sink_info.partition_by.is_empty()
+            && (!sink_info.partition_by.is_empty() || deferred_replace_table_json.is_some())
             && self
                 .ctx
                 .extension::<CatalogManager>()?
                 .tracks_file_partitions(&catalog_table)?
         {
-            let commit_mode = match sink_info.mode {
-                SinkMode::Overwrite => CatalogPartitionWriteMode::OverwriteStatic,
-                SinkMode::OverwritePartitions => CatalogPartitionWriteMode::OverwriteDynamic,
-                _ => CatalogPartitionWriteMode::Append,
-            };
             let partition_columns: Vec<String> = sink_info
                 .partition_by
                 .iter()
@@ -912,43 +942,21 @@ impl PlanResolver<'_> {
             if static_partition_filter.len() != partition_columns.len() {
                 static_partition_filter = vec![None; partition_columns.len()];
             }
-            let path = find_path_in_options(&sink_info.options).ok_or_else(|| {
-                PlanError::internal("missing path for catalog-tracked partitioned table")
-            })?;
+            let path = find_path_in_options(&sink_info.options)
+                .ok_or_else(|| PlanError::internal("missing path for catalog-tracked table"))?;
             let table_url = resolve_listing_writer_url(path)?.to_string();
-            sink_info.emit_written_files = true;
-            Some((
+            sink_info.catalog_commit = Some(CatalogFileCommit {
                 catalog_table,
                 table_url,
+                write_format: data_source.name().to_string(),
                 partition_columns,
-                static_partition_filter,
-                commit_mode,
-            ))
-        } else {
-            None
-        };
-        let mut plan = data_source
-            .create_writer(&self.ctx.state(), sink_info)
-            .await?;
-        if let Some((
-            catalog_table,
-            table_url,
-            partition_columns,
-            static_partition_filter,
-            commit_mode,
-        )) = catalog_commit
-        {
-            plan = LogicalPlan::Extension(Extension {
-                node: Arc::new(CatalogPartitionCommitNode::new(
-                    Arc::new(plan),
-                    catalog_table,
-                    table_url,
-                    partition_columns,
-                    static_partition_filter,
-                    commit_mode,
-                )),
+                static_partition: static_partition_filter,
+                replace_table_json: deferred_replace_table_json,
             });
         }
+        let plan = data_source
+            .create_writer(&self.ctx.state(), sink_info)
+            .await?;
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(
                 BarrierNode::new(preconditions, Arc::new(plan))
@@ -2229,8 +2237,37 @@ impl PlanResolver<'_> {
         })
     }
 
+    fn resolve_partition_columns_against_schema(
+        partition_by: Vec<CatalogPartitionField>,
+        schema: &Schema,
+        case_sensitive: bool,
+    ) -> Vec<CatalogPartitionField> {
+        partition_by
+            .into_iter()
+            .map(|mut field| {
+                let resolved = schema
+                    .fields()
+                    .iter()
+                    .find(|f| f.name() == &field.column)
+                    .or_else(|| {
+                        (!case_sensitive).then(|| {
+                            schema
+                                .fields()
+                                .iter()
+                                .find(|f| f.name().eq_ignore_ascii_case(&field.column))
+                        })?
+                    });
+                if let Some(col) = resolved {
+                    field.column = col.name().clone();
+                }
+                field
+            })
+            .collect()
+    }
+
     fn take_listing_partition_overwrite_mode(
         options: &mut [OptionLayer],
+        validate: bool,
     ) -> PlanResult<Option<bool>> {
         let mut last_value = None;
         for layer in options.iter_mut() {
@@ -2246,6 +2283,9 @@ impl PlanResolver<'_> {
                     }
                 });
             }
+        }
+        if !validate {
+            return Ok(None);
         }
         match last_value.as_deref().map(str::trim) {
             None => Ok(None),

@@ -52,7 +52,9 @@ use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
-use crate::listing::staged_commit::{StagedFileWriteCommitExec, staging_directory_path};
+use crate::listing::staged_commit::{
+    StagedFileWriteCommitExec, StagedFileWriteExec, staging_directory_path,
+};
 use crate::listing::table::ListingTableSource;
 use crate::listing::utils::{
     has_hidden_path_component, in_partition_directories, is_direct_input, is_metadata_file,
@@ -250,37 +252,33 @@ async fn plan_file_write(
         format,
         url,
         overwrite,
-        emit_written_files,
+        catalog_commit,
         partition_by,
         sort_by,
     } = node.options();
     let table_path = ListingTableUrl::try_new(url.clone(), None)?;
     let object_store_url = table_path.object_store();
     let input_schema = physical_input.schema();
-    // Resolve partition column names against the input schema (case-insensitive fallback)
-    // while keeping the declared partition_by order.
+    // Partition column names are already resolved using the session case-sensitivity setting
+    // during logical planning. Keep exact names in the declared partition_by order.
     let table_partition_cols = partition_by
         .iter()
         .map(|field| {
-            let resolved_name = input_schema
-                .fields()
-                .iter()
-                .find(|f| f.name() == &field.column)
-                .or_else(|| {
+            if input_schema.index_of(&field.column).is_err() {
+                return datafusion_common::plan_err!(
+                    "partition column '{}' does not exist in schema {}",
+                    field.column,
                     input_schema
-                        .fields()
-                        .iter()
-                        .find(|f| f.name().eq_ignore_ascii_case(&field.column))
-                })
-                .map_or_else(|| field.column.clone(), |f| f.name().clone());
-            (resolved_name, DataType::Null)
+                );
+            }
+            Ok((field.column.clone(), DataType::Null))
         })
-        .collect::<Vec<_>>();
+        .collect::<datafusion_common::Result<Vec<_>>>()?;
     // The file sink of DataFusion takes the values of the partition columns
     // as the strings that it writes in the names of the partition directories.
     let writes_table_directory = format.writes_table_directory();
     let use_staged_commit = !writes_table_directory
-        && (*emit_written_files
+        && (catalog_commit.is_some()
             || matches!(
                 overwrite,
                 FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic
@@ -314,9 +312,9 @@ async fn plan_file_write(
         Arc::new(ProjectionExec::try_new(exprs, physical_input)?)
     };
     let write_id = Uuid::new_v4();
+    let staging_dir = staging_directory_path(table_path.prefix(), &write_id);
     let (sink_url, sink_table_path) = if use_staged_commit {
         let mut staged_url = url.clone();
-        let staging_dir = staging_directory_path(table_path.prefix(), &write_id);
         let staging_name = staging_dir.filename().unwrap_or_default().to_string();
         {
             let mut segments = staged_url.path_segments_mut().map_err(|_| {
@@ -353,7 +351,7 @@ async fn plan_file_write(
                 sort_order,
                 write_id,
                 overwrite: overwrite.clone(),
-                emit_written_files: *emit_written_files,
+                catalog_commit: catalog_commit.clone(),
             },
         )
         .await?;
@@ -363,13 +361,18 @@ async fn plan_file_write(
         Arc::new(HivePartitionWriteExec::new(plan))
     };
     if use_staged_commit {
-        Ok(Arc::new(StagedFileWriteCommitExec::new(
+        let staged_writer = Arc::new(StagedFileWriteExec::new(
             plan,
+            object_store_url.clone(),
+            staging_dir,
+        ));
+        Ok(Arc::new(StagedFileWriteCommitExec::new(
+            staged_writer,
             object_store_url,
             table_path.prefix().clone(),
             write_id,
             overwrite.clone(),
-            *emit_written_files,
+            catalog_commit.clone(),
         )))
     } else if matches!(overwrite, FileWriteOverwriteMode::Full) && !writes_table_directory {
         let delete = Arc::new(FileDeleteExec::new(

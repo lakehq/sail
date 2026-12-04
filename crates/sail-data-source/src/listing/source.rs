@@ -22,8 +22,8 @@ use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStore};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
-    DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode, SourceInfo,
-    find_path_in_options, get_partition_columns_and_file_schema,
+    CatalogFileCommit, DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode,
+    SourceInfo, find_path_in_options, get_partition_columns_and_file_schema,
 };
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
@@ -156,8 +156,8 @@ pub struct ListingSinkInput {
     /// How the write replaces existing content in the table directory.
     /// This is for the formats that replace the content themselves.
     pub overwrite: FileWriteOverwriteMode,
-    /// Whether the commit emits written `(partition_path, file_path)` rows for catalog sync.
-    pub emit_written_files: bool,
+    /// External catalog table and partition commit configuration, if tracked.
+    pub catalog_commit: Option<CatalogFileCommit>,
 }
 
 /// A trait for format-specific logic for writing listing files.
@@ -495,7 +495,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             identity_columns_to_track: _,
             snapshot_pins: _,
             overwrite_static_partition,
-            emit_written_files,
+            catalog_commit,
         } = info;
         let catalog_managed = lakehouse_table.is_some();
         if bucket_by.is_some() {
@@ -550,7 +550,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     format: Arc::new(write_format),
                     url,
                     overwrite,
-                    emit_written_files,
+                    catalog_commit,
                     partition_by,
                     sort_by: sort_order,
                 },

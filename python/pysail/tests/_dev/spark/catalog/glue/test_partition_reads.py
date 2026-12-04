@@ -535,11 +535,77 @@ def test_read_spark_hive_provider_and_crawler_csv_table(spark, moto_endpoint, tm
                 "StorageDescriptor": {"Location": f"file://{part_dir}"},
             },
         )
+        # Partition repeating the table LazySimpleSerDe descriptor without classification=csv.
+        part_beta = tmp_path / "p=beta"
+        part_beta.mkdir(parents=True)
+        (part_beta / "data.csv").write_text("id|label\n3|third\n")
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["beta"],
+                "StorageDescriptor": {
+                    "Location": f"file://{part_beta}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                        "Parameters": {"field.delim": "|"},
+                    },
+                },
+            },
+        )
         df = spark.table(f"test_db.{name}")
         rows = df.orderBy("id").collect()
-        assert rows == [(1, "first", "alpha"), (2, "second", "alpha")]
+        assert rows == [(1, "first", "alpha"), (2, "second", "alpha"), (3, "third", "beta")]
         assert spark.table(f"test_db.{name}").where("p = 'alpha'").count() == 2
+        assert spark.table(f"test_db.{name}").where("p = 'beta'").collect() == [(3, "third", "beta")]
         assert spark.table(f"test_db.{name}").where("NULL").collect() == []
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_read_spark_csv_provider_alias_with_options(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "spark_csv_provider_alias"
+    part_dir = tmp_path / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text("id;label\n10;ten\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "spark.sql.sources.provider": "org.apache.spark.sql.csv",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "Location": tmp_path.as_uri(),
+                "SerdeInfo": {
+                    "Parameters": {
+                        "delimiter": ";",
+                        "header": "true",
+                    },
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
+            },
+        )
+        assert spark.table(f"test_db.{name}").collect() == [(10, "ten", 1)]
     finally:
         glue.delete_table(DatabaseName="test_db", Name=name)
 
