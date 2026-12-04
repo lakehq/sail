@@ -73,8 +73,8 @@ pub fn scoped_listing_url(url: &ListingTableUrl, session_id: &str) -> ListingTab
 }
 
 /// Evicts cached file listings on `object_store_url` (within `session_id` for `memory`
-/// stores, or shared across sessions otherwise) whose path is an ancestor of, equal to,
-/// or a descendant of `prefix`.
+/// stores, or shared across sessions otherwise), as well as unscoped entries (`table: None`),
+/// whose path is an ancestor of, equal to, or a descendant of `prefix`.
 pub fn invalidate_listing_cache_prefix(
     cache: &ListFilesCache,
     object_store_url: &ObjectStoreUrl,
@@ -82,9 +82,8 @@ pub fn invalidate_listing_cache_prefix(
     prefix: &Path,
 ) {
     let scope = TableReference::bare(cache_scope(object_store_url, session_id).as_ref());
-    let is_memory = object_store_url.as_str().starts_with("memory:");
     for key in cache.list_entries().into_keys() {
-        let same_scope = key.table.as_ref() == Some(&scope) || (!is_memory && key.table.is_none());
+        let same_scope = key.table.is_none() || key.table.as_ref() == Some(&scope);
         if same_scope && (key.path.prefix_matches(prefix) || prefix.prefix_matches(&key.path)) {
             cache.remove(&key);
         }
@@ -187,12 +186,14 @@ impl Cache<Path, CachedFileMetadataEntry> for ObjectStoreScopedFileMetadataCache
 mod tests {
     use std::any::Any;
 
+    use datafusion::execution::cache::TableScopedPath;
     use datafusion::execution::cache::cache_manager::{
-        CacheManager, CacheManagerConfig, FileMetadata,
+        CacheManager, CacheManagerConfig, CachedFileList, FileMetadata,
     };
     use object_store::ObjectMeta;
 
     use super::*;
+    use crate::file_listing_cache::MokaFileListingCache;
 
     struct TestFileMetadata;
 
@@ -320,61 +321,106 @@ mod tests {
 
     #[test]
     fn invalidate_listing_cache_prefix_evicts_overlapping_prefixes_in_scope() -> Result<()> {
-        use datafusion::execution::cache::TableScopedPath;
-        use datafusion::execution::cache::cache_manager::CachedFileList;
-
-        use crate::file_listing_cache::MokaFileListingCache;
-
         let cache = MokaFileListingCache::new(None, None);
-        let put = |url: &str, session: &str, path: &str| -> Result<TableScopedPath> {
-            let listing = ListingTableUrl::parse(format!("{url}/{path}/"))?;
+        let put = |url: &str, session: &str, path: &Path| -> Result<TableScopedPath> {
+            let listing = ListingTableUrl::parse(format!("{url}/"))?;
             let key = TableScopedPath {
                 table: Some(listing_table_ref(&listing, session)),
-                path: Path::from(path),
+                path: path.clone(),
             };
             cache.put(&key, CachedFileList::new(vec![]));
             Ok(key)
+        };
+        let put_unscoped = |path: &Path| -> TableScopedPath {
+            let key = TableScopedPath {
+                table: None,
+                path: path.clone(),
+            };
+            cache.put(&key, CachedFileList::new(vec![]));
+            key
         };
 
         let s3_a = ObjectStoreUrl::parse("s3://bucket-a")?;
         let memory = ObjectStoreUrl::parse("memory://")?;
 
-        let parent = put("s3://bucket-a", "s1", "warehouse/table")?;
-        let child = put("s3://bucket-a", "s1", "warehouse/table/p=1")?;
-        let sibling = put("s3://bucket-a", "s1", "warehouse/table_other")?;
-        let other_bucket = put("s3://bucket-b", "s1", "warehouse/table")?;
-        let mem_s1 = put("memory://", "s1", "warehouse/table")?;
-        let mem_s2 = put("memory://", "s2", "warehouse/table")?;
-        let unscoped = TableScopedPath {
-            table: None,
-            path: Path::from("warehouse/table/p=2"),
-        };
-        cache.put(&unscoped, CachedFileList::new(vec![]));
+        let root_s3 = put("s3://bucket-a", "s1", &Path::default())?;
+        let parent = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
+        let exact = put("s3://bucket-a", "s1", &Path::from("warehouse/table/p=2"))?;
+        let child = put("s3://bucket-a", "s1", &Path::from("warehouse/table/p=1"))?;
+        let sibling = put("s3://bucket-a", "s1", &Path::from("warehouse/table_other"))?;
+        let other_bucket = put("s3://bucket-b", "s1", &Path::from("warehouse/table"))?;
+        let unscoped_s3 = put_unscoped(&Path::from("warehouse/table/p=2"));
+        let unscoped_sibling = put_unscoped(&Path::from("warehouse/table_other"));
 
-        // Writing a child partition evicts the cached parent listing, leaving siblings and other
-        // buckets untouched.
+        // Writing a child partition evicts cached root, parent, and unscoped overlapping entries,
+        // leaving siblings and other buckets untouched.
         invalidate_listing_cache_prefix(
             &cache,
             &s3_a,
             "s2",
             &Path::from("warehouse/table/p=2/sub"),
         );
+        assert!(!cache.contains_key(&root_s3));
         assert!(!cache.contains_key(&parent));
-        assert!(!cache.contains_key(&unscoped));
+        assert!(!cache.contains_key(&exact));
+        assert!(!cache.contains_key(&unscoped_s3));
         assert!(cache.contains_key(&child));
         assert!(cache.contains_key(&sibling));
+        assert!(cache.contains_key(&unscoped_sibling));
         assert!(cache.contains_key(&other_bucket));
 
-        // Overwriting the parent table evicts cached child partition listings.
+        // Exact-path match evicts the exact entry and any descendant while sparing siblings.
+        let exact_table = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
         invalidate_listing_cache_prefix(&cache, &s3_a, "s1", &Path::from("warehouse/table"));
+        assert!(!cache.contains_key(&exact_table));
         assert!(!cache.contains_key(&child));
         assert!(cache.contains_key(&sibling));
         assert!(cache.contains_key(&other_bucket));
 
-        // Memory-store invalidation stays isolated to the session.
+        // Writing at empty/root prefix evicts all descendant listings in that store while sparing
+        // other buckets and sessions.
+        let mem_s1_root_target = put("memory://", "s1", &Path::from("warehouse/table"))?;
+        let mem_s2_root_target = put("memory://", "s2", &Path::from("warehouse/table"))?;
+        invalidate_listing_cache_prefix(&cache, &s3_a, "s1", &Path::default());
+        assert!(!cache.contains_key(&sibling));
+        assert!(!cache.contains_key(&unscoped_sibling));
+        assert!(cache.contains_key(&other_bucket));
+        assert!(cache.contains_key(&mem_s1_root_target));
+        assert!(cache.contains_key(&mem_s2_root_target));
+
+        // Memory-store invalidation stays isolated to the session while also evicting unscoped
+        // (`table: None`) overlapping entries.
+        let unscoped_mem = put_unscoped(&Path::from("warehouse/table/p=9"));
+        let mem_s1_root = put("memory://", "s1", &Path::default())?;
+        let mem_s2_root = put("memory://", "s2", &Path::default())?;
         invalidate_listing_cache_prefix(&cache, &memory, "s1", &Path::from("warehouse/table"));
-        assert!(!cache.contains_key(&mem_s1));
-        assert!(cache.contains_key(&mem_s2));
+        assert!(!cache.contains_key(&mem_s1_root_target));
+        assert!(!cache.contains_key(&mem_s1_root));
+        assert!(!cache.contains_key(&unscoped_mem));
+        assert!(cache.contains_key(&mem_s2_root_target));
+        assert!(cache.contains_key(&mem_s2_root));
+
+        // Percent-encoded partition segments match ancestors/exact/descendants without colliding
+        // with sibling prefixes sharing the same string prefix.
+        let encoded_listing = ListingTableUrl::parse("s3://bucket-a/warehouse/table/p=a%20b/")?;
+        let encoded_path = encoded_listing.prefix().clone();
+        let encoded_parent = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
+        let encoded_exact = put("s3://bucket-a", "s1", &encoded_path)?;
+        let encoded_child = put(
+            "s3://bucket-a",
+            "s1",
+            &encoded_path.clone().join("part-0.parquet"),
+        )?;
+        let encoded_sibling = put(
+            "s3://bucket-a",
+            "s1",
+            ListingTableUrl::parse("s3://bucket-a/warehouse/table/p=a%20b_other/")?.prefix(),
+        )?;
+        invalidate_listing_cache_prefix(&cache, &s3_a, "s1", &encoded_path);
+        assert!(!cache.contains_key(&encoded_parent));
+        assert!(!cache.contains_key(&encoded_exact));
+        assert!(!cache.contains_key(&encoded_child));
+        assert!(cache.contains_key(&encoded_sibling));
         Ok(())
     }
 }

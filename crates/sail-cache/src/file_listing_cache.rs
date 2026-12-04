@@ -10,8 +10,14 @@ use datafusion::execution::cache::{
 use log::debug;
 use moka::sync::Cache;
 
+#[derive(Clone)]
+struct CachedEntry {
+    value: CachedFileList,
+    size_bytes: usize,
+}
+
 pub struct MokaFileListingCache {
-    objects: Cache<TableScopedPath, CachedFileList>,
+    objects: Cache<TableScopedPath, CachedEntry>,
     ttl: Option<Duration>,
     max_entries: Option<u64>,
 }
@@ -45,17 +51,19 @@ impl MokaFileListingCache {
 
 impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     fn get(&self, k: &TableScopedPath) -> Option<CachedFileList> {
-        self.objects.get(k)
+        self.objects.get(k).map(|entry| entry.value)
     }
 
     fn put(&self, key: &TableScopedPath, value: CachedFileList) -> Option<CachedFileList> {
-        let previous = self.objects.get(key);
-        self.objects.insert(key.clone(), value);
+        let previous = self.objects.get(key).map(|entry| entry.value);
+        let size_bytes = value.size();
+        self.objects
+            .insert(key.clone(), CachedEntry { value, size_bytes });
         previous
     }
 
     fn remove(&self, k: &TableScopedPath) -> Option<CachedFileList> {
-        self.objects.remove(k)
+        self.objects.remove(k).map(|entry| entry.value)
     }
 
     fn contains_key(&self, k: &TableScopedPath) -> bool {
@@ -95,12 +103,12 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     fn list_entries(&self) -> HashMap<TableScopedPath, CacheEntryInfo<CachedFileList>> {
         self.objects
             .iter()
-            .map(|(table_scoped_path, cached)| {
+            .map(|(table_scoped_path, entry)| {
                 (
                     (*table_scoped_path).clone(),
                     CacheEntryInfo {
-                        size_bytes: cached.size(),
-                        value: cached,
+                        size_bytes: entry.size_bytes,
+                        value: entry.value,
                         hits: 0,
                         expires: None,
                     },
@@ -158,5 +166,47 @@ mod tests {
             cache.get(&key).unwrap().files.first().unwrap().clone(),
             meta.clone()
         );
+    }
+
+    #[test]
+    fn test_file_listing_cache_list_entries_reports_cached_size_and_value() {
+        let meta = ObjectMeta {
+            location: object_store::path::Path::from("warehouse/table/part-0.parquet"),
+            last_modified: DateTime::parse_from_rfc3339("2022-09-27T22:36:00+02:00")
+                .unwrap()
+                .into(),
+            size: 2048,
+            e_tag: Some("etag-1".to_string()),
+            version: None,
+        };
+        let cached = CachedFileList::new(vec![meta.clone()]);
+        let expected_size = cached.size();
+
+        let cache = MokaFileListingCache::new(None, None);
+        let key = TableScopedPath {
+            table: Some(TableReference::bare("s3://bucket-a")),
+            path: object_store::path::Path::from("warehouse/table"),
+        };
+        assert!(cache.put(&key, cached).is_none());
+
+        let entries = cache.list_entries();
+        assert_eq!(entries.len(), 1);
+        let entry = entries.get(&key).unwrap();
+        assert_eq!(entry.size_bytes, expected_size);
+        assert_eq!(entry.value.files.as_ref(), &[meta]);
+
+        let updated = CachedFileList::new(vec![]);
+        let updated_size = updated.size();
+        let previous = cache.put(&key, updated).unwrap();
+        assert_eq!(previous.files.len(), 1);
+
+        let entries = cache.list_entries();
+        let entry = entries.get(&key).unwrap();
+        assert_eq!(entry.size_bytes, updated_size);
+        assert!(entry.value.files.is_empty());
+
+        let removed = cache.remove(&key).unwrap();
+        assert!(removed.files.is_empty());
+        assert!(cache.list_entries().is_empty());
     }
 }

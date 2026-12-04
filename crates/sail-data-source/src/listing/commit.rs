@@ -30,6 +30,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use sail_cache::scope::invalidate_listing_cache_prefix;
 use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
 use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
 use tokio::sync::oneshot;
@@ -500,6 +501,21 @@ impl std::fmt::Debug for ListingCacheInvalidation {
     }
 }
 
+struct InvalidateCacheOnDrop<'a>(&'a WriteCommit);
+
+impl Drop for InvalidateCacheOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(inv) = &self.0.cache_invalidation {
+            invalidate_listing_cache_prefix(
+                inv.cache.as_ref(),
+                &inv.object_store_url,
+                &inv.session_id,
+                &self.0.table_path,
+            );
+        }
+    }
+}
+
 /// The commit of a write: the work that makes the staged files of the writer
 /// tasks visible, or that removes them.
 #[derive(Debug, Clone)]
@@ -914,17 +930,10 @@ impl WriteCommit {
     async fn commit_files(&self, files: Vec<StagedFile>, any_retried: bool) -> Result<()> {
         let commit = self.clone();
         run_to_end(async move {
+            let _invalidate = InvalidateCacheOnDrop(&commit);
             let result = commit.clone().publish(files).await;
             if any_retried {
                 commit.remove_leftover().await;
-            }
-            if let Some(inv) = &commit.cache_invalidation {
-                sail_cache::scope::invalidate_listing_cache_prefix(
-                    inv.cache.as_ref(),
-                    &inv.object_store_url,
-                    &inv.session_id,
-                    &commit.table_path,
-                );
             }
             result
         })
@@ -1749,9 +1758,15 @@ impl ExecutionPlan for FileWriteCommitExec {
 mod tests {
     use bytes::Bytes;
     use datafusion::arrow::array::StringArray;
+    use datafusion::datasource::listing::ListingTableUrl;
+    use datafusion::execution::cache::cache_manager::{CacheManagerConfig, CachedFileList};
+    use datafusion::execution::cache::{Cache, TableScopedPath};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionConfig;
     use futures::stream::BoxStream;
     use object_store::multipart::MultipartStore;
+    use sail_cache::file_listing_cache::MokaFileListingCache;
+    use sail_cache::scope::listing_table_ref;
     use sail_common_datafusion::error::{
         CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
     };
@@ -4141,54 +4156,19 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_commit_exec_invalidates_listing_cache_prefixes() -> Result<()> {
-        use datafusion::datasource::listing::ListingTableUrl;
-        use datafusion::execution::cache::cache_manager::{CacheManagerConfig, CachedFileList};
-        use datafusion::execution::cache::{Cache, TableScopedPath};
-        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-        use sail_cache::file_listing_cache::MokaFileListingCache;
-        use sail_cache::scope::listing_table_ref;
-
-        let write = TestWrite::new(Mode::Rename);
-        let cache = Arc::new(MokaFileListingCache::new(None, None));
-        let cache_config = CacheManagerConfig::default()
-            .with_file_statistics_cache(None)
-            .with_list_files_cache(Some(Arc::clone(&cache) as Arc<ListFilesCache>));
+    fn task_context_with_listing_cache(
+        session_id: &str,
+        url: &ObjectStoreUrl,
+        store: Arc<dyn ObjectStore>,
+        cache: Arc<MokaFileListingCache>,
+    ) -> Result<Arc<TaskContext>> {
+        let cache_config =
+            CacheManagerConfig::default().with_list_files_cache(Some(cache as Arc<ListFilesCache>));
         let runtime_env = RuntimeEnvBuilder::new()
             .with_cache_manager(cache_config)
             .build_arc()?;
-        let url = ObjectStoreUrl::parse("memory://")?;
-        runtime_env.register_object_store(
-            url.as_ref(),
-            Arc::clone(&write.store) as Arc<dyn ObjectStore>,
-        );
-
-        let session_id = "sess-1";
-        let put_key = |sess: &str, p: &str| -> Result<TableScopedPath> {
-            let suffix = if p.is_empty() {
-                String::new()
-            } else {
-                format!("{p}/")
-            };
-            let listing = ListingTableUrl::parse(format!("memory:///{suffix}"))?;
-            let key = TableScopedPath {
-                table: Some(listing_table_ref(&listing, sess)),
-                path: Path::from(p),
-            };
-            cache.put(&key, CachedFileList::new(vec![]));
-            Ok(key)
-        };
-        let parent_key = put_key(session_id, "")?;
-        let exact_key = put_key(session_id, "table")?;
-        let child_key = put_key(session_id, "table/p=1")?;
-        let sibling_key = put_key(session_id, "table_other")?;
-        let other_sess_key = put_key("sess-2", "table")?;
-
-        let staged = write.stage("table/a.parquet").await?;
-        let input = TestInput::new(vec![vec![staged]], End::Ends);
-        let plan = commit_exec(&input, false)?;
-        let ctx = Arc::new(TaskContext::new(
+        runtime_env.register_object_store(url.as_ref(), store);
+        Ok(Arc::new(TaskContext::new(
             None,
             session_id.to_string(),
             SessionConfig::new(),
@@ -4197,13 +4177,170 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
             runtime_env,
-        ));
-        assert_eq!(count(plan.execute(0, ctx)?).await?, vec![10]);
+        )))
+    }
+
+    fn put_listing_cache_entry(
+        cache: &MokaFileListingCache,
+        listing_url: &ListingTableUrl,
+        session_id: &str,
+        path: &str,
+    ) -> TableScopedPath {
+        let key = TableScopedPath {
+            table: Some(listing_table_ref(listing_url, session_id)),
+            path: Path::from(path),
+        };
+        cache.put(&key, CachedFileList::new(vec![]));
+        key
+    }
+
+    #[tokio::test]
+    async fn test_commit_exec_invalidates_listing_cache_prefixes() -> Result<()> {
+        let memory_url = ObjectStoreUrl::parse("memory://")?;
+        let memory_listing = ListingTableUrl::parse("memory:///")?;
+        let session_id = "sess-1";
+
+        for overwrite in [false, true] {
+            let write = TestWrite::new(Mode::Rename);
+            write.put("table/old.parquet").await?;
+            let cache = Arc::new(MokaFileListingCache::new(None, None));
+            let ctx = task_context_with_listing_cache(
+                session_id,
+                &memory_url,
+                Arc::clone(&write.store) as Arc<dyn ObjectStore>,
+                Arc::clone(&cache),
+            )?;
+
+            let parent_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "");
+            let exact_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table");
+            let child_key =
+                put_listing_cache_entry(&cache, &memory_listing, session_id, "table/p=1");
+            let sibling_key =
+                put_listing_cache_entry(&cache, &memory_listing, session_id, "table_other");
+            let other_sess_key =
+                put_listing_cache_entry(&cache, &memory_listing, "sess-2", "table");
+
+            let staged = write.stage("table/a.parquet").await?;
+            let input = TestInput::new(vec![vec![staged]], End::Ends);
+            let plan = commit_exec(&input, overwrite)?;
+            assert_eq!(count(plan.execute(0, ctx)?).await?, vec![10]);
+            assert_eq!(
+                write
+                    .store
+                    .objects()
+                    .await?
+                    .iter()
+                    .any(|p| p == "table/old.parquet"),
+                !overwrite
+            );
+
+            assert!(!cache.contains_key(&parent_key), "overwrite={overwrite}");
+            assert!(!cache.contains_key(&exact_key), "overwrite={overwrite}");
+            assert!(!cache.contains_key(&child_key), "overwrite={overwrite}");
+            assert!(cache.contains_key(&sibling_key), "overwrite={overwrite}");
+            assert!(cache.contains_key(&other_sess_key), "overwrite={overwrite}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_commit_exec_invalidates_listing_cache_on_failed_publish_and_panic() -> Result<()>
+    {
+        let memory_url = ObjectStoreUrl::parse("memory://")?;
+        let memory_listing = ListingTableUrl::parse("memory:///")?;
+        let session_id = "sess-1";
+
+        // Failed `publish` (injected RENAME error) still invalidates overlapping prefixes.
+        let write = TestWrite::new(Mode::Rename);
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let ctx = task_context_with_listing_cache(
+            session_id,
+            &memory_url,
+            Arc::clone(&write.store) as Arc<dyn ObjectStore>,
+            Arc::clone(&cache),
+        )?;
+        let parent_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "");
+        let exact_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table");
+        let child_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table/p=1");
+        let sibling_key =
+            put_listing_cache_entry(&cache, &memory_listing, session_id, "table_other");
+        let other_sess_key = put_listing_cache_entry(&cache, &memory_listing, "sess-2", "table");
+
+        let staged = write.stage("table/a.parquet").await?;
+        write.store.fail("RENAME", 0);
+        let input = TestInput::new(vec![vec![staged]], End::Ends);
+        let plan = commit_exec(&input, false)?;
+        assert!(count(plan.execute(0, ctx)?).await.is_err());
+
         assert!(!cache.contains_key(&parent_key));
         assert!(!cache.contains_key(&exact_key));
         assert!(!cache.contains_key(&child_key));
         assert!(cache.contains_key(&sibling_key));
         assert!(cache.contains_key(&other_sess_key));
+
+        // Panic inside the spawned commit task still invalidates via `InvalidateCacheOnDrop`.
+        let sweep_store = InstrumentedSweepStore::new();
+        sweep_store
+            .panic_on_next_list
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let panic_cache = Arc::new(MokaFileListingCache::new(None, None));
+        let panic_key = put_listing_cache_entry(&panic_cache, &memory_listing, session_id, "table");
+        let panic_sibling =
+            put_listing_cache_entry(&panic_cache, &memory_listing, session_id, "table_other");
+        let commit = WriteCommit {
+            publisher: Publisher::Rename {
+                store: Arc::clone(&sweep_store) as Arc<dyn ObjectStore>,
+            },
+            table_path: Path::from("table"),
+            write_id: WRITE_ID,
+            overwrite: false,
+            write_success_file: false,
+            local_fs_root: false,
+            cache_invalidation: Some(ListingCacheInvalidation {
+                cache: Arc::clone(&panic_cache) as Arc<ListFilesCache>,
+                object_store_url: memory_url,
+                session_id: session_id.to_string(),
+            }),
+        };
+        assert!(commit.commit_files(vec![], true).await.is_err());
+        assert!(!panic_cache.contains_key(&panic_key));
+        assert!(panic_cache.contains_key(&panic_sibling));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_commit_exec_invalidates_file_store_cache_across_sessions() -> Result<()> {
+        let write = TestWrite::new(Mode::Rename);
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let file_url = ObjectStoreUrl::parse("file:///")?;
+        let file_listing = ListingTableUrl::parse("file:///")?;
+
+        // Session A populates the shared listing cache for `file:///`.
+        let sess_a_parent = put_listing_cache_entry(&cache, &file_listing, "sess-a", "");
+        let sess_a_exact = put_listing_cache_entry(&cache, &file_listing, "sess-a", "table");
+        let sess_a_child = put_listing_cache_entry(&cache, &file_listing, "sess-a", "table/p=1");
+        let sess_a_sibling =
+            put_listing_cache_entry(&cache, &file_listing, "sess-a", "table_other");
+
+        // Session B commits to `file:///table` via `FileWriteCommitExec`.
+        let staged = write.stage("table/a.parquet").await?;
+        let input = TestInput::new(vec![vec![staged]], End::Ends);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            FileWriteCommitExec::new(input, file_url.clone(), Path::from("table"), WRITE_ID)
+                .with_overwrite(true),
+        );
+        let ctx_b = task_context_with_listing_cache(
+            "sess-b",
+            &file_url,
+            Arc::clone(&write.store) as Arc<dyn ObjectStore>,
+            Arc::clone(&cache),
+        )?;
+        assert_eq!(count(plan.execute(0, ctx_b)?).await?, vec![10]);
+
+        assert!(!cache.contains_key(&sess_a_parent));
+        assert!(!cache.contains_key(&sess_a_exact));
+        assert!(!cache.contains_key(&sess_a_child));
+        assert!(cache.contains_key(&sess_a_sibling));
         Ok(())
     }
 }
