@@ -337,32 +337,50 @@ fn parse_timestamp_to_ms(s: &str) -> std::result::Result<i64, String> {
 }
 
 fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Option<&Snapshot> {
-    let from_log = meta
-        .snapshot_log
-        .iter()
-        .filter(|e| e.timestamp_ms <= ts_ms)
-        .max_by(|a, b| {
-            a.timestamp_ms
-                .cmp(&b.timestamp_ms)
-                .then_with(|| a.snapshot_id.cmp(&b.snapshot_id))
-        })
-        .and_then(|log_entry| {
-            meta.snapshots
-                .iter()
-                .find(|s| s.snapshot_id() == log_entry.snapshot_id)
-                .map(|snapshot| (log_entry.timestamp_ms, snapshot.snapshot_id(), snapshot))
-        });
-
-    from_log.map(|(_, _, snapshot)| snapshot).or_else(|| {
-        meta.snapshots
+    if !meta.snapshot_log.is_empty() {
+        return meta
+            .snapshot_log
             .iter()
-            .filter(|s| s.timestamp_ms() <= ts_ms)
+            .filter(|e| e.timestamp_ms <= ts_ms)
             .max_by(|a, b| {
-                a.timestamp_ms()
-                    .cmp(&b.timestamp_ms())
-                    .then_with(|| a.snapshot_id().cmp(&b.snapshot_id()))
+                a.timestamp_ms
+                    .cmp(&b.timestamp_ms)
+                    .then_with(|| a.snapshot_id.cmp(&b.snapshot_id))
             })
-    })
+            .and_then(|log_entry| {
+                meta.snapshots
+                    .iter()
+                    .find(|s| s.snapshot_id() == log_entry.snapshot_id)
+            });
+    }
+
+    // Legacy metadata without a snapshot log: walk main's published ancestry only so
+    // unpublished staged WAP or branch-only snapshots are never exposed.
+    let mut current_id = meta.current_snapshot_id;
+    let mut visited = std::collections::HashSet::new();
+    let mut best: Option<&Snapshot> = None;
+    while let Some(snapshot_id) = current_id {
+        if !visited.insert(snapshot_id) {
+            break;
+        }
+        let Some(snapshot) = meta
+            .snapshots
+            .iter()
+            .find(|s| s.snapshot_id() == snapshot_id)
+        else {
+            break;
+        };
+        if snapshot.timestamp_ms() <= ts_ms
+            && best.is_none_or(|prev| {
+                (snapshot.timestamp_ms(), snapshot.snapshot_id())
+                    > (prev.timestamp_ms(), prev.snapshot_id())
+            })
+        {
+            best = Some(snapshot);
+        }
+        current_id = snapshot.parent_snapshot_id();
+    }
+    best
 }
 
 /// Return the metadata's own table location when it names the same scheme as `table_url` but a

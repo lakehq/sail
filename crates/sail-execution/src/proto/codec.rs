@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-use datafusion::common::config::{CsvOptions, TableParquetOptions};
+use datafusion::common::config::{ArrowOptions, CsvOptions, TableParquetOptions};
 use datafusion::common::parsers::CompressionTypeVariant;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{
@@ -57,7 +57,14 @@ use datafusion::physical_expr::{
 };
 use datafusion::physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
 use datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::aggregates::{AggregateExec, PhysicalGroupBy};
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::{
+    Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
+};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, PushedDownPredicate,
+};
 use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -121,7 +128,7 @@ use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
 };
 use sail_common_datafusion::udf::StreamUDF;
-use sail_data_source::formats::arrow::ArrowSource;
+use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
 use sail_data_source::formats::avro::AvroSource;
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
@@ -384,6 +391,7 @@ use crate::plan::r#gen::{
     LambdaExprNode, LambdaVariableExprNode,
 };
 use crate::plan::{StageInputExec, r#gen};
+use crate::proto::converter::MAX_EMPTY_GROUPING_SETS;
 use crate::proto::decode::{
     try_decode_field_ref, try_decode_message, try_decode_physical_expr_with_converter,
     try_decode_physical_plan_with_converter, try_decode_schema,
@@ -422,6 +430,93 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             None => return plan_err!("no physical plan node found"),
         };
         match node_kind {
+            NodeKind::EmptyGroupingSets(r#gen::EmptyGroupingSetsExecNode { group_count }) => {
+                if group_count > MAX_EMPTY_GROUPING_SETS as u64 {
+                    return plan_err!(
+                        "empty grouping set count {group_count} exceeds supported maximum {MAX_EMPTY_GROUPING_SETS}"
+                    );
+                }
+                let count = usize::try_from(group_count)
+                    .map_err(|_| plan_datafusion_err!("group count does not fit in usize"))?;
+                let [plan] = inputs else {
+                    return plan_err!("expected one aggregate for empty grouping sets");
+                };
+                let aggregate = plan.downcast_ref::<AggregateExec>().ok_or_else(|| {
+                    plan_datafusion_err!("expected an empty grouping sets aggregate")
+                })?;
+                let groups = aggregate.group_expr();
+                if !groups.is_empty()
+                    || !groups.has_grouping_set()
+                    || !groups.null_expr().is_empty()
+                {
+                    return plan_err!("expected zero-column grouping sets");
+                }
+                let mut masks = Vec::new();
+                masks.try_reserve_exact(count).map_err(|error| {
+                    plan_datafusion_err!("cannot allocate empty grouping sets: {error}")
+                })?;
+                masks.resize_with(count, Vec::new);
+                let restored = AggregateExec::try_new(
+                    *aggregate.mode(),
+                    PhysicalGroupBy::new(vec![], vec![], masks, true),
+                    aggregate.aggr_expr().to_vec(),
+                    aggregate.filter_expr().to_vec(),
+                    Arc::clone(aggregate.input()),
+                    aggregate.input_schema(),
+                )?;
+                #[expect(deprecated)]
+                let restored = restored.with_limit_options(aggregate.limit_options());
+                if restored.limit_options() != aggregate.limit_options()
+                    || restored.schema() != aggregate.schema()
+                {
+                    return plan_err!("cannot preserve empty grouping sets aggregate properties");
+                }
+                #[expect(deprecated)]
+                if let Some(filter) = aggregate.dynamic_filter_expr() {
+                    return Ok(Arc::new(
+                        restored.with_dynamic_filter_expr(Arc::clone(filter))?,
+                    ));
+                }
+                let generated = restored.dynamic_expressions_produced();
+                if generated.is_empty() {
+                    return Ok(Arc::new(restored));
+                }
+                // try_new may recreate a MIN/MAX filter removed by the optimizer.
+                // The native post-pushdown hook clears it. Isolate the new filter
+                // first: process-local IDs can collide with unrelated wire IDs.
+                // Child replacement with Keep retains all other native properties.
+                let input = Arc::clone(restored.input());
+                let isolated = Arc::new(restored).replace_children(
+                    vec![Arc::new(EmptyExec::new(input.schema()))],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+                )?;
+                let result = isolated.handle_child_pushdown_result(
+                    FilterPushdownPhase::Post,
+                    ChildPushdownResult {
+                        parent_filters: vec![],
+                        self_filters: vec![
+                            generated
+                                .into_iter()
+                                .map(PushedDownPredicate::unsupported)
+                                .collect(),
+                        ],
+                    },
+                    ctx.session_config().options(),
+                )?;
+                let restored = result
+                    .updated_node
+                    .ok_or_else(|| {
+                        plan_datafusion_err!("cannot preserve absent aggregate dynamic filter")
+                    })?
+                    .replace_children(
+                        vec![input],
+                        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+                    )?;
+                if !restored.dynamic_expressions_produced().is_empty() {
+                    return plan_err!("cannot preserve absent aggregate dynamic filter");
+                }
+                Ok(restored)
+            }
             NodeKind::Range(r#gen::RangeExecNode {
                 start,
                 end,
@@ -1445,6 +1540,52 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     projection,
                 )?))
             }
+            NodeKind::ArrowSink(r#gen::ArrowSinkExecNode {
+                base_config,
+                compression,
+                compression_level,
+                alignment,
+                sort_order,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!("Arrow sink expects exactly one input, got {}", inputs.len());
+                };
+                let config: datafusion_proto::protobuf::FileSinkConfig =
+                    try_decode_message(&base_config)?;
+                let config = FileSinkConfig::try_from(&config)?;
+                if config.output_schema != input.schema() {
+                    return plan_err!("Arrow sink schema does not match its input");
+                }
+                let options = ArrowOptions {
+                    compression: compression.parse()?,
+                    compression_level,
+                    alignment: usize::try_from(alignment)
+                        .map_err(|_| plan_datafusion_err!("invalid Arrow sink alignment"))?,
+                };
+                let sink = ArrowSink::try_new(config, options)?;
+                let sort_order = sort_order
+                    .map(|order| {
+                        let nodes = order
+                            .physical_sort_expr_nodes
+                            .iter()
+                            .map(|node| try_decode_message(node))
+                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                        parse_physical_sort_exprs(
+                            &nodes,
+                            &PhysicalPlanDecodeContext::new(ctx, self),
+                            &input.schema(),
+                            proto_converter,
+                        )
+                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+                    })
+                    .transpose()?
+                    .flatten();
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
             NodeKind::TextSink(r#gen::TextSinkExecNode {
                 input,
                 base_config,
@@ -1959,6 +2100,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 dynamic_partition_overwrite,
                 removed_data_file_paths,
                 output,
+                overwrite_filter,
+                target_branch,
+                stage_only,
+                create_branch_if_missing,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1967,13 +2112,41 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
                 let snapshot_update_kind =
                     Self::try_decode_iceberg_snapshot_update_kind(snapshot_update_kind)?;
+                let overwrite_filter = overwrite_filter
+                    .map(|filter| -> Result<_> {
+                        let probe_schema = Arc::new(try_decode_schema(&filter.probe_schema)?);
+                        let predicate = try_decode_physical_expr_with_converter(
+                            ctx,
+                            self,
+                            proto_converter,
+                            &filter.predicate,
+                            probe_schema.as_ref(),
+                        )?;
+                        Ok(sail_iceberg::operations::conflict::OverwriteFilter::new(
+                            predicate,
+                            probe_schema,
+                        ))
+                    })
+                    .transpose()?;
+                let commit_target = if stage_only {
+                    sail_iceberg::wap::SnapshotCommitTarget::StageOnly
+                } else if let Some(branch) = target_branch {
+                    sail_iceberg::wap::SnapshotCommitTarget::Branch {
+                        name: branch,
+                        create_if_missing: create_branch_if_missing,
+                    }
+                } else {
+                    sail_iceberg::wap::SnapshotCommitTarget::default()
+                };
 
                 let commit =
                     IcebergCommitExec::new(input, table_url, lakehouse_table, snapshot_update_kind)
+                        .with_commit_target(commit_target)
                         .with_expected_snapshot_id(
                             validate_read_snapshot.then_some(expected_snapshot_id),
                         )
                         .with_dynamic_partition_overwrite(dynamic_partition_overwrite)
+                        .with_overwrite_filter(overwrite_filter)
                         .with_removed_data_file_paths(removed_data_file_paths)
                         .with_table_replacement(
                             table_replacement_json
@@ -2456,6 +2629,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 planned_table,
                 input,
                 rewrite_data_files,
+                predicate,
             }) => {
                 let call: sail_common_datafusion::lakeprocedure::LakeProcedureCall =
                     serde_json::from_str(&call).map_err(|e| {
@@ -2475,6 +2649,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     call,
                     &planned_table,
                     &rewrite_data_files,
+                    &predicate,
                     input,
                 )?;
                 procedure.validate()?;
@@ -3249,11 +3424,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 projection,
             })
         } else if let Some(data_sink) = node.downcast_ref::<DataSinkExec>() {
-            let input = try_encode_physical_plan_with_converter(
-                self,
-                proto_converter,
-                data_sink.input().clone(),
-            )?;
             let sort_order = match data_sink.sort_order() {
                 Some(requirements) => {
                     let expr = requirements
@@ -3290,7 +3460,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             } else {
                 None
             };
-            if let Some(sink) = data_sink.sink().downcast_ref::<TextSink>() {
+            if let Some(sink) = data_sink.sink().downcast_ref::<ArrowSink>() {
+                NodeKind::ArrowSink(r#gen::ArrowSinkExecNode {
+                    base_config: try_encode_message(
+                        datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
+                    )?,
+                    compression: sink.options().compression.to_string(),
+                    compression_level: sink.options().compression_level,
+                    alignment: u64::try_from(sink.options().alignment)
+                        .map_err(|_| plan_datafusion_err!("invalid Arrow sink alignment"))?,
+                    sort_order,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<TextSink>() {
+                let input = try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    Arc::clone(data_sink.input()),
+                )?;
+
                 let base_config = try_encode_message(
                     datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())
                         .map_err(|e| plan_datafusion_err!("failed to encode text sink: {e}"))?,
@@ -3602,6 +3789,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 iceberg_commit_exec.input().clone(),
             )?;
             let expected_snapshot_id = iceberg_commit_exec.expected_snapshot_id();
+            let commit_target = iceberg_commit_exec.commit_target();
+            let (target_branch, stage_only, create_branch_if_missing) = match commit_target {
+                sail_iceberg::wap::SnapshotCommitTarget::StageOnly => (None, true, false),
+                sail_iceberg::wap::SnapshotCommitTarget::Branch {
+                    name,
+                    create_if_missing,
+                } => (Some(name.clone()), false, *create_if_missing),
+            };
             NodeKind::IcebergCommit(r#gen::IcebergCommitExecNode {
                 input,
                 table_url: iceberg_commit_exec.table_url().to_string(),
@@ -3616,6 +3811,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
                 table_replacement_json: iceberg_commit_exec.table_replacement().map(serde_json::to_string)
                     .transpose().map_err(|error| plan_datafusion_err!("failed to encode Iceberg replacement: {error}"))?,
+                overwrite_filter: iceberg_commit_exec
+                    .overwrite_filter()
+                    .map(|filter| -> Result<_> {
+                        Ok(r#gen::IcebergOverwriteFilter {
+                            predicate: try_encode_physical_expr_with_converter(
+                                self,
+                                proto_converter,
+                                &filter.predicate,
+                            )?,
+                            probe_schema: try_encode_schema(filter.probe_schema.as_ref())?,
+                        })
+                    })
+                    .transpose()?,
+                target_branch,
+                stage_only,
+                create_branch_if_missing,
                 output: Some(match iceberg_commit_exec.output() {
                     sail_iceberg::physical_plan::commit::commit_exec::CommitOutput::Command(output) =>
                         r#gen::iceberg_commit_exec_node::Output::CommandOutput(Self::encode_command_output(*output)),
@@ -3947,6 +4158,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })?;
             let planned_table = procedure_exec.serialized_table()?;
             let rewrite_data_files = procedure_exec.serialized_rewrite_data_files()?;
+            let predicate = procedure_exec.serialized_predicate()?;
             let input = procedure_exec
                 .input()
                 .map(|input| {
@@ -3963,6 +4175,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 planned_table,
                 input,
                 rewrite_data_files,
+                predicate,
             })
         } else if let Some(write) = node.downcast_ref::<HivePartitionWriteExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -7613,9 +7826,14 @@ mod tests {
                 arguments: vec![],
             },
         };
-        let implementation: Arc<dyn ExecutionPlan> = Arc::new(
-            IcebergProcedureExec::try_new_from_serialized_table(call.clone(), "")?,
-        );
+        let implementation: Arc<dyn ExecutionPlan> =
+            Arc::new(IcebergProcedureExec::try_new_from_serialized(
+                call.clone(),
+                "",
+                "",
+                r#"{"Constant":true}"#,
+                None,
+            )?);
         let plan: Arc<dyn ExecutionPlan> = Arc::new(LakeProcedureExec::try_new(
             call.clone(),
             implementation,
@@ -7631,7 +7849,14 @@ mod tests {
 
         assert_eq!(decoded.call(), &call);
         assert_eq!(decoded.schema(), procedure.schema());
-        assert!(decoded.input().is::<IcebergProcedureExec>());
+        let decoded_inner = decoded
+            .input()
+            .downcast_ref::<IcebergProcedureExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded inner is not IcebergProcedureExec"))?;
+        assert_eq!(
+            decoded_inner.serialized_predicate()?,
+            r#"{"Constant":true}"#
+        );
         assert_eq!(
             decoded.root_placement(),
             LakeProcedureRootPlacement::Distributed
@@ -8247,6 +8472,43 @@ mod tests {
             };
             cases.push(rest);
         }
+        for existing in [true, false] {
+            use sail_common_datafusion::catalog::*;
+            let mut cas = replacement.clone();
+            cas.catalog.existing = existing;
+            cas.catalog.require_existing = existing;
+            cas.base_metadata_file =
+                existing.then(|| "tmp/replacement-codec/metadata/00001-base.metadata.json".into());
+            if !existing {
+                cas.metadata.snapshots.clear();
+                cas.metadata.snapshot_log.clear();
+                cas.metadata.metadata_log.clear();
+                cas.metadata.refs.clear();
+            }
+            let execution = LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("hms".into()),
+                cas.catalog.catalog_table.clone(),
+                CatalogTableIdentity {
+                    table_id: None,
+                    table_uri: Some(cas.metadata.location.clone()),
+                },
+                LakehouseOperation::Write,
+                LakehouseFormat::Iceberg,
+                LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: TableLifecycle::External,
+                    pointer: MetadataPointerAuthority::CatalogPropertyCas,
+                    commit: CommitAuthority::IcebergMetadataLocationCas,
+                },
+                ScanAuthority::ClientLakeSource,
+            );
+            cas.catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+                metadata_location: existing.then(|| {
+                    "file:///tmp/replacement-codec/metadata/00001-base.metadata.json".into()
+                }),
+                execution,
+            };
+            cases.push(cas);
+        }
         for replacement in cases {
             let expected =
                 serde_json::to_value(&replacement).map_err(|e| plan_datafusion_err!("{e}"))?;
@@ -8325,6 +8587,49 @@ mod tests {
                 assert_eq!(commit.removed_data_file_paths(), &["data/old.parquet"]);
             }
         }
+        // Also verify overwrite_filter round-trips cleanly.
+        let probe_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("part", DataType::Utf8, true),
+        ]));
+        let predicate: Arc<dyn PhysicalExpr> =
+            Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
+                Arc::new(datafusion::physical_expr::expressions::Column::new(
+                    "part", 1,
+                )),
+                datafusion::logical_expr::Operator::Eq,
+                Arc::new(datafusion::physical_expr::expressions::Literal::new(
+                    datafusion::common::ScalarValue::Utf8(Some("p1".to_string())),
+                )),
+            ));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            IcebergCommitExec::new(
+                input,
+                Url::parse("file:///tmp/iceberg-commit-codec-filter/")
+                    .map_err(|error| plan_datafusion_err!("{error}"))?,
+                None,
+                SnapshotUpdateKind::CopyOnWrite,
+            )
+            .with_expected_snapshot_id(Some(Some(7)))
+            .with_overwrite_filter(Some(
+                sail_iceberg::operations::conflict::OverwriteFilter::new(
+                    predicate.clone(),
+                    probe_schema.clone(),
+                ),
+            )),
+        );
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let commit = decoded
+            .downcast_ref::<IcebergCommitExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergCommitExec"))?;
+        let filter = commit
+            .overwrite_filter()
+            .ok_or_else(|| plan_datafusion_err!("decoded commit is missing overwrite_filter"))?;
+        assert_eq!(filter.probe_schema, probe_schema);
+        assert_eq!(filter.predicate.to_string(), predicate.to_string());
         Ok(())
     }
 

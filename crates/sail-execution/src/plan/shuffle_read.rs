@@ -17,6 +17,7 @@ use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use log::{debug, warn};
 use sail_common_datafusion::data_type::run_end_batch_size;
+use sail_common_datafusion::extension::EagerShuffleRead;
 use tokio::runtime::Handle;
 
 use crate::stream::reader::{TaskStreamReader, TaskStreamSource};
@@ -187,8 +188,13 @@ impl ExecutionPlan for ShuffleReadExec {
         .try_flatten();
         let output: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(self.schema(), output));
-        // Unbounded inputs must emit partial batches promptly.
-        if self.properties.boundedness.is_unbounded() {
+        // Unbounded inputs and commit readers must emit each batch promptly without coalescing.
+        if self.properties.boundedness.is_unbounded()
+            || context
+                .session_config()
+                .get_extension::<EagerShuffleRead>()
+                .is_some()
+        {
             return Ok(output);
         }
         // The reader has merged the producers for this partition. Share one
@@ -249,16 +255,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use datafusion::arrow::array::RecordBatch;
-    use datafusion::arrow::datatypes::Schema;
+    use datafusion::arrow::array::{Int32Array, RecordBatch};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::physical_expr::EquivalenceProperties;
     use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
     use futures::Stream;
+    use sail_common_datafusion::extension::task_context_with_extension;
     use tokio::sync::Semaphore;
 
     use super::*;
-    use crate::stream::error::TaskStreamResult;
+    use crate::stream::error::{TaskStreamError, TaskStreamResult};
 
     #[derive(Debug)]
     struct TestReader {
@@ -446,6 +453,64 @@ mod tests {
         assert!(other.released().is_empty());
         assert_eq!(replicated.counts(), (1, 1, 1));
         assert_eq!(other.counts(), (1, 1, 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn eager_shuffle_read_delivers_small_batches_before_subsequent_abort() -> Result<()> {
+        #[derive(Debug)]
+        struct PartialThenAbortReader(SchemaRef);
+
+        #[tonic::async_trait]
+        impl TaskStreamReader for PartialThenAbortReader {
+            async fn open(&self, _partition: usize) -> Result<TaskStreamSource> {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&self.0),
+                    vec![Arc::new(Int32Array::from(vec![7]))],
+                )?;
+                Ok(Box::pin(futures::stream::iter([
+                    Ok(batch),
+                    Err(TaskStreamError::aborted(None)),
+                ])))
+            }
+
+            fn close_unopened(&self) -> bool {
+                false
+            }
+
+            async fn release(&self, _partition: usize) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let exec = ShuffleReadExec::new(
+            Arc::new(PartialThenAbortReader(Arc::clone(&schema))),
+            properties,
+            false,
+        );
+
+        // Without `EagerShuffleRead`, `LimitedBatchCoalescer` buffers the 1-row batch and errors
+        // before yielding it. With `EagerShuffleRead` (used by `FileWriteCommitExec`), the 1-row
+        // batch is delivered immediately before the abort arrives.
+        let mut coalesced = exec.execute(0, Arc::new(TaskContext::default()))?;
+        assert!(matches!(coalesced.next().await, Some(Err(_))));
+
+        let eager_ctx =
+            task_context_with_extension(&TaskContext::default(), Arc::new(EagerShuffleRead));
+        let mut eager = exec.execute(0, eager_ctx)?;
+        let first =
+            eager.next().await.transpose()?.ok_or_else(|| {
+                datafusion::common::internal_datafusion_err!("missing first batch")
+            })?;
+        assert_eq!(first.num_rows(), 1);
+        assert!(matches!(eager.next().await, Some(Err(_))));
         Ok(())
     }
 }

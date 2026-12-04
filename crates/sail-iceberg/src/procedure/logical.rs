@@ -10,6 +10,7 @@ use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
 
 use super::rewrite_data_files::RewriteDataFilesPlan;
 use super::table::ProcedureTable;
+use crate::datasource::predicate::Predicate;
 
 /// A bound Iceberg system procedure call.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]
@@ -20,6 +21,8 @@ pub(crate) struct IcebergProcedureNode {
     input: Option<Arc<LogicalPlan>>,
     rewrite_data_files: Option<RewriteDataFilesPlan>,
     #[educe(PartialOrd(ignore))]
+    predicate: Option<Predicate>,
+    #[educe(PartialOrd(ignore))]
     schema: DFSchemaRef,
 }
 
@@ -28,6 +31,14 @@ impl IcebergProcedureNode {
         call: LakeProcedureCall,
         planned_table: Option<ProcedureTable>,
     ) -> Result<Self> {
+        Self::try_new_with_predicate(call, planned_table, None)
+    }
+
+    pub(super) fn try_new_with_predicate(
+        call: LakeProcedureCall,
+        planned_table: Option<ProcedureTable>,
+        predicate: Option<Predicate>,
+    ) -> Result<Self> {
         call.validate()?;
         let schema = DFSchemaRef::new(DFSchema::try_from(call.invocation.procedure.schema())?);
         Ok(Self {
@@ -35,6 +46,7 @@ impl IcebergProcedureNode {
             planned_table,
             input: None,
             rewrite_data_files: None,
+            predicate,
             schema,
         })
     }
@@ -51,6 +63,7 @@ impl IcebergProcedureNode {
             planned_table: None,
             input: Some(Arc::new(input)),
             rewrite_data_files,
+            predicate: None,
             schema,
         })
     }
@@ -65,6 +78,10 @@ impl IcebergProcedureNode {
 
     pub(crate) fn rewrite_data_files(&self) -> Option<&RewriteDataFilesPlan> {
         self.rewrite_data_files.as_ref()
+    }
+
+    pub(crate) fn predicate(&self) -> Option<&Predicate> {
+        self.predicate.as_ref()
     }
 }
 
@@ -107,6 +124,7 @@ impl UserDefinedLogicalNodeCore for IcebergProcedureNode {
             planned_table: self.planned_table.clone(),
             input,
             rewrite_data_files: self.rewrite_data_files.clone(),
+            predicate: self.predicate.clone(),
             schema: self.schema.clone(),
         })
     }

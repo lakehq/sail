@@ -42,7 +42,7 @@ def partition_directories(path):
         (
             "STRING",
             ["a", "", None, "a:b", "a b", "a/b", "a=b", "é", "50%", "it's", "x<y>", "日本", "a"],
-            ["a", "", "a:b", "a b", "a%2Fb", "a=b", "%C3%A9", "50%25", "it's", "x%3Cy%3E", "%E6%97%A5%E6%9C%AC"],
+            ["a", "a:b", "a b", "a%2Fb", "a=b", "%C3%A9", "50%25", "it's", "x%3Cy%3E", "%E6%97%A5%E6%9C%AC"],
         ),
         ("BINARY", [bytearray(b"a b"), bytearray(b"a:b"), None, bytearray(b"a b")], ["a b", "a:b"]),
     ],
@@ -51,8 +51,9 @@ def test_partition_directory_names(spark, tmp_path, data_type, values, names):
     schema = f"id LONG, k {data_type}"
     rows = list(enumerate(values))
     df = spark.createDataFrame(rows, schema=schema)
-    # The rows without a value are in the default partition, and the empty string has a directory of its own.
+    # The rows without a value or with an empty string are in the default partition.
     expected = {f"k={name}" for name in [*names, _DEFAULT_PARTITION]}
+    expected_rows = [(i, None if data_type == "STRING" and v == "" else v) for i, v in rows]
     # Every format names the directory of a value in the same way.
     for file_format in _FORMATS:
         path = tmp_path / file_format
@@ -60,8 +61,8 @@ def test_partition_directory_names(spark, tmp_path, data_type, values, names):
         assert partition_directories(path) == expected, file_format
 
         actual = spark.read.schema(schema).format(file_format).load(str(path))
-        assert sorted(((r.id, r.k) for r in actual.collect()), key=lambda r: r[0]) == rows, file_format
-        null_ids = [i for i, v in rows if v is None]
+        assert sorted(((r.id, r.k) for r in actual.collect()), key=lambda r: r[0]) == expected_rows, file_format
+        null_ids = [i for i, v in expected_rows if v is None]
         assert sorted(r.id for r in actual.filter("k IS NULL").collect()) == null_ids, file_format
 
 

@@ -1251,7 +1251,7 @@ fn grouping_id_layout(
         .then(|| (ordinal, Aggregate::grouping_id_type(groups.len(), ordinal)))
 }
 
-fn is_grouping_id(expression: &Expr) -> bool {
+pub(crate) fn is_grouping_id(expression: &Expr) -> bool {
     matches!(expression, Expr::Column(column) if column.name == Aggregate::INTERNAL_GROUPING_ID)
 }
 

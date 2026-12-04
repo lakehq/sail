@@ -2008,3 +2008,113 @@ def test_parquet_reads_legacy_map_child_names(spark, tmp_path, merge_schema):
     df = spark.read.option("mergeSchema", merge_schema).parquet(str(tmp_path))
     assert df.schema.simpleString() == "struct<id:bigint,m:map<string,bigint>>"
     assert df.orderBy("id").collect() == [(0, {"x": 0}), (1, {"x": 1})]
+
+
+def test_parquet_hive_null_partition_schema_and_payload(spark, tmp_path):
+    sentinel = "__HIVE_DEFAULT_PARTITION__"
+    path = tmp_path / "payload"
+    rows = [(1, None, None), (2, "", ""), (3, sentinel, "null"), (4, "a/b", "a/b")]
+    spark.createDataFrame(rows, "id INT, payload STRING, p STRING").write.partitionBy("p").parquet(str(path))
+    files = list(path.rglob("*.parquet"))
+    assert files
+    payload = []
+    for file in files:
+        data = pq.ParquetFile(file)
+        assert data.schema_arrow.names == ["id", "payload"]
+        assert data.schema_arrow.field("id").type == pa.int32()
+        assert data.schema_arrow.field("payload").type == pa.string()
+        payload.extend(data.read().to_pylist())
+    assert sorted(payload, key=lambda row: row["id"]) == [{"id": row[0], "payload": row[1]} for row in rows]
+    assert {file.parent.name for file in files} == {f"p={sentinel}", "p=null", "p=a%2Fb"}
+    inferred = spark.read.parquet(str(path))
+    assert inferred.schema.simpleString() == "struct<id:int,payload:string,p:string>"
+    assert inferred.schema["p"].nullable
+    assert [tuple(row) for row in inferred.orderBy("id").collect()] == [
+        (1, None, None),
+        (2, "", None),
+        (3, sentinel, "null"),
+        (4, "a/b", "a/b"),
+    ]
+    assert [row.id for row in inferred.where("p IS NULL").orderBy("id").collect()] == [1, 2]
+    assert [row.id for row in inferred.where("p IS NOT NULL").orderBy("id").collect()] == [3, 4]
+    assert [row.id for row in inferred.where("p = 'a/b'").collect()] == [4]
+
+
+@pytest.mark.parametrize(
+    "file_format",
+    [
+        "parquet",
+        "json",
+        "csv",
+        pytest.param("arrow", marks=pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow file format")),
+    ],
+)
+def test_listing_hive_null_partitions_append_overwrite_and_pruning(spark, tmp_path, file_format):
+    # Spark 4.2 ParquetPartitionDiscoverySuite: typed NULL partition values.
+    # The literal Hive sentinel and NULL share a directory. Append the sentinel separately
+    # because Spark can otherwise write the same filename twice in one task.
+    sentinel = "__HIVE_DEFAULT_PARTITION__"
+    schema = "id INT, payload STRING, p STRING, q INT"
+    path = tmp_path / "hive_partitions"
+    original = [(1, "null", None, None), (2, "empty", "", 0), (3, "literal-null", "null", None), (4, "keep", "keep", 0)]
+    spark.createDataFrame(original, schema).repartition(2).write.format(file_format).partitionBy("p", "q").save(
+        str(path)
+    )
+
+    def read():
+        return spark.read.schema(schema).format(file_format).load(str(path))
+
+    expected = [
+        (1, "null", None, None),
+        (2, "empty", None, 0),
+        (3, "literal-null", "null", None),
+        (4, "keep", "keep", 0),
+    ]
+    assert [tuple(row) for row in read().orderBy("id").collect()] == expected
+    assert read().schema.simpleString() == "struct<id:int,payload:string,p:string,q:int>"
+    assert all(field.nullable for field in read().schema.fields)
+    assert {
+        str(file.parent.relative_to(path))
+        for file in path.rglob("*")
+        if file.is_file() and not file.name.startswith((".", "_"))
+    } == {f"p={sentinel}/q={sentinel}", f"p={sentinel}/q=0", f"p=null/q={sentinel}", "p=keep/q=0"}
+
+    appended = [(5, "sentinel", sentinel, None), (6, "append", None, 1)]
+    spark.createDataFrame(appended, schema).write.mode("append").format(file_format).partitionBy("p", "q").save(
+        str(path)
+    )
+    expected += [(5, "sentinel", None, None), (6, "append", None, 1)]
+    assert [tuple(row) for row in read().orderBy("id").collect()] == expected
+    for predicate, ids in [
+        ("p IS NULL", [1, 2, 5, 6]),
+        ("p IS NOT NULL", [3, 4]),
+        ("p IS NULL AND q IS NULL", [1, 5]),
+        ("q = 0", [2, 4]),
+        ("q != 0", [6]),
+        ("p = 'null'", [3]),
+        ("p = ''", []),
+        (f"p = '{sentinel}'", []),
+    ]:
+        assert [row.id for row in read().where(predicate).orderBy("id").collect()] == ids
+
+    spark.createDataFrame([(7, "overwrite", None, None)], schema).write.mode("overwrite").format(
+        file_format
+    ).partitionBy("p", "q").save(str(path))
+    assert [tuple(row) for row in read().collect()] == [(7, "overwrite", None, None)]
+    assert {
+        str(file.parent.relative_to(path))
+        for file in path.rglob("*")
+        if file.is_file() and not file.name.startswith((".", "_"))
+    } == {f"p={sentinel}/q={sentinel}"}
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Reads dictionary-encoded partition keys from the Sail Arrow file source")
+def test_hive_dictionary_string_partition(spark, tmp_path):
+    source = tmp_path / "source.arrow"
+    table = pa.table({"id": [0, 1, 2], "p": pa.array(["", None, "x"]).dictionary_encode()})
+    with pa.ipc.new_file(str(source), table.schema) as writer:
+        writer.write_table(table)
+    output = tmp_path / "partitioned"
+    spark.read.format("arrow").load(str(source)).write.partitionBy("p").parquet(str(output))
+    assert {part.name for part in output.glob("p=*")} == {"p=__HIVE_DEFAULT_PARTITION__", "p=x"}
+    assert spark.read.parquet(str(output)).orderBy("id").collect() == [(0, None), (1, None), (2, "x")]

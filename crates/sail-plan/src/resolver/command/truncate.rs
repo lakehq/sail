@@ -76,6 +76,25 @@ impl PlanResolver<'_> {
                 }
             }
             Err(CatalogError::NotFound(_, _)) if path_format.is_some() => table,
+            Err(error @ CatalogError::NotFound(_, _))
+            | Err(error @ CatalogError::NotSupported(_)) => {
+                if let Some((candidate_name, base_reference)) = reference.split_last()
+                    && !base_reference.is_empty()
+                    && let Ok(base_lookup) =
+                        Self::lookup_catalog_table_or_view(&manager, base_reference, state).await
+                    && let TableKind::Table { format, .. } = &base_lookup.0.kind
+                    && let Some(lake_source) = registry.get_lake_source_if_supported(format)?
+                    && let Some(relation_provider) = lake_source.relation_provider()
+                    && !matches!(
+                        relation_provider.resolve_relation(candidate_name),
+                        sail_common_datafusion::lakerelation::LakeRelationResolution::Unrecognized
+                    )
+                {
+                    table
+                } else {
+                    return Err(error.into());
+                }
+            }
             Err(error) => return Err(error.into()),
         };
         let target = self.resolve_row_level_target(&lookup_table, state).await?;

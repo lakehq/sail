@@ -357,7 +357,16 @@ impl PlanResolver<'_> {
                 mut column_match,
             } => {
                 let mut partition_predicate = None;
-                let info = self.resolve_table_info(&table, state).await?;
+                let allow_lake_relation = matches!(
+                    mode,
+                    WriteMode::Append { .. }
+                        | WriteMode::Truncate
+                        | WriteMode::TruncateIf { .. }
+                        | WriteMode::TruncatePartitions
+                );
+                let info = self
+                    .resolve_table_info_with_relation(&table, allow_lake_relation, state)
+                    .await?;
                 let mode = match mode {
                     WriteMode::SaveAsTableOverwrite { replace_where } => {
                         let conditional_delta = info.as_ref().is_some_and(|info| {
@@ -419,6 +428,11 @@ impl PlanResolver<'_> {
                         | WriteMode::TruncateIf { .. }
                         | WriteMode::TruncatePartitions
                 );
+                if !use_existing && info.as_ref().is_some_and(|i| !i.write_options.is_empty()) {
+                    return Err(PlanError::invalid(
+                        "Cannot create or replace a branch or table selector",
+                    ));
+                }
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
                     let static_values = self
                         .resolve_insert_partition(insert_partition, info, state)
@@ -519,6 +533,11 @@ impl PlanResolver<'_> {
                     sink_info.options.push(OptionLayer::OptionList {
                         items: vec![("path".to_string(), location)],
                     });
+                    if !info.write_options.is_empty() {
+                        sink_info.options.push(OptionLayer::OptionList {
+                            items: info.write_options.clone(),
+                        });
+                    }
                     write_format = info.format.clone();
                     sink_info.options.insert(
                         0,
@@ -857,13 +876,74 @@ impl PlanResolver<'_> {
         table: &spec::ObjectName,
         state: &mut PlanResolverState,
     ) -> PlanResult<Option<TableInfo>> {
+        self.resolve_table_info_with_relation(table, false, state)
+            .await
+    }
+
+    async fn resolve_table_info_with_relation(
+        &self,
+        table: &spec::ObjectName,
+        allow_lake_relation: bool,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Option<TableInfo>> {
         let catalog_table: Vec<String> = table.clone().into();
         let manager = self.ctx.extension::<CatalogManager>()?;
         // The table shares the catalog lookup of the reads in the query, so that the query
         // writes to the table metadata that it reads.
-        let lookup = match Self::lookup_catalog_table(&manager, &catalog_table, state).await {
-            Ok(x) => x,
-            Err(CatalogError::NotFound(_, _)) => return Ok(None),
+        let lookup = Self::lookup_catalog_table(&manager, &catalog_table, state).await;
+        let (lookup, write_options) = match lookup {
+            Ok(x) => (x, Vec::new()),
+            Err(CatalogError::NotFound(_, _) | CatalogError::NotSupported(_)) => {
+                if !allow_lake_relation {
+                    return Ok(None);
+                }
+                let Some((candidate_name, base_reference)) = catalog_table.split_last() else {
+                    return Ok(None);
+                };
+                if base_reference.is_empty() {
+                    return Ok(None);
+                }
+                let base_lookup =
+                    match Self::lookup_catalog_table(&manager, base_reference, state).await {
+                        Ok(lookup) => lookup,
+                        Err(
+                            CatalogError::NotFound(_, _)
+                            | CatalogError::NotSupported(_)
+                            | CatalogError::InvalidArgument(_),
+                        ) => return Ok(None),
+                        Err(e) => return Err(e.into()),
+                    };
+                let TableKind::Table { format, .. } = &base_lookup.0.kind else {
+                    return Ok(None);
+                };
+                let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                let Some(lake_source) = registry.get_lake_source_if_supported(format)? else {
+                    return Ok(None);
+                };
+                let Some(relation_provider) = lake_source.relation_provider() else {
+                    return Ok(None);
+                };
+                match relation_provider.resolve_relation(candidate_name) {
+                    sail_common_datafusion::lakerelation::LakeRelationResolution::Unrecognized => {
+                        return Ok(None);
+                    }
+                    sail_common_datafusion::lakerelation::LakeRelationResolution::Unsupported {
+                        reason,
+                    } => {
+                        return Err(PlanError::unsupported(reason));
+                    }
+                    sail_common_datafusion::lakerelation::LakeRelationResolution::Supported(
+                        relation,
+                    ) => match relation.write() {
+                        sail_common_datafusion::lakerelation::LakeRelationWrite::Disallowed {
+                            reason,
+                        } => return Err(PlanError::invalid(reason.clone())),
+                        sail_common_datafusion::lakerelation::LakeRelationWrite::Options(
+                            options,
+                        ) => (base_lookup, options.clone()),
+                    },
+                }
+            }
             Err(e) => return Err(e.into()),
         };
         let (status, resolved) = lookup.as_ref();
@@ -1029,6 +1109,7 @@ impl PlanResolver<'_> {
                     sort_by,
                     bucket_by,
                     properties,
+                    write_options,
                 }))
             }
             _ => Ok(None),
@@ -2142,6 +2223,7 @@ pub(super) struct TableInfo {
     pub(super) sort_by: Vec<CatalogTableSort>,
     pub(super) bucket_by: Option<CatalogTableBucketBy>,
     pub(super) properties: Vec<(String, String)>,
+    pub(super) write_options: Vec<(String, String)>,
 }
 
 impl TableInfo {

@@ -12,6 +12,7 @@ mod correlated_limit;
 mod deduplicate;
 mod eliminate_sorts;
 mod float_decimal_keys;
+mod grouped_scalar_subquery;
 mod input_file_metadata;
 mod lateral_join;
 mod nested_cast;

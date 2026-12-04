@@ -272,6 +272,7 @@ impl PlanResolver<'_> {
             sort_by: vec![],
             bucket_by: None,
             properties: metadata.properties,
+            write_options: vec![],
         };
         info.identity_columns_to_track
             .extend(Self::omitted_identity_columns(

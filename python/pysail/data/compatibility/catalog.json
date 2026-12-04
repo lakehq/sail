@@ -57,7 +57,7 @@
   {
     "module": "pyspark.sql.Catalog",
     "function": "getFunction",
-    "status": "planned"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.Catalog",

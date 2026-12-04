@@ -11,6 +11,7 @@ use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit}
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
+use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -20,6 +21,7 @@ use sail_logical_optimizer::type_coercion::{
     case_result_type, cast_case_result_value, cast_nested_value,
 };
 
+use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
@@ -363,10 +365,18 @@ pub(super) fn coerce_comparison_predicate(
             expr::Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
         }
         expr::Expr::InList(InList {
-            mut expr,
-            mut list,
+            expr,
+            list,
             negated,
         }) => {
+            let inputs = std::iter::once(*expr)
+                .chain(list)
+                .map(|value| (value, schema.as_ref()))
+                .collect();
+            let (first, rest) =
+                align_comparison_inputs(inputs, config.case_sensitive)?.at_least_one()?;
+            let mut expr = Box::new(first.0);
+            let mut list = rest.into_iter().map(|(value, _)| value).collect::<Vec<_>>();
             let mut expr_type = expr.get_type(schema.as_ref())?;
             let mut list_types = list
                 .iter()
@@ -845,6 +855,11 @@ fn coerce_comparison_pair(
     schema: &DFSchemaRef,
     config: &PlanConfig,
 ) -> DataFusionResult<(expr::Expr, expr::Expr)> {
+    let ((left, _), (right, _)) = align_comparison_inputs(
+        vec![(left, schema.as_ref()), (right, schema.as_ref())],
+        config.case_sensitive,
+    )?
+    .two()?;
     let left_type = left.get_type(schema.as_ref())?;
     let right_type = right.get_type(schema.as_ref())?;
 
@@ -990,13 +1005,18 @@ fn is_string_type(data_type: &DataType) -> bool {
 /// Coerces an IN-subquery pair whose right-hand expression belongs to a separate logical plan.
 pub(super) fn coerce_in_subquery_pair(
     left: expr::Expr,
-    left_type: &DataType,
     left_schema: &DFSchemaRef,
     right: expr::Expr,
-    right_type: &DataType,
     right_schema: &DFSchemaRef,
     config: &PlanConfig,
 ) -> DataFusionResult<(expr::Expr, expr::Expr, bool, bool)> {
+    let ((left, left_renamed), (right, right_renamed)) = align_comparison_inputs(
+        vec![(left, left_schema.as_ref()), (right, right_schema.as_ref())],
+        config.case_sensitive,
+    )?
+    .two()?;
+    let left_type = &left.get_type(left_schema.as_ref())?;
+    let right_type = &right.get_type(right_schema.as_ref())?;
     let targets = (config.ansi_mode
         && widens_float_comparison(&[(&left, left_type), (&right, right_type)]))
     .then(|| {
@@ -1032,13 +1052,20 @@ pub(super) fn coerce_in_subquery_pair(
         config.ansi_mode,
         config.case_sensitive,
     ) else {
-        return Ok((left, right, left_numeric, right_numeric));
+        return Ok((
+            left,
+            right,
+            left_numeric || left_renamed,
+            right_numeric || right_renamed,
+        ));
     };
 
-    let left_changed =
-        left_numeric || timestamp_string_coercion_requires_rewrite(&left_type, &coercion);
-    let right_changed =
-        right_numeric || timestamp_string_coercion_requires_rewrite(&right_type, &coercion);
+    let left_changed = left_renamed
+        || left_numeric
+        || timestamp_string_coercion_requires_rewrite(&left_type, &coercion);
+    let right_changed = right_renamed
+        || right_numeric
+        || timestamp_string_coercion_requires_rewrite(&right_type, &coercion);
     let left = apply_timestamp_string_in_coercion(
         left,
         &left_type,
@@ -1068,14 +1095,6 @@ fn timestamp_parse_timezone_for_type(
         DataType::Timestamp(_, Some(_)) => Some(Some(Arc::clone(session_timezone))),
         DataType::Timestamp(_, None) => Some(None),
         _ => None,
-    }
-}
-
-fn struct_field_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
-    if case_sensitive {
-        left == right
-    } else {
-        left.eq_ignore_ascii_case(right)
     }
 }
 

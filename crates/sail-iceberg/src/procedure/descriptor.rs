@@ -299,6 +299,28 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::RewritePositionDeleteFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("options", string_map),
+                    LakeProcedureParameter::optional("where", LakeProcedureDataType::SqlPredicate),
+                ],
+                vec![
+                    LakeProcedureField::new(
+                        "rewritten_delete_files_count",
+                        LakeProcedureDataType::Int32,
+                        false,
+                    ),
+                    LakeProcedureField::new(
+                        "added_delete_files_count",
+                        LakeProcedureDataType::Int32,
+                        false,
+                    ),
+                    LakeProcedureField::new("rewritten_bytes_count", long, false),
+                    LakeProcedureField::new("added_bytes_count", long, false),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::RewriteManifests => (
                 vec![
                     LakeProcedureParameter::required("table", string),
