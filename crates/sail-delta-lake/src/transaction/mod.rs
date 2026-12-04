@@ -735,6 +735,7 @@ async fn previous_effective_commit_timestamp(
         snapshot.version_timestamp(snapshot.version()),
         snapshot.protocol(),
         snapshot.metadata(),
+        snapshot.load_config().catalog_managed_commits.as_ref(),
     )
     .await
     .map(Some)

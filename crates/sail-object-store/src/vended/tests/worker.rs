@@ -872,3 +872,193 @@ async fn worker_apply_routes_handles_multi_prefix_single_owner_and_partial_updat
     assert!(!worker.contains(&ext, "t1"));
     assert!(worker.session().routes.is_empty());
 }
+
+#[tokio::test]
+async fn worker_updates_credentials_on_in_place_rotation_and_skips_unchanged_reloads() {
+    let root = Url::parse("s3://bucket-a/warehouse/t_rot").unwrap();
+    let sub = Url::parse("s3://bucket-a/warehouse/t_rot/data").unwrap();
+    let ttl_loc = Url::parse("s3://bucket-a/warehouse/t_ttl").unwrap();
+    let root_path = Path::from("warehouse/t_rot/metadata/v1.json");
+    let sub_path = Path::from("warehouse/t_rot/data/part-0.parquet");
+    let ttl_path = Path::from("warehouse/t_ttl/data/part-0.parquet");
+
+    let (session, session_providers) = provider_stores();
+    let session_registry = registry();
+    let (catalog_fetch, _) = counting_fetch(None);
+    let (worker, worker_providers) = provider_stores();
+    let worker_registry = registry();
+    let (fetch, requests) = session_fetch(&session);
+
+    // 1. Install two prefixes for `t_rot` with `expires_at_ms = None`.
+    session
+        .install_all(
+            &session_registry,
+            "t_rot",
+            vec![
+                (
+                    root.clone(),
+                    s3_credentials("KEY_ROT1", None),
+                    catalog_fetch.clone(),
+                ),
+                (
+                    sub.clone(),
+                    s3_credentials("KEY_SUB1", None),
+                    catalog_fetch.clone(),
+                ),
+            ],
+        )
+        .unwrap();
+    assert_eq!(session.routes_version(), 1);
+    let driver_store_count = session_providers.lock().unwrap().len();
+
+    worker
+        .apply_routes(&worker_registry, &session.routes().unwrap(), &fetch)
+        .unwrap();
+    let worker_store = worker_registry.get_store(&root).unwrap();
+    let _ = worker_store.head(&root_path).await;
+    let _ = worker_store.head(&sub_path).await;
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    // 2. Reloading identical credentials must NOT bump `routes_version` or cause worker fetches.
+    session
+        .install_all(
+            &session_registry,
+            "t_rot",
+            vec![
+                (
+                    root.clone(),
+                    s3_credentials("KEY_ROT1", None),
+                    catalog_fetch.clone(),
+                ),
+                (
+                    sub.clone(),
+                    s3_credentials("KEY_SUB1", None),
+                    catalog_fetch.clone(),
+                ),
+            ],
+        )
+        .unwrap();
+    assert_eq!(session.routes_version(), 1);
+    assert_eq!(session_providers.lock().unwrap().len(), driver_store_count);
+    worker
+        .apply_routes(&worker_registry, &session.routes().unwrap(), &fetch)
+        .unwrap();
+    let _ = worker_store.head(&root_path).await;
+    let _ = worker_store.head(&sub_path).await;
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    // 3. Rotating ONLY `root` (`KEY_ROT1` -> `KEY_ROT2`, `expires_at_ms = None`) must bump
+    //    `routes_version` and `root`'s route version without rebuilding driver stores or
+    //    invalidating unchanged sibling `sub`.
+    session
+        .install_all(
+            &session_registry,
+            "t_rot",
+            vec![
+                (
+                    root.clone(),
+                    s3_credentials("KEY_ROT2", None),
+                    catalog_fetch.clone(),
+                ),
+                (
+                    sub.clone(),
+                    s3_credentials("KEY_SUB1", None),
+                    catalog_fetch.clone(),
+                ),
+            ],
+        )
+        .unwrap();
+    assert_eq!(session.routes_version(), 2);
+    assert_eq!(session_providers.lock().unwrap().len(), driver_store_count);
+    let routes_v2 = session.routes().unwrap();
+    let root_route = routes_v2
+        .routes
+        .iter()
+        .find(|r| r.location == root.as_str())
+        .unwrap();
+    let sub_route = routes_v2
+        .routes
+        .iter()
+        .find(|r| r.location == sub.as_str())
+        .unwrap();
+    assert_eq!(root_route.version, 2);
+    assert_eq!(sub_route.version, 1);
+
+    worker
+        .apply_routes(&worker_registry, &routes_v2, &fetch)
+        .unwrap();
+    let _ = worker_store.head(&root_path).await;
+    let _ = worker_store.head(&sub_path).await;
+    // Only the rotated `root` route re-fetched credentials; unchanged `sub` was reused.
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(
+        key_id(&provider(&worker_providers, StorageAccess::Read)).await,
+        "KEY_ROT2"
+    );
+
+    // 4. With finite `expires_at_ms`: extending expiry for the SAME key does NOT bump
+    //    `routes_version`, whereas rotating to a NEW key with a newer expiry DOES bump
+    //    `routes_version` and causes the worker to fetch `KEY_TTL2` immediately.
+    let now = now_ms();
+    session
+        .install_all(
+            &session_registry,
+            "t_ttl",
+            vec![(
+                ttl_loc.clone(),
+                s3_credentials("KEY_TTL1", Some(now + 600_000)),
+                catalog_fetch.clone(),
+            )],
+        )
+        .unwrap();
+    assert_eq!(session.routes_version(), 3);
+    worker
+        .apply_routes(&worker_registry, &session.routes().unwrap(), &fetch)
+        .unwrap();
+    let _ = worker_store.head(&ttl_path).await;
+    assert_eq!(requests.lock().unwrap().len(), 4);
+    assert_eq!(
+        key_id(&provider(&worker_providers, StorageAccess::Read)).await,
+        "KEY_TTL1"
+    );
+
+    session
+        .install_all(
+            &session_registry,
+            "t_ttl",
+            vec![(
+                ttl_loc.clone(),
+                s3_credentials("KEY_TTL1", Some(now + 1_200_000)),
+                catalog_fetch.clone(),
+            )],
+        )
+        .unwrap();
+    assert_eq!(session.routes_version(), 3);
+    worker
+        .apply_routes(&worker_registry, &session.routes().unwrap(), &fetch)
+        .unwrap();
+    let _ = worker_store.head(&ttl_path).await;
+    assert_eq!(requests.lock().unwrap().len(), 4);
+
+    session
+        .install_all(
+            &session_registry,
+            "t_ttl",
+            vec![(
+                ttl_loc.clone(),
+                s3_credentials("KEY_TTL2", Some(now + 3_600_000)),
+                catalog_fetch,
+            )],
+        )
+        .unwrap();
+    assert_eq!(session.routes_version(), 4);
+    worker
+        .apply_routes(&worker_registry, &session.routes().unwrap(), &fetch)
+        .unwrap();
+    let _ = worker_store.head(&ttl_path).await;
+    assert_eq!(requests.lock().unwrap().len(), 5);
+    assert_eq!(
+        key_id(&provider(&worker_providers, StorageAccess::Read)).await,
+        "KEY_TTL2"
+    );
+}

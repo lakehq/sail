@@ -27,11 +27,11 @@ const SPARK_LEGACY_INT96_KEY: &str = "org.apache.spark.legacyINT96";
 /// Files written by Spark before this version always use the legacy calendar for INT96.
 const SPARK_INT96_REBASE_MIN_VERSION: &str = "3.1.0";
 /// 1900-01-02T00:00:00Z in microseconds. Stored values from here on are never shifted.
-const LEGACY_INT96_CUTOFF_MICROS: i64 = -2_208_902_400_000_000;
+pub(crate) const LEGACY_INT96_CUTOFF_MICROS: i64 = -2_208_902_400_000_000;
 
 /// Returns the column paths of the INT96 `add.stats_parsed` min/max values that Spark would rebase,
 /// or nothing if the file does not use the legacy calendar for INT96.
-pub(super) fn legacy_int96_stats_paths(metadata: &ParquetMetaData) -> Vec<Vec<String>> {
+pub(crate) fn legacy_int96_stats_paths(metadata: &ParquetMetaData) -> Vec<Vec<String>> {
     let file_metadata = metadata.file_metadata();
     let value = |key: &str| {
         file_metadata

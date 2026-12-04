@@ -25,9 +25,92 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::{TryStreamExt, stream};
 use url::Url;
 
-use crate::physical_plan::{COL_LOG_IS_REMOVE, COL_LOG_VERSION, COL_REPLAY_PATH};
+use crate::checkpoint::coalesce_stats_json_from_stats_parsed;
+use crate::physical_plan::{
+    COL_LOG_IS_REMOVE, COL_LOG_STATS_PARSED, COL_LOG_VERSION, COL_REPLAY_PATH,
+};
 
+const COL_STATS_JSON: &str = "stats_json";
 const OUTPUT_BATCH_ROWS: usize = 8192;
+
+fn is_internal_replay_column(name: &str) -> bool {
+    matches!(
+        name,
+        COL_REPLAY_PATH | COL_LOG_IS_REMOVE | COL_LOG_VERSION | COL_LOG_STATS_PARSED
+    )
+}
+
+struct ReplayPayloadLayout {
+    payload_col_indices: Vec<usize>,
+    stats_json_fallback_idx: Option<usize>,
+}
+
+impl ReplayPayloadLayout {
+    fn from_schemas(input_schema: &Schema, output_schema: &Schema) -> Self {
+        let mut payload_col_indices = Vec::with_capacity(input_schema.fields().len());
+        for (i, f) in input_schema.fields().iter().enumerate() {
+            if is_internal_replay_column(f.name()) {
+                continue;
+            }
+            payload_col_indices.push(i);
+        }
+        let stats_json_fallback_idx = match (
+            output_schema.index_of(COL_STATS_JSON),
+            input_schema.index_of(COL_LOG_STATS_PARSED),
+        ) {
+            (Ok(stats_json_idx), Ok(stats_parsed_idx)) => {
+                payload_col_indices.push(stats_parsed_idx);
+                Some(stats_json_idx)
+            }
+            _ => None,
+        };
+        Self {
+            payload_col_indices,
+            stats_json_fallback_idx,
+        }
+    }
+}
+
+fn take_replay_output_batch(
+    output_schema: &SchemaRef,
+    out_col_slices: &mut [Vec<ArrayRef>],
+    out_rows: &mut usize,
+    stats_json_fallback_idx: Option<usize>,
+) -> Result<RecordBatch> {
+    if *out_rows == 0 {
+        return internal_err!("DeltaLogReplayExec produced an empty output batch");
+    }
+    let mut cols = Vec::with_capacity(out_col_slices.len());
+    for slices in out_col_slices.iter_mut() {
+        if slices.is_empty() {
+            return internal_err!(
+                "DeltaLogReplayExec produced an incomplete output batch (missing column slices)"
+            );
+        }
+        let parts: Vec<&dyn Array> = slices.iter().map(|a| a.as_ref()).collect();
+        let col = concat(&parts).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        slices.clear();
+        cols.push(col);
+    }
+    *out_rows = 0;
+
+    if let Some(stats_json_idx) = stats_json_fallback_idx {
+        let stats_parsed = cols.pop().ok_or_else(|| {
+            DataFusionError::Internal(
+                "DeltaLogReplayExec missing internal stats_parsed column".to_string(),
+            )
+        })?;
+        if let Some(stats_json) = cols.get_mut(stats_json_idx)
+            && stats_json.null_count() > 0
+        {
+            *stats_json = coalesce_stats_json_from_stats_parsed(stats_json, &stats_parsed)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
+    }
+
+    RecordBatch::try_new(Arc::clone(output_schema), cols)
+        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaLogReplayMode {
@@ -201,10 +284,7 @@ impl DeltaLogReplayExec {
     fn output_schema(input_schema: &SchemaRef) -> SchemaRef {
         let mut fields = Vec::with_capacity(input_schema.fields().len());
         for f in input_schema.fields() {
-            if f.name() == COL_REPLAY_PATH
-                || f.name() == COL_LOG_IS_REMOVE
-                || f.name() == COL_LOG_VERSION
-            {
+            if is_internal_replay_column(f.name()) {
                 continue;
             }
             fields.push(f.as_ref().clone());
@@ -274,7 +354,8 @@ fn required_replay_columns(
 struct ReplayState {
     input: SendableRecordBatchStream,
     output_schema: SchemaRef,
-    output_col_indices: Vec<usize>,
+    payload_col_indices: Vec<usize>,
+    stats_json_fallback_idx: Option<usize>,
 
     // current group state (per replay_path)
     current_path: Option<String>,
@@ -290,23 +371,16 @@ struct ReplayState {
 impl ReplayState {
     fn new(input: SendableRecordBatchStream, output_schema: SchemaRef) -> Self {
         let input_schema = input.schema();
-        let mut output_col_indices = Vec::with_capacity(input_schema.fields().len());
-        for (i, f) in input_schema.fields().iter().enumerate() {
-            if f.name() == COL_REPLAY_PATH
-                || f.name() == COL_LOG_IS_REMOVE
-                || f.name() == COL_LOG_VERSION
-            {
-                continue;
-            }
-            output_col_indices.push(i);
-        }
-        let out_cols = output_schema.fields().len();
+        let layout =
+            ReplayPayloadLayout::from_schemas(input_schema.as_ref(), output_schema.as_ref());
+        let num_payload_cols = layout.payload_col_indices.len();
         Self {
             input,
-            out_col_slices: vec![Vec::new(); out_cols],
+            out_col_slices: vec![Vec::new(); num_payload_cols],
             output_schema,
             out_rows: 0,
-            output_col_indices,
+            payload_col_indices: layout.payload_col_indices,
+            stats_json_fallback_idx: layout.stats_json_fallback_idx,
             current_path: None,
             current_removed: false,
             current_row: None,
@@ -328,24 +402,12 @@ impl ReplayState {
     }
 
     fn take_output_batch(&mut self) -> Result<RecordBatch> {
-        if self.out_rows == 0 {
-            return internal_err!("DeltaLogReplayExec produced an empty output batch");
-        }
-        let mut cols = Vec::with_capacity(self.out_col_slices.len());
-        for slices in &mut self.out_col_slices {
-            if slices.is_empty() {
-                return internal_err!(
-                    "DeltaLogReplayExec produced an incomplete output batch (missing column slices)"
-                );
-            }
-            let parts: Vec<&dyn Array> = slices.iter().map(|a| a.as_ref()).collect();
-            let col = concat(&parts).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-            slices.clear();
-            cols.push(col);
-        }
-        self.out_rows = 0;
-        RecordBatch::try_new(Arc::clone(&self.output_schema), cols)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+        take_replay_output_batch(
+            &self.output_schema,
+            &mut self.out_col_slices,
+            &mut self.out_rows,
+            self.stats_json_fallback_idx,
+        )
     }
 
     fn process_batch(&mut self, batch: &RecordBatch) -> Result<()> {
@@ -387,8 +449,8 @@ impl ReplayState {
             }
 
             // Capture the first non-remove row's payload (newest add wins).
-            let mut out = Vec::with_capacity(self.output_col_indices.len());
-            for idx in &self.output_col_indices {
+            let mut out = Vec::with_capacity(self.payload_col_indices.len());
+            for idx in &self.payload_col_indices {
                 out.push(batch.column(*idx).slice(row, 1));
             }
             self.current_row = Some(out);
@@ -439,7 +501,8 @@ struct HashReplayState {
     commits: SendableRecordBatchStream,
     checkpoint: SendableRecordBatchStream,
     output_schema: SchemaRef,
-    output_col_indices: Vec<usize>,
+    payload_col_indices: Vec<usize>,
+    stats_json_fallback_idx: Option<usize>,
 
     map: HashMap<String, ReplayEntry>,
     reservation: MemoryReservation,
@@ -460,23 +523,16 @@ impl HashReplayState {
         reservation: MemoryReservation,
     ) -> Self {
         let input_schema = checkpoint.schema();
-        let mut output_col_indices = Vec::with_capacity(input_schema.fields().len());
-        for (i, f) in input_schema.fields().iter().enumerate() {
-            if f.name() == COL_REPLAY_PATH
-                || f.name() == COL_LOG_IS_REMOVE
-                || f.name() == COL_LOG_VERSION
-            {
-                continue;
-            }
-            output_col_indices.push(i);
-        }
-        let out_cols = output_schema.fields().len();
+        let layout =
+            ReplayPayloadLayout::from_schemas(input_schema.as_ref(), output_schema.as_ref());
+        let num_payload_cols = layout.payload_col_indices.len();
         Self {
             commits,
             checkpoint,
-            out_col_slices: vec![Vec::new(); out_cols],
+            out_col_slices: vec![Vec::new(); num_payload_cols],
             output_schema,
-            output_col_indices,
+            payload_col_indices: layout.payload_col_indices,
+            stats_json_fallback_idx: layout.stats_json_fallback_idx,
             map: HashMap::new(),
             reservation,
             out_rows: 0,
@@ -486,24 +542,12 @@ impl HashReplayState {
     }
 
     fn take_output_batch(&mut self) -> Result<RecordBatch> {
-        if self.out_rows == 0 {
-            return internal_err!("DeltaLogReplayExec produced an empty output batch");
-        }
-        let mut cols = Vec::with_capacity(self.out_col_slices.len());
-        for slices in &mut self.out_col_slices {
-            if slices.is_empty() {
-                return internal_err!(
-                    "DeltaLogReplayExec produced an incomplete output batch (missing column slices)"
-                );
-            }
-            let parts: Vec<&dyn Array> = slices.iter().map(|a| a.as_ref()).collect();
-            let col = concat(&parts).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-            slices.clear();
-            cols.push(col);
-        }
-        self.out_rows = 0;
-        RecordBatch::try_new(Arc::clone(&self.output_schema), cols)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+        take_replay_output_batch(
+            &self.output_schema,
+            &mut self.out_col_slices,
+            &mut self.out_rows,
+            self.stats_json_fallback_idx,
+        )
     }
 
     fn push_payload_row(&mut self, row: Vec<ArrayRef>) {
@@ -517,7 +561,7 @@ impl HashReplayState {
     }
 
     fn retain_payload_batch(&self, batch: &RecordBatch) -> Result<Arc<RetainedPayloadBatch>> {
-        let payload_batch = batch.project(&self.output_col_indices)?;
+        let payload_batch = batch.project(&self.payload_col_indices)?;
         let retained_bytes = payload_batch.get_array_memory_size();
         self.reservation.try_grow(retained_bytes)?;
         Ok(Arc::new(RetainedPayloadBatch {
@@ -614,8 +658,8 @@ impl HashReplayState {
                 continue;
             }
 
-            let mut out = Vec::with_capacity(self.output_col_indices.len());
-            for idx in &self.output_col_indices {
+            let mut out = Vec::with_capacity(self.payload_col_indices.len());
+            for idx in &self.payload_col_indices {
                 out.push(batch.column(*idx).slice(row, 1));
             }
             self.push_payload_row(out);
@@ -1834,6 +1878,154 @@ mod tests {
         assert_eq!(ordering.len(), 2);
         assert!(ordering[0].is_none());
         assert!(ordering[1].is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used)]
+    async fn replay_reconstructs_missing_stats_json_from_stats_parsed_in_sort_and_hash_modes()
+    -> Result<()> {
+        let stats_parsed_fields: Fields = vec![
+            Arc::new(Field::new("numRecords", DataType::Int64, true)),
+            Arc::new(Field::new("tightBounds", DataType::Boolean, true)),
+        ]
+        .into();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(FIELD_NAME_PATH, DataType::Utf8, true),
+            Field::new(COL_STATS_JSON, DataType::Utf8, true),
+            Field::new(
+                COL_LOG_STATS_PARSED,
+                DataType::Struct(stats_parsed_fields.clone()),
+                true,
+            ),
+            Field::new(COL_REPLAY_PATH, DataType::Utf8, false),
+            Field::new(COL_LOG_IS_REMOVE, DataType::Boolean, true),
+            Field::new(COL_LOG_VERSION, DataType::Int64, false),
+        ]));
+
+        let make_stats_parsed = |rows: Vec<Option<(i64, bool)>>| -> ArrayRef {
+            let num_records: ArrayRef = Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.map(|(n, _)| n)).collect::<Vec<_>>(),
+            ));
+            let tight_bounds: ArrayRef = Arc::new(BooleanArray::from(
+                rows.iter().map(|r| r.map(|(_, t)| t)).collect::<Vec<_>>(),
+            ));
+            let nulls = datafusion::arrow::buffer::NullBuffer::from(
+                rows.iter().map(Option::is_some).collect::<Vec<_>>(),
+            );
+            Arc::new(StructArray::new(
+                stats_parsed_fields.clone(),
+                vec![num_records, tight_bounds],
+                Some(nulls),
+            ))
+        };
+
+        // Checkpoint rows (version 2): stats_json is NULL, stats_parsed is populated.
+        let checkpoint_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("a.parquet"),
+                    Some("b.parquet"),
+                ])),
+                Arc::new(StringArray::from(vec![None::<&str>, None::<&str>])),
+                make_stats_parsed(vec![Some((5, true)), Some((9, true))]),
+                Arc::new(StringArray::from(vec!["a.parquet", "b.parquet"])),
+                Arc::new(BooleanArray::from(vec![false, false])),
+                Arc::new(Int64Array::from(vec![2, 2])),
+            ],
+        )?;
+
+        // Commit rows (version 3): remove b.parquet, add c.parquet with stats_json only.
+        let commit_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![None, Some("c.parquet")])),
+                Arc::new(StringArray::from(vec![
+                    None,
+                    Some(r#"{"numRecords":3,"tightBounds":true}"#),
+                ])),
+                make_stats_parsed(vec![None, None]),
+                Arc::new(StringArray::from(vec!["b.parquet", "c.parquet"])),
+                Arc::new(BooleanArray::from(vec![true, false])),
+                Arc::new(Int64Array::from(vec![3, 3])),
+            ],
+        )?;
+
+        // Sort mode input: pre-sorted by (replay_path ASC, log_version DESC, is_remove ASC).
+        let sort_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("a.parquet"),
+                    None,
+                    Some("b.parquet"),
+                    Some("c.parquet"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    None,
+                    None,
+                    None,
+                    Some(r#"{"numRecords":3,"tightBounds":true}"#),
+                ])),
+                make_stats_parsed(vec![Some((5, true)), None, Some((9, true)), None]),
+                Arc::new(StringArray::from(vec![
+                    "a.parquet",
+                    "b.parquet",
+                    "b.parquet",
+                    "c.parquet",
+                ])),
+                Arc::new(BooleanArray::from(vec![false, true, false, false])),
+                Arc::new(Int64Array::from(vec![2, 3, 2, 3])),
+            ],
+        )?;
+
+        let sort_exec: Arc<dyn ExecutionPlan> = Arc::new(DeltaLogReplayExec::new(
+            Arc::new(OneBatchExec::new(sort_batch)),
+            Url::parse("file:///tmp/delta").unwrap(),
+            3,
+            vec![],
+            vec![],
+        ));
+        let hash_exec: Arc<dyn ExecutionPlan> = Arc::new(DeltaLogReplayExec::try_new_hash(
+            Arc::new(OneBatchExec::new(checkpoint_batch)),
+            Arc::new(OneBatchExec::new(commit_batch)),
+            Url::parse("file:///tmp/delta").unwrap(),
+            3,
+            vec![],
+            vec![],
+        )?);
+
+        for exec in [sort_exec, hash_exec] {
+            assert!(exec.schema().field_with_name(COL_LOG_STATS_PARSED).is_err());
+            assert!(exec.schema().field_with_name(COL_STATS_JSON).is_ok());
+
+            let mut stream = exec.execute(0, Arc::new(TaskContext::default()))?;
+            let mut results: HashMap<String, serde_json::Value> = HashMap::new();
+            while let Some(batch) = stream.try_next().await? {
+                let paths = batch
+                    .column_by_name(FIELD_NAME_PATH)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let stats = batch
+                    .column_by_name(COL_STATS_JSON)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    let parsed: serde_json::Value = serde_json::from_str(stats.value(row)).unwrap();
+                    results.insert(paths.value(row).to_string(), parsed);
+                }
+            }
+            assert_eq!(results.len(), 2);
+            assert_eq!(results["a.parquet"]["numRecords"], 5);
+            assert_eq!(results["a.parquet"]["tightBounds"], true);
+            assert_eq!(results["c.parquet"]["numRecords"], 3);
+            assert_eq!(results["c.parquet"]["tightBounds"], true);
+        }
         Ok(())
     }
 }

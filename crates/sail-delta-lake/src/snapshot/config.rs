@@ -56,6 +56,18 @@ impl CatalogManagedCommitSet {
     pub fn latest_replay_version(&self) -> Option<i64> {
         (self.latest_table_version >= 0).then_some(self.latest_table_version)
     }
+
+    /// Returns the catalog-ratified commit path for `version` when listed in this commit set.
+    pub(crate) fn commit_path(&self, version: i64) -> Option<Path> {
+        self.commits
+            .iter()
+            .rev()
+            .find(|commit| {
+                commit.version == version
+                    && catalog_managed_commit_version(&commit.file_name) == Some(version)
+            })
+            .map(|commit| catalog_managed_commit_path(&commit.file_name))
+    }
 }
 
 /// Returns the path of a commit file returned by the catalog. The catalog may return a commit

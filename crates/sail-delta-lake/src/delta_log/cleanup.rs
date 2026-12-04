@@ -251,6 +251,7 @@ async fn find_retention_checkpoint_version(
             table_state.version_timestamp(version),
             table_state.protocol(),
             table_state.metadata(),
+            table_state.load_config().catalog_managed_commits.as_ref(),
         )
         .await?;
         boundary.observe_commit(version, version_timestamp, retention);

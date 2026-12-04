@@ -437,6 +437,11 @@ impl DeltaSnapshot {
         &self.config
     }
 
+    pub(crate) fn with_catalog_managed_commits(mut self, commits: CatalogManagedCommitSet) -> Self {
+        self.config.catalog_managed_commits = Some(commits);
+        self
+    }
+
     pub fn table_properties(&self) -> &TableProperties {
         &self.table_properties
     }

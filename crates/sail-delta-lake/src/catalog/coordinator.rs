@@ -333,9 +333,30 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                     snapshot.version()
                 )));
             }
+            let staging_reference = match &reference {
+                Some(snapshot)
+                    if snapshot.version_timestamp(snapshot.version()).is_none()
+                        && snapshot.load_config().catalog_managed_commits.is_none() =>
+                {
+                    let commits = load_catalog_managed_commits(
+                        self.context,
+                        self.lakehouse_table,
+                        Some(snapshot.version()),
+                        Some(response.clone()),
+                    )
+                    .await?;
+                    Some(Arc::new(
+                        snapshot
+                            .as_ref()
+                            .clone()
+                            .with_catalog_managed_commits(commits),
+                    ))
+                }
+                other => other.clone(),
+            };
             let staging = CommitBuilder::from(properties.clone())
                 .with_actions(actions.to_vec())
-                .build(reference.clone(), log_store.clone(), operation.clone())
+                .build(staging_reference, log_store.clone(), operation.clone())
                 .into_staged_commit_future_with_catalog_latest_version(latest_version);
             let (mut staged, latest_backfilled_version) =
                 stage_and_publish_ratified_commits(log_store, &response, staging).await?;

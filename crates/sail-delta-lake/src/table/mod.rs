@@ -113,6 +113,7 @@ impl DeltaTable {
             snapshot.version_timestamp(version),
             snapshot.protocol(),
             snapshot.metadata(),
+            snapshot.load_config().catalog_managed_commits.as_ref(),
         )
         .await
     }

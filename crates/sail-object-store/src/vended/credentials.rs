@@ -347,26 +347,38 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
 
     /// Updates the cached credential in place when `credentials` is valid and at least
     /// as fresh as the currently cached credential.
-    pub(super) fn update_if_newer(&self, credentials: TableStorageCredentials) {
+    ///
+    /// Returns `true` when the active credential changed (including replacing a missing
+    /// or expired credential), and `false` when the cached credential was left unchanged
+    /// or refreshed with the same credential value.
+    pub(super) fn update_if_newer(&self, credentials: TableStorageCredentials) -> bool
+    where
+        C: PartialEq,
+    {
         let Ok(new_current) = CredentialSource::<C>::current(credentials) else {
-            return;
+            return false;
         };
         if new_current.is_expired() {
-            return;
+            return false;
         }
         let mut state = self.source.state();
-        let should_replace = match state.current.as_ref() {
-            None => true,
-            Some(existing) if existing.is_expired() => true,
-            Some(existing) => match (new_current.expires_at_ms, existing.expires_at_ms) {
-                (Some(new_exp), Some(old_exp)) => new_exp >= old_exp,
-                _ => true,
-            },
+        let (should_replace, changed) = match state.current.as_ref() {
+            None => (true, true),
+            Some(existing) if existing.is_expired() => (true, true),
+            Some(existing) => {
+                let fresher = match (new_current.expires_at_ms, existing.expires_at_ms) {
+                    (Some(new_exp), Some(old_exp)) => new_exp >= old_exp,
+                    _ => true,
+                };
+                let diff = existing.credential.as_ref() != new_current.credential.as_ref();
+                (fresher, fresher && diff)
+            }
         };
         if should_replace {
             state.current = Some(new_current);
             state.failure = None;
         }
+        changed
     }
 }
 
@@ -488,10 +500,15 @@ impl SessionCredentials {
         self.get_credentials(access, false).await
     }
 
-    pub(super) fn update_initial(&self, initial: TableStorageCredentials) {
-        self.read.update_if_newer(initial.clone());
-        if initial.access == StorageAccess::ReadWrite {
-            self.write.update_if_newer(initial);
-        }
+    /// Updates cached initial credentials in place and returns whether any active
+    /// credential changed.
+    pub(super) fn update_initial(&self, initial: TableStorageCredentials) -> bool {
+        let read_changed = self.read.update_if_newer(initial.clone());
+        let write_changed = if initial.access == StorageAccess::ReadWrite {
+            self.write.update_if_newer(initial)
+        } else {
+            false
+        };
+        read_changed || write_changed
     }
 }

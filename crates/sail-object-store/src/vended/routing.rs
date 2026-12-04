@@ -13,6 +13,7 @@ use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartId, MultipartUpload, ObjectMeta,
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
+    UploadPart,
 };
 use tokio::sync::OnceCell;
 use tonic::codegen::Bytes;
@@ -293,10 +294,11 @@ pub(super) fn explain_not_issued(
     }
 }
 
-/// Wraps an object store or multipart store that accesses a location for which the
-/// catalog issued no storage credentials with the environment's store, adding the
-/// catalog refusal reason to access-related errors and invalidating the negative cache.
-/// Other errors, such as an object that is not found, are returned unchanged.
+/// Wraps an object store, multipart store, or multipart upload that accesses a location
+/// for which the catalog issued no storage credentials with the environment's store,
+/// adding the catalog refusal reason to access-related errors and invalidating the
+/// negative cache. Other errors, such as an object that is not found, are returned
+/// unchanged.
 #[derive(Debug)]
 struct NotIssued<S> {
     inner: S,
@@ -348,7 +350,12 @@ impl ObjectStore for NotIssued<Arc<dyn ObjectStore>> {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        self.explained(self.inner.put_multipart_opts(location, opts).await)
+        let inner = self.explained(self.inner.put_multipart_opts(location, opts).await)?;
+        Ok(Box::new(NotIssued {
+            inner,
+            reason: Arc::clone(&self.reason),
+            failed: Arc::clone(&self.failed),
+        }))
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
@@ -388,6 +395,30 @@ impl ObjectStore for NotIssued<Arc<dyn ObjectStore>> {
 
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
         self.explained(self.inner.rename_opts(from, to, options).await)
+    }
+}
+
+#[async_trait::async_trait]
+#[warn(clippy::missing_trait_methods)]
+impl MultipartUpload for NotIssued<Box<dyn MultipartUpload>> {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        let part = self.inner.put_part(data);
+        let reason = Arc::clone(&self.reason);
+        let failed = Arc::clone(&self.failed);
+        Box::pin(async move {
+            part.await
+                .map_err(|e| explain_not_issued(&reason, &failed, e))
+        })
+    }
+
+    async fn complete(&mut self) -> Result<PutResult> {
+        let result = self.inner.complete().await;
+        self.explained(result)
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        let result = self.inner.abort().await;
+        self.explained(result)
     }
 }
 

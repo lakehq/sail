@@ -1879,6 +1879,173 @@ async fn catalog_managed_commit_is_checkpointed_only_when_it_is_published() {
 }
 
 #[tokio::test]
+async fn catalog_managed_commit_after_unpublished_checkpointed_version_resolves_ict_from_staged_commit()
+ {
+    use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
+    use crate::checkpoint::create_checkpoint_for;
+    use crate::delta_log::{StorageConfig, default_logstore};
+    use crate::physical_plan::DeltaSnapshotContext;
+    use crate::snapshot::{CatalogManagedCommitFile, CatalogManagedCommitSet, DeltaSnapshotConfig};
+    use crate::spec::{Add, CommitAction, DeltaOperation, SaveMode, checksum_path};
+    use crate::table::DeltaSnapshot;
+    use crate::transaction::CommitProperties;
+
+    for from_snapshot_context in [false, true] {
+        let store = Arc::new(InMemory::new());
+        let configuration =
+            r#","delta.enableInCommitTimestamps":"true","delta.checkpointPolicy":"v2""#;
+        let version_0 = format!(
+            "{EMPTY_COMMIT}{}",
+            version_0_actions(CATALOG_MANAGED_V2_CHECKPOINT_PROTOCOL, configuration)
+        );
+        let version_1 = format!(
+            "{{\"commitInfo\":{{\"timestamp\":5000,\"inCommitTimestamp\":5000,\"isBlindAppend\":true}}}}\n{ADD_ACTION}\n"
+        );
+        let version_2_ict = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        let version_2 = format!(
+            "{{\"commitInfo\":{{\"timestamp\":{version_2_ict},\"inCommitTimestamp\":{version_2_ict},\"isBlindAppend\":true}}}}\n\
+             {{\"add\":{{\"path\":\"part-2.parquet\",\"partitionValues\":{{}},\"size\":10,\"modificationTime\":10000,\"dataChange\":true,\"stats\":\"{{\\\"numRecords\\\":2}}\"}}}}\n"
+        );
+
+        store
+            .put(
+                &Path::from(format!("_delta_log/{}", published_commit(0))),
+                version_0.into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &Path::from(format!("_delta_log/{}", published_commit(1))),
+                version_1.into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &Path::from(format!("_delta_log/{}", published_commit(2))),
+                version_2.clone().into(),
+            )
+            .await
+            .unwrap();
+
+        let table_url = Url::parse("memory:///").unwrap();
+        let object_store = store.clone() as Arc<dyn ObjectStore>;
+        let log_store = default_logstore(
+            object_store.clone(),
+            object_store,
+            &table_url,
+            &StorageConfig,
+        );
+        create_checkpoint_for(2, log_store.as_ref(), uuid::Uuid::new_v4())
+            .await
+            .unwrap();
+
+        // Simulate a checkpointed version 2 whose commit is still unpublished in `_staged_commits`
+        // (no `000...2.json`, no `000...2.crc`), while a missing earlier staged commit at v1
+        // deterministically blocks `publish_ratified_commits_before` from publishing v2.
+        let staged_v2_name = staged_commit(2, "staged2");
+        store
+            .put(
+                &Path::from(format!("_delta_log/{staged_v2_name}")),
+                version_2.into(),
+            )
+            .await
+            .unwrap();
+        store
+            .delete(&Path::from(format!("_delta_log/{}", published_commit(1))))
+            .await
+            .unwrap();
+        store
+            .delete(&Path::from(format!("_delta_log/{}", published_commit(2))))
+            .await
+            .unwrap();
+        let _ = store.delete(&checksum_path(2)).await;
+
+        let latest = ratified(2, &[(1, "missing1"), (2, "staged2")]);
+        let catalog = Arc::new(UnityManagedCatalog {
+            location: "memory:///",
+            script: Some(CommitScript {
+                store: store.clone(),
+                steps: Mutex::new(VecDeque::new()),
+                ratified: Mutex::new(latest.clone()),
+                requests: Mutex::new(vec![]),
+            }),
+            ..UnityManagedCatalog::new(told(Yes, Some(latest)), None)
+        });
+        let (session, context) = resolve_table(&catalog, LakehouseOperation::Write).await;
+        let table = DeltaCatalogManagedTable::from_context(&context).unwrap();
+
+        let snapshot = DeltaSnapshot::try_new(
+            log_store.as_ref(),
+            DeltaSnapshotConfig {
+                require_files: false,
+                catalog_managed_commits: Some(CatalogManagedCommitSet {
+                    latest_table_version: 2,
+                    commits: vec![
+                        CatalogManagedCommitFile {
+                            version: 1,
+                            file_name: staged_commit(1, "missing1"),
+                            file_size: 0,
+                            file_modification_timestamp: 0,
+                        },
+                        CatalogManagedCommitFile {
+                            version: 2,
+                            file_name: staged_v2_name,
+                            file_size: 0,
+                            file_modification_timestamp: 0,
+                        },
+                    ],
+                }),
+                ..Default::default()
+            },
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot.version_timestamp(2), None);
+
+        let reference = if from_snapshot_context {
+            DeltaSnapshotContext::from_snapshot(&snapshot)
+                .to_snapshot(
+                    log_store.as_ref(),
+                    DeltaSnapshotConfig {
+                        require_files: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        } else {
+            snapshot
+        };
+
+        let staged = DeltaCatalogCommitCoordinator::new(&session.state(), &context)
+            .commit_actions(
+                &table,
+                &log_store,
+                Some(Arc::new(reference)),
+                &[CommitAction::Add(Add {
+                    path: "part-3.parquet".to_string(),
+                    size: 5,
+                    data_change: true,
+                    ..Default::default()
+                })],
+                &DeltaOperation::Write {
+                    mode: SaveMode::Append,
+                    partition_by: None,
+                    predicate: None,
+                },
+                CommitProperties::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.version, 3);
+        assert!(staged.in_commit_timestamp > version_2_ict);
+    }
+}
+
+#[tokio::test]
 async fn catalog_commit_at_the_limit_of_the_catalog_is_not_sent_again_without_backfill() {
     // Every ratified commit is published and reported, so the catalog refuses the commit
     // request again.

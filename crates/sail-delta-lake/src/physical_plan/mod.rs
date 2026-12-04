@@ -79,6 +79,10 @@ pub const COL_LOG_IS_REMOVE: &str = "__sail_delta_is_remove";
 /// order actions deterministically for replay.
 pub const COL_LOG_VERSION: &str = "__sail_delta_log_version";
 
+/// Internal replay column carrying `add.stats_parsed` from Parquet checkpoints so
+/// `DeltaLogReplayExec` can reconstruct `stats_json` when `writeStatsAsJson` is disabled.
+pub const COL_LOG_STATS_PARSED: &str = "__sail_delta_stats_parsed";
+
 /// Create a `ProjectionExec` instance that reorders columns so that partition columns
 /// are placed at the end of the `RecordBatch`.
 pub fn create_projection(

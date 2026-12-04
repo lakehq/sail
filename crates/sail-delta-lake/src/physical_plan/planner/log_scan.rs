@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::Session;
+use datafusion::common::parquet_config::DFTimeUnit;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::config::TableParquetOptions;
 use datafusion::datasource::file_format::ensure_unique_field_names;
@@ -26,11 +27,13 @@ use datafusion_common::extensions::Extensions;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use parquet::file::metadata::PageIndexPolicy;
 use sail_cache::scope::scoped_file_metadata_cache;
 use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema::{clear_metadata, mark_partially_present_fields_nullable};
 
 use super::context::PlannerContext;
+use crate::checkpoint::legacy_int96_stats_paths;
 use crate::datasource::create_object_store_url;
 use crate::physical_plan::COL_LOG_VERSION;
 use crate::spec::{
@@ -160,8 +163,10 @@ async fn head_many(
 /// file metadata cache.
 ///
 /// This mirrors `ParquetFormat::infer_schema()` at the DataFusion commit credited above, with the
-/// default format options except the session's metadata size hint. It reads the footers through
-/// `file_metadata_cache` instead of the runtime's unscoped file metadata cache.
+/// default format options except the session's metadata size hint and coercing INT96 timestamps to
+/// microseconds (matching `checkpoint/mod.rs` so far-dated Spark stats do not overflow nanoseconds).
+/// It reads the footers through `file_metadata_cache` instead of the runtime's unscoped file
+/// metadata cache.
 async fn infer_parquet_checkpoint_schema(
     state: &dyn Session,
     store: &Arc<dyn ObjectStore>,
@@ -169,7 +174,8 @@ async fn infer_parquet_checkpoint_schema(
     objects: &[ObjectMeta],
 ) -> Result<SchemaRef> {
     let format = ParquetFormat::default()
-        .with_metadata_size_hint(state.config_options().execution.parquet.metadata_size_hint);
+        .with_metadata_size_hint(state.config_options().execution.parquet.metadata_size_hint)
+        .with_coerce_int96(Some(DFTimeUnit::Microsecond));
     let coerce_int96 = format.coerce_int96().map(Into::into);
     let coerce_int96_tz = format
         .options()
@@ -256,6 +262,39 @@ async fn infer_parquet_checkpoint_schema(
     Ok(Arc::new(schema))
 }
 // SPDX-SnippetEnd
+
+/// Collects the deduplicated column paths of legacy-calendar Spark INT96 `add.stats_parsed`
+/// min/max bounds across Parquet checkpoint and sidecar files, reusing the cached footers.
+async fn collect_legacy_int96_stats_paths(
+    metadata_size_hint: Option<usize>,
+    concurrency: usize,
+    store: Arc<dyn ObjectStore>,
+    file_metadata_cache: Arc<FileMetadataCache>,
+    objects: Vec<ObjectMeta>,
+) -> Result<Vec<Vec<String>>> {
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let per_file: Vec<Vec<Vec<String>>> = stream::iter(objects)
+        .map(move |object| {
+            let store = Arc::clone(&store);
+            let file_metadata_cache = Arc::clone(&file_metadata_cache);
+            async move {
+                let metadata = DFParquetMetadata::new(store.as_ref(), &object)
+                    .with_metadata_size_hint(metadata_size_hint)
+                    .with_file_metadata_cache(Some(file_metadata_cache))
+                    .with_page_index_policy(Some(PageIndexPolicy::Skip))
+                    .fetch_metadata()
+                    .await?;
+                Ok::<_, DataFusionError>(legacy_int96_stats_paths(metadata.as_ref()))
+            }
+        })
+        .buffer_unordered(concurrency)
+        .try_collect()
+        .await?;
+    let paths: BTreeSet<Vec<String>> = per_file.into_iter().flatten().collect();
+    Ok(paths.into_iter().collect())
+}
 
 fn to_partitioned_files(metas: Vec<ObjectMeta>) -> Result<Vec<PartitionedFile>> {
     metas
@@ -370,18 +409,21 @@ fn build_json_log_scan(
     Ok(Some(DataSourceExec::from_data_source(config)))
 }
 
-pub async fn build_delta_log_datasource_scans_with_options(
+pub(super) struct DeltaLogDatasourceScans {
+    pub checkpoint_scan: Option<Arc<dyn ExecutionPlan>>,
+    pub commit_scan: Option<Arc<dyn ExecutionPlan>>,
+    pub checkpoint_files: Vec<String>,
+    pub commit_files: Vec<String>,
+    pub legacy_int96_stats_paths: Vec<Vec<String>>,
+}
+
+pub(super) async fn build_delta_log_datasource_scans_with_options(
     ctx: &PlannerContext<'_>,
     checkpoint_files: Vec<String>,
     commit_files: Vec<String>,
     sidecar_files: Vec<String>,
     options: LogScanOptions,
-) -> Result<(
-    Option<Arc<dyn ExecutionPlan>>,
-    Option<Arc<dyn ExecutionPlan>>,
-    Vec<String>,
-    Vec<String>,
-)> {
+) -> Result<DeltaLogDatasourceScans> {
     let store = ctx.object_store()?;
     let log_store = ctx.log_store()?;
     let object_store_url = create_object_store_url(&log_store.config().location).map_err(|e| {
@@ -446,6 +488,26 @@ pub async fn build_delta_log_datasource_scans_with_options(
             .await?,
         )
     };
+    let metadata_size_hint = ctx
+        .session()
+        .config_options()
+        .execution
+        .parquet
+        .metadata_size_hint;
+    let meta_fetch_concurrency = ctx
+        .session()
+        .config_options()
+        .execution
+        .meta_fetch_concurrency
+        .get();
+    let legacy_int96_stats_paths = collect_legacy_int96_stats_paths(
+        metadata_size_hint,
+        meta_fetch_concurrency,
+        Arc::clone(&store),
+        Arc::clone(&metadata_cache),
+        all_parquet_metas,
+    )
+    .await?;
     let has_json_files = !json_checkpoint_metas.is_empty() || !commit_metas.is_empty();
 
     let replay_schema = match (parquet_schema, has_json_files) {
@@ -501,14 +563,12 @@ pub async fn build_delta_log_datasource_scans_with_options(
         .build();
 
     let parquet_checkpoint_scan: Option<Arc<dyn ExecutionPlan>> = {
-        // Keep the hint in the options so that it survives encoding for workers.
+        // Keep the hint and INT96 coercion in the options so that they survive encoding for
+        // workers. Spark writes checkpoint stats timestamps as INT96 by default; reading them as
+        // microseconds (matching `checkpoint/mod.rs`) avoids nanosecond overflow outside ~1677-2262.
         let mut parquet_options = TableParquetOptions::default();
-        parquet_options.global.metadata_size_hint = ctx
-            .session()
-            .config_options()
-            .execution
-            .parquet
-            .metadata_size_hint;
+        parquet_options.global.metadata_size_hint = metadata_size_hint;
+        parquet_options.global.coerce_int96 = Some(DFTimeUnit::Microsecond);
         let mut source =
             with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
                 .with_parquet_file_reader_factory(Arc::new(CachedParquetFileReaderFactory::new(
@@ -560,7 +620,13 @@ pub async fn build_delta_log_datasource_scans_with_options(
         projection_indices,
     )?;
 
-    Ok((checkpoint_scan, commit_scan, checkpoint_files, commit_files))
+    Ok(DeltaLogDatasourceScans {
+        checkpoint_scan,
+        commit_scan,
+        checkpoint_files,
+        commit_files,
+        legacy_int96_stats_paths,
+    })
 }
 
 #[expect(dead_code)]
@@ -570,15 +636,20 @@ pub async fn build_delta_log_datasource_union_with_options(
     commit_files: Vec<String>,
     options: LogScanOptions,
 ) -> Result<(Arc<dyn ExecutionPlan>, Vec<String>, Vec<String>)> {
-    let (checkpoint_scan, commit_scan, checkpoint_files, commit_files) =
-        build_delta_log_datasource_scans_with_options(
-            ctx,
-            checkpoint_files,
-            commit_files,
-            vec![],
-            options,
-        )
-        .await?;
+    let DeltaLogDatasourceScans {
+        checkpoint_scan,
+        commit_scan,
+        checkpoint_files,
+        commit_files,
+        ..
+    } = build_delta_log_datasource_scans_with_options(
+        ctx,
+        checkpoint_files,
+        commit_files,
+        vec![],
+        options,
+    )
+    .await?;
 
     let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
     if let Some(cp) = checkpoint_scan {
@@ -724,6 +795,82 @@ mod tests {
         assert!(replay.field_with_name("domainMetadata").is_ok());
         assert!(replay.field_with_name("checkpointMetadata").is_ok());
         assert!(replay.field_with_name("sidecar").is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checkpoint_schema_inference_coerces_int96_to_microseconds() -> Result<()> {
+        use datafusion::arrow::datatypes::TimeUnit;
+        use parquet::data_type::{Int96, Int96Type};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let schema = Arc::new(parse_message_type(
+            "message spark_schema {
+                optional group add {
+                    optional group stats_parsed {
+                        optional group minValues { optional int96 ts; }
+                        optional group maxValues { optional int96 ts; }
+                    }
+                }
+            }",
+        )?);
+        let mut writer = SerializedFileWriter::new(Vec::new(), schema, Default::default())?;
+        let mut row_group = writer.next_row_group()?;
+        for _ in 0..2 {
+            let mut column = row_group
+                .next_column()?
+                .ok_or_else(|| DataFusionError::Internal("expected INT96 column".to_string()))?;
+            let mut val = Int96::new();
+            val.set_data(0, 0, 2_440_588);
+            column
+                .typed::<Int96Type>()
+                .write_batch(&[val], Some(&[4]), None)?;
+            column.close()?;
+        }
+        row_group.close()?;
+        let data = writer.into_inner()?;
+        let path = Path::from("table/_delta_log/00000000000000000000.checkpoint.parquet");
+        store.put(&path, PutPayload::from(data)).await?;
+        let meta = store.head(&path).await?;
+
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let shared =
+            CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+        let url = ObjectStoreUrl::parse("memory://")?;
+        let scoped = scoped_file_metadata_cache(shared, &url, state.session_id());
+
+        let inferred = infer_parquet_checkpoint_schema(&state, &store, &scoped, &[meta]).await?;
+        let DataType::Struct(add_fields) = inferred.field_with_name("add")?.data_type() else {
+            return Err(DataFusionError::Internal("expected add struct".to_string()));
+        };
+        let (_, stats_field) = add_fields
+            .find("stats_parsed")
+            .ok_or_else(|| DataFusionError::Internal("expected stats_parsed".to_string()))?;
+        let DataType::Struct(stats_fields) = stats_field.data_type() else {
+            return Err(DataFusionError::Internal(
+                "expected stats_parsed struct".to_string(),
+            ));
+        };
+        for bound in ["minValues", "maxValues"] {
+            let (_, bound_field) = stats_fields
+                .find(bound)
+                .ok_or_else(|| DataFusionError::Internal(format!("expected {bound}")))?;
+            let DataType::Struct(bound_fields) = bound_field.data_type() else {
+                return Err(DataFusionError::Internal(format!(
+                    "expected {bound} struct"
+                )));
+            };
+            let (_, ts_field) = bound_fields
+                .find("ts")
+                .ok_or_else(|| DataFusionError::Internal(format!("expected {bound}.ts")))?;
+            assert_eq!(
+                ts_field.data_type(),
+                &DataType::Timestamp(TimeUnit::Microsecond, None)
+            );
+        }
         Ok(())
     }
 }
