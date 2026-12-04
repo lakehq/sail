@@ -777,7 +777,6 @@ mod tests {
                                         status: TaskStatus::Failed,
                                         message: Some(error_message.clone()),
                                         cause: Some(CommonErrorCause::Execution(error_message)),
-                                        commit_messages: vec![],
                                     })
                                     .await;
                             });

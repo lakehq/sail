@@ -23,7 +23,9 @@ use futures::{StreamExt, TryStreamExt};
 use prost::Message;
 use sail_common::actor::{ActorContext, ActorSystem};
 use sail_common::server::ServerBuilder;
-use sail_common_datafusion::error::{CommonErrorCause, PythonErrorCause, RemoteError};
+use sail_common_datafusion::error::{
+    CommonErrorCause, PythonErrorCause, RemoteError, StreamAbortedError,
+};
 use sail_python_udf::error::PyErrExtractor;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -390,6 +392,300 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
     Ok(())
 }
 
+async fn spawn_flight_client(
+    name: &'static str,
+    fetcher: Box<dyn TaskStreamFetcher<TaskStreamKeySet>>,
+) -> Result<
+    (
+        TaskStreamFlightClient,
+        AbortOnDropHandle<Result<(), String>>,
+    ),
+    TestError,
+> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(fetcher, ShuffleCompression::None);
+    let service = FlightServiceServer::new(server);
+    let handle = AbortOnDropHandle::new(tokio::spawn(async move {
+        ServerBuilder::new(name, server_options())
+            .add_service(service, None)
+            .await
+            .serve(listener, std::future::pending())
+            .await
+            .map_err(|e| e.to_string())
+    }));
+    let options = ClientOptions {
+        enable_tls: false,
+        host: address.ip().to_string(),
+        port: address.port(),
+        flight_connection_count: NonZeroUsize::MIN,
+        flight_initial_stream_window_size: None,
+        flight_initial_connection_window_size: None,
+    };
+    Ok((
+        TaskStreamFlightClient::new(options, TaskStreamOwner::Worker),
+        handle,
+    ))
+}
+
+#[tokio::test]
+async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
+-> Result<(), TestError> {
+    struct AbortedFetcher(Option<RemoteError>);
+
+    #[tonic::async_trait]
+    impl TaskStreamFetcher<TaskStreamKeySet> for AbortedFetcher {
+        async fn fetch(
+            &self,
+            _key: TaskStreamKeySet,
+            sender: oneshot::Sender<ExecutionResult<TaskStreamSource>>,
+        ) -> ExecutionResult<()> {
+            let err = TaskStreamError::aborted(self.0.clone());
+            let _ = sender.send(Ok(Box::pin(futures::stream::iter([Err(err)]))));
+            Ok(())
+        }
+    }
+
+    for remote in [
+        None,
+        Some(RemoteError {
+            cause: CommonErrorCause::Python(PythonErrorCause {
+                summary: "ValueError: bad row".to_string(),
+                traceback: None,
+            }),
+        }),
+    ] {
+        let (client, _server) =
+            spawn_flight_client("test", Box::new(AbortedFetcher(remote.clone()))).await?;
+        let keys = TaskStreamKeySet::from(TaskStreamKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+            channel: 0,
+        });
+        let mut stream = client
+            .fetch_task_streams(keys, Arc::new(Schema::empty()))
+            .await?;
+        let next = stream.next().await;
+        match (&remote, next) {
+            (None, Some(Err(err @ TaskStreamError::Aborted(StreamAbortedError(None))))) => {
+                let df_err = DataFusionError::External(Box::new(err));
+                assert!(matches!(
+                    CommonErrorCause::new::<PyErrExtractor>(&df_err),
+                    CommonErrorCause::StreamAborted(None)
+                ));
+            }
+            (
+                Some(_),
+                Some(Err(
+                    err @ TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
+                        cause: CommonErrorCause::Python(PythonErrorCause { .. }),
+                    }))),
+                )),
+            ) => {
+                let df_err = DataFusionError::External(Box::new(err));
+                assert!(matches!(
+                    CommonErrorCause::new::<PyErrExtractor>(&df_err),
+                    CommonErrorCause::StreamAborted(Some(inner))
+                        if matches!(
+                            inner.as_ref(),
+                            CommonErrorCause::Python(PythonErrorCause { summary, .. })
+                                if summary == "ValueError: bad row"
+                        )
+                ));
+            }
+            other => return Err(format!("unexpected Flight abort item: {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_aborted_cause_does_not_overflow_flight_or_break_concurrent_stream()
+-> Result<(), TestError> {
+    struct MultiplexedAbortFetcher {
+        schema: SchemaRef,
+        release_healthy: Arc<tokio::sync::Notify>,
+    }
+
+    #[tonic::async_trait]
+    impl TaskStreamFetcher<TaskStreamKeySet> for MultiplexedAbortFetcher {
+        async fn fetch(
+            &self,
+            key: TaskStreamKeySet,
+            sender: oneshot::Sender<ExecutionResult<TaskStreamSource>>,
+        ) -> ExecutionResult<()> {
+            let stream: TaskStreamSource = match u64::from(key.job_id) {
+                1 => {
+                    let huge = RemoteError {
+                        cause: CommonErrorCause::Python(PythonErrorCause {
+                            summary: format!("ValueError: HEAD_{}_TAIL", "A".repeat(1_200_000)),
+                            traceback: Some(vec![format!(
+                                "Traceback:\n{}_END",
+                                "B".repeat(1_200_000)
+                            )]),
+                        }),
+                    };
+                    let err = TaskStreamError::aborted(Some(huge));
+                    Box::pin(futures::stream::iter([Err(err)]))
+                }
+                2 => {
+                    let schema = self.schema.clone();
+                    let release = self.release_healthy.clone();
+                    Box::pin(futures::stream::unfold(0u8, move |step| {
+                        let schema = schema.clone();
+                        let release = release.clone();
+                        async move {
+                            match step {
+                                0 => {
+                                    let batch = RecordBatch::try_new(
+                                        schema,
+                                        vec![Arc::new(Int64Array::from(vec![10, 20]))],
+                                    )
+                                    .map_err(|e| TaskStreamError::External(Arc::new(e)));
+                                    Some((batch, 1))
+                                }
+                                1 => {
+                                    release.notified().await;
+                                    let batch = RecordBatch::try_new(
+                                        schema,
+                                        vec![Arc::new(Int64Array::from(vec![30, 40]))],
+                                    )
+                                    .map_err(|e| TaskStreamError::External(Arc::new(e)));
+                                    Some((batch, 2))
+                                }
+                                _ => None,
+                            }
+                        }
+                    }))
+                }
+                3 => {
+                    let medium = RemoteError {
+                        cause: CommonErrorCause::Python(PythonErrorCause {
+                            summary: format!("ValueError: {}", "C".repeat(32 * 1024)),
+                            traceback: None,
+                        }),
+                    };
+                    let err = TaskStreamError::aborted(Some(medium));
+                    Box::pin(futures::stream::iter([Err(err)]))
+                }
+                4 => {
+                    let pathological = RemoteError {
+                        cause: CommonErrorCause::Python(PythonErrorCause {
+                            summary: format!("HEAD_NUL:{}:TAIL_NUL", "\0".repeat(100_000)),
+                            traceback: Some(vec![format!(
+                                "TB_HEAD:{}:TB_TAIL\n",
+                                "\0".repeat(100_000)
+                            )]),
+                        }),
+                    };
+                    let err = TaskStreamError::aborted(Some(pathological));
+                    Box::pin(futures::stream::iter([Err(err)]))
+                }
+                other => {
+                    return Err(ExecutionError::InvalidArgument(format!(
+                        "unexpected job id {other}"
+                    )));
+                }
+            };
+            let _ = sender.send(Ok(stream));
+            Ok(())
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let release_healthy = Arc::new(tokio::sync::Notify::new());
+    // Force a single shared HTTP/2 connection so any header-list overflow would tear down
+    // the concurrent healthy stream.
+    let (client, _server) = spawn_flight_client(
+        "test",
+        Box::new(MultiplexedAbortFetcher {
+            schema: schema.clone(),
+            release_healthy: release_healthy.clone(),
+        }),
+    )
+    .await?;
+    let key_for = |job_id| {
+        TaskStreamKeySet::from(TaskStreamKey {
+            job_id: JobId::from(job_id),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+            channel: 0,
+        })
+    };
+
+    // 1. Start the concurrent healthy stream and read its first batch on the shared connection.
+    let s = schema.clone();
+    let mut healthy = client.fetch_task_streams(key_for(2), s).await?;
+    let first = healthy.next().await;
+    let first = first.ok_or("missing first healthy batch")??;
+    assert_eq!(first.num_rows(), 2);
+
+    // 2. Receive a 1.2 MiB aborted cause on the same connection: it must truncate inline
+    //    details below the HTTP/2 header limit and preserve the Python variant without an
+    //    h2 protocol error.
+    let s = schema.clone();
+    let mut oversized = client.fetch_task_streams(key_for(1), s).await?;
+    match oversized.next().await {
+        Some(Err(TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
+            cause: CommonErrorCause::Python(PythonErrorCause { summary, traceback }),
+        }))))) => {
+            assert!(summary.starts_with("ValueError: HEAD_"));
+            assert!(summary.ends_with("_TAIL"));
+            assert!(summary.contains("\n[truncated]\n"));
+            assert!(traceback.is_some());
+        }
+        other => {
+            return Err(format!("expected bounded Aborted(Some(Python)), got {other:?}").into());
+        }
+    }
+
+    // 3. A pathological NUL-byte cause that expands 6x in JSON still stays within the 64 KiB
+    //    budget via adaptive halving and preserves the structured Python variant without an h2
+    //    protocol error.
+    let s = schema.clone();
+    let mut pathological = client.fetch_task_streams(key_for(4), s).await?;
+    match pathological.next().await {
+        Some(Err(TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
+            cause: CommonErrorCause::Python(PythonErrorCause { summary, traceback }),
+        }))))) => {
+            assert!(summary.starts_with("HEAD_NUL:"));
+            assert!(summary.contains("\n[truncated]\n"));
+            assert!(summary.ends_with(":TAIL_NUL"));
+            let frames = traceback.ok_or("missing bounded traceback")?;
+            assert_eq!(frames.len(), 1);
+            assert!(frames[0].starts_with("TB_HEAD:"));
+            assert!(frames[0].contains("\n[truncated]\n"));
+            assert!(frames[0].ends_with(":TB_TAIL\n"));
+        }
+        other => {
+            return Err(format!("expected bounded Aborted(Some(Python)), got {other:?}").into());
+        }
+    }
+
+    // 4. The concurrent healthy stream on the same HTTP/2 connection must complete intact.
+    release_healthy.notify_one();
+    let second = healthy.next().await;
+    let second = second.ok_or("missing second healthy batch")??;
+    assert_eq!(second.num_rows(), 2);
+    assert!(healthy.next().await.is_none());
+
+    // 5. A <= 64 KiB cause still round-trips intact over the same connection.
+    let mut medium = client.fetch_task_streams(key_for(3), schema).await?;
+    match medium.next().await {
+        Some(Err(TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
+            cause: CommonErrorCause::Python(PythonErrorCause { summary, .. }),
+        }))))) => {
+            assert_eq!(summary.len(), "ValueError: ".len() + 32 * 1024);
+        }
+        other => return Err(format!("expected Aborted(Some(Python)), got {other:?}").into()),
+    }
+
+    Ok(())
+}
+
 #[test]
 fn delayed_run_task_batch_preserves_arrow_types_and_channel_partitioning() -> Result<(), TestError>
 {
@@ -679,33 +975,13 @@ impl LocalStreamFlightHarness {
         let manager = LocalStreamManager::new((&options).into());
         let state = Arc::new(Mutex::new((manager, ctx)));
 
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
+        let (client, _server) = spawn_flight_client(
+            name,
             Box::new(LocalStreamManagerFetcher {
                 state: Arc::clone(&state),
             }),
-            ShuffleCompression::None,
-        );
-        let service = FlightServiceServer::new(server);
-        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
-            ServerBuilder::new(name, server_options())
-                .add_service(service, None)
-                .await
-                .serve(listener, std::future::pending())
-                .await
-                .map_err(|e| e.to_string())
-        }));
-
-        let client_options = ClientOptions {
-            enable_tls: false,
-            host: address.ip().to_string(),
-            port: address.port(),
-            flight_connection_count: NonZeroUsize::MIN,
-            flight_initial_stream_window_size: None,
-            flight_initial_connection_window_size: None,
-        };
-        let client = TaskStreamFlightClient::new(client_options, TaskStreamOwner::Worker);
+        )
+        .await?;
 
         Ok(Self {
             client,
@@ -882,6 +1158,90 @@ async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_
         ExecutionError::TonicStatusError(status) if status.code() == tonic::Code::InvalidArgument
     ));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn flight_do_get_round_trips_stream_aborted_headers_and_preserves_retryability()
+-> Result<(), TestError> {
+    let harness = LocalStreamFlightHarness::new("flight-aborted-do-get").await?;
+
+    harness.with_state(|manager, _| {
+        // Partition 0: failed with `StreamAborted(Some(NonRetryable(Execution(huge))))`.
+        let key0 = local_task_key(0);
+        manager.register_task(key0.clone(), 1);
+        manager.fail_task_if_pending(
+            &key0,
+            CommonErrorCause::StreamAborted(Some(Box::new(CommonErrorCause::NonRetryable(
+                Box::new(CommonErrorCause::Execution(format!(
+                    "DO_GET_HEAD:{}:DO_GET_TAIL",
+                    "\0".repeat(256 * 1024)
+                ))),
+            )))),
+        );
+
+        // Partition 1: failed with bare `StreamAborted(None)`.
+        let key1 = local_task_key(1);
+        manager.register_task(key1.clone(), 1);
+        manager.fail_task_if_pending(&key1, CommonErrorCause::StreamAborted(None));
+
+        // Partition 2: healthy stream sharing the same HTTP/2 connection.
+        manager.register_task(local_task_key(2), 1);
+    });
+
+    let empty_schema = Arc::new(Schema::empty());
+
+    let Err(ExecutionError::RemoteError(RemoteError { cause: cause0 })) = harness
+        .client
+        .fetch_task_streams(local_stream_keys(0, 0), Arc::clone(&empty_schema))
+        .await
+    else {
+        return Err("expected RemoteError(StreamAborted) for partition 0".into());
+    };
+    assert!(!cause0.is_retryable());
+    assert!(matches!(
+        cause0,
+        CommonErrorCause::StreamAborted(Some(inner))
+            if matches!(
+                inner.as_ref(),
+                CommonErrorCause::NonRetryable(leaf)
+                    if matches!(
+                        leaf.as_ref(),
+                        CommonErrorCause::Execution(msg)
+                            if msg.starts_with("DO_GET_HEAD:")
+                                && msg.contains("\n[truncated]\n")
+                                && msg.ends_with(":DO_GET_TAIL")
+                    )
+            )
+    ));
+
+    let Err(ExecutionError::RemoteError(RemoteError { cause: cause1 })) = harness
+        .client
+        .fetch_task_streams(local_stream_keys(1, 0), Arc::clone(&empty_schema))
+        .await
+    else {
+        return Err("expected RemoteError(StreamAborted(None)) for partition 1".into());
+    };
+    assert!(cause1.is_retryable());
+    assert!(matches!(cause1, CommonErrorCause::StreamAborted(None)));
+
+    // Healthy stream on the exact same HTTP/2 connection must still succeed.
+    let int_schema = int_schema();
+    let mut sink2 = harness.with_state(|manager, _| {
+        manager.create_stream(&local_task_key(2), 1, 1, false, Arc::clone(&int_schema))
+    })?;
+    sink2
+        .write(vec![Some(int_batch(&int_schema, 123)?)])
+        .await?;
+    sink2.commit().await?;
+    let batches: Vec<RecordBatch> = harness
+        .client
+        .fetch_task_streams(local_stream_keys(2, 0), Arc::clone(&int_schema))
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(extract_ints(&batches[0])?, vec![123]);
     Ok(())
 }
 

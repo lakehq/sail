@@ -601,6 +601,10 @@ impl PartitionedWriter {
         }
     }
 
+    pub(super) fn is_clustered(&self) -> bool {
+        self.clustered
+    }
+
     pub(super) async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
         let (parts, data) = {
             let _timer = factory.elapsed_compute().timer();

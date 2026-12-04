@@ -1391,6 +1391,8 @@ mod tests {
 
         manager.register_task(job1_stage0_pending.clone(), 2);
         manager.register_task(job2_stage0_pending.clone(), 2);
+        let mut job1_pending_waiter =
+            manager.fetch_stream(&mut ctx, &job1_stage0_pending.task_stream_key(0))?;
         for failed_key in [
             &job1_stage0_failed,
             &job1_stage1_failed,
@@ -1422,12 +1424,19 @@ mod tests {
                 .is_err()
         );
 
-        // Job cleanup for job 1 purges both `Pending` and `Failed` for job 1, leaving job 2.
+        // Job cleanup for job 1 purges both `Pending` and `Failed` for job 1, leaving job 2,
+        // and wakes lingering pending waiters with `TaskStreamError::Aborted(None)` (not EOF).
         manager.remove_streams(JobId::from(1), None);
         assert!(!manager.tasks.contains_key(&job1_stage0_pending));
         assert!(!manager.tasks.contains_key(&job1_stage1_failed));
         assert!(manager.is_task_pending(&job2_stage0_pending));
         assert!(manager.tasks.contains_key(&job2_stage0_failed));
+        assert!(matches!(
+            job1_pending_waiter.next().await,
+            Some(Err(TaskStreamError::Aborted(
+                sail_common_datafusion::error::StreamAbortedError(None)
+            )))
+        ));
         Ok(())
     }
 

@@ -88,8 +88,8 @@ fn check_columns(
 
 /// Writes each input partition to Parquet files in a table directory.
 ///
-/// The input partitioning is kept. Each output partition has a single batch,
-/// which is the number of rows that the partition has written.
+/// The input partitioning is kept. Each output partition yields batches of its
+/// staged files (or a single empty-partition row) for `FileWriteCommitExec`.
 #[derive(Debug)]
 pub struct ParquetWriteExec {
     input: Arc<dyn ExecutionPlan>,

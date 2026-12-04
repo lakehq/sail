@@ -8,13 +8,14 @@ use datafusion::common::{DataFusionError, Result};
 use futures::{FutureExt, StreamExt};
 use log::warn;
 use sail_common_datafusion::array::record_batch::cast_record_batch_positionally;
+use sail_common_datafusion::error::{CommonErrorCause, RemoteError};
 use tokio::sync::oneshot;
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{TaskKey, TaskKeyDisplay};
-use crate::stream::error::TaskStreamResult;
+use crate::stream::error::{TaskStreamError, TaskStreamResult};
 use crate::stream::local::queue::{
-    QueueLimit, QueueReader, QueueWrite, QueueWriter, StreamMemory, task_queues,
+    QueueAborted, QueueLimit, QueueReader, QueueWrite, QueueWriter, StreamMemory, task_queues,
 };
 use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamSink, TaskStreamWriteState};
@@ -25,7 +26,7 @@ use crate::stream::writer::{TaskStreamSink, TaskStreamWriteState};
 /// to clone the data in multiple replicas.
 pub(crate) struct MemoryStream {
     /// The replicas that have not been read.
-    receivers: Vec<QueueReader<RecordBatch>>,
+    receivers: Vec<QueueReader<RecordBatch, RemoteError>>,
 }
 
 impl MemoryStream {
@@ -91,14 +92,14 @@ impl MemoryStream {
 
     /// Returns a source for a reader that arrives before the memory stream is created,
     /// along with the handle to supply the replica for the reader later.
-    /// The source ends without data if the handle is dropped.
+    /// Dropping the handle without supplying a replica aborts the reader stream.
     pub(crate) fn pending() -> (MemoryStreamWaiter, TaskStreamSource) {
         let (tx, rx) = oneshot::channel();
         let output = rx
             .map(|receiver| match receiver {
                 Ok(Ok(receiver)) => source(receiver),
                 Ok(Err(error)) => futures::stream::iter([Err(error)]).boxed(),
-                Err(_) => futures::stream::empty().boxed(),
+                Err(_) => futures::stream::iter([Err(TaskStreamError::aborted(None))]).boxed(),
             })
             .flatten_stream();
         (tx, Box::pin(output))
@@ -106,10 +107,13 @@ impl MemoryStream {
 }
 
 /// A handle to supply the replica for a reader that is waiting for a memory stream.
-pub(crate) type MemoryStreamWaiter = oneshot::Sender<TaskStreamResult<QueueReader<RecordBatch>>>;
+pub(crate) type MemoryStreamWaiter =
+    oneshot::Sender<TaskStreamResult<QueueReader<RecordBatch, RemoteError>>>;
 
-fn source(receiver: QueueReader<RecordBatch>) -> TaskStreamSource {
-    Box::pin(receiver.map(TaskStreamResult::Ok))
+fn source(receiver: QueueReader<RecordBatch, RemoteError>) -> TaskStreamSource {
+    Box::pin(
+        receiver.map(|item| item.map_err(|QueueAborted(cause)| TaskStreamError::aborted(cause))),
+    )
 }
 
 /// Returns the size in bytes that a batch counts for. A batch without rows does not
@@ -141,13 +145,13 @@ fn with_stream_schema(batch: RecordBatch, schema: &SchemaRef) -> RecordBatch {
     cast_record_batch_positionally(batch.clone(), schema.clone()).unwrap_or(batch)
 }
 
-/// A sink for all channels of a task. The data stays in memory until it is read,
-/// and each reader sees the end of the stream after the data that remains for it,
-/// once the sink is committed or dropped, whichever way the task has ended.
-/// A write waits for the readers as described in [`MemoryStream::create`].
+/// A sink for all channels of a task. When [`TaskStreamSink::commit`] is called,
+/// buffered batches remain in memory until read and readers observe clean EOF.
+/// When aborted, failed, or dropped without committing, buffered batches are freed
+/// immediately and readers observe [`TaskStreamError::Aborted`].
 struct MemoryStreamSink {
     key: TaskKey,
-    writer: QueueWriter<RecordBatch>,
+    writer: QueueWriter<RecordBatch, RemoteError>,
     channels: usize,
     /// The schema of the streams.
     schema: SchemaRef,
@@ -195,6 +199,22 @@ impl TaskStreamSink for MemoryStreamSink {
     }
 
     async fn abort(self: Box<Self>) -> Result<()> {
+        let Self { writer, .. } = *self;
+        writer.abort(None);
+        Ok(())
+    }
+
+    async fn fail(self: Box<Self>, cause: CommonErrorCause) -> Result<()> {
+        let Self { writer, .. } = *self;
+        let remote = match cause {
+            CommonErrorCause::StreamAborted(inner) => inner.map(|cause| RemoteError {
+                cause: TaskStreamError::bound_cause(*cause),
+            }),
+            cause => Some(RemoteError {
+                cause: TaskStreamError::bound_cause(cause),
+            }),
+        };
+        writer.abort(remote);
         Ok(())
     }
 }
@@ -206,6 +226,7 @@ mod tests {
     use datafusion::arrow::array::{AsArray, BinaryArray, Int32Array, RecordBatchOptions};
     use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use futures::TryStreamExt;
+    use sail_common_datafusion::error::StreamAbortedError;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -327,18 +348,21 @@ mod tests {
 
     #[tokio::test]
     async fn commit_and_abort_do_not_wait_for_readers() -> TestResult {
-        for commit in [true, false] {
-            let (mut sink, mut streams) = create(vec![vec![]], 1, Some(0));
-            let reader = streams[0].subscribe()?;
-            write_now(&mut sink, vec![Some(batch(0)?)]);
-            let result = if commit {
-                sink.commit().now_or_never()
-            } else {
-                sink.abort().now_or_never()
-            };
-            assert!(matches!(result, Some(Ok(()))));
-            assert_eq!(read_all(reader).await?, vec![0]);
-        }
+        let (mut sink, mut streams) = create(vec![vec![]], 1, Some(0));
+        let reader = streams[0].subscribe()?;
+        write_now(&mut sink, vec![Some(batch(0)?)]);
+        assert!(matches!(sink.commit().now_or_never(), Some(Ok(()))));
+        assert_eq!(read_all(reader).await?, vec![0]);
+
+        let (mut sink, mut streams) = create(vec![vec![]], 1, Some(0));
+        let mut reader = streams[0].subscribe()?;
+        write_now(&mut sink, vec![Some(batch(0)?)]);
+        assert!(matches!(sink.abort().now_or_never(), Some(Ok(()))));
+        assert!(matches!(
+            read(&mut reader).await,
+            Err(TaskStreamError::Aborted(StreamAbortedError(None)))
+        ));
+        assert_eq!(read(&mut reader).await?, None);
         Ok(())
     }
 
@@ -362,27 +386,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uncommitted_sink_leaves_the_data_to_the_readers() -> TestResult {
-        for abort in [true, false] {
+    async fn uncommitted_or_failed_sink_propagates_abort_to_readers() -> TestResult {
+        for mode in [0, 1, 2] {
             let (mut sink, mut streams) = create(vec![vec![]], 2, None);
             let mut reader = streams[0].subscribe()?;
             let first = batch(0)?;
-            let data = Arc::downgrade(first.column(0));
+            let second = batch(1)?;
+            let unread = Arc::downgrade(second.column(0));
             sink.write(vec![Some(first)]).await?;
-            sink.write(vec![Some(batch(1)?)]).await?;
+            sink.write(vec![Some(second)]).await?;
             assert_eq!(read(&mut reader).await?, Some(0));
 
-            if abort {
-                sink.abort().await?;
-            } else {
-                drop(sink);
+            match mode {
+                0 => sink.abort().await?,
+                1 => drop(sink),
+                _ => {
+                    sink.fail(CommonErrorCause::Execution("producer boom".to_string()))
+                        .await?
+                }
             }
-            // The readers see the end of the stream after the data that was written,
-            // whether or not they have started.
-            assert_eq!(read_all(reader).await?, vec![1]);
-            assert_eq!(data.strong_count(), 1);
-            assert_eq!(read_all(streams[0].subscribe()?).await?, vec![0, 1]);
-            assert_eq!(data.strong_count(), 0);
+            assert_eq!(unread.strong_count(), 0);
+
+            for mut sub in [reader, streams[0].subscribe()?] {
+                match (mode, read(&mut sub).await) {
+                    (0 | 1, Err(TaskStreamError::Aborted(StreamAbortedError(None)))) => {}
+                    (
+                        2,
+                        Err(TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
+                            cause: CommonErrorCause::Execution(msg),
+                        })))),
+                    ) if msg == "producer boom" => {}
+                    other => return Err(format!("unexpected stream outcome: {other:?}").into()),
+                }
+                assert_eq!(read(&mut sub).await?, None);
+            }
         }
         Ok(())
     }
@@ -532,7 +569,59 @@ mod tests {
 
         let (waiter, mut reader) = MemoryStream::pending();
         drop(waiter);
+        assert!(matches!(
+            read(&mut reader).await,
+            Err(TaskStreamError::Aborted(StreamAbortedError(None)))
+        ));
         assert_eq!(read(&mut reader).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fail_bounds_oversized_cause_for_all_readers() -> TestResult {
+        use crate::stream::error::MAX_STATUS_CAUSE_JSON_BYTES;
+
+        let (sink, mut streams) = create(vec![vec![], vec![]], 2, None);
+        let mut readers = vec![
+            streams[0].subscribe()?,
+            streams[0].subscribe()?,
+            streams[1].subscribe()?,
+            streams[1].subscribe()?,
+        ];
+        let huge = CommonErrorCause::NonRetryable(Box::new(CommonErrorCause::Execution(format!(
+            "MEM_HEAD:{}:MEM_TAIL",
+            "\0".repeat(1024 * 1024)
+        ))));
+        sink.fail(huge).await?;
+
+        let mut expected_json = None;
+        for reader in &mut readers {
+            let Err(TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError { cause })))) =
+                read(reader).await
+            else {
+                return Err("expected bounded Aborted(Some(RemoteError))".into());
+            };
+            assert!(!cause.is_retryable());
+            let json = serde_json::to_string(&cause)?;
+            assert!(json.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+            assert!(matches!(
+                cause,
+                CommonErrorCause::NonRetryable(inner)
+                    if matches!(
+                        inner.as_ref(),
+                        CommonErrorCause::Execution(msg)
+                            if msg.starts_with("MEM_HEAD:")
+                                && msg.contains("\n[truncated]\n")
+                                && msg.ends_with(":MEM_TAIL")
+                    )
+            ));
+            if let Some(prev) = &expected_json {
+                assert_eq!(&json, prev);
+            } else {
+                expected_json = Some(json);
+            }
+            assert_eq!(read(reader).await?, None);
+        }
         Ok(())
     }
 }
