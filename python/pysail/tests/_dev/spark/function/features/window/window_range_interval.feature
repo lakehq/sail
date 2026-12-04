@@ -101,3 +101,70 @@ Feature: Window RANGE frame with interval boundaries
         | 3  | 60    |
         | 5  | 80    |
         | 8  | 80    |
+
+  Rule: RANGE frame with interval days on a DATE ORDER BY
+
+    Scenario: count with interval days preceding
+      When query
+        """
+        SELECT
+          d,
+          COUNT(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 10 DAYS PRECEDING AND CURRENT ROW) AS cnt
+        FROM VALUES (DATE '2024-01-01'), (DATE '2024-01-05'), (DATE '2024-01-20') AS t(d)
+        ORDER BY d
+        """
+      Then query result ordered
+        | d          | cnt |
+        | 2024-01-01 | 1   |
+        | 2024-01-05 | 2   |
+        | 2024-01-20 | 1   |
+
+    Scenario: sum with interval days following
+      When query
+        """
+        SELECT
+          d,
+          SUM(v) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND INTERVAL '4' DAY FOLLOWING) AS total
+        FROM VALUES (DATE '2024-01-01', 1), (DATE '2024-01-05', 10), (DATE '2024-01-06', 100), (DATE '2024-01-20', 1000) AS t(d, v)
+        ORDER BY d
+        """
+      Then query result ordered
+        | d          | total |
+        | 2024-01-01 | 11    |
+        | 2024-01-05 | 110   |
+        | 2024-01-06 | 100   |
+        | 2024-01-20 | 1000  |
+
+    Scenario Outline: an offset type a DATE does not take is rejected: <offset>
+      When query
+        """
+        SELECT
+          COUNT(*) OVER (ORDER BY d RANGE BETWEEN <offset> PRECEDING AND CURRENT ROW) AS cnt
+        FROM VALUES (DATE '2024-01-01') AS t(d)
+        """
+      Then query error RANGE_FRAME_INVALID_TYPE
+
+      Examples:
+        | offset                     |
+        | INTERVAL 36 HOURS          |
+        | INTERVAL 24 HOURS          |
+        | INTERVAL '1 0' DAY TO HOUR |
+        | CAST(4 AS BIGINT)          |
+
+  Rule: RANGE frame with integer days on a DATE ORDER BY
+
+    Scenario: count with integer days preceding and following
+      When query
+        """
+        SELECT
+          d,
+          COUNT(*) OVER (ORDER BY d RANGE BETWEEN 4 PRECEDING AND CURRENT ROW) AS cnt_preceding,
+          COUNT(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 4 FOLLOWING) AS cnt_following
+        FROM VALUES (DATE '2024-01-01'), (DATE '2024-01-05'), (DATE '2024-01-20') AS t(d)
+        ORDER BY d
+        """
+      Then query result ordered
+        | d          | cnt_preceding | cnt_following |
+        | 2024-01-01 | 1             | 2             |
+        | 2024-01-05 | 2             | 1             |
+        | 2024-01-20 | 1             | 1             |

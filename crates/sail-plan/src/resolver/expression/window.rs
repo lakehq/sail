@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, IntervalMonthDayNano};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::WindowFunctionParams;
@@ -483,25 +483,28 @@ impl PlanResolver<'_> {
                 Ok(WindowFrameBound::Following(ScalarValue::Null))
             }
             spec::WindowFrameBoundary::Preceding(expr) => {
+                let fields = day_time_interval_fields(&expr);
                 let value = self.resolve_window_boundary(*expr, schema, state).await?;
                 // Cast numeric boundaries to match the ORDER BY type.
                 // Non-numeric boundaries (e.g. INTERVAL for TIMESTAMP ORDER BY) are left as-is
-                // since DataFusion handles interval arithmetic directly.
+                // since DataFusion handles interval arithmetic directly, except an offset
+                // over a DATE (see `date_frame_offset`).
                 let data_type = get_order_by_type()?;
                 let value = if data_type.is_numeric() {
                     value.cast_to(&data_type)?
                 } else {
-                    value
+                    date_frame_offset(value, fields, &data_type)?
                 };
                 Ok(WindowFrameBound::Preceding(value))
             }
             spec::WindowFrameBoundary::Following(expr) => {
+                let fields = day_time_interval_fields(&expr);
                 let value = self.resolve_window_boundary(*expr, schema, state).await?;
                 let data_type = get_order_by_type()?;
                 let value = if data_type.is_numeric() {
                     value.cast_to(&data_type)?
                 } else {
-                    value
+                    date_frame_offset(value, fields, &data_type)?
                 };
                 Ok(WindowFrameBound::Following(value))
             }
@@ -531,5 +534,124 @@ impl PlanResolver<'_> {
                 }
             }
         }
+    }
+}
+
+/// The start and end fields of a day-time interval literal (`INTERVAL 10 DAYS` is `DAY`).
+type IntervalFields = (
+    Option<spec::IntervalFieldType>,
+    Option<spec::IntervalFieldType>,
+);
+
+fn day_time_interval_fields(expr: &spec::Expr) -> Option<IntervalFields> {
+    match expr {
+        spec::Expr::Literal(spec::Literal::IntervalDayTimeMicrosecond {
+            start_field,
+            end_field,
+            ..
+        }) => Some((*start_field, *end_field)),
+        _ => None,
+    }
+}
+
+/// Returns the offset of a RANGE frame ordered by a DATE as a calendar interval.
+///
+/// Day-time intervals are microsecond durations and integer offsets are plain numbers, and
+/// DATE has no kernel for either: a frame bound that cannot be computed is taken as the
+/// partition edge, so `RANGE BETWEEN INTERVAL 10 DAYS PRECEDING AND CURRENT ROW` (or
+/// `RANGE BETWEEN 10 PRECEDING AND CURRENT ROW`) counted every earlier row.
+/// DATE +/- a month-day-nano interval of whole days is supported.
+///
+/// As in Spark, a DATE takes an INT number of days or an `INTERVAL DAY`; other integer types
+/// and day-time intervals (`INTERVAL 24 HOURS`, `INTERVAL '1 0' DAY TO HOUR`) are refused with
+/// `RANGE_FRAME_INVALID_TYPE`. When the fields of the interval are unknown (it is not a
+/// literal), an offset of whole days is accepted.
+fn date_frame_offset(
+    value: ScalarValue,
+    fields: Option<IntervalFields>,
+    order_by_type: &DataType,
+) -> PlanResult<ScalarValue> {
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+    match (order_by_type, value) {
+        (DataType::Date32, ScalarValue::DurationMicrosecond(Some(micros))) => {
+            let day_field = match fields {
+                Some((Some(start), end)) => {
+                    start == spec::IntervalFieldType::Day
+                        && end.is_none_or(|end| end == spec::IntervalFieldType::Day)
+                }
+                _ => true,
+            };
+            match i32::try_from(micros / MICROS_PER_DAY) {
+                Ok(days) if day_field && micros % MICROS_PER_DAY == 0 => Ok(days_interval(days)),
+                _ => Err(date_range_frame_invalid_type()),
+            }
+        }
+        (DataType::Date32, ScalarValue::Int32(Some(days))) => Ok(days_interval(days)),
+        (DataType::Date32, value) if value.data_type().is_integer() => {
+            Err(date_range_frame_invalid_type())
+        }
+        (_, value) => Ok(value),
+    }
+}
+
+fn days_interval(days: i32) -> ScalarValue {
+    ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, days, 0)))
+}
+
+fn date_range_frame_invalid_type() -> PlanError {
+    PlanError::invalid(
+        "[DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE] The data type \"DATE\" used in the order \
+         specification does not match the data type of the range frame offset: a RANGE frame \
+         over a DATE takes an INT or an INTERVAL DAY.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_date_frame_offset() -> PlanResult<()> {
+        let ten_days = ScalarValue::DurationMicrosecond(Some(10 * 86_400_000_000));
+        assert_eq!(
+            date_frame_offset(ten_days.clone(), None, &DataType::Date32)?,
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 10, 0)))
+        );
+        // Spark refuses an offset smaller than a day over a DATE.
+        let thirty_six_hours = ScalarValue::DurationMicrosecond(Some(36 * 3_600_000_000));
+        assert!(date_frame_offset(thirty_six_hours, None, &DataType::Date32).is_err());
+        // A whole number of days written in hours is refused, as in Spark.
+        let one_day = ScalarValue::DurationMicrosecond(Some(86_400_000_000));
+        let hours = Some((Some(spec::IntervalFieldType::Hour), None));
+        assert!(date_frame_offset(one_day.clone(), hours, &DataType::Date32).is_err());
+        let day_to_hour = Some((
+            Some(spec::IntervalFieldType::Day),
+            Some(spec::IntervalFieldType::Hour),
+        ));
+        assert!(date_frame_offset(one_day.clone(), day_to_hour, &DataType::Date32).is_err());
+        let day = Some((Some(spec::IntervalFieldType::Day), None));
+        assert_eq!(
+            date_frame_offset(one_day, day, &DataType::Date32)?,
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 1, 0)))
+        );
+        // An integer offset is a number of days.
+        assert_eq!(
+            date_frame_offset(ScalarValue::Int32(Some(4)), None, &DataType::Date32)?,
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 4, 0)))
+        );
+        // Spark takes INT, not other integer types.
+        let bigint = ScalarValue::Int64(Some(4));
+        assert!(date_frame_offset(bigint, None, &DataType::Date32).is_err());
+        // Other ORDER BY types keep the duration.
+        let timestamp = DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None);
+        assert_eq!(
+            date_frame_offset(ten_days.clone(), None, &timestamp)?,
+            ten_days
+        );
+        // The DATE bound computed from the offset.
+        let offset = date_frame_offset(ten_days, None, &DataType::Date32)?;
+        let bound = ScalarValue::Date32(Some(19_727)).sub_checked(offset)?;
+        assert_eq!(bound, ScalarValue::Date32(Some(19_717)));
+        Ok(())
     }
 }
