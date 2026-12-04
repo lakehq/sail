@@ -59,6 +59,7 @@ impl MemoryCatalogProvider {
             CatalogError::InvalidArgument("replacement requires a table location".into())
         })?;
         let mut properties = Vec::new();
+        let mut is_external = options.is_external;
         if let Some(status) = existing
             && !migration
         {
@@ -67,6 +68,7 @@ impl MemoryCatalogProvider {
                     format,
                     location: old_location,
                     properties: old_properties,
+                    is_external: old_is_external,
                     ..
                 } if format.eq_ignore_ascii_case(&options.format) => {
                     if old_location.as_deref() != Some(location.as_str()) {
@@ -75,6 +77,7 @@ impl MemoryCatalogProvider {
                         ));
                     }
                     properties = old_properties.clone();
+                    is_external |= *old_is_external;
                 }
                 _ => {
                     return Err(CatalogError::NotSupported(
@@ -132,7 +135,7 @@ impl MemoryCatalogProvider {
                 .into_iter()
                 .chain(options.comment.map(|value| ("comment".to_string(), value)))
                 .collect(),
-            is_external: options.is_external,
+            is_external,
         })
     }
 
