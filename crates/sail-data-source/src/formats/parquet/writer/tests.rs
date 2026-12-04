@@ -88,6 +88,7 @@ use crate::formats::parquet::writer::task::{
 use crate::listing::commit::{
     FileWriteCommitExec, job_commit, staged_files, writer_output_batch, writer_output_schema,
 };
+use crate::listing::partition_write::is_string_partition_key;
 use crate::listing::staging::{Publisher, StagedFile, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
 
@@ -1409,7 +1410,14 @@ fn check_rows_by_key(
                 .map(
                     |(column, nulls)| match nulls.as_ref().is_some_and(|x| x.is_null(row)) {
                         true => Ok(None),
-                        false => Ok(Some(array_value_to_string(column, row)?)),
+                        false => {
+                            let value = array_value_to_string(column, row)?;
+                            if is_string_partition_key(column.data_type()) && value.is_empty() {
+                                Ok(None)
+                            } else {
+                                Ok(Some(value))
+                            }
+                        }
                     },
                 )
                 .collect::<Result<Vec<_>>>()?;
@@ -1497,10 +1505,8 @@ async fn test_partition_directory_names() -> Result<()> {
         Some("\u{0}\u{1}\t\n\u{1f}\u{7f}"),
         Some("a"),
     ]);
-    // The row without a value is in the default partition,
-    // and the row with the empty string is in a directory with an empty value.
-    let expected = vec![
-        "table/p=",
+    // The row without a value or with an empty string is in the default partition.
+    let expected_strings = vec![
         "table/p=%00%01%09%0A%1F%7F",
         "table/p=%3Cy%3E%7C%60%7E%7D",
         "table/p=%E6%97%A5%E6%9C%AC",
@@ -1517,13 +1523,20 @@ async fn test_partition_directory_names() -> Result<()> {
         DataType::Utf8,
         DataType::LargeUtf8,
         DataType::Utf8View,
-        DataType::Binary,
-        DataType::LargeBinary,
-        DataType::BinaryView,
         DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
     ] {
         let directories = partition_directories(cast(&strings, &data_type)?).await?;
-        assert_eq!(directories, expected, "{data_type}");
+        assert_eq!(directories, expected_strings, "{data_type}");
+    }
+    let mut expected_binary = vec!["table/p="];
+    expected_binary.extend(expected_strings);
+    for data_type in [
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::BinaryView,
+    ] {
+        let directories = partition_directories(cast(&strings, &data_type)?).await?;
+        assert_eq!(directories, expected_binary, "{data_type}");
     }
 
     let booleans = BooleanArray::from(vec![Some(true), None, Some(false)]);
@@ -2284,7 +2297,19 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
             .map(|i| {
                 let value = match nulls.as_ref().is_some_and(|x| x.is_null(i)) {
                     true => ScalarValue::try_new_null(&read_type)?,
-                    false => ScalarValue::try_from_array(&values_read, i)?,
+                    false => {
+                        let value = ScalarValue::try_from_array(&values_read, i)?;
+                        match &value {
+                            ScalarValue::Utf8(Some(s))
+                            | ScalarValue::LargeUtf8(Some(s))
+                            | ScalarValue::Utf8View(Some(s))
+                                if s.is_empty() =>
+                            {
+                                ScalarValue::try_new_null(&read_type)?
+                            }
+                            _ => value,
+                        }
+                    }
                 };
                 Ok((i, value))
             })
@@ -2334,18 +2359,19 @@ async fn test_partition_null_is_in_default_partition() -> Result<()> {
         values.sort();
         rows.push((file, values));
     }
-    // The rows without a value are not in the directory of the value 0
-    // or in the directory of the empty string.
+    // The rows without a value or with an empty string are in the default partition.
     let default = "__HIVE_DEFAULT_PARTITION__";
     let name = format!("part-00000-{WRITE_ID}.c000.parquet");
     assert_eq!(
         rows,
         vec![
-            (format!("table/p=0/q=/{name}"), vec![5, 5]),
+            (format!("table/p=0/q={default}/{name}"), vec![5, 5]),
             (format!("table/p=0/q=a/{name}"), vec![0, 0]),
             (format!("table/p=1/q={default}/{name}"), vec![2, 2]),
-            (format!("table/p={default}/q=/{name}"), vec![1, 1]),
-            (format!("table/p={default}/q={default}/{name}"), vec![3, 3]),
+            (
+                format!("table/p={default}/q={default}/{name}"),
+                vec![1, 1, 3, 3]
+            ),
             (format!("table/p={default}/q=a/{name}"), vec![4, 4]),
         ]
     );

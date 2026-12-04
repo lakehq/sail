@@ -321,6 +321,14 @@ impl LakeSource for IcebergLakeSource {
         Some(self)
     }
 
+    async fn replace_empty_table(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        replacement: sail_common_datafusion::catalog::TableReplacement,
+    ) -> Result<()> {
+        crate::operations::replacement::commit_empty_replacement(ctx, replacement).await
+    }
+
     async fn table_properties(
         &self,
         ctx: &dyn Session,
@@ -1007,12 +1015,27 @@ pub(crate) async fn plan_iceberg_write(
                 .map_err(|error| DataFusionError::External(Box::new(error)))
         })
         .transpose()?;
+    let replacement_cas_metadata_location = replacement
+        .as_ref()
+        .filter(|replacement| replacement.authority.is_metadata_location_cas())
+        .and_then(|replacement| replacement.authority.metadata_location())
+        .map(ToOwned::to_owned);
+    let is_replacement_cas = replacement
+        .as_ref()
+        .is_some_and(|replacement| replacement.authority.is_metadata_location_cas());
     // Authorize storage access through actual reads/writes, not a missing-object HEAD:
     // S3 can return 403 without ListBucket even with valid GetObject/PutObject access.
     // Failed writer/manifest writes stop publication; REST session credentials remain unused.
     let metadata_path = if captured_metadata.is_some() {
         // REST metadata is authoritative; no path discovery or metadata-file read is needed.
         None
+    } else if is_replacement_cas {
+        // Catalog metadata_location is authoritative; never discover storage files for a
+        // staged create or override the captured catalog pointer on replacement.
+        match replacement_cas_metadata_location.as_deref() {
+            Some(location) => Some(metadata_location_to_object_path_string(location)?),
+            None => None,
+        }
     } else {
         let resolved = match planned_metadata_location
             .as_deref()
@@ -1031,7 +1054,7 @@ pub(crate) async fn plan_iceberg_write(
     };
     let table_exists = replacement
         .as_ref()
-        .filter(|_| captured_metadata.is_some())
+        .filter(|_| captured_metadata.is_some() || is_replacement_cas)
         .map_or(metadata_path.is_some(), |replacement| replacement.existing);
 
     match mode {
@@ -1052,8 +1075,9 @@ pub(crate) async fn plan_iceberg_write(
                 ctx.runtime_env().as_ref(),
                 table_url.clone(),
                 Some(
-                    planned_metadata_location
+                    replacement_cas_metadata_location
                         .as_ref()
+                        .or(planned_metadata_location.as_ref())
                         .or(metadata_location.as_ref().filter(|_| catalog_managed_table))
                         .unwrap_or(metadata_path)
                         .clone(),

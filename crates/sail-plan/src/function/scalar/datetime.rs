@@ -1322,7 +1322,12 @@ fn date_part(input: ScalarFunctionInput) -> PlanResult<Expr> {
         _ => None,
     };
     let date = date_part_argument(date, field, &input.function_context)?;
-    Ok(ScalarUDF::from(DatePart::new()).call(vec![part, date]))
+    let udf = ScalarUDF::from(DatePart::new());
+    match field.map(str::to_ascii_uppercase).as_deref() {
+        Some("DOW" | "DAYOFWEEK") => Ok(udf.call(vec![lit("DOW"), date]) + lit(1)),
+        Some("DOW_ISO" | "DAYOFWEEK_ISO") => Ok(udf.call(vec![lit("ISODOW"), date])),
+        _ => Ok(udf.call(vec![part, date])),
+    }
 }
 
 fn months_between(input: ScalarFunctionInput) -> PlanResult<Expr> {

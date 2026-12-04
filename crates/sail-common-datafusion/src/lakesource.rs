@@ -252,6 +252,19 @@ pub trait LakeSource: DataSource {
         not_impl_err!("SHALLOW CLONE is not supported for '{}'", self.name())
     }
 
+    /// Atomically creates or replaces an empty lakehouse table from a staged catalog replacement.
+    async fn replace_empty_table(
+        &self,
+        ctx: &TaskContext,
+        replacement: crate::catalog::TableReplacement,
+    ) -> Result<()> {
+        let _ = (ctx, replacement);
+        not_impl_err!(
+            "empty table replacement is not supported for '{}'",
+            self.name()
+        )
+    }
+
     /// Creates a logical plan for a row-level operation.
     async fn plan_row_level_operation(
         &self,

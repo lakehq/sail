@@ -50,6 +50,12 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                 if query.outer_ref_columns.is_empty() {
                     return Ok(Transformed::no(Expr::ScalarSubquery(query)));
                 }
+                if let Some(rewritten) =
+                    crate::grouped_scalar_subquery::grouped_domain(&query.subquery, &input, config)?
+                {
+                    query.subquery = Arc::new(rewritten);
+                    return Ok(Transformed::yes(Expr::ScalarSubquery(query)));
+                }
                 let has_window = query
                     .subquery
                     .exists(|node| Ok(matches!(node, LogicalPlan::Window(_))))?;

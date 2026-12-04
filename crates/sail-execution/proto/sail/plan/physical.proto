@@ -95,7 +95,14 @@ message ExtendedPhysicalPlanNode {
     HivePartitionWriteExecNode hive_partition_write = 78;
     ParquetWriteExecNode parquet_write = 79;
     FileWriteCommitExecNode file_write_commit = 80;
+    ArrowSinkExecNode arrow_sink = 81;
+    EmptyGroupingSetsExecNode empty_grouping_sets = 82;
   }
+}
+
+// The child is the native aggregate. Its flattened group masks lose the number of empty sets.
+message EmptyGroupingSetsExecNode {
+  uint64 group_count = 1;
 }
 
 message HivePartitionWriteExecNode {
@@ -1077,6 +1084,15 @@ message TextSinkExecNode {
   optional PhysicalSortExprNodeCollection sort_order = 6;
 }
 
+// The input is carried by the enclosing extension node.
+message ArrowSinkExecNode {
+  bytes base_config = 1;
+  string compression = 2;
+  optional int32 compression_level = 3;
+  uint64 alignment = 4;
+  optional PhysicalSortExprNodeCollection sort_order = 5;
+}
+
 message FileDeleteExecNode {
   string object_store_url = 1;
   string path = 2;
@@ -1486,6 +1502,8 @@ message IcebergProcedureExecNode {
   bytes input = 3;
   // JSON-encoded RewriteDataFilesPlan. Empty for other procedures.
   string rewrite_data_files = 4;
+  // JSON-encoded Iceberg Predicate for procedure filtering. Empty when omitted.
+  string predicate = 5;
 }
 
 message BarrierExecNode {

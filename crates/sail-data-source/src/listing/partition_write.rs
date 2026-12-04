@@ -61,9 +61,10 @@ pub(crate) fn has_valid_array_layout(data_type: &DataType) -> bool {
 ///
 /// A floating-point value is written as Rust displays it, the day of a date
 /// with milliseconds as the date, and a value of any other data type as
-/// its cast to a string. A row without a value has the name of the default
-/// partition. `data_type` is the data type of the column, and `values` can be
-/// the values of a dictionary of that data type in place of the dictionary.
+/// its cast to a string. A row without a value or with an empty string value
+/// has the name of the default partition. `data_type` is the data type of the
+/// column, and `values` can be the values of a dictionary of that data type
+/// in place of the dictionary.
 pub(crate) fn partition_directory_values(
     data_type: &DataType,
     values: &ArrayRef,
@@ -93,16 +94,28 @@ pub(crate) fn partition_directory_values(
         DataType::Date64 => cast(&cast(values, &DataType::Date32)?, &DataType::Utf8)?,
         _ => cast(values, &DataType::Utf8)?,
     };
+    let string_key = is_string_partition_key(data_type);
     let Some(names) = names.as_string_opt::<i32>() else {
         return internal_err!("expected strings for the names of partition directories");
     };
-    if names.null_count() == 0 {
+    if names.null_count() == 0 && (!string_key || names.iter().all(|name| name != Some(""))) {
         return Ok(names.clone());
     }
     Ok(names
         .iter()
-        .map(|name| Some(name.unwrap_or(HIVE_DEFAULT_PARTITION_NAME)))
+        .map(|name| match name {
+            Some("") if string_key => Some(HIVE_DEFAULT_PARTITION_NAME),
+            Some(name) => Some(name),
+            None => Some(HIVE_DEFAULT_PARTITION_NAME),
+        })
         .collect())
+}
+
+pub(crate) fn is_string_partition_key(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value) => is_string_partition_key(value),
+        _ => data_type.is_string(),
+    }
 }
 
 /// Formats the values of a partition column as the strings that the file sink
@@ -274,7 +287,7 @@ mod tests {
                 None,
                 Some(default)
             ])))?,
-            vec!["", default, default]
+            vec![default, default, default]
         );
         // A floating-point value is written as Rust displays it.
         let floats: ArrayRef = Arc::new(Float32Array::from(vec![

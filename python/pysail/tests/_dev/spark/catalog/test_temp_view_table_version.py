@@ -149,6 +149,7 @@ def test_view_over_nested_view_and_database_switch(spark, tmp_path, fmt, kind):
             spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
 
 
+@pytest.mark.spark(version=">=4", reason="Uses DataFrame arguments in spark.sql()")
 @pytest.mark.parametrize("fmt", LAKE_FORMATS)
 def test_sql_view_with_dataframe_parameter_refreshes_table(spark, tables, fmt):
     t = tables(fmt, "id INT")

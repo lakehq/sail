@@ -23,6 +23,7 @@ use crate::operations::snapshot::CreatedPathCleanup;
 use crate::procedure::cherrypick::CherryPick;
 use crate::procedure::expire_snapshots::{Expiration, ExpireSnapshots};
 use crate::procedure::rewrite_manifests::RewriteManifests;
+use crate::procedure::rewrite_position_delete_files::RewritePositionDeleteFiles;
 use crate::spec::TableMetadata;
 use crate::table::metadata_loader::{
     load_registered_metadata, metadata_file_version_from_path,
@@ -38,6 +39,7 @@ pub(crate) enum ProcedureCommitOperation {
     CherryPick(CherryPick),
     AddFiles(crate::procedure::add_files::AddFiles),
     RewriteManifests(RewriteManifests),
+    RewritePositionDeleteFiles(RewritePositionDeleteFiles),
     ExpireSnapshots(ExpireSnapshots),
 }
 
@@ -74,6 +76,12 @@ impl From<SnapshotOperation> for ProcedureCommitOperation {
 impl From<RewriteManifests> for ProcedureCommitOperation {
     fn from(operation: RewriteManifests) -> Self {
         Self::RewriteManifests(operation)
+    }
+}
+
+impl From<RewritePositionDeleteFiles> for ProcedureCommitOperation {
+    fn from(operation: RewritePositionDeleteFiles) -> Self {
+        Self::RewritePositionDeleteFiles(operation)
     }
 }
 
@@ -233,6 +241,8 @@ pub(crate) async fn commit_snapshot_operation(
             metadata.ensure_required_format_fields();
         }
         let mut expiration: Option<Expiration> = None;
+        let mut staged_delete_cleanup: Option<CreatedPathCleanup> = None;
+        let mut _staged_delete_guard = None;
         let prepared = match &mut operation {
             ProcedureCommitOperation::Stats(operation) => {
                 operation
@@ -301,6 +311,20 @@ pub(crate) async fn commit_snapshot_operation(
                     output: prepared.output,
                 }
             }
+            ProcedureCommitOperation::RewritePositionDeleteFiles(operation) => {
+                let prepared = operation
+                    .prepare(
+                        ctx,
+                        &store_context,
+                        table_url,
+                        &metadata,
+                        output_schema.clone(),
+                    )
+                    .await?;
+                staged_delete_cleanup = Some(prepared.cleanup);
+                _staged_delete_guard = Some(prepared.cleanup_guard);
+                prepared.operation
+            }
         };
         if !prepared.changed {
             return Ok(prepared.output);
@@ -331,6 +355,8 @@ pub(crate) async fn commit_snapshot_operation(
                 store_context.statistics_object(ctx, path)
             })
             .await?
+        } else if let Some(cleanup) = staged_delete_cleanup.take() {
+            cleanup
         } else {
             stage_manifests(&store_context, &prepared.staged_files).await?
         };

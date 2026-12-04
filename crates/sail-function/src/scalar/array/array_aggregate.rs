@@ -22,6 +22,7 @@ use datafusion_expr::{
     ColumnarValue, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
     HigherOrderUDFImpl, LambdaArgument, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
+use sail_common_datafusion::data_type::equals_structurally_ignore_nullability;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ArrayAggregate {
@@ -228,31 +229,6 @@ fn list_element_field(name: &str, data_type: &DataType) -> Result<FieldRef> {
         | DataType::LargeListView(field)
         | DataType::FixedSizeList(field, _) => Ok(Arc::clone(field)),
         other => plan_err!("{name} expected a list as first argument, got {other}"),
-    }
-}
-
-fn equals_structurally_ignore_nullability(left: &DataType, right: &DataType) -> bool {
-    match (left, right) {
-        (DataType::List(left), DataType::List(right))
-        | (DataType::LargeList(left), DataType::LargeList(right))
-        | (DataType::ListView(left), DataType::ListView(right))
-        | (DataType::LargeListView(left), DataType::LargeListView(right)) => {
-            equals_structurally_ignore_nullability(left.data_type(), right.data_type())
-        }
-        (DataType::FixedSizeList(left, left_size), DataType::FixedSizeList(right, right_size)) => {
-            left_size == right_size
-                && equals_structurally_ignore_nullability(left.data_type(), right.data_type())
-        }
-        (DataType::Struct(left), DataType::Struct(right)) => {
-            left.len() == right.len()
-                && left.iter().zip(right).all(|(left, right)| {
-                    equals_structurally_ignore_nullability(left.data_type(), right.data_type())
-                })
-        }
-        (DataType::Map(left, _), DataType::Map(right, _)) => {
-            equals_structurally_ignore_nullability(left.data_type(), right.data_type())
-        }
-        _ => left == right,
     }
 }
 

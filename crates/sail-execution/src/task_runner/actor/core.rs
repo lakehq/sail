@@ -21,6 +21,7 @@ impl Actor for TaskRunnerActor {
         Self {
             session_id,
             signals: Default::default(),
+            deferred_running: Default::default(),
             tasks: Default::default(),
             job_contexts: Default::default(),
             extensions,
@@ -48,7 +49,7 @@ impl Actor for TaskRunnerActor {
                 let _ = result.send(output);
                 ActorAction::Continue
             }
-            TaskRunnerMessage::StopTask { key } => self.handle_stop_task(key),
+            TaskRunnerMessage::StopTask { key } => self.handle_stop_task(ctx, key),
             TaskRunnerMessage::ReportTaskStatus {
                 key,
                 status,
@@ -66,7 +67,8 @@ impl Actor for TaskRunnerActor {
                 bounded,
                 schema,
                 result,
-            } => self.handle_create_local_stream(key, channels, replicas, bounded, schema, result),
+            } => self
+                .handle_create_local_stream(ctx, key, channels, replicas, bounded, schema, result),
             TaskRunnerMessage::CreateStorageStream {
                 key,
                 schema,
