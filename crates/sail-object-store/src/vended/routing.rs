@@ -467,22 +467,31 @@ impl fmt::Debug for Route {
 ///
 /// Route prefixes are registered via [`Path::from_url_path`] (percent-decoded),
 /// while some callers (such as Iceberg) build object paths via [`Path::parse`]
-/// preserving percent-escapes (e.g. `%20`, `%C3%A9`). When `location` contains
-/// `%`, we also check its percent-decoded path in the same priority scan so both
-/// representations match the longest vended prefix without allocating on the
-/// common path without `%`.
+/// preserving percent-escapes (e.g. `%20`, `%C3%A9`). Exact literal matches are
+/// scanned first so a literal route containing `%` (e.g. `my%20table`) always
+/// wins over a percent-decoded route (e.g. `my table`). Only when `location`
+/// contains `%` and no exact literal route matched a `%`-containing prefix do
+/// we fall back to checking the percent-decoded path for a strictly more
+/// specific prefix (or any prefix when no literal route matched), without
+/// allocating on the common path without `%`.
 fn select_route<'a>(routes: &'a [Route], location: &Path) -> Option<&'a Route> {
-    let decoded = location
-        .as_ref()
-        .contains('%')
-        .then(|| Path::from_url_path(location.as_ref()).ok())
-        .flatten();
-    routes.iter().find(|route| {
-        location.prefix_matches(&route.prefix)
-            || decoded
-                .as_ref()
-                .is_some_and(|path| path.prefix_matches(&route.prefix))
-    })
+    let literal = routes
+        .iter()
+        .find(|route| location.prefix_matches(&route.prefix));
+    if !location.as_ref().contains('%')
+        || literal.is_some_and(|route| route.prefix.as_ref().contains('%'))
+    {
+        return literal;
+    }
+    let Ok(decoded) = Path::from_url_path(location.as_ref()) else {
+        return literal;
+    };
+    let min_len = literal.map_or(0, |route| route.prefix_len);
+    routes
+        .iter()
+        .take_while(|route| literal.is_none() || route.prefix_len > min_len)
+        .find(|route| decoded.prefix_matches(&route.prefix))
+        .or(literal)
 }
 
 fn sort_routes(routes: &mut [Route]) {

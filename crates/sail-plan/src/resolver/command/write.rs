@@ -782,8 +782,11 @@ impl PlanResolver<'_> {
                         .extension::<DataSourceRegistry>()?
                         .get_data_source_if_registered(&write_format)?
                     {
-                        data_source
-                            .validate_write_options(&self.ctx.state(), &sink_info.options)?;
+                        data_source.validate_write_options(
+                            &self.ctx.state(),
+                            &sink_info.options,
+                            matches!(mode, WriteMode::Replace { .. }),
+                        )?;
                     }
                     let manager = self.ctx.extension::<CatalogManager>()?;
                     if write_format.eq_ignore_ascii_case("delta")

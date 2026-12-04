@@ -1288,3 +1288,114 @@ async fn prefix_routing_matches_percent_encoded_and_decoded_paths_for_spaces_and
     assert!(default_store.get(&traversal).await.is_ok());
     assert!(space_store.get(&traversal).await.is_err());
 }
+
+#[tokio::test]
+async fn invalidate_not_issued_from_error_handles_truncated_4kib_reason() {
+    let session = registry();
+    let (stores, _, _, _) = memory_stores();
+    let loc_a = Url::parse("memory:///warehouse/t_long_a").unwrap();
+    let loc_b = Url::parse("memory:///warehouse/t_long_b").unwrap();
+    let loc_c = Url::parse("memory:///warehouse/t_long_c").unwrap();
+    let body = "R".repeat(4096);
+    let reason_a = format!(
+        "the catalog did not issue storage credentials for table uc.default.t_long_a, so the storage credentials of the environment were used: {body}END_A"
+    );
+    // Same 4 KiB tail as `reason_a`, different table name in the leading prefix.
+    let reason_b = format!(
+        "the catalog did not issue storage credentials for table uc.default.t_long_b, so the storage credentials of the environment were used: {body}END_A"
+    );
+    // Same leading prefix as `reason_a`, different trailing suffix.
+    let reason_c = format!(
+        "the catalog did not issue storage credentials for table uc.default.t_long_a, so the storage credentials of the environment were used: {body}END_C"
+    );
+
+    for (loc, owner, reason) in [
+        (&loc_a, "owner_a", &reason_a),
+        (&loc_b, "owner_b", &reason_b),
+        (&loc_c, "owner_c", &reason_c),
+    ] {
+        stores.set_not_issued(
+            loc,
+            owner,
+            StorageAccess::ReadWrite,
+            Duration::from_secs(300),
+        );
+        stores
+            .install_not_issued(&session, loc, owner, reason)
+            .unwrap();
+    }
+
+    // Simulate `TaskMonitor` head+tail truncation at 4096 bytes with `\n[truncated]\n`.
+    let full_error = format!(
+        "task error: External: PermissionDenied: Error performing PUT 403 Forbidden ({reason_a})"
+    );
+    let truncated_error = format!(
+        "{}\n[truncated]\n{}",
+        &full_error[..1360],
+        &full_error[full_error.len() - 2720..]
+    );
+    assert!(truncated_error.len() <= 4096);
+    assert!(!truncated_error.contains(&reason_a));
+
+    assert!(stores.invalidate_not_issued_from_error(&truncated_error));
+    assert!(!stores.is_not_issued(&loc_a, "owner_a", StorageAccess::ReadWrite));
+    assert!(stores.is_not_issued(&loc_b, "owner_b", StorageAccess::ReadWrite));
+    assert!(stores.is_not_issued(&loc_c, "owner_c", StorageAccess::ReadWrite));
+}
+
+#[tokio::test]
+async fn prefix_routing_prefers_exact_literal_route_over_percent_decoded_fallback() {
+    let default_store = Arc::new(InMemory::new());
+    let literal_store = Arc::new(InMemory::new());
+    let space_store = Arc::new(InMemory::new());
+    let routing = PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
+
+    // Literal `%20` prefix is registered FIRST (lower seq); decoded space prefix is registered
+    // SECOND (higher seq).
+    let literal_url = Url::parse("s3://bucket/ice/db/my%2520table").unwrap();
+    let space_url = Url::parse("s3://bucket/ice/db/my table").unwrap();
+    let literal_prefix = Path::from_url_path(literal_url.path()).unwrap();
+    let space_prefix = Path::from_url_path(space_url.path()).unwrap();
+    assert_eq!(literal_prefix.as_ref(), "ice/db/my%20table");
+    assert_eq!(space_prefix.as_ref(), "ice/db/my table");
+
+    routing.set_route(
+        literal_prefix,
+        "literal_owner",
+        Arc::clone(&literal_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&literal_store) as Arc<dyn ObjectStore>,
+    );
+    routing.set_route(
+        space_prefix.clone(),
+        "space_owner",
+        Arc::clone(&space_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&space_store) as Arc<dyn ObjectStore>,
+    );
+
+    // 1. Exact literal match wins over later-inserted percent-decoded route.
+    let encoded_path = Path::parse("ice/db/my%20table/file.parquet").unwrap();
+    routing
+        .put(&encoded_path, "literal-wins".into())
+        .await
+        .unwrap();
+    assert!(literal_store.get(&encoded_path).await.is_ok());
+    assert!(space_store.get(&encoded_path).await.is_err());
+
+    // 2. When ONLY `ice/db/my table` is registered, Iceberg's percent-preserved path still
+    //    falls back to matching the decoded route.
+    let space_only_routing =
+        PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
+    let space_only_store = Arc::new(InMemory::new());
+    space_only_routing.set_route(
+        space_prefix,
+        "space_owner",
+        Arc::clone(&space_only_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&space_only_store) as Arc<dyn ObjectStore>,
+    );
+    space_only_routing
+        .put(&encoded_path, "decoded-fallback".into())
+        .await
+        .unwrap();
+    assert!(space_only_store.get(&encoded_path).await.is_ok());
+    assert!(default_store.get(&encoded_path).await.is_err());
+}

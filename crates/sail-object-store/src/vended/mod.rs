@@ -1490,10 +1490,46 @@ fn error_contains_not_issued_reason(error_message: &str, reason: &str) -> bool {
         return false;
     }
     let bytes = error_message.as_bytes();
-    error_message.match_indices(reason).any(|(idx, _)| {
+    let verbatim = error_message.match_indices(reason).any(|(idx, _)| {
         idx.checked_sub(1).and_then(|i| bytes.get(i)) == Some(&b'(')
             && idx.checked_add(reason.len()).and_then(|end| bytes.get(end)) == Some(&b')')
-    })
+    });
+    if verbatim {
+        return true;
+    }
+    // Task status messages are head+tail truncated with `[truncated]` when they exceed
+    // 4 KiB. Match a truncated `({reason})` when both its leading prefix and trailing
+    // suffix appear in order around a `[truncated]` marker.
+    const TRUNCATED_MARKER: &str = "[truncated]";
+    const TRUNCATED_REASON_MIN_BYTES: usize = 64;
+    const TRUNCATED_EDGE_BYTES: usize = 200;
+    if reason.len() < TRUNCATED_REASON_MIN_BYTES || !error_message.contains(TRUNCATED_MARKER) {
+        return false;
+    }
+    let edge_len = TRUNCATED_EDGE_BYTES.min(reason.len() / 2);
+    let prefix_end = reason.floor_char_boundary(edge_len);
+    let suffix_start = reason.ceil_char_boundary(reason.len().saturating_sub(edge_len));
+    let (Some(prefix), Some(suffix)) = (reason.get(..prefix_end), reason.get(suffix_start..))
+    else {
+        return false;
+    };
+    if prefix.is_empty() || suffix.is_empty() {
+        return false;
+    }
+    let prefix_end_pos = error_message.match_indices(prefix).find_map(|(idx, _)| {
+        (idx.checked_sub(1).and_then(|i| bytes.get(i)) == Some(&b'('))
+            .then(|| idx.checked_add(prefix.len()))
+            .flatten()
+    });
+    let suffix_start_pos = error_message.rmatch_indices(suffix).find_map(|(idx, _)| {
+        (idx.checked_add(suffix.len()).and_then(|end| bytes.get(end)) == Some(&b')')).then_some(idx)
+    });
+    match (prefix_end_pos, suffix_start_pos) {
+        (Some(start), Some(end)) if start <= end => error_message
+            .get(start..end)
+            .is_some_and(|mid| mid.contains(TRUNCATED_MARKER)),
+        _ => false,
+    }
 }
 
 fn session_fetch_callback(credentials: Arc<SessionCredentials>) -> StorageCredentialFetch {

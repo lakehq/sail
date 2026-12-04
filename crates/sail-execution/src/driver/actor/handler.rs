@@ -296,9 +296,14 @@ impl DriverActor {
             }
             TaskStatus::Failed => {
                 if let Some(stores) = self.vended_object_stores.as_ref()
-                    && let Some(error_message) = message.as_deref()
+                    && stores.routes_version() > 0
                 {
-                    stores.invalidate_not_issued_from_error(error_message);
+                    if let Some(error_message) = message.as_deref() {
+                        stores.invalidate_not_issued_from_error(error_message);
+                    }
+                    if let Some(cause_message) = cause.as_ref().and_then(cause_leaf_message) {
+                        stores.invalidate_not_issued_from_error(cause_message);
+                    }
                 }
                 // Some canceled tasks may report failed status due to closed streams,
                 // but it is fine to handle them as failed tasks again.
@@ -946,6 +951,46 @@ impl DriverActor {
     }
 }
 
+fn cause_leaf_message(mut cause: &CommonErrorCause) -> Option<&str> {
+    loop {
+        match cause {
+            CommonErrorCause::StreamAborted(Some(inner))
+            | CommonErrorCause::NonRetryable(inner) => {
+                cause = inner.as_ref();
+            }
+            CommonErrorCause::StreamAborted(None) => return None,
+            CommonErrorCause::Unknown(x)
+            | CommonErrorCause::Internal(x)
+            | CommonErrorCause::NotImplemented(x)
+            | CommonErrorCause::InvalidArgument(x)
+            | CommonErrorCause::Io(x)
+            | CommonErrorCause::ArrowCast(x)
+            | CommonErrorCause::ArrowMemory(x)
+            | CommonErrorCause::ArrowParse(x)
+            | CommonErrorCause::ArrowCompute(x)
+            | CommonErrorCause::ArrowIpc(x)
+            | CommonErrorCause::ArrowCDataInterface(x)
+            | CommonErrorCause::ArrowDivideByZero(x)
+            | CommonErrorCause::ArrowArithmeticOverflow(x)
+            | CommonErrorCause::ArrowDictionaryKeyOverflow(x)
+            | CommonErrorCause::ArrowRunEndIndexOverflow(x)
+            | CommonErrorCause::ArrowOffsetOverflow(x)
+            | CommonErrorCause::FormatCsv(x)
+            | CommonErrorCause::FormatJson(x)
+            | CommonErrorCause::FormatParquet(x)
+            | CommonErrorCause::FormatAvro(x)
+            | CommonErrorCause::Plan(x)
+            | CommonErrorCause::Schema(x)
+            | CommonErrorCause::Configuration(x)
+            | CommonErrorCause::Execution(x)
+            | CommonErrorCause::DeltaTable(x)
+            | CommonErrorCause::CommitStateUnknown(x)
+            | CommonErrorCause::CommitRequiresReplanning(x) => return Some(x.as_str()),
+            CommonErrorCause::Python(py) => return Some(py.summary.as_str()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -960,6 +1005,7 @@ mod tests {
     use object_store::path::Path as ObjectPath;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
     use sail_common::actor::{Actor, ActorContext, ActorSystem};
+    use sail_common_datafusion::error::CommonErrorCause;
     use sail_data_source::listing::commit::FileWriteCommitExec;
     use url::Url;
     use uuid::Uuid;
@@ -1498,6 +1544,44 @@ mod tests {
         assert!(
             !stores.is_not_issued(&location, "owner_neg_w", StorageAccess::ReadWrite),
             "driver must invalidate negative cache when a worker task fails on a NotIssued route"
+        );
+
+        // Also verify invalidation through `cause` (up to 64 KiB untruncated) even when
+        // `message` is omitted or loses the reason during 4 KiB truncation.
+        let long_reason = format!("{reason}: {}", "X".repeat(4096));
+        stores.set_not_issued(
+            &location,
+            "owner_neg_w",
+            StorageAccess::ReadWrite,
+            Duration::from_secs(300),
+        );
+        stores.install_not_issued(
+            session.runtime_env().object_store_registry.as_ref(),
+            &location,
+            "owner_neg_w",
+            &long_reason,
+        )?;
+        assert!(stores.is_not_issued(&location, "owner_neg_w", StorageAccess::ReadWrite));
+        let _ = actor.handle_update_task(
+            &mut ctx,
+            TaskKey {
+                job_id: 2.into(),
+                stage: 0,
+                partition: 0,
+                attempt: 0,
+            },
+            TaskStatus::Failed,
+            Some("task error: truncated without reason".to_string()),
+            Some(CommonErrorCause::NonRetryable(Box::new(
+                CommonErrorCause::Io(format!(
+                    "External: PermissionDenied: 403 Forbidden ({long_reason})"
+                )),
+            ))),
+            Some(1),
+        );
+        assert!(
+            !stores.is_not_issued(&location, "owner_neg_w", StorageAccess::ReadWrite),
+            "driver must invalidate negative cache from `cause` when `message` lacks the reason"
         );
         Ok(())
     }

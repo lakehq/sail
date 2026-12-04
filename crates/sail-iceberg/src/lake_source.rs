@@ -109,7 +109,12 @@ impl DataSource for IcebergLakeSource {
         Ok(self.create_source(ctx, info).await?.schema())
     }
 
-    fn validate_write_options(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<()> {
+    fn validate_write_options(
+        &self,
+        ctx: &dyn Session,
+        options: &[OptionLayer],
+        is_replace: bool,
+    ) -> Result<()> {
         let (clean_options, table_properties) =
             split_iceberg_write_options_and_table_properties(options.to_vec())?;
         let variant_shredding_option_presence =
@@ -118,7 +123,11 @@ impl DataSource for IcebergLakeSource {
         validate_overwrite_mode(iceberg_options.overwrite_mode.as_deref())?;
         let (_, properties) =
             crate::properties::metadata_properties_from_table_properties(&table_properties)?;
-        crate::operations::replacement::validate_replacement_properties(&properties)?;
+        let operation = if is_replace { "replacement" } else { "write" };
+        crate::operations::replacement::validate_write_file_format_properties(
+            &properties,
+            operation,
+        )?;
         crate::table::metadata_loader::MetadataFileCodec::from_properties(&properties)?;
         let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
         writer_options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
@@ -129,7 +138,11 @@ impl DataSource for IcebergLakeSource {
     }
 
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
-        self.validate_write_options(ctx, &info.options)?;
+        self.validate_write_options(
+            ctx,
+            &info.options,
+            matches!(info.mode, SinkMode::ReplaceTable(_)),
+        )?;
         let Some(path) = find_path_in_options(&info.options) else {
             return plan_err!("missing path in Iceberg table options");
         };
@@ -2367,7 +2380,7 @@ mod tests {
         let invalid = vec![OptionLayer::OptionList {
             items: vec![("overwrite-mode".to_string(), "bogus_mode".to_string())],
         }];
-        match source.validate_write_options(&state, &invalid) {
+        match source.validate_write_options(&state, &invalid, false) {
             Err(err) => assert!(
                 err.to_string()
                     .contains("Invalid Iceberg overwrite-mode: bogus_mode"),
@@ -2380,7 +2393,7 @@ mod tests {
             let valid = vec![OptionLayer::OptionList {
                 items: vec![("overwrite-mode".to_string(), valid_mode.to_string())],
             }];
-            source.validate_write_options(&state, &valid)?;
+            source.validate_write_options(&state, &valid, false)?;
         }
         Ok(())
     }
@@ -2395,38 +2408,55 @@ mod tests {
             (
                 "write.parquet.compression-codec",
                 "bogus_codec",
+                false,
                 "Unsupported Iceberg Parquet compression codec: bogus_codec",
             ),
             (
                 "write.format.default",
                 "avro",
+                false,
+                "unsupported Iceberg write file format avro for write.format.default; only parquet is supported",
+            ),
+            (
+                "write.delete.format.default",
+                "orc",
+                false,
+                "unsupported Iceberg write file format orc for write.delete.format.default; only parquet is supported",
+            ),
+            (
+                "write.format.default",
+                "avro",
+                true,
                 "unsupported Iceberg replacement file format avro for write.format.default; only parquet is supported",
             ),
             (
                 "write.delete.format.default",
                 "orc",
+                true,
                 "unsupported Iceberg replacement file format orc for write.delete.format.default; only parquet is supported",
             ),
             (
                 "write.metadata.compression-codec",
                 "lz4",
+                false,
                 "Unsupported Iceberg metadata compression codec: lz4",
             ),
             (
                 "format-version",
                 "99",
+                false,
                 "cannot use unsupported Iceberg table format version v99",
             ),
         ];
 
-        for (key, value, expected) in cases {
+        for (key, value, is_replace, expected) in cases {
             let layers = vec![OptionLayer::TablePropertyList {
                 items: vec![(key.to_string(), value.to_string())],
             }];
-            match source.validate_write_options(&state, &layers) {
+            match source.validate_write_options(&state, &layers, is_replace) {
                 Err(err) => assert!(
                     err.to_string().contains(expected),
-                    "key={key} value={value}: expected `{expected}`, got `{err}`"
+                    "key={key} value={value} is_replace={is_replace}: expected `{expected}`, got `{err}`"
                 ),
                 Ok(()) => return plan_err!("expected invalid property {key}={value} to fail"),
             }
@@ -2450,7 +2480,8 @@ mod tests {
                 ),
             ],
         }];
-        source.validate_write_options(&state, &valid)?;
+        source.validate_write_options(&state, &valid, false)?;
+        source.validate_write_options(&state, &valid, true)?;
         Ok(())
     }
 }
