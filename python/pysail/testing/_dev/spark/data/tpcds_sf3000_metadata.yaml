@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# Human-readable TPC-DS SF3000 Parquet schema and row-group statistics catalog.
 format_version: 1
 generator: sail-tpcds-sparse-gen (tpcgen-rs v4.0.0)
 tpcgen_commit: 7490bbd310cff0627a14762013582128d6b629e8

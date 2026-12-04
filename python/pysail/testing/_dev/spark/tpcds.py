@@ -25,7 +25,13 @@ FSCTL_SET_SPARSE = 0x000900C4
 SPARSE_CHECK_MIN_LOGICAL_BYTES = 16 * 1024 * 1024
 EPOCH_DATE = datetime.date(1970, 1, 1)
 
-DEFAULT_SF3000_METADATA_YAML = Path(__file__).resolve().parent / "data" / "tpcds_sf3000_metadata.yaml"
+SPARSE_DATA_DIR = Path(__file__).resolve().parent / "data"
+DEFAULT_SF3000_METADATA_YAML = SPARSE_DATA_DIR / "tpcds_sf3000_metadata.yaml"
+
+
+def sparse_metadata_yaml_path(scale_factor: int) -> Path:
+    return SPARSE_DATA_DIR / f"tpcds_sf{scale_factor}_metadata.yaml"
+
 
 _FILE_GROUPS_RE = re.compile(r"file_groups=\{(\d+\s+groups?):\s*(\[.*?\])\}(?=,|\s|$)")
 _PARQUET_SLICE_RE = re.compile(r"([^,\[\]\s/\\]+\.parquet)(:\d+\.\.\d+)?")
@@ -688,45 +694,6 @@ def collapse_plan_file_groups(plan_text: str) -> str:
     return _FILE_GROUPS_RE.sub(_replace, plan_text)
 
 
-def summarize_physical_plan(plan_text: str) -> str:
-    """Build a single-line structural digest header for a physical execution plan."""
-    join_modes = {
-        "CollectLeft": 0,
-        "Partitioned": 0,
-        "Auto": 0,
-        "SortMerge": 0,
-        "NestedLoop": 0,
-    }
-    hash_repartitions = 0
-    shared_cte_scans = 0
-
-    for raw_line in plan_text.splitlines():
-        line = raw_line.strip()
-        if line.startswith("HashJoinExec:"):
-            if "mode=CollectLeft" in line:
-                join_modes["CollectLeft"] += 1
-            elif "mode=Partitioned" in line:
-                join_modes["Partitioned"] += 1
-            elif "mode=Auto" in line:
-                join_modes["Auto"] += 1
-        elif line.startswith("SortMergeJoinExec:"):
-            join_modes["SortMerge"] += 1
-        elif line.startswith("NestedLoopJoinExec:"):
-            join_modes["NestedLoop"] += 1
-        elif line.startswith("RepartitionExec:") and "partitioning=Hash(" in line:
-            hash_repartitions += 1
-        elif line.startswith("SharedCteScanExec:"):
-            shared_cte_scans += 1
-
-    total_joins = sum(join_modes.values())
-    non_zero_modes = [f"{mode}={count}" for mode, count in join_modes.items() if count > 0]
-    joins_desc = f"{total_joins} ({', '.join(non_zero_modes)})" if non_zero_modes else "0"
-    return f"-- Summary: joins={joins_desc}, hash_repartitions={hash_repartitions}, shared_cte_scans={shared_cte_scans}"
-
-
 def format_sparse_plan_snapshot(plan_text: str) -> str:
-    """Normalize a physical plan from sparse Parquet tables and prepend a summary header."""
-    collapsed = collapse_plan_file_groups(plan_text)
-    normalized = normalize_plan_text(collapsed)
-    summary = summarize_physical_plan(normalized)
-    return f"{summary}\n{normalized}"
+    """Normalize a physical plan from sparse Parquet tables."""
+    return normalize_plan_text(collapse_plan_file_groups(plan_text))
