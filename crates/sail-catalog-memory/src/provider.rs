@@ -721,51 +721,92 @@ impl CatalogProvider for MemoryCatalogProvider {
         options: DropTableOptions,
         cleanup: sail_catalog::provider::ManagedTableCleanup,
     ) -> CatalogResult<()> {
-        let _namespace = self.namespace_gate(database).read_owned().await;
-        let _table = self.table_gate(database, table).write_owned().await;
-        let DropTableOptions {
-            if_exists,
-            purge: _,
-        } = options;
-        let cleanup_location = {
-            let Some(db) = self.databases.get(database) else {
-                return if if_exists {
-                    Ok(())
-                } else {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Database,
-                        quote_namespace_if_needed(database),
-                    ))
+        let databases = self.databases.clone();
+        let namespace_gate = self.namespace_gate(database);
+        let table_gate = self.table_gate(database, table);
+        let database = database.clone();
+        let table = table.to_string();
+        // Run cleanup and metadata removal in a spawned task owning the lifecycle guards so
+        // cancelling the caller cannot release locks while storage deletion is still in flight.
+        tokio::spawn(async move {
+            let _namespace = namespace_gate.write_owned().await;
+            let _table = table_gate.write_owned().await;
+            let DropTableOptions {
+                if_exists,
+                purge: _,
+            } = options;
+            let cleanup_location = {
+                let Some(db) = databases.get(&database) else {
+                    return if if_exists {
+                        Ok(())
+                    } else {
+                        Err(CatalogError::NotFound(
+                            CatalogObject::Database,
+                            quote_namespace_if_needed(&database),
+                        ))
+                    };
                 };
-            };
-            db.check_known(table)?;
-            let Some(status) = db.tables.get(table) else {
-                return if if_exists {
-                    Ok(())
-                } else {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
+                db.check_known(&table)?;
+                let Some(status) = db.tables.get(&table) else {
+                    return if if_exists {
+                        Ok(())
+                    } else {
+                        Err(CatalogError::NotFound(CatalogObject::Table, table.clone()))
+                    };
                 };
+                match &status.kind {
+                    TableKind::Table {
+                        location: Some(location),
+                        is_external: false,
+                        properties,
+                        ..
+                    } => {
+                        let is_migration_backup = properties.iter().any(|(k, v)| {
+                            k == sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY
+                                && v == "true"
+                        });
+                        if is_migration_backup {
+                            None
+                        } else {
+                            Some(location.clone())
+                        }
+                    }
+                    _ => None,
+                }
             };
-            match &status.kind {
-                TableKind::Table {
-                    location: Some(location),
-                    is_external: false,
-                    ..
-                } => Some(location.clone()),
-                _ => None,
+            let cleanup_location = cleanup_location.filter(|location| {
+                let target = location.trim_end_matches('/');
+                !databases.iter().any(|entry| {
+                    let other_db = entry.key();
+                    entry
+                        .value()
+                        .tables
+                        .iter()
+                        .any(|(other_name, other_status)| {
+                            if other_db == &database && other_name == &table {
+                                return false;
+                            }
+                            matches!(
+                                &other_status.kind,
+                                TableKind::Table {
+                                    location: Some(other_loc),
+                                    ..
+                                } if other_loc.trim_end_matches('/') == target
+                            )
+                        })
+                })
+            });
+            if let Some(location) = cleanup_location {
+                cleanup(location).await?;
             }
-        };
-        if let Some(location) = cleanup_location {
-            cleanup(location).await?;
-        }
-        if let Some(mut db) = self.databases.get_mut(database) {
-            db.changed(table);
-            db.tables.remove(table);
-        }
-        Ok(())
+            if let Some(mut db) = databases.get_mut(&database) {
+                db.changed(&table);
+                db.tables.remove(&table);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| CatalogError::External(format!("Failed to execute drop_table cleanup: {e}")))?
     }
 
     async fn rename_table(
@@ -1061,5 +1102,96 @@ mod tests {
         drop_task.await.unwrap();
         create_task.await.unwrap();
         assert!(create_saw_cleanup_done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn drop_table_with_cleanup_skips_migration_backup_and_shared_locations() {
+        let provider = MemoryCatalogProvider::new(
+            "spark_catalog".to_string(),
+            Namespace::try_from(vec!["default".to_string()]).unwrap(),
+            None,
+        );
+        let db = Namespace::try_from(vec!["default".to_string()]).unwrap();
+        let make_opts = |location: &str, properties: Vec<(String, String)>| CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: Some(location.to_string()),
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            mode: CreateTableMode::Create,
+            properties,
+            is_external: false,
+            is_write_precondition: false,
+        };
+
+        // 1. Migration backup must not delete the live table's storage.
+        provider
+            .create_table(
+                &db,
+                "t_backup",
+                make_opts(
+                    "/tmp/live_table",
+                    vec![(
+                        sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY
+                            .to_string(),
+                        "true".to_string(),
+                    )],
+                ),
+            )
+            .await
+            .unwrap();
+        let backup_cleaned = Arc::new(AtomicBool::new(false));
+        let flag = backup_cleaned.clone();
+        provider
+            .drop_table_with_cleanup(
+                &db,
+                "t_backup",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Box::new(move |_| {
+                    Box::pin(async move {
+                        flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!backup_cleaned.load(Ordering::SeqCst));
+
+        // 2. Shared location across two tables must not delete while another table references it.
+        provider
+            .create_table(&db, "a", make_opts("/tmp/shared_loc", vec![]))
+            .await
+            .unwrap();
+        provider
+            .create_table(&db, "b", make_opts("/tmp/shared_loc/", vec![]))
+            .await
+            .unwrap();
+        let shared_cleaned = Arc::new(AtomicBool::new(false));
+        let flag = shared_cleaned.clone();
+        provider
+            .drop_table_with_cleanup(
+                &db,
+                "a",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Box::new(move |_| {
+                    Box::pin(async move {
+                        flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!shared_cleaned.load(Ordering::SeqCst));
     }
 }

@@ -36,30 +36,45 @@ pub async fn delete_object_store_prefix_objects(
     store: &dyn ObjectStore,
     prefix: &Path,
 ) -> Result<()> {
+    let locations = store
+        .list(Some(prefix))
+        .map(|result| result.map(|object| object.location));
+    let mut deleted = store.delete_stream(Box::pin(locations));
+    while let Some(result) = deleted.next().await {
+        match result {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(DataFusionError::ObjectStore(Box::new(error))),
+        }
+    }
+    Ok(())
+}
+
+/// Deletes all files and directories under `prefix`, then removes `prefix` itself.
+///
+/// Files are deleted per directory as they are listed so only directory paths are retained in
+/// memory for deepest-first removal on hierarchical-namespace stores (e.g. ADLS Gen2 / OneLake).
+pub async fn delete_object_store_directory(store: &dyn ObjectStore, prefix: &Path) -> Result<()> {
     let prefix_depth = prefix.parts().count();
-    let mut by_depth: BTreeMap<usize, HashSet<Path>> = BTreeMap::new();
+    let mut dirs_by_depth: BTreeMap<usize, HashSet<Path>> = BTreeMap::new();
     let mut seen_dirs: HashSet<Path> = HashSet::from([prefix.clone()]);
     let mut queue: VecDeque<Path> = VecDeque::from([prefix.clone()]);
 
-    // Traverse directories via `list_with_delimiter` so empty nested directories on
-    // hierarchical-namespace stores are discovered alongside files, while still recording
-    // ancestor directories for stores that return nested objects directly.
     while let Some(dir) = queue.pop_front() {
         let listed = match store.list_with_delimiter(Some(&dir)).await {
             Ok(listed) => listed,
             Err(object_store::Error::NotFound { .. }) => continue,
             Err(error) => return Err(DataFusionError::ObjectStore(Box::new(error))),
         };
+        let mut files = Vec::with_capacity(listed.objects.len());
         for meta in listed.objects {
             let mut path = meta.location;
-            let depth = path.parts().count();
-            by_depth.entry(depth).or_default().insert(path.clone());
+            files.push(Ok(path.clone()));
             while let Some(parent) = path.parent() {
                 let parent_depth = parent.parts().count();
                 if parent_depth <= prefix_depth {
                     break;
                 }
-                let inserted = by_depth
+                let inserted = dirs_by_depth
                     .entry(parent_depth)
                     .or_default()
                     .insert(parent.clone());
@@ -69,10 +84,19 @@ pub async fn delete_object_store_prefix_objects(
                 path = parent;
             }
         }
+        if !files.is_empty() {
+            let mut deleted = store.delete_stream(Box::pin(stream::iter(files)));
+            while let Some(result) = deleted.next().await {
+                match result {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(error) => return Err(DataFusionError::ObjectStore(Box::new(error))),
+                }
+            }
+        }
         for sub_dir in listed.common_prefixes {
             let sub_depth = sub_dir.parts().count();
             if sub_depth > prefix_depth && seen_dirs.insert(sub_dir.clone()) {
-                by_depth
+                dirs_by_depth
                     .entry(sub_depth)
                     .or_default()
                     .insert(sub_dir.clone());
@@ -81,8 +105,8 @@ pub async fn delete_object_store_prefix_objects(
         }
     }
 
-    for (_, paths) in by_depth.into_iter().rev() {
-        let mut deleted = store.delete_stream(Box::pin(stream::iter(paths.into_iter().map(Ok))));
+    for (_, dirs) in dirs_by_depth.into_iter().rev() {
+        let mut deleted = store.delete_stream(Box::pin(stream::iter(dirs.into_iter().map(Ok))));
         while let Some(result) = deleted.next().await {
             match result {
                 Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
@@ -345,7 +369,7 @@ mod tests {
             ])),
         };
 
-        delete_object_store_prefix_objects(&store, &Path::from("Tables/dbo/t")).await?;
+        delete_object_store_directory(&store, &Path::from("Tables/dbo/t")).await?;
 
         let files = store.files.lock().unwrap();
         let dirs = store.dirs.lock().unwrap();

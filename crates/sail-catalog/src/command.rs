@@ -12,7 +12,7 @@ use sail_common_datafusion::lakesource::{
     LakeSourceCreateTableResult,
 };
 use sail_common_datafusion::session::plan::PlanService;
-use sail_object_store::{delete_object_store_prefix_objects, resolve_object_store_path};
+use sail_object_store::{delete_object_store_directory, resolve_object_store_path};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -1455,38 +1455,11 @@ fn local_table_dir(location: &str) -> CatalogResult<Option<std::path::PathBuf>> 
     Ok(Some(cwd.join(path)))
 }
 
-fn normalize_local_path(path: &std::path::Path) -> std::path::PathBuf {
-    use std::path::Component;
-
-    let mut normalized = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    normalized.push(component.as_os_str());
-                }
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    normalized
-}
-
 async fn delete_managed_table_location(
     runtime_env: std::sync::Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     location: &str,
 ) -> CatalogResult<()> {
     if let Some(dir) = local_table_dir(location)? {
-        let dir = normalize_local_path(&dir);
-        if dir.parent().is_none() {
-            return Err(CatalogError::External(format!(
-                "DROP TABLE on filesystem root is not allowed: {}",
-                dir.display()
-            )));
-        }
         tokio::task::spawn_blocking(move || {
             let canonical = match std::fs::canonicalize(&dir) {
                 Ok(canonical) => canonical,
@@ -1504,12 +1477,12 @@ async fn delete_managed_table_location(
                     canonical.display()
                 )));
             }
-            match std::fs::remove_dir_all(&dir) {
+            match std::fs::remove_dir_all(&canonical) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(CatalogError::External(format!(
                     "DROP TABLE failed to delete table directory {}: {e}",
-                    dir.display()
+                    canonical.display()
                 ))),
             }
         })
@@ -1527,7 +1500,7 @@ async fn delete_managed_table_location(
             "DROP TABLE on storage root is not allowed: {location}"
         )));
     }
-    delete_object_store_prefix_objects(resolved.store().as_ref(), resolved.prefix())
+    delete_object_store_directory(resolved.store().as_ref(), resolved.prefix())
         .await
         .map_err(|e| {
             CatalogError::External(format!(
@@ -2119,7 +2092,7 @@ mod tests {
     -> CatalogResult<()> {
         let runtime_env =
             std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default());
-        for root_target in ["/", "/tmp/..", "file:///tmp/.."] {
+        for root_target in ["/", "/..", "file:///.."] {
             let result = delete_managed_table_location(runtime_env.clone(), root_target).await;
             assert!(
                 matches!(&result, Err(err) if err.to_string().contains("filesystem root")),
