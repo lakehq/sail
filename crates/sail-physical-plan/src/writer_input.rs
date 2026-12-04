@@ -375,7 +375,7 @@ impl WriterInputExec {
                 file_ord,
             )))
         } else if !partition_keys.is_empty() {
-            let dist: Arc<dyn ExecutionPlan> = Arc::new(KeyDistributionExec::new(
+            let dist = Arc::new(KeyDistributionExec::new(
                 analyzed_input,
                 partition_keys.clone(),
                 *target_partitions,
@@ -537,6 +537,8 @@ mod tests {
         .ok_or_else(|| datafusion_common::internal_datafusion_err!("expected non-empty ordering"))
     }
 
+    type ModeCase = (Arc<dyn ExecutionPlan>, bool, fn(&WriterInputMode) -> bool);
+
     fn downcast_writer_input(plan: &Arc<dyn ExecutionPlan>) -> Result<&WriterInputExec> {
         plan.downcast_ref::<WriterInputExec>()
             .ok_or_else(|| datafusion_common::internal_datafusion_err!("expected WriterInputExec"))
@@ -547,45 +549,34 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("x", dict_utf8(), true)]));
         let ordering = sort_on_col0("x")?;
 
-        // 1. SinglePartition (`local` plain write)
-        let local_input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
-        let local_exec =
-            WriterInputExec::unresolved(local_input, vec![], 4, true, Some(ordering.clone()))
-                .resolve()?;
-        let local_writer = downcast_writer_input(&local_exec)?;
-        assert!(matches!(
-            local_writer.mode(),
-            WriterInputMode::SinglePartition
-        ));
-        assert!(local_writer.input().is::<ProjectionExec>());
-        assert_eq!(local_exec.schema().field(0).data_type(), &DataType::Utf8);
+        let cases: Vec<ModeCase> = vec![
+            (Arc::new(EmptyExec::new(Arc::clone(&schema))), true, |m| {
+                matches!(m, WriterInputMode::SinglePartition)
+            }),
+            (Arc::new(EmptyExec::new(Arc::clone(&schema))), false, |m| {
+                matches!(m, WriterInputMode::Passthrough)
+            }),
+            (
+                Arc::new(CoalesceExec::new(Arc::new(EmptyExec::new(schema)), 2)),
+                false,
+                |m| matches!(m, WriterInputMode::QueryPartitions),
+            ),
+        ];
 
-        // 2. Passthrough (`local-cluster` plain write)
-        let cluster_input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
-        let cluster_exec =
-            WriterInputExec::unresolved(cluster_input, vec![], 4, false, Some(ordering.clone()))
-                .resolve()?;
-        let cluster_writer = downcast_writer_input(&cluster_exec)?;
-        assert!(matches!(
-            cluster_writer.mode(),
-            WriterInputMode::Passthrough
-        ));
-        assert!(cluster_writer.input().is::<ProjectionExec>());
-        assert_eq!(cluster_exec.schema().field(0).data_type(), &DataType::Utf8);
-
-        // 3. QueryPartitions (`repartition` / `coalesce` write)
-        let repart_input: Arc<dyn ExecutionPlan> =
-            Arc::new(CoalesceExec::new(Arc::new(EmptyExec::new(schema)), 2));
-        let repart_exec =
-            WriterInputExec::unresolved(repart_input, vec![], 4, false, Some(ordering))
-                .resolve()?;
-        let repart_writer = downcast_writer_input(&repart_exec)?;
-        assert!(matches!(
-            repart_writer.mode(),
-            WriterInputMode::QueryPartitions
-        ));
-        assert!(repart_writer.input().is::<ProjectionExec>());
-        assert_eq!(repart_exec.schema().field(0).data_type(), &DataType::Utf8);
+        for (input, single_writer_task, check_mode) in cases {
+            let exec = WriterInputExec::unresolved(
+                input,
+                vec![],
+                4,
+                single_writer_task,
+                Some(ordering.clone()),
+            )
+            .resolve()?;
+            let writer = downcast_writer_input(&exec)?;
+            assert!(check_mode(writer.mode()));
+            assert!(writer.input().is::<ProjectionExec>());
+            assert_eq!(exec.schema().field(0).data_type(), &DataType::Utf8);
+        }
         Ok(())
     }
 
@@ -603,53 +594,42 @@ mod tests {
                 Ok(Arc::new(FilterExec::try_new(lit(true), sorted)?))
             };
 
-        // SinglePartition: 1-partition ordered FilterExec must still strip dictionaries before
-        // EnforceDistribution can insert RoundRobinBatch + SortExec/SortPreservingMergeExec.
-        let single_in = make_filtered_sorted(Arc::new(EmptyExec::new(Arc::clone(&schema))))?;
-        assert!(satisfies_ordering(&single_in, Some(&ordering)));
-        let single_exec =
-            WriterInputExec::unresolved(single_in, vec![], 4, true, Some(ordering.clone()))
-                .resolve()?;
-        let single_writer = downcast_writer_input(&single_exec)?;
-        assert!(matches!(
-            single_writer.mode(),
-            WriterInputMode::SinglePartition
-        ));
-        assert!(single_writer.input().is::<ProjectionExec>());
-        assert_eq!(single_exec.schema().field(0).data_type(), &DataType::Utf8);
+        let cases: Vec<ModeCase> = vec![
+            (
+                make_filtered_sorted(Arc::new(EmptyExec::new(Arc::clone(&schema))))?,
+                true,
+                |m| matches!(m, WriterInputMode::SinglePartition),
+            ),
+            (
+                make_filtered_sorted(Arc::new(EmptyExec::new(Arc::clone(&schema))))?,
+                false,
+                |m| matches!(m, WriterInputMode::Passthrough),
+            ),
+            (
+                make_filtered_sorted(Arc::new(CoalesceExec::new(
+                    Arc::new(EmptyExec::new(schema)),
+                    1,
+                )))?,
+                false,
+                |m| matches!(m, WriterInputMode::QueryPartitions),
+            ),
+        ];
 
-        // Passthrough: 1-partition ordered FilterExec with explicit sortBy must strip dictionaries.
-        let passthrough_in = make_filtered_sorted(Arc::new(EmptyExec::new(Arc::clone(&schema))))?;
-        assert!(satisfies_ordering(&passthrough_in, Some(&ordering)));
-        let passthrough_exec =
-            WriterInputExec::unresolved(passthrough_in, vec![], 4, false, Some(ordering.clone()))
-                .resolve()?;
-        let passthrough_writer = downcast_writer_input(&passthrough_exec)?;
-        assert!(matches!(
-            passthrough_writer.mode(),
-            WriterInputMode::Passthrough
-        ));
-        assert!(passthrough_writer.input().is::<ProjectionExec>());
-        assert_eq!(
-            passthrough_exec.schema().field(0).data_type(),
-            &DataType::Utf8
-        );
-
-        // QueryPartitions: 1-partition ordered FilterExec over CoalesceExec with explicit sortBy.
-        let query_in = make_filtered_sorted(Arc::new(CoalesceExec::new(
-            Arc::new(EmptyExec::new(schema)),
-            1,
-        )))?;
-        assert!(satisfies_ordering(&query_in, Some(&ordering)));
-        let query_exec =
-            WriterInputExec::unresolved(query_in, vec![], 4, false, Some(ordering)).resolve()?;
-        let query_writer = downcast_writer_input(&query_exec)?;
-        assert!(matches!(
-            query_writer.mode(),
-            WriterInputMode::QueryPartitions
-        ));
-        assert!(query_writer.input().is::<ProjectionExec>());
-        assert_eq!(query_exec.schema().field(0).data_type(), &DataType::Utf8);
+        for (input, single_writer_task, check_mode) in cases {
+            assert!(satisfies_ordering(&input, Some(&ordering)));
+            let exec = WriterInputExec::unresolved(
+                input,
+                vec![],
+                4,
+                single_writer_task,
+                Some(ordering.clone()),
+            )
+            .resolve()?;
+            let writer = downcast_writer_input(&exec)?;
+            assert!(check_mode(writer.mode()));
+            assert!(writer.input().is::<ProjectionExec>());
+            assert_eq!(exec.schema().field(0).data_type(), &DataType::Utf8);
+        }
         Ok(())
     }
 
@@ -697,47 +677,30 @@ mod tests {
         ]));
         let ordering = sort_on_col0("x")?;
 
-        let single = WriterInputExec::unresolved(
-            Arc::new(EmptyExec::new(Arc::clone(&schema))),
-            vec![],
-            4,
-            true,
-            Some(ordering.clone()),
-        )
-        .resolve()?;
-        assert!(
-            !downcast_writer_input(&single)?
-                .input()
-                .is::<ProjectionExec>()
-        );
+        let cases: Vec<(Arc<dyn ExecutionPlan>, bool)> = vec![
+            (Arc::new(EmptyExec::new(Arc::clone(&schema))), true),
+            (Arc::new(EmptyExec::new(Arc::clone(&schema))), false),
+            (
+                Arc::new(CoalesceExec::new(Arc::new(EmptyExec::new(schema)), 2)),
+                false,
+            ),
+        ];
 
-        let passthrough = WriterInputExec::unresolved(
-            Arc::new(EmptyExec::new(Arc::clone(&schema))),
-            vec![],
-            4,
-            false,
-            Some(ordering.clone()),
-        )
-        .resolve()?;
-        assert!(
-            !downcast_writer_input(&passthrough)?
-                .input()
-                .is::<ProjectionExec>()
-        );
-
-        let query = WriterInputExec::unresolved(
-            Arc::new(CoalesceExec::new(Arc::new(EmptyExec::new(schema)), 2)),
-            vec![],
-            4,
-            false,
-            Some(ordering),
-        )
-        .resolve()?;
-        assert!(
-            !downcast_writer_input(&query)?
-                .input()
-                .is::<ProjectionExec>()
-        );
+        for (input, single_writer_task) in cases {
+            let resolved = WriterInputExec::unresolved(
+                input,
+                vec![],
+                4,
+                single_writer_task,
+                Some(ordering.clone()),
+            )
+            .resolve()?;
+            assert!(
+                !downcast_writer_input(&resolved)?
+                    .input()
+                    .is::<ProjectionExec>()
+            );
+        }
         Ok(())
     }
 

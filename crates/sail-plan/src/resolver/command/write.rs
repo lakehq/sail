@@ -2569,6 +2569,36 @@ mod tests {
         PlanResolver::new(ctx, Arc::new(config))
     }
 
+    fn expected_sort(name: &str, asc: bool, nulls_first: bool) -> Sort {
+        Sort::new(
+            Expr::Column(Column::new_unqualified(name)),
+            asc,
+            nulls_first,
+        )
+    }
+
+    fn expect_err<T>(result: PlanResult<T>, context: &str) -> PlanResult<PlanError> {
+        result
+            .err()
+            .ok_or_else(|| PlanError::internal(format!("expected {context}")))
+    }
+
+    fn test_column(name: &str, data_type: DataType, nullable: bool) -> TableColumnStatus {
+        TableColumnStatus {
+            name: name.to_string(),
+            data_type,
+            nullable,
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            is_partition: false,
+            is_bucket: false,
+            is_cluster: false,
+            identity: None,
+            metadata: Default::default(),
+        }
+    }
+
     fn table_info_with_sort(
         bucket_by: Option<CatalogTableBucketBy>,
         sort_by: Vec<CatalogTableSort>,
@@ -2602,26 +2632,19 @@ mod tests {
         assert_eq!(
             sorts,
             vec![
-                Sort::new(Expr::Column(Column::new_unqualified("Id")), true, true),
-                Sort::new(Expr::Column(Column::new_unqualified("Val")), true, true),
+                expected_sort("Id", true, true),
+                expected_sort("Val", true, true),
             ]
         );
 
         // Case-sensitive exact match succeeds; case mismatch fails.
         let cs = resolver_with_case_sensitivity(&ctx, true);
         let sorts = cs.resolve_write_sort_orders(&[sort_col("Id")], &schema)?;
-        assert_eq!(
-            sorts,
-            vec![Sort::new(
-                Expr::Column(Column::new_unqualified("Id")),
-                true,
-                true
-            )]
-        );
-        let err = cs
-            .resolve_write_sort_orders(&[sort_col("id")], &schema)
-            .err()
-            .ok_or_else(|| PlanError::internal("expected error"))?;
+        assert_eq!(sorts, vec![expected_sort("Id", true, true)]);
+        let err = expect_err(
+            cs.resolve_write_sort_orders(&[sort_col("id")], &schema),
+            "error",
+        )?;
         assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
 
         // Distinct cased columns `(x, X)` are non-duplicate under caseSensitive=true
@@ -2634,14 +2657,14 @@ mod tests {
         assert_eq!(
             sorts,
             vec![
-                Sort::new(Expr::Column(Column::new_unqualified("x")), true, true),
-                Sort::new(Expr::Column(Column::new_unqualified("X")), true, true),
+                expected_sort("x", true, true),
+                expected_sort("X", true, true),
             ]
         );
-        let err = ci
-            .resolve_write_sort_orders(&[sort_col("x")], &dual_schema)
-            .err()
-            .ok_or_else(|| PlanError::internal("expected ambiguity error"))?;
+        let err = expect_err(
+            ci.resolve_write_sort_orders(&[sort_col("x")], &dual_schema),
+            "ambiguity error",
+        )?;
         assert!(err.to_string().contains("[AMBIGUOUS_REFERENCE]"), "{err}");
         Ok(())
     }
@@ -2657,20 +2680,13 @@ mod tests {
 
         // Literal `#0` column at non-zero index resolves by name, not positional id.
         let sorts = ci.resolve_write_sort_orders(&[sort_col("#0")], &schema)?;
-        assert_eq!(
-            sorts,
-            vec![Sort::new(
-                Expr::Column(Column::new_unqualified("#0")),
-                true,
-                true
-            )]
-        );
+        assert_eq!(sorts, vec![expected_sort("#0", true, true)]);
 
         // Missing column and qualified multipart column name.
-        let err = ci
-            .resolve_write_sort_orders(&[sort_col("missing")], &schema)
-            .err()
-            .ok_or_else(|| PlanError::internal("expected missing error"))?;
+        let err = expect_err(
+            ci.resolve_write_sort_orders(&[sort_col("missing")], &schema),
+            "missing error",
+        )?;
         assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
 
         let qualified = spec::SortOrder {
@@ -2682,17 +2698,17 @@ mod tests {
             direction: spec::SortDirection::Ascending,
             null_ordering: spec::NullOrdering::Unspecified,
         };
-        let err = ci
-            .resolve_write_sort_orders(&[qualified], &schema)
-            .err()
-            .ok_or_else(|| PlanError::internal("expected qualified column error"))?;
+        let err = expect_err(
+            ci.resolve_write_sort_orders(&[qualified], &schema),
+            "qualified column error",
+        )?;
         assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
 
         // Duplicate sort column (case-insensitive).
-        let err = ci
-            .resolve_write_sort_orders(&[sort_col("a"), sort_col("A")], &schema)
-            .err()
-            .ok_or_else(|| PlanError::internal("expected duplicate error"))?;
+        let err = expect_err(
+            ci.resolve_write_sort_orders(&[sort_col("a"), sort_col("A")], &schema),
+            "duplicate error",
+        )?;
         assert!(err.to_string().contains("[COLUMN_ALREADY_EXISTS]"), "{err}");
 
         // Unsupported non-column expression.
@@ -2701,10 +2717,10 @@ mod tests {
             direction: spec::SortDirection::Ascending,
             null_ordering: spec::NullOrdering::Unspecified,
         };
-        let err = ci
-            .resolve_write_sort_orders(&[literal_sort], &schema)
-            .err()
-            .ok_or_else(|| PlanError::internal("expected unsupported error"))?;
+        let err = expect_err(
+            ci.resolve_write_sort_orders(&[literal_sort], &schema),
+            "unsupported error",
+        )?;
         assert!(
             matches!(err, PlanError::NotSupported(_)),
             "expected NotSupported, got {err}"
@@ -2741,10 +2757,10 @@ mod tests {
         ]);
 
         for col_name in ["m", "v", "iv"] {
-            let err = ci
-                .resolve_write_sort_orders(&[sort_col(col_name)], &schema)
-                .err()
-                .ok_or_else(|| PlanError::internal(format!("expected error for {col_name}")))?;
+            let err = expect_err(
+                ci.resolve_write_sort_orders(&[sort_col(col_name)], &schema),
+                &format!("error for {col_name}"),
+            )?;
             assert!(
                 err.to_string()
                     .contains("[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
@@ -2762,8 +2778,8 @@ mod tests {
 
         // Default null orderings convert cleanly.
         let default_sorts = vec![
-            Sort::new(Expr::Column(Column::new_unqualified("Id")), true, true),
-            Sort::new(Expr::Column(Column::new_unqualified("Val")), false, false),
+            expected_sort("Id", true, true),
+            expected_sort("Val", false, false),
         ];
         let catalog_sorts = PlanResolver::catalog_table_sorts_from_sort_orders(&default_sorts)?;
         assert_eq!(
@@ -2781,14 +2797,11 @@ mod tests {
         );
 
         // Non-default null ordering is rejected.
-        let non_default = vec![Sort::new(
-            Expr::Column(Column::new_unqualified("Id")),
-            true,
-            false,
-        )];
-        let err = PlanResolver::catalog_table_sorts_from_sort_orders(&non_default)
-            .err()
-            .ok_or_else(|| PlanError::internal("expected unsupported null ordering error"))?;
+        let non_default = vec![expected_sort("Id", true, false)];
+        let err = expect_err(
+            PlanResolver::catalog_table_sorts_from_sort_orders(&non_default),
+            "unsupported null ordering error",
+        )?;
         assert!(matches!(err, PlanError::NotSupported(_)), "{err}");
 
         // Canonicalization against target schema & mergeSchema skip_missing.
@@ -2804,27 +2817,20 @@ mod tests {
             },
         ];
         let skipped = ci.resolve_catalog_sort_orders(&info_sorts, &schema, true)?;
-        assert_eq!(
-            skipped,
-            vec![Sort::new(
-                Expr::Column(Column::new_unqualified("ID")),
-                true,
-                true
-            )]
-        );
-        let err = ci
-            .resolve_catalog_sort_orders(&info_sorts, &schema, false)
-            .err()
-            .ok_or_else(|| PlanError::internal("expected unresolved column error"))?;
+        assert_eq!(skipped, vec![expected_sort("ID", true, true)]);
+        let err = expect_err(
+            ci.resolve_catalog_sort_orders(&info_sorts, &schema, false),
+            "unresolved column error",
+        )?;
         assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
 
         // Under caseSensitive=true, cased mismatch is treated as missing.
         let cs_skipped = cs.resolve_catalog_sort_orders(&info_sorts[..1], &schema, true)?;
         assert!(cs_skipped.is_empty());
-        let err = cs
-            .resolve_catalog_sort_orders(&info_sorts[..1], &schema, false)
-            .err()
-            .ok_or_else(|| PlanError::internal("expected unresolved error"))?;
+        let err = expect_err(
+            cs.resolve_catalog_sort_orders(&info_sorts[..1], &schema, false),
+            "unresolved error",
+        )?;
         assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
 
         // Under caseSensitive=false, `(x, X)` is ambiguous even when one field matches exact case.
@@ -2836,20 +2842,13 @@ mod tests {
             column: "x".to_string(),
             ascending: true,
         }];
-        let err = ci
-            .resolve_catalog_sort_orders(&exact_sort, &dual_schema, false)
-            .err()
-            .ok_or_else(|| PlanError::internal("expected ambiguity error"))?;
+        let err = expect_err(
+            ci.resolve_catalog_sort_orders(&exact_sort, &dual_schema, false),
+            "ambiguity error",
+        )?;
         assert!(err.to_string().contains("[AMBIGUOUS_REFERENCE]"), "{err}");
         let cs_exact = cs.resolve_catalog_sort_orders(&exact_sort, &dual_schema, false)?;
-        assert_eq!(
-            cs_exact,
-            vec![Sort::new(
-                Expr::Column(Column::new_unqualified("x")),
-                true,
-                true
-            )]
-        );
+        assert_eq!(cs_exact, vec![expected_sort("x", true, true)]);
         Ok(())
     }
 
@@ -2868,46 +2867,15 @@ mod tests {
         );
         info.format = "delta".to_string();
         info.columns = vec![
-            TableColumnStatus {
-                name: "a".to_string(),
-                data_type: DataType::Int32,
-                nullable: false,
-                comment: None,
-                default: None,
-                generated_always_as: None,
-                is_partition: false,
-                is_bucket: false,
-                is_cluster: false,
-                identity: None,
-                metadata: Default::default(),
-            },
-            TableColumnStatus {
-                name: "b".to_string(),
-                data_type: DataType::Int32,
-                nullable: true,
-                comment: None,
-                default: None,
-                generated_always_as: None,
-                is_partition: false,
-                is_bucket: false,
-                is_cluster: false,
-                identity: None,
-                metadata: Default::default(),
-            },
+            test_column("a", DataType::Int32, false),
+            test_column("b", DataType::Int32, true),
         ];
 
         // Input schema omits nullable sort column `b`; resolution uses `info.schema()`.
         let input_schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
         let user_sort =
             ci.resolve_existing_table_write_sort_orders(&[sort_col("B")], &info, &input_schema)?;
-        assert_eq!(
-            user_sort,
-            vec![Sort::new(
-                Expr::Column(Column::new_unqualified("b")),
-                true,
-                true
-            )]
-        );
+        assert_eq!(user_sort, vec![expected_sort("b", true, true)]);
         assert!(info.is_empty_or_equivalent_bucketing(&None, &user_sort, false));
 
         // When `info.columns` is empty, fallback resolves against `input_schema`.
@@ -2917,14 +2885,7 @@ mod tests {
             &empty_cols_info,
             &input_schema,
         )?;
-        assert_eq!(
-            fallback_sort,
-            vec![Sort::new(
-                Expr::Column(Column::new_unqualified("a")),
-                true,
-                true
-            )]
-        );
+        assert_eq!(fallback_sort, vec![expected_sort("a", true, true)]);
         Ok(())
     }
 
@@ -2944,25 +2905,13 @@ mod tests {
             columns: vec!["ä".to_string()],
             num_buckets: 4,
         });
-        let unicode_sort_default = vec![Sort::new(
-            Expr::Column(Column::new_unqualified("ä")),
-            true,
-            true,
-        )];
-        let unicode_sort_non_default_nulls = vec![Sort::new(
-            Expr::Column(Column::new_unqualified("ä")),
-            true,
-            false,
-        )];
+        let unicode_sort_default = vec![expected_sort("ä", true, true)];
+        let unicode_sort_non_default_nulls = vec![expected_sort("ä", true, false)];
         let exact_bucket = Some(BucketBy {
             columns: vec!["Ä".to_string()],
             num_buckets: 4,
         });
-        let exact_sort = vec![Sort::new(
-            Expr::Column(Column::new_unqualified("Ä")),
-            true,
-            true,
-        )];
+        let exact_sort = vec![expected_sort("Ä", true, true)];
 
         // Case-insensitive matches Unicode case folding with default null order.
         assert!(info.is_empty_or_equivalent_bucketing(

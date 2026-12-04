@@ -1557,11 +1557,11 @@ def test_parquet_write_sort_by_resolution_and_metadata(spark, tmp_path):
             df.write.sortBy(missing).parquet(str(tmp_path / f"sort_missing_{missing}"))
 
     map_df = spark.sql("SELECT map('k', 1) AS m")
-    with pytest.raises(Exception, match="DATATYPE_MISMATCH.INVALID_ORDERING_TYPE"):
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.INVALID_ORDERING_TYPE"):
         map_df.write.sortBy("m").parquet(str(tmp_path / "sort_map"))
 
     variant_df = spark.sql("SELECT parse_json('{\"a\": 1}') AS v")
-    with pytest.raises(Exception, match="DATATYPE_MISMATCH.INVALID_ORDERING_TYPE"):
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.INVALID_ORDERING_TYPE"):
         variant_df.write.sortBy("v").parquet(str(tmp_path / "sort_variant"))
 
     # Case-sensitive resolution, distinct `(x, X)` columns, and `[AMBIGUOUS_REFERENCE]`.
@@ -1611,6 +1611,16 @@ def test_parquet_write_sort_by_dictionary_and_arrow_types(spark, tmp_path):
         )
         pq.write_table(pa.table({"x": arr}), int8_src / f"part-{batch_idx}.parquet")
 
+    def assert_sorted_dict_files(dst, expected_count):
+        all_vals = []
+        for rel in data_files(dst):
+            pf = pq.ParquetFile(dst / rel)
+            assert sorting_columns(pf) == [(0, False)]
+            vals = pf.read().column("x").to_pylist()
+            assert vals == sorted(vals)
+            all_vals.extend(vals)
+        assert len(all_vals) == expected_count
+
     for sub, mode in [
         ("int8_plain", "plain"),
         ("int8_repart", "repart"),
@@ -1623,14 +1633,7 @@ def test_parquet_write_sort_by_dictionary_and_arrow_types(spark, tmp_path):
         elif mode == "already_sorted":
             src_df = src_df.repartition(2).sortWithinPartitions("x")
         src_df.write.sortBy("x").parquet(str(dst))
-        all_vals = []
-        for rel in data_files(dst):
-            pf = pq.ParquetFile(dst / rel)
-            assert sorting_columns(pf) == [(0, False)]
-            vals = pf.read().column("x").to_pylist()
-            assert vals == sorted(vals)
-            all_vals.extend(vals)
-        assert len(all_vals) == 273
+        assert_sorted_dict_files(dst, 273)
 
     # 2. Dictionary(UInt8, Utf8) (>255 distinct across 4 Arrow IPC files) as sort key.
     uint8_src = tmp_path / "dict_uint8_src"
@@ -1651,14 +1654,7 @@ def test_parquet_write_sort_by_dictionary_and_arrow_types(spark, tmp_path):
         if repart is not None:
             src_df = src_df.repartition(repart)
         src_df.write.sortBy("x").parquet(str(dst))
-        all_vals = []
-        for rel in data_files(dst):
-            pf = pq.ParquetFile(dst / rel)
-            assert sorting_columns(pf) == [(0, False)]
-            vals = pf.read().column("x").to_pylist()
-            assert vals == sorted(vals)
-            all_vals.extend(vals)
-        assert len(all_vals) == 360
+        assert_sorted_dict_files(dst, 360)
 
     # 3. Non-sort dictionary payload + nested Struct/List containing Dictionary(Int8, Utf8) (>127 distinct).
     nested_src = tmp_path / "dict_nested_payload_src"
@@ -1715,27 +1711,43 @@ def test_parquet_write_sort_by_dictionary_and_arrow_types(spark, tmp_path):
         ],
         schema="f FLOAT, d DOUBLE",
     )
-    out_float = tmp_path / "sort_float"
-    float_df.coalesce(1).write.sortBy("f").parquet(str(out_float))
-    (f_float,) = data_files(out_float)
-    pf_float = pq.ParquetFile(out_float / f_float)
-    assert sorting_columns(pf_float, include_nulls=True) == [(0, False, True)]
-    f_vals = pf_float.read().column("f").to_pylist()
-    assert f_vals[0] is None
-    assert f_vals[1] == float("-inf")
-    assert f_vals[2] == -1.0
-    assert f_vals[3] == 0.0
-    assert f_vals[4] == 0.0
-    assert f_vals[5] == 1.0
-    assert f_vals[6] == float("inf")
-    assert math.isnan(f_vals[7])
+    for col_idx, col_name in [(0, "f"), (1, "d")]:
+        out_float = tmp_path / f"sort_{col_name}"
+        float_df.coalesce(1).write.sortBy(col_name).parquet(str(out_float))
+        (f_float,) = data_files(out_float)
+        pf_float = pq.ParquetFile(out_float / f_float)
+        assert sorting_columns(pf_float, include_nulls=True) == [(col_idx, False, True)]
+        vals = pf_float.read().column(col_name).to_pylist()
+        assert vals[0] is None
+        assert vals[1] == float("-inf")
+        assert vals[2] == -1.0
+        assert vals[3] == 0.0
+        assert vals[4] == 0.0
+        assert vals[5] == 1.0
+        assert vals[6] == float("inf")
+        assert math.isnan(vals[7])
 
     typed_df = spark.createDataFrame(
         [
-            (decimal.Decimal("10.50"), datetime.datetime(2025, 5, 1, 12, 0, 0), datetime.date(2025, 5, 1), True),
+            (
+                decimal.Decimal("10.50"),
+                datetime.datetime(2025, 5, 1, 12, 0, 0, tzinfo=datetime.timezone.utc),
+                datetime.date(2025, 5, 1),
+                True,
+            ),
             (None, None, None, None),
-            (decimal.Decimal("-2.25"), datetime.datetime(2024, 1, 1, 0, 0, 0), datetime.date(2024, 1, 1), False),
-            (decimal.Decimal("0.00"), datetime.datetime(2025, 1, 1, 6, 30, 0), datetime.date(2025, 1, 1), False),
+            (
+                decimal.Decimal("-2.25"),
+                datetime.datetime(2024, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc),
+                datetime.date(2024, 1, 1),
+                False,
+            ),
+            (
+                decimal.Decimal("0.00"),
+                datetime.datetime(2025, 1, 1, 6, 30, 0, tzinfo=datetime.timezone.utc),
+                datetime.date(2025, 1, 1),
+                False,
+            ),
         ],
         schema="dec DECIMAL(10, 2), ts TIMESTAMP, dt DATE, flag BOOLEAN",
     )
