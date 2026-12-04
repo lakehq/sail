@@ -1833,6 +1833,7 @@ def test_save_as_table_sort_by_null_ordering_and_append_consistency(spark, tmp_p
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.skipif(is_jvm_spark(), reason="Standalone DataFrameWriter.sortBy saveAsTable is a Sail extension")
 def test_parquet_catalog_sort_by_dual_case_insert_case_insensitive(spark, tmp_path):
     table = "parquet_dual_case_sort_by"
     location = tmp_path / "dual_case_sort_by"
