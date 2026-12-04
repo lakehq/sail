@@ -281,23 +281,17 @@ impl SparkConnectService for SparkConnectServer {
                 command_type: command,
             }) => {
                 let command = command.required("command")?;
-                if is_control_command(&command) {
-                    debug!("{command:?}");
-                    shutdown::until_shutdown(cancellation, async {
-                        handle_command(&ctx, command, metadata)
-                            .await
-                            .map_err(Status::from)
-                    })
-                    .await?
+                debug!("{command:?}");
+                let control = is_control_command(&command);
+                let run = async move {
+                    handle_command(&ctx, command, metadata)
+                        .await
+                        .map_err(Status::from)
+                };
+                if control {
+                    shutdown::until_shutdown(cancellation, run).await?
                 } else {
-                    self.session_manager
-                        .run_query(async move {
-                            debug!("{command:?}");
-                            handle_command(&ctx, command, metadata)
-                                .await
-                                .map_err(Status::from)
-                        })
-                        .await?
+                    self.session_manager.run_query(run).await?
                 }
             }
             plan::OpType::CompressedOperation(_) => {

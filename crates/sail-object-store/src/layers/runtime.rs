@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt;
+use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +20,8 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tonic::codegen::Bytes;
+
+const PART_ABORT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 pub struct RuntimeAwareObjectStore {
@@ -182,6 +185,19 @@ struct MultipartUploadState {
     finished: bool,
 }
 
+impl MultipartUploadState {
+    async fn abort_if_unfinished(&mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        let result = self.upload.abort().await;
+        if result.is_ok() {
+            self.finished = true;
+        }
+        result
+    }
+}
+
 impl RuntimeAwareMultipartUpload {
     pub fn new(inner: Box<dyn MultipartUpload>, handle: Handle) -> Self {
         let inner = Arc::new(Mutex::new(MultipartUploadState {
@@ -193,6 +209,20 @@ impl RuntimeAwareMultipartUpload {
             handle,
             parts: TaskTracker::new(),
             parts_cancel: CancellationToken::new(),
+        }
+    }
+
+    fn abort_future(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        // Give local part tasks a bounded window to process cancellation before aborting the
+        // provider upload.
+        self.parts_cancel.cancel();
+        self.parts.close();
+        let parts = self.parts.clone();
+        let inner = self.inner.clone();
+        async move {
+            let _ = timeout(PART_ABORT_TIMEOUT, parts.wait()).await;
+            // Completion runs under the same lock, including when its caller is cancelled.
+            inner.lock().await.abort_if_unfinished().await
         }
     }
 }
@@ -247,44 +277,19 @@ impl MultipartUpload for RuntimeAwareMultipartUpload {
     }
 
     async fn abort(&mut self) -> Result<()> {
-        // Give local part tasks a bounded window to process cancellation before aborting the
-        // provider upload.
-        self.parts_cancel.cancel();
-        self.parts.close();
-        let _ = timeout(Duration::from_secs(15), self.parts.wait()).await;
-        let inner = self.inner.clone();
-        self.handle
-            .spawn_detached(async move {
-                let mut inner = inner.lock().await;
-                if inner.finished {
-                    return Ok(());
-                }
-                let result = inner.upload.abort().await;
-                if result.is_ok() {
-                    inner.finished = true;
-                }
-                result
-            })
-            .await?
+        self.handle.spawn_detached(self.abort_future()).await?
     }
 }
 
 impl Drop for RuntimeAwareMultipartUpload {
     fn drop(&mut self) {
-        self.parts_cancel.cancel();
-        self.parts.close();
-        let parts = self.parts.clone();
-        let inner = self.inner.clone();
+        if self.inner.try_lock().is_ok_and(|inner| inner.finished) {
+            return;
+        }
+        let abort = self.abort_future();
         self.handle.spawn_detached(async move {
-            let _ = timeout(Duration::from_secs(15), parts.wait()).await;
-            let mut inner = inner.lock().await;
-            // Completion runs under the same lock, including when its caller is cancelled.
-            if !inner.finished {
-                if let Err(error) = inner.upload.abort().await {
-                    log::warn!("Failed to abort abandoned multipart upload: {error}");
-                } else {
-                    inner.finished = true;
-                }
+            if let Err(error) = abort.await {
+                log::warn!("Failed to abort abandoned multipart upload: {error}");
             }
         });
     }

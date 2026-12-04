@@ -24,11 +24,19 @@ pub trait SessionExtensionAccessor {
     fn session_config(&self) -> SessionConfig;
     fn runtime_env(&self) -> Arc<RuntimeEnv>;
 
+    /// Returns the session [`RuntimeHandle`] extension, falling back to the current Tokio runtime
+    /// when one is active.
+    fn try_runtime_handle(&self) -> Option<RuntimeHandle> {
+        self.extension::<RuntimeHandle>()
+            .ok()
+            .map(|runtime| (*runtime).clone())
+            .or_else(|| RuntimeHandle::try_current().ok())
+    }
+
     /// Returns the session [`RuntimeHandle`] extension, falling back to the current Tokio runtime.
     fn runtime_handle(&self) -> RuntimeHandle {
-        self.extension::<RuntimeHandle>()
-            .map(|runtime| (*runtime).clone())
-            .unwrap_or_else(|_| RuntimeHandle::current())
+        self.try_runtime_handle()
+            .unwrap_or_else(RuntimeHandle::current)
     }
 }
 

@@ -110,6 +110,7 @@ impl Gauge {
 
 struct JevTransport {
     limits: Limits,
+    io: tokio::runtime::Handle,
     client: reqwest::Client,
     base_url: String,
     active: Arc<Semaphore>,
@@ -136,10 +137,9 @@ impl JevTransport {
                 "TYPESAFE_BASE_URL must be an HTTP(S) base URL without credentials, query, or fragment"
             );
         }
+        let io = io_runtime()?.clone();
         let client = {
-            let _guard = io_runtime()
-                .map_err(|error| exec_datafusion_err!("{}", error.message))?
-                .enter();
+            let _guard = io.enter();
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -150,6 +150,7 @@ impl JevTransport {
             pending: Arc::new(Semaphore::new(limits.pending)),
             bytes: Arc::new(Semaphore::new(limits.pending_bytes)),
             limits,
+            io,
             client,
             base_url: base_url.trim_end_matches('/').to_owned(),
             active_gauge: Gauge::default(),
@@ -407,7 +408,7 @@ struct AttemptFailure {
 
 // DataFusion scalar UDF evaluation does not expose TaskContext or RuntimeHandle,
 // so Jev uses a dedicated lazy Tokio runtime to isolate HTTP I/O from compute threads.
-fn io_runtime() -> std::result::Result<&'static tokio::runtime::Handle, AttemptFailure> {
+fn io_runtime() -> Result<&'static tokio::runtime::Handle> {
     static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
         OnceLock::new();
     RUNTIME
@@ -421,11 +422,7 @@ fn io_runtime() -> std::result::Result<&'static tokio::runtime::Handle, AttemptF
         })
         .as_ref()
         .map(|runtime| runtime.handle())
-        .map_err(|error| AttemptFailure {
-            retry: false,
-            delay: None,
-            message: format!("Could not initialize Jev I/O runtime: {error}"),
-        })
+        .map_err(|error| exec_datafusion_err!("Could not initialize Jev I/O runtime: {error}"))
 }
 
 async fn send(
@@ -462,7 +459,8 @@ async fn send(
         Ok((status, headers, bytes))
     };
     let timeout = group.options.timeout;
-    let (status, retry_headers, bytes) = io_runtime()?
+    let (status, retry_headers, bytes) = transport
+        .io
         .run(async move {
             tokio::time::timeout(timeout, attempt)
                 .await

@@ -321,35 +321,11 @@ fn flight_fetch_connects_on_primary_runtime() -> Result<(), TestError> {
     let compute = Builder::new_multi_thread().worker_threads(1).build()?;
     let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
 
-    let (address, _server) = primary.block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
-            Box::new(EmptyStreamFetcher(Arc::new(AtomicUsize::new(0)))),
-            ShuffleCompression::None,
-            runtime.clone(),
-        );
-        let service = FlightServiceServer::new(server);
-        let handle = AbortOnDropHandle::new(tokio::spawn(async move {
-            ServerBuilder::new("flight_primary_connect_test", server_options())
-                .add_service(service, None)
-                .await
-                .serve(listener, std::future::pending())
-                .await
-                .map_err(|e| e.to_string())
-        }));
-        Ok::<_, TestError>((address, handle))
-    })?;
-
-    let options = ClientOptions {
-        enable_tls: false,
-        host: address.ip().to_string(),
-        port: address.port(),
-        flight_connection_count: NonZeroUsize::MIN,
-        flight_initial_stream_window_size: None,
-        flight_initial_connection_window_size: None,
-    };
-    let client = TaskStreamFlightClient::new(options, TaskStreamOwner::Worker, runtime);
+    let (client, _server) = primary.block_on(spawn_flight_client_on(
+        "flight_primary_connect_test",
+        Box::new(EmptyStreamFetcher(Arc::new(AtomicUsize::new(0)))),
+        runtime,
+    ))?;
     let keys = TaskStreamKeySet::from(TaskStreamKey {
         job_id: JobId::from(1),
         stage: 0,
@@ -508,9 +484,22 @@ async fn spawn_flight_client(
     ),
     TestError,
 > {
+    spawn_flight_client_on(name, fetcher, RuntimeHandle::current()).await
+}
+
+async fn spawn_flight_client_on(
+    name: &'static str,
+    fetcher: Box<dyn TaskStreamFetcher<TaskStreamKeySet>>,
+    runtime: RuntimeHandle,
+) -> Result<
+    (
+        TaskStreamFlightClient,
+        AbortOnDropHandle<Result<(), String>>,
+    ),
+    TestError,
+> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let runtime = RuntimeHandle::current();
     let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
         fetcher,
         ShuffleCompression::None,

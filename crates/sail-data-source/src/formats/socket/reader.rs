@@ -207,14 +207,12 @@ impl ExecutionPlan for SocketSourceExec {
             return plan_err!("timeout must be greater than 0 for reading from socket");
         }
         let options = self.options.clone();
-        let chunks = futures::stream::once(async move {
-            context
-                .runtime_handle()
-                .primary()
-                .spawn_stream(read_socket_lines(options))
-        });
+        let chunks = context
+            .runtime_handle()
+            .primary()
+            .spawn_stream(read_socket_lines(options));
         let projected_schema = self.projected_schema.clone();
-        let output = futures::StreamExt::flatten(chunks).map(move |lines| {
+        let output = chunks.map(move |lines| {
             let lines = lines?;
             let rows = lines.len();
             let arrays = if projected_schema.fields.is_empty() {

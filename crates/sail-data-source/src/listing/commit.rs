@@ -35,6 +35,7 @@ use sail_common_datafusion::extension::{
     EagerShuffleRead, SessionExtensionAccessor, task_context_with_extension,
 };
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::listing::staging::{
@@ -1332,29 +1333,39 @@ impl AbortedWriteCleanup {
         }
     }
 
-    /// Schedules a detached cleanup task on the primary runtime without awaiting
-    /// completion. Overlapping calls for the same rename-store write coalesce into
-    /// at most one running sweep plus one pending rerun.
-    pub fn schedule(&self) {
+    fn dispatch_cleanup(&self, wait: bool) -> CleanupWait {
         let table_path = self.table_path.clone();
         let write_id = self.write_id;
-        match self.begin_cleanup(false) {
-            CleanupWork::None | CleanupWork::Wait(_) => {}
-            CleanupWork::RenameSweep { store, guard, .. } => {
+        match self.begin_cleanup(wait) {
+            CleanupWork::None => CleanupWait::None,
+            CleanupWork::Wait(rx) => CleanupWait::Signal(rx),
+            CleanupWork::RenameSweep { store, guard, rx } => {
                 self.runtime
                     .primary()
                     .spawn_detached(drive_rename_sweep(store, table_path, write_id, guard));
+                match rx {
+                    Some(rx) => CleanupWait::Signal(rx),
+                    None => CleanupWait::None,
+                }
             }
             CleanupWork::MultipartAbort { publisher, files } => {
-                self.runtime.primary().spawn_detached(async move {
+                let handle = self.runtime.primary().spawn_detached(async move {
                     log::warn!(
                         "removing {} staged files of the write {write_id} to {table_path}, which are not published",
                         files.len()
                     );
                     publisher.abort_all(&table_path, &write_id, &files).await;
                 });
+                CleanupWait::Task(handle)
             }
         }
+    }
+
+    /// Schedules a detached cleanup task on the primary runtime without awaiting
+    /// completion. Overlapping calls for the same rename-store write coalesce into
+    /// at most one running sweep plus one pending rerun.
+    pub fn schedule(&self) {
+        let _ = self.dispatch_cleanup(false);
     }
 
     /// Runs cleanup of leftover staged objects or deferred multipart uploads
@@ -1364,40 +1375,29 @@ impl AbortedWriteCleanup {
     pub fn run(&self) -> BoxFuture<'static, ()> {
         let cleanup = self.clone();
         async move {
-            let table_path = cleanup.table_path.clone();
-            let write_id = cleanup.write_id;
-            match cleanup.begin_cleanup(true) {
-                CleanupWork::None => {}
-                CleanupWork::Wait(rx) => {
-                    let _ = rx.await;
-                }
-                CleanupWork::RenameSweep { store, guard, rx } => {
-                    cleanup.runtime.primary().spawn_detached(drive_rename_sweep(
-                        store,
-                        table_path,
-                        write_id,
-                        guard,
-                    ));
-                    if let Some(rx) = rx {
-                        let _ = rx.await;
-                    }
-                }
-                CleanupWork::MultipartAbort { publisher, files } => {
-                    let _ = cleanup
-                        .runtime
-                        .primary()
-                        .spawn_detached(async move {
-                            log::warn!(
-                                "removing {} staged files of the write {write_id} to {table_path}, which are not published",
-                                files.len()
-                            );
-                            publisher.abort_all(&table_path, &write_id, &files).await;
-                        })
-                        .await;
-                }
-            }
+            cleanup.dispatch_cleanup(true).wait().await;
         }
         .boxed()
+    }
+}
+
+enum CleanupWait {
+    None,
+    Signal(oneshot::Receiver<()>),
+    Task(JoinHandle<()>),
+}
+
+impl CleanupWait {
+    async fn wait(self) {
+        match self {
+            Self::None => {}
+            Self::Signal(rx) => {
+                let _ = rx.await;
+            }
+            Self::Task(handle) => {
+                let _ = handle.await;
+            }
+        }
     }
 }
 

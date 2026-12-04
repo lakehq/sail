@@ -113,22 +113,14 @@ impl RuntimeHandle {
     }
 }
 
-fn capture_span(name: &'static str, creation_parent: Option<SpanContext>) -> Span {
-    match Span::enter_with_local_parent(name) {
-        span if SpanContext::from_span(&span).is_some() => span,
-        _ => match creation_parent {
-            Some(parent) => Span::root(name, parent),
-            None => Span::noop(),
-        },
-    }
-}
-
 /// Extension methods for crossing Tokio runtime boundaries with explicit cancellation semantics.
 pub trait HandleExt {
     /// Spawn a task on this runtime that aborts when the returned handle is dropped.
     ///
     /// Unlike [`Self::run`], this always spawns a new task so callers can rely on
     /// task isolation (such as catching panics) even when already on this runtime.
+    /// Unlike the other [`HandleExt`] methods, this does not create a wrapper trace span,
+    /// allowing callers to attach their own span directly.
     fn spawn_abortable<F>(&self, future: F) -> AbortOnDropHandle<F::Output>
     where
         F: Future + Send + 'static,
@@ -178,7 +170,7 @@ impl HandleExt for Handle {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let span = capture_span("HandleExt::spawn_detached", None);
+        let span = Span::enter_with_local_parent("HandleExt::spawn_detached");
         self.spawn(future.in_span(span))
     }
 
@@ -190,7 +182,7 @@ impl HandleExt for Handle {
         if Handle::try_current().is_ok_and(|current| current.id() == self.id()) {
             Ok(future.await)
         } else {
-            let span = capture_span("HandleExt::run", None);
+            let span = Span::enter_with_local_parent("HandleExt::run");
             self.spawn_abortable(future.in_span(span)).await
         }
     }
@@ -212,7 +204,13 @@ impl HandleExt for Handle {
         let handle = self.clone();
         let creation_parent = SpanContext::current_local_parent();
         async_stream::stream! {
-            let span = capture_span("HandleExt::spawn_stream", creation_parent);
+            let span = match Span::enter_with_local_parent("HandleExt::spawn_stream") {
+                span if SpanContext::from_span(&span).is_some() => span,
+                _ => match creation_parent {
+                    Some(parent) => Span::root("HandleExt::spawn_stream", parent),
+                    None => Span::noop(),
+                },
+            };
             let (tx, mut rx) = mpsc::channel(1);
             let task = handle.spawn_abortable(
                 async move {

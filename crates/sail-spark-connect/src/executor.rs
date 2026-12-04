@@ -138,7 +138,7 @@ struct ExecutorTask {
 
 struct ExecutorTaskContext {
     initial_schema: Option<SparkResult<Box<DataType>>>,
-    outputs: BoxStream<'static, SparkResult<Option<ExecutorOutput>>>,
+    output_stream: BoxStream<'static, SparkResult<Option<ExecutorOutput>>>,
     runtime: RuntimeHandle,
     heartbeat_interval: Duration,
     buffer: Arc<Mutex<ExecutorBuffer>>,
@@ -208,9 +208,10 @@ impl Executor {
         let initial_schema = matches!(mode, ExecutorMode::Query)
             .then(|| to_spark_schema(stream.schema()).map(Box::new));
         // Keep the batch stream and command completion on the compute runtime across reattachments.
-        let outputs = runtime
-            .compute()
-            .spawn_stream(Self::outputs(stream, mode, reattachable));
+        let output_stream =
+            runtime
+                .compute()
+                .spawn_stream(Self::output_stream(stream, mode, reattachable));
         let buffer = if metadata.reattachable {
             ExecutorBuffer::new(EXECUTOR_BUFFER_CAPACITY)
         } else {
@@ -221,7 +222,7 @@ impl Executor {
             state: Mutex::new(ExecutorState::Pending {
                 context: ExecutorTaskContext {
                     initial_schema,
-                    outputs,
+                    output_stream,
                     runtime,
                     heartbeat_interval,
                     buffer: Arc::new(Mutex::new(buffer)),
@@ -244,7 +245,7 @@ impl Executor {
         }
     }
 
-    fn outputs(
+    fn output_stream(
         mut stream: SendableRecordBatchStream,
         mode: ExecutorMode,
         reattachable: bool,
@@ -304,7 +305,7 @@ impl Executor {
         tokio::pin!(heartbeat);
         loop {
             let output = tokio::select! {
-                item = context.outputs.next() => match item.transpose()? {
+                item = context.output_stream.next() => match item.transpose()? {
                     Some(Some(output)) => output,
                     Some(None) => continue,
                     None => return Ok(()),
@@ -315,7 +316,9 @@ impl Executor {
             };
             let complete = matches!(output.batch, ExecutorBatch::Complete);
             if complete {
-                context.outputs = stream::empty().boxed();
+                // Drop the compute stream before `send_output` so a pause here replays
+                // `Complete` from the buffer without keeping the producer alive.
+                context.output_stream = stream::empty().boxed();
             }
             ExecutorTaskContext::send_output(&context.buffer, tx, output).await?;
             if complete {
@@ -387,10 +390,10 @@ impl Executor {
         let buffer = Arc::clone(&context.buffer);
         let runtime = context.runtime.clone();
         let handle = {
-            let span = { Span::enter_with_parent("Executor::run", &span) };
+            let span = Span::enter_with_parent("Executor::run", &span);
             runtime
                 .primary()
-                .spawn(async move { Executor::run(context, listener, tx).in_span(span).await })
+                .spawn(Executor::run(context, listener, tx).in_span(span))
         };
         *state = ExecutorState::Running {
             task: ExecutorTask {

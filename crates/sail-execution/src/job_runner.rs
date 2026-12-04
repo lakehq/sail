@@ -13,7 +13,7 @@ use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
 use futures::{StreamExt, TryStreamExt, stream};
 use sail_common::actor::ActorSystem;
-use sail_common_datafusion::extension::{SessionExtensionAccessor, runtime_handle_from_config};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{JobRunner, QueryCancellation};
 use sail_physical_plan::range_repartition::{RangeRepartitionExec, resolve_range_partitions};
 use sail_telemetry::telemetry::global_metrics;
@@ -106,7 +106,7 @@ impl JobRunner for LocalJobRunner {
         // Keeping a dedicated producer task lets direct stream consumers observe
         // shutdown while a batch is in flight (server RPCs also wrap streams at
         // the protocol boundary for encoding and heartbeats).
-        let runtime = runtime_handle_from_config(&ctx.session_config());
+        let runtime = ctx.try_runtime_handle();
         let output = stream::once(async move {
             let _guard = runtime.as_ref().map(|r| r.compute().enter());
             spawn_buffered(input, 1)

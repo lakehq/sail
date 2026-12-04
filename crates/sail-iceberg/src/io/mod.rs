@@ -8,6 +8,7 @@ use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::extension::runtime_handle_from_config;
+use tokio::runtime::TryCurrentError;
 use url::Url;
 
 use crate::spec::delete_index::{DeleteFileIndex, DeleteFileRef};
@@ -49,6 +50,13 @@ impl StoreContext {
     pub fn with_session_config(mut self, config: &SessionConfig) -> Self {
         self.runtime = runtime_handle_from_config(config);
         self
+    }
+
+    pub fn runtime_handle(&self) -> Result<RuntimeHandle, TryCurrentError> {
+        match &self.runtime {
+            Some(runtime) => Ok(runtime.clone()),
+            None => RuntimeHandle::try_current(),
+        }
     }
 
     pub fn resolve<'a>(

@@ -16,6 +16,8 @@ use tokio::runtime::Handle;
 ///
 /// This is the counterpart of the layers that the object store itself has,
 /// for the requests that are not part of the object store interface.
+/// Detached methods use `Handle::spawn` directly so the `MultipartStore::*`
+/// span stays the top-level span without an extra `HandleExt` wrapper span.
 pub struct RuntimeAwareMultipartStore {
     inner: Arc<dyn MultipartStore>,
     handle: Handle,
