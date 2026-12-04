@@ -310,6 +310,64 @@ fn flight_body_is_polled_on_the_primary_runtime() -> Result<(), TestError> {
 }
 
 #[test]
+fn flight_fetch_connects_on_primary_runtime() -> Result<(), TestError> {
+    use tokio::runtime::Builder;
+
+    let primary = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    // Keep I/O and timers disabled on compute so connecting or polling there fails.
+    let compute = Builder::new_multi_thread().worker_threads(1).build()?;
+    let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
+
+    let (address, _server) = primary.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
+            Box::new(EmptyStreamFetcher(Arc::new(AtomicUsize::new(0)))),
+            ShuffleCompression::None,
+            runtime.clone(),
+        );
+        let service = FlightServiceServer::new(server);
+        let handle = AbortOnDropHandle::new(tokio::spawn(async move {
+            ServerBuilder::new("flight_primary_connect_test", server_options())
+                .add_service(service, None)
+                .await
+                .serve(listener, std::future::pending())
+                .await
+                .map_err(|e| e.to_string())
+        }));
+        Ok::<_, TestError>((address, handle))
+    })?;
+
+    let options = ClientOptions {
+        enable_tls: false,
+        host: address.ip().to_string(),
+        port: address.port(),
+        flight_connection_count: NonZeroUsize::MIN,
+        flight_initial_stream_window_size: None,
+        flight_initial_connection_window_size: None,
+    };
+    let client = TaskStreamFlightClient::new(options, TaskStreamOwner::Worker, runtime);
+    let keys = TaskStreamKeySet::from(TaskStreamKey {
+        job_id: JobId::from(1),
+        stage: 0,
+        partition: 0,
+        attempt: 0,
+        channel: 0,
+    });
+    let batches: Vec<RecordBatch> = compute.block_on(async {
+        let stream = client
+            .fetch_task_streams(keys, Arc::new(Schema::empty()))
+            .await?;
+        Ok::<_, TestError>(stream.try_collect().await?)
+    })?;
+    assert!(batches.is_empty());
+    Ok(())
+}
+
+#[test]
 fn flight_encoding_runs_on_compute_runtime() -> Result<(), TestError> {
     use tokio::runtime::{Handle, Runtime};
 

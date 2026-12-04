@@ -10,7 +10,6 @@ use fastrace::collector::SpanContext;
 use futures::TryStreamExt;
 use log::{debug, error, info, warn};
 use sail_common::actor::ActorContext;
-use sail_common::runtime::HandleExt;
 use sail_common::telemetry::SpanAttribute;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_python_udf::error::PyErrExtractor;
@@ -446,15 +445,10 @@ impl WorkerPool {
             });
             return Ok(Box::pin(futures::stream::empty()));
         }
-        // The reader can poll this stream on compute. Open the Flight connection on
-        // the primary runtime so its HTTP/2 transport keeps running during computation.
-        let runtime = self.options.runtime.clone();
         let stream = futures::stream::once(async move {
-            runtime
-                .primary()
-                .run(async move { client.fetch_task_streams(keys, schema).await })
+            client
+                .fetch_task_streams(keys, schema)
                 .await
-                .map_err(|e| TaskStreamError::External(Arc::new(e)))?
                 .map_err(TaskStreamError::from)
         })
         .try_flatten();

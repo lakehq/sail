@@ -78,19 +78,27 @@ impl TaskStreamFlightClient {
         let request = arrow_flight::Ticket {
             ticket: ticket.into(),
         };
-        let mut client = self
+        // Open the Flight connection and send DoGet on the primary runtime so the
+        // HTTP/2 transport keeps running even when callers poll from compute.
+        let inner = Arc::clone(&self.inner);
+        let response = self
             .inner
-            .client
-            .get_or_try_init(|| FlightClient::connect(&self.inner.options))
-            .await?
-            .clone();
-        let response =
-            client.do_get(request).await.map_err(
-                |status| match TaskStreamError::cause_from_status(&status) {
-                    Some(cause) => ExecutionError::RemoteError(RemoteError { cause }),
-                    None => ExecutionError::TonicStatusError(status),
-                },
-            )?;
+            .runtime
+            .primary()
+            .run(async move {
+                let mut client = inner
+                    .client
+                    .get_or_try_init(|| FlightClient::connect(&inner.options))
+                    .await?
+                    .clone();
+                client.do_get(request).await.map_err(|status| {
+                    match TaskStreamError::cause_from_status(&status) {
+                        Some(cause) => ExecutionError::RemoteError(RemoteError { cause }),
+                        None => ExecutionError::TonicStatusError(status),
+                    }
+                })
+            })
+            .await??;
         Ok(decode_task_stream(
             response.into_inner(),
             schema,
