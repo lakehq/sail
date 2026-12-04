@@ -113,11 +113,11 @@ impl JobScheduler {
     fn is_persisted_commit_input(
         graph: &JobGraph,
         stage_idx: usize,
-        write: &FileWriteCommitExec,
+        input: &Arc<dyn ExecutionPlan>,
     ) -> bool {
         let stage = &graph.stages()[stage_idx];
         let mut persisted = false;
-        let _ = write.input().apply(|node| {
+        let _ = input.apply(|node| {
             if let Some(placeholder) = node.downcast_ref::<StageInputExec<usize>>()
                 && let Some(input) = stage.inputs.get(*placeholder.input())
                 && let Some(producer) = graph.stages().get(input.stage)
@@ -144,9 +144,15 @@ impl JobScheduler {
         for (s, stage) in graph.stages().iter().enumerate() {
             stage.plan.apply(|node| {
                 if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
-                    writes.push((write, Self::is_persisted_commit_input(graph, s, write)));
+                    writes.push((
+                        write,
+                        Self::is_persisted_commit_input(graph, s, write.input()),
+                    ));
                 } else if let Some(write) = node.downcast_ref::<StagedFileWriteCommitExec>() {
-                    staged_writes.push(write);
+                    staged_writes.push((
+                        write,
+                        Self::is_persisted_commit_input(graph, s, write.input()),
+                    ));
                 } else if let Some(writer) = node.downcast_ref::<ParquetWriteExec>() {
                     let stages = writer_stages.entry(*writer.write_id()).or_default();
                     if !stages.contains(&s) {
@@ -163,7 +169,7 @@ impl JobScheduler {
                 Ok(TreeNodeRecursion::Continue)
             })?;
         }
-        for write in &staged_writes {
+        for (write, _) in &staged_writes {
             let staging_dir = sail_data_source::listing::staged_commit::staging_directory_path(
                 write.table_path(),
                 write.write_id(),
@@ -2961,7 +2967,11 @@ pub(super) mod tests {
             for (s, stage) in graph.stages().iter().enumerate() {
                 stage.plan.apply(|node| {
                     if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
-                        found.push(JobScheduler::is_persisted_commit_input(&graph, s, write));
+                        found.push(JobScheduler::is_persisted_commit_input(
+                            &graph,
+                            s,
+                            write.input(),
+                        ));
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })?;

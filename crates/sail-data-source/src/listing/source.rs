@@ -177,6 +177,12 @@ pub trait WriteFormat: Debug + Send + Sync + 'static {
     fn writes_table_directory(&self) -> bool {
         false
     }
+
+    /// Effective format write options used to check compatibility against existing
+    /// catalog partition storage descriptors before publishing files.
+    fn catalog_write_options(&self) -> Vec<(String, String)> {
+        vec![]
+    }
 }
 
 #[derive(Debug, Default)]
@@ -543,6 +549,10 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
         let write_format = T::write(ctx, options)?;
+        let mut catalog_commit = catalog_commit;
+        if let Some(commit) = catalog_commit.as_mut() {
+            commit.write_options = write_format.catalog_write_options();
+        }
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(FileWriteNode::new(
                 Arc::new(input),

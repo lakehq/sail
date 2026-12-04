@@ -1748,6 +1748,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     catalog_table: commit.catalog_table,
                     table_url: commit.table_url,
                     write_format: commit.write_format,
+                    write_options: commit
+                        .write_options
+                        .into_iter()
+                        .map(|opt| (opt.key, opt.value))
+                        .collect(),
                     partition_columns: commit.partition_columns,
                     static_partition: commit
                         .static_partition
@@ -1816,6 +1821,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     catalog_table: commit.catalog_table,
                     table_url: commit.table_url,
                     write_format: commit.write_format,
+                    write_options: commit
+                        .write_options
+                        .into_iter()
+                        .map(|opt| (opt.key, opt.value))
+                        .collect(),
                     partition_columns: commit.partition_columns,
                     static_partition: commit
                         .static_partition
@@ -4335,6 +4345,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 catalog_table: c.catalog_table.clone(),
                 table_url: c.table_url.clone(),
                 write_format: c.write_format.clone(),
+                write_options: c
+                    .write_options
+                    .iter()
+                    .map(|(key, value)| r#gen::CatalogWriteOption {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
                 partition_columns: c.partition_columns.clone(),
                 static_partition: c
                     .static_partition
@@ -4390,6 +4408,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 catalog_table: c.catalog_table.clone(),
                 table_url: c.table_url.clone(),
                 write_format: c.write_format.clone(),
+                write_options: c
+                    .write_options
+                    .iter()
+                    .map(|(key, value)| r#gen::CatalogWriteOption {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
                 partition_columns: c.partition_columns.clone(),
                 static_partition: c
                     .static_partition
@@ -10943,6 +10969,7 @@ mod tests {
             catalog_table: vec!["glue".into(), "db".into(), "t".into()],
             table_url: "s3://bucket/warehouse/t/".into(),
             write_format: "parquet".into(),
+            write_options: vec![("delimiter".into(), "|".into())],
             partition_columns: vec!["p1".into(), "p2".into()],
             static_partition: vec![Some("1".into()), None],
             replace_table_json: Some("{\"mode\":\"CreateOrReplace\"}".into()),

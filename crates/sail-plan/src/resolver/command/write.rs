@@ -949,6 +949,7 @@ impl PlanResolver<'_> {
                 catalog_table,
                 table_url,
                 write_format: data_source.name().to_string(),
+                write_options: vec![],
                 partition_columns,
                 static_partition: static_partition_filter,
                 replace_table_json: deferred_replace_table_json,

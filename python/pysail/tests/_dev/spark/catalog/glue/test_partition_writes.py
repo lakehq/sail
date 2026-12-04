@@ -632,3 +632,150 @@ def test_partition_column_name_with_equals_and_case_sensitive_resolution(spark, 
     finally:
         spark.conf.set(cs_key, prev_cs)
         spark.sql("DROP TABLE IF EXISTS test_db.case_sens_tbl")
+
+
+@pytest.mark.parametrize("file_format", ["parquet", "json"])
+def test_reject_destination_owned_by_another_partition(spark, moto_endpoint, tmp_path, file_format):
+    glue = _glue_client(moto_endpoint)
+    name = f"dest_owner_guard_{file_format}"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+    dir_pb = root / "p=b"
+    dir_pb.mkdir(parents=True)
+    if file_format == "parquet":
+        pq.write_table(pa.table({"id": pa.array([1], type=pa.int32())}), dir_pb / "a.parquet")
+    else:
+        (dir_pb / "a.json").write_text('{"id":1}\n')
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, p STRING) USING {file_format} PARTITIONED BY (p) LOCATION '{root.as_uri()}'"
+    )
+    conf_key = "spark.sql.sources.partitionOverwriteMode"
+    previous = spark.conf.get(conf_key)
+    try:
+        # Partition 'a' owns the default path for unregistered partition 'b'.
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["a"], "StorageDescriptor": {"Location": f"file://{dir_pb}"}},
+        )
+        spark.conf.set(conf_key, "dynamic")
+        with pytest.raises(Exception, match="already owned by partition"):
+            spark.sql(f"INSERT OVERWRITE {table} VALUES (20, 'b')")
+        with pytest.raises(Exception, match="already owned by partition"):
+            spark.sql(f"INSERT INTO {table} VALUES (20, 'b')")
+        assert spark.table(table).collect() == [(1, "a")]
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("a",)}
+    finally:
+        spark.conf.set(conf_key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_multi_partition_json_append_with_unavailable_store_rolls_back(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "unavailable_store_json"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+    dir_a = root / "p=a"
+    dir_a.mkdir(parents=True)
+    (dir_a / "initial.json").write_text('{"id":1}\n')
+
+    spark.sql(f"CREATE TABLE {table} (id INT, p STRING) USING json PARTITIONED BY (p) LOCATION '{root.as_uri()}'")
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["a"], "StorageDescriptor": {"Location": f"file://{dir_a}"}},
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["b"],
+                "StorageDescriptor": {"Location": "unavailable://missing-bucket/p=b"},
+            },
+        )
+        with pytest.raises(Exception, match="unavailable"):
+            spark.sql(f"INSERT INTO {table} VALUES (2, 'a'), (3, 'b')")
+        # Partition 'a' must remain untouched because all destination stores are resolved up front.
+        assert spark.table(table).where("p = 'a'").collect() == [(1, "a")]
+        assert [p.name for p in dir_a.glob("*.json")] == ["initial.json"]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_reject_incompatible_csv_partition_options(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "csv_partition_opt_guard"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+    part_dir = root / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text("1|old\n")
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, label STRING, p INT) USING csv PARTITIONED BY (p) LOCATION '{root.as_uri()}'"
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Location": f"file://{part_dir}",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": "|"},
+                    },
+                },
+            },
+        )
+        assert spark.table(table).collect() == [(1, "old", 1)]
+        with pytest.raises(Exception, match="incompatible option 'delimiter'"):
+            spark.sql(f"INSERT INTO {table} VALUES (2, 'new', 1)")
+        assert spark.table(table).collect() == [(1, "old", 1)]
+        assert [p.name for p in part_dir.glob("*.csv")] == ["data.csv"]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_reject_existing_partition_with_missing_location(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "missing_part_loc"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING parquet PARTITIONED BY (p) LOCATION '{root.as_uri()}'")
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["1"], "StorageDescriptor": {}},
+        )
+        with pytest.raises(Exception, match="storage location is missing"):
+            spark.sql(f"INSERT INTO {table} VALUES (10, 1)")
+        assert not (root / "p=1").exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_replace_table_changes_partition_arity_in_place(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "replace_arity"
+    table = f"test_db.{name}"
+    loc = tmp_path / name
+
+    df1 = spark.createDataFrame([(1, "x"), (2, "y")], "id INT, p STRING")
+    try:
+        df1.write.format("parquet").mode("overwrite").partitionBy("p").option("path", loc.as_uri()).saveAsTable(table)
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("x",), ("y",)}
+
+        df2 = spark.createDataFrame([(10, 2025, 1), (20, 2025, 2)], "k INT, yr INT, mo INT")
+        df2.write.format("parquet").mode("overwrite").partitionBy("yr", "mo").option("path", loc.as_uri()).saveAsTable(
+            table
+        )
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("2025", "1"), ("2025", "2")}
+        assert sorted(spark.table(table).collect()) == [(10, 2025, 1), (20, 2025, 2)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

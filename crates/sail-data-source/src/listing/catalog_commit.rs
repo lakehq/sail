@@ -6,29 +6,50 @@ use std::sync::Arc;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::TaskContext;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion_common::{Result, exec_datafusion_err, exec_err, internal_err};
-use futures::{TryStreamExt, stream};
+use datafusion_common::{DataFusionError, Result, exec_datafusion_err, exec_err, internal_err};
+use futures::{StreamExt, TryStreamExt, stream};
+use object_store::buffered::BufWriter;
 use object_store::path::{Path, PathPart};
 use object_store::{ObjectStore, ObjectStoreExt};
 use percent_encoding::percent_decode_str;
+use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     CatalogFilePartition, CreateFilePartitionOptions, CreateTableOptions,
 };
 use sail_common_datafusion::datasource::CatalogFileCommit;
+use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use tokio::io::AsyncWriteExt;
 use url::{Position, Url};
 
 use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::staging::is_staged_name;
 
-/// The resolved file destinations, cleanup targets, and catalog metadata mutations
-/// computed before a listing file write publishes or deletes any objects.
+/// Chunk size used when streaming an object between two different object stores.
+const CROSS_STORE_COPY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum concurrent multipart uploads for a single cross-store object transfer.
+const CROSS_STORE_COPY_CONCURRENCY: usize = 2;
+
+/// Outcome of publishing a staged object to its destination location.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PublishMoveOutcome {
+    /// The object was atomically renamed on the same store (source no longer exists).
+    Renamed,
+    /// The object was copied or streamed to the destination (source still exists).
+    Copied,
+}
+
+/// The resolved file destinations, pre-resolved object stores, cleanup targets,
+/// and catalog metadata mutations computed before publishing or deleting any objects.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedCatalogCommit {
     /// Final `(store_url, object_path)` for each staged file, aligned 1-to-1 with input `rel_files`.
     pub destinations: Vec<(ObjectStoreUrl, Path)>,
-    /// Existing objects to delete after all new files are published, grouped by store URL.
+    /// Pre-resolved object stores for every destination and cleanup target.
+    pub stores: BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    /// Existing objects to delete after all new files are published and catalog updates succeed.
     pub old_files: BTreeMap<ObjectStoreUrl, Vec<Path>>,
     /// Whether `table_path/_SUCCESS` existed prior to a full overwrite.
     pub has_success_file: bool,
@@ -48,8 +69,26 @@ pub(crate) fn is_staged_object(location: &Path) -> bool {
             .any(|part| part.as_ref().starts_with("._sail_staging_"))
 }
 
+pub(crate) fn is_commit_state_unknown(error: &DataFusionError) -> bool {
+    matches!(error, DataFusionError::External(e) if e.is::<CommitStateUnknownError>())
+}
+
+fn ensure_store(
+    context: &TaskContext,
+    stores: &mut BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    store_url: &ObjectStoreUrl,
+) -> Result<Arc<dyn ObjectStore>> {
+    if let Some(store) = stores.get(store_url) {
+        return Ok(Arc::clone(store));
+    }
+    let store = context.runtime_env().object_store(store_url)?;
+    stores.insert(store_url.clone(), Arc::clone(&store));
+    Ok(store)
+}
+
 /// Resolves registered partition destinations, validates existing partition formats,
-/// and computes overwrite cleanup targets before any files are published or deleted.
+/// options, locations, and ownership, resolves all target object stores, and computes
+/// overwrite cleanup targets before any files are published or deleted.
 pub(crate) async fn prepare_catalog_commit(
     context: &TaskContext,
     config: &CatalogFileCommit,
@@ -63,6 +102,8 @@ pub(crate) async fn prepare_catalog_commit(
         .map_err(|e| exec_datafusion_err!("invalid table URL {}: {e}", config.table_url))?;
     let table_origin = &parsed_table_url[..Position::BeforePath];
     let success_file = success_file_name.map(|name| table_path.clone().join(name));
+    let mut stores: BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>> = BTreeMap::new();
+    let table_store = ensure_store(context, &mut stores, table_store_url)?;
 
     if let Some(replace_json) = &config.replace_table_json {
         let create_options: CreateTableOptions = serde_json::from_str(replace_json)
@@ -88,7 +129,6 @@ pub(crate) async fn prepare_catalog_commit(
         let mut old_files = BTreeMap::new();
         let mut has_success_file = false;
         if overwrite.is_overwrite() {
-            let table_store = context.runtime_env().object_store(table_store_url)?;
             let mut objects = table_store.list(Some(table_path));
             let mut table_old = Vec::new();
             while let Some(object) = objects.try_next().await? {
@@ -113,6 +153,7 @@ pub(crate) async fn prepare_catalog_commit(
             .collect();
         return Ok(PreparedCatalogCommit {
             destinations,
+            stores,
             old_files,
             has_success_file,
             replace_table: Some((config.catalog_table.clone(), create_options)),
@@ -129,6 +170,7 @@ pub(crate) async fn prepare_catalog_commit(
             .collect::<Result<Vec<_>>>()?;
         return Ok(PreparedCatalogCommit {
             destinations,
+            stores,
             old_files: BTreeMap::new(),
             has_success_file: false,
             replace_table: None,
@@ -188,6 +230,7 @@ pub(crate) async fn prepare_catalog_commit(
     {
         return Ok(PreparedCatalogCommit {
             destinations: vec![],
+            stores,
             old_files: BTreeMap::new(),
             has_success_file: false,
             replace_table: None,
@@ -209,9 +252,8 @@ pub(crate) async fn prepare_catalog_commit(
         .map(|partition| (partition.values.clone(), partition))
         .collect();
 
-    // Validate format compatibility and resolve target directories before any mutation.
-    let mut resolved_written_dirs: HashMap<Vec<String>, (ObjectStoreUrl, Path)> =
-        HashMap::with_capacity(written_partitions.len());
+    // Validate format, CSV options, and locations before resolving stores or mutating storage.
+    let mut resolved_written_dirs: BTreeMap<Vec<String>, (ObjectStoreUrl, Path)> = BTreeMap::new();
     let mut to_create = Vec::new();
     for (values, (default_dir, default_hadoop_location)) in &written_partitions {
         match existing_by_values.get(values) {
@@ -235,27 +277,24 @@ pub(crate) async fn prepare_catalog_commit(
                         existing_format
                     );
                 }
-                let resolved_dir = match &existing_partition.location {
-                    Some(location) => parse_store_and_path(location)?,
-                    None => (table_store_url.clone(), default_dir.clone()),
+                if existing_format.eq_ignore_ascii_case("csv") {
+                    validate_csv_partition_options(
+                        values,
+                        &existing_partition.read_options,
+                        &config.write_options,
+                    )?;
+                }
+                let Some(location) = &existing_partition.location else {
+                    return exec_err!(
+                        "cannot write into existing partition {:?} because its catalog storage location is missing",
+                        values
+                    );
                 };
+                let resolved_dir = parse_store_and_path(location)?;
+                ensure_store(context, &mut stores, &resolved_dir.0)?;
                 resolved_written_dirs.insert(values.clone(), resolved_dir);
             }
         }
-    }
-
-    let mut destinations = Vec::with_capacity(file_partition_values.len());
-    let mut own_by_store: HashMap<ObjectStoreUrl, HashSet<Path>> = HashMap::new();
-    for (values, filename) in file_partition_values {
-        let Some((dest_store_url, dest_dir)) = resolved_written_dirs.get(&values) else {
-            return internal_err!("missing resolved destination for partition {:?}", values);
-        };
-        let dest_path = join_raw_path(dest_dir, filename)?;
-        own_by_store
-            .entry(dest_store_url.clone())
-            .or_default()
-            .insert(dest_path.clone());
-        destinations.push((dest_store_url.clone(), dest_path));
     }
 
     let mut to_drop = Vec::new();
@@ -275,29 +314,60 @@ pub(crate) async fn prepare_catalog_commit(
         }
     }
 
-    // Locations of existing partitions untouched by this write must not be deleted.
+    // Locations of existing partitions untouched by this write must not be overwritten or shared.
     let mut protected_dirs: HashMap<ObjectStoreUrl, Vec<Path>> = HashMap::new();
+    let mut active_owners: HashMap<(ObjectStoreUrl, Path), Vec<String>> = HashMap::new();
     for (values, existing_partition) in &existing_by_values {
         if written_partitions.contains_key(values) || to_drop_set.contains(values) {
             continue;
         }
-        let location = match &existing_partition.location {
-            Some(location) => parse_store_and_path(location)?,
-            None => {
-                let default_dir = config
-                    .partition_columns
-                    .iter()
-                    .zip(values)
-                    .fold(table_path.clone(), |acc, (col, val)| {
-                        acc.join(format!("{col}={val}"))
-                    });
-                (table_store_url.clone(), default_dir)
-            }
+        let Some(location) = &existing_partition.location else {
+            continue;
         };
-        protected_dirs
-            .entry(location.0)
+        let (store_url, dir_path) = parse_store_and_path(location)?;
+        active_owners
+            .entry((store_url.clone(), dir_path.clone()))
+            .or_insert_with(|| values.clone());
+        protected_dirs.entry(store_url).or_default().push(dir_path);
+    }
+
+    // Reject writes whose resolved destination directory is already owned by another partition.
+    let mut claimed_destinations: HashMap<(ObjectStoreUrl, Path), Vec<String>> =
+        HashMap::with_capacity(resolved_written_dirs.len());
+    for (values, (dest_store_url, dest_dir)) in &resolved_written_dirs {
+        let key = (dest_store_url.clone(), dest_dir.clone());
+        if let Some(owner) = active_owners.get(&key) {
+            return exec_err!(
+                "cannot write partition {:?} to location '{}/{}' because it is already owned by partition {:?}",
+                values,
+                dest_store_url.as_str().trim_end_matches('/'),
+                dest_dir,
+                owner
+            );
+        }
+        if let Some(other) = claimed_destinations.insert(key, values.clone()) {
+            return exec_err!(
+                "cannot write partitions {:?} and {:?} to the same location '{}/{}'",
+                other,
+                values,
+                dest_store_url.as_str().trim_end_matches('/'),
+                dest_dir
+            );
+        }
+    }
+
+    let mut destinations = Vec::with_capacity(file_partition_values.len());
+    let mut own_by_store: HashMap<ObjectStoreUrl, HashSet<Path>> = HashMap::new();
+    for (values, filename) in file_partition_values {
+        let Some((dest_store_url, dest_dir)) = resolved_written_dirs.get(&values) else {
+            return internal_err!("missing resolved destination for partition {:?}", values);
+        };
+        let dest_path = join_raw_path(dest_dir, filename)?;
+        own_by_store
+            .entry(dest_store_url.clone())
             .or_default()
-            .push(location.1);
+            .insert(dest_path.clone());
+        destinations.push((dest_store_url.clone(), dest_path));
     }
 
     let mut old_files: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
@@ -357,7 +427,7 @@ pub(crate) async fn prepare_catalog_commit(
 
         let mut seen_old: HashMap<ObjectStoreUrl, HashSet<Path>> = HashMap::new();
         for ((store_url, dir), is_static_prefix_dir) in dirs_to_clear {
-            let store = context.runtime_env().object_store(&store_url)?;
+            let store = ensure_store(context, &mut stores, &store_url)?;
             let own = own_by_store.get(&store_url);
             let protected = protected_dirs.get(&store_url);
             let seen = seen_old.entry(store_url.clone()).or_default();
@@ -401,6 +471,7 @@ pub(crate) async fn prepare_catalog_commit(
 
     Ok(PreparedCatalogCommit {
         destinations,
+        stores,
         old_files,
         has_success_file,
         replace_table: None,
@@ -419,7 +490,10 @@ pub(crate) async fn execute_catalog_table_replace(
         manager
             .create_table(table, options.clone())
             .await
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
+            .map_err(|e| match e {
+                CatalogError::CommitStateUnknown(err) => DataFusionError::External(Box::new(err)),
+                other => exec_datafusion_err!("{other}"),
+            })?;
     }
     Ok(())
 }
@@ -448,6 +522,7 @@ pub(crate) async fn finalize_catalog_partitions(
 }
 
 pub(crate) async fn delete_objects_by_store(
+    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
     context: &TaskContext,
     objects: &BTreeMap<ObjectStoreUrl, Vec<Path>>,
 ) -> Result<()> {
@@ -455,7 +530,10 @@ pub(crate) async fn delete_objects_by_store(
         if paths.is_empty() {
             continue;
         }
-        let store = context.runtime_env().object_store(store_url)?;
+        let store = match stores.get(store_url) {
+            Some(store) => Arc::clone(store),
+            None => context.runtime_env().object_store(store_url)?,
+        };
         delete_store_paths(&store, paths.clone()).await?;
     }
     Ok(())
@@ -476,30 +554,95 @@ pub(crate) async fn delete_store_paths(
     Ok(())
 }
 
-pub(crate) async fn move_object_across_stores(
+/// Publishes `src` to `dst` without deleting `src` on copy/stream paths so callers
+/// can record `dst` in their rollback set before removing `src`.
+pub(crate) async fn publish_object_to_store(
     source_store: &Arc<dyn ObjectStore>,
     source_store_url: &ObjectStoreUrl,
     src: &Path,
     dest_store: &Arc<dyn ObjectStore>,
     dest_store_url: &ObjectStoreUrl,
     dst: &Path,
-) -> Result<()> {
+) -> Result<PublishMoveOutcome> {
     if source_store_url == dest_store_url {
         match source_store.rename(src, dst).await {
-            Ok(()) => {}
+            Ok(()) => Ok(PublishMoveOutcome::Renamed),
             Err(
                 object_store::Error::NotSupported { .. }
                 | object_store::Error::NotImplemented { .. },
             ) => {
                 source_store.copy(src, dst).await?;
-                source_store.delete(src).await?;
+                Ok(PublishMoveOutcome::Copied)
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => Err(e.into()),
         }
     } else {
-        let bytes = source_store.get(src).await?.bytes().await?;
-        dest_store.put(dst, bytes.into()).await?;
-        source_store.delete(src).await?;
+        stream_copy_across_stores(source_store, src, dest_store, dst).await?;
+        Ok(PublishMoveOutcome::Copied)
+    }
+}
+
+async fn stream_copy_across_stores(
+    source_store: &Arc<dyn ObjectStore>,
+    src: &Path,
+    dest_store: &Arc<dyn ObjectStore>,
+    dst: &Path,
+) -> Result<()> {
+    let mut input = source_store.get(src).await?.into_stream();
+    let mut writer = BufWriter::with_capacity(
+        Arc::clone(dest_store),
+        dst.clone(),
+        CROSS_STORE_COPY_CHUNK_BYTES,
+    )
+    .with_max_concurrency(CROSS_STORE_COPY_CONCURRENCY);
+    while let Some(chunk) = input.next().await {
+        let bytes = match chunk {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = writer.abort().await;
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = writer.put(bytes).await {
+            let _ = writer.abort().await;
+            return Err(err.into());
+        }
+    }
+    if let Err(err) = writer.shutdown().await {
+        let _ = writer.abort().await;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn validate_csv_partition_options(
+    values: &[String],
+    partition_options: &[(String, String)],
+    write_options: &[(String, String)],
+) -> Result<()> {
+    if partition_options.is_empty() {
+        return Ok(());
+    }
+    for (key, expected) in partition_options {
+        let actual = write_options
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str());
+        let matches = if key.eq_ignore_ascii_case("header") {
+            actual.is_some_and(|v| v.trim().eq_ignore_ascii_case(expected.trim()))
+        } else {
+            actual == Some(expected.as_str())
+        };
+        if !matches {
+            return exec_err!(
+                "cannot write csv data into existing partition {:?} with incompatible option '{}' \
+                (partition expects '{}', writer uses '{}')",
+                values,
+                key,
+                expected,
+                actual.unwrap_or("<unset>")
+            );
+        }
     }
     Ok(())
 }
@@ -563,20 +706,18 @@ fn format_hadoop_location(origin: &str, dir_path: &Path) -> String {
 }
 
 pub(crate) fn parse_store_and_path(location: &str) -> Result<(ObjectStoreUrl, Path)> {
-    let url = Url::parse(location)
-        .ok()
-        .filter(|url| url.scheme().len() > 1)
-        .or_else(|| Url::from_file_path(location).ok())
+    let url = crate::parse_absolute_directory_url(location)
         .ok_or_else(|| exec_datafusion_err!("invalid partition location: {location}"))?;
     let listing_url = ListingTableUrl::try_new(url, None)?;
     Ok((listing_url.object_store(), listing_url.prefix().clone()))
 }
 
 fn matches_static_filter(values: &[String], filter: &[Option<String>]) -> bool {
-    filter
-        .iter()
-        .zip(values)
-        .all(|(expected, actual)| expected.as_ref().is_none_or(|v| v == actual))
+    values.len() == filter.len()
+        && filter
+            .iter()
+            .zip(values)
+            .all(|(expected, actual)| expected.as_ref().is_none_or(|v| v == actual))
 }
 
 fn is_under_prefix(path: &Path, prefix: &Path) -> bool {
@@ -587,12 +728,98 @@ fn is_under_prefix(path: &Path, prefix: &Path) -> bool {
 mod tests {
     #![expect(clippy::unwrap_used)]
 
-    use super::parse_partition_values;
+    use std::sync::Arc;
+
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    use super::{
+        PublishMoveOutcome, matches_static_filter, parse_partition_values, publish_object_to_store,
+        validate_csv_partition_options,
+    };
 
     #[test]
     fn parse_partition_values_preserves_equals_and_special_chars_in_column_name() {
         let cols = vec!["a=b".to_string(), "x/y=z".to_string()];
         let parsed = parse_partition_values("a=b=west/x%2Fy=z=1%2F2=3", &cols).unwrap();
         assert_eq!(parsed, vec!["west".to_string(), "1/2=3".to_string()]);
+    }
+
+    #[test]
+    fn validate_csv_partition_options_detects_mismatches() {
+        let write_opts = vec![
+            ("delimiter".into(), ",".into()),
+            ("quote".into(), "\"".into()),
+            ("header".into(), "false".into()),
+            ("nullValue".into(), "".into()),
+        ];
+        assert!(
+            validate_csv_partition_options(
+                &["1".into()],
+                &[("delimiter".into(), ",".into())],
+                &write_opts,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_csv_partition_options(
+                &["1".into()],
+                &[("delimiter".into(), "|".into())],
+                &write_opts,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_csv_partition_options(
+                &["1".into()],
+                &[("escape".into(), "\\".into())],
+                &write_opts,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn matches_static_filter_requires_equal_length() {
+        assert!(matches_static_filter(
+            &["1".into(), "a".into()],
+            &[Some("1".into()), None]
+        ));
+        assert!(!matches_static_filter(
+            &["1".into()],
+            &[Some("1".into()), None]
+        ));
+    }
+
+    #[tokio::test]
+    async fn publish_object_to_store_streams_across_different_stores() {
+        let src_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dst_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let src_url = ObjectStoreUrl::parse("memory://src").unwrap();
+        let dst_url = ObjectStoreUrl::parse("memory://dst").unwrap();
+        let src_path = Path::from("staged/file.bin");
+        let dst_path = Path::from("custom/file.bin");
+        let payload = vec![b'x'; 128 * 1024];
+        src_store
+            .put(&src_path, payload.clone().into())
+            .await
+            .unwrap();
+
+        let outcome = publish_object_to_store(
+            &src_store, &src_url, &src_path, &dst_store, &dst_url, &dst_path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, PublishMoveOutcome::Copied);
+        let copied = dst_store
+            .get(&dst_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(copied.as_ref(), payload.as_slice());
     }
 }

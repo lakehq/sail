@@ -36,8 +36,9 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::listing::catalog_commit::{
-    PreparedCatalogCommit, delete_objects_by_store, execute_catalog_table_replace,
-    finalize_catalog_partitions, move_object_across_stores, prepare_catalog_commit,
+    PreparedCatalogCommit, PublishMoveOutcome, delete_objects_by_store,
+    execute_catalog_table_replace, finalize_catalog_partitions, is_commit_state_unknown,
+    prepare_catalog_commit, publish_object_to_store,
 };
 use crate::listing::staged_commit::{AbortedStagedWriteCleanup, StagedFileWriteCommitExec};
 use crate::listing::staging::{
@@ -447,7 +448,9 @@ async fn delete_files(store: &Arc<dyn ObjectStore>, files: Vec<Path>) -> Result<
 /// Runs the work that makes a write visible in a task of its own, which is
 /// not canceled when the caller is. The state of the write is unknown if
 /// the task does not end.
-async fn run_to_end(work: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
+pub(crate) async fn run_to_end(
+    work: impl Future<Output = Result<()>> + Send + 'static,
+) -> Result<()> {
     match tokio::spawn(work).await {
         Ok(result) => result,
         Err(e) => Err(commit_state_unknown(
@@ -1012,35 +1015,62 @@ impl WriteCommit {
                 remaining.push(file.clone());
                 continue;
             }
-            let step_result = if dest_store_url == &table_store_url && dest_path == &file.location {
-                self.publisher
+            if dest_store_url == &table_store_url && dest_path == &file.location {
+                match self
+                    .publisher
                     .publish(&self.table_path, &self.write_id, file)
                     .await
+                {
+                    Ok(()) => {
+                        published
+                            .entry(dest_store_url.clone())
+                            .or_default()
+                            .push(dest_path.clone());
+                    }
+                    Err(e) => {
+                        remaining.push(file.clone());
+                        publish_error = Some(e);
+                    }
+                }
             } else if dest_store_url == &table_store_url
                 && matches!(file.publish, Publish::Rename(_))
             {
                 let mut relocated = file.clone();
                 relocated.location = dest_path.clone();
-                self.publisher
+                match self
+                    .publisher
                     .publish(&self.table_path, &self.write_id, &relocated)
                     .await
+                {
+                    Ok(()) => {
+                        published
+                            .entry(dest_store_url.clone())
+                            .or_default()
+                            .push(dest_path.clone());
+                    }
+                    Err(e) => {
+                        // Record the relocated destination so `abort_unpublished` probes
+                        // the actual target path if the rename succeeded before failing.
+                        remaining.push(relocated);
+                        publish_error = Some(e);
+                    }
+                }
             } else {
-                let dest_store = if dest_store_url == &table_store_url {
-                    Arc::clone(&table_store)
-                } else {
-                    match context.runtime_env().object_store(dest_store_url) {
+                let dest_store = match prepared.stores.get(dest_store_url) {
+                    Some(store) => Arc::clone(store),
+                    None => match context.runtime_env().object_store(dest_store_url) {
                         Ok(store) => store,
                         Err(e) => {
                             remaining.extend(files[idx..].iter().cloned());
                             publish_error = Some(e);
                             break;
                         }
-                    }
+                    },
                 };
                 match &file.publish {
                     Publish::Rename(id) => {
                         let staged_src = staged_file_path(&self.table_path, &self.write_id, id);
-                        move_object_across_stores(
+                        match publish_object_to_store(
                             &table_store,
                             &table_store_url,
                             &staged_src,
@@ -1049,6 +1079,27 @@ impl WriteCommit {
                             dest_path,
                         )
                         .await
+                        {
+                            Ok(outcome) => {
+                                published
+                                    .entry(dest_store_url.clone())
+                                    .or_default()
+                                    .push(dest_path.clone());
+                                if outcome == PublishMoveOutcome::Copied
+                                    && let Err(e) = table_store.delete(&staged_src).await
+                                {
+                                    log::warn!(
+                                        "failed to remove staged file {} after copy to {}: {e}",
+                                        staged_src,
+                                        dest_path
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                remaining.push(file.clone());
+                                publish_error = Some(e);
+                            }
+                        }
                     }
                     Publish::Multipart { .. } => {
                         match self
@@ -1057,7 +1108,7 @@ impl WriteCommit {
                             .await
                         {
                             Ok(()) => {
-                                let moved = move_object_across_stores(
+                                match publish_object_to_store(
                                     &table_store,
                                     &table_store_url,
                                     &file.location,
@@ -1065,28 +1116,42 @@ impl WriteCommit {
                                     dest_store_url,
                                     dest_path,
                                 )
-                                .await;
-                                if moved.is_err() {
-                                    let _ = table_store.delete(&file.location).await;
+                                .await
+                                {
+                                    Ok(PublishMoveOutcome::Renamed) => {
+                                        published
+                                            .entry(dest_store_url.clone())
+                                            .or_default()
+                                            .push(dest_path.clone());
+                                    }
+                                    Ok(PublishMoveOutcome::Copied) => {
+                                        published
+                                            .entry(dest_store_url.clone())
+                                            .or_default()
+                                            .push(dest_path.clone());
+                                        if let Err(e) = table_store.delete(&file.location).await {
+                                            published
+                                                .entry(table_store_url.clone())
+                                                .or_default()
+                                                .push(file.location.clone());
+                                            publish_error = Some(e.into());
+                                        }
+                                    }
+                                    Err(e) => {
+                                        published
+                                            .entry(table_store_url.clone())
+                                            .or_default()
+                                            .push(file.location.clone());
+                                        publish_error = Some(e);
+                                    }
                                 }
-                                moved
                             }
-                            Err(e) => Err(e),
+                            Err(e) => {
+                                remaining.push(file.clone());
+                                publish_error = Some(e);
+                            }
                         }
                     }
-                }
-            };
-
-            match step_result {
-                Ok(()) => {
-                    published
-                        .entry(dest_store_url.clone())
-                        .or_default()
-                        .push(dest_path.clone());
-                }
-                Err(e) => {
-                    remaining.push(file.clone());
-                    publish_error = Some(e);
                 }
             }
         }
@@ -1102,7 +1167,7 @@ impl WriteCommit {
                     .or_default()
                     .extend(extra_published);
             }
-            let deleted = delete_objects_by_store(&context, &published).await;
+            let deleted = delete_objects_by_store(&prepared.stores, &context, &published).await;
             let restored = match (deleted, prepared.has_success_file) {
                 (Ok(()), true) => table_store
                     .put(&success_file, PutPayload::default())
@@ -1127,7 +1192,10 @@ impl WriteCommit {
         }
 
         if let Err(error) = execute_catalog_table_replace(&context, &prepared).await {
-            let deleted = delete_objects_by_store(&context, &published).await;
+            if is_commit_state_unknown(&error) {
+                return Err(error);
+            }
+            let deleted = delete_objects_by_store(&prepared.stores, &context, &published).await;
             let restored = match (deleted, prepared.has_success_file) {
                 (Ok(()), true) => table_store
                     .put(&success_file, PutPayload::default())
@@ -1148,7 +1216,19 @@ impl WriteCommit {
             });
         }
 
-        delete_objects_by_store(&context, &prepared.old_files)
+        // Synchronize catalog partitions before deleting old files or writing `_SUCCESS`
+        // so readers never lose access to old partitions if catalog registration fails.
+        finalize_catalog_partitions(&context, &prepared)
+            .await
+            .map_err(|e| {
+                commit_state_unknown(
+                    "the files of the write are published, but catalog partition metadata \
+                    could not be synchronized",
+                    e,
+                )
+            })?;
+
+        delete_objects_by_store(&prepared.stores, &context, &prepared.old_files)
             .await
             .map_err(|e| {
                 commit_state_unknown(
@@ -1170,16 +1250,6 @@ impl WriteCommit {
                     )
                 })?;
         }
-
-        finalize_catalog_partitions(&context, &prepared)
-            .await
-            .map_err(|e| {
-                commit_state_unknown(
-                    "the files of the write are published, but catalog partition metadata \
-                    could not be synchronized",
-                    e,
-                )
-            })?;
         Ok(())
     }
 
@@ -1210,7 +1280,10 @@ impl WriteCommit {
 /// Returns the error of a commit that has changed the table directory and
 /// that has not completed. The client of the write receives the error, and nothing
 /// attempts the write again.
-fn commit_state_unknown(message: impl Into<String>, source: DataFusionError) -> DataFusionError {
+pub(crate) fn commit_state_unknown(
+    message: impl Into<String>,
+    source: DataFusionError,
+) -> DataFusionError {
     DataFusionError::External(Box::new(CommitStateUnknownError::with_source(
         message.into(),
         source,
@@ -1273,6 +1346,10 @@ impl WriteCommitGate {
 
     fn state(&self) -> std::sync::MutexGuard<'_, WriteCommitGateState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn persisted_input(&self) -> bool {
+        self.persisted_input
     }
 
     pub(crate) fn begin_publish(&self) -> Result<()> {
@@ -1507,7 +1584,7 @@ impl AbortedWriteCleanup {
     /// Parquet [`FileWriteCommitExec`] and staged [`StagedFileWriteCommitExec`] commits.
     pub fn from_writes_and_staged<'a>(
         writes: impl IntoIterator<Item = (&'a FileWriteCommitExec, bool)>,
-        staged_writes: impl IntoIterator<Item = &'a StagedFileWriteCommitExec>,
+        staged_writes: impl IntoIterator<Item = (&'a StagedFileWriteCommitExec, bool)>,
         context: &Arc<TaskContext>,
     ) -> Result<(Arc<TaskContext>, Vec<Self>)> {
         let mut cleanups = Vec::new();
@@ -1526,13 +1603,13 @@ impl AbortedWriteCleanup {
                 staged: None,
             });
         }
-        for write in staged_writes {
+        for (write, persisted_input) in staged_writes {
             let publisher = Publisher::try_new(context, write.object_store_url())?;
             let staged_cleanup = AbortedStagedWriteCleanup::from_exec(write, context)?;
             let write_id = *write.write_id();
             let gate = gates
                 .entry(write_id)
-                .or_insert_with(|| Arc::new(WriteCommitGate::new(write_id, false)))
+                .or_insert_with(|| Arc::new(WriteCommitGate::new(write_id, persisted_input)))
                 .clone();
             cleanups.push(Self {
                 publisher,
@@ -2076,24 +2153,18 @@ impl ExecutionPlan for FileWriteCommitExec {
                 }
             }
             drop(input);
-            let (count, any_retried) = match read_error.map_or_else(
-                || {
-                    outputs.finish().and_then(|res| match &gate {
-                        Some(gate) => gate.begin_publish().map(|()| res),
-                        None => Ok(res),
-                    })
-                },
-                Err,
-            ) {
+            let (count, any_retried) = match read_error.map_or_else(|| outputs.finish(), Err) {
                 Ok(res) => res,
                 Err(e) => {
                     commit.remove(guard.take_abandoned()).await;
                     return Err(e);
                 }
             };
-            let files = guard.disarm();
-            if let Some(config) = catalog_commit {
-                let rel_files = match files
+            // Prepare catalog commit while `guard` is still armed and before entering the
+            // publish gate so cancellation or transient errors preserve retry and cleanup safety.
+            let prepared = if let Some(config) = catalog_commit {
+                let rel_files = match guard
+                    .files
                     .iter()
                     .map(|file| {
                         relative_location(&commit.table_path, &file.location).map(str::to_string)
@@ -2102,11 +2173,11 @@ impl ExecutionPlan for FileWriteCommitExec {
                 {
                     Ok(rel_files) => rel_files,
                     Err(e) => {
-                        commit.remove(files).await;
+                        commit.remove(guard.take_abandoned()).await;
                         return Err(e);
                     }
                 };
-                let prepared = match prepare_catalog_commit(
+                match prepare_catalog_commit(
                     &context,
                     &config,
                     &table_store_url,
@@ -2117,12 +2188,23 @@ impl ExecutionPlan for FileWriteCommitExec {
                 )
                 .await
                 {
-                    Ok(prepared) => prepared,
+                    Ok(prepared) => Some(prepared),
                     Err(e) => {
-                        commit.remove(files).await;
+                        commit.remove(guard.take_abandoned()).await;
                         return Err(e);
                     }
-                };
+                }
+            } else {
+                None
+            };
+            if let Some(gate) = &gate
+                && let Err(e) = gate.begin_publish()
+            {
+                commit.remove(guard.take_abandoned()).await;
+                return Err(e);
+            }
+            let files = guard.disarm();
+            if let Some(prepared) = prepared {
                 commit
                     .commit_files_with_catalog(
                         context,

@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::datasource::file_format::csv::CsvFormat;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion_common::config::CsvOptions;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_datasource::file_format::FileFormat;
 
@@ -38,5 +39,22 @@ impl WriteFormat for CsvWriteFormat {
         format
             .create_writer_physical_plan(input.input, ctx, input.sink, input.sort_order)
             .await
+    }
+
+    fn catalog_write_options(&self) -> Vec<(String, String)> {
+        let quote = self
+            .options
+            .quote
+            .unwrap_or(CsvOptions::default().quote as char);
+        let mut options = vec![
+            ("delimiter".to_string(), self.options.delimiter.to_string()),
+            ("quote".to_string(), quote.to_string()),
+            ("header".to_string(), self.options.header.to_string()),
+            ("nullValue".to_string(), self.options.null_value.clone()),
+        ];
+        if let Some(escape) = self.options.escape {
+            options.push(("escape".to_string(), escape.to_string()));
+        }
+        options
     }
 }

@@ -318,6 +318,8 @@ pub struct CatalogFileCommit {
     pub table_url: String,
     /// Canonical data source format being written (e.g., `"parquet"`, `"csv"`, `"json"`, `"text"`).
     pub write_format: String,
+    /// Effective format write options used to validate compatibility with existing partition SerDes.
+    pub write_options: Vec<(String, String)>,
     /// Partition column names in table partition key order.
     pub partition_columns: Vec<String>,
     /// Static partition values in table partition key order (`None` for dynamic columns).

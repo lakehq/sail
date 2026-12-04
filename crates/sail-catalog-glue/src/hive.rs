@@ -78,7 +78,8 @@ pub(crate) async fn create_hive_table(
             .await;
         match existing {
             Ok(output) => {
-                if let Some(existing_table) = output.table()
+                let existing_table = output.table();
+                if let Some(existing_table) = existing_table
                     && existing_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
                 {
                     return Err(CatalogError::AlreadyExists(
@@ -86,19 +87,70 @@ pub(crate) async fn create_hive_table(
                         table.to_string(),
                     ));
                 }
-                client
-                    .delete_table()
+                let mut old_partition_values = Vec::new();
+                let mut next_token: Option<String> = None;
+                loop {
+                    let partitions_output = client
+                        .get_partitions()
+                        .set_catalog_id(provider.catalog_id())
+                        .database_name(&database_name)
+                        .table_name(table)
+                        .set_next_token(next_token)
+                        .send()
+                        .await
+                        .map_err(|sdk_err| {
+                            CatalogError::External(format!(
+                                "Failed to list existing Glue partitions during replace: {}",
+                                sdk_err.into_service_error()
+                            ))
+                        })?;
+                    for partition in partitions_output.partitions() {
+                        old_partition_values.push(partition.values().to_vec());
+                    }
+                    next_token = partitions_output.next_token().map(str::to_string);
+                    if next_token.is_none() {
+                        break;
+                    }
+                }
+
+                // Update in place so a rejected replacement preserves the existing table
+                // and all of its partition registrations.
+                let mut update = client
+                    .update_table()
                     .set_catalog_id(provider.catalog_id())
                     .database_name(&database_name)
-                    .name(table)
-                    .send()
-                    .await
-                    .map_err(|sdk_err| {
-                        CatalogError::External(format!(
-                            "Failed to drop existing table during replace: {}",
-                            sdk_err.into_service_error()
+                    .table_input(table_input);
+                if let Some(version_id) = existing_table.and_then(|t| t.version_id()) {
+                    update = update.version_id(version_id.to_string());
+                }
+                update.send().await.map_err(|sdk_err| {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_concurrent_modification_exception() {
+                        CatalogError::Conflict(format!(
+                            "Concurrent Glue update during table replace for '{database_name}.{table}': {service_err}"
                         ))
-                    })?;
+                    } else {
+                        CatalogError::External(format!(
+                            "Failed to update table during replace: {service_err}"
+                        ))
+                    }
+                })?;
+
+                if !old_partition_values.is_empty()
+                    && let Err(e) = provider
+                        .drop_file_partitions(database, table, old_partition_values, true)
+                        .await
+                {
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Glue table '{database_name}.{table}' was replaced, \
+                            but old partitions could not be dropped: {e}"
+                        )
+                        .into(),
+                    ));
+                }
+
+                return provider.get_table(database, table).await;
             }
             Err(sdk_err) => {
                 let service_err = sdk_err.into_service_error();
