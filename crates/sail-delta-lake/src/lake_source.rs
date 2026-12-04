@@ -487,6 +487,13 @@ impl LakeSource for DeltaLakeSource {
             .unwrap_or_default();
 
         let mut configuration = metadata_configuration;
+        if let Some(snapshot) = replace_snapshot.as_ref() {
+            crate::transaction::row_tracking::retain_for_replace(
+                snapshot.protocol(),
+                snapshot.metadata().configuration(),
+                &mut configuration,
+            );
+        }
         let metadata_schema = if !matches!(effective_mode, ColumnMappingMode::None) {
             let annotated = annotate_for_column_mapping(&kernel_schema);
             configuration.insert(
@@ -1008,6 +1015,12 @@ pub(crate) async fn plan_delta_write(
             )));
         }
         _ => {}
+    }
+    // The table is rejected here, before the write produces any data file.
+    if let Some(snapshot) = &table_snapshot {
+        crate::transaction::PROTOCOL
+            .can_write_to_protocol(snapshot.protocol())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
     }
 
     let partition_by = if requested_partition_columns.is_empty() {
