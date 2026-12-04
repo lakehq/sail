@@ -7677,6 +7677,7 @@ dependencies = [
  "lazy_static",
  "log",
  "object_store",
+ "rand 0.10.4",
  "regex",
  "reqwest 0.12.28",
  "sail-common",
