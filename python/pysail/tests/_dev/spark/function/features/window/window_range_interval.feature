@@ -145,11 +145,13 @@ Feature: Window RANGE frame with interval boundaries
       Then query error RANGE_FRAME_INVALID_TYPE
 
       Examples:
-        | offset                     |
-        | INTERVAL 36 HOURS          |
-        | INTERVAL 24 HOURS          |
-        | INTERVAL '1 0' DAY TO HOUR |
-        | CAST(4 AS BIGINT)          |
+        | offset                               |
+        | INTERVAL 36 HOURS                    |
+        | INTERVAL 24 HOURS                    |
+        | INTERVAL '1 0' DAY TO HOUR           |
+        | CAST(24 AS INTERVAL HOUR)            |
+        | CAST('1 0' AS INTERVAL DAY TO HOUR)  |
+        | CAST(4 AS BIGINT)                    |
 
   Rule: RANGE frame with integer days on a DATE ORDER BY
 
