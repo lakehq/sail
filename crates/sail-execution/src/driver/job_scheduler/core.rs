@@ -2980,4 +2980,70 @@ pub(super) mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_register_abort_cleanups_tracks_staged_writer_stages()
+    -> crate::error::ExecutionResult<()> {
+        use std::num::NonZeroUsize;
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use sail_data_source::listing::commit::FileWriteOverwriteMode;
+        use sail_data_source::listing::staged_commit::{
+            StagedFileWriteCommitExec, StagedFileWriteExec, staging_directory_path,
+        };
+        use uuid::Uuid;
+
+        use super::JobScheduler;
+        use crate::job_graph::{JobGraph, JobGraphOptions};
+        use crate::shuffle::{ShuffleBackendKind, ShuffleCompression};
+
+        let store_url = ObjectStoreUrl::parse("memory://staged-test/")?;
+        let table_path = ObjectPath::from("tbl");
+        let write_id = Uuid::new_v4();
+        let staging_path = staging_directory_path(&table_path, &write_id);
+
+        let source =
+            MemorySourceConfig::try_new_exec(&[vec![], vec![]], Arc::new(Schema::empty()), None)?;
+        let writer = Arc::new(StagedFileWriteExec::new(
+            source,
+            store_url.clone(),
+            staging_path,
+        ));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(StagedFileWriteCommitExec::new(
+            Arc::new(CoalescePartitionsExec::new(writer)),
+            store_url.clone(),
+            table_path,
+            write_id,
+            FileWriteOverwriteMode::Full,
+            None,
+        ));
+        let shuffle_backend = ShuffleBackendKind::Flight {
+            compression: ShuffleCompression::None,
+            connection_count: NonZeroUsize::MIN,
+            initial_stream_window_size: None,
+            initial_connection_window_size: None,
+        };
+        let graph = JobGraph::try_new(plan, JobGraphOptions { shuffle_backend })?;
+        let context = Arc::new(TaskContext::default());
+        context
+            .runtime_env()
+            .register_object_store(store_url.as_ref(), Arc::new(InMemory::new()));
+
+        let (_ctx, cleanups) = JobScheduler::register_abort_cleanups(&graph, &context)?;
+        assert_eq!(cleanups.len(), 1);
+        assert_eq!(*cleanups[0].cleanup.write_id(), write_id);
+        assert!(
+            !cleanups[0].writer_stages.is_empty(),
+            "staged writer stage must be registered for late abort cleanup"
+        );
+        Ok(())
+    }
 }

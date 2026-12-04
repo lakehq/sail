@@ -36,15 +36,17 @@ use url::{Position, Url};
 use uuid::Uuid;
 
 use crate::listing::catalog_commit::{
-    PreparedCatalogCommit, PublishMoveOutcome, delete_objects_by_store, delete_store_paths,
-    execute_catalog_table_replace, finalize_catalog_partitions, is_commit_state_unknown,
-    is_staged_object, join_raw_path, prepare_catalog_commit, probe_destination_exists,
-    publish_object_to_store,
+    PreparedCatalogCommit, PublishMoveOutcome, canonical_store_identity, delete_objects_by_store,
+    delete_store_paths, execute_catalog_table_replace, finalize_catalog_partitions,
+    is_commit_state_unknown, is_not_found_or_not_dir_error, is_staged_object, join_raw_path,
+    prepare_catalog_commit, probe_destination_exists, publish_object_to_store,
+    restore_moved_aside_by_store, same_physical_store, stage_aside_blockers_by_store,
 };
 use crate::listing::commit::{
-    FileWriteOverwriteMode, WriteCommitGates, commit_state_unknown, count_schema, run_to_end,
+    FileWriteOverwriteMode, WriteCommitGate, WriteCommitGates, commit_state_unknown, count_schema,
+    run_to_end,
 };
-use crate::listing::staging::Publisher;
+use crate::listing::staging::{PUBLISH_CONCURRENCY, Publisher};
 
 /// Returns the hidden staging directory path for a staged listing write.
 pub fn staging_directory_path(table_path: &Path, write_id: &Uuid) -> Path {
@@ -56,6 +58,8 @@ pub fn staging_directory_path(table_path: &Path, write_id: &Uuid) -> Path {
 /// Output schema emitted by [`StagedFileWriteExec`] to [`StagedFileWriteCommitExec`].
 pub(crate) fn staged_writer_output_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
+        Field::new("partition", DataType::UInt64, false),
+        Field::new("tasks", DataType::UInt64, false),
         Field::new("row_count", DataType::UInt64, false),
         Field::new("staged_path", DataType::Utf8, true),
         Field::new("relative_path", DataType::Utf8, true),
@@ -232,6 +236,11 @@ impl ExecutionPlan for StagedFileWriteExec {
             context.window_functions().clone(),
             Arc::new(runtime),
         ));
+        let tasks = self
+            .input
+            .properties()
+            .output_partitioning()
+            .partition_count();
         let mut input_stream = self.input.execute(partition, attempt_context)?;
         let schema = self.schema();
         let output = stream::once(async move {
@@ -265,13 +274,18 @@ impl ExecutionPlan for StagedFileWriteExec {
                 let mut guard = written.lock().unwrap_or_else(PoisonError::into_inner);
                 std::mem::take(&mut *guard)
             };
-            staged_writer_output_batch(total_rows, &files)
+            staged_writer_output_batch(partition, tasks, total_rows, &files)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
     }
 }
 
-fn staged_writer_output_batch(total_rows: u64, files: &[(Path, String)]) -> Result<RecordBatch> {
+fn staged_writer_output_batch(
+    partition: usize,
+    tasks: usize,
+    total_rows: u64,
+    files: &[(Path, String)],
+) -> Result<RecordBatch> {
     if files.is_empty() {
         let mut staged = StringBuilder::with_capacity(1, 0);
         let mut relative = StringBuilder::with_capacity(1, 0);
@@ -280,6 +294,8 @@ fn staged_writer_output_batch(total_rows: u64, files: &[(Path, String)]) -> Resu
         return Ok(RecordBatch::try_new(
             staged_writer_output_schema(),
             vec![
+                Arc::new(UInt64Array::from(vec![partition as u64])),
+                Arc::new(UInt64Array::from(vec![tasks as u64])),
                 Arc::new(UInt64Array::from(vec![total_rows])),
                 Arc::new(staged.finish()),
                 Arc::new(relative.finish()),
@@ -297,6 +313,8 @@ fn staged_writer_output_batch(total_rows: u64, files: &[(Path, String)]) -> Resu
     Ok(RecordBatch::try_new(
         staged_writer_output_schema(),
         vec![
+            Arc::new(UInt64Array::from(vec![partition as u64; files.len()])),
+            Arc::new(UInt64Array::from(vec![tasks as u64; files.len()])),
             Arc::new(UInt64Array::from(counts)),
             Arc::new(staged.finish()),
             Arc::new(relative.finish()),
@@ -542,7 +560,8 @@ struct StagedCommitAbandonGuard {
     store: Arc<dyn ObjectStore>,
     staging_path: Path,
     local_fs_root: bool,
-    persisted_input: bool,
+    gate: Option<Arc<WriteCommitGate>>,
+    reported_files: Vec<Path>,
     armed: bool,
 }
 
@@ -551,24 +570,41 @@ impl StagedCommitAbandonGuard {
         store: Arc<dyn ObjectStore>,
         staging_path: Path,
         local_fs_root: bool,
-        persisted_input: bool,
+        gate: Option<Arc<WriteCommitGate>>,
     ) -> Self {
         Self {
             store,
             staging_path,
             local_fs_root,
-            persisted_input,
+            gate,
+            reported_files: Vec::new(),
             armed: true,
+        }
+    }
+
+    fn record_files(&mut self, files: &[(Path, String)], start: usize) {
+        for (path, _) in &files[start..] {
+            self.reported_files.push(path.clone());
         }
     }
 
     fn disarm(&mut self) {
         self.armed = false;
+        self.reported_files.clear();
     }
 
     async fn cleanup(&mut self) {
         self.armed = false;
-        if !self.persisted_input {
+        let files = std::mem::take(&mut self.reported_files);
+        if let Some(gate) = &self.gate {
+            // In distributed mode, never wipe the shared staging directory from a single
+            // attempt because concurrent retries or an active publisher share `staging_path`.
+            // Job-wide staging cleanup is handled by `AbortedWriteCleanup` on job abort and
+            // by post-publish `cleanup_staging` on commit completion.
+            if !gate.persisted_input() && !gate.is_publishing() && !files.is_empty() {
+                let _ = delete_store_paths(&self.store, files).await;
+            }
+        } else {
             cleanup_staging(&self.store, &self.staging_path, self.local_fs_root).await;
         }
     }
@@ -576,10 +612,29 @@ impl StagedCommitAbandonGuard {
 
 impl Drop for StagedCommitAbandonGuard {
     fn drop(&mut self) {
-        if !self.armed || self.persisted_input {
+        if !self.armed {
             return;
         }
+        let files = std::mem::take(&mut self.reported_files);
         let store = Arc::clone(&self.store);
+        if let Some(gate) = &self.gate {
+            if gate.persisted_input() || gate.is_publishing() || files.is_empty() {
+                return;
+            }
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn(async move {
+                        let _ = delete_store_paths(&store, files).await;
+                    });
+                }
+                Err(e) => log::warn!(
+                    "{} staged files under {} are not removed on drop: {e}",
+                    files.len(),
+                    self.staging_path
+                ),
+            }
+            return;
+        }
         let staging_path = self.staging_path.clone();
         let local_fs_root = self.local_fs_root;
         match tokio::runtime::Handle::try_current() {
@@ -759,30 +814,36 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
 
         let output = stream::once(async move {
             let staging_path = staging_directory_path(&table_path, &write_id);
-            let persisted_input = gate.as_ref().is_some_and(|g| g.persisted_input());
             // Declare `guard` before `input` so `input` drops first on cancellation
-            // or error, stopping writer tasks before `guard` cleans up the staging directory.
+            // or error, stopping writer tasks before `guard` cleans up staged files.
             let mut guard = StagedCommitAbandonGuard::new(
                 Arc::clone(&store),
                 staging_path.clone(),
                 local_fs_root,
-                persisted_input,
+                gate.clone(),
             );
             let mut input = input;
             let mut total_rows: u64 = 0;
+            let mut expected_tasks: Option<usize> = None;
+            let mut seen_partitions: HashSet<usize> = HashSet::new();
             let mut reported_files: Vec<(Path, String)> = Vec::new();
             let mut read_error = None;
             while let Some(item) = input.next().await {
                 match item {
                     Ok(batch) => {
+                        let start = reported_files.len();
                         if let Err(error) = collect_staged_writer_batch(
                             &batch,
+                            &mut expected_tasks,
+                            &mut seen_partitions,
                             &mut total_rows,
                             &mut reported_files,
                         ) {
+                            guard.record_files(&reported_files, start);
                             read_error = Some(error);
                             break;
                         }
+                        guard.record_files(&reported_files, start);
                     }
                     Err(error) => {
                         read_error = Some(error);
@@ -794,6 +855,23 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
             if let Some(error) = read_error {
                 guard.cleanup().await;
                 return Err(error);
+            }
+            match expected_tasks {
+                None => {
+                    guard.cleanup().await;
+                    return internal_err!(
+                        "StagedFileWriteCommitExec received no writer partition output"
+                    );
+                }
+                Some(expected) if seen_partitions.len() != expected => {
+                    guard.cleanup().await;
+                    return internal_err!(
+                        "StagedFileWriteCommitExec received {} of {} writer partitions",
+                        seen_partitions.len(),
+                        expected
+                    );
+                }
+                Some(_) => {}
             }
 
             // Prepare destinations, validate catalog metadata, and resolve all target stores
@@ -822,7 +900,11 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
             if let Some(gate) = &gate
                 && let Err(error) = gate.begin_publish()
             {
-                guard.cleanup().await;
+                if gate.is_publishing() {
+                    guard.disarm();
+                } else {
+                    guard.cleanup().await;
+                }
                 return Err(error);
             }
             guard.disarm();
@@ -830,8 +912,15 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
             // Run publication and staging cleanup in a detached task so dropping the
             // result stream cannot interrupt publication between file moves.
             run_to_end(async move {
-                let result =
-                    publish_staged_commit(&context, &store, &table_store_url, prepared).await;
+                let result = publish_staged_commit(
+                    &context,
+                    &store,
+                    &table_store_url,
+                    &table_path,
+                    &write_id,
+                    prepared,
+                )
+                .await;
                 cleanup_staging(&store, &staging_path, local_fs_root).await;
                 result
             })
@@ -848,22 +937,45 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
 
 fn collect_staged_writer_batch(
     batch: &RecordBatch,
+    expected_tasks: &mut Option<usize>,
+    seen_partitions: &mut HashSet<usize>,
     total_rows: &mut u64,
     reported_files: &mut Vec<(Path, String)>,
 ) -> Result<()> {
     if batch.num_rows() == 0 {
         return Ok(());
     }
-    if batch.num_columns() < 3 {
+    if batch.num_columns() < 5 {
         return internal_err!(
-            "expected 3 columns from StagedFileWriteExec, got {}",
+            "expected 5 columns from StagedFileWriteExec, got {}",
             batch.num_columns()
         );
     }
-    let counts = as_uint64_array(batch.column(0))?;
-    let staged_paths = as_string_array(batch.column(1))?;
-    let rel_paths = as_string_array(batch.column(2))?;
+    let partitions = as_uint64_array(batch.column(0))?;
+    let tasks = as_uint64_array(batch.column(1))?;
+    let counts = as_uint64_array(batch.column(2))?;
+    let staged_paths = as_string_array(batch.column(3))?;
+    let rel_paths = as_string_array(batch.column(4))?;
     for i in 0..batch.num_rows() {
+        let task_count = usize::try_from(tasks.value(i))
+            .map_err(|_| internal_datafusion_err!("invalid writer task count"))?;
+        let partition = usize::try_from(partitions.value(i))
+            .map_err(|_| internal_datafusion_err!("invalid writer partition index"))?;
+        if task_count == 0 || partition >= task_count {
+            return internal_err!(
+                "invalid writer partition {partition} for task count {task_count}"
+            );
+        }
+        match *expected_tasks {
+            None => *expected_tasks = Some(task_count),
+            Some(existing) if existing != task_count => {
+                return internal_err!(
+                    "inconsistent writer task counts: {existing} vs {task_count}"
+                );
+            }
+            Some(_) => {}
+        }
+        seen_partitions.insert(partition);
         if !counts.is_null(i) {
             *total_rows = total_rows.saturating_add(counts.value(i));
         }
@@ -910,14 +1022,22 @@ async fn prepare_staged_commit(
     reported_files: Vec<(Path, String)>,
 ) -> Result<PreparedStagedCommit> {
     let mut staged_sources = Vec::with_capacity(reported_files.len());
+    let mut seen_sources: HashSet<Path> = HashSet::with_capacity(reported_files.len());
     let mut unique_rels = Vec::with_capacity(reported_files.len());
+    let mut seen_rels: HashSet<String> = HashSet::with_capacity(reported_files.len());
     for (src, rel) in reported_files {
+        if !seen_sources.insert(src.clone()) {
+            return internal_err!("duplicate staged source file '{src}' in commit");
+        }
         // Prefix the leaf file name with `write_id` so concurrent or repeated appends
         // never overwrite existing files in the same partition directory.
         let unique_rel = match rel.rsplit_once('/') {
             Some((dir, file)) => format!("{dir}/part-{write_id}-{file}"),
             None => format!("part-{write_id}-{rel}"),
         };
+        if !seen_rels.insert(unique_rel.clone()) {
+            return internal_err!("duplicate destination relative path '{unique_rel}' in commit");
+        }
         staged_sources.push(src);
         unique_rels.push(unique_rel);
     }
@@ -934,6 +1054,17 @@ async fn prepare_staged_commit(
             false,
         )
         .await?;
+        let mut seen_dests: HashSet<((String, String), &Path)> =
+            HashSet::with_capacity(prepared.destinations.len());
+        for (store_url, dst) in &prepared.destinations {
+            if !seen_dests.insert((canonical_store_identity(store_url), dst)) {
+                return internal_err!(
+                    "duplicate destination '{}/{}' in staged catalog commit",
+                    store_url.as_str().trim_end_matches('/'),
+                    dst
+                );
+            }
+        }
         let destinations = prepared.destinations.clone();
         let stores = prepared.stores.clone();
         let old_files = prepared.old_files.clone();
@@ -978,13 +1109,15 @@ async fn publish_staged_commit(
     context: &TaskContext,
     table_store: &Arc<dyn ObjectStore>,
     table_store_url: &ObjectStoreUrl,
+    table_path: &Path,
+    write_id: &Uuid,
     prepared: PreparedStagedCommit,
 ) -> Result<()> {
     let PreparedStagedCommit {
         staged_sources,
         destinations,
         stores,
-        old_files,
+        mut old_files,
         catalog,
     } = prepared;
 
@@ -994,55 +1127,153 @@ async fn publish_staged_commit(
         Publisher::try_new(context, table_store_url),
         Ok(Publisher::Rename { .. })
     );
-    let mut published: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
-    for (src, (dest_store_url, dst)) in staged_sources.into_iter().zip(destinations) {
-        let dest_store = match stores.get(&dest_store_url) {
-            Some(store) => Arc::clone(store),
-            None => match context.runtime_env().object_store(&dest_store_url) {
-                Ok(store) => store,
-                Err(err) => {
-                    return Err(rollback_staged_publish(&stores, context, &published, err).await);
+
+    let moved_aside = match stage_aside_blockers_by_store(
+        &stores,
+        context,
+        table_store_url,
+        table_path,
+        write_id,
+        use_atomic_rename,
+        &destinations,
+        &mut old_files,
+    )
+    .await
+    {
+        Ok(moved) => moved,
+        Err((error, moved)) => {
+            return match restore_moved_aside_by_store(&stores, context, &[], moved).await {
+                Ok(()) => Err(error),
+                Err(restore_err) => Err(commit_state_unknown(
+                    format!(
+                        "the write could not prepare the table directory ({error}), \
+                        and the previous content could not be restored"
+                    ),
+                    restore_err,
+                )),
+            };
+        }
+    };
+
+    enum StagedPublishOutcome {
+        Published(ObjectStoreUrl, Path),
+        Failed {
+            error: datafusion_common::DataFusionError,
+            uncertain: Option<(Arc<dyn ObjectStore>, ObjectStoreUrl, Path)>,
+        },
+    }
+
+    let publish_items: Vec<(Path, ObjectStoreUrl, Path)> = staged_sources
+        .into_iter()
+        .zip(destinations.iter().cloned())
+        .map(|(src, (dest_store_url, dst))| (src, dest_store_url, dst))
+        .collect();
+    let stores_ref = &stores;
+
+    let outcomes: Vec<StagedPublishOutcome> = stream::iter(publish_items)
+        .map(|(src, dest_store_url, dst)| async move {
+            let (effective_store, effective_store_url) =
+                if same_physical_store(table_store_url, &dest_store_url) {
+                    (Arc::clone(table_store), table_store_url.clone())
+                } else {
+                    let store = match stores_ref.get(&dest_store_url) {
+                        Some(store) => Arc::clone(store),
+                        None => match context.runtime_env().object_store(&dest_store_url) {
+                            Ok(store) => store,
+                            Err(err) => {
+                                return StagedPublishOutcome::Failed {
+                                    error: err,
+                                    uncertain: None,
+                                };
+                            }
+                        },
+                    };
+                    (store, dest_store_url)
+                };
+            match publish_object_to_store(
+                table_store,
+                table_store_url,
+                &src,
+                &effective_store,
+                &effective_store_url,
+                &dst,
+                use_atomic_rename,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    if outcome == PublishMoveOutcome::Copied {
+                        // Best-effort source removal. `cleanup_staging` sweeps the staging tree.
+                        let _ = table_store.delete(&src).await;
+                    }
+                    StagedPublishOutcome::Published(effective_store_url, dst)
                 }
-            },
-        };
-        match publish_object_to_store(
-            table_store,
-            table_store_url,
-            &src,
-            &dest_store,
-            &dest_store_url,
-            &dst,
-            use_atomic_rename,
-        )
-        .await
-        {
-            Ok(outcome) => {
-                published.entry(dest_store_url).or_default().push(dst);
-                if outcome == PublishMoveOutcome::Copied {
-                    // Best-effort source removal. `cleanup_staging` sweeps the staging tree.
-                    let _ = table_store.delete(&src).await;
-                }
+                Err(err) => StagedPublishOutcome::Failed {
+                    error: err,
+                    uncertain: Some((effective_store, effective_store_url, dst)),
+                },
             }
-            Err(err) => {
-                match probe_destination_exists(&dest_store, &dst).await {
-                    Ok(true) => {
-                        published.entry(dest_store_url).or_default().push(dst);
-                    }
-                    Ok(false) => {}
-                    Err(probe_err) => {
-                        let _ = delete_objects_by_store(&stores, context, &published).await;
-                        return Err(commit_state_unknown(
-                            format!(
-                                "the files of the write could not be published ({err}), \
-                                and the destination state could not be verified"
-                            ),
-                            probe_err,
-                        ));
-                    }
+        })
+        .buffer_unordered(PUBLISH_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut published: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
+    let mut publish_error: Option<datafusion_common::DataFusionError> = None;
+    let mut uncertain_dests: Vec<(Arc<dyn ObjectStore>, ObjectStoreUrl, Path)> = Vec::new();
+    for outcome in outcomes {
+        match outcome {
+            StagedPublishOutcome::Published(store_url, dst) => {
+                published.entry(store_url).or_default().push(dst);
+            }
+            StagedPublishOutcome::Failed { error, uncertain } => {
+                if publish_error.is_none() {
+                    publish_error = Some(error);
                 }
-                return Err(rollback_staged_publish(&stores, context, &published, err).await);
+                if let Some(u) = uncertain {
+                    uncertain_dests.push(u);
+                }
             }
         }
+    }
+
+    if let Some(err) = publish_error {
+        let mut probe_error: Option<datafusion_common::DataFusionError> = None;
+        for (dest_store, dest_store_url, dst) in uncertain_dests {
+            match probe_destination_exists(&dest_store, &dst).await {
+                Ok(true) => {
+                    published.entry(dest_store_url).or_default().push(dst);
+                }
+                Ok(false) => {}
+                Err(probe_err) => {
+                    if probe_error.is_none() {
+                        probe_error = Some(probe_err);
+                    }
+                }
+            }
+        }
+        let deleted = delete_objects_by_store(&stores, context, &published).await;
+        let restored_aside =
+            restore_moved_aside_by_store(&stores, context, &destinations, moved_aside).await;
+        if let Some(probe_err) = probe_error {
+            return Err(commit_state_unknown(
+                format!(
+                    "the files of the write could not be published ({err}), \
+                    and the destination state could not be verified"
+                ),
+                probe_err,
+            ));
+        }
+        return Err(match deleted.and(restored_aside) {
+            Ok(()) => err,
+            Err(restore_err) => commit_state_unknown(
+                format!(
+                    "the files of the write could not be published ({err}), \
+                    and the partial publication could not be undone"
+                ),
+                restore_err,
+            ),
+        });
     }
 
     // Execute any deferred catalog table replacement before synchronizing partitions or deleting old files.
@@ -1052,7 +1283,15 @@ async fn publish_staged_commit(
         if is_commit_state_unknown(&err) {
             return Err(err);
         }
-        return Err(rollback_staged_publish(&stores, context, &published, err).await);
+        return Err(rollback_staged_publish(
+            &stores,
+            context,
+            &destinations,
+            &published,
+            moved_aside,
+            err,
+        )
+        .await);
     }
 
     // Register new partitions and drop removed partitions before deleting old data files.
@@ -1084,10 +1323,14 @@ async fn publish_staged_commit(
 async fn rollback_staged_publish(
     stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
     context: &TaskContext,
+    destinations: &[(ObjectStoreUrl, Path)],
     published: &BTreeMap<ObjectStoreUrl, Vec<Path>>,
+    moved_aside: BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>>,
     error: datafusion_common::DataFusionError,
 ) -> datafusion_common::DataFusionError {
-    match delete_objects_by_store(stores, context, published).await {
+    let deleted = delete_objects_by_store(stores, context, published).await;
+    let restored = restore_moved_aside_by_store(stores, context, destinations, moved_aside).await;
+    match deleted.and(restored) {
         Ok(()) => error,
         Err(restore_err) => commit_state_unknown(
             format!(
@@ -1160,10 +1403,17 @@ async fn cleanup_staging(store: &Arc<dyn ObjectStore>, staging_path: &Path, loca
         .list(Some(staging_path))
         .map_ok(|meta| meta.location)
         .boxed();
-    let _ = store
-        .delete_stream(files)
-        .try_for_each(|_| futures::future::ready(Ok(())))
-        .await;
+    let mut results = store.delete_stream(files);
+    while let Some(result) = results.next().await {
+        if let Err(err) = result
+            && !is_not_found_or_not_dir_error(&err)
+        {
+            log::warn!(
+                "failed to delete staged object under {}: {err}",
+                staging_path
+            );
+        }
+    }
     if local_fs_root {
         let local = object_store::local::LocalFileSystem::new();
         if let Ok(fs_path) = local.path_to_filesystem(staging_path) {
@@ -1255,6 +1505,8 @@ mod tests {
         let batch = RecordBatch::try_new(
             staged_writer_output_schema(),
             vec![
+                Arc::new(UInt64Array::from(vec![0])),
+                Arc::new(UInt64Array::from(vec![1])),
                 Arc::new(UInt64Array::from(vec![1])),
                 Arc::new(StringArray::from(vec![Some(good.as_ref())])),
                 Arc::new(StringArray::from(vec![Some("p=a/good.json")])),
@@ -1523,6 +1775,8 @@ mod tests {
         let batch = RecordBatch::try_new(
             staged_writer_output_schema(),
             vec![
+                Arc::new(UInt64Array::from(vec![0])),
+                Arc::new(UInt64Array::from(vec![1])),
                 Arc::new(UInt64Array::from(vec![1])),
                 Arc::new(StringArray::from(vec![Some(good.as_ref())])),
                 Arc::new(StringArray::from(vec![Some("p=a/good.json")])),
@@ -1556,5 +1810,112 @@ mod tests {
             .await
             .unwrap();
         assert!(remaining.is_empty(), "leaked objects: {remaining:?}");
+    }
+
+    #[tokio::test]
+    async fn staged_commit_guard_preserves_other_attempt_files_in_distributed_mode() {
+        use crate::listing::commit::{AbortedWriteCleanup, WriteCommitGates};
+
+        let store = Arc::new(InMemory::new());
+        let store_url = ObjectStoreUrl::parse("memory://dist-guard").unwrap();
+        let table_path = Path::from("tbl");
+        let write_id = Uuid::new_v4();
+        let staging = staging_directory_path(&table_path, &write_id);
+
+        let attempt_a = staging.clone().join("attempt-a/p=1/a.json");
+        let attempt_b = staging.clone().join("attempt-b/p=1/b.json");
+        store
+            .put(&attempt_a, b"{\"id\":1}\n".as_slice().into())
+            .await
+            .unwrap();
+        store
+            .put(&attempt_b, b"{\"id\":2}\n".as_slice().into())
+            .await
+            .unwrap();
+
+        let batch = RecordBatch::try_new(
+            staged_writer_output_schema(),
+            vec![
+                Arc::new(UInt64Array::from(vec![0])),
+                Arc::new(UInt64Array::from(vec![1])),
+                Arc::new(UInt64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![Some(attempt_a.as_ref())])),
+                Arc::new(StringArray::from(vec![Some("p=1/a.json")])),
+            ],
+        )
+        .unwrap();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], staged_writer_output_schema(), None)
+                .unwrap();
+        let commit = Arc::new(StagedFileWriteCommitExec::new(
+            input,
+            store_url.clone(),
+            table_path.clone(),
+            write_id,
+            FileWriteOverwriteMode::None,
+            None,
+        ));
+        let base_ctx = Arc::new(TaskContext::default());
+        base_ctx.runtime_env().register_object_store(
+            store_url.as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        // Register pipelined (non-persisted) gate and transition it to Publishing to simulate
+        // another attempt actively publishing from the shared staging directory.
+        let (ctx, _cleanups) = AbortedWriteCleanup::from_writes_and_staged(
+            std::iter::empty(),
+            std::iter::once((commit.as_ref(), false)),
+            &base_ctx,
+        )
+        .unwrap();
+        let gate = WriteCommitGates::for_write(&ctx, &write_id).unwrap();
+        gate.begin_publish().unwrap();
+
+        assert!(collect(commit, ctx).await.is_err());
+        // Losing attempt must not wipe the shared staging directory or the active publisher files.
+        assert!(store.head(&attempt_a).await.is_ok());
+        assert!(store.head(&attempt_b).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn staged_commit_rejects_missing_writer_partitions() {
+        let store = Arc::new(InMemory::new());
+        let store_url = ObjectStoreUrl::parse("memory://missing-part").unwrap();
+        let table_path = Path::from("tbl");
+        let write_id = Uuid::new_v4();
+
+        // Only partition 0 of 2 reports.
+        let batch = RecordBatch::try_new(
+            staged_writer_output_schema(),
+            vec![
+                Arc::new(UInt64Array::from(vec![0])),
+                Arc::new(UInt64Array::from(vec![2])),
+                Arc::new(UInt64Array::from(vec![0])),
+                Arc::new(StringArray::from(vec![Option::<&str>::None])),
+                Arc::new(StringArray::from(vec![Option::<&str>::None])),
+            ],
+        )
+        .unwrap();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], staged_writer_output_schema(), None)
+                .unwrap();
+        let commit = Arc::new(StagedFileWriteCommitExec::new(
+            input,
+            store_url.clone(),
+            table_path.clone(),
+            write_id,
+            FileWriteOverwriteMode::Full,
+            None,
+        ));
+        let context = Arc::new(TaskContext::default());
+        context
+            .runtime_env()
+            .register_object_store(store_url.as_ref(), store);
+
+        let err = collect(commit, context).await.unwrap_err().to_string();
+        assert!(
+            err.contains("1 of 2 writer partitions"),
+            "unexpected error: {err}"
+        );
     }
 }

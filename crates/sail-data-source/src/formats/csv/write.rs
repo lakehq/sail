@@ -55,8 +55,12 @@ impl WriteFormat for CsvWriteFormat {
             .options
             .clone()
             .into_table_options()
-            .map(|o| o.compression.to_string())
-            .unwrap_or_else(|_| self.options.compression.clone());
+            .map(|o| crate::listing::catalog_commit::canonical_compression_name(o.compression))
+            .unwrap_or_else(|_| {
+                crate::listing::catalog_commit::normalize_compression_option(
+                    &self.options.compression,
+                )
+            });
         vec![
             ("delimiter".to_string(), self.options.delimiter.to_string()),
             ("quote".to_string(), quote.to_string()),

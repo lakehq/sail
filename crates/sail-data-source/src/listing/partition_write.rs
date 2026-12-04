@@ -114,6 +114,7 @@ pub(crate) fn partition_directory_values(
 pub(crate) fn is_string_partition_key(data_type: &DataType) -> bool {
     match data_type {
         DataType::Dictionary(_, value) => is_string_partition_key(value),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => true,
         _ => data_type.is_string(),
     }
 }

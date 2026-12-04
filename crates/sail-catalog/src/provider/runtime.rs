@@ -107,10 +107,19 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let inner = self.inner.clone();
         let database = database.clone();
         let table = table.to_string();
+        let is_replace = options.mode.is_replace();
         self.handle
             .spawn(async move { inner.create_table(&database, &table, options).await })
             .await
-            .map_err(|e| CatalogError::External(format!("Failed to execute create_table: {e}")))?
+            .map_err(|e| {
+                if is_replace {
+                    CatalogError::CommitStateUnknown(
+                        format!("Failed to execute create_table during replace: {e}").into(),
+                    )
+                } else {
+                    CatalogError::External(format!("Failed to execute create_table: {e}"))
+                }
+            })?
     }
 
     async fn register_iceberg_table(

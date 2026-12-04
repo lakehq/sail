@@ -32,9 +32,15 @@ pub(crate) fn apply_alter_table_input(
         storage.location = Some(location.clone());
         if let Some(serde) = storage.serde_info.as_mut()
             && let Some(parameters) = serde.parameters.as_mut()
-            && parameters.contains_key("path")
         {
-            parameters.insert("path".into(), location.clone());
+            let path_keys: Vec<String> = parameters
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("path"))
+                .cloned()
+                .collect();
+            for key in path_keys {
+                parameters.insert(key, location.clone());
+            }
         }
         return Ok(());
     }

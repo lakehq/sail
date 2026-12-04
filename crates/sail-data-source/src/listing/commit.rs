@@ -39,12 +39,12 @@ use uuid::Uuid;
 use crate::listing::catalog_commit::{
     PreparedCatalogCommit, PublishMoveOutcome, delete_objects_by_store,
     execute_catalog_table_replace, finalize_catalog_partitions, is_commit_state_unknown,
-    prepare_catalog_commit, probe_destination_exists, publish_object_to_store, same_physical_store,
+    is_staged_object, prepare_catalog_commit, probe_destination_exists, publish_object_to_store,
+    restore_moved_aside_by_store, same_physical_store, stage_aside_blockers_by_store,
 };
 use crate::listing::staged_commit::{AbortedStagedWriteCleanup, StagedFileWriteCommitExec};
 use crate::listing::staging::{
-    PUBLISH_CONCURRENCY, Publish, Publisher, StagedFile, is_staged_name, is_staged_name_of_write,
-    staged_file_path,
+    PUBLISH_CONCURRENCY, Publish, Publisher, StagedFile, is_staged_name_of_write, staged_file_path,
 };
 
 /// The name of the empty file that marks a completed write.
@@ -570,8 +570,7 @@ impl WriteCommit {
                 while let Some(object) = objects.try_next().await? {
                     if object.location == success_file {
                         has_success_file = true;
-                    } else if !object.location.filename().is_some_and(is_staged_name)
-                        && !own.contains(&object.location)
+                    } else if !is_staged_object(&object.location) && !own.contains(&object.location)
                     {
                         locations.push(object.location);
                     }
@@ -585,9 +584,7 @@ impl WriteCommit {
                 };
                 let mut objects = self.publisher.store().list(Some(&target));
                 while let Some(object) = objects.try_next().await? {
-                    if !object.location.filename().is_some_and(is_staged_name)
-                        && !own.contains(&object.location)
-                    {
+                    if !is_staged_object(&object.location) && !own.contains(&object.location) {
                         locations.push(object.location);
                     }
                 }
@@ -606,9 +603,7 @@ impl WriteCommit {
                     // directory are removed during dynamic overwrite, matching Spark.
                     let mut objects = self.publisher.store().list(Some(&dir));
                     while let Some(object) = objects.try_next().await? {
-                        if !object.location.filename().is_some_and(is_staged_name)
-                            && !own.contains(&object.location)
-                        {
+                        if !is_staged_object(&object.location) && !own.contains(&object.location) {
                             locations.push(object.location);
                         }
                     }
@@ -982,7 +977,7 @@ impl WriteCommit {
         context: Arc<TaskContext>,
         table_store_url: ObjectStoreUrl,
         files: Vec<StagedFile>,
-        prepared: PreparedCatalogCommit,
+        mut prepared: PreparedCatalogCommit,
         needs_leftover_sweep: Arc<AtomicBool>,
     ) -> Result<()> {
         let table_store = Arc::clone(self.publisher.store());
@@ -1007,168 +1002,278 @@ impl WriteCommit {
             return Err(e);
         }
 
+        let moved_aside = match stage_aside_blockers_by_store(
+            &prepared.stores,
+            &context,
+            &table_store_url,
+            &self.table_path,
+            &self.write_id,
+            use_atomic_rename,
+            &prepared.destinations,
+            &mut prepared.old_files,
+        )
+        .await
+        {
+            Ok(moved) => moved,
+            Err((error, moved)) => {
+                self.remove(files).await;
+                let restored_aside =
+                    restore_moved_aside_by_store(&prepared.stores, &context, &[], moved).await;
+                let restored = match (restored_aside, prepared.has_success_file) {
+                    (Ok(()), true) => table_store
+                        .put(&success_file, PutPayload::default())
+                        .await
+                        .map(|_| ())
+                        .map_err(DataFusionError::from),
+                    (other, _) => other,
+                };
+                return Err(match restored {
+                    Ok(()) => error,
+                    Err(restore_err) => {
+                        let _ = delete_files(&table_store, vec![success_file]).await;
+                        commit_state_unknown(
+                            format!(
+                                "the write could not prepare the table directory ({error}), \
+                                and the previous content could not be restored"
+                            ),
+                            restore_err,
+                        )
+                    }
+                });
+            }
+        };
+
+        enum CatalogPublishOutcome {
+            Published(ObjectStoreUrl, Path),
+            Failed {
+                error: DataFusionError,
+                published: Vec<(ObjectStoreUrl, Path)>,
+                remaining: Option<StagedFile>,
+                uncertain: Option<(Arc<dyn ObjectStore>, ObjectStoreUrl, Path)>,
+            },
+        }
+
+        let publish_items: Vec<(StagedFile, ObjectStoreUrl, Path)> = files
+            .into_iter()
+            .zip(prepared.destinations.iter().cloned())
+            .map(|(file, (dest_store_url, dest_path))| (file, dest_store_url, dest_path))
+            .collect();
+        let publisher = &self.publisher;
+        let table_path = &self.table_path;
+        let write_id = &self.write_id;
+        let stores_ref = &prepared.stores;
+        let context_ref = &context;
+        let table_store_ref = &table_store;
+        let table_store_url_ref = &table_store_url;
+        let needs_sweep_ref = &needs_leftover_sweep;
+
+        let outcomes: Vec<CatalogPublishOutcome> = stream::iter(publish_items)
+            .map(|(file, dest_store_url, dest_path)| async move {
+                let is_same_store = same_physical_store(&dest_store_url, table_store_url_ref);
+                if is_same_store && dest_path == file.location {
+                    match publisher.publish(table_path, write_id, &file).await {
+                        Ok(()) => CatalogPublishOutcome::Published(
+                            table_store_url_ref.clone(),
+                            file.location,
+                        ),
+                        Err(e) => {
+                            let target = file.location.clone();
+                            CatalogPublishOutcome::Failed {
+                                error: e,
+                                published: vec![],
+                                remaining: Some(file),
+                                uncertain: Some((
+                                    Arc::clone(table_store_ref),
+                                    table_store_url_ref.clone(),
+                                    target,
+                                )),
+                            }
+                        }
+                    }
+                } else if is_same_store && matches!(file.publish, Publish::Rename(_)) {
+                    let mut relocated = file;
+                    relocated.location = dest_path.clone();
+                    match publisher.publish(table_path, write_id, &relocated).await {
+                        Ok(()) => {
+                            CatalogPublishOutcome::Published(table_store_url_ref.clone(), dest_path)
+                        }
+                        Err(e) => CatalogPublishOutcome::Failed {
+                            error: e,
+                            published: vec![],
+                            remaining: Some(relocated),
+                            uncertain: Some((
+                                Arc::clone(table_store_ref),
+                                table_store_url_ref.clone(),
+                                dest_path,
+                            )),
+                        },
+                    }
+                } else {
+                    let (effective_store, effective_store_url) = if is_same_store {
+                        (Arc::clone(table_store_ref), table_store_url_ref.clone())
+                    } else {
+                        let store = match stores_ref.get(&dest_store_url) {
+                            Some(store) => Arc::clone(store),
+                            None => match context_ref.runtime_env().object_store(&dest_store_url) {
+                                Ok(store) => store,
+                                Err(e) => {
+                                    return CatalogPublishOutcome::Failed {
+                                        error: e,
+                                        published: vec![],
+                                        remaining: Some(file),
+                                        uncertain: None,
+                                    };
+                                }
+                            },
+                        };
+                        (store, dest_store_url)
+                    };
+                    match &file.publish {
+                        Publish::Rename(id) => {
+                            let staged_src = staged_file_path(table_path, write_id, id);
+                            match publish_object_to_store(
+                                table_store_ref,
+                                table_store_url_ref,
+                                &staged_src,
+                                &effective_store,
+                                &effective_store_url,
+                                &dest_path,
+                                use_atomic_rename,
+                            )
+                            .await
+                            {
+                                Ok(outcome) => {
+                                    if outcome == PublishMoveOutcome::Copied
+                                        && let Err(e) = table_store_ref.delete(&staged_src).await
+                                    {
+                                        needs_sweep_ref.store(true, Ordering::Release);
+                                        log::warn!(
+                                            "failed to remove staged file {} after copy to {}: {e}",
+                                            staged_src,
+                                            dest_path
+                                        );
+                                    }
+                                    CatalogPublishOutcome::Published(effective_store_url, dest_path)
+                                }
+                                Err(e) => CatalogPublishOutcome::Failed {
+                                    error: e,
+                                    published: vec![],
+                                    remaining: Some(file),
+                                    uncertain: Some((
+                                        effective_store,
+                                        effective_store_url,
+                                        dest_path,
+                                    )),
+                                },
+                            }
+                        }
+                        Publish::Multipart { .. } => {
+                            match publisher.publish(table_path, write_id, &file).await {
+                                Ok(()) => {
+                                    match publish_object_to_store(
+                                        table_store_ref,
+                                        table_store_url_ref,
+                                        &file.location,
+                                        &effective_store,
+                                        &effective_store_url,
+                                        &dest_path,
+                                        false,
+                                    )
+                                    .await
+                                    {
+                                        Ok(PublishMoveOutcome::Renamed) => {
+                                            CatalogPublishOutcome::Published(
+                                                effective_store_url,
+                                                dest_path,
+                                            )
+                                        }
+                                        Ok(PublishMoveOutcome::Copied) => {
+                                            if let Err(e) =
+                                                table_store_ref.delete(&file.location).await
+                                            {
+                                                CatalogPublishOutcome::Failed {
+                                                    error: e.into(),
+                                                    published: vec![
+                                                        (effective_store_url, dest_path),
+                                                        (
+                                                            table_store_url_ref.clone(),
+                                                            file.location,
+                                                        ),
+                                                    ],
+                                                    remaining: None,
+                                                    uncertain: None,
+                                                }
+                                            } else {
+                                                CatalogPublishOutcome::Published(
+                                                    effective_store_url,
+                                                    dest_path,
+                                                )
+                                            }
+                                        }
+                                        Err(e) => CatalogPublishOutcome::Failed {
+                                            error: e,
+                                            published: vec![(
+                                                table_store_url_ref.clone(),
+                                                file.location,
+                                            )],
+                                            remaining: None,
+                                            uncertain: Some((
+                                                effective_store,
+                                                effective_store_url,
+                                                dest_path,
+                                            )),
+                                        },
+                                    }
+                                }
+                                Err(e) => {
+                                    let target = file.location.clone();
+                                    CatalogPublishOutcome::Failed {
+                                        error: e,
+                                        published: vec![],
+                                        remaining: Some(file),
+                                        uncertain: Some((
+                                            Arc::clone(table_store_ref),
+                                            table_store_url_ref.clone(),
+                                            target,
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(PUBLISH_CONCURRENCY)
+            .collect()
+            .await;
+
         let mut published: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
         let mut remaining: Vec<StagedFile> = Vec::new();
         let mut publish_error: Option<DataFusionError> = None;
-        let mut uncertain_dest: Option<(Arc<dyn ObjectStore>, ObjectStoreUrl, Path)> = None;
+        let mut uncertain_dests: Vec<(Arc<dyn ObjectStore>, ObjectStoreUrl, Path)> = Vec::new();
 
-        for (idx, (file, (dest_store_url, dest_path))) in
-            files.iter().zip(prepared.destinations.iter()).enumerate()
-        {
-            if publish_error.is_some() {
-                remaining.push(file.clone());
-                continue;
-            }
-            if same_physical_store(dest_store_url, &table_store_url) && dest_path == &file.location
-            {
-                match self
-                    .publisher
-                    .publish(&self.table_path, &self.write_id, file)
-                    .await
-                {
-                    Ok(()) => {
-                        published
-                            .entry(table_store_url.clone())
-                            .or_default()
-                            .push(file.location.clone());
-                    }
-                    Err(e) => {
-                        remaining.push(file.clone());
-                        publish_error = Some(e);
-                    }
+        for outcome in outcomes {
+            match outcome {
+                CatalogPublishOutcome::Published(store_url, path) => {
+                    published.entry(store_url).or_default().push(path);
                 }
-            } else if same_physical_store(dest_store_url, &table_store_url)
-                && matches!(file.publish, Publish::Rename(_))
-            {
-                let mut relocated = file.clone();
-                relocated.location = dest_path.clone();
-                match self
-                    .publisher
-                    .publish(&self.table_path, &self.write_id, &relocated)
-                    .await
-                {
-                    Ok(()) => {
-                        published
-                            .entry(table_store_url.clone())
-                            .or_default()
-                            .push(dest_path.clone());
+                CatalogPublishOutcome::Failed {
+                    error,
+                    published: extra,
+                    remaining: rem,
+                    uncertain,
+                } => {
+                    if publish_error.is_none() {
+                        publish_error = Some(error);
                     }
-                    Err(e) => {
-                        // Record the relocated destination so `abort_unpublished` probes
-                        // the actual target path if the rename succeeded before failing.
-                        remaining.push(relocated);
-                        publish_error = Some(e);
+                    for (store_url, path) in extra {
+                        published.entry(store_url).or_default().push(path);
                     }
-                }
-            } else {
-                let dest_store = match prepared.stores.get(dest_store_url) {
-                    Some(store) => Arc::clone(store),
-                    None => match context.runtime_env().object_store(dest_store_url) {
-                        Ok(store) => store,
-                        Err(e) => {
-                            remaining.extend(files[idx..].iter().cloned());
-                            publish_error = Some(e);
-                            break;
-                        }
-                    },
-                };
-                match &file.publish {
-                    Publish::Rename(id) => {
-                        let staged_src = staged_file_path(&self.table_path, &self.write_id, id);
-                        match publish_object_to_store(
-                            &table_store,
-                            &table_store_url,
-                            &staged_src,
-                            &dest_store,
-                            dest_store_url,
-                            dest_path,
-                            use_atomic_rename,
-                        )
-                        .await
-                        {
-                            Ok(outcome) => {
-                                published
-                                    .entry(dest_store_url.clone())
-                                    .or_default()
-                                    .push(dest_path.clone());
-                                if outcome == PublishMoveOutcome::Copied
-                                    && let Err(e) = table_store.delete(&staged_src).await
-                                {
-                                    needs_leftover_sweep.store(true, Ordering::Release);
-                                    log::warn!(
-                                        "failed to remove staged file {} after copy to {}: {e}",
-                                        staged_src,
-                                        dest_path
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                uncertain_dest = Some((
-                                    Arc::clone(&dest_store),
-                                    dest_store_url.clone(),
-                                    dest_path.clone(),
-                                ));
-                                remaining.push(file.clone());
-                                publish_error = Some(e);
-                            }
-                        }
+                    if let Some(rem) = rem {
+                        remaining.push(rem);
                     }
-                    Publish::Multipart { .. } => {
-                        match self
-                            .publisher
-                            .publish(&self.table_path, &self.write_id, file)
-                            .await
-                        {
-                            Ok(()) => {
-                                match publish_object_to_store(
-                                    &table_store,
-                                    &table_store_url,
-                                    &file.location,
-                                    &dest_store,
-                                    dest_store_url,
-                                    dest_path,
-                                    false,
-                                )
-                                .await
-                                {
-                                    Ok(PublishMoveOutcome::Renamed) => {
-                                        published
-                                            .entry(dest_store_url.clone())
-                                            .or_default()
-                                            .push(dest_path.clone());
-                                    }
-                                    Ok(PublishMoveOutcome::Copied) => {
-                                        published
-                                            .entry(dest_store_url.clone())
-                                            .or_default()
-                                            .push(dest_path.clone());
-                                        if let Err(e) = table_store.delete(&file.location).await {
-                                            published
-                                                .entry(table_store_url.clone())
-                                                .or_default()
-                                                .push(file.location.clone());
-                                            publish_error = Some(e.into());
-                                        }
-                                    }
-                                    Err(e) => {
-                                        published
-                                            .entry(table_store_url.clone())
-                                            .or_default()
-                                            .push(file.location.clone());
-                                        uncertain_dest = Some((
-                                            Arc::clone(&dest_store),
-                                            dest_store_url.clone(),
-                                            dest_path.clone(),
-                                        ));
-                                        publish_error = Some(e);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                remaining.push(file.clone());
-                                publish_error = Some(e);
-                            }
-                        }
+                    if let Some(u) = uncertain {
+                        uncertain_dests.push(u);
                     }
                 }
             }
@@ -1186,19 +1291,38 @@ impl WriteCommit {
                     .extend(extra_published);
             }
             let mut probe_error: Option<DataFusionError> = None;
-            if let Some((dest_store, dest_store_url, dest_path)) = uncertain_dest {
+            for (dest_store, dest_store_url, dest_path) in uncertain_dests {
+                if published
+                    .get(&dest_store_url)
+                    .is_some_and(|paths| paths.contains(&dest_path))
+                {
+                    continue;
+                }
                 match probe_destination_exists(&dest_store, &dest_path).await {
                     Ok(true) => {
                         published.entry(dest_store_url).or_default().push(dest_path);
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        probe_error = Some(err);
+                        if probe_error.is_none() {
+                            probe_error = Some(err);
+                        }
                     }
                 }
             }
             let deleted = delete_objects_by_store(&prepared.stores, &context, &published).await;
-            let restored = match (deleted, probe_error, prepared.has_success_file) {
+            let restored_aside = restore_moved_aside_by_store(
+                &prepared.stores,
+                &context,
+                &prepared.destinations,
+                moved_aside,
+            )
+            .await;
+            let restored = match (
+                deleted.and(restored_aside),
+                probe_error,
+                prepared.has_success_file,
+            ) {
                 (Ok(()), None, true) => table_store
                     .put(&success_file, PutPayload::default())
                     .await
@@ -1227,7 +1351,14 @@ impl WriteCommit {
                 return Err(error);
             }
             let deleted = delete_objects_by_store(&prepared.stores, &context, &published).await;
-            let restored = match (deleted, prepared.has_success_file) {
+            let restored_aside = restore_moved_aside_by_store(
+                &prepared.stores,
+                &context,
+                &prepared.destinations,
+                moved_aside,
+            )
+            .await;
+            let restored = match (deleted.and(restored_aside), prepared.has_success_file) {
                 (Ok(()), true) => table_store
                     .put(&success_file, PutPayload::default())
                     .await
@@ -1388,6 +1519,10 @@ impl WriteCommitGate {
 
     pub(crate) fn persisted_input(&self) -> bool {
         self.persisted_input
+    }
+
+    pub(crate) fn is_publishing(&self) -> bool {
+        matches!(self.state().phase, CommitGatePhase::Publishing)
     }
 
     pub(crate) fn begin_publish(&self) -> Result<()> {
@@ -3307,7 +3442,9 @@ mod tests {
                         Err(_) => vec![],
                     };
                     assert!(
-                        root_names.iter().all(|name| !is_staged_name(name)),
+                        root_names
+                            .iter()
+                            .all(|name| !crate::listing::staging::is_staged_name(name)),
                         "{root_names:?}"
                     );
                 };

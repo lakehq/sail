@@ -658,8 +658,7 @@ impl DataSourceRegistry {
             | "org.apache.spark.sql.execution.datasources.csv"
             | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
             | "org.apache.spark.sql.execution.datasources.csv.csvfileformat" => "csv",
-            "textfile"
-            | "org.apache.spark.sql.text"
+            "org.apache.spark.sql.text"
             | "org.apache.spark.sql.text.defaultsource"
             | "org.apache.spark.sql.execution.datasources.text"
             | "org.apache.spark.sql.execution.datasources.text.defaultsource"

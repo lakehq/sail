@@ -479,6 +479,14 @@ def test_staged_overwrite_preserves_old_files_on_publish_failure(spark, tmp_path
         orig_mode = dir_b.stat().st_mode
         dir_b.chmod(0o555)
         try:
+            probe = dir_b / ".perm_probe"
+            try:
+                probe.write_text("x")
+            except PermissionError:
+                pass
+            else:
+                probe.unlink(missing_ok=True)
+                pytest.skip("filesystem permissions not enforced (running as root)")
             spark.conf.set(conf_key, "dynamic")
             with pytest.raises(Exception, match=r"(?i)permission|denied|unable"):
                 spark.sql(f"INSERT OVERWRITE {table} VALUES (10, 'a'), (20, 'b')")
@@ -1161,5 +1169,121 @@ def test_reject_incompatible_compression_append(spark, tmp_path, file_format):
             df.write.format(file_format).option("compression", "gzip").mode("append").insertInto(table)
         # Table remains readable without mixed-compression errors.
         assert spark.table(table).collect() == [(1, "one", 1)]
+
+        # Overwriting the partition with gzip succeeds because no uncompressed files remain.
+        df.write.format(file_format).option("compression", "gzip").mode("overwrite").insertInto(table)
+        assert spark.table(table).collect() == [(2, "two", 1)]
+
+        # Appending gzip into the now-gzip partition succeeds, while uncompressed append is rejected.
+        df_more = spark.createDataFrame([(3, "three", 1)], "id INT, label STRING, p INT")
+        df_more.write.format(file_format).option("compression", "gzip").mode("append").insertInto(table)
+        assert sorted(spark.table(table).collect()) == [(2, "two", 1), (3, "three", 1)]
+        with pytest.raises(Exception, match="incompatible option 'compression'"):
+            df_more.write.format(file_format).mode("append").insertInto(table)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_replace_table_with_spark_provider_alias_and_unpartitioned_replacement(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "replace_provider_alias"
+    table = f"test_db.{name}"
+    location = tmp_path / name
+
+    df1 = spark.createDataFrame([(1, "a"), (2, "b")], "id INT, p STRING")
+    try:
+        df1.write.format("org.apache.spark.sql.parquet").mode("overwrite").partitionBy("p").option(
+            "path", location.as_uri()
+        ).saveAsTable(table)
+        assert sorted(spark.table(table).collect()) == [(1, "a"), (2, "b")]
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("a",), ("b",)}
+
+        # Replace partitioned table with an unpartitioned table while partitionOverwriteMode=dynamic.
+        conf_key = "spark.sql.sources.partitionOverwriteMode"
+        previous = spark.conf.get(conf_key)
+        try:
+            spark.conf.set(conf_key, "dynamic")
+            df2 = spark.createDataFrame([(10, "x")], "id INT, label STRING")
+            df2.write.format("org.apache.spark.sql.parquet").mode("overwrite").option(
+                "path", location.as_uri()
+            ).saveAsTable(table)
+            assert spark.table(table).collect() == [(10, "x")]
+            assert _list_glue_partitions(glue, name) == []
+        finally:
+            spark.conf.set(conf_key, previous)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_partial_static_overwrite_in_dynamic_mode(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "partial_static_dynamic"
+    table = f"test_db.{name}"
+    location = tmp_path / name
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, p1 INT, p2 STRING) USING parquet "
+        f"PARTITIONED BY (p1, p2) LOCATION '{location.as_uri()}'"
+    )
+    conf_key = "spark.sql.sources.partitionOverwriteMode"
+    previous = spark.conf.get(conf_key)
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'a')")
+        spark.conf.set(conf_key, "dynamic")
+        # Only touched partition (1, 'a') is replaced. (1, 'b') and (2, 'a') remain intact.
+        spark.sql(f"INSERT OVERWRITE {table} PARTITION (p1 = 1, p2) VALUES (10, 'a')")
+        assert sorted(spark.table(table).collect()) == [(2, 1, "b"), (3, 2, "a"), (10, 1, "a")]
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {
+            ("1", "a"),
+            ("1", "b"),
+            ("2", "a"),
+        }
+        # Empty write in dynamic mode leaves all existing partitions untouched.
+        spark.sql(f"INSERT OVERWRITE {table} PARTITION (p1 = 1, p2) SELECT 0, 'a' WHERE false")
+        assert sorted(spark.table(table).collect()) == [(2, 1, "b"), (3, 2, "a"), (10, 1, "a")]
+    finally:
+        spark.conf.set(conf_key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_empty_binary_partition_value_and_static_rejection(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "empty_binary_partition"
+    table = f"test_db.{name}"
+    location = tmp_path / name
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, b BINARY) USING parquet PARTITIONED BY (b) LOCATION '{location.as_uri()}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, X''), (2, X'6162')")
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {
+            ("__HIVE_DEFAULT_PARTITION__",),
+            ("ab",),
+        }
+        rows = sorted(
+            ((r.id, bytes(r.b) if r.b is not None else None) for r in spark.table(table).collect()),
+            key=lambda x: x[0],
+        )
+        assert rows == [(1, None), (2, b"ab")]
+
+        with pytest.raises(Exception, match="empty string"):
+            spark.sql(f"INSERT INTO {table} PARTITION (b = '') VALUES (3)")
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_full_overwrite_stages_aside_blocking_regular_file(spark, tmp_path):
+    name = "blocking_file_overwrite"
+    table = f"test_db.{name}"
+    location = tmp_path / name
+    location.mkdir(parents=True)
+    # Regular file at `p=1` blocks creating `p=1/part-*.parquet` unless staged aside.
+    (location / "p=1").write_text("stale")
+
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING parquet PARTITIONED BY (p) LOCATION '{location.as_uri()}'")
+    try:
+        spark.sql(f"INSERT OVERWRITE {table} VALUES (1, 1)")
+        assert spark.table(table).collect() == [(1, 1)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

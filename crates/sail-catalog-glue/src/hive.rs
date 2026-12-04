@@ -79,19 +79,19 @@ pub(crate) async fn create_hive_table(
             .await;
         match existing {
             Ok(output) => {
-                let existing_table = output.table();
-                if let Some(existing_table) = existing_table
-                    && existing_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
-                {
+                let Some(existing_table) = output.table() else {
+                    return Err(CatalogError::External(format!(
+                        "Glue GetTable returned an empty table descriptor for '{database_name}.{table}'"
+                    )));
+                };
+                if existing_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
                     return Err(CatalogError::AlreadyExists(
                         CatalogObject::View,
                         table.to_string(),
                     ));
                 }
 
-                let existing_partition_keys = existing_table
-                    .map(|t| t.partition_keys())
-                    .unwrap_or_default();
+                let existing_partition_keys = existing_table.partition_keys();
                 let new_partition_keys = table_input.partition_keys();
                 let partition_keys_changed = existing_partition_keys.len()
                     != new_partition_keys.len()
@@ -99,13 +99,24 @@ pub(crate) async fn create_hive_table(
                         .iter()
                         .zip(new_partition_keys.iter())
                         .any(|(old_pk, new_pk)| {
+                            let old_type = old_pk
+                                .r#type()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("string");
+                            let new_type = new_pk
+                                .r#type()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("string");
                             !old_pk.name().eq_ignore_ascii_case(new_pk.name())
-                                || old_pk.r#type() != new_pk.r#type()
+                                || !old_type.eq_ignore_ascii_case(new_type)
                         });
 
                 // When partition keys change (especially arity), AWS Glue requires deleting old
                 // partitions under the previous PartitionKeys schema before UpdateTable. Snapshot
-                // full Partition records so a rejected UpdateTable can restore them.
+                // full Partition records so a rejected UpdateTable can restore them if the table
+                // still exists at the expected version. AWS Glue has no atomic table-and-partition
+                // replace API, so a concurrent table replace racing with pre-drop cannot be rolled
+                // back safely and is reported as CommitStateUnknown.
                 let mut pre_dropped_partitions: Vec<Partition> = Vec::new();
                 if partition_keys_changed {
                     pre_dropped_partitions =
@@ -131,9 +142,7 @@ pub(crate) async fn create_hive_table(
                     }
                 }
 
-                let expected_version_id = existing_table
-                    .and_then(|t| t.version_id())
-                    .map(str::to_string);
+                let expected_version_id = existing_table.version_id().map(str::to_string);
                 let mut update = client
                     .update_table()
                     .set_catalog_id(provider.catalog_id())
@@ -145,16 +154,29 @@ pub(crate) async fn create_hive_table(
                 if let Err(sdk_err) = update.send().await {
                     let err_detail = DisplayErrorContext(&sdk_err).to_string();
                     let service_err = sdk_err.as_service_error();
-                    let definite_error = if service_err
-                        .is_some_and(|e| e.is_concurrent_modification_exception())
-                    {
-                        Some(CatalogError::Conflict(format!(
+                    if service_err.is_some_and(|e| e.is_entity_not_found_exception()) {
+                        return Err(CatalogError::External(format!(
+                            "Failed to update table during replace: {err_detail}"
+                        )));
+                    }
+                    if service_err.is_some_and(|e| e.is_concurrent_modification_exception()) {
+                        if !pre_dropped_partitions.is_empty() {
+                            return Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Concurrent Glue update during table replace for \
+                                    '{database_name}.{table}' after pre-dropping old partitions: \
+                                    {err_detail}"
+                                )
+                                .into(),
+                            ));
+                        }
+                        return Err(CatalogError::Conflict(format!(
                             "Concurrent Glue update during table replace for '{database_name}.{table}': {err_detail}"
-                        )))
-                    } else if service_err.is_some_and(|e| {
-                        e.is_invalid_input_exception()
-                            || e.is_entity_not_found_exception()
-                            || e.code() == Some("AccessDeniedException")
+                        )));
+                    }
+                    let mut version_unchanged = false;
+                    let definite_error = if service_err.is_some_and(|e| {
+                        e.is_invalid_input_exception() || e.code() == Some("AccessDeniedException")
                     }) {
                         Some(CatalogError::External(format!(
                             "Failed to update table during replace: {err_detail}"
@@ -175,6 +197,7 @@ pub(crate) async fn create_hive_table(
                                 .map(str::to_string)
                                 == expected_version_id
                         {
+                            version_unchanged = true;
                             Some(CatalogError::External(format!(
                                 "Failed to update table during replace: {err_detail}"
                             )))
@@ -183,8 +206,40 @@ pub(crate) async fn create_hive_table(
                         }
                     };
                     if let Some(err) = definite_error {
-                        if !pre_dropped_partitions.is_empty()
-                            && let Err(restore_err) = restore_glue_partitions(
+                        if !pre_dropped_partitions.is_empty() {
+                            // Confirm the table still exists at the pre-replace version before
+                            // restoring old partitions so a concurrent replace is never corrupted.
+                            let safe_to_restore = if version_unchanged {
+                                true
+                            } else {
+                                let readback = client
+                                    .get_table()
+                                    .set_catalog_id(provider.catalog_id())
+                                    .database_name(&database_name)
+                                    .name(table)
+                                    .send()
+                                    .await;
+                                match readback {
+                                    Ok(readback_output) => match expected_version_id.as_deref() {
+                                        Some(expected) => {
+                                            readback_output.table().and_then(|t| t.version_id())
+                                                == Some(expected)
+                                        }
+                                        None => readback_output.table().is_some(),
+                                    },
+                                    Err(_) => false,
+                                }
+                            };
+                            if !safe_to_restore {
+                                return Err(CatalogError::CommitStateUnknown(
+                                    format!(
+                                        "Glue table replace failed ({err}), and table version \
+                                        could not be confirmed before restoring pre-dropped partitions"
+                                    )
+                                    .into(),
+                                ));
+                            }
+                            if let Err(restore_err) = restore_glue_partitions(
                                 client,
                                 provider.catalog_id(),
                                 &database_name,
@@ -192,14 +247,15 @@ pub(crate) async fn create_hive_table(
                                 pre_dropped_partitions,
                             )
                             .await
-                        {
-                            return Err(CatalogError::CommitStateUnknown(
-                                format!(
-                                    "Glue table replace failed ({err}), and previously dropped \
-                                    partitions could not be restored: {restore_err}"
-                                )
-                                .into(),
-                            ));
+                            {
+                                return Err(CatalogError::CommitStateUnknown(
+                                    format!(
+                                        "Glue table replace failed ({err}), and previously dropped \
+                                        partitions could not be restored: {restore_err}"
+                                    )
+                                    .into(),
+                                ));
+                            }
                         }
                         return Err(err);
                     }
@@ -444,7 +500,7 @@ async fn restore_glue_partitions(
 fn is_deferred_hive_replace_format(format: &str) -> bool {
     let normalized = format.trim().to_ascii_lowercase();
     !matches!(normalized.as_str(), "delta" | "iceberg")
-        && crate::provider::is_file_provider_for_partition_inference(&normalized)
+        && HiveCatalogFormat::from_format(&normalized).is_ok()
 }
 
 /// Validates CreateTableOptions for Hive-style tables.
@@ -458,6 +514,7 @@ pub(crate) fn validate_hive_create_table_options(
             "AWS Glue catalog does not support REPLACE".to_string(),
         ));
     }
+    HiveCatalogFormat::from_format(&options.format)?;
     if !options.constraints.is_empty() {
         return Err(CatalogError::NotSupported(
             "AWS Glue catalog does not support CONSTRAINT".to_string(),
@@ -615,10 +672,10 @@ fn build_table_input(
     logical_format: &str,
 ) -> CatalogResult<TableInput> {
     let mut parameters: HashMap<String, String> = properties.into_iter().collect();
-    if logical_format.eq_ignore_ascii_case("delta") {
+    if logical_format.eq_ignore_ascii_case("delta") || logical_format.eq_ignore_ascii_case("text") {
         parameters.insert(
             SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
-            "delta".to_string(),
+            logical_format.to_ascii_lowercase(),
         );
     }
 

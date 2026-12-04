@@ -36,9 +36,17 @@ use crate::{hive, iceberg, managed_table};
 
 fn normalize_location_for_comparison(location: &str) -> String {
     let trimmed = location.trim().trim_end_matches('/');
-    if let Some(path) = trimmed.strip_prefix("file://") {
-        format!("file://{}", path.trim_end_matches('/'))
-    } else if let Some(path) = trimmed.strip_prefix("file:/") {
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = &trimmed[7..];
+        if let Some(after_host) = rest.strip_prefix("localhost/").or_else(|| {
+            (rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/")).then(|| &rest[10..])
+        }) {
+            format!("file:///{}", after_host.trim_end_matches('/'))
+        } else {
+            format!("file://{}", rest.trim_end_matches('/'))
+        }
+    } else if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("file:/") {
+        let path = &trimmed[6..];
         format!(
             "file:///{}",
             path.trim_start_matches('/').trim_end_matches('/')
@@ -354,12 +362,9 @@ impl GlueCatalogProvider {
         if is_csv_format(&format) {
             for (key, value) in csv_read_options(storage, table.parameters(), true) {
                 let option = format!("option.{key}");
-                let has_existing = properties.iter().any(|(k, _)| {
-                    k.eq_ignore_ascii_case(&option)
-                        || (key == "delimiter" && k.eq_ignore_ascii_case("option.sep"))
-                        || (key.eq_ignore_ascii_case("nullValue")
-                            && k.eq_ignore_ascii_case("option.null_value"))
-                });
+                let has_existing = properties
+                    .iter()
+                    .any(|(k, _)| csv_table_property_matches_option(k, &key));
                 if !has_existing {
                     properties.push((option, value));
                 }
@@ -552,6 +557,100 @@ fn hive_storage_format(storage: Option<&StorageDescriptor>) -> String {
     .to_string()
 }
 
+fn canonical_csv_option_name(key: &str) -> Option<&'static str> {
+    match key.to_ascii_lowercase().as_str() {
+        "delimiter" | "sep" => Some("delimiter"),
+        "quote" => Some("quote"),
+        "escape" => Some("escape"),
+        "header" => Some("header"),
+        "nullvalue" | "null_value" => Some("nullValue"),
+        "compression" | "codec" => Some("compression"),
+        "multiline" | "multi_line" => Some("multiLine"),
+        "comment" => Some("comment"),
+        "linesep" | "line_sep" | "terminator" => Some("lineSep"),
+        "nullregex" | "null_regex" => Some("nullRegex"),
+        "inferschema" | "infer_schema" => Some("inferSchema"),
+        "schemainfermaxrecords" | "schema_infer_max_records" => Some("schemaInferMaxRecords"),
+        "allowtruncatedrows" | "allow_truncated_rows" => Some("allowTruncatedRows"),
+        "mode" => Some("mode"),
+        _ => None,
+    }
+}
+
+fn is_csv_writer_compatible_option(key: &str) -> bool {
+    matches!(
+        canonical_csv_option_name(key),
+        Some("delimiter" | "quote" | "escape" | "header" | "nullValue" | "compression")
+    )
+}
+
+fn normalize_compression_option(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("uncompressed")
+    {
+        "UNCOMPRESSED".to_string()
+    } else {
+        trimmed.to_ascii_uppercase()
+    }
+}
+
+fn csv_table_property_matches_option(property_key: &str, option_key: &str) -> bool {
+    let Some(prop_option) = property_key.strip_prefix("option.").or_else(|| {
+        (property_key.len() > 7 && property_key[..7].eq_ignore_ascii_case("option."))
+            .then(|| &property_key[7..])
+    }) else {
+        return false;
+    };
+    if prop_option.eq_ignore_ascii_case(option_key) {
+        return true;
+    }
+    match (
+        canonical_csv_option_name(prop_option),
+        canonical_csv_option_name(option_key),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn csv_table_option_overrides(
+    table_parameters: Option<&HashMap<String, String>>,
+) -> Vec<(String, String)> {
+    let Some(params) = table_parameters else {
+        return vec![];
+    };
+    let mut overrides: Vec<(String, String)> = Vec::new();
+    for (key, value) in params {
+        let Some(opt) = key.strip_prefix("option.").or_else(|| {
+            (key.len() > 7 && key[..7].eq_ignore_ascii_case("option.")).then(|| &key[7..])
+        }) else {
+            continue;
+        };
+        if let Some(canonical) = canonical_csv_option_name(opt) {
+            if let Some((_, existing)) = overrides
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case(canonical))
+            {
+                *existing = value.clone();
+            } else {
+                overrides.push((canonical.to_string(), value.clone()));
+            }
+        }
+    }
+    overrides
+}
+
+fn serde_key_canonical_csv_option(serde_key: &str) -> Option<&'static str> {
+    match serde_key {
+        "separatorChar" | "field.delim" => Some("delimiter"),
+        "quoteChar" => Some("quote"),
+        "escapeChar" | "escape.delim" => Some("escape"),
+        other => canonical_csv_option_name(other),
+    }
+}
+
 fn csv_read_options(
     storage: Option<&StorageDescriptor>,
     table_parameters: Option<&HashMap<String, String>>,
@@ -581,13 +680,16 @@ fn csv_read_options(
                     options.push((option.to_string(), value.clone()));
                 }
             }
-        } else if is_csv_table && is_lazy_simple {
+        }
+        if is_csv_table && (is_lazy_simple || serde_lib.is_none()) {
             for (property, option) in [
                 ("field.delim", "delimiter"),
                 ("quoteChar", "quote"),
                 ("escape.delim", "escape"),
             ] {
-                if let Some(value) = params.get(property) {
+                if let Some(value) = params.get(property)
+                    && !options.iter().any(|(k, _)| k.eq_ignore_ascii_case(option))
+                {
                     options.push((option.to_string(), value.clone()));
                 }
             }
@@ -600,6 +702,24 @@ fn csv_read_options(
                 ("escape", "escape"),
                 ("header", "header"),
                 ("nullValue", "nullValue"),
+                ("null_value", "nullValue"),
+                ("compression", "compression"),
+                ("codec", "compression"),
+                ("multiLine", "multiLine"),
+                ("multi_line", "multiLine"),
+                ("comment", "comment"),
+                ("lineSep", "lineSep"),
+                ("line_sep", "lineSep"),
+                ("terminator", "lineSep"),
+                ("nullRegex", "nullRegex"),
+                ("null_regex", "nullRegex"),
+                ("inferSchema", "inferSchema"),
+                ("infer_schema", "inferSchema"),
+                ("schemaInferMaxRecords", "schemaInferMaxRecords"),
+                ("schema_infer_max_records", "schemaInferMaxRecords"),
+                ("allowTruncatedRows", "allowTruncatedRows"),
+                ("allow_truncated_rows", "allowTruncatedRows"),
+                ("mode", "mode"),
             ] {
                 if let Some((_, value)) = params
                     .iter()
@@ -629,8 +749,7 @@ fn csv_read_options(
     options
 }
 
-fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
-    let storage = partition.storage_descriptor();
+fn storage_uses_placeholder_lazy_simple(storage: Option<&StorageDescriptor>) -> bool {
     let serde = storage
         .and_then(|sd| sd.serde_info())
         .and_then(|s| s.serialization_library())
@@ -646,6 +765,33 @@ fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
             || s == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerde"
     });
     let text = HiveStorageFormat::textfile();
+    is_lazy_simple
+        && input.is_none_or(|i| i == text.input_format)
+        && output.is_none_or(|o| o == text.output_format)
+}
+
+fn table_uses_placeholder_lazy_simple(table: &Table) -> bool {
+    table_provider_format(table.parameters()).is_some()
+        && table_classification_format(table.parameters()).is_none()
+        && storage_uses_placeholder_lazy_simple(table.storage_descriptor())
+}
+
+fn registered_file_partition(
+    partition: Partition,
+    inherit_lazy_simple: bool,
+) -> CatalogFilePartition {
+    let storage = partition.storage_descriptor();
+    let serde = storage
+        .and_then(|sd| sd.serde_info())
+        .and_then(|s| s.serialization_library())
+        .filter(|s| !s.is_empty());
+    let input = storage
+        .and_then(|sd| sd.input_format())
+        .filter(|s| !s.is_empty());
+    let output = storage
+        .and_then(|sd| sd.output_format())
+        .filter(|s| !s.is_empty());
+    let text = HiveStorageFormat::textfile();
     let format = if serde.is_none() && input.is_none() && output.is_none() {
         PartitionFileFormat::Inherit
     } else if serde.is_none()
@@ -657,12 +803,11 @@ fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
         } else {
             PartitionFileFormat::HiveText
         }
-    } else if is_lazy_simple
-        && input.is_none_or(|i| i == text.input_format)
-        && output.is_none_or(|o| o == text.output_format)
-    {
+    } else if storage_uses_placeholder_lazy_simple(storage) {
         if let Some(classification) = table_classification_format(partition.parameters()) {
             PartitionFileFormat::Explicit(classification)
+        } else if inherit_lazy_simple {
+            PartitionFileFormat::Inherit
         } else {
             PartitionFileFormat::HiveLazySimple
         }
@@ -1505,12 +1650,12 @@ impl CatalogProvider for GlueCatalogProvider {
             return Ok(None);
         }
         let client = self.get_client().await?;
-        let database = Self::database_name(database)?;
+        let database_name = Self::database_name(database)?;
         if let Some(values) = partition_values.iter().cloned().collect::<Option<Vec<_>>>() {
             let response = client
                 .get_partition()
                 .set_catalog_id(self.catalog_id())
-                .database_name(database)
+                .database_name(database_name)
                 .table_name(table)
                 .set_partition_values(Some(values))
                 .send()
@@ -1520,7 +1665,14 @@ impl CatalogProvider for GlueCatalogProvider {
                     let partition = page.partition.ok_or_else(|| {
                         CatalogError::External("Empty Glue partition response".into())
                     })?;
-                    Ok(Some(vec![registered_file_partition(partition)]))
+                    let mut registered = registered_file_partition(partition, false);
+                    if matches!(registered.format, PartitionFileFormat::HiveLazySimple) {
+                        let glue_table = self.fetch_table(database, table).await?;
+                        if table_uses_placeholder_lazy_simple(&glue_table) {
+                            registered.format = PartitionFileFormat::Inherit;
+                        }
+                    }
+                    Ok(Some(vec![registered]))
                 }
                 Err(error)
                     if error
@@ -1537,12 +1689,13 @@ impl CatalogProvider for GlueCatalogProvider {
         let mut pages = client
             .get_partitions()
             .set_catalog_id(self.catalog_id())
-            .database_name(database)
+            .database_name(database_name)
             .table_name(table)
             .exclude_column_schema(true)
             .into_paginator()
             .send();
         let mut partitions = Vec::new();
+        let mut inherit_lazy_simple: Option<bool> = None;
         while let Some(page) =
             pages.next().await.transpose().map_err(|e| {
                 CatalogError::External(format!("Failed to list Glue partitions: {e}"))
@@ -1559,7 +1712,19 @@ impl CatalogProvider for GlueCatalogProvider {
                     .zip(partition.values())
                     .all(|(key, value)| key.as_ref().is_none_or(|v| v == value))
                 {
-                    partitions.push(registered_file_partition(partition));
+                    let mut registered =
+                        registered_file_partition(partition, inherit_lazy_simple.unwrap_or(false));
+                    if matches!(registered.format, PartitionFileFormat::HiveLazySimple)
+                        && inherit_lazy_simple.is_none()
+                    {
+                        let glue_table = self.fetch_table(database, table).await?;
+                        let inherits = table_uses_placeholder_lazy_simple(&glue_table);
+                        inherit_lazy_simple = Some(inherits);
+                        if inherits {
+                            registered.format = PartitionFileFormat::Inherit;
+                        }
+                    }
+                    partitions.push(registered);
                 }
             }
         }
@@ -1581,19 +1746,49 @@ impl CatalogProvider for GlueCatalogProvider {
         let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
         let glue_table = self.fetch_table(database, table).await?;
+        let inherit_lazy_simple = table_uses_placeholder_lazy_simple(&glue_table);
         let expected_table_format = canonical_file_format(&table_format(&glue_table));
-        let table_csv_options = if expected_table_format == "csv" {
-            csv_read_options(
-                glue_table.storage_descriptor(),
-                glue_table.parameters(),
-                true,
-            )
+        let csv_option_overrides = if expected_table_format == "csv" {
+            csv_table_option_overrides(glue_table.parameters())
         } else {
             vec![]
         };
-        let base_sd = glue_table
+        let table_csv_options = if expected_table_format == "csv" {
+            let mut opts = csv_read_options(
+                glue_table.storage_descriptor(),
+                glue_table.parameters(),
+                true,
+            );
+            for (key, value) in &csv_option_overrides {
+                if let Some((_, existing)) =
+                    opts.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key))
+                {
+                    *existing = value.clone();
+                } else {
+                    opts.push((key.clone(), value.clone()));
+                }
+            }
+            opts
+        } else {
+            vec![]
+        };
+        let mut base_sd = glue_table
             .storage_descriptor
             .unwrap_or_else(|| StorageDescriptor::builder().build());
+        if !csv_option_overrides.is_empty()
+            && let Some(serde) = base_sd.serde_info.as_mut()
+            && let Some(params) = serde.parameters.as_mut()
+        {
+            // Drop CSV SerDe parameters that are overridden by table `option.*` properties so
+            // newly registered partitions do not re-assert stale SerDe options on subsequent reads.
+            params.retain(|k, _| {
+                serde_key_canonical_csv_option(k).is_none_or(|canonical| {
+                    !csv_option_overrides
+                        .iter()
+                        .any(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
+                })
+            });
+        }
         let partition_parameters = glue_table
             .parameters
             .as_ref()
@@ -1686,7 +1881,7 @@ impl CatalogProvider for GlueCatalogProvider {
                         .and_then(|sd| sd.location())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let registered = registered_file_partition(winning);
+                    let registered = registered_file_partition(winning, inherit_lazy_simple);
                     let winning_format =
                         canonical_file_format(&registered.format.resolve(&expected_table_format));
                     if winning_format != expected_table_format {
@@ -1710,15 +1905,21 @@ impl CatalogProvider for GlueCatalogProvider {
                             }
                         }
                         for (key, partition_val) in &effective_options {
+                            if !is_csv_writer_compatible_option(key) {
+                                continue;
+                            }
                             let writer_val = expected_options
                                 .iter()
                                 .find(|(k, _)| k.eq_ignore_ascii_case(key))
                                 .map(|(_, v)| v.as_str());
-                            let matches = if key.eq_ignore_ascii_case("header")
-                                || key.eq_ignore_ascii_case("compression")
-                            {
+                            let matches = if key.eq_ignore_ascii_case("header") {
                                 writer_val.is_some_and(|v| {
                                     v.trim().eq_ignore_ascii_case(partition_val.trim())
+                                })
+                            } else if key.eq_ignore_ascii_case("compression") {
+                                writer_val.is_some_and(|v| {
+                                    normalize_compression_option(v)
+                                        == normalize_compression_option(partition_val)
                                 })
                             } else {
                                 writer_val == Some(partition_val.as_str())
@@ -2457,7 +2658,7 @@ mod tests {
                 "csv".to_string(),
             )])))
             .build();
-        let registered = super::registered_file_partition(partition);
+        let registered = super::registered_file_partition(partition, false);
         assert_eq!(registered.values, vec!["2025".to_string()]);
         assert_eq!(registered.location, None);
         assert_eq!(registered.format.resolve("parquet"), "csv");
@@ -2528,10 +2729,13 @@ mod tests {
                     .build(),
             )
             .build();
-        let registered = super::registered_file_partition(partition);
+        let registered = super::registered_file_partition(partition.clone(), false);
         assert_eq!(registered.format.resolve("csv"), "csv");
         assert_eq!(registered.format.resolve("json"), "text");
         assert_eq!(registered.format.resolve("parquet"), "text");
+
+        let inherited = super::registered_file_partition(partition, true);
+        assert_eq!(inherited.format.resolve("json"), "json");
     }
 
     #[test]

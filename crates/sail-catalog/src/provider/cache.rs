@@ -277,12 +277,14 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
-        let status = self.inner.create_table(database, table, options).await?;
-        if let Some(c) = self.table_cache.as_ref() {
+        let result = self.inner.create_table(database, table, options).await;
+        if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+            && let Some(c) = self.table_cache.as_ref()
+        {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(status)
+        result
     }
 
     async fn register_iceberg_table(

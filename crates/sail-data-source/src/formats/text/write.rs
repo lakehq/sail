@@ -55,8 +55,15 @@ impl WriteFormat for TextWriteFormat {
             .options
             .clone()
             .into_table_options()
-            .map(|o| o.compression.to_string())
-            .unwrap_or_else(|_| self.options.compression.clone());
-        vec![("compression".to_string(), compression)]
+            .map(|o| crate::listing::catalog_commit::canonical_compression_name(o.compression))
+            .unwrap_or_else(|_| {
+                crate::listing::catalog_commit::normalize_compression_option(
+                    &self.options.compression,
+                )
+            });
+        vec![
+            ("lineSep".to_string(), self.options.line_sep.to_string()),
+            ("compression".to_string(), compression),
+        ]
     }
 }

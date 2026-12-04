@@ -343,7 +343,7 @@ impl PlanResolver<'_> {
                     sink_info.partition_by,
                     input_schema.as_ref(),
                     self.config.case_sensitive,
-                );
+                )?;
                 let should_rewrite_existing_delta_table_features =
                     !(matches!(&mode, WriteMode::ErrorIfExists | WriteMode::IgnoreIfExists)
                         || matches!(&mode, WriteMode::Replace { .. })
@@ -711,25 +711,11 @@ impl PlanResolver<'_> {
                             identity: None,
                         })
                         .collect();
-                    let partition_by: Vec<CatalogPartitionField> = partition_by
-                        .into_iter()
-                        .map(|mut field| {
-                            let resolved = columns
-                                .iter()
-                                .find(|col| col.name == field.column)
-                                .or_else(|| {
-                                    (!self.config.case_sensitive).then(|| {
-                                        columns.iter().find(|col| {
-                                            col.name.eq_ignore_ascii_case(&field.column)
-                                        })
-                                    })?
-                                });
-                            if let Some(col) = resolved {
-                                field.column = col.name.clone();
-                            }
-                            field
-                        })
-                        .collect();
+                    let partition_by = Self::resolve_partition_columns_against_schema(
+                        partition_by,
+                        input.schema().inner().as_ref(),
+                        self.config.case_sensitive,
+                    )?;
                     sink_info.partition_by = partition_by.clone();
                     // TODO: Revisit passing write options as table properties.
                     let properties: Vec<(String, String)> = sink_info
@@ -2246,28 +2232,47 @@ impl PlanResolver<'_> {
         partition_by: Vec<CatalogPartitionField>,
         schema: &Schema,
         case_sensitive: bool,
-    ) -> Vec<CatalogPartitionField> {
-        partition_by
-            .into_iter()
-            .map(|mut field| {
-                let resolved = schema
-                    .fields()
-                    .iter()
-                    .find(|f| f.name() == &field.column)
-                    .or_else(|| {
-                        (!case_sensitive).then(|| {
-                            schema
-                                .fields()
-                                .iter()
-                                .find(|f| f.name().eq_ignore_ascii_case(&field.column))
-                        })?
-                    });
-                if let Some(col) = resolved {
+    ) -> PlanResult<Vec<CatalogPartitionField>> {
+        let mut resolved_fields = Vec::with_capacity(partition_by.len());
+        let mut seen = Vec::with_capacity(partition_by.len());
+        for mut field in partition_by {
+            if case_sensitive {
+                if let Some(col) = schema.fields().iter().find(|f| f.name() == &field.column) {
                     field.column = col.name().clone();
                 }
-                field
-            })
-            .collect()
+            } else {
+                let mut matches = schema
+                    .fields()
+                    .iter()
+                    .filter(|f| f.name().eq_ignore_ascii_case(&field.column));
+                if let Some(first) = matches.next() {
+                    if matches.next().is_some() {
+                        return Err(PlanError::analysis(format!(
+                            "ambiguous partition column '{}'",
+                            field.column
+                        )));
+                    }
+                    field.column = first.name().clone();
+                }
+            }
+            let key = if case_sensitive {
+                field.column.clone()
+            } else {
+                field.column.to_ascii_lowercase()
+            };
+            if seen
+                .iter()
+                .any(|(existing, transform)| existing == &key && transform == &field.transform)
+            {
+                return Err(PlanError::analysis(format!(
+                    "duplicate partition column '{}'",
+                    field.column
+                )));
+            }
+            seen.push((key, field.transform));
+            resolved_fields.push(field);
+        }
+        Ok(resolved_fields)
     }
 
     fn take_listing_partition_overwrite_mode(

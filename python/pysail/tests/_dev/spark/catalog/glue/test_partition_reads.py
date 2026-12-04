@@ -627,7 +627,7 @@ def test_read_binary_and_tinyint_ansi_overflow_partition(spark, moto_endpoint, t
             TableName=name,
             PartitionInput={
                 "Values": ["hello", "7"],
-                "StorageDescriptor": {"Location": part_dir.as_uri()},
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
             },
         )
         rows = spark.table(f"test_db.{name}").collect()
@@ -638,7 +638,7 @@ def test_read_binary_and_tinyint_ansi_overflow_partition(spark, moto_endpoint, t
             TableName=name,
             PartitionInput={
                 "Values": ["overflow", "200"],
-                "StorageDescriptor": {"Location": part_dir.as_uri()},
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
             },
         )
         ansi = "spark.sql.ansi.enabled"
@@ -716,6 +716,109 @@ def test_read_csv_partition_explicit_zero_header_overrides_table_header(spark, m
             (1, "one", 1),
             (11, "eleven", 2),
             (12, "twelve", 2),
+        ]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_read_spark_json_table_with_placeholder_lazy_simple_serde(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "spark_json_placeholder_serde"
+    part_dir = tmp_path / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.json").write_text('{"id": 1, "label": "one"}\n')
+
+    # Spark persists `USING json` Glue tables with placeholder LazySimpleSerDe and no classification.
+    sd = {
+        "Columns": [
+            {"Name": "id", "Type": "int"},
+            {"Name": "label", "Type": "string"},
+        ],
+        "Location": tmp_path.as_uri(),
+        "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+        "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+        "SerdeInfo": {
+            "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+            "Parameters": {"path": tmp_path.as_uri()},
+        },
+    }
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"spark.sql.sources.provider": "json"},
+            "StorageDescriptor": sd,
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        part_sd = {**sd, "Location": f"file://{part_dir}"}
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["1"], "StorageDescriptor": part_sd},
+        )
+        assert spark.table(f"test_db.{name}").collect() == [(1, "one", 1)]
+
+        # Appending via Sail into the existing partition and a new partition must both succeed.
+        spark.sql(f"INSERT INTO test_db.{name} VALUES (2, 'two', 1), (3, 'three', 2)")  # noqa: S608
+        spark.sql(f"INSERT INTO test_db.{name} VALUES (4, 'four', 2)")  # noqa: S608
+        assert sorted(spark.table(f"test_db.{name}").collect()) == [
+            (1, "one", 1),
+            (2, "two", 1),
+            (3, "three", 2),
+            (4, "four", 2),
+        ]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_read_csv_serde_multiline_option_preserved(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "csv_serde_multiline"
+    part_dir = tmp_path / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text('1,"line1\nline2"\n')
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"spark.sql.sources.provider": "csv"},
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "text", "Type": "string"},
+                ],
+                "Location": tmp_path.as_uri(),
+                "SerdeInfo": {
+                    "Parameters": {
+                        "multiLine": "true",
+                        "path": tmp_path.as_uri(),
+                    },
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
+            },
+        )
+        assert spark.table(f"test_db.{name}").collect() == [(1, "line1\nline2", 1)]
+
+        # Reader-only `multiLine` option must not block appending rows to the partition.
+        spark.sql(f"INSERT INTO test_db.{name} VALUES (2, 'single', 1)")  # noqa: S608
+        assert sorted(spark.table(f"test_db.{name}").collect()) == [
+            (1, "line1\nline2", 1),
+            (2, "single", 1),
         ]
     finally:
         glue.delete_table(DatabaseName="test_db", Name=name)

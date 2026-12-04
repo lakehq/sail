@@ -565,8 +565,18 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             if let Some(table_only_options) = table_only_options
                 && !write_options.is_empty()
             {
+                let has_explicit_compression = table_only_options.iter().any(|layer| {
+                    matches!(layer, OptionLayer::TablePropertyList { items } if items.iter().any(|(k, _)| {
+                        k.eq_ignore_ascii_case("option.compression")
+                            || k.eq_ignore_ascii_case("option.codec")
+                    }))
+                });
                 let table_format = T::write(ctx, table_only_options)?;
-                commit.table_options = table_format.catalog_write_options();
+                let mut table_options = table_format.catalog_write_options();
+                if !has_explicit_compression {
+                    table_options.retain(|(k, _)| !k.eq_ignore_ascii_case("compression"));
+                }
+                commit.table_options = table_options;
             }
             commit.write_options = write_options;
         }

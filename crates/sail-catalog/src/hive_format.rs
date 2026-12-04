@@ -115,15 +115,30 @@ impl HiveCatalogFormat {
                 logical_format: "iceberg",
                 storage_format: HiveStorageFormat::parquet(),
             }),
-            "parquet" => Ok(Self {
+            "parquet"
+            | "org.apache.spark.sql.parquet"
+            | "org.apache.spark.sql.parquet.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.parquet"
+            | "org.apache.spark.sql.execution.datasources.parquet.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.parquet.parquetfileformat" => Ok(Self {
                 logical_format: "parquet",
                 storage_format: HiveStorageFormat::parquet(),
             }),
-            "csv" => Ok(Self {
+            "csv"
+            | "org.apache.spark.sql.csv"
+            | "org.apache.spark.sql.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv"
+            | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv.csvfileformat" => Ok(Self {
                 logical_format: "csv",
                 storage_format: HiveStorageFormat::csv(),
             }),
-            "text" => Ok(Self {
+            "text"
+            | "org.apache.spark.sql.text"
+            | "org.apache.spark.sql.text.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.text"
+            | "org.apache.spark.sql.execution.datasources.text.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.text.textfileformat" => Ok(Self {
                 logical_format: "text",
                 storage_format: HiveStorageFormat::textfile(),
             }),
@@ -131,7 +146,12 @@ impl HiveCatalogFormat {
                 logical_format: "textfile",
                 storage_format: HiveStorageFormat::textfile(),
             }),
-            "json" => Ok(Self {
+            "json"
+            | "org.apache.spark.sql.json"
+            | "org.apache.spark.sql.json.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.json"
+            | "org.apache.spark.sql.execution.datasources.json.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.json.jsonfileformat" => Ok(Self {
                 logical_format: "json",
                 storage_format: HiveStorageFormat::json(),
             }),
@@ -139,7 +159,10 @@ impl HiveCatalogFormat {
                 logical_format: "orc",
                 storage_format: HiveStorageFormat::orc(),
             }),
-            "avro" => Ok(Self {
+            "avro"
+            | "org.apache.spark.sql.avro"
+            | "org.apache.spark.sql.avro.defaultsource"
+            | "org.apache.spark.sql.avro.avrofileformat" => Ok(Self {
                 logical_format: "avro",
                 storage_format: HiveStorageFormat::avro(),
             }),
