@@ -4,7 +4,22 @@ use std::fmt::{Debug, Formatter};
 
 use sail_common::utils::debug::DebugBinary;
 
-use crate::worker::r#gen::{JobSession, RunTaskBatchRequest};
+use crate::worker::r#gen::{JobSession, RunTaskBatchRequest, StorageRoutes};
+
+impl Debug for StorageRoutes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let StorageRoutes {
+            version,
+            token: _,
+            routes,
+        } = self;
+        f.debug_struct("StorageRoutes")
+            .field("version", version)
+            .field("token", &"<redacted>")
+            .field("routes", routes)
+            .finish()
+    }
+}
 
 impl Debug for RunTaskBatchRequest {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -15,6 +30,7 @@ impl Debug for RunTaskBatchRequest {
             definition,
             peers,
             session,
+            storage_routes,
         } = self;
         f.debug_struct("RunTaskBatchRequest")
             .field("job_id", job_id)
@@ -23,6 +39,7 @@ impl Debug for RunTaskBatchRequest {
             .field("definition", &DebugBinary::from(definition))
             .field("peers", peers)
             .field("session", session)
+            .field("storage_routes", storage_routes)
             .finish()
     }
 }

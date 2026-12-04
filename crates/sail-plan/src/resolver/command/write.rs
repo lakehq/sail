@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{FieldMetadata, Sort};
@@ -34,6 +35,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
+use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::parse_absolute_directory_url;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
@@ -45,6 +47,35 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
+
+/// Removes newly installed staging storage credentials if write planning fails before
+/// returning a physical/logical write plan.
+struct StagedCredentialsCleanupGuard<'a> {
+    ctx: &'a SessionContext,
+    table: Option<Vec<String>>,
+}
+
+impl<'a> StagedCredentialsCleanupGuard<'a> {
+    fn new(ctx: &'a SessionContext) -> Self {
+        Self { ctx, table: None }
+    }
+
+    fn arm(&mut self, table: &[String]) {
+        self.table = Some(table.to_vec());
+    }
+
+    fn disarm(&mut self) {
+        self.table = None;
+    }
+}
+
+impl Drop for StagedCredentialsCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.take() {
+            sail_catalog::storage_credentials::remove_table_storage_credentials(self.ctx, &table);
+        }
+    }
+}
 
 /// The write modes for all targets.
 ///
@@ -319,6 +350,7 @@ impl PlanResolver<'_> {
         let mut preconditions = vec![];
         let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
+        let mut staging_cleanup = StagedCredentialsCleanupGuard::new(self.ctx);
         match target {
             WriteTarget::DataSource => {
                 if !table_properties.is_empty() {
@@ -703,9 +735,16 @@ impl PlanResolver<'_> {
                         is_external: table_is_external || write_options_had_location,
                         is_write_precondition: true,
                     };
-                    let create_plan = self
+                    if let Some(data_source) = self
                         .ctx
-                        .extension::<CatalogManager>()?
+                        .extension::<DataSourceRegistry>()?
+                        .get_data_source_if_registered(&write_format)?
+                    {
+                        data_source
+                            .validate_write_options(&self.ctx.state(), &sink_info.options)?;
+                    }
+                    let manager = self.ctx.extension::<CatalogManager>()?;
+                    let create_plan = manager
                         .plan_lakehouse_create(
                             &catalog_table,
                             LakehouseCreateRequest {
@@ -728,26 +767,96 @@ impl PlanResolver<'_> {
                             .execution
                             .for_operation(LakehouseOperation::Write),
                     );
-                    if write_format.eq_ignore_ascii_case("iceberg")
-                        && matches!(mode, WriteMode::Replace { .. })
-                    {
-                        if info.is_none() && !write_options_had_location
-                            && sink_info.lakehouse_table.as_ref().is_some_and(|binding| matches!(binding.commit, sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit))
-                        {
-                            create_options.location = None;
-                        }
-                        let replacement = self
-                            .ctx
-                            .extension::<CatalogManager>()?
-                            .stage_table_replacement(&catalog_table, create_options.clone())
-                            .await?;
-                        sink_info.options.push(OptionLayer::OptionList {
-                            items: vec![("path".to_string(), replacement.location.clone())],
+                    let is_iceberg_rest =
+                        sink_info.lakehouse_table.as_ref().is_some_and(|binding| {
+                            matches!(
+                                binding.commit,
+                                sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                            )
                         });
-                        if let Some(execution) = replacement.authority.execution() {
-                            sink_info.lakehouse_table = Some(execution.clone());
+                    // Stage Iceberg replacements and Iceberg REST CTAS before physical
+                    // planning so authoritative server metadata, location, and vended
+                    // storage credentials are available before write stages execute in
+                    // both local and cluster modes. Skip CTAS staging when WAP or an
+                    // explicit branch target is configured so `plan_iceberg_write`
+                    // preserves `spark.wap.id`, `spark.wap.branch`, and branch validation.
+                    let is_replace = matches!(mode, WriteMode::Replace { .. });
+                    let iceberg_wap_or_branch = !is_replace
+                        && is_iceberg_rest
+                        && write_format.eq_ignore_ascii_case("iceberg")
+                        && self.has_iceberg_wap_or_branch(&sink_info.options)?;
+                    let stage_iceberg_write = write_format.eq_ignore_ascii_case("iceberg")
+                        && create_options.bucket_by.is_none()
+                        && (is_replace
+                            || (is_iceberg_rest
+                                && !iceberg_wap_or_branch
+                                && matches!(
+                                    mode,
+                                    WriteMode::ErrorIfExists
+                                        | WriteMode::IgnoreIfExists
+                                        | WriteMode::Append {
+                                            error_if_absent: false
+                                        }
+                                )));
+                    if stage_iceberg_write {
+                        let mut stage_options = create_options.clone();
+                        if matches!(
+                            mode,
+                            WriteMode::Append {
+                                error_if_absent: false
+                            }
+                        ) {
+                            stage_options.mode = CreateTableMode::Create;
                         }
-                        table_replacement = Some(replacement);
+                        if info.is_none() && !write_options_had_location && is_iceberg_rest {
+                            stage_options.location = None;
+                        }
+                        let staged = match manager
+                            .stage_table_replacement(&catalog_table, stage_options)
+                            .await
+                        {
+                            Ok(replacement) => Some(replacement),
+                            Err(CatalogError::AlreadyExists(_, _))
+                                if matches!(mode, WriteMode::IgnoreIfExists) =>
+                            {
+                                return Ok(LogicalPlanBuilder::empty(false).build()?);
+                            }
+                            Err(CatalogError::UnsupportedCapability(_)) if !is_replace => None,
+                            Err(e) => return Err(e.into()),
+                        };
+                        if let Some(mut replacement) = staged {
+                            let replacement_credentials = replacement.initial_credentials.take();
+                            if let Some(execution) = replacement.authority.execution() {
+                                let initial =
+                                    sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
+                                        replacement_credentials,
+                                        false,
+                                    );
+                                let installed_staging = matches!(
+                                    initial,
+                                    sail_catalog::storage_credentials::InitialStorageCredentials::Provided(_)
+                                );
+                                sail_catalog::storage_credentials::install_execution_storage_credentials(
+                                    self.ctx,
+                                    &catalog_table,
+                                    Some(&replacement.location),
+                                    execution,
+                                    None,
+                                    initial,
+                                )
+                                .await?;
+                                if installed_staging {
+                                    staging_cleanup.arm(&catalog_table);
+                                }
+                            }
+                            sink_info.options.push(OptionLayer::OptionList {
+                                items: vec![("path".to_string(), replacement.location.clone())],
+                            });
+                            if let Some(execution) = replacement.authority.execution() {
+                                sink_info.lakehouse_table = Some(execution.clone());
+                            }
+                            table_replacement = Some(replacement);
+                        }
                     }
                     if table_replacement.is_none() {
                         // A retried Delta overwrite may be a no-op. In that case
@@ -809,12 +918,35 @@ impl PlanResolver<'_> {
             .get_data_source(&write_format)?
             .create_writer(&self.ctx.state(), sink_info)
             .await?;
+        staging_cleanup.disarm();
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(
                 BarrierNode::new(preconditions, Arc::new(plan))
                     .with_skip_preconditions_on_empty_exec(skip_preconditions_on_empty_exec),
             ),
         }))
+    }
+
+    fn has_iceberg_wap_or_branch(&self, options: &[OptionLayer]) -> PlanResult<bool> {
+        let has_explicit_branch = options.iter().any(|layer| match layer {
+            OptionLayer::OptionList { items } => items
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
+            _ => false,
+        });
+        if has_explicit_branch {
+            return Ok(true);
+        }
+        let Ok(service) = self.ctx.extension::<SessionConfigService>() else {
+            return Ok(false);
+        };
+        let values = service.get_options(&["spark.wap.branch", "spark.wap.id"])?;
+        let has_wap_branch = values
+            .first()
+            .and_then(Option::as_deref)
+            .is_some_and(|value| !value.is_empty());
+        let has_wap_id = values.get(1).and_then(Option::as_deref).is_some();
+        Ok(has_wap_branch || has_wap_id)
     }
 
     pub(super) fn resolve_write_cluster_by_columns(

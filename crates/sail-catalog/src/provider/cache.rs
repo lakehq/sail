@@ -8,7 +8,9 @@ use datafusion::arrow::datatypes::SchemaRef;
 use moka::future::Cache;
 use moka::policy::EvictionPolicy;
 use sail_common::config::CatalogCacheConfig;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+use sail_common_datafusion::catalog::{
+    DatabaseStatus, ScopedTableStorageCredentials, TableStatus, TableStorageCredentials,
+};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -16,6 +18,7 @@ use crate::lakehouse::{
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
     LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, TableAccessSession,
+    TableStorageCredentialsRequest,
 };
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
@@ -285,6 +288,23 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         Ok(status)
     }
 
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, Option<Vec<ScopedTableStorageCredentials>>)> {
+        let result = self
+            .inner
+            .create_table_with_credentials(database, table, options)
+            .await?;
+        if let Some(c) = self.table_cache.as_ref() {
+            let c: &Cache<Namespace, Vec<TableStatus>> = c;
+            c.invalidate(database).await;
+        }
+        Ok(result)
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -378,6 +398,17 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<TableAccessSession> {
         self.inner
             .begin_table_access(database, table, request)
+            .await
+    }
+
+    async fn get_table_storage_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        self.inner
+            .get_table_storage_credentials(database, table, request)
             .await
     }
 
@@ -731,6 +762,7 @@ mod tests {
                 context: request.context,
                 expires_at_ms: Some(123),
                 credential_scope: Some("test-scope".to_string()),
+                initial_credentials: None,
             })
         }
 

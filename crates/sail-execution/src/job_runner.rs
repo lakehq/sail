@@ -530,6 +530,7 @@ mod tests {
             tasks: Vec<TaskAttempt>,
             definition: TaskDefinition,
             session: Arc<JobSession>,
+            storage_routes: Option<sail_object_store::StorageRoutes>,
             peers: Vec<WorkerLocation>,
         }
 
@@ -541,6 +542,7 @@ mod tests {
                 definition,
                 peers,
                 session,
+                storage_routes,
             } = request;
             let job_id = JobId::from(job_id);
             let session =
@@ -571,6 +573,7 @@ mod tests {
                 tasks,
                 definition,
                 session,
+                storage_routes: storage_routes.map(Into::into),
                 peers,
             })
         }
@@ -586,7 +589,10 @@ mod tests {
                     stage: batch.stage,
                     tasks: batch.tasks,
                     definition: Arc::new(batch.definition),
-                    context: TaskBatchContext::Worker(batch.session),
+                    context: TaskBatchContext::Worker {
+                        session: batch.session,
+                        storage_routes: batch.storage_routes,
+                    },
                     peers: batch.peers,
                     result,
                 })
@@ -888,6 +894,7 @@ mod tests {
                 let local_streams = LocalStreamManager::new((&worker_options).into());
                 let peers = Box::new(PeerTracker::new(PeerTrackerOptions::from(&worker_options)));
                 let retry_strategy = worker_options.rpc_retry_strategy.clone();
+                let runtime = worker_options.runtime.clone();
                 let compression = worker_options.shuffle_backend.flight_compression();
                 let worker = match inert_worker_handle(worker_options) {
                     Ok(handle) => handle,
@@ -907,6 +914,7 @@ mod tests {
                         worker,
                         peers,
                         retry_strategy,
+                        runtime,
                         context: self.session.task_ctx(),
                     },
                 });

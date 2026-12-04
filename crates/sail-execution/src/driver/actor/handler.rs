@@ -12,6 +12,7 @@ use sail_celeborn::lifecycle::{LifecycleManagerActor, LocalLifecycleManager};
 use sail_common::actor::{ActorAction, ActorContext, ActorHandle};
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::listing::commit::AbortedWriteCleanup;
+use sail_object_store::{StorageRoutes, VendedObjectStores};
 use sail_physical_plan::range_split::range_split_from_batches;
 use sail_python_udf::error::PyErrExtractor;
 use tokio::sync::oneshot;
@@ -31,6 +32,7 @@ use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
 use crate::task::scheduling::{TaskAssignment, TaskAssignmentGetter, TaskStreamAssignment};
 use crate::task_runner::{TaskBatchContext, TaskRunnerMessage};
+use crate::worker::WorkerTaskBatch;
 
 impl DriverActor {
     pub(super) fn handle_celeborn_get_lifecycle_manager(
@@ -110,6 +112,17 @@ impl DriverActor {
     ) -> ActorAction {
         self.worker_pool
             .update_worker_known_peers(worker_id, peer_worker_ids);
+        ActorAction::Continue
+    }
+
+    pub(super) fn handle_worker_known_storage_routes(
+        &mut self,
+        _ctx: &mut ActorContext<Self>,
+        worker_id: WorkerId,
+        version: u64,
+    ) -> ActorAction {
+        self.worker_pool
+            .update_worker_known_storage_routes(worker_id, version);
         ActorAction::Continue
     }
 
@@ -218,6 +231,12 @@ impl DriverActor {
         context: Arc<TaskContext>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     ) -> ActorAction {
+        if self.vended_object_stores.is_none() {
+            // All jobs of the driver are from the same session.
+            self.vended_object_stores = context
+                .session_config()
+                .get_extension::<VendedObjectStores>();
+        }
         let out = self.job_scheduler.accept_job(ctx, plan, context);
         if let Ok((job_id, _)) = &out {
             self.refresh_job(ctx, *job_id);
@@ -741,6 +760,13 @@ impl DriverActor {
             }
         }
         let mut definitions = std::collections::HashMap::new();
+        // Only snapshot and transmit storage routes when at least one worker is behind the
+        // session's current route version.
+        let routes_version = self
+            .vended_object_stores
+            .as_ref()
+            .map_or(0, |stores| stores.routes_version());
+        let mut storage_routes_snapshot: Option<Arc<StorageRoutes>> = None;
         for ((job_id, _, stage, worker_id), keys) in batches {
             let Some(first) = keys.first() else { continue };
             let definition = definitions.entry((job_id, stage)).or_insert_with(|| {
@@ -788,14 +814,32 @@ impl DriverActor {
                 })
                 .collect::<Vec<_>>();
             if let Some(worker_id) = worker_id {
+                let storage_routes = if routes_version > 0
+                    && self
+                        .worker_pool
+                        .needs_storage_routes(worker_id, routes_version)
+                {
+                    if storage_routes_snapshot.is_none() {
+                        storage_routes_snapshot = self
+                            .vended_object_stores
+                            .as_ref()
+                            .and_then(|stores| stores.routes());
+                    }
+                    storage_routes_snapshot.clone()
+                } else {
+                    None
+                };
                 self.worker_pool.run_task_batch(
                     ctx,
                     worker_id,
-                    job_id,
-                    stage,
-                    tasks,
-                    definition,
-                    session.clone(),
+                    WorkerTaskBatch {
+                        job_id,
+                        stage,
+                        tasks,
+                        definition,
+                        session: session.clone(),
+                        storage_routes,
+                    },
                 );
             } else {
                 let context = context.clone();

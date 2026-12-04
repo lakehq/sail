@@ -109,8 +109,15 @@ impl DataSource for IcebergLakeSource {
         Ok(self.create_source(ctx, info).await?.schema())
     }
 
-    async fn create_writer(&self, _ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
-        crate::options::snapshot_properties_from_options(&info.options)?;
+    fn validate_write_options(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<()> {
+        let (clean_options, _) =
+            split_iceberg_write_options_and_table_properties(options.to_vec())?;
+        IcebergWriteOptions::resolve(ctx, clean_options)?;
+        Ok(())
+    }
+
+    async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
+        self.validate_write_options(ctx, &info.options)?;
         let Some(path) = find_path_in_options(&info.options) else {
             return plan_err!("missing path in Iceberg table options");
         };
@@ -1634,17 +1641,6 @@ pub(crate) fn validate_iceberg_lakehouse_storage_access(
         // TODO: Wire REST remote signing into Iceberg FileIO/object-store access.
         warn!(
             "Iceberg REST catalog table {} advertises remote signing, which is not implemented yet",
-            context.catalog_table().join(".")
-        );
-    }
-    if context
-        .rest_session
-        .as_ref()
-        .is_some_and(|session| session.storage_credential_count > 0)
-    {
-        // TODO: Apply REST vended credentials to operation-scoped storage access.
-        warn!(
-            "Iceberg REST catalog table {} advertises vended storage credentials, which is not implemented yet",
             context.catalog_table().join(".")
         );
     }
