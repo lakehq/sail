@@ -129,8 +129,13 @@ enum ExecutorState {
     Failed(SparkError),
 }
 
+enum ExecutorSignal {
+    Pause,
+    Cancel,
+}
+
 struct ExecutorTask {
-    notifier: oneshot::Sender<()>,
+    notifier: oneshot::Sender<ExecutorSignal>,
     handle: JoinHandle<ExecutorTaskResult>,
     buffer: Arc<Mutex<ExecutorBuffer>>,
 }
@@ -267,15 +272,24 @@ impl Executor {
         context: &mut ExecutorTaskContext,
         tx: &mpsc::Sender<SparkResult<ExecutorOutput>>,
         reattachable: bool,
+        pending_final: &mut VecDeque<ExecutorOutput>,
     ) -> SparkResult<()> {
         let outputs = {
             let buffer = context.buffer.lock()?;
             buffer.iter().cloned().collect::<Vec<_>>()
         };
+        if matches!(context.state, ExecutorTaskState::Completed) {
+            pending_final.extend(outputs);
+            while let Some(output) = pending_final.front().cloned() {
+                tx.send(Ok(output)).await?;
+                pending_final.pop_front();
+            }
+            return Ok(());
+        }
         for output in outputs {
             tx.send(Ok(output)).await?;
         }
-        match &mut context.state {
+        let final_output = match &mut context.state {
             ExecutorTaskState::Query => {
                 let schema = to_spark_schema(context.stream.schema())?;
                 ExecutorTaskContext::send_output(
@@ -314,12 +328,9 @@ impl Executor {
                 if empty {
                     let batch = RecordBatch::new_empty(context.stream.schema());
                     let batch = to_arrow_batch(&batch)?;
-                    ExecutorTaskContext::send_output(
-                        &context.buffer,
-                        tx,
-                        ExecutorOutput::new(ExecutorBatch::ArrowBatch(batch)),
-                    )
-                    .await?;
+                    Some(ExecutorOutput::new(ExecutorBatch::ArrowBatch(batch)))
+                } else {
+                    None
                 }
             }
             ExecutorTaskState::Command {
@@ -345,36 +356,80 @@ impl Executor {
                     }
                 }
                 let schema = context.stream.schema();
-                let output = completion
+                completion
                     .take()
                     .map(|completion| completion(schema, mem::take(batches)))
                     .transpose()?
-                    .flatten();
-                if let Some(output) = output {
-                    ExecutorTaskContext::send_output(&context.buffer, tx, output).await?;
-                }
+                    .flatten()
             }
             ExecutorTaskState::Completed => return Ok(()),
-        }
-        // A disconnect while sending completion must only replay the buffered response.
+        };
+        // Once the stream and completion handler finish, the execution is committed and
+        // can no longer be canceled. Record and queue terminal outputs before awaiting `tx`.
         context.state = ExecutorTaskState::Completed;
-        if reattachable {
-            ExecutorTaskContext::send_output(&context.buffer, tx, ExecutorOutput::complete())
-                .await?;
+        {
+            let mut buffer = context.buffer.lock()?;
+            if let Some(output) = final_output {
+                buffer.add(output.clone());
+                pending_final.push_back(output);
+            }
+            if reattachable {
+                let complete = ExecutorOutput::complete();
+                buffer.add(complete.clone());
+                pending_final.push_back(complete);
+            }
+        }
+        while let Some(output) = pending_final.front().cloned() {
+            tx.send(Ok(output)).await?;
+            pending_final.pop_front();
         }
         Ok(())
     }
 
     async fn run(
         mut context: ExecutorTaskContext,
-        listener: oneshot::Receiver<()>,
+        listener: oneshot::Receiver<ExecutorSignal>,
         tx: mpsc::Sender<SparkResult<ExecutorOutput>>,
         reattachable: bool,
     ) -> ExecutorTaskResult {
+        let mut pending_final = VecDeque::new();
         let out = tokio::select! {
-            x = Executor::run_internal(&mut context, &tx, reattachable) => x,
-            pause = listener => match pause {
-                Ok(()) => return ExecutorTaskResult::Paused(context),
+            x = Executor::run_internal(&mut context, &tx, reattachable, &mut pending_final) => x,
+            signal = listener => match signal {
+                Ok(ExecutorSignal::Pause) => return ExecutorTaskResult::Paused(context),
+                Ok(ExecutorSignal::Cancel) => {
+                    if matches!(context.state, ExecutorTaskState::Completed) {
+                        drop(context);
+                        while let Some(output) = pending_final.pop_front() {
+                            match tx.try_send(Ok(output)) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(item)) => {
+                                    tokio::spawn(async move {
+                                        if tx.send(item).await.is_ok() {
+                                            for remaining in pending_final {
+                                                if tx.send(Ok(remaining)).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    });
+                                    break;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        }
+                        return ExecutorTaskResult::Completed;
+                    }
+                    drop(context);
+                    if let Err(mpsc::error::TrySendError::Full(err)) =
+                        tx.try_send(Err(SparkError::OperationCanceled))
+                    {
+                        tokio::spawn(async move {
+                            let _ = tx.send(err).await;
+                        });
+                    }
+                    return ExecutorTaskResult::Failed(SparkError::OperationCanceled);
+                }
                 Err(_) => Err(SparkError::internal("query cancelled because its executor was dropped")),
             },
         };
@@ -401,9 +456,12 @@ impl Executor {
                 return Ok(Box::pin(stream::iter(outputs.into_iter().map(Ok))));
             }
             ExecutorState::Failed(e) => {
-                *state = ExecutorState::Failed(SparkError::internal(
-                    "task failed due to a previous error",
-                ));
+                let next = if matches!(e, SparkError::OperationCanceled) {
+                    SparkError::OperationCanceled
+                } else {
+                    SparkError::internal("task failed due to a previous error")
+                };
+                *state = ExecutorState::Failed(next);
                 return Err(e);
             }
             x @ ExecutorState::Idle => {
@@ -456,7 +514,7 @@ impl Executor {
                 }
             }
         };
-        let _ = task.notifier.send(());
+        let _ = task.notifier.send(ExecutorSignal::Pause);
         let state = match task.handle.await? {
             ExecutorTaskResult::Paused(context) => ExecutorState::Pending { context, span },
             ExecutorTaskResult::Completed => ExecutorState::Completed {
@@ -466,6 +524,63 @@ impl Executor {
         };
         *(self.state.lock()?) = state;
         Ok(())
+    }
+
+    /// Cancels an in-progress or paused execution, returning `true` if the execution was
+    /// actively canceled and `false` if it had already completed, failed, or been canceled.
+    pub(crate) async fn cancel(&self) -> SparkResult<bool> {
+        let task = {
+            let mut state = self.state.lock()?;
+            match mem::replace(state.deref_mut(), ExecutorState::Idle) {
+                ExecutorState::Running { task, span: _ } => {
+                    *state = ExecutorState::Pausing;
+                    task
+                }
+                ExecutorState::Pending { context, span: _ } => {
+                    if matches!(context.state, ExecutorTaskState::Completed) {
+                        *state = ExecutorState::Completed {
+                            buffer: context.buffer,
+                        };
+                        return Ok(false);
+                    }
+                    drop(context);
+                    *state = ExecutorState::Failed(SparkError::OperationCanceled);
+                    return Ok(true);
+                }
+                other => {
+                    *state = other;
+                    return Ok(false);
+                }
+            }
+        };
+        let _ = task.notifier.send(ExecutorSignal::Cancel);
+        let (next_state, canceled) = match task.handle.await? {
+            ExecutorTaskResult::Paused(context) => {
+                if matches!(context.state, ExecutorTaskState::Completed) {
+                    (
+                        ExecutorState::Completed {
+                            buffer: context.buffer,
+                        },
+                        false,
+                    )
+                } else {
+                    drop(context);
+                    (ExecutorState::Failed(SparkError::OperationCanceled), true)
+                }
+            }
+            ExecutorTaskResult::Completed => (
+                ExecutorState::Completed {
+                    buffer: task.buffer,
+                },
+                false,
+            ),
+            ExecutorTaskResult::Failed(e) => {
+                let canceled = matches!(e, SparkError::OperationCanceled);
+                (ExecutorState::Failed(e), canceled)
+            }
+        };
+        *(self.state.lock()?) = next_state;
+        Ok(canceled)
     }
 
     pub(crate) fn release(&self, response_id: String) -> SparkResult<()> {
@@ -502,4 +617,206 @@ pub(crate) fn to_arrow_batch(batch: &RecordBatch) -> SparkResult<ArrowBatch> {
         writer.finish()?;
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
+    use datafusion::common::Result as DfResult;
+    use datafusion::execution::RecordBatchStream;
+
+    use super::*;
+
+    struct PendingDropStream {
+        schema: SchemaRef,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for PendingDropStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl futures::Stream for PendingDropStream {
+        type Item = DfResult<RecordBatch>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    impl RecordBatchStream for PendingDropStream {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.schema)
+        }
+    }
+
+    fn test_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int64,
+            false,
+        )]))
+    }
+
+    #[tokio::test]
+    async fn cancel_while_channel_full_drops_stream_and_never_deadlocks() -> SparkResult<()> {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream: SendableRecordBatchStream = Box::pin(PendingDropStream {
+            schema: test_schema(),
+            dropped: Arc::clone(&dropped),
+        });
+        let executor = Executor::new(
+            ExecutorMetadata {
+                operation_id: "op-1".to_string(),
+                tags: vec!["t1".to_string()],
+                reattachable: true,
+            },
+            stream,
+            Duration::from_secs(60),
+            ExecutorMode::Query,
+        );
+        let mut rx = executor.start()?;
+        // Let `Executor::run` enqueue `ExecutorBatch::Schema` into the capacity-1 channel.
+        tokio::task::yield_now().await;
+
+        let canceled = tokio::time::timeout(Duration::from_secs(2), executor.cancel())
+            .await
+            .map_err(|_| SparkError::internal("cancel timed out"))??;
+        assert!(canceled);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!executor.cancel().await?);
+
+        // First item is the buffered Schema, second is OperationCanceled.
+        let first = rx.next().await;
+        assert!(matches!(
+            first,
+            Some(Ok(ExecutorOutput {
+                batch: ExecutorBatch::Schema(_),
+                ..
+            }))
+        ));
+        let second = rx.next().await;
+        assert!(matches!(second, Some(Err(SparkError::OperationCanceled))));
+
+        // Reattaching after cancellation still returns `OperationCanceled`.
+        for _ in 0..2 {
+            assert!(matches!(
+                executor.start(),
+                Err(SparkError::OperationCanceled)
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_on_paused_and_completed_executors() -> SparkResult<()> {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let paused = Executor::new(
+            ExecutorMetadata {
+                operation_id: "op-paused".to_string(),
+                tags: vec![],
+                reattachable: true,
+            },
+            Box::pin(PendingDropStream {
+                schema: test_schema(),
+                dropped: Arc::clone(&dropped),
+            }),
+            Duration::from_secs(60),
+            ExecutorMode::Command {
+                completion: Box::new(|_, _| Ok(None)),
+            },
+        );
+        assert!(paused.cancel().await?);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!paused.cancel().await?);
+        assert!(matches!(paused.start(), Err(SparkError::OperationCanceled)));
+
+        let completed = Executor::completed(
+            ExecutorMetadata {
+                operation_id: "op-done".to_string(),
+                tags: vec![],
+                reattachable: true,
+            },
+            vec![ExecutorOutput::complete()],
+        );
+        assert!(!completed.cancel().await?);
+        Ok(())
+    }
+
+    struct ImmediateEmptyStream {
+        schema: SchemaRef,
+    }
+
+    impl futures::Stream for ImmediateEmptyStream {
+        type Item = DfResult<RecordBatch>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(None)
+        }
+    }
+
+    impl RecordBatchStream for ImmediateEmptyStream {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.schema)
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_after_command_completion_while_channel_full_preserves_completion()
+    -> SparkResult<()> {
+        let executor = Executor::new(
+            ExecutorMetadata {
+                operation_id: "op-committed".to_string(),
+                tags: vec![],
+                reattachable: true,
+            },
+            Box::pin(ImmediateEmptyStream {
+                schema: test_schema(),
+            }),
+            Duration::from_secs(60),
+            ExecutorMode::command_with_completion(|_, _| {
+                Ok(Some(ExecutorOutput::new(ExecutorBatch::SqlCommandResult(
+                    Box::default(),
+                ))))
+            }),
+        );
+        let mut rx = executor.start()?;
+        // Let the command stream finish, run completion, enqueue `SqlCommandResult` into the
+        // capacity-1 channel, and suspend awaiting space for `ExecutorBatch::Complete`.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        let canceled = tokio::time::timeout(Duration::from_secs(2), executor.cancel())
+            .await
+            .map_err(|_| SparkError::internal("cancel timed out"))??;
+        assert!(!canceled);
+
+        let mut received = vec![];
+        while let Some(item) = rx.next().await {
+            received.push(item?.batch);
+        }
+        assert!(matches!(
+            received.as_slice(),
+            [ExecutorBatch::SqlCommandResult(_), ExecutorBatch::Complete]
+        ));
+
+        // Reattaching after the late cancel replays the completed outputs without error.
+        let mut reattached = executor.start()?;
+        let mut replayed = vec![];
+        while let Some(item) = reattached.next().await {
+            replayed.push(item?.batch);
+        }
+        assert!(matches!(
+            replayed.as_slice(),
+            [ExecutorBatch::SqlCommandResult(_), ExecutorBatch::Complete]
+        ));
+        Ok(())
+    }
 }
