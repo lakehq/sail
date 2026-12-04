@@ -39,7 +39,7 @@ impl PyHmsCatalogProvider {
         let runtime = GlobalState::instance(py)?.runtime.handle();
         let catalog = RuntimeAwareCatalogProvider::try_new(
             || {
-                HmsCatalogProvider::new(
+                HmsCatalogProvider::try_new(
                     name,
                     HmsCatalogConfig {
                         uris,

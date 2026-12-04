@@ -399,10 +399,6 @@ fn connect_timeout(config: &HmsCatalogConfig) -> Duration {
 }
 
 impl HmsCatalogProvider {
-    pub fn new(name: String, config: HmsCatalogConfig) -> CatalogResult<Self> {
-        Self::try_new(name, config)
-    }
-
     pub fn try_new(name: String, config: HmsCatalogConfig) -> CatalogResult<Self> {
         let min_sasl_qop = parse_min_sasl_qop(&config)?;
         let normalized = split_hms_uri_list(&config.uris)?;
