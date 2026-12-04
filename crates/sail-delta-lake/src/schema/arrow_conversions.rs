@@ -249,13 +249,16 @@ impl TryFrom<&ArrowDataType> for DataType {
             | ArrowDataType::FixedSizeBinary(_)
             | ArrowDataType::LargeBinary
             | ArrowDataType::BinaryView => Ok(DataType::BINARY),
-            ArrowDataType::Decimal128(p, s) => {
-                if *s < 0 {
-                    return Err(ArrowError::SchemaError(
+            ArrowDataType::Decimal32(p, s)
+            | ArrowDataType::Decimal64(p, s)
+            | ArrowDataType::Decimal128(p, s)
+            | ArrowDataType::Decimal256(p, s) => {
+                let scale = u8::try_from(*s).map_err(|_| {
+                    ArrowError::SchemaError(
                         "Negative scales are not supported in Delta".to_string(),
-                    ));
-                }
-                DataType::decimal(*p, *s as u8)
+                    )
+                })?;
+                DataType::decimal(*p, scale)
                     .map_err(|e| ArrowError::from_external_error(Box::new(e)))
             }
             ArrowDataType::Date32 | ArrowDataType::Date64 => Ok(DataType::DATE),
@@ -572,9 +575,15 @@ mod tests {
                 Some(json!("decimal(38,0)")),
             ),
             (ArrowDataType::Decimal128(10, -2), None),
-            (ArrowDataType::Decimal32(9, 2), None),
-            (ArrowDataType::Decimal64(18, 2), None),
-            (ArrowDataType::Decimal256(10, 2), None),
+            (ArrowDataType::Decimal32(9, 2), Some(json!("decimal(9,2)"))),
+            (
+                ArrowDataType::Decimal64(18, 2),
+                Some(json!("decimal(18,2)")),
+            ),
+            (
+                ArrowDataType::Decimal256(10, 2),
+                Some(json!("decimal(10,2)")),
+            ),
             (ArrowDataType::Null, None),
             (
                 ArrowDataType::Dictionary(
@@ -683,6 +692,42 @@ mod tests {
                 .transpose()
                 .map_err(|e| ArrowError::JsonError(e.to_string()))?;
             assert_eq!(actual, expected, "{arrow_type}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_arrow_decimal_variants_to_delta() -> Result<(), ArrowError> {
+        let valid_cases = [
+            (ArrowDataType::Decimal32(9, 2), (9, 2)),
+            (ArrowDataType::Decimal64(18, 4), (18, 4)),
+            (ArrowDataType::Decimal128(38, 10), (38, 10)),
+            (ArrowDataType::Decimal256(38, 10), (38, 10)),
+            (ArrowDataType::Decimal32(1, 0), (1, 0)),
+            (ArrowDataType::Decimal256(1, 1), (1, 1)),
+        ];
+        for (arrow_type, (precision, scale)) in valid_cases {
+            let expected = DataType::decimal(precision, scale)
+                .map_err(|e| ArrowError::from_external_error(Box::new(e)))?;
+            assert_eq!(DataType::try_from(&arrow_type)?, expected, "{arrow_type}");
+        }
+
+        let invalid_cases = [
+            ArrowDataType::Decimal32(0, 0),
+            ArrowDataType::Decimal32(5, -1),
+            ArrowDataType::Decimal64(5, -1),
+            ArrowDataType::Decimal64(5, 6),
+            ArrowDataType::Decimal128(5, -1),
+            ArrowDataType::Decimal128(39, 2),
+            ArrowDataType::Decimal256(5, -1),
+            ArrowDataType::Decimal256(39, 2),
+            ArrowDataType::Decimal256(76, 10),
+        ];
+        for arrow_type in invalid_cases {
+            assert!(
+                DataType::try_from(&arrow_type).is_err(),
+                "expected error for {arrow_type}"
+            );
         }
         Ok(())
     }

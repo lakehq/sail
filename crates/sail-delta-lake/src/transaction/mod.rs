@@ -1537,6 +1537,12 @@ impl std::future::IntoFuture for PreparedCommit {
                                     v,
                                 )
                                 .await?;
+                                row_tracking::check_files_added_concurrently(
+                                    snapshot,
+                                    &local_actions,
+                                    &summary,
+                                )
+                                .map_err(TransactionError::CommitConflict)?;
                                 let conflict_checker = ConflictChecker::new(
                                     &transaction_info,
                                     summary,
@@ -5565,6 +5571,87 @@ mod tests {
                 if message.contains("Enabling the clustering table feature")),
             "{:?}",
             result.err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn filesystem_commit_checks_row_tracking_concurrent_file_additions() -> DeltaResult<()> {
+        let log_store = test_log_store(Arc::new(InMemory::new()));
+        let plain_protocol = Protocol::new(1, 2, None, None);
+        let plain_metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::nullable("id", DataType::LONG)])?,
+            vec![],
+            0,
+            HashMap::new(),
+        )?;
+        let created = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(plain_protocol.clone()),
+                CommitAction::Metadata(plain_metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: log_store.root_uri(),
+                    protocol: Box::new(plain_protocol),
+                    metadata: Box::new(plain_metadata.clone()),
+                },
+            )
+            .await?;
+        let v0_snapshot = created
+            .snapshot
+            .ok_or_else(|| DeltaError::generic("expected v0 snapshot"))?;
+
+        // Concurrent commit v1 adds a file without CommitInfo and with data_change = false,
+        // which ConflictChecker alone downgrades to SnapshotIsolation.
+        let mut concurrent_add = row_tracking_add("concurrent.parquet", 2);
+        concurrent_add.data_change = false;
+        let v1_bytes = actions_to_log_bytes(&[CommitAction::Add(concurrent_add)])?;
+        log_store
+            .write_commit_entry(1, CommitOrBytes::LogBytes(v1_bytes), Uuid::new_v4())
+            .await?;
+
+        // A retryable filesystem commit attempting to enable rowTracking from v0 must fail
+        // with ConcurrentAppend from row_tracking::check_files_added_concurrently.
+        let rt_protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![
+                TableFeature::RowTracking,
+                TableFeature::DomainMetadata,
+            ]),
+        );
+        let mut rt_config =
+            HashMap::from([("delta.enableRowTracking".to_string(), "true".to_string())]);
+        row_tracking::add_materialized_column_names(&mut rt_config);
+        let rt_metadata = plain_metadata.with_configuration(rt_config);
+        let err = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(rt_protocol),
+                CommitAction::Metadata(rt_metadata),
+            ])
+            .build(
+                Some(v0_snapshot),
+                log_store,
+                DeltaOperation::Optimize { predicate: None },
+            )
+            .await
+            .err()
+            .ok_or_else(|| DeltaError::generic("expected ConcurrentAppend error"))?;
+        assert!(
+            matches!(
+                err,
+                DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::ConcurrentAppend
+                ))
+            ),
+            "{err:?}"
         );
         Ok(())
     }

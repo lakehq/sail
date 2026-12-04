@@ -30,13 +30,25 @@ use sail_common_datafusion::column_features::ColumnFeaturesBuilder;
 use super::commit::is_delta_derived_property;
 use super::credentials::select_storage_credentials;
 use super::delta_api::{
-    DeltaCommitApi, delta_protocol, delta_schema, delta_schema_to_wire_type,
+    DeltaCommitApi, delta_error_message, delta_protocol, delta_schema, delta_schema_to_wire_type,
     is_delta_already_exists_error,
 };
 use super::{UnityCatalogProvider, ensure_table_access, request_error};
 use crate::data_type::data_type_to_unity_type;
 use crate::r#gen::ApiClient;
 use crate::{delta_gen, r#gen};
+
+/// Shared context for converting a `DeltaLoadTableMetadata` response into a `TableStatus`
+/// after registering a staged Delta table.
+struct StagedCreateTableContext<'a> {
+    catalog_name: &'a str,
+    schema_name: &'a str,
+    table: &'a str,
+    fallback_location: String,
+    fallback_comment: Option<String>,
+    options_columns: Vec<CreateTableColumnOptions>,
+    create_commit: &'a DeltaCreatedVersion,
+}
 
 /// The staged table metadata returned by `POST /delta/v1/.../staging-tables`.
 pub(super) struct DeltaStagedTable {
@@ -252,9 +264,12 @@ impl UnityCatalogProvider {
             )));
         }
 
-        // A table is actually catalog-managed only if the catalog commits it AND did not
-        // report `DeltaCatalogManaged::No` (which happens for legacy/non-catalog-managed
-        // managed UC Delta tables on V1 servers).
+        // A table is treated as catalog-managed unless the catalog does not coordinate its
+        // commits or explicitly reported `DeltaCatalogManaged::No` (non-catalog-managed
+        // managed UC Delta tables on V1 servers). On legacy `Preview` (UC v0.4.0) servers,
+        // `GET /tables` does not include `delta.feature.catalogManaged` in properties for
+        // newly created catalog-managed tables (producing `Undetermined`), so schema-changing
+        // `REPLACE` must remain allowed here and is resolved authoritatively from `_delta_log`.
         let is_catalog_managed = resolved.execution.commit == CommitAuthority::DeltaRatifiedCommit
             && resolved
                 .execution
@@ -397,10 +412,19 @@ impl UnityCatalogProvider {
             Ok(response) => response.inner,
             Err(e) if is_delta_already_exists_error(&e) => return Ok(None),
             Err(e) => {
-                return Err(request_error(
-                    e.status(),
-                    format!("Failed to create staging table: {e}"),
-                ));
+                // Do not format the raw response or serde_json error, since a staging-table
+                // response that is not understood can contain storage credentials.
+                let status = e.status();
+                let message = delta_error_message(&e)
+                    .map(|message| format!(": {message}"))
+                    .unwrap_or_default();
+                let summary = match status {
+                    Some(status) => {
+                        format!("Failed to create staging table: HTTP {status}{message}")
+                    }
+                    None => "Failed to create staging table".to_string(),
+                };
+                return Err(request_error(status, summary));
             }
         };
         let delta_gen::DeltaStagingTableResponse {
@@ -499,21 +523,21 @@ impl UnityCatalogProvider {
             .map(str::to_string)
             .or_else(|| request.properties.get(DELTA_UNITY_TABLE_ID_KEY).cloned());
         let client = self.get_delta_client().await?;
+        let context = StagedCreateTableContext {
+            catalog_name: &catalog_name,
+            schema_name: &schema_name,
+            table,
+            fallback_location: location,
+            fallback_comment: comment,
+            options_columns: columns,
+            create_commit,
+        };
         let result = client
             .create_table(catalog_name.clone(), schema_name.clone(), request)
             .await;
         let error = match result {
             Ok(response) => {
-                return Ok(self.delta_load_table_to_table_status(
-                    &catalog_name,
-                    &schema_name,
-                    table,
-                    location,
-                    comment,
-                    columns,
-                    create_commit,
-                    response.inner.metadata,
-                ));
+                return Ok(self.delta_load_table_to_table_status(context, response.inner.metadata));
             }
             // The table is created if the status code indicates success,
             // even if the response body cannot be deserialized.
@@ -537,16 +561,7 @@ impl UnityCatalogProvider {
                 .table_uuid
                 .eq_ignore_ascii_case(table_id)
         {
-            return Ok(self.delta_load_table_to_table_status(
-                &catalog_name,
-                &schema_name,
-                table,
-                location,
-                comment,
-                columns,
-                create_commit,
-                response.inner.metadata,
-            ));
+            return Ok(self.delta_load_table_to_table_status(context, response.inner.metadata));
         }
         if is_delta_already_exists_error(&error) {
             return Err(CatalogError::AlreadyExists(
@@ -560,18 +575,20 @@ impl UnityCatalogProvider {
         ))
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn delta_load_table_to_table_status(
         &self,
-        catalog_name: &str,
-        schema_name: &str,
-        table: &str,
-        fallback_location: String,
-        fallback_comment: Option<String>,
-        options_columns: Vec<CreateTableColumnOptions>,
-        create_commit: &DeltaCreatedVersion,
+        context: StagedCreateTableContext<'_>,
         metadata: delta_gen::DeltaLoadTableMetadata,
     ) -> TableStatus {
+        let StagedCreateTableContext {
+            catalog_name,
+            schema_name,
+            table,
+            fallback_location,
+            fallback_comment,
+            options_columns,
+            create_commit,
+        } = context;
         let delta_gen::DeltaLoadTableMetadata {
             table_uuid,
             location,

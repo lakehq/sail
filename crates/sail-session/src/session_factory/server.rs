@@ -156,10 +156,7 @@ impl ServerSessionFactory {
                     .with_single_writer_task(!cluster),
             ))
             .with_extension(Arc::new(self.create_system_table_service(info)?))
-            .with_extension(Arc::new(DeltaTableCache::default()))
-            // The storage credentials issued by catalogs stay in the session.
-            // In cluster mode, the workers of the session request them from the driver.
-            .with_extension(Arc::new(VendedObjectStores::new(self.runtime.clone())));
+            .with_extension(Arc::new(DeltaTableCache::default()));
         self.apply_execution_config(&mut config)?;
         super::apply_parquet_config(
             &mut config.options_mut().execution.parquet,
@@ -175,10 +172,17 @@ impl ServerSessionFactory {
 
     fn create_session_state(&mut self, info: &mut ServerSessionInfo) -> Result<SessionState> {
         let config = self.create_session_config(info)?;
-        let (runtime, multipart) = self
+        let (runtime, multipart, registry) = self
             .runtime_env
-            .create(|builder| self.mutator.mutate_runtime_env(builder, info))?;
-        let config = config.with_extension(multipart);
+            .create_with_registry(|builder| self.mutator.mutate_runtime_env(builder, info))?;
+        let config = config
+            .with_extension(multipart)
+            // The storage credentials issued by catalogs stay in the session.
+            // In cluster mode, the workers of the session request them from the driver.
+            .with_extension(Arc::new(VendedObjectStores::with_registry(
+                self.runtime.clone(),
+                registry,
+            )));
         // We do not add default features to the session state,
         // since we manage data sources and functions ourselves.
         let builder = SessionStateBuilder::new()

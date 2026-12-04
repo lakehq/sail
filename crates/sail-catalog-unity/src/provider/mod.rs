@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arrow::datatypes::{DataType, Metadata};
+use arrow::datatypes::{DataType, Field, Metadata};
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
@@ -33,12 +33,12 @@ use sail_common_datafusion::catalog::{
     CommitAuthority, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement, TableStatus,
     TableStorageCredentials, identity_partition_fields,
 };
-use sail_common_datafusion::variant::is_marked_variant_storage_type;
 use tokio::sync::OnceCell;
 
 use self::delta_api::DeltaCommitApi;
 use crate::data_type::{
-    data_type_to_unity_type, unity_struct_field_type_json, unity_type_to_data_type,
+    data_type_to_unity_type_with_metadata, is_variant_type_with_metadata,
+    unity_struct_field_type_json, unity_type_to_data_type,
 };
 use crate::r#gen::ApiClient;
 use crate::{delta_gen, r#gen};
@@ -155,10 +155,11 @@ impl UnityCatalogProvider {
         let mut headers = reqwest::header::HeaderMap::new();
 
         if let Some(token) = self.options.credentials.retrieve().await? {
-            let header = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|e| {
                     CatalogError::External(format!("Failed to create header value from token: {e}"))
                 })?;
+            header.set_sensitive(true);
             headers.insert(reqwest::header::AUTHORIZATION, header);
         }
 
@@ -640,24 +641,35 @@ impl CatalogProvider for UnityCatalogProvider {
 
         // The servers with the Delta REST API have the variant type, while the variant
         // type is a struct of its storage fields for the other servers.
-        let variant_type = columns
-            .iter()
-            .any(|col| contains_variant_type(&col.data_type))
-            && self
-                .get_delta_commit_api(
-                    &self.get_delta_client().await?,
-                    &catalog_name,
-                    &schema_name,
-                    table,
-                )
-                .await?
-                == DeltaCommitApi::V1;
+        let variant_type = columns.iter().any(|col| {
+            contains_variant_type(
+                &col.data_type,
+                col.metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+        }) && self
+            .get_delta_commit_api(
+                &self.get_delta_client().await?,
+                &catalog_name,
+                &schema_name,
+                table,
+            )
+            .await?
+            == DeltaCommitApi::V1;
 
         let unity_columns: Vec<r#gen::ColumnInfo> = columns
             .iter()
             .enumerate()
             .map(|(idx, col)| {
-                let unity_type = data_type_to_unity_type(&col.data_type, variant_type)?;
+                let unity_type = data_type_to_unity_type_with_metadata(
+                    &col.data_type,
+                    col.metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    variant_type,
+                )?;
+                let col_metadata: Metadata = col
+                    .metadata
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 let (type_precision, type_scale) = match &col.data_type {
                     DataType::Decimal32(precision, scale)
                     | DataType::Decimal64(precision, scale)
@@ -696,7 +708,7 @@ impl CatalogProvider for UnityCatalogProvider {
                             &col.name,
                             &col.data_type,
                             col.nullable,
-                            &Metadata::new(),
+                            &col_metadata,
                             variant_type,
                         )?
                         .to_string(),
@@ -1096,20 +1108,38 @@ pub(super) fn legacy_error_code<E>(error: &r#gen::ApiError<E>) -> Option<String>
 }
 
 /// Whether the data type is the variant type or has the variant type nested in it.
-fn contains_variant_type(data_type: &DataType) -> bool {
-    if is_marked_variant_storage_type(data_type) {
-        return true;
-    }
+fn contains_variant_type<'a>(
+    data_type: &DataType,
+    metadata: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    is_variant_type_with_metadata(data_type, metadata) || contains_variant_in_data_type(data_type)
+}
+
+fn contains_variant_in_field(field: &Field) -> bool {
+    is_variant_type_with_metadata(
+        field.data_type(),
+        field
+            .metadata()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    ) || contains_variant_in_data_type(field.data_type())
+}
+
+fn contains_variant_in_data_type(data_type: &DataType) -> bool {
     match data_type {
         DataType::List(field)
         | DataType::LargeList(field)
         | DataType::ListView(field)
         | DataType::LargeListView(field)
         | DataType::FixedSizeList(field, _)
-        | DataType::Map(field, _) => contains_variant_type(field.data_type()),
+        | DataType::Map(field, _) => contains_variant_in_field(field.as_ref()),
         DataType::Struct(fields) => fields
             .iter()
-            .any(|field| contains_variant_type(field.data_type())),
+            .any(|field| contains_variant_in_field(field.as_ref())),
+        DataType::Dictionary(_, value_type) => {
+            is_variant_type_with_metadata(value_type, std::iter::empty())
+                || contains_variant_in_data_type(value_type)
+        }
         _ => false,
     }
 }

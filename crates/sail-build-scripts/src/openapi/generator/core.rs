@@ -100,10 +100,10 @@ impl<'a> OpenApiGenerator<'a> {
                         return format!(": {text}");
                     }
                     let mut end = MAX_ERROR_MESSAGE_BODY_LENGTH;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
+                    while end > 0 && !text.is_char_boundary(end) {
+                        end = end.saturating_sub(1);
                     }
-                    format!(": {}...", &text[..end])
+                    format!(": {}...", text.get(..end).unwrap_or(text))
                 }
             }
 
@@ -154,8 +154,12 @@ impl<'a> OpenApiGenerator<'a> {
                 while body.len() < MAX_ERROR_BODY_LENGTH {
                     match response.chunk().await {
                         Ok(Some(chunk)) => {
-                            let length = chunk.len().min(MAX_ERROR_BODY_LENGTH - body.len());
-                            body.extend_from_slice(&chunk[..length]);
+                            let length = chunk
+                                .len()
+                                .min(MAX_ERROR_BODY_LENGTH.saturating_sub(body.len()));
+                            if let Some(slice) = chunk.get(..length) {
+                                body.extend_from_slice(slice);
+                            }
                         }
                         Ok(None) | Err(_) => break,
                     }
@@ -308,4 +312,95 @@ fn component_name<'a>(reference: &'a str, component: &str) -> BuildResult<&'a st
     reference
         .strip_prefix(&prefix)
         .ok_or_else(|| BuildError::InvalidInput(format!("unsupported reference: {reference}")))
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::openapi::spec::OpenApi;
+
+    fn generate_minimal_client() -> String {
+        let yaml = r#"
+openapi: 3.0.0
+info:
+  title: Test
+  version: "1.0"
+paths:
+  /v1/items:
+    get:
+      operationId: getItem
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+        '400':
+          description: bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorBody'
+components:
+  schemas:
+    Item:
+      type: object
+      properties:
+        id:
+          type: string
+    ApiErrorBody:
+      type: object
+      properties:
+        message:
+          type: string
+"#;
+        let openapi: OpenApi = serde_yaml::from_str(yaml).unwrap();
+        let tokens = OpenApiGenerator::new(&openapi, OpenApiConfig::default())
+            .generate_client()
+            .unwrap();
+        prettyplease::unparse(&syn::parse2(tokens).unwrap())
+    }
+
+    #[test]
+    fn generated_error_body_truncation_uses_checked_slicing() {
+        let generated = generate_minimal_client();
+        assert!(
+            generated.contains("text.get(..end).unwrap_or(text)"),
+            "expected checked string slicing in body_suffix:\n{generated}"
+        );
+        assert!(
+            generated.contains("if let Some(slice) = chunk.get(..length)"),
+            "expected checked byte slicing in read_error_body:\n{generated}"
+        );
+        assert!(
+            !generated.contains("&text[..end]") && !generated.contains("&chunk[..length]"),
+            "generated OpenAPI client must not contain unchecked slicing:\n{generated}"
+        );
+        assert!(generated.contains("const MAX_ERROR_BODY_LENGTH: usize = 1024 * 1024;"));
+        assert!(generated.contains("const MAX_ERROR_MESSAGE_BODY_LENGTH: usize = 4096;"));
+    }
+
+    #[test]
+    fn generated_client_redacts_error_and_parse_bodies_for_signed_requests() {
+        let generated = generate_minimal_client();
+        let compact: String = generated.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            compact.contains(
+                "fn error_body_text(body: &[u8], signed: bool) -> String { if signed { return String::new(); }"
+            ),
+            "expected signed-request redaction in error_body_text:\n{generated}"
+        );
+        assert!(
+            compact.contains(
+                "let body = if self.signer.is_some() { \"invalid response body\".to_string() } else { format!(\"invalid response body: {error}\") };"
+            ),
+            "expected signed-request redaction for serde_json parse errors:\n{generated}"
+        );
+        assert!(
+            compact.contains("error_body_text(&body, self.signer.is_some())"),
+            "expected error_body_text to pass signer presence:\n{generated}"
+        );
+    }
 }

@@ -27,7 +27,8 @@ use crate::task_runner::preparation::TaskPreparation;
 use crate::task_runner::{TaskBatchContext, TaskRunnerActor, TaskRunnerPlacement};
 use crate::worker::r#gen::JobSession;
 use crate::worker::{
-    WorkerLocation, WorkerMessage, WorkerStorageSession, create_job_context_with_storage,
+    WorkerLocation, WorkerMessage, WorkerStorageSession, WorkerStorageState,
+    create_job_context_with_storage,
 };
 
 impl TaskRunnerActor {
@@ -66,7 +67,7 @@ impl TaskRunnerActor {
         // Storage routes are applied before task admission (like peer tracking) so that a
         // replayed or empty batch returning Ok(()) still leaves the worker synchronized with
         // the driver's acknowledged route version.
-        let explicit_token = if let TaskBatchContext::Worker {
+        if let TaskBatchContext::Worker {
             storage_routes: Some(routes),
             ..
         } = &context
@@ -80,16 +81,13 @@ impl TaskRunnerActor {
                     "worker task batch sent to driver task runner".to_string(),
                 ));
             };
-            let storage_sessions = self.storage_sessions.as_mut().ok_or_else(|| {
+            let storage = self.storage_session.as_mut().ok_or_else(|| {
                 ExecutionError::InternalError(
-                    "worker task runner is missing storage sessions".to_string(),
+                    "worker task runner is missing storage session state".to_string(),
                 )
             })?;
-            storage_sessions.apply(worker_context, routes)?;
-            Some(routes.token.clone())
-        } else {
-            None
-        };
+            storage.apply(worker_context, routes)?;
+        }
         if !self.tasks.check_batch(job_id, stage, &tasks)? {
             return Ok(());
         }
@@ -107,20 +105,16 @@ impl TaskRunnerActor {
                         "worker task batch sent to driver task runner".to_string(),
                     ));
                 };
-                let upgrade_existing = explicit_token.is_some();
-                let storage = self.storage_sessions.as_ref().and_then(|sessions| {
-                    match explicit_token.as_deref() {
-                        Some(token) => sessions.get(token),
-                        None => sessions.active_session(),
-                    }
-                });
+                let storage = self
+                    .storage_session
+                    .as_ref()
+                    .and_then(WorkerStorageState::session);
                 Self::resolve_job_context(
                     &mut self.job_contexts,
                     job_id,
                     context,
                     &session,
                     storage,
-                    upgrade_existing,
                 )?
             }
         };
@@ -176,13 +170,10 @@ impl TaskRunnerActor {
         worker: &TaskContext,
         session: &JobSession,
         storage: Option<&WorkerStorageSession>,
-        upgrade_existing: bool,
     ) -> ExecutionResult<Arc<TaskContext>> {
         if let Some(context) = job_contexts.get(&job_id)
-            && (!upgrade_existing
-                || storage.is_none_or(|storage| {
-                    Arc::ptr_eq(&context.runtime_env(), storage.runtime_env())
-                }))
+            && storage
+                .is_none_or(|storage| Arc::ptr_eq(&context.runtime_env(), storage.runtime_env()))
         {
             return Ok(context.clone());
         }

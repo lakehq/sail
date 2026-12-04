@@ -437,7 +437,6 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
         &worker,
         &session1,
         None,
-        false,
     )?;
     let first_2 = TaskRunnerActor::resolve_job_context(
         &mut runner.job_contexts,
@@ -445,7 +444,6 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
         &worker,
         &session2,
         None,
-        false,
     )?;
     let second_1 = TaskRunnerActor::resolve_job_context(
         &mut runner.job_contexts,
@@ -453,7 +451,6 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
         &worker,
         &session1,
         None,
-        false,
     )?;
     let second_2 = TaskRunnerActor::resolve_job_context(
         &mut runner.job_contexts,
@@ -461,7 +458,6 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
         &worker,
         &session2,
         None,
-        false,
     )?;
     assert!(Arc::ptr_eq(&first_1, &second_1));
     assert!(Arc::ptr_eq(&first_2, &second_2));

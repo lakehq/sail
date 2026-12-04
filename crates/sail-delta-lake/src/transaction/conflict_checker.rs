@@ -157,13 +157,10 @@ impl WinningCommitSummary {
         let actions = get_actions(winning_commit_version, bytes)?
             .into_iter()
             .collect::<Vec<_>>();
-        let commit_info = actions
-            .iter()
-            .find(|action| matches!(action, Action::CommitInfo(_)))
-            .map(|action| match action {
-                Action::CommitInfo(info) => info.clone(),
-                _ => unreachable!(),
-            });
+        let commit_info = actions.iter().find_map(|action| match action {
+            Action::CommitInfo(info) => Some(info.clone()),
+            _ => None,
+        });
 
         Ok(Self {
             actions,

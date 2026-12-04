@@ -634,12 +634,14 @@ impl DeltaWriterExec {
                 Ok(field.physical_name(existing_mode).to_string())
             })
             .collect::<Result<Vec<_>>>()?;
+        let existing_id = existing_metadata.id().to_string();
         let max_column_id = existing_metadata
             .configuration()
             .get("delta.columnMapping.maxColumnId")
             .cloned();
         let update_metadata = |metadata: Metadata| -> Result<Metadata> {
             let mut updated = metadata
+                .with_table_id(existing_id.clone())
                 .with_schema(&existing_schema)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             if let Some(max_id) = &max_column_id {
@@ -1939,6 +1941,7 @@ mod tests {
             v0_config,
         )
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let v0_metadata_id = v0_metadata.id().to_string();
         let v0_protocol = protocol_for_metadata(&v0_metadata)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         CommitBuilder::from(CommitProperties::default())
@@ -2023,12 +2026,17 @@ mod tests {
                 _ => None,
             })
             .unwrap();
+        assert_eq!(adopted_meta.id(), v0_metadata_id);
         assert_eq!(
             adopted_meta
                 .parse_schema()
                 .map_err(|e| DataFusionError::External(Box::new(e)))?,
             v0_schema
         );
+        assert!(matches!(
+            &write_context.operation,
+            Some(DeltaOperation::Create { metadata, .. }) if metadata.id() == v0_metadata_id
+        ));
         Ok(())
     }
 }

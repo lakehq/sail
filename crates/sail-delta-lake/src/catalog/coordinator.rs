@@ -258,7 +258,12 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         log_store: &LogStoreRef,
         version: i64,
     ) -> Result<PublishedCommits> {
-        let response = self.get_ratified_commits(1, Some(version - 1)).await?;
+        let end_version = version.checked_sub(1).ok_or_else(|| {
+            DataFusionError::External(Box::new(DeltaError::Generic(format!(
+                "Delta table version overflow: {version}"
+            ))))
+        })?;
+        let response = self.get_ratified_commits(1, Some(end_version)).await?;
         Ok(publish_ratified_commits_before(log_store, &response, version).await)
     }
 
@@ -388,10 +393,10 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
             return Ok(Some(snapshot));
         }
         if snapshot.version() > latest_version {
-            return Err(DataFusionError::Internal(format!(
+            return Err(NonRetryableError::wrap(DataFusionError::Internal(format!(
                 "catalog-managed Delta commit snapshot version {} is newer than catalog latest ratified version {latest_version}",
                 snapshot.version()
-            )));
+            ))));
         }
 
         let catalog_managed_commits = Some(
@@ -412,7 +417,12 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
             operation,
         )
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        .map_err(|e| match e {
+            DeltaError::Transaction(crate::spec::TransactionError::CommitConflict(conflict)) => {
+                commit_conflict_error(&conflict.to_string())
+            }
+            other => NonRetryableError::wrap(DataFusionError::External(Box::new(other))),
+        })?;
         let replay_hint = snapshot.replay_hint();
         let snapshot = DeltaSnapshot::try_new(
             log_store.as_ref(),
@@ -701,7 +711,15 @@ async fn publish_ratified_commits_before(
         }
         // When the catalog reports no latest version (`-1`) and no unbackfilled commits,
         // avoid an O(N) HEAD scan across `0..version`; probe only the immediate predecessor.
-        let predecessor = version - 1;
+        let Some(predecessor) = version.checked_sub(1) else {
+            return PublishedCommits {
+                version: None,
+                failure: Some(
+                    DeltaError::Generic(format!("Delta table version overflow: {version}"))
+                        .to_string(),
+                ),
+            };
+        };
         let published = match log_store
             .object_store(None)
             .head(&commit_path(predecessor))
@@ -715,14 +733,30 @@ async fn publish_ratified_commits_before(
             failure: None,
         };
     }
-    let mut published = response
-        .commits
-        .iter()
-        .map(|commit| commit.version)
-        .min()
-        .map_or(response.latest_table_version, |first| first - 1)
-        .min(version - 1)
-        .max(-1);
+    let Some(max_published) = version.checked_sub(1) else {
+        return PublishedCommits {
+            version: None,
+            failure: Some(
+                DeltaError::Generic(format!("Delta table version overflow: {version}")).to_string(),
+            ),
+        };
+    };
+    let first_before = match response.commits.iter().map(|commit| commit.version).min() {
+        Some(first) => match first.checked_sub(1) {
+            Some(v) => v,
+            None => {
+                return PublishedCommits {
+                    version: None,
+                    failure: Some(
+                        DeltaError::Generic(format!("Delta table version overflow: {first}"))
+                            .to_string(),
+                    ),
+                };
+            }
+        },
+        None => response.latest_table_version,
+    };
+    let mut published = first_before.min(max_published).max(-1);
     let ratified = response
         .commits
         .iter()
@@ -742,7 +776,16 @@ async fn publish_ratified_commits_before(
     // The published commits are looked up at the same time, and only the commits that are
     // missing are published, in order.
     let store = log_store.object_store(None);
-    let mut lookups = futures::stream::iter((published + 1)..version)
+    let Some(lookup_start) = published.checked_add(1) else {
+        return PublishedCommits {
+            version: (published >= 0).then_some(published),
+            failure: Some(
+                DeltaError::Generic(format!("Delta table version overflow: {published}"))
+                    .to_string(),
+            ),
+        };
+    };
+    let mut lookups = futures::stream::iter(lookup_start..version)
         .map(|next| {
             let store = store.clone();
             async move { (next, store.head(&commit_path(next)).await) }
@@ -801,7 +844,15 @@ async fn stage_and_publish_ratified_commits(
         return Ok((staged, published.version));
     }
     // The staged commit has the version after the latest version of the catalog.
-    let version = response.latest_table_version + 1;
+    let version = response
+        .latest_table_version
+        .checked_add(1)
+        .ok_or_else(|| {
+            to_error(DeltaError::Generic(format!(
+                "Delta table version overflow: {}",
+                response.latest_table_version
+            )))
+        })?;
     let (staged, published) = futures::join!(
         staging,
         publish_ratified_commits_before(log_store, response, version)
@@ -821,7 +872,8 @@ async fn publish_ratified_commit(
     staged: &CatalogManagedStagedCommit,
     latest_backfilled_version: Option<i64>,
 ) -> bool {
-    if latest_backfilled_version != Some(staged.version - 1) {
+    let expected_backfilled = staged.version.checked_sub(1);
+    if expected_backfilled.is_none() || latest_backfilled_version != expected_backfilled {
         warn!(
             "Catalog-managed Delta commit version {} is not published since an earlier version is not published",
             staged.version
@@ -1800,6 +1852,12 @@ mod tests {
             Some(Duration::from_secs(5))
         );
         assert_eq!(
+            parse_retry_after_from_message(
+                "Unity Catalog Delta commit rate limited: HTTP 429; Retry-After: 7"
+            ),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
             parse_retry_after_from_message("throttled retry-after=120"),
             Some(MAX_RETRY_AFTER)
         );
@@ -1815,5 +1873,157 @@ mod tests {
                 "{with_ra:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rebase_reference_wraps_conflicts_and_stale_catalog_as_non_retryable() -> Result<()> {
+        use std::collections::HashMap;
+
+        use datafusion::prelude::SessionContext;
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
+            LakehouseFormat, LakehouseOperation, MetadataPointerAuthority, ScanAuthority,
+            TableLifecycle,
+        };
+        use sail_common_datafusion::error::{
+            CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
+        };
+
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::spec::{Add, DataType as DeltaDataType, SaveMode, StructField, StructType};
+
+        struct NoPythonError;
+        impl PythonErrorCauseExtractor for NoPythonError {
+            fn extract(_: &(dyn std::error::Error + 'static)) -> Option<PythonErrorCause> {
+                None
+            }
+        }
+
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let url = test_table_url()?;
+        let log_store = default_logstore(store.clone(), store, &url, &StorageConfig);
+        let protocol = Protocol::new(1, 2, None, None);
+        let schema_v0 = StructType::try_new([StructField::nullable("id", DeltaDataType::LONG)])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let metadata_v0 = Metadata::try_new(None, None, schema_v0, vec![], 0, HashMap::new())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let v0 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata_v0.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata_v0),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let snapshot_v0 = v0
+            .snapshot
+            .ok_or_else(|| DataFusionError::Internal("expected v0 snapshot".to_string()))?;
+
+        // Concurrent v1 changes metadata, which conflicts with a blind append from v0.
+        let schema_v1 = StructType::try_new([
+            StructField::nullable("id", DeltaDataType::LONG),
+            StructField::nullable("name", DeltaDataType::STRING),
+        ])
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let metadata_v1 = Metadata::try_new(None, None, schema_v1, vec![], 1, HashMap::new())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let v1 = CommitBuilder::default()
+            .with_actions(vec![CommitAction::Metadata(metadata_v1)])
+            .build(
+                Some(snapshot_v0.clone()),
+                log_store.clone(),
+                DeltaOperation::Write {
+                    mode: SaveMode::Append,
+                    partition_by: None,
+                    predicate: None,
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let snapshot_v1 = v1
+            .snapshot
+            .ok_or_else(|| DataFusionError::Internal("expected v1 snapshot".to_string()))?;
+
+        let state = SessionContext::new().state();
+        let lakehouse_table = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("unity".to_string()),
+            vec!["unity".to_string(), "s".to_string(), "t".to_string()],
+            CatalogTableIdentity {
+                table_id: Some("table-id".to_string()),
+                table_uri: Some(url.to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Delta,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::DeltaRatifiedCommits,
+                commit: CommitAuthority::DeltaRatifiedCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let coordinator = DeltaCatalogCommitCoordinator::new(&state, &lakehouse_table);
+        let append_op = DeltaOperation::Write {
+            mode: SaveMode::Append,
+            partition_by: None,
+            predicate: None,
+        };
+        let add_action = CommitAction::Add(Add {
+            path: "part-0.parquet".to_string(),
+            size: 10,
+            modification_time: 1,
+            data_change: true,
+            ..Default::default()
+        });
+
+        // 1. Conflict during rebase must be wrapped as NonRetryableError.
+        let Err(conflict_err) = coordinator
+            .rebase_reference(
+                &log_store,
+                Some(snapshot_v0),
+                &ratified(1, &[]),
+                &[add_action],
+                &append_op,
+            )
+            .await
+        else {
+            return Err(DataFusionError::Internal(
+                "expected rebase conflict".to_string(),
+            ));
+        };
+        let cause = CommonErrorCause::new::<NoPythonError>(&conflict_err);
+        assert!(!cause.is_retryable(), "expected non-retryable: {cause:?}");
+        assert!(
+            cause.to_string().contains("Delta catalog commit conflict:"),
+            "{cause}"
+        );
+
+        // 2. Snapshot version newer than catalog latest version must also be NonRetryableError.
+        let Err(stale_err) = coordinator
+            .rebase_reference(
+                &log_store,
+                Some(snapshot_v1),
+                &ratified(0, &[]),
+                &[],
+                &append_op,
+            )
+            .await
+        else {
+            return Err(DataFusionError::Internal(
+                "expected stale catalog version error".to_string(),
+            ));
+        };
+        let cause = CommonErrorCause::new::<NoPythonError>(&stale_err);
+        assert!(!cause.is_retryable(), "expected non-retryable: {cause:?}");
+        Ok(())
     }
 }

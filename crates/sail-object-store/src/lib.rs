@@ -10,10 +10,9 @@ mod vended;
 pub use path::{
     ResolvedObjectStorePath, delete_object_store_prefix_objects, resolve_object_store_path,
 };
-pub use registry::DynamicObjectStoreRegistry;
+pub use registry::{DynamicObjectStoreRegistry, StoreWithMultipart};
 pub use vended::{
-    PrefixRoutingObjectStore, SessionStorageCredentialFetch, StorageCredentialFetch,
-    StorageCredentialsError, StorageCredentialsRequest, StorageRoute, StorageRoutes,
-    VendedCredential, VendedCredentialProvider, VendedMultipartStoreFactory, VendedObjectStores,
-    VendedStoreFactory, VendedStoreRequest,
+    SessionStorageCredentialFetch, StorageCredentialFetch, StorageCredentialsError,
+    StorageCredentialsRequest, StorageRoute, StorageRoutes, VendedObjectStores, VendedStoreFactory,
+    VendedStoreRequest,
 };

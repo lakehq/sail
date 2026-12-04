@@ -1,6 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::fmt;
+
+/// Normalizes equivalent object-store URL schemes ASCII case-insensitively so that
+/// aliases such as `s3a`/`s3n` and `s3`, `abfss` and `abfs`, `wasbs` and `wasb`,
+/// or `gcs` and `gs` share the same canonical scheme.
+pub fn canonical_storage_scheme(scheme: &str) -> Cow<'_, str> {
+    if scheme.eq_ignore_ascii_case("s3")
+        || scheme.eq_ignore_ascii_case("s3a")
+        || scheme.eq_ignore_ascii_case("s3n")
+    {
+        Cow::Borrowed("s3")
+    } else if scheme.eq_ignore_ascii_case("abfs") || scheme.eq_ignore_ascii_case("abfss") {
+        Cow::Borrowed("abfs")
+    } else if scheme.eq_ignore_ascii_case("wasb") || scheme.eq_ignore_ascii_case("wasbs") {
+        Cow::Borrowed("wasb")
+    } else if scheme.eq_ignore_ascii_case("gs") || scheme.eq_ignore_ascii_case("gcs") {
+        Cow::Borrowed("gs")
+    } else if scheme.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Cow::Borrowed(scheme)
+    } else {
+        Cow::Owned(scheme.to_ascii_lowercase())
+    }
+}
 
 /// The access level of a storage credential issued by a catalog.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
@@ -99,4 +122,45 @@ pub struct TableStorageCredentials {
 pub struct ScopedTableStorageCredentials {
     pub location: String,
     pub credentials: TableStorageCredentials,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::canonical_storage_scheme;
+
+    #[test]
+    fn canonical_storage_scheme_normalizes_aliases_and_case() {
+        for (input, expected) in [
+            ("s3", "s3"),
+            ("S3", "s3"),
+            ("s3a", "s3"),
+            ("S3A", "s3"),
+            ("s3n", "s3"),
+            ("S3n", "s3"),
+            ("abfs", "abfs"),
+            ("ABFS", "abfs"),
+            ("abfss", "abfs"),
+            ("ABFSS", "abfs"),
+            ("wasb", "wasb"),
+            ("wasbs", "wasb"),
+            ("WASBS", "wasb"),
+            ("gs", "gs"),
+            ("GS", "gs"),
+            ("gcs", "gs"),
+            ("GCS", "gs"),
+            ("file", "file"),
+            ("memory", "memory"),
+            ("oss", "oss"),
+            ("HTTP", "http"),
+        ] {
+            assert_eq!(canonical_storage_scheme(input).as_ref(), expected);
+        }
+        assert!(matches!(
+            canonical_storage_scheme("file"),
+            Cow::Borrowed("file")
+        ));
+        assert!(matches!(canonical_storage_scheme("HTTP"), Cow::Owned(_)));
+    }
 }

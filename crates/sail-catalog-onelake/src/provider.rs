@@ -353,7 +353,11 @@ impl CatalogProvider for OneLakeCatalogProvider {
     }
 
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        self.inner.lakehouse_capabilities()
+        self.inner
+            .lakehouse_capabilities()
+            .into_iter()
+            .filter(|capability| *capability != LakehouseCapability::CredentialVending)
+            .collect()
     }
 
     async fn get_lakehouse_table(
@@ -388,9 +392,15 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: LakehouseCreateRequest,
     ) -> CatalogResult<LakehouseCreatePlan> {
-        self.inner
+        let mut plan = self
+            .inner
             .plan_lakehouse_create(database, table, request)
-            .await
+            .await?;
+        plan.table.initial_credentials = None;
+        if let Some(staged) = &mut plan.staged {
+            staged.initial_credentials = None;
+        }
+        Ok(plan)
     }
 
     async fn begin_table_access(
@@ -898,6 +908,32 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(creds, None);
+        }
+    }
+
+    #[test]
+    fn lakehouse_capabilities_excludes_credential_vending() {
+        for api in [OneLakeApiKind::Delta, OneLakeApiKind::Iceberg] {
+            let provider = OneLakeCatalogProvider::new(
+                "onelake".into(),
+                "workspace".into(),
+                "item".into(),
+                Some("Lakehouse".into()),
+                api,
+                Some("test-token".into()),
+            )
+            .unwrap();
+            let capabilities = provider.lakehouse_capabilities();
+            assert!(
+                !capabilities.contains(&LakehouseCapability::CredentialVending),
+                "OneLake ({api:?}) must not advertise CredentialVending: {capabilities:?}"
+            );
+            if matches!(api, OneLakeApiKind::Iceberg) {
+                assert!(
+                    capabilities.contains(&LakehouseCapability::IcebergRestCommit),
+                    "OneLake Iceberg should preserve non-vending Iceberg capabilities: {capabilities:?}"
+                );
+            }
         }
     }
 }

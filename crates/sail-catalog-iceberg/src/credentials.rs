@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 
+use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common_datafusion::catalog::{
     S3Endpoint, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
-    TableStorageCredentials,
+    TableStorageCredentials, canonical_storage_scheme,
 };
 use url::Url;
 
@@ -48,14 +49,21 @@ impl NormalizedPrefix {
     }
 }
 
-/// Normalizes equivalent cloud storage URL schemes (`s3a`/`s3n` -> `s3`, `abfss` -> `abfs`).
-fn normalize_scheme(scheme: &str) -> String {
-    let lower = scheme.to_ascii_lowercase();
-    match lower.as_str() {
-        "s3a" | "s3n" | "s3" => "s3".to_string(),
-        "abfss" | "abfs" => "abfs".to_string(),
-        _ => lower,
+/// Lowercases the host portion of a URL authority while preserving any userinfo
+/// (e.g., ADLS container name before `@`).
+fn normalize_authority(authority: &str) -> String {
+    if let Some((userinfo, host_port)) = authority.rsplit_once('@') {
+        format!("{userinfo}@{}", host_port.to_ascii_lowercase())
+    } else {
+        authority.to_ascii_lowercase()
     }
+}
+
+fn is_supported_cloud_scheme(scheme: &str) -> bool {
+    matches!(
+        canonical_storage_scheme(scheme).as_ref(),
+        "s3" | "abfs" | "wasb" | "gs"
+    )
 }
 
 fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
@@ -68,21 +76,25 @@ fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
         if scheme.is_empty() {
             return None;
         }
-        let normalized_scheme = normalize_scheme(scheme);
+        let normalized_scheme = canonical_storage_scheme(scheme).into_owned();
         let rest_trimmed = rest.trim_end_matches('/');
         if rest_trimmed.is_empty() {
             return Some(NormalizedPrefix::SchemeOnly(normalized_scheme));
         }
+        let normalized_rest = match rest_trimmed.split_once('/') {
+            Some((authority, path)) => format!("{}/{path}", normalize_authority(authority)),
+            None => normalize_authority(rest_trimmed),
+        };
         return Some(NormalizedPrefix::Url {
-            normalized: format!("{normalized_scheme}://{rest_trimmed}"),
+            normalized: format!("{normalized_scheme}://{normalized_rest}"),
             scheme: normalized_scheme,
         });
     }
     let without_colon = trimmed.trim_end_matches('/').trim_end_matches(':');
     if !without_colon.is_empty() && !without_colon.contains('/') && !without_colon.contains(':') {
-        return Some(NormalizedPrefix::SchemeOnly(normalize_scheme(
-            without_colon,
-        )));
+        return Some(NormalizedPrefix::SchemeOnly(
+            canonical_storage_scheme(without_colon).into_owned(),
+        ));
     }
     None
 }
@@ -112,7 +124,49 @@ fn prefix_covers(prefix: &NormalizedPrefix, target: &NormalizedPrefix) -> Option
 }
 
 fn is_routable_url(raw: &str) -> bool {
-    Url::parse(raw.trim()).is_ok_and(|url| url.has_host() || url.scheme() == "file")
+    Url::parse(raw.trim())
+        .is_ok_and(|url| is_supported_cloud_scheme(url.scheme()) && url.has_host())
+}
+
+/// Returns whether a disjoint prefix (one that does not cover `table_location`) is safe to
+/// install as an additional route. Rejects non-cloud schemes (such as `file://`), empty-path
+/// bucket/container roots (such as `s3://other-bucket` or `s3://other-bucket/`), and dot
+/// traversal segments so a single table cannot hijack an entire bucket or local filesystem.
+fn is_routable_disjoint_prefix(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let Some((_, raw_path_and_rest)) = rest.split_once('/') else {
+        return false;
+    };
+    let raw_path = raw_path_and_rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_path_and_rest);
+    if raw_path.contains('\\') {
+        return false;
+    }
+    let has_raw_dot_segment = raw_path.split('/').any(|segment| {
+        segment == "."
+            || segment == ".."
+            || segment.eq_ignore_ascii_case("%2e")
+            || segment.eq_ignore_ascii_case("%2e%2e")
+            || segment.eq_ignore_ascii_case(".%2e")
+            || segment.eq_ignore_ascii_case("%2e.")
+    });
+    if has_raw_dot_segment {
+        return false;
+    }
+    Url::parse(trimmed).is_ok_and(|url| {
+        is_supported_cloud_scheme(url.scheme())
+            && url.has_host()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url
+                .path_segments()
+                .is_some_and(|mut segments| segments.any(|segment| !segment.is_empty()))
+    })
 }
 
 fn non_empty_secret(config: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -143,34 +197,14 @@ fn parse_i64(config: &HashMap<String, String>, key: &str) -> Option<i64> {
 }
 
 fn is_valid_http_endpoint(url: &str) -> bool {
-    Url::parse(url)
-        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
-}
-
-fn merge_configs(
-    catalog_props: &HashMap<String, String>,
-    table_config: Option<&HashMap<String, String>>,
-    credential_config: Option<&HashMap<String, String>>,
-) -> HashMap<String, String> {
-    let capacity = catalog_props
-        .len()
-        .saturating_add(table_config.map_or(0, HashMap::len))
-        .saturating_add(credential_config.map_or(0, HashMap::len));
-    let mut merged = HashMap::with_capacity(capacity);
-    for (k, v) in catalog_props {
-        merged.insert(k.clone(), v.clone());
-    }
-    if let Some(table_config) = table_config {
-        for (k, v) in table_config {
-            merged.insert(k.clone(), v.clone());
-        }
-    }
-    if let Some(credential_config) = credential_config {
-        for (k, v) in credential_config {
-            merged.insert(k.clone(), v.clone());
-        }
-    }
-    merged
+    Url::parse(url).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.has_host()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+    })
 }
 
 /// Resolves an optional S3 setting with precedence:
@@ -194,23 +228,36 @@ fn resolve_s3_setting<T>(
 }
 
 fn extract_s3_credential(
-    effective: &HashMap<String, String>,
+    secret_config: &HashMap<String, String>,
     catalog_props: &HashMap<String, String>,
     table_config: Option<&HashMap<String, String>>,
     credential_config: Option<&HashMap<String, String>>,
     s3_defaults: Option<&S3Endpoint>,
-) -> Option<TableStorageCredentials> {
+) -> CatalogResult<Option<TableStorageCredentials>> {
     // Remote signing is a separate delegation mechanism (e.g. Lakekeeper) and must not be
     // treated as vended credentials.
-    if parse_bool(effective, S3_REMOTE_SIGNING_ENABLED_KEY) == Some(true) {
-        return None;
+    if resolve_s3_setting(
+        credential_config,
+        table_config,
+        None,
+        catalog_props,
+        |cfg| parse_bool(cfg, S3_REMOTE_SIGNING_ENABLED_KEY),
+    ) == Some(true)
+    {
+        return Ok(None);
     }
 
-    // Never emit `StorageCredential::S3Environment` for Iceberg REST; require both keys.
-    let access_key_id = non_empty_secret(effective, S3_ACCESS_KEY_ID_KEY)?;
-    let secret_access_key = non_empty_secret(effective, S3_SECRET_ACCESS_KEY_KEY)?;
-    let session_token = non_empty_secret(effective, S3_SESSION_TOKEN_KEY);
-    let expires_at_ms = parse_i64(effective, S3_SESSION_TOKEN_EXPIRES_AT_MS_KEY);
+    // Never emit `StorageCredential::S3Environment` for Iceberg REST; require both keys
+    // strictly from the active credential layer so stale session tokens, expirations, or
+    // static catalog properties are never mixed across layers.
+    let Some(access_key_id) = non_empty_secret(secret_config, S3_ACCESS_KEY_ID_KEY) else {
+        return Ok(None);
+    };
+    let Some(secret_access_key) = non_empty_secret(secret_config, S3_SECRET_ACCESS_KEY_KEY) else {
+        return Ok(None);
+    };
+    let session_token = non_empty_secret(secret_config, S3_SESSION_TOKEN_KEY);
+    let expires_at_ms = parse_i64(secret_config, S3_SESSION_TOKEN_EXPIRES_AT_MS_KEY);
 
     let endpoint_url = resolve_s3_setting(
         credential_config,
@@ -222,7 +269,10 @@ fn extract_s3_credential(
     if let Some(ref url) = endpoint_url
         && !is_valid_http_endpoint(url)
     {
-        return None;
+        return Err(CatalogError::NotSupported(
+            "Iceberg REST catalog issued a storage credential with an invalid s3.endpoint URL"
+                .to_string(),
+        ));
     }
 
     let region = resolve_s3_setting(
@@ -251,7 +301,7 @@ fn extract_s3_credential(
         None
     };
 
-    Some(TableStorageCredentials {
+    Ok(Some(TableStorageCredentials {
         credential: StorageCredential::S3 {
             access_key_id,
             secret_access_key,
@@ -260,15 +310,15 @@ fn extract_s3_credential(
         },
         expires_at_ms,
         access: StorageAccess::ReadWrite,
-    })
+    }))
 }
 
 fn extract_adls_credential(
-    effective: &HashMap<String, String>,
+    secret_config: &HashMap<String, String>,
     location_hint: &str,
 ) -> Option<TableStorageCredentials> {
     let mut sas_entries = Vec::new();
-    for (key, value) in effective {
+    for (key, value) in secret_config {
         if let Some(suffix) = key.strip_prefix(ADLS_SAS_TOKEN_PREFIX)
             && !suffix.is_empty()
             && !value.is_empty()
@@ -282,34 +332,22 @@ fn extract_adls_credential(
 
     let host = Url::parse(location_hint.trim())
         .ok()
-        .and_then(|url| url.host_str().map(ToOwned::to_owned));
+        .and_then(|url| url.host_str().map(ToOwned::to_owned))?;
 
-    let matched = if let Some(ref host) = host {
-        let short_account = host.split('.').next().unwrap_or(host.as_str());
-        sas_entries
-            .iter()
-            .find(|(suffix, _)| suffix.eq_ignore_ascii_case(host))
-            .or_else(|| {
-                sas_entries
-                    .iter()
-                    .find(|(suffix, _)| suffix.eq_ignore_ascii_case(short_account))
-            })
-            .or_else(|| {
-                (sas_entries.len() == 1)
-                    .then(|| sas_entries.first())
-                    .flatten()
-            })
-            .copied()
-    } else if sas_entries.len() == 1 {
-        sas_entries.first().copied()
-    } else {
-        None
-    }?;
+    let short_account = host.split('.').next().unwrap_or(host.as_str());
+    let (suffix, token) = sas_entries
+        .iter()
+        .find(|(suffix, _)| suffix.eq_ignore_ascii_case(&host))
+        .or_else(|| {
+            sas_entries
+                .iter()
+                .find(|(suffix, _)| suffix.eq_ignore_ascii_case(short_account))
+        })
+        .copied()?;
 
-    let (suffix, token) = matched;
     let expires_key = format!("{ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX}{suffix}");
-    let expires_at_ms = parse_i64(effective, &expires_key).or_else(|| {
-        effective.iter().find_map(|(k, v)| {
+    let expires_at_ms = parse_i64(secret_config, &expires_key).or_else(|| {
+        secret_config.iter().find_map(|(k, v)| {
             k.strip_prefix(ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX)
                 .filter(|s| s.eq_ignore_ascii_case(suffix))
                 .and_then(|_| v.trim().parse::<i64>().ok())
@@ -325,9 +363,11 @@ fn extract_adls_credential(
     })
 }
 
-fn extract_gcs_credential(effective: &HashMap<String, String>) -> Option<TableStorageCredentials> {
-    let token = non_empty_secret(effective, GCS_OAUTH2_TOKEN_KEY)?;
-    let expires_at_ms = parse_i64(effective, GCS_OAUTH2_TOKEN_EXPIRES_AT_KEY);
+fn extract_gcs_credential(
+    secret_config: &HashMap<String, String>,
+) -> Option<TableStorageCredentials> {
+    let token = non_empty_secret(secret_config, GCS_OAUTH2_TOKEN_KEY)?;
+    let expires_at_ms = parse_i64(secret_config, GCS_OAUTH2_TOKEN_EXPIRES_AT_KEY);
     Some(TableStorageCredentials {
         credential: StorageCredential::GcsOauth { token },
         expires_at_ms,
@@ -338,54 +378,50 @@ fn extract_gcs_credential(effective: &HashMap<String, String>) -> Option<TableSt
 fn extract_credential(
     scheme_hint: &str,
     location_hint: &str,
+    secret_config: &HashMap<String, String>,
     catalog_props: &HashMap<String, String>,
     table_config: Option<&HashMap<String, String>>,
     credential_config: Option<&HashMap<String, String>>,
     s3_defaults: Option<&S3Endpoint>,
-) -> Option<TableStorageCredentials> {
-    let effective = merge_configs(catalog_props, table_config, credential_config);
-    let try_s3 = || {
-        extract_s3_credential(
-            &effective,
+) -> CatalogResult<Option<TableStorageCredentials>> {
+    match canonical_storage_scheme(scheme_hint).as_ref() {
+        "s3" => extract_s3_credential(
+            secret_config,
             catalog_props,
             table_config,
             credential_config,
             s3_defaults,
-        )
-    };
-    let try_adls = || extract_adls_credential(&effective, location_hint);
-    let try_gcs = || extract_gcs_credential(&effective);
-
-    match scheme_hint {
-        "abfs" | "wasb" | "wasbs" => try_adls().or_else(try_s3).or_else(try_gcs),
-        "gs" | "gcs" => try_gcs().or_else(try_s3).or_else(try_adls),
-        _ => try_s3().or_else(try_adls).or_else(try_gcs),
+        ),
+        "abfs" | "wasb" => Ok(extract_adls_credential(secret_config, location_hint)),
+        "gs" => Ok(extract_gcs_credential(secret_config)),
+        _ => Ok(None),
     }
 }
 
 /// Extracts scoped vended storage credentials from an Iceberg REST `LoadTableResult`.
 ///
 /// Follows Iceberg REST specification precedence:
-/// 1. Check `storage-credentials` first, merging `catalog_props -> table_config -> entry.config`.
+/// 1. Check `storage-credentials` first, extracting secrets strictly from `entry.config` while
+///    inheriting non-secret S3 transport settings from `catalog_props -> table_config -> entry.config`.
 /// 2. Clamp any ancestor/exact/scheme-only prefix covering `table_location` to `table_location`,
 ///    selecting the longest matching prefix so broad bucket/warehouse prefixes cannot hijack
 ///    sibling tables.
-/// 3. Preserve sub-prefixes under `table_location` and disjoint external prefixes as separate
-///    routes.
+/// 3. Preserve sub-prefixes under `table_location` and non-empty disjoint cloud prefixes as
+///    separate routes (rejecting `file://` and empty-path bucket roots).
 /// 4. Fall back to legacy `table_config` only when `storage-credentials` yields no usable
-///    credentials.
+///    credentials, never synthesizing vended credentials from static `catalog_props`.
 pub(crate) fn extract_table_storage_credentials(
     table_location: &str,
     catalog_props: &HashMap<String, String>,
     table_config: Option<&HashMap<String, String>>,
     storage_credentials: Option<&[crate::r#gen::StorageCredential]>,
-) -> Vec<ScopedTableStorageCredentials> {
+) -> CatalogResult<Vec<ScopedTableStorageCredentials>> {
     let trimmed_table_location = table_location.trim();
     let Some(table_prefix) = parse_normalized_prefix(trimmed_table_location) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if !is_routable_url(trimmed_table_location) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut best_table_match: Option<((u8, usize), TableStorageCredentials)> = None;
@@ -396,23 +432,24 @@ pub(crate) fn extract_table_storage_credentials(
             let Some(entry_prefix) = parse_normalized_prefix(&entry.prefix) else {
                 continue;
             };
-            let location_hint = if is_routable_url(&entry.prefix) {
-                entry.prefix.as_str()
-            } else {
-                trimmed_table_location
-            };
-            let Some(credentials) = extract_credential(
-                entry_prefix.scheme(),
-                location_hint,
-                catalog_props,
-                table_config,
-                Some(&entry.config),
-                None,
-            ) else {
-                continue;
-            };
-
             if let Some(rank) = prefix_covers(&entry_prefix, &table_prefix) {
+                let location_hint = if is_routable_url(&entry.prefix) {
+                    entry.prefix.as_str()
+                } else {
+                    trimmed_table_location
+                };
+                let Some(credentials) = extract_credential(
+                    entry_prefix.scheme(),
+                    location_hint,
+                    &entry.config,
+                    catalog_props,
+                    table_config,
+                    Some(&entry.config),
+                    None,
+                )?
+                else {
+                    continue;
+                };
                 let replace = best_table_match
                     .as_ref()
                     .is_none_or(|(best_rank, _)| rank >= *best_rank);
@@ -420,8 +457,20 @@ pub(crate) fn extract_table_storage_credentials(
                     best_table_match = Some((rank, credentials));
                 }
             } else if let Some(url_key) = entry_prefix.as_url_key()
-                && is_routable_url(&entry.prefix)
+                && is_routable_disjoint_prefix(&entry.prefix)
             {
+                let Some(credentials) = extract_credential(
+                    entry_prefix.scheme(),
+                    &entry.prefix,
+                    &entry.config,
+                    catalog_props,
+                    table_config,
+                    Some(&entry.config),
+                    None,
+                )?
+                else {
+                    continue;
+                };
                 let scoped = ScopedTableStorageCredentials {
                     location: entry.prefix.trim().to_string(),
                     credentials,
@@ -449,25 +498,28 @@ pub(crate) fn extract_table_storage_credentials(
     result.extend(additional.into_iter().map(|(_, scoped)| scoped));
 
     if !result.is_empty() {
-        return result;
+        return Ok(result);
     }
 
     // Legacy `LoadTableResult.config` fallback when `storage-credentials` yields no usable
-    // credentials.
-    if let Some(credentials) = extract_credential(
-        table_prefix.scheme(),
-        trimmed_table_location,
-        catalog_props,
-        table_config,
-        None,
-        None,
-    ) {
+    // credentials. Never synthesize vended credentials from static `catalog_props` alone.
+    if let Some(table_cfg) = table_config
+        && let Some(credentials) = extract_credential(
+            table_prefix.scheme(),
+            trimmed_table_location,
+            table_cfg,
+            catalog_props,
+            Some(table_cfg),
+            None,
+            None,
+        )?
+    {
         result.push(ScopedTableStorageCredentials {
             location: trimmed_table_location.to_string(),
             credentials,
         });
     }
-    result
+    Ok(result)
 }
 
 /// Selects the best refreshed credential covering `target_location` from either
@@ -481,9 +533,14 @@ pub(crate) fn select_refreshed_storage_credential(
     s3_defaults: Option<&S3Endpoint>,
     storage_credentials: &[crate::r#gen::StorageCredential],
     table_config: Option<&HashMap<String, String>>,
-) -> Option<TableStorageCredentials> {
+) -> CatalogResult<Option<TableStorageCredentials>> {
     let trimmed_target = target_location.trim();
-    let target_prefix = parse_normalized_prefix(trimmed_target)?;
+    let Some(target_prefix) = parse_normalized_prefix(trimmed_target) else {
+        return Ok(None);
+    };
+    if !is_routable_url(trimmed_target) {
+        return Ok(None);
+    }
 
     let mut best: Option<((u8, usize), TableStorageCredentials)> = None;
     for entry in storage_credentials {
@@ -501,11 +558,13 @@ pub(crate) fn select_refreshed_storage_credential(
         let Some(credentials) = extract_credential(
             entry_prefix.scheme(),
             location_hint,
+            &entry.config,
             catalog_props,
             table_config,
             Some(&entry.config),
             s3_defaults,
-        ) else {
+        )?
+        else {
             continue;
         };
         let replace = best
@@ -517,21 +576,22 @@ pub(crate) fn select_refreshed_storage_credential(
     }
 
     if let Some((_, credentials)) = best {
-        return Some(credentials);
+        return Ok(Some(credentials));
     }
 
-    if table_config.is_some() {
+    if let Some(table_cfg) = table_config {
         return extract_credential(
             target_prefix.scheme(),
             trimmed_target,
+            table_cfg,
             catalog_props,
-            table_config,
+            Some(table_cfg),
             None,
             s3_defaults,
         );
     }
 
-    None
+    Ok(None)
 }
 
 #[expect(clippy::unwrap_used)]
@@ -574,7 +634,8 @@ mod tests {
                     ("s3.path-style-access", "true"),
                 ],
             )]),
-        );
+        )
+        .unwrap();
         assert_eq!(
             full,
             vec![ScopedTableStorageCredentials {
@@ -608,7 +669,8 @@ mod tests {
                     ("s3.secret-access-key", "static-secret"),
                 ],
             )]),
-        );
+        )
+        .unwrap();
         assert_eq!(
             static_keys,
             vec![ScopedTableStorageCredentials {
@@ -640,7 +702,8 @@ mod tests {
                     ("client.region", "eu-central-1"),
                 ],
             )]),
-        );
+        )
+        .unwrap();
         assert_eq!(
             region_only[0].credentials.credential,
             StorageCredential::S3 {
@@ -669,7 +732,8 @@ mod tests {
                     ("s3.path-style-access", "FALSE"),
                 ],
             )]),
-        );
+        )
+        .unwrap();
         assert_eq!(
             virtual_hosted[0].credentials.credential.s3_endpoint(),
             Some(&S3Endpoint {
@@ -678,22 +742,63 @@ mod tests {
                 path_style_access: Some(false),
             })
         );
+    }
 
-        // 5. Invalid non-HTTP endpoint rejects the credential rather than routing to AWS S3.
-        let invalid_ep = extract_table_storage_credentials(
-            location,
-            &HashMap::new(),
-            None,
-            Some(&[cred(
+    #[test]
+    fn invalid_or_userinfo_s3_endpoint_fails_closed() {
+        let location = "s3://bucket/warehouse/db/tbl";
+
+        for bad_endpoint in [
+            "ftp://invalid.example",
+            "https://user:secret-pass@s3.example.com",
+            "https://user@s3.example.com",
+            "https://s3.example.com?foo=bar",
+            "https://s3.example.com#frag",
+            "not-a-url",
+        ] {
+            let err = extract_table_storage_credentials(
                 location,
-                &[
-                    ("s3.access-key-id", "AKIA-BAD"),
-                    ("s3.secret-access-key", "bad-secret"),
-                    ("s3.endpoint", "ftp://invalid.example"),
-                ],
-            )]),
-        );
-        assert!(invalid_ep.is_empty());
+                &HashMap::new(),
+                None,
+                Some(&[cred(
+                    location,
+                    &[
+                        ("s3.access-key-id", "AKIA-BAD"),
+                        ("s3.secret-access-key", "bad-secret"),
+                        ("s3.endpoint", bad_endpoint),
+                    ],
+                )]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CatalogError::NotSupported(_)),
+                "expected fail-closed NotSupported for {bad_endpoint}, got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("secret-pass"),
+                "endpoint userinfo leaked in error: {err}"
+            );
+
+            let refresh_err = select_refreshed_storage_credential(
+                location,
+                &HashMap::new(),
+                None,
+                &[cred(
+                    location,
+                    &[
+                        ("s3.access-key-id", "AKIA-BAD"),
+                        ("s3.secret-access-key", "bad-secret"),
+                        ("s3.endpoint", bad_endpoint),
+                    ],
+                )],
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(refresh_err, CatalogError::NotSupported(_)),
+                "expected fail-closed NotSupported on refresh for {bad_endpoint}, got {refresh_err:?}"
+            );
+        }
     }
 
     #[test]
@@ -717,7 +822,8 @@ mod tests {
                     ("s3.secret-access-key", "placeholder-secret"),
                 ],
             )]),
-        );
+        )
+        .unwrap();
         assert!(creds.is_empty());
 
         // Entry-level s3.remote-signing-enabled=true is also ignored.
@@ -733,7 +839,8 @@ mod tests {
                     ("s3.secret-access-key", "secret"),
                 ],
             )]),
-        );
+        )
+        .unwrap();
         assert!(entry_remote.is_empty());
 
         // s3.endpoint without access keys must NOT emit S3Environment.
@@ -742,7 +849,8 @@ mod tests {
             &HashMap::new(),
             Some(&map(&[("s3.endpoint", "http://seaweedfs:8333")])),
             None,
-        );
+        )
+        .unwrap();
         assert!(endpoint_only.is_empty());
 
         // Partial S3 keys (missing secret) must NOT emit credentials.
@@ -751,21 +859,22 @@ mod tests {
             &HashMap::new(),
             None,
             Some(&[cred(location, &[("s3.access-key-id", "only-key")])]),
-        );
+        )
+        .unwrap();
         assert!(partial.is_empty());
     }
 
     #[test]
-    fn extracts_adls_sas_credentials_with_host_account_and_single_key_fallback() {
-        let location = "abfss://container@myaccount.dfs.core.windows.net/warehouse/tbl";
+    fn extracts_adls_sas_credentials_case_insensitive_and_rejects_mismatched_account() {
+        let location = "abfss://container@MyAccount.dfs.core.windows.net/warehouse/tbl";
 
-        // 1. Exact host match (preferred over another account key in the same map).
+        // 1. Exact host match (case-insensitive, preferred over another account key).
         let by_host = extract_table_storage_credentials(
             location,
             &HashMap::new(),
             None,
             Some(&[cred(
-                location,
+                "abfss://container@myaccount.dfs.core.windows.net/warehouse",
                 &[
                     ("adls.sas-token.other.dfs.core.windows.net", "sv=other"),
                     (
@@ -773,12 +882,13 @@ mod tests {
                         "sv=2024&sig=abc%26def%3D",
                     ),
                     (
-                        "adls.sas-token-expires-at-ms.myaccount.dfs.core.windows.net",
+                        "adls.sas-token-expires-at-ms.MYACCOUNT.dfs.core.windows.net",
                         "1900000000000",
                     ),
                 ],
             )]),
-        );
+        )
+        .unwrap();
         assert_eq!(
             by_host,
             vec![ScopedTableStorageCredentials {
@@ -793,7 +903,7 @@ mod tests {
             }]
         );
 
-        // 2. Short storage account name match.
+        // 2. Short storage account name match (case-insensitive).
         let by_account = extract_table_storage_credentials(
             location,
             &HashMap::new(),
@@ -806,7 +916,8 @@ mod tests {
                     ("adls.sas-token-expires-at-ms.myaccount", "1900000001000"),
                 ],
             )]),
-        );
+        )
+        .unwrap();
         assert_eq!(
             by_account[0].credentials,
             TableStorageCredentials {
@@ -818,31 +929,29 @@ mod tests {
             }
         );
 
-        // 3. Single-key fallback when suffix differs from host/account.
-        let single_fallback = extract_table_storage_credentials(
+        // 3. Single mismatched account SAS token must be rejected (never sent to wrong account).
+        let mismatched = extract_table_storage_credentials(
             location,
             &HashMap::new(),
             None,
             Some(&[cred(
                 location,
                 &[
-                    ("adls.sas-token.custom-alias", "sv=fallback"),
-                    ("adls.sas-token-expires-at-ms.custom-alias", "1900000002000"),
+                    (
+                        "adls.sas-token.otheraccount.dfs.core.windows.net",
+                        "sv=wrong",
+                    ),
+                    (
+                        "adls.sas-token-expires-at-ms.otheraccount.dfs.core.windows.net",
+                        "1900000002000",
+                    ),
                 ],
             )]),
-        );
-        assert_eq!(
-            single_fallback[0].credentials,
-            TableStorageCredentials {
-                credential: StorageCredential::AzureSas {
-                    token: "sv=fallback".to_string(),
-                },
-                expires_at_ms: Some(1_900_000_002_000),
-                access: StorageAccess::ReadWrite,
-            }
-        );
+        )
+        .unwrap();
+        assert!(mismatched.is_empty());
 
-        // 4. Multiple unmatched keys are ambiguous and ignored.
+        // 4. Multiple unmatched keys are also rejected.
         let ambiguous = extract_table_storage_credentials(
             location,
             &HashMap::new(),
@@ -854,7 +963,8 @@ mod tests {
                     ("adls.sas-token.acct-b", "sv=b"),
                 ],
             )]),
-        );
+        )
+        .unwrap();
         assert!(ambiguous.is_empty());
     }
 
@@ -872,7 +982,8 @@ mod tests {
                     ("gcs.oauth2.token-expires-at", "1950000000000"),
                 ],
             )]),
-        );
+        )
+        .unwrap();
         assert_eq!(
             creds,
             vec![ScopedTableStorageCredentials {
@@ -889,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn precedence_and_merging_order() {
+    fn precedence_and_secret_layer_isolation() {
         let location = "s3://bucket/warehouse/db/tbl";
         let catalog_props = map(&[
             ("s3.endpoint", "http://catalog-endpoint:9000"),
@@ -897,62 +1008,213 @@ mod tests {
             ("s3.path-style-access", "true"),
             ("s3.access-key-id", "cat-key"),
             ("s3.secret-access-key", "cat-secret"),
+            ("s3.session-token", "cat-stale-tok"),
+            ("s3.session-token-expires-at-ms", "1111111111111"),
         ]);
         let table_cfg = map(&[
             ("client.region", "us-west-2"),
             ("s3.access-key-id", "tbl-key"),
             ("s3.secret-access-key", "tbl-secret"),
+            ("s3.session-token", "tbl-stale-tok"),
+            ("s3.session-token-expires-at-ms", "1222222222222"),
         ]);
+        // Static keys in storage-credentials (no session token or expiry) must NEVER inherit
+        // stale session token or expiry from table_config or catalog_props, while still
+        // inheriting non-secret transport settings (endpoint, region, path-style-access).
         let entry = cred(
             location,
             &[
                 ("s3.access-key-id", "cred-key"),
                 ("s3.secret-access-key", "cred-secret"),
-                ("s3.session-token", "cred-tok"),
             ],
         );
 
-        // storage-credentials overrides table_config overrides catalog_props.
         let merged = extract_table_storage_credentials(
             location,
             &catalog_props,
             Some(&table_cfg),
             Some(&[entry]),
-        );
+        )
+        .unwrap();
         assert_eq!(
-            merged[0].credentials.credential,
-            StorageCredential::S3 {
-                access_key_id: "cred-key".to_string(),
-                secret_access_key: "cred-secret".to_string(),
-                session_token: Some("cred-tok".to_string()),
-                endpoint: Some(S3Endpoint {
-                    url: "http://catalog-endpoint:9000".to_string(),
-                    region: Some("us-west-2".to_string()),
-                    path_style_access: Some(true),
-                }),
-            }
+            merged,
+            vec![ScopedTableStorageCredentials {
+                location: location.to_string(),
+                credentials: TableStorageCredentials {
+                    credential: StorageCredential::S3 {
+                        access_key_id: "cred-key".to_string(),
+                        secret_access_key: "cred-secret".to_string(),
+                        session_token: None,
+                        endpoint: Some(S3Endpoint {
+                            url: "http://catalog-endpoint:9000".to_string(),
+                            region: Some("us-west-2".to_string()),
+                            path_style_access: Some(true),
+                        }),
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::ReadWrite,
+                },
+            }]
         );
 
-        // Legacy table_config fallback when storage-credentials is None or empty.
-        let legacy = extract_table_storage_credentials(
+        // Partial keys in storage-credentials must NOT be completed from lower layers;
+        // falling back to table_config uses table_config's complete credential cleanly.
+        let partial_entry = cred(location, &[("s3.access-key-id", "partial-cred-key")]);
+        let fallback_from_partial = extract_table_storage_credentials(
             location,
             &catalog_props,
             Some(&table_cfg),
-            Some(&[]),
-        );
+            Some(&[partial_entry]),
+        )
+        .unwrap();
         assert_eq!(
-            legacy[0].credentials.credential,
-            StorageCredential::S3 {
-                access_key_id: "tbl-key".to_string(),
-                secret_access_key: "tbl-secret".to_string(),
-                session_token: None,
-                endpoint: Some(S3Endpoint {
-                    url: "http://catalog-endpoint:9000".to_string(),
-                    region: Some("us-west-2".to_string()),
-                    path_style_access: Some(true),
-                }),
+            fallback_from_partial[0].credentials,
+            TableStorageCredentials {
+                credential: StorageCredential::S3 {
+                    access_key_id: "tbl-key".to_string(),
+                    secret_access_key: "tbl-secret".to_string(),
+                    session_token: Some("tbl-stale-tok".to_string()),
+                    endpoint: Some(S3Endpoint {
+                        url: "http://catalog-endpoint:9000".to_string(),
+                        region: Some("us-west-2".to_string()),
+                        path_style_access: Some(true),
+                    }),
+                },
+                expires_at_ms: Some(1_222_222_222_222),
+                access: StorageAccess::ReadWrite,
             }
         );
+
+        // Legacy table_config fallback when storage-credentials is empty.
+        let table_cfg_static = map(&[
+            ("client.region", "us-west-2"),
+            ("s3.access-key-id", "tbl-key"),
+            ("s3.secret-access-key", "tbl-secret"),
+        ]);
+        let legacy = extract_table_storage_credentials(
+            location,
+            &catalog_props,
+            Some(&table_cfg_static),
+            Some(&[]),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy,
+            vec![ScopedTableStorageCredentials {
+                location: location.to_string(),
+                credentials: TableStorageCredentials {
+                    credential: StorageCredential::S3 {
+                        access_key_id: "tbl-key".to_string(),
+                        secret_access_key: "tbl-secret".to_string(),
+                        session_token: None,
+                        endpoint: Some(S3Endpoint {
+                            url: "http://catalog-endpoint:9000".to_string(),
+                            region: Some("us-west-2".to_string()),
+                            path_style_access: Some(true),
+                        }),
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::ReadWrite,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn static_catalog_props_and_cross_cloud_never_install_vended_credentials() {
+        let catalog_props_with_s3 = map(&[
+            ("s3.access-key-id", "static-cat-key"),
+            ("s3.secret-access-key", "static-cat-secret"),
+            ("s3.endpoint", "http://minio:9000"),
+        ]);
+
+        // Static catalog_props S3 keys must NEVER install onto file://, abfs://, gs://,
+        // or credential-less s3:// tables.
+        for location in [
+            "file:///tmp/warehouse/db/tbl",
+            "abfss://container@acct.dfs.core.windows.net/db/tbl",
+            "gs://my-bucket/db/tbl",
+            "s3://my-bucket/db/tbl",
+        ] {
+            let none_cfg =
+                extract_table_storage_credentials(location, &catalog_props_with_s3, None, None)
+                    .unwrap();
+            assert!(
+                none_cfg.is_empty(),
+                "expected no vended credentials for {location} with None table_config"
+            );
+
+            let empty_cfg = extract_table_storage_credentials(
+                location,
+                &catalog_props_with_s3,
+                Some(&HashMap::new()),
+                Some(&[]),
+            )
+            .unwrap();
+            assert!(
+                empty_cfg.is_empty(),
+                "expected no vended credentials for {location} with empty table_config"
+            );
+        }
+
+        // Strict cloud-scheme matching: S3 keys on abfs/gs/file entries, or ADLS/GCS keys
+        // on s3 entries, must NEVER fall back across clouds.
+        let s3_on_abfs = extract_table_storage_credentials(
+            "abfss://container@acct.dfs.core.windows.net/db/tbl",
+            &HashMap::new(),
+            None,
+            Some(&[cred(
+                "abfss://container@acct.dfs.core.windows.net/db/tbl",
+                &[
+                    ("s3.access-key-id", "cross-cloud-key"),
+                    ("s3.secret-access-key", "cross-cloud-secret"),
+                ],
+            )]),
+        )
+        .unwrap();
+        assert!(s3_on_abfs.is_empty());
+
+        let s3_on_gcs = extract_table_storage_credentials(
+            "gs://bucket/db/tbl",
+            &HashMap::new(),
+            None,
+            Some(&[cred(
+                "gs://bucket/db/tbl",
+                &[
+                    ("s3.access-key-id", "cross-cloud-key"),
+                    ("s3.secret-access-key", "cross-cloud-secret"),
+                ],
+            )]),
+        )
+        .unwrap();
+        assert!(s3_on_gcs.is_empty());
+
+        let gcs_on_s3 = extract_table_storage_credentials(
+            "s3://bucket/db/tbl",
+            &HashMap::new(),
+            None,
+            Some(&[cred(
+                "s3://bucket/db/tbl",
+                &[("gcs.oauth2.token", "ya29.cross-cloud")],
+            )]),
+        )
+        .unwrap();
+        assert!(gcs_on_s3.is_empty());
+
+        let s3_on_file = extract_table_storage_credentials(
+            "file:///tmp/warehouse/db/tbl",
+            &HashMap::new(),
+            None,
+            Some(&[cred(
+                "file:///tmp/warehouse/db/tbl",
+                &[
+                    ("s3.access-key-id", "file-key"),
+                    ("s3.secret-access-key", "file-secret"),
+                ],
+            )]),
+        )
+        .unwrap();
+        assert!(s3_on_file.is_empty());
     }
 
     #[test]
@@ -972,7 +1234,7 @@ mod tests {
                         ("s3.secret-access-key", "scheme-secret"),
                     ],
                 ),
-                // Bucket ancestor
+                // Bucket ancestor (covers table_location -> clamped to table_location)
                 cred(
                     "s3://bucket",
                     &[
@@ -1004,7 +1266,7 @@ mod tests {
                         ("s3.secret-access-key", "data-secret"),
                     ],
                 ),
-                // Disjoint external prefix (preserved as separate route)
+                // Disjoint external prefix with non-empty path (preserved as separate route)
                 cred(
                     "s3://other-bucket/imported/data",
                     &[
@@ -1012,8 +1274,39 @@ mod tests {
                         ("s3.secret-access-key", "ext-secret"),
                     ],
                 ),
+                // Disjoint empty-path bucket roots MUST be rejected (SEC-2)
+                cred(
+                    "s3://hijack-bucket",
+                    &[
+                        ("s3.access-key-id", "hijack-key"),
+                        ("s3.secret-access-key", "hijack-secret"),
+                    ],
+                ),
+                cred(
+                    "s3://hijack-bucket-slash/",
+                    &[
+                        ("s3.access-key-id", "hijack-key-2"),
+                        ("s3.secret-access-key", "hijack-secret-2"),
+                    ],
+                ),
+                // Disjoint file:/// and dot-traversal prefixes MUST be rejected (SEC-2)
+                cred(
+                    "file:///tmp/hijack",
+                    &[
+                        ("s3.access-key-id", "file-key"),
+                        ("s3.secret-access-key", "file-secret"),
+                    ],
+                ),
+                cred(
+                    "s3://other-bucket/../escape",
+                    &[
+                        ("s3.access-key-id", "escape-key"),
+                        ("s3.secret-access-key", "escape-secret"),
+                    ],
+                ),
             ]),
-        );
+        )
+        .unwrap();
 
         assert_eq!(creds.len(), 4);
         // First route is clamped to table_location using the longest ancestor (`s3a://bucket/warehouse`).
@@ -1027,7 +1320,7 @@ mod tests {
                 endpoint: None,
             }
         );
-        // Additional routes preserve their exact prefixes.
+        // Additional routes preserve only safe, non-empty prefixes.
         let other_locations: Vec<&str> = creds[1..].iter().map(|c| c.location.as_str()).collect();
         assert_eq!(
             other_locations,
@@ -1038,20 +1331,21 @@ mod tests {
             ]
         );
 
-        // abfss <-> abfs alias normalization during prefix matching.
+        // abfss <-> abfs alias normalization and case-insensitive host matching.
         let abfs_creds = extract_table_storage_credentials(
-            "abfs://container@acct.dfs.core.windows.net/db/t1",
+            "abfs://container@Acct.dfs.core.windows.net/db/t1",
             &HashMap::new(),
             None,
             Some(&[cred(
                 "abfss://container@acct.dfs.core.windows.net/db",
                 &[("adls.sas-token.acct.dfs.core.windows.net", "sv=alias")],
             )]),
-        );
+        )
+        .unwrap();
         assert_eq!(abfs_creds.len(), 1);
         assert_eq!(
             abfs_creds[0].location,
-            "abfs://container@acct.dfs.core.windows.net/db/t1"
+            "abfs://container@Acct.dfs.core.windows.net/db/t1"
         );
         assert_eq!(
             abfs_creds[0].credentials.credential,
@@ -1066,6 +1360,8 @@ mod tests {
         let catalog_props = map(&[
             ("s3.endpoint", "http://catalog-default:9000"),
             ("client.region", "us-east-1"),
+            ("s3.session-token", "cat-stale-tok"),
+            ("s3.session-token-expires-at-ms", "1000000000000"),
         ]);
         let defaults = S3Endpoint {
             url: "http://table-endpoint:8333".to_string(),
@@ -1087,6 +1383,7 @@ mod tests {
             )],
             None,
         )
+        .unwrap()
         .unwrap();
 
         assert_eq!(

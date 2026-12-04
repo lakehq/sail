@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 use crate::id::{JobId, TaskKey};
 use crate::task_runner::registry::TaskRegistry;
-use crate::worker::WorkerStorageSessions;
+use crate::worker::WorkerStorageState;
 
 pub struct TaskRunnerActor {
     session_id: String,
@@ -28,8 +28,8 @@ pub struct TaskRunnerActor {
     tasks: TaskRegistry,
     /// The task context of each job that runs on this worker, built from the driver session.
     job_contexts: HashMap<JobId, Arc<TaskContext>>,
-    /// Per-session isolated storage registries on a worker, keyed by the driver session token.
-    storage_sessions: Option<WorkerStorageSessions>,
+    /// Isolated storage state on a worker for its single bound driver session.
+    storage_session: Option<WorkerStorageState>,
     extensions: TaskRunnerExtensions,
     placement: TaskRunnerPlacement,
 }

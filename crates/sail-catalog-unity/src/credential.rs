@@ -87,6 +87,7 @@ fn build_oauth_client(user_agent: HeaderValue) -> CatalogResult<Client> {
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(user_agent)
         .build()
         .map_err(|e| CatalogError::External(format!("Failed to build OAuth client: {e}")))
@@ -589,8 +590,8 @@ impl TokenCredential for ImdsManagedIdentityOAuthProvider {
     }
 }
 
-#[expect(clippy::unwrap_used)]
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use reqwest::Client;
     use tempfile::NamedTempFile;
@@ -913,6 +914,44 @@ mod tests {
         assert_eq!(
             provider.retrieve().await.unwrap(),
             Some("short-lived-token".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_oauth_client_does_not_follow_redirects() {
+        let origin = MockServer::start().await;
+        let redirect_target = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/steal", redirect_target.uri())),
+            )
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/steal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "stolen-token",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            })))
+            .expect(0)
+            .mount(&redirect_target)
+            .await;
+
+        let client = build_oauth_client(HeaderValue::from_static("SailTest/1.0")).unwrap();
+        let provider = WorkspaceOAuthProvider::new("client", "super-secret", origin.uri());
+        let result = provider.fetch_token(&client).await;
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            redirect_target
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

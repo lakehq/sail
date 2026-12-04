@@ -7,7 +7,6 @@
 //! that run on a worker get a task context that the worker builds from these settings once per job
 //! (see [`create_job_context_with_storage`]).
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 
@@ -171,31 +170,29 @@ impl WorkerStorageSession {
     }
 }
 
-/// Per-session storage route registries on a worker, keyed by the driver session token.
+/// Isolated storage state on a worker for its single bound driver session.
 ///
-/// Each session receives its own [`VendedObjectStores`], [`DynamicObjectStoreRegistry`],
-/// [`RuntimeEnv`] (sharing the worker's memory pool, disk manager, and caches), and
-/// [`MultipartStoreProvider`]. This allows a single worker to serve multiple sessions with full
-/// isolation without mutating the worker's base runtime environment.
-pub(crate) struct WorkerStorageSessions {
-    sessions: HashMap<Box<[u8]>, WorkerStorageSession>,
-    /// The most recently applied session token, reused when a subsequent task batch from the
-    /// same driver omits `storage_routes` due to version deduplication.
-    active_token: Option<Box<[u8]>>,
+/// Each worker is strictly 1:1 with one driver session and lazily initializes a single
+/// [`WorkerStorageSession`] with its own [`VendedObjectStores`],
+/// [`DynamicObjectStoreRegistry`], [`RuntimeEnv`] (sharing the worker's memory pool,
+/// disk manager, and caches), and [`MultipartStoreProvider`]. This isolates the bound
+/// session from the base worker runtime environment without allowing routes from a
+/// foreign session token to be accepted or hijacked.
+pub(crate) struct WorkerStorageState {
+    session: Option<WorkerStorageSession>,
     runtime: RuntimeHandle,
     storage_credentials: SessionStorageCredentialFetch,
     #[cfg(test)]
     store_factory: Option<VendedStoreFactory>,
 }
 
-impl WorkerStorageSessions {
+impl WorkerStorageState {
     pub(crate) fn new(
         runtime: RuntimeHandle,
         storage_credentials: SessionStorageCredentialFetch,
     ) -> Self {
         Self {
-            sessions: HashMap::new(),
-            active_token: None,
+            session: None,
             runtime,
             storage_credentials,
             #[cfg(test)]
@@ -209,77 +206,76 @@ impl WorkerStorageSessions {
         self
     }
 
-    /// Applies storage routes for the session identified by `routes.token`, creating an
-    /// isolated [`WorkerStorageSession`] the first time that token is seen.
+    /// Applies storage routes from the worker's driver session, lazily creating the
+    /// isolated [`WorkerStorageSession`] on the first valid batch. Subsequent batches
+    /// with a foreign session token are rejected by [`VendedObjectStores::apply_routes`].
     pub(crate) fn apply(
         &mut self,
         worker: &TaskContext,
         routes: &StorageRoutes,
     ) -> ExecutionResult<&WorkerStorageSession> {
-        let token: Box<[u8]> = Box::from(routes.token.as_slice());
-        match self.sessions.entry(token.clone()) {
-            Entry::Occupied(entry) => {
-                let session = entry.into_mut();
-                session.stores.apply_routes(
-                    session.runtime_env.object_store_registry.as_ref(),
-                    routes,
-                    &self.storage_credentials,
-                )?;
-                self.active_token = Some(token);
-                Ok(session)
-            }
-            Entry::Vacant(entry) => {
-                #[cfg(test)]
-                let stores = if let Some(factory) = &self.store_factory {
-                    Arc::new(VendedObjectStores::with_factory(Arc::clone(factory)))
-                } else {
-                    Self::create_stores(&self.runtime, worker)
-                };
-                #[cfg(not(test))]
-                let stores = Self::create_stores(&self.runtime, worker);
-                let registry = Arc::new(DynamicObjectStoreRegistry::new(self.runtime.clone()));
-                let multipart = {
-                    let registry = Arc::clone(&registry);
-                    Arc::new(MultipartStoreProvider::new(move |url| {
-                        registry.multipart_store(url)
-                    }))
-                };
-                let runtime_env = RuntimeEnvBuilder::from_runtime_env(&worker.runtime_env())
-                    .with_object_store_registry(registry)
-                    .build_arc()?;
-                stores.apply_routes(
-                    runtime_env.object_store_registry.as_ref(),
-                    routes,
-                    &self.storage_credentials,
-                )?;
-                self.active_token = Some(token);
-                Ok(entry.insert(WorkerStorageSession {
-                    stores,
-                    runtime_env,
-                    multipart,
+        if self.session.is_none() {
+            let registry = Arc::new(DynamicObjectStoreRegistry::new(self.runtime.clone()));
+            let stores = self.create_stores(worker, Arc::clone(&registry));
+            let multipart = {
+                let registry = Arc::clone(&registry);
+                Arc::new(MultipartStoreProvider::new(move |url| {
+                    registry.multipart_store(url)
                 }))
-            }
+            };
+            let runtime_env = RuntimeEnvBuilder::from_runtime_env(&worker.runtime_env())
+                .with_object_store_registry(registry)
+                .build_arc()?;
+            stores.apply_routes(
+                runtime_env.object_store_registry.as_ref(),
+                routes,
+                &self.storage_credentials,
+            )?;
+            self.session = Some(WorkerStorageSession {
+                stores,
+                runtime_env,
+                multipart,
+            });
+        } else if let Some(session) = self.session.as_ref() {
+            session.stores.apply_routes(
+                session.runtime_env.object_store_registry.as_ref(),
+                routes,
+                &self.storage_credentials,
+            )?;
         }
+        self.session.as_ref().ok_or_else(|| {
+            ExecutionError::InternalError(
+                "worker storage session missing after initialization".to_string(),
+            )
+        })
     }
 
-    pub(crate) fn get(&self, token: &[u8]) -> Option<&WorkerStorageSession> {
-        self.sessions.get(token)
+    pub(crate) fn session(&self) -> Option<&WorkerStorageSession> {
+        self.session.as_ref()
     }
 
-    pub(crate) fn active_session(&self) -> Option<&WorkerStorageSession> {
-        self.active_token
-            .as_deref()
-            .and_then(|token| self.sessions.get(token))
-    }
-
-    fn create_stores(runtime: &RuntimeHandle, worker: &TaskContext) -> Arc<VendedObjectStores> {
+    fn create_stores(
+        &self,
+        worker: &TaskContext,
+        registry: Arc<DynamicObjectStoreRegistry>,
+    ) -> Arc<VendedObjectStores> {
+        #[cfg(test)]
+        if let Some(factory) = &self.store_factory {
+            return Arc::new(
+                VendedObjectStores::with_factory(Arc::clone(factory))
+                    .with_dynamic_registry(registry),
+            );
+        }
         if let Some(base) = worker
             .session_config()
             .get_extension::<VendedObjectStores>()
         {
-            return Arc::new(base.new_with_same_factory());
+            return Arc::new(base.new_with_same_factory_and_registry(registry));
         }
-        Arc::new(VendedObjectStores::new(runtime.clone()))
+        Arc::new(VendedObjectStores::with_registry(
+            self.runtime.clone(),
+            registry,
+        ))
     }
 }
 

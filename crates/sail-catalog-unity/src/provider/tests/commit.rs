@@ -1323,7 +1323,7 @@ async fn test_delta_commit_errors_from_delta_api() {
     }
     let outcome = commit(10).await.unwrap();
     assert!(
-        matches!(outcome, DeltaCommitOutcome::Throttled(_)),
+        matches!(&outcome, DeltaCommitOutcome::Throttled(msg) if !msg.contains("Retry-After")),
         "{outcome:?}"
     );
     // The commit is not ratified when the table does not exist.
@@ -1419,5 +1419,89 @@ fn test_is_delta_derived_property_filters_both_clustering_columns_forms() {
             {"action": "add-commit", "commit": delta_commit_json(14)},
             {"action": "set-properties", "updates": {"owner": "b"}}
         ])
+    );
+}
+
+#[tokio::test]
+async fn test_delta_commit_429_propagates_retry_after_header() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+
+    // 429 JSON error (`ApiError::Response`) with integer `Retry-After`.
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLE_PATH))
+        .and(wiremock::matchers::body_partial_json(serde_json::json!({
+            "updates": [{"commit": {"version": 20}}]
+        })))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "7")
+                .set_body_json(serde_json::json!({
+                    "error": {
+                        "message": "rate limited",
+                        "type": "TooManyRequestsException",
+                        "code": 429
+                    }
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    // 429 plain-text error (`ApiError::Unknown`) with integer `Retry-After`.
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLE_PATH))
+        .and(wiremock::matchers::body_partial_json(serde_json::json!({
+            "updates": [{"commit": {"version": 21}}]
+        })))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "12")
+                .set_body_string("slow down"),
+        )
+        .mount(&server)
+        .await;
+
+    // 429 with HTTP-date `Retry-After` is normalized into whole seconds.
+    let future = (chrono::Utc::now() + chrono::Duration::seconds(9)).to_rfc2822();
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLE_PATH))
+        .and(wiremock::matchers::body_partial_json(serde_json::json!({
+            "updates": [{"commit": {"version": 22}}]
+        })))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", future.as_str())
+                .set_body_string("slow down"),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let commit = async |version: i64| {
+        provider
+            .commit_delta_table(
+                &database,
+                "events",
+                delta_commit_request(legacy_delta_commit(version)),
+            )
+            .await
+            .unwrap()
+    };
+
+    let outcome = commit(20).await;
+    assert!(
+        matches!(&outcome, DeltaCommitOutcome::Throttled(msg) if msg.contains("Retry-After: 7")),
+        "{outcome:?}"
+    );
+    let outcome = commit(21).await;
+    assert!(
+        matches!(&outcome, DeltaCommitOutcome::Throttled(msg) if msg.contains("Retry-After: 12")),
+        "{outcome:?}"
+    );
+    let outcome = commit(22).await;
+    assert!(
+        matches!(&outcome, DeltaCommitOutcome::Throttled(msg) if msg.contains("Retry-After: ")),
+        "{outcome:?}"
     );
 }

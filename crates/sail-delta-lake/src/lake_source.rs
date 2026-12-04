@@ -597,18 +597,18 @@ impl LakeSource for DeltaLakeSource {
             ensure_not_catalog_managed_delta(snapshot, "REPLACE TABLE without the catalog")?;
         }
 
-        let (protocol, metadata) = create_table_protocol_and_metadata(
+        let (protocol, metadata) = create_table_protocol_and_metadata(CreateTableMetadataSpec {
             config,
-            &declared_schema,
-            &columns,
+            declared_schema: &declared_schema,
+            columns: &columns,
             comment,
-            &partition_by,
+            partition_by: &partition_by,
             properties,
-            catalog_managed_table_id.as_deref(),
-            unity_required_protocol.as_ref(),
-            replace_snapshot.as_deref(),
-            replace_context.is_some(),
-        )?;
+            catalog_managed_table_id: catalog_managed_table_id.as_deref(),
+            unity_required_protocol: unity_required_protocol.as_ref(),
+            replace_snapshot: replace_snapshot.as_deref(),
+            catalog_replace: replace_context.is_some(),
+        })?;
 
         let report_create_commit = unity_required_protocol.is_some() && replace_snapshot.is_none();
         let log_store = if let Some(table) = existing_table.as_ref() {
@@ -1036,7 +1036,7 @@ pub(crate) async fn plan_delta_write(
         .as_str()
     {
         "static" => {}
-        "dynamic" if matches!(mode, PhysicalSinkMode::Overwrite) => {
+        "dynamic" if matches!(mode, PhysicalSinkMode::Overwrite) && !replace_table_metadata => {
             mode = PhysicalSinkMode::OverwritePartitions
         }
         "dynamic" => {}
@@ -1339,6 +1339,7 @@ pub(crate) async fn plan_delta_write(
     .with_table_snapshot(table_snapshot)
     .with_lakehouse_table(lakehouse_table)
     .with_replacement(replacement)
+    .with_replace_table(replace_table_metadata && table_exists)
     .with_create_actions(create_actions);
     let planner_ctx = PlannerContext::new(ctx, table_config);
     let planner = DeltaPhysicalPlanner::new(planner_ctx);
@@ -2413,7 +2414,9 @@ fn delta_create_table_metadata_configuration(
     let table_properties = options
         .into_iter()
         .filter_map(|(key, value)| {
-            let key = route_table_property_key(&key["option.".len()..])?;
+            let key = key
+                .strip_prefix("option.")
+                .and_then(route_table_property_key)?;
             Some((key, value))
         })
         .chain(properties)
@@ -2502,35 +2505,50 @@ fn staged_table_protocol_and_metadata(
         .clone()
         .map(parse_unity_required_protocol)
         .transpose()?;
-    create_table_protocol_and_metadata(
+    create_table_protocol_and_metadata(CreateTableMetadataSpec {
         config,
-        &declared_schema,
-        &table.columns,
-        table.comment.clone(),
-        &table.partition_by,
-        table.properties.clone(),
-        Some(table_id),
-        required_protocol.as_ref(),
-        None,
-        false,
-    )
+        declared_schema: &declared_schema,
+        columns: &table.columns,
+        comment: table.comment.clone(),
+        partition_by: &table.partition_by,
+        properties: table.properties.clone(),
+        catalog_managed_table_id: Some(table_id),
+        unity_required_protocol: required_protocol.as_ref(),
+        replace_snapshot: None,
+        catalog_replace: false,
+    })
+}
+
+struct CreateTableMetadataSpec<'a> {
+    config: &'a SessionConfig,
+    declared_schema: &'a SchemaRef,
+    columns: &'a [LakeSourceCreateTableColumn],
+    comment: Option<String>,
+    partition_by: &'a [CatalogPartitionField],
+    properties: Vec<(String, String)>,
+    catalog_managed_table_id: Option<&'a str>,
+    unity_required_protocol: Option<&'a Protocol>,
+    replace_snapshot: Option<&'a DeltaSnapshot>,
+    catalog_replace: bool,
 }
 
 /// Builds the protocol and the metadata of a Delta table that is created, or that replaces
 /// the table of the snapshot.
-#[expect(clippy::too_many_arguments)]
 fn create_table_protocol_and_metadata(
-    config: &SessionConfig,
-    declared_schema: &SchemaRef,
-    columns: &[LakeSourceCreateTableColumn],
-    comment: Option<String>,
-    partition_by: &[CatalogPartitionField],
-    properties: Vec<(String, String)>,
-    catalog_managed_table_id: Option<&str>,
-    unity_required_protocol: Option<&Protocol>,
-    replace_snapshot: Option<&DeltaSnapshot>,
-    catalog_replace: bool,
+    spec: CreateTableMetadataSpec<'_>,
 ) -> Result<(Protocol, Metadata)> {
+    let CreateTableMetadataSpec {
+        config,
+        declared_schema,
+        columns,
+        comment,
+        partition_by,
+        properties,
+        catalog_managed_table_id,
+        unity_required_protocol,
+        replace_snapshot,
+        catalog_replace,
+    } = spec;
     let properties = if catalog_managed_table_id.is_some() {
         delta_catalog_managed_create_table_properties(properties)
     } else {
@@ -2679,25 +2697,22 @@ pub(crate) fn delta_metadata_info(metadata: &Metadata) -> DeltaMetadataInfo {
 
 /// The clustering columns that the actions of a commit set.
 fn clustering_columns(actions: &[Action]) -> Result<Option<Vec<Vec<String>>>> {
-    let domains = actions
-        .iter()
-        .filter_map(|action| match action {
-            Action::DomainMetadata(domain) => Some((domain.domain.clone(), domain.clone())),
-            _ => None,
-        })
-        .collect::<HashMap<_, _>>();
-    if !domains.contains_key(crate::transaction::clustering::CLUSTERING_DOMAIN) {
+    let Some(domain) = actions.iter().rev().find_map(|action| match action {
+        Action::DomainMetadata(domain)
+            if domain.domain == crate::transaction::clustering::CLUSTERING_DOMAIN =>
+        {
+            Some(domain)
+        }
+        _ => None,
+    }) else {
         return Ok(None);
+    };
+    if domain.removed {
+        return Ok(Some(vec![]));
     }
-    let protocol = Protocol::new(7, 7, None, Some(vec![TableFeature::Clustering]));
-    let columns = crate::transaction::clustering::clustering_columns(&protocol, &domains)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    Ok(Some(
-        columns
-            .into_iter()
-            .map(|column| column.path().to_vec())
-            .collect(),
-    ))
+    crate::transaction::clustering::parse_clustering_columns(&domain.configuration)
+        .map(Some)
+        .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
 /// The row ID high-water mark that the actions of a commit set.
@@ -4617,5 +4632,148 @@ mod tests {
             !source.pins_snapshot(&opts(&[("readChangeFeed", "1"), ("startingVersion", "0"),]))
         );
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "not-an-int")])));
+    }
+
+    #[tokio::test]
+    async fn replace_table_ignores_dynamic_partition_overwrite_mode() -> Result<()> {
+        use datafusion::common::ToDFSchema;
+        use datafusion::logical_expr::EmptyRelation;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::prelude::SessionContext;
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, LakehouseAuthority, LakehouseFormat,
+            MetadataPointerAuthority, ScanAuthority, TableLifecycle,
+        };
+
+        use crate::physical_plan::{DeltaCommitExec, DeltaWriterExec};
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let table_url = Url::parse("memory:///replace_dynamic/")
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let ctx = SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(&table_url, store.clone());
+
+        let schema = StructType::try_new(vec![
+            StructField::new("id", DeltaDataType::LONG, true),
+            StructField::new("part", DeltaDataType::STRING, true),
+        ])
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let metadata = metadata_for_create_with_struct_type(
+            schema,
+            vec!["part".to_string()],
+            0,
+            HashMap::new(),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let protocol = Protocol::new(1, 2, None, None);
+        let log_store = create_logstore_with_object_store(store, table_url.clone(), StorageConfig)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store,
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: table_url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let arrow_schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int64, true),
+            Field::new("part", ArrowDataType::Utf8, true),
+        ]));
+        let logical_input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(arrow_schema.clone().to_dfschema()?),
+        });
+        let physical_input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(arrow_schema));
+
+        // Non-catalog-managed REPLACE TABLE (`replace_metadata: true`, `CommitAuthority::Filesystem`).
+        let execution = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("unity".to_string()),
+            vec!["main".to_string(), "default".to_string(), "t".to_string()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(table_url.to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Delta,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::StorageDiscovery,
+                commit: CommitAuthority::Filesystem,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let replacement = TableReplacement {
+            migration_backup: None,
+            catalog_table: execution.catalog_table.clone(),
+            authority: ReplacementAuthority::DeltaInPlaceReplace {
+                replace_metadata: true,
+                execution,
+            },
+            require_existing: true,
+            existing: true,
+            columns: vec![],
+            location: table_url.to_string(),
+            format: "delta".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            properties: vec![],
+            property_updates: vec![],
+            is_external: true,
+            initial_credentials: None,
+        };
+        let node = DeltaWriteNode::new(
+            Arc::new(logical_input.clone()),
+            DeltaWriteNodeOptions {
+                identity_columns_to_track: vec![],
+                output: CommandOutput::Empty,
+                path: table_url.to_string(),
+                mode: SinkMode::ReplaceTable(Box::new(replacement)),
+                partition_by: vec![],
+                bucket_by: None,
+                sort_order: vec![],
+                options: vec![OptionLayer::OptionList {
+                    items: vec![("partitionOverwriteMode".to_string(), "dynamic".to_string())],
+                }],
+                lakehouse_table: None,
+                snapshot_pins: None,
+            },
+        );
+
+        let state = ctx.state();
+        let plan = plan_delta_write(&state, &logical_input, physical_input, &node).await?;
+        let commit_exec = plan
+            .downcast_ref::<DeltaCommitExec>()
+            .ok_or_else(|| DataFusionError::Internal("expected DeltaCommitExec".to_string()))?;
+        assert_eq!(commit_exec.sink_mode(), &PhysicalSinkMode::Overwrite);
+
+        fn find_writer(plan: &Arc<dyn ExecutionPlan>) -> Option<&DeltaWriterExec> {
+            if let Some(writer) = plan.downcast_ref::<DeltaWriterExec>() {
+                return Some(writer);
+            }
+            plan.children().into_iter().find_map(find_writer)
+        }
+        let writer_exec = find_writer(&plan)
+            .ok_or_else(|| DataFusionError::Internal("expected DeltaWriterExec".to_string()))?;
+        assert_eq!(writer_exec.sink_mode(), &PhysicalSinkMode::Overwrite);
+        assert!(matches!(
+            writer_exec.write_context().operation,
+            Some(DeltaOperation::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            })
+        ));
+        Ok(())
     }
 }

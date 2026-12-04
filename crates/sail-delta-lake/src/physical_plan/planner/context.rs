@@ -57,6 +57,9 @@ pub struct DeltaPlannerConfig {
     pub lakehouse_table: Option<LakehouseExecutionContext>,
     /// The table definition that an overwrite gives the existing table that it replaces.
     pub replacement: Option<DeltaTableReplacement>,
+    /// Whether the write replaces an existing table (`REPLACE TABLE ... AS SELECT`,
+    /// `CREATE OR REPLACE TABLE ... AS SELECT`, or DataFrameWriterV2 replace).
+    pub replace_table: bool,
     /// The protocol and the metadata of a table that the first commit of the write creates.
     pub create_actions: Option<(Protocol, Metadata)>,
 }
@@ -87,6 +90,7 @@ impl DeltaPlannerConfig {
             table_snapshot: None,
             lakehouse_table: None,
             replacement: None,
+            replace_table: false,
             create_actions: None,
         }
     }
@@ -124,6 +128,11 @@ impl DeltaPlannerConfig {
 
     pub fn with_replacement(mut self, replacement: Option<DeltaTableReplacement>) -> Self {
         self.replacement = replacement;
+        self
+    }
+
+    pub fn with_replace_table(mut self, replace_table: bool) -> Self {
+        self.replace_table = replace_table;
         self
     }
 
@@ -299,7 +308,34 @@ impl<'a> PlannerContext<'a> {
         if let (Some(replacement), Some(snapshot)) =
             (self.config.replacement.as_ref(), self.table_snapshot())
         {
-            replacement.apply(&mut context, snapshot)?;
+            replacement.apply(&mut context, snapshot, self.table_url())?;
+        } else if self.config.replace_table
+            && let Some(snapshot) = self.table_snapshot()
+        {
+            let protocol = context
+                .schema_actions
+                .iter()
+                .rev()
+                .find_map(|action| match action {
+                    crate::spec::Action::Protocol(protocol) => Some(protocol.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| snapshot.protocol().clone());
+            let metadata = context
+                .schema_actions
+                .iter()
+                .rev()
+                .find_map(|action| match action {
+                    crate::spec::Action::Metadata(metadata) => Some(metadata.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| snapshot.metadata().clone());
+            context.operation = Some(crate::spec::DeltaOperation::Create {
+                mode: crate::spec::SaveMode::Overwrite,
+                location: self.table_url().to_string(),
+                protocol: Box::new(protocol),
+                metadata: Box::new(metadata),
+            });
         }
         Ok(context)
     }

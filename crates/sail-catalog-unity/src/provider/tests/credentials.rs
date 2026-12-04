@@ -213,6 +213,22 @@ async fn test_table_storage_credentials_not_issued() {
         }),
         serde_json::json!({"s3.endpoint": "s3://bucket"}),
         serde_json::json!({
+            "s3.access-key-id": "key", "s3.secret-access-key": "secret",
+            "s3.endpoint": "https://user:secret@minio.example.com:9000"
+        }),
+        serde_json::json!({
+            "s3.access-key-id": "key", "s3.secret-access-key": "secret",
+            "s3.endpoint": "https://user@minio.example.com:9000"
+        }),
+        serde_json::json!({
+            "s3.access-key-id": "key", "s3.secret-access-key": "secret",
+            "s3.endpoint": "https://minio.example.com:9000?secret=1"
+        }),
+        serde_json::json!({
+            "s3.access-key-id": "key", "s3.secret-access-key": "secret",
+            "s3.endpoint": "https://minio.example.com:9000#secret"
+        }),
+        serde_json::json!({
             "s3.access-key-id": "key", "s3.endpoint": "https://minio.example.com:9000"
         }),
         serde_json::json!({
@@ -1068,6 +1084,28 @@ async fn test_table_storage_credentials_normalizes_s3a_and_abfss_schemes() {
             serde_json::json!({"azure.sas-token": "sv=2024&sig=abc"}),
             StorageCredential::AzureSas {
                 token: "sv=2024&sig=abc".to_string(),
+            },
+        ),
+        (
+            "S3A://MyBucket/tables/8a1b9c3e/",
+            "s3://mybucket/tables",
+            serde_json::json!({
+                "s3.access-key-id": "ak",
+                "s3.secret-access-key": "sk"
+            }),
+            StorageCredential::S3 {
+                access_key_id: "ak".to_string(),
+                secret_access_key: "sk".to_string(),
+                session_token: None,
+                endpoint: None,
+            },
+        ),
+        (
+            "abfss://container@MyAccount.dfs.core.windows.net/tables/events",
+            "abfs://container@myaccount.dfs.core.windows.net/tables",
+            serde_json::json!({"azure.sas-token": "sv=2024&sig=xyz"}),
+            StorageCredential::AzureSas {
+                token: "sv=2024&sig=xyz".to_string(),
             },
         ),
     ] {

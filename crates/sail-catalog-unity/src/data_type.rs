@@ -12,9 +12,30 @@ use sail_common::spec::{
     self, SAIL_LIST_FIELD_NAME, SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME,
     SAIL_MAP_VALUE_FIELD_NAME, SAIL_SPARK_UDT_METADATA_KEY, SPARK_METADATA_JSON_KEY,
 };
-use sail_common_datafusion::variant::is_marked_variant_storage_type;
+use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_type};
 
 use crate::r#gen;
+
+const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
+const ARROW_EXTENSION_METADATA_KEY: &str = "ARROW:extension:metadata";
+const PARQUET_VARIANT_EXTENSION_NAME: &str = "parquet.variant";
+
+/// Whether an Arrow field/type represents a Variant, either via Sail's internal storage
+/// marker or standard Arrow extension metadata (`ARROW:extension:name = parquet.variant`).
+pub(crate) fn is_variant_type_with_metadata<'a>(
+    data_type: &DataType,
+    mut metadata: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    is_marked_variant_storage_type(data_type)
+        || (is_variant_storage_type(data_type)
+            && metadata.any(|(key, value)| {
+                key == ARROW_EXTENSION_NAME_KEY && value == PARQUET_VARIANT_EXTENSION_NAME
+            }))
+}
+
+fn is_arrow_extension_metadata_key(key: &str) -> bool {
+    key == ARROW_EXTENSION_NAME_KEY || key == ARROW_EXTENSION_METADATA_KEY
+}
 
 // There is no clarity on the expected format for `type_json` and `type_text`.
 // Open source code and docs have various inconsistencies and contradictions.
@@ -33,12 +54,21 @@ pub(crate) fn unity_struct_field_type_json(
     metadata: &Metadata,
     variant_type: bool,
 ) -> CatalogResult<serde_json::Value> {
-    let data_type_json = spark_data_type_json(data_type, variant_type)?;
+    let is_variant = variant_type
+        && is_variant_type_with_metadata(
+            data_type,
+            metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+    let data_type_json = if is_variant {
+        serde_json::Value::String("variant".to_string())
+    } else {
+        spark_data_type_json(data_type, variant_type)?
+    };
     Ok(serde_json::json!({
         "name": name,
         "type": data_type_json,
         "nullable": nullable,
-        "metadata": spark_field_metadata_json(metadata)?,
+        "metadata": spark_field_metadata_json(metadata, is_variant)?,
     }))
 }
 
@@ -52,9 +82,13 @@ fn spark_struct_field_json(field: &Field, variant_type: bool) -> CatalogResult<s
     )
 }
 
-fn spark_field_metadata_json(metadata: &Metadata) -> CatalogResult<serde_json::Value> {
+fn spark_field_metadata_json(
+    metadata: &Metadata,
+    strip_arrow_extension: bool,
+) -> CatalogResult<serde_json::Value> {
     let metadata = metadata
         .iter()
+        .filter(|(key, _)| !strip_arrow_extension || !is_arrow_extension_metadata_key(key))
         .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
         .collect();
     flatten_spark_field_metadata(&metadata)
@@ -115,6 +149,24 @@ fn parse_decimal_precision_scale(precision: i64, scale: i64) -> CatalogResult<(u
     Ok((precision, scale))
 }
 
+fn spark_field_data_type_json(
+    field: &Field,
+    variant_type: bool,
+) -> CatalogResult<serde_json::Value> {
+    if variant_type
+        && is_variant_type_with_metadata(
+            field.data_type(),
+            field
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+    {
+        return Ok(serde_json::Value::String("variant".to_string()));
+    }
+    spark_data_type_json(field.data_type(), variant_type)
+}
+
 fn spark_data_type_json(
     data_type: &DataType,
     variant_type: bool,
@@ -173,7 +225,7 @@ fn spark_data_type_json(
         | DataType::LargeListView(field)
         | DataType::FixedSizeList(field, _) => Ok(serde_json::json!({
             "type": "array",
-            "elementType": spark_data_type_json(field.data_type(), variant_type)?,
+            "elementType": spark_field_data_type_json(field.as_ref(), variant_type)?,
             "containsNull": field.is_nullable(),
         })),
         DataType::Map(field, _) => {
@@ -189,8 +241,8 @@ fn spark_data_type_json(
             };
             Ok(serde_json::json!({
                 "type": "map",
-                "keyType": spark_data_type_json(key_field.data_type(), variant_type)?,
-                "valueType": spark_data_type_json(value_field.data_type(), variant_type)?,
+                "keyType": spark_field_data_type_json(key_field.as_ref(), variant_type)?,
+                "valueType": spark_field_data_type_json(value_field.as_ref(), variant_type)?,
                 "valueContainsNull": value_field.is_nullable(),
             }))
         }
@@ -226,8 +278,46 @@ pub(crate) fn data_type_to_unity_type(
     data_type: &DataType,
     variant_type: bool,
 ) -> CatalogResult<UnityColumnType> {
+    data_type_to_unity_type_inner(
+        data_type,
+        variant_type && is_marked_variant_storage_type(data_type),
+        variant_type,
+    )
+}
+
+/// Converts the data type and optional Arrow field metadata to the type of a column in
+/// Unity Catalog.
+pub(crate) fn data_type_to_unity_type_with_metadata<'a>(
+    data_type: &DataType,
+    metadata: impl Iterator<Item = (&'a str, &'a str)>,
+    variant_type: bool,
+) -> CatalogResult<UnityColumnType> {
+    let is_variant = variant_type && is_variant_type_with_metadata(data_type, metadata);
+    data_type_to_unity_type_inner(data_type, is_variant, variant_type)
+}
+
+fn data_type_to_unity_type_for_field(
+    field: &Field,
+    variant_type: bool,
+) -> CatalogResult<UnityColumnType> {
+    let is_variant = variant_type
+        && is_variant_type_with_metadata(
+            field.data_type(),
+            field
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+    data_type_to_unity_type_inner(field.data_type(), is_variant, variant_type)
+}
+
+fn data_type_to_unity_type_inner(
+    data_type: &DataType,
+    is_variant: bool,
+    variant_type: bool,
+) -> CatalogResult<UnityColumnType> {
     // TODO: UserDefinedType
-    if variant_type && is_marked_variant_storage_type(data_type) {
+    if is_variant {
         let type_text = r#gen::ColumnTypeName::Variant.to_string().to_lowercase();
         return Ok(UnityColumnType {
             type_json: serde_json::Value::String(type_text.clone()),
@@ -395,10 +485,14 @@ pub(crate) fn data_type_to_unity_type(
         | DataType::LargeList(field)
         | DataType::LargeListView(field)
         | DataType::FixedSizeList(field, _) => {
-            let field_type = data_type_to_unity_type(field.data_type(), variant_type)?;
+            let field_type = data_type_to_unity_type_for_field(field.as_ref(), variant_type)?;
+            let is_variant_element = matches!(field_type.type_name, r#gen::ColumnTypeName::Variant);
             let type_text = format!("array<{}>", field_type.type_text);
             let mut metadata_map = serde_json::Map::new();
             for (k, v) in field.metadata().iter() {
+                if is_variant_element && is_arrow_extension_metadata_key(k) {
+                    continue;
+                }
                 metadata_map.insert(k.clone(), serde_json::Value::String(v.clone()));
             }
             let type_json = serde_json::json!({
@@ -418,9 +512,10 @@ pub(crate) fn data_type_to_unity_type(
         DataType::Map(field, _) => {
             if let DataType::Struct(fields) = field.data_type() {
                 if let [key_field, value_field] = fields.as_ref() {
-                    let key_type = data_type_to_unity_type(key_field.data_type(), variant_type)?;
+                    let key_type =
+                        data_type_to_unity_type_for_field(key_field.as_ref(), variant_type)?;
                     let value_type =
-                        data_type_to_unity_type(value_field.data_type(), variant_type)?;
+                        data_type_to_unity_type_for_field(value_field.as_ref(), variant_type)?;
                     let type_text = format!("map<{},{}>", key_type.type_text, value_type.type_text);
                     let mut metadata_map = serde_json::Map::new();
                     for (k, v) in field.metadata().iter() {
@@ -455,10 +550,15 @@ pub(crate) fn data_type_to_unity_type(
             let mut type_text_parts = Vec::new();
             let mut json_fields = Vec::new();
             for field in fields.iter() {
-                let field_type = data_type_to_unity_type(field.data_type(), variant_type)?;
+                let field_type = data_type_to_unity_type_for_field(field.as_ref(), variant_type)?;
+                let is_variant_field =
+                    matches!(field_type.type_name, r#gen::ColumnTypeName::Variant);
                 type_text_parts.push(format!("{}:{}", field.name(), field_type.type_text));
                 let mut metadata_map = serde_json::Map::new();
                 for (k, v) in field.metadata().iter() {
+                    if is_variant_field && is_arrow_extension_metadata_key(k) {
+                        continue;
+                    }
                     metadata_map.insert(k.clone(), serde_json::Value::String(v.clone()));
                 }
                 json_fields.push(serde_json::json!({
@@ -1296,6 +1396,102 @@ mod tests {
         );
         let field = unity_struct_field_type_json("fa", &fixed_array, true, &Metadata::new(), true)?;
         assert_eq!(field["type"]["elementType"], json!("variant"));
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_extension_metadata_detects_variant() -> CatalogResult<()> {
+        let unmarked_variant_storage = DataType::Struct(Fields::from(vec![
+            Field::new("metadata", DataType::Binary, false),
+            Field::new("value", DataType::Binary, false),
+        ]));
+        let ext_metadata = Metadata::from([
+            (
+                ARROW_EXTENSION_NAME_KEY.to_string(),
+                PARQUET_VARIANT_EXTENSION_NAME.to_string(),
+            ),
+            ("comment".to_string(), "payload".to_string()),
+        ]);
+
+        // Top-level column marked solely with `ARROW:extension:name = parquet.variant`.
+        let unity_type = data_type_to_unity_type_with_metadata(
+            &unmarked_variant_storage,
+            ext_metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            true,
+        )?;
+        assert!(matches!(
+            unity_type.type_name,
+            r#gen::ColumnTypeName::Variant
+        ));
+        assert_eq!(unity_type.type_text, "variant");
+        assert_eq!(unity_type.type_json, json!("variant"));
+
+        let field = unity_struct_field_type_json(
+            "v",
+            &unmarked_variant_storage,
+            true,
+            &ext_metadata,
+            true,
+        )?;
+        assert_eq!(field["type"], json!("variant"));
+        // Arrow extension metadata must not leak into Unity Catalog field metadata,
+        // while ordinary metadata (like comments) is preserved.
+        assert_eq!(field["metadata"], json!({"comment": "payload"}));
+
+        // When `variant_type` is false, it falls back to struct storage.
+        let fallback = data_type_to_unity_type_with_metadata(
+            &unmarked_variant_storage,
+            ext_metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            false,
+        )?;
+        assert!(matches!(fallback.type_name, r#gen::ColumnTypeName::Struct));
+
+        // Nested inside List, Struct, and Map.
+        let variant_field = Field::new("element", unmarked_variant_storage.clone(), true)
+            .with_metadata(ext_metadata.clone());
+        let list_type = DataType::List(Arc::new(variant_field));
+        assert_eq!(
+            data_type_to_unity_type(&list_type, true)?.type_text,
+            "array<variant>"
+        );
+        let list_json =
+            unity_struct_field_type_json("a", &list_type, true, &Metadata::new(), true)?;
+        assert_eq!(list_json["type"]["elementType"], json!("variant"));
+
+        let struct_type = DataType::Struct(Fields::from(vec![
+            Field::new("inner", unmarked_variant_storage.clone(), true)
+                .with_metadata(ext_metadata.clone()),
+        ]));
+        assert_eq!(
+            data_type_to_unity_type(&struct_type, true)?.type_text,
+            "struct<inner:variant>"
+        );
+        let struct_json =
+            unity_struct_field_type_json("s", &struct_type, true, &Metadata::new(), true)?;
+        assert_eq!(struct_json["type"]["fields"][0]["type"], json!("variant"));
+        assert_eq!(
+            struct_json["type"]["fields"][0]["metadata"],
+            json!({"comment": "payload"})
+        );
+
+        let map_type = DataType::Map(
+            Arc::new(Field::new(
+                SAIL_MAP_FIELD_NAME,
+                DataType::Struct(Fields::from(vec![
+                    Field::new(SAIL_MAP_KEY_FIELD_NAME, DataType::Utf8, false),
+                    Field::new(SAIL_MAP_VALUE_FIELD_NAME, unmarked_variant_storage, true)
+                        .with_metadata(ext_metadata),
+                ])),
+                false,
+            )),
+            false,
+        );
+        assert_eq!(
+            data_type_to_unity_type(&map_type, true)?.type_text,
+            "map<string,variant>"
+        );
+        let map_json = unity_struct_field_type_json("m", &map_type, true, &Metadata::new(), true)?;
+        assert_eq!(map_json["type"]["valueType"], json!("variant"));
         Ok(())
     }
 

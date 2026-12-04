@@ -66,11 +66,10 @@ impl PlanResolver<'_> {
             Err(error) => return Err(error.into()),
         };
         let initial =
-            sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
-                initial_credentials
-                    .filter(|credentials| !credentials.is_empty())
-                    .or(session_credentials),
-                context.format == sail_common_datafusion::catalog::LakehouseFormat::Delta,
+            sail_catalog::storage_credentials::InitialStorageCredentials::from_resolved_and_session(
+                initial_credentials,
+                session_credentials,
+                context.format.clone(),
             );
         sail_catalog::storage_credentials::install_execution_storage_credentials(
             self.ctx,

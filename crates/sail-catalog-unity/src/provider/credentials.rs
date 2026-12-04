@@ -7,7 +7,7 @@ use sail_catalog::lakehouse::TableStorageCredentialsRequest;
 use sail_catalog::provider::Namespace;
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::{
-    S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials,
+    S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_scheme,
 };
 
 use super::delta_api::{DeltaCommitApi, delta_error_message};
@@ -109,19 +109,38 @@ pub(super) fn storage_location_key(location: &str) -> &str {
     location.trim_end_matches('/')
 }
 
-/// Normalizes equivalent cloud storage URL schemes (`s3a`/`s3n` -> `s3`, `abfss` -> `abfs`)
-/// and lowercases the scheme so prefix matching succeeds when a table location and a vended
-/// credential prefix use equivalent aliases.
+/// Normalizes equivalent cloud storage URL schemes (`s3a`/`s3n` -> `s3`, `abfss` -> `abfs`),
+/// lowercases the scheme and cloud hostname, and strips trailing slashes so prefix matching
+/// succeeds when a table location and a vended credential prefix use equivalent aliases or
+/// hostname casing.
 fn normalize_storage_location_for_prefix_match(location: &str) -> String {
-    let trimmed = storage_location_key(location);
+    let trimmed = location.trim();
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        let scheme = canonical_storage_scheme(url.scheme());
+        let mut out = format!("{scheme}://");
+        if !url.username().is_empty() {
+            out.push_str(url.username());
+            if let Some(password) = url.password() {
+                out.push(':');
+                out.push_str(password);
+            }
+            out.push('@');
+        }
+        if let Some(host) = url.host_str() {
+            out.push_str(&host.to_ascii_lowercase());
+        }
+        if let Some(port) = url.port() {
+            out.push(':');
+            out.push_str(&port.to_string());
+        }
+        out.push_str(url.path().trim_end_matches('/'));
+        return out;
+    }
+    let trimmed = storage_location_key(trimmed);
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return trimmed.to_string();
     };
-    let normalized_scheme = match scheme.to_ascii_lowercase().as_str() {
-        "s3a" | "s3n" | "s3" => "s3".to_string(),
-        "abfss" | "abfs" => "abfs".to_string(),
-        other => other.to_string(),
-    };
+    let normalized_scheme = canonical_storage_scheme(scheme);
     format!("{normalized_scheme}://{rest}")
 }
 
@@ -148,14 +167,13 @@ pub(super) fn select_storage_credentials(
         .filter_map(|item| {
             let raw_prefix = storage_location_key(item.prefix.as_deref()?);
             let normalized_prefix = normalize_storage_location_for_prefix_match(raw_prefix);
-            let Some(rest) = normalized_location
+            if !normalized_location
                 .strip_prefix(&normalized_prefix)
-                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-            else {
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            {
                 other_prefixes.push(raw_prefix.to_string());
                 return None;
-            };
-            let _ = rest;
+            }
             let granted_write = item
                 .operation
                 .as_deref()
@@ -178,8 +196,14 @@ pub(super) fn select_storage_credentials(
             let keys = (take("s3.access-key-id"), take("s3.secret-access-key"));
             let session_token = take("s3.session-token");
             if let Some(endpoint) = &endpoint {
-                let valid = reqwest::Url::parse(&endpoint.url)
-                    .is_ok_and(|x| matches!(x.scheme(), "http" | "https") && x.has_host());
+                let valid = reqwest::Url::parse(&endpoint.url).is_ok_and(|x| {
+                    matches!(x.scheme(), "http" | "https")
+                        && x.has_host()
+                        && x.username().is_empty()
+                        && x.password().is_none()
+                        && x.query().is_none()
+                        && x.fragment().is_none()
+                });
                 let complete = match keys {
                     (Some(_), Some(_)) => true,
                     (None, None) => session_token.is_none(),

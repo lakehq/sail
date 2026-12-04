@@ -152,7 +152,12 @@ impl DeltaTableReplacement {
     /// The column mapping mode in the configuration is applied to the data that the write
     /// produces, as Delta Spark allows any change of the mode on REPLACE. As in Delta
     /// Spark, the columns get new physical names and IDs even if the mode stays the same.
-    pub fn apply(&self, context: &mut DeltaWriteContext, snapshot: &DeltaSnapshot) -> Result<()> {
+    pub fn apply(
+        &self,
+        context: &mut DeltaWriteContext,
+        snapshot: &DeltaSnapshot,
+        table_url: &Url,
+    ) -> Result<()> {
         let mut metadata = context
             .schema_actions
             .iter()
@@ -198,6 +203,12 @@ impl DeltaTableReplacement {
                 metadata.configuration(),
             );
         let protocol = snapshot.protocol().merge_upgrade_requirements(&desired);
+        context.operation = Some(DeltaOperation::Create {
+            mode: SaveMode::Overwrite,
+            location: table_url.to_string(),
+            protocol: Box::new(protocol.clone()),
+            metadata: Box::new(metadata.clone()),
+        });
         context.schema_actions = (protocol != *snapshot.protocol())
             .then_some(Action::Protocol(protocol))
             .into_iter()
@@ -797,11 +808,21 @@ mod tests {
             ("delta.enableRowTracking".to_string(), "true".to_string()),
             ("owner-team".to_string(), "b".to_string()),
         ]);
+        let table_url =
+            Url::parse("memory:///t/").map_err(|e| DataFusionError::External(Box::new(e)))?;
         DeltaTableReplacement {
             configuration: configuration.clone(),
             description: None,
         }
-        .apply(&mut context, &snapshot)?;
+        .apply(&mut context, &snapshot, &table_url)?;
+
+        assert!(matches!(
+            context.operation,
+            Some(DeltaOperation::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            })
+        ));
 
         // The protocol is upgraded for row tracking in the same commit as the metadata.
         let [
@@ -851,13 +872,22 @@ mod tests {
                     .then_some(schema),
                 physical_partition_columns: vec!["p".to_string()],
             };
+            let table_url =
+                Url::parse("memory:///t/").map_err(|e| DataFusionError::External(Box::new(e)))?;
             DeltaTableReplacement {
                 configuration: HashMap::from_iter(
                     mode.map(|mode| ("delta.columnMapping.mode".to_string(), mode.to_string())),
                 ),
                 description: None,
             }
-            .apply(&mut context, &snapshot)?;
+            .apply(&mut context, &snapshot, &table_url)?;
+            assert!(matches!(
+                context.operation,
+                Some(DeltaOperation::Create {
+                    mode: SaveMode::Overwrite,
+                    ..
+                })
+            ));
             let metadata = context
                 .schema_actions
                 .iter()
@@ -1040,9 +1070,11 @@ mod tests {
             Field::new("v", ArrowDataType::Float64, true),
             Field::new("r", ArrowDataType::Int32, true),
         ]));
+        let table_url =
+            Url::parse("memory:///t/").map_err(|e| DataFusionError::External(Box::new(e)))?;
         let replace = |mode: Option<&str>| {
             let mut context = prepare_delta_write_context(
-                &Url::parse("memory:///t/").map_err(|e| DataFusionError::External(Box::new(e)))?,
+                &table_url,
                 Some(&snapshot),
                 &options,
                 &HashMap::new(),
@@ -1059,7 +1091,14 @@ mod tests {
                 ),
                 description: None,
             }
-            .apply(&mut context, &snapshot)?;
+            .apply(&mut context, &snapshot, &table_url)?;
+            assert!(matches!(
+                context.operation,
+                Some(DeltaOperation::Create {
+                    mode: SaveMode::Overwrite,
+                    ..
+                })
+            ));
             let replaced = context
                 .schema_actions
                 .iter()
@@ -1183,6 +1222,217 @@ mod tests {
                 .get(PARQUET_FIELD_ID_META_KEY)
                 .map(String::as_str),
             Some("2")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn table_replacement_resets_clustering_on_unmapped_table_and_allows_enabling()
+    -> Result<()> {
+        use datafusion::arrow::datatypes::DataType as ArrowDataType;
+
+        use crate::spec::CommitAction;
+        use crate::transaction::CommitBuilder;
+
+        let table_url =
+            Url::parse("memory:///t/").map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let options = DeltaWriterExecOptions {
+            target_file_size: 1,
+            write_batch_size: std::num::NonZeroUsize::MIN,
+            merge_schema: false,
+            change_data: false,
+            merge_change_data_preimage: None,
+            change_data_row_tags: false,
+            merge_on_read: false,
+            overwrite_schema: true,
+            replace_where: None,
+            generation_expressions: HashMap::new(),
+            default_expressions: HashMap::new(),
+            target_nullability: HashMap::new(),
+            identity_columns: HashMap::new(),
+        };
+
+        // 1. Unmapped clustered table keeping the same clustering column `id` resets
+        // `delta.clustering` to `[]` on REPLACE TABLE AS SELECT.
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let log_store = crate::table::create_logstore_with_object_store(
+            store,
+            table_url.clone(),
+            crate::delta_log::StorageConfig,
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let clustered_protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![TableFeature::Clustering, TableFeature::DomainMetadata]),
+        );
+        let initial_schema = StructType::try_new(vec![
+            StructField::new("id", DataType::LONG, true),
+            StructField::new("name", DataType::STRING, true),
+        ])
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let initial_metadata =
+            metadata_for_create_with_struct_type(initial_schema, vec![], 0, HashMap::new())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let created = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(clustered_protocol.clone()),
+                CommitAction::Metadata(initial_metadata.clone()),
+                CommitAction::DomainMetadata(DomainMetadata {
+                    domain: "delta.clustering".to_string(),
+                    configuration: r#"{"clusteringColumns":[["id"]]}"#.to_string(),
+                    removed: false,
+                }),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: table_url.to_string(),
+                    protocol: Box::new(clustered_protocol),
+                    metadata: Box::new(initial_metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let snapshot = created.snapshot.expect("snapshot");
+
+        let input: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int64, true),
+            Field::new("other", ArrowDataType::Utf8, true),
+        ]));
+        let mut context = prepare_delta_write_context(
+            &table_url,
+            Some(&snapshot),
+            &options,
+            &HashMap::new(),
+            &[],
+            &PhysicalSinkMode::Overwrite,
+            true,
+            &input,
+            None,
+            None,
+        )?;
+        DeltaTableReplacement {
+            configuration: HashMap::new(),
+            description: None,
+        }
+        .apply(&mut context, &snapshot, &table_url)?;
+
+        assert!(matches!(
+            context.operation,
+            Some(DeltaOperation::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            })
+        ));
+        let commit_actions = context
+            .schema_actions
+            .into_iter()
+            .map(CommitAction::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let replaced = CommitBuilder::default()
+            .with_actions(commit_actions)
+            .build(
+                Some(snapshot),
+                log_store,
+                context.operation.expect("operation"),
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let replaced_snapshot = replaced.snapshot.expect("replaced snapshot");
+        assert_eq!(
+            replaced_snapshot
+                .domain_metadata()
+                .get("delta.clustering")
+                .map(|domain| domain.configuration.as_str()),
+            Some(r#"{"clusteringColumns":[]}"#)
+        );
+
+        // 2. Enabling `delta.feature.clustering = 'supported'` via RTAS on an existing
+        // non-clustered table succeeds and initializes `delta.clustering` to `[]`.
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let log_store = crate::table::create_logstore_with_object_store(
+            store,
+            table_url.clone(),
+            crate::delta_log::StorageConfig,
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let plain_protocol = Protocol::new(1, 2, None, None);
+        let plain_schema = StructType::try_new(vec![StructField::new("id", DataType::LONG, true)])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let plain_metadata =
+            metadata_for_create_with_struct_type(plain_schema, vec![], 0, HashMap::new())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let created = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(plain_protocol.clone()),
+                CommitAction::Metadata(plain_metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: table_url.to_string(),
+                    protocol: Box::new(plain_protocol),
+                    metadata: Box::new(plain_metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let plain_snapshot = created.snapshot.expect("plain snapshot");
+
+        let mut context = prepare_delta_write_context(
+            &table_url,
+            Some(&plain_snapshot),
+            &options,
+            &HashMap::new(),
+            &[],
+            &PhysicalSinkMode::Overwrite,
+            true,
+            &input,
+            None,
+            None,
+        )?;
+        DeltaTableReplacement {
+            configuration: HashMap::from([(
+                "delta.feature.clustering".to_string(),
+                "supported".to_string(),
+            )]),
+            description: None,
+        }
+        .apply(&mut context, &plain_snapshot, &table_url)?;
+        let commit_actions = context
+            .schema_actions
+            .into_iter()
+            .map(CommitAction::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let upgraded = CommitBuilder::default()
+            .with_actions(commit_actions)
+            .build(
+                Some(plain_snapshot),
+                log_store,
+                context.operation.expect("operation"),
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let upgraded_snapshot = upgraded.snapshot.expect("upgraded snapshot");
+        assert!(
+            upgraded_snapshot
+                .protocol()
+                .has_writer_feature(&TableFeature::Clustering)
+        );
+        assert_eq!(
+            upgraded_snapshot
+                .domain_metadata()
+                .get("delta.clustering")
+                .map(|domain| domain.configuration.as_str()),
+            Some(r#"{"clusteringColumns":[]}"#)
         );
         Ok(())
     }

@@ -34,7 +34,7 @@ impl WorkerSessionFactory {
 
 impl SessionFactory<()> for WorkerSessionFactory {
     fn create(&mut self, _info: ()) -> Result<SessionContext> {
-        let (runtime, multipart) = self.runtime_env.create(Ok)?;
+        let (runtime, multipart, registry) = self.runtime_env.create_with_registry(Ok)?;
         // We still add default features for the worker session
         // since we need built-in functions to be available for the codec
         // when decoding the execution plan.
@@ -47,10 +47,13 @@ impl SessionFactory<()> for WorkerSessionFactory {
             .with_extension(Arc::new(ShuffleWriteConfig::new(
                 self.config.cluster.shuffle_write_buffer_size,
             )))
-            // The storage locations that the session of the driver accesses with storage
-            // credentials issued by catalogs are accessed in the same way, with the
-            // credentials that the worker requests from the driver.
-            .with_extension(Arc::new(VendedObjectStores::new(self.runtime.clone())));
+            // Carried on the base worker session as the store factory template;
+            // each worker binds an isolated `VendedObjectStores` to its own
+            // `DynamicObjectStoreRegistry` when driver storage routes arrive.
+            .with_extension(Arc::new(VendedObjectStores::with_registry(
+                self.runtime.clone(),
+                registry,
+            )));
         // Tasks run with the options of the driver session, so only the options that stay
         // worker-local are set here (see `create_job_context` in `sail-execution`).
         config.options_mut().execution.spill_compression =

@@ -44,6 +44,14 @@ fn no_clustering_columns() -> DeltaResult<DomainMetadata> {
     })
 }
 
+/// Parses the clustering columns from the configuration of the `delta.clustering`
+/// metadata domain.
+pub(crate) fn parse_clustering_columns(
+    configuration: &str,
+) -> serde_json::Result<Vec<Vec<String>>> {
+    serde_json::from_str::<ClusteringDomain>(configuration).map(|domain| domain.clustering_columns)
+}
+
 /// Returns the paths of the clustering columns of a table with the given protocol and
 /// metadata domains, with physical column names. A table that is not clustered has none.
 pub(crate) fn clustering_columns(
@@ -54,14 +62,10 @@ pub(crate) fn clustering_columns(
         return Ok(vec![]);
     }
     match domain_metadata.get(CLUSTERING_DOMAIN) {
-        Some(domain) if !domain.removed => {
-            let domain: ClusteringDomain = serde_json::from_str(&domain.configuration)?;
-            Ok(domain
-                .clustering_columns
-                .into_iter()
-                .map(ColumnName::new)
-                .collect())
-        }
+        Some(domain) if !domain.removed => Ok(parse_clustering_columns(&domain.configuration)?
+            .into_iter()
+            .map(ColumnName::new)
+            .collect()),
         _ => Ok(vec![]),
     }
 }

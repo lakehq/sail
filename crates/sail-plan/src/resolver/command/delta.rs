@@ -313,6 +313,37 @@ impl PlanResolver<'_> {
             }
             Err(e) => return Err(e.into()),
         };
+        let TableKind::Table {
+            columns: _,
+            location,
+            format,
+            properties,
+            ..
+        } = &status.kind
+        else {
+            return Err(PlanError::invalid(
+                "ALTER TABLE ADD CONSTRAINT is only supported for tables",
+            ));
+        };
+        if !is_delta_format(format) {
+            return Err(PlanError::unsupported(
+                "ALTER TABLE ADD CONSTRAINT is only supported for Delta Lake tables",
+            ));
+        }
+        if location.is_none() {
+            return Err(PlanError::invalid(format!(
+                "Delta table `{table:?}` does not have a storage location"
+            )));
+        }
+        if delta_check_constraints_from_properties(properties)
+            .iter()
+            .any(|constraint| delta_constraint_names_equal(&constraint.name, &name))
+        {
+            return Err(PlanError::invalid(format!(
+                "Delta constraint `{name}` already exists"
+            )));
+        }
+
         // Refuse catalog-managed Delta tables before the validation reads storage;
         // non-catalog-managed Unity Catalog managed Delta tables remain supported.
         let manager = self.ctx.extension::<CatalogManager>()?;
@@ -338,37 +369,6 @@ impl PlanResolver<'_> {
             sail_catalog::storage_credentials::InitialStorageCredentials::Fetch,
         )
         .await?;
-
-        let TableKind::Table {
-            columns: _,
-            location,
-            format,
-            properties,
-            ..
-        } = status.kind
-        else {
-            return Err(PlanError::invalid(
-                "ALTER TABLE ADD CONSTRAINT is only supported for tables",
-            ));
-        };
-        if !is_delta_format(&format) {
-            return Err(PlanError::unsupported(
-                "ALTER TABLE ADD CONSTRAINT is only supported for Delta Lake tables",
-            ));
-        }
-        if location.is_none() {
-            return Err(PlanError::invalid(format!(
-                "Delta table `{table:?}` does not have a storage location"
-            )));
-        }
-        if delta_check_constraints_from_properties(&properties)
-            .iter()
-            .any(|constraint| delta_constraint_names_equal(&constraint.name, &name))
-        {
-            return Err(PlanError::invalid(format!(
-                "Delta constraint `{name}` already exists"
-            )));
-        }
 
         let spec::ExprWithSource {
             expr,

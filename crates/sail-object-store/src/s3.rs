@@ -114,7 +114,7 @@ impl S3CredentialProvider {
     fn with_endpoint_without_credentials(mut self, endpoint: Option<&S3Endpoint>) -> Self {
         self.endpoint_without_credentials = endpoint
             .filter(|endpoint| !endpoint.url.is_empty())
-            .map(|endpoint| endpoint.url.clone());
+            .map(|endpoint| sanitize_endpoint_for_display(&endpoint.url));
         self
     }
 }
@@ -339,7 +339,7 @@ pub(crate) async fn get_s3_object_store_with_credentials(
     if let Some(endpoint) = endpoint
         && !endpoint.url.is_empty()
     {
-        return with_s3_endpoint(builder, endpoint).build();
+        return with_s3_endpoint(builder, endpoint)?.build();
     }
     if let Some(path_style) = endpoint.and_then(|e| e.path_style_access) {
         builder = builder.with_virtual_hosted_style_request(!path_style);
@@ -406,10 +406,68 @@ pub(crate) async fn get_s3_object_store_with_credentials(
     builder.build()
 }
 
+/// Validates an S3-compatible endpoint URL, requiring `http` or `https` with a host
+/// and rejecting embedded userinfo, query parameters, and fragments.
+pub(crate) fn validate_s3_endpoint_url(raw: &str) -> object_store::Result<Url> {
+    let parsed = Url::parse(raw).map_err(|_| object_store::Error::Generic {
+        store: "S3",
+        source: Box::new(plan_datafusion_err!("invalid S3 endpoint URL")),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err(object_store::Error::Generic {
+            store: "S3",
+            source: Box::new(plan_datafusion_err!(
+                "S3 endpoint URL must use http or https with a host"
+            )),
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(object_store::Error::Generic {
+            store: "S3",
+            source: Box::new(plan_datafusion_err!(
+                "S3 endpoint URL must not contain userinfo"
+            )),
+        });
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(object_store::Error::Generic {
+            store: "S3",
+            source: Box::new(plan_datafusion_err!(
+                "S3 endpoint URL must not contain a query or fragment"
+            )),
+        });
+    }
+    Ok(parsed)
+}
+
+fn sanitize_endpoint_for_display(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            if url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+            {
+                return raw.to_string();
+            }
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string().trim_end_matches('/').to_string()
+        }
+        Err(_) => "<invalid endpoint>".to_string(),
+    }
+}
+
 /// Sends the requests to the S3-compatible storage, honoring `path_style_access`
 /// (defaulting to path-style addressing when `None`).
 /// The region of the bucket is not discovered, since the bucket is not in AWS S3.
-fn with_s3_endpoint(builder: AmazonS3Builder, endpoint: &S3Endpoint) -> AmazonS3Builder {
+fn with_s3_endpoint(
+    builder: AmazonS3Builder,
+    endpoint: &S3Endpoint,
+) -> object_store::Result<AmazonS3Builder> {
+    let parsed = validate_s3_endpoint_url(&endpoint.url)?;
     // The region of the environment is not for this storage.
     let region = endpoint
         .region
@@ -417,12 +475,15 @@ fn with_s3_endpoint(builder: AmazonS3Builder, endpoint: &S3Endpoint) -> AmazonS3
         .filter(|r| !r.is_empty())
         .unwrap_or("us-east-1");
     let path_style = endpoint.path_style_access.unwrap_or(true);
-    builder
+    // Override both `Endpoint` and `S3Endpoint` because `AmazonS3Builder::build`
+    // gives `AWS_ENDPOINT_URL_S3` (`S3Endpoint`) precedence over `Endpoint`.
+    Ok(builder
         .with_endpoint(endpoint.url.as_str())
-        .with_allow_http(endpoint.url.starts_with("http://"))
+        .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint.url.as_str())
+        .with_allow_http(parsed.scheme() == "http")
         .with_virtual_hosted_style_request(!path_style)
         .with_s3_express(false)
-        .with_region(region)
+        .with_region(region))
 }
 
 fn client_options_from_env() -> ClientOptions {
@@ -1353,9 +1414,10 @@ mod tests {
             region: Some("xx-test-1".to_string()),
             path_style_access: None,
         };
-        let builder = with_s3_endpoint(parse_s3_url(builder, &url).unwrap(), &endpoint);
+        let builder = with_s3_endpoint(parse_s3_url(builder, &url).unwrap(), &endpoint).unwrap();
         for (key, value) in [
             (AmazonS3ConfigKey::Endpoint, "https://minio.example.com"),
+            (AmazonS3ConfigKey::S3Endpoint, "https://minio.example.com"),
             (AmazonS3ConfigKey::Region, "xx-test-1"),
             (AmazonS3ConfigKey::VirtualHostedStyleRequest, "false"),
             (AmazonS3ConfigKey::Bucket, "bucket"),
@@ -1453,7 +1515,8 @@ mod tests {
             let builder = with_s3_endpoint(
                 parse_s3_url(AmazonS3Builder::new(), &url).unwrap(),
                 &endpoint,
-            );
+            )
+            .unwrap();
             assert_eq!(
                 builder
                     .get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest)
@@ -1492,5 +1555,85 @@ mod tests {
                 "path_style_access={path_style_access:?}: {store:?}"
             );
         }
+    }
+
+    #[test]
+    fn s3_endpoint_rejects_userinfo_query_fragment_and_invalid_schemes() {
+        let url = Url::parse("s3://bucket/table").unwrap();
+        for invalid in [
+            "https://user:secret-pass@minio.example.com",
+            "http://user@minio.example.com:9000",
+            "https://:secret-pass@minio.example.com",
+            "https://minio.example.com?token=secret-pass",
+            "https://minio.example.com#secret-pass",
+            "ftp://minio.example.com",
+            "file:///tmp/bucket",
+            "not a url",
+        ] {
+            let endpoint = S3Endpoint {
+                url: invalid.to_string(),
+                region: Some("us-east-1".to_string()),
+                path_style_access: None,
+            };
+            let err = with_s3_endpoint(
+                parse_s3_url(AmazonS3Builder::new(), &url).unwrap(),
+                &endpoint,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                !err.contains("secret-pass"),
+                "error leaked secret for {invalid}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn s3_endpoint_overrides_s3_endpoint_env_and_handles_uppercase_http() {
+        let url = Url::parse("s3://bucket/table").unwrap();
+        let builder = AmazonS3Builder::new()
+            .with_config(AmazonS3ConfigKey::S3Endpoint, "http://stale-env:9000")
+            .with_endpoint("http://stale-generic:9000");
+        let http_upper = S3Endpoint {
+            url: "HTTP://minio.example.com:9000".to_string(),
+            region: Some("us-east-1".to_string()),
+            path_style_access: None,
+        };
+        let built = with_s3_endpoint(parse_s3_url(builder, &url).unwrap(), &http_upper).unwrap();
+        assert_eq!(
+            built
+                .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+                .as_deref(),
+            Some("HTTP://minio.example.com:9000")
+        );
+        assert_eq!(
+            built
+                .get_config_value(&AmazonS3ConfigKey::Endpoint)
+                .as_deref(),
+            Some("HTTP://minio.example.com:9000")
+        );
+        assert_eq!(
+            built
+                .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp))
+                .as_deref(),
+            Some("true")
+        );
+
+        let https_upper = S3Endpoint {
+            url: "HTTPS://minio.example.com".to_string(),
+            region: Some("us-east-1".to_string()),
+            path_style_access: None,
+        };
+        let built = with_s3_endpoint(
+            parse_s3_url(AmazonS3Builder::new(), &url).unwrap(),
+            &https_upper,
+        )
+        .unwrap();
+        assert_eq!(
+            built
+                .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp))
+                .as_deref(),
+            Some("false")
+        );
     }
 }

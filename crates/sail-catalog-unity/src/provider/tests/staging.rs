@@ -748,15 +748,24 @@ async fn test_managed_delta_create_forwards_the_required_protocol() {
 
 #[tokio::test]
 async fn test_managed_delta_create_staging_table_errors() {
-    for (status, body) in [
-        (409, "TableAlreadyExists message"),
-        (403, "Forbidden message"),
+    for (status, response, expected_message) in [
+        (
+            409,
+            ResponseTemplate::new(409).set_body_string("TableAlreadyExists message"),
+            None,
+        ),
+        (
+            403,
+            ResponseTemplate::new(403)
+                .set_body_json(delta_api_error_json("ForbiddenException", 403)),
+            Some("ForbiddenException message"),
+        ),
     ] {
         let server = MockServer::start().await;
         mount_delta_config_ok(&server).await;
         Mock::given(method("POST"))
             .and(path(DELTA_STAGING_PATH))
-            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .respond_with(response)
             .mount(&server)
             .await;
 
@@ -786,8 +795,45 @@ async fn test_managed_delta_create_staging_table_errors() {
             );
         } else {
             assert!(matches!(error, CatalogError::Forbidden(_)), "{error:?}");
-            assert!(error.to_string().contains(body), "{error}");
+            if let Some(expected) = expected_message {
+                assert!(error.to_string().contains(expected), "{error}");
+            }
         }
+    }
+
+    // A malformed 200 or raw non-JSON error body must never leak credential payloads.
+    for response in [
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "table-id": DELTA_TABLE_ID,
+            "location": DELTA_TABLE_URI,
+            "storage-credentials": [{
+                "prefix": DELTA_TABLE_URI,
+                "expiration-time-ms": "invalid-number",
+                "config": {"s3.secret-access-key": "leaked-staging-secret"}
+            }]
+        })),
+        ResponseTemplate::new(403).set_body_string("raw-body-leaked-staging-secret"),
+    ] {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_STAGING_PATH))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+
+        let provider = mock_provider(&server, "main");
+        let database = Namespace::try_from(vec!["default"]).unwrap();
+        let options = managed_delta_create_options(vec![], false);
+        let error = provider
+            .plan_lakehouse_create(&database, "events", lakehouse_create_request(options))
+            .await
+            .unwrap_err();
+        let text = format!("{error:?}");
+        assert!(
+            !text.contains("leaked-staging-secret") && !text.contains("invalid-number"),
+            "staging table error must not leak raw body or credentials: {text}"
+        );
     }
 }
 

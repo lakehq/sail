@@ -108,6 +108,29 @@ fn transient_failure_delay<E>(error: &delta_gen::ApiError<E>, resends: u32) -> O
     Some(retry_after.unwrap_or_else(|| jittered_backoff(resends)))
 }
 
+/// Reuses a `DeltaLoadTableResponse` already fetched during API probing, or loads the
+/// table from the Delta REST API with transient-failure retries.
+pub(super) async fn load_table_or_probed(
+    client: &delta_gen::ApiClient,
+    probed_table: Option<delta_gen::DeltaLoadTableResponse>,
+    catalog_name: &str,
+    schema_name: &str,
+    table: &str,
+) -> Result<delta_gen::DeltaLoadTableResponse, delta_gen::ApiError<delta_gen::LoadTableError>> {
+    match probed_table {
+        Some(response) => Ok(response),
+        None => get_with_resends(|| {
+            client.load_table(
+                catalog_name.to_string(),
+                schema_name.to_string(),
+                table.to_string(),
+            )
+        })
+        .await
+        .map(|response| response.inner),
+    }
+}
+
 /// Sends a request that reads from the Delta REST API, again after a transient failure
 /// since reading is idempotent.
 pub(super) async fn get_with_resends<T, E, F, Fut>(mut load: F) -> Result<T, delta_gen::ApiError<E>>
@@ -330,14 +353,8 @@ impl UnityCatalogProvider {
             // The legacy API registers a table before version 0 of the table is written.
             return Ok(from_properties(true));
         }
-        let result = match probed_table {
-            Some(response) => Ok(response),
-            None => get_with_resends(|| {
-                client.load_table(catalog_name.clone(), schema_name.clone(), table.to_string())
-            })
-            .await
-            .map(|response| response.inner),
-        };
+        let result =
+            load_table_or_probed(&client, probed_table, &catalog_name, &schema_name, table).await;
         match result {
             Ok(response) if is_catalog_managed_load_table(&response) => {
                 let table_id = resolved.execution.table_identity.table_id.as_deref();

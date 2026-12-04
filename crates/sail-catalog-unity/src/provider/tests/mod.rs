@@ -554,6 +554,11 @@ async fn test_error_responses_include_body_without_credentials() {
     let provider =
         UnityCatalogProvider::new("test".to_string(), options_from_config("main", config)).unwrap();
     let client = provider.get_client().await.unwrap();
+    let client_debug = format!("{client:?}");
+    assert!(
+        !client_debug.contains("secret-token"),
+        "Authorization header must be marked sensitive in Debug output: {client_debug}"
+    );
     let error = client
         .get_commits(r#gen::DeltaGetCommits {
             end_version: None,
@@ -628,6 +633,26 @@ async fn test_error_response_body_is_bounded_and_hidden_for_signed_requests() {
     assert_eq!(
         error.to_string(),
         "response error: status code 403 Forbidden"
+    );
+
+    // Multi-byte UTF-8 error body straddling the 4096-byte boundary truncates on a valid char boundary.
+    let utf8_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/delta/preview/commits"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(format!("a{}", "é".repeat(3000))))
+        .mount(&utf8_server)
+        .await;
+    let utf8_client = mock_provider(&utf8_server, "main")
+        .get_client()
+        .await
+        .unwrap();
+    let error = utf8_client.get_commits(request()).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "response error: status code 403 Forbidden: a{}...",
+            "é".repeat(2047)
+        )
     );
 }
 

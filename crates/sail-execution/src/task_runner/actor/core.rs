@@ -5,7 +5,7 @@ use sail_common::actor::{Actor, ActorAction, ActorContext};
 use crate::task_runner::{
     TaskRunnerActor, TaskRunnerComponents, TaskRunnerMessage, TaskRunnerPlacement,
 };
-use crate::worker::{WorkerStorageSessions, storage_credential_fetch};
+use crate::worker::{WorkerStorageState, storage_credential_fetch};
 
 impl Actor for TaskRunnerActor {
     type Message = TaskRunnerMessage;
@@ -21,11 +21,11 @@ impl Actor for TaskRunnerActor {
             extensions,
             placement,
         } = options;
-        let storage_sessions = match &placement {
+        let storage_session = match &placement {
             TaskRunnerPlacement::Driver { .. } => None,
             TaskRunnerPlacement::Worker {
                 driver, runtime, ..
-            } => Some(WorkerStorageSessions::new(
+            } => Some(WorkerStorageState::new(
                 runtime.clone(),
                 storage_credential_fetch(driver.core.clone()),
             )),
@@ -36,7 +36,7 @@ impl Actor for TaskRunnerActor {
             deferred_running: Default::default(),
             tasks: Default::default(),
             job_contexts: Default::default(),
-            storage_sessions,
+            storage_session,
             extensions,
             placement,
         }

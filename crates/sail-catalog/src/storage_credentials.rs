@@ -12,7 +12,9 @@ use sail_object_store::{StorageCredentialFetch, VendedObjectStores};
 use url::Url;
 
 use crate::error::{CatalogError, CatalogResult};
-use crate::lakehouse::{LakehouseResolvedTable, TableStorageCredentialsRequest};
+use crate::lakehouse::{
+    LakehouseCreatePlan, LakehouseResolvedTable, TableStorageCredentialsRequest,
+};
 use crate::manager::CatalogManager;
 use crate::provider::{CatalogProvider, Namespace};
 
@@ -70,6 +72,97 @@ impl InitialStorageCredentials {
             _ => Self::NotProvided,
         }
     }
+
+    /// Resolves initial credentials from table resolution and access-session responses,
+    /// preferring non-empty `resolved_credentials` over `session_credentials`, and falling
+    /// back to [`Self::Fetch`] for Delta tables or [`Self::NotProvided`] otherwise.
+    pub fn from_resolved_and_session(
+        resolved_credentials: Option<Vec<ScopedTableStorageCredentials>>,
+        session_credentials: Option<Vec<ScopedTableStorageCredentials>>,
+        format: LakehouseFormat,
+    ) -> Self {
+        Self::from_optional_scoped(
+            resolved_credentials
+                .filter(|credentials| !credentials.is_empty())
+                .or(session_credentials),
+            format == LakehouseFormat::Delta,
+        )
+    }
+}
+
+/// Installs storage credentials planned by [`CatalogManager::plan_lakehouse_create`],
+/// consuming any initial credentials returned on `create_plan.staged` to avoid an extra
+/// catalog round-trip.
+pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
+    ctx: &C,
+    table: &[String],
+    create_plan: &mut LakehouseCreatePlan,
+) -> CatalogResult<()> {
+    let (staging_table_id, initial_credentials) = create_plan
+        .staged
+        .as_mut()
+        .map(|staged| {
+            (
+                staged.staging_table_id.clone(),
+                staged.initial_credentials.take(),
+            )
+        })
+        .unwrap_or((None, None));
+    let initial = match initial_credentials {
+        Some(credentials) => create_plan
+            .table
+            .status
+            .location
+            .as_deref()
+            .or(create_plan
+                .table
+                .execution
+                .table_identity
+                .table_uri
+                .as_deref())
+            .map(|location| InitialStorageCredentials::from_single(location, credentials))
+            .unwrap_or(InitialStorageCredentials::NotProvided),
+        None if create_plan.table.execution.format == LakehouseFormat::Delta => {
+            InitialStorageCredentials::Fetch
+        }
+        None => InitialStorageCredentials::NotProvided,
+    };
+    install_table_storage_credentials(ctx, table, &create_plan.table, staging_table_id, initial)
+        .await
+}
+
+enum CredentialSource {
+    Manager {
+        manager: Arc<CatalogManager>,
+        table: Vec<String>,
+    },
+    Provider {
+        provider: Arc<dyn CatalogProvider>,
+        database: Namespace,
+        name: String,
+    },
+}
+
+impl CredentialSource {
+    async fn get_table_storage_credentials(
+        &self,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        match self {
+            Self::Manager { manager, table } => {
+                manager.get_table_storage_credentials(table, request).await
+            }
+            Self::Provider {
+                provider,
+                database,
+                name,
+            } => {
+                provider
+                    .get_table_storage_credentials(database, name, request)
+                    .await
+            }
+        }
+    }
 }
 
 /// Accesses the storage location of the table with the storage credentials that the
@@ -124,28 +217,19 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
     if !supported {
         return Ok(());
     }
-    if matches!(initial, InitialStorageCredentials::NotProvided) {
-        return Ok(());
+    enum InstallAction {
+        Provided(Vec<ScopedTableStorageCredentials>),
+        Fetch,
     }
-    if let InitialStorageCredentials::Provided(entries) = &initial
-        && entries.is_empty()
-    {
-        return Ok(());
-    }
+    let action = match initial {
+        InitialStorageCredentials::NotProvided => return Ok(()),
+        InitialStorageCredentials::Provided(entries) if entries.is_empty() => return Ok(()),
+        InitialStorageCredentials::Provided(entries) => InstallAction::Provided(entries),
+        InitialStorageCredentials::Fetch => InstallAction::Fetch,
+    };
     let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
         return Ok(());
     };
-    enum CredentialSource {
-        Manager {
-            manager: Arc<CatalogManager>,
-            table: Vec<String>,
-        },
-        Provider {
-            provider: Arc<dyn CatalogProvider>,
-            database: Namespace,
-            name: String,
-        },
-    }
     let (owner, name, source) = if let Some(provider) = session_catalog {
         let [_, db @ .., table_name] = table else {
             return Ok(());
@@ -197,21 +281,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                 s3_defaults: s3_defaults.clone(),
             };
             Box::pin(async move {
-                let result = match source.as_ref() {
-                    CredentialSource::Manager { manager, table } => {
-                        manager.get_table_storage_credentials(table, request).await
-                    }
-                    CredentialSource::Provider {
-                        provider,
-                        database,
-                        name,
-                    } => {
-                        provider
-                            .get_table_storage_credentials(database, name, request)
-                            .await
-                    }
-                };
-                match result {
+                match source.get_table_storage_credentials(request).await {
                     Ok(Some(credentials)) => Ok::<TableStorageCredentials, String>(credentials),
                     Ok(None) => Err(format!(
                         "the catalog does not issue storage credentials for table {name}"
@@ -224,9 +294,8 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
         })
     };
 
-    match initial {
-        InitialStorageCredentials::NotProvided => Ok(()),
-        InitialStorageCredentials::Provided(entries) => {
+    match action {
+        InstallAction::Provided(entries) => {
             let prepared = entries
                 .into_iter()
                 .filter_map(|entry| {
@@ -247,7 +316,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                 )
                 .map_err(|e| CatalogError::External(e.to_string()))
         }
-        InitialStorageCredentials::Fetch => {
+        InstallAction::Fetch => {
             let Some(location) = location.or(execution.table_identity.table_uri.as_deref()) else {
                 return Ok(());
             };
@@ -263,20 +332,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                 staging_table_id: staging_table_id.clone(),
                 s3_defaults: None,
             };
-            let initial_result = match source.as_ref() {
-                CredentialSource::Manager { manager, table } => {
-                    manager.get_table_storage_credentials(table, request).await
-                }
-                CredentialSource::Provider {
-                    provider,
-                    database,
-                    name,
-                } => {
-                    provider
-                        .get_table_storage_credentials(database, name, request)
-                        .await
-                }
-            };
+            let initial_result = source.get_table_storage_credentials(request).await;
             let initial = match initial_result {
                 Ok(Some(initial)) => initial,
                 Ok(None) => {

@@ -12,6 +12,9 @@ credentials when ``X-Iceberg-Access-Delegation: vended-credentials`` is sent.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -26,7 +29,7 @@ import pytest
 import requests
 from botocore.config import Config
 
-from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+from pysail.testing.spark.session import spark_session_factory
 from pysail.tests._dev.spark.catalog.iceberg.conftest import ACCESS_DELEGATION
 
 if TYPE_CHECKING:
@@ -530,6 +533,26 @@ def _vending_proxy(
         thread.join(timeout=10)
 
 
+_SUBPROCESS_SERVER_SCRIPT = """
+import signal
+import sys
+
+from pysail.spark import SparkConnectServer
+
+server = SparkConnectServer("127.0.0.1", 0)
+server.start(background=True)
+_, port = server.listening_address
+print(port, flush=True)
+signal.signal(signal.SIGTERM, lambda *_args: sys.exit(0))
+try:
+    sys.stdin.read()
+except (KeyboardInterrupt, SystemExit):
+    pass
+finally:
+    server.stop()
+"""
+
+
 @contextmanager
 def _vended_server(
     uri: str,
@@ -538,7 +561,16 @@ def _vended_server(
     invalid_env: bool = True,
     access_delegation: str | None = DELEGATION_VALUE,
 ) -> Iterator[str]:
-    """Start Sail with no valid AWS environment credentials or endpoint."""
+    """Start Sail in a child process with no valid AWS environment credentials or endpoint.
+
+    AWS SDK default credentials (`DEFAULT_AWS_CONFIG`) are cached process-globally in Rust,
+    so running in a fresh child process prevents leaking invalid/missing AWS credentials into
+    other tests in the same pytest process (and prevents earlier tests from leaking valid AWS
+    credentials into this server).
+    """
+    if os.environ.get("SPARK_REMOTE"):
+        pytest.skip("the server from `SPARK_REMOTE` may not be compatible with the custom environment variables")
+
     options = f', access_delegation="{access_delegation}"' if access_delegation else ""
     catalog_config = f'[{{name="sail", type="iceberg-rest", uri="{uri}"{options}}}]'
     envs = {
@@ -557,11 +589,36 @@ def _vended_server(
                 "AWS_REGION": "invalid-region",
             }
         )
-    with pytest.MonkeyPatch.context() as mp:
-        for name in _AWS_ENV_VARS:
-            mp.delenv(name, raising=False)
-        with spark_connect_server(envs=envs) as server:
-            yield server.remote
+    child_env = {k: v for k, v in os.environ.items() if k not in _AWS_ENV_VARS and k != "SPARK_REMOTE"}
+    child_env.update(envs)
+
+    with subprocess.Popen(
+        [sys.executable, "-c", _SUBPROCESS_SERVER_SCRIPT],
+        env=child_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        try:
+            assert process.stdout is not None
+            port_line = process.stdout.readline().strip()
+            if not port_line:
+                msg = f"Sail server subprocess exited during startup (returncode={process.poll()})"
+                raise RuntimeError(msg)
+            port = int(port_line)
+            yield f"sc://localhost:{port}"
+        finally:
+            if process.stdin is not None:
+                process.stdin.close()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
 
 def _load_table_requests(proxy: _VendingProxy, start: int) -> list[tuple[str, int, str | None]]:

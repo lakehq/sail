@@ -18,7 +18,7 @@ use sail_common_datafusion::catalog::delta::{
 
 use super::delta_api::{
     DeltaCommitApi, delta_error_type, delta_protocol, delta_schema, delta_schema_to_wire_type,
-    get_with_resends,
+    load_table_or_probed, parse_retry_after,
 };
 use super::{UnityCatalogProvider, ensure_table_access, legacy_error_code, request_error};
 use crate::legacy_commit::legacy_commit_metadata;
@@ -33,7 +33,7 @@ impl UnityCatalogProvider {
     ) -> CatalogResult<DeltaCommitOutcome> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
         let delta_client = self.get_delta_client().await?;
-        let (status, error, unpublished_commit_limit, request_failed) = match self
+        let (status, error, retry_after_secs, unpublished_commit_limit, request_failed) = match self
             .get_delta_commit_api(&delta_client, &catalog_name, &schema_name, table)
             .await?
         {
@@ -44,12 +44,20 @@ impl UnityCatalogProvider {
                     .await
                 {
                     Ok(_) => return Ok(DeltaCommitOutcome::Committed),
-                    Err(e) => (
-                        e.status(),
-                        e.to_string(),
-                        delta_error_type(&e).as_deref() == Some("ResourceExhaustedException"),
-                        matches!(e, delta_gen::ApiError::Request(_)),
-                    ),
+                    Err(e) => {
+                        let headers = match &e {
+                            delta_gen::ApiError::Response(response) => Some(&response.headers),
+                            delta_gen::ApiError::Unknown(response) => Some(&response.headers),
+                            delta_gen::ApiError::Sign(_) | delta_gen::ApiError::Request(_) => None,
+                        };
+                        (
+                            e.status(),
+                            e.to_string(),
+                            retry_after_header_seconds(headers),
+                            delta_error_type(&e).as_deref() == Some("ResourceExhaustedException"),
+                            matches!(e, delta_gen::ApiError::Request(_)),
+                        )
+                    }
                 }
             }
             DeltaCommitApi::Preview => {
@@ -57,12 +65,20 @@ impl UnityCatalogProvider {
                 let client = self.get_client().await?;
                 match client.commit(commit).await {
                     Ok(_) => return Ok(DeltaCommitOutcome::Committed),
-                    Err(e) => (
-                        e.status(),
-                        e.to_string(),
-                        legacy_error_code(&e).as_deref() == Some("RESOURCE_EXHAUSTED"),
-                        matches!(e, r#gen::ApiError::Request(_)),
-                    ),
+                    Err(e) => {
+                        let headers = match &e {
+                            r#gen::ApiError::Response(response) => Some(&response.headers),
+                            r#gen::ApiError::Unknown(response) => Some(&response.headers),
+                            r#gen::ApiError::Sign(_) | r#gen::ApiError::Request(_) => None,
+                        };
+                        (
+                            e.status(),
+                            e.to_string(),
+                            retry_after_header_seconds(headers),
+                            legacy_error_code(&e).as_deref() == Some("RESOURCE_EXHAUSTED"),
+                            matches!(e, r#gen::ApiError::Request(_)),
+                        )
+                    }
                 }
             }
         };
@@ -88,9 +104,17 @@ impl UnityCatalogProvider {
                     "Unity Catalog Delta commit refused until ratified commits are published: {error}"
                 )))
             }
-            Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => Ok(DeltaCommitOutcome::Throttled(
-                format!("Unity Catalog Delta commit rate limited: {error}"),
-            )),
+            Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => {
+                let message = match retry_after_secs {
+                    Some(secs) => {
+                        format!(
+                            "Unity Catalog Delta commit rate limited (Retry-After: {secs}): {error}"
+                        )
+                    }
+                    None => format!("Unity Catalog Delta commit rate limited: {error}"),
+                };
+                Ok(DeltaCommitOutcome::Throttled(message))
+            }
             // The server refuses the commit.
             Some(
                 reqwest::StatusCode::BAD_REQUEST
@@ -160,18 +184,14 @@ impl UnityCatalogProvider {
         let (table_id, table_uri) = (&table_id, &table_uri);
         let (status, error) = match api {
             DeltaCommitApi::V1 => {
-                let result = match probed_table {
-                    Some(response) => Ok(response),
-                    None => get_with_resends(|| {
-                        delta_client.load_table(
-                            catalog_name.clone(),
-                            schema_name.clone(),
-                            table.to_string(),
-                        )
-                    })
-                    .await
-                    .map(|response| response.inner),
-                };
+                let result = load_table_or_probed(
+                    &delta_client,
+                    probed_table,
+                    &catalog_name,
+                    &schema_name,
+                    table,
+                )
+                .await;
                 match result {
                     Ok(response) => {
                         let mut commits =
@@ -228,6 +248,24 @@ impl UnityCatalogProvider {
             )),
         }
     }
+}
+
+/// Extracts an HTTP `Retry-After` header (delta-seconds or HTTP-date) as whole seconds.
+fn retry_after_header_seconds(headers: Option<&reqwest::header::HeaderMap>) -> Option<u64> {
+    let value = headers?
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    let duration = parse_retry_after(value)?;
+    Some(
+        duration
+            .as_secs()
+            .saturating_add(u64::from(duration.subsec_nanos() > 0)),
+    )
 }
 
 /// Converts the table loaded via the Delta REST API to its latest version and all its

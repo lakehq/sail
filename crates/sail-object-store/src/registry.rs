@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 
@@ -18,6 +17,7 @@ use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
 use object_store::{ObjectStore, ObjectStoreScheme};
 use sail_common::runtime::RuntimeHandle;
+use sail_common_datafusion::catalog::canonical_storage_scheme;
 use url::Url;
 
 use crate::hugging_face::HuggingFaceObjectStore;
@@ -27,140 +27,46 @@ use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
 use crate::s3::get_s3_object_store;
 
-/// Normalizes equivalent object-store URL schemes so that aliases such as
-/// `s3a://`/`s3n://` and `s3://`, or `abfss://` and `abfs://`, share the same
-/// registry entry and prefix-routing store.
-pub(crate) fn canonical_scheme(scheme: &str) -> &str {
-    match scheme {
-        "s3a" | "s3n" => "s3",
-        "abfss" => "abfs",
-        other => other,
-    }
-}
-
-type OptionalMultipart = Option<Arc<dyn MultipartStore>>;
-type PendingMultipart = (*const (), OptionalMultipart);
 /// An object store and its multipart upload interface if it has one.
-pub(crate) type StoreWithMultipart = (Arc<dyn ObjectStore>, OptionalMultipart);
+pub type StoreWithMultipart = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>);
 
-thread_local! {
-    /// Captures the `MultipartStore` of an entry when `get_store_with_multipart`
-    /// invokes `ObjectStoreRegistry::get_store` on a `DynamicObjectStoreRegistry`.
-    static CAPTURED_MULTIPART: RefCell<Option<OptionalMultipart>> =
-        const { RefCell::new(None) };
-    /// Passes a `MultipartStore` alongside a specific `Arc<dyn ObjectStore>` pointer
-    /// when `register_store_preserving_multipart` invokes `ObjectStoreRegistry::register_store`
-    /// on a `DynamicObjectStoreRegistry`.
-    static PENDING_MULTIPART: RefCell<Option<PendingMultipart>> =
-        const { RefCell::new(None) };
+/// Returns the canonical `(scheme, authority)` key for `url`.
+///
+/// Schemes are normalized via [`canonical_storage_scheme`]. For non-special cloud
+/// schemes (`s3`, `gs`, `abfs`, `wasb`), `url::Url` preserves ASCII host case, so
+/// the host portion of the authority is lowercased to match cloud/DNS semantics.
+pub(crate) fn canonical_object_store_key(url: &Url) -> (String, String) {
+    let scheme = canonical_storage_scheme(url.scheme()).into_owned();
+    let authority = if matches!(scheme.as_str(), "s3" | "gs" | "abfs" | "wasb") {
+        normalize_authority_host(url)
+    } else {
+        url.authority().to_string()
+    };
+    (scheme, authority)
 }
 
-struct CapturedMultipartGuard {
-    previous: Option<OptionalMultipart>,
-    active: bool,
-}
-
-impl CapturedMultipartGuard {
-    fn arm() -> Self {
-        let mut previous = None;
-        let mut active = false;
-        CAPTURED_MULTIPART.with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                previous = slot.replace(None);
-                active = true;
-            }
-        });
-        Self { previous, active }
+fn normalize_authority_host(url: &Url) -> String {
+    let Some(host) = url.host_str() else {
+        return url.authority().to_string();
+    };
+    if !host.bytes().any(|b| b.is_ascii_uppercase()) {
+        return url.authority().to_string();
     }
-
-    fn finish(mut self) -> Option<Arc<dyn MultipartStore>> {
-        if !self.active {
-            return None;
+    let mut out = String::with_capacity(url.authority().len());
+    if !url.username().is_empty() || url.password().is_some() {
+        out.push_str(url.username());
+        if let Some(password) = url.password() {
+            out.push(':');
+            out.push_str(password);
         }
-        self.active = false;
-        let previous = self.previous.take();
-        CAPTURED_MULTIPART.with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                let captured = slot.take().flatten();
-                *slot = previous;
-                captured
-            } else {
-                None
-            }
-        })
+        out.push('@');
     }
-}
-
-impl Drop for CapturedMultipartGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let previous = self.previous.take();
-        CAPTURED_MULTIPART.with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = previous;
-            }
-        });
+    out.push_str(&host.to_ascii_lowercase());
+    if let Some(port) = url.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
     }
-}
-
-struct PendingMultipartGuard {
-    previous: Option<PendingMultipart>,
-    active: bool,
-}
-
-impl PendingMultipartGuard {
-    fn arm(store_ptr: *const (), multipart: Option<Arc<dyn MultipartStore>>) -> Self {
-        let mut previous = None;
-        let mut active = false;
-        PENDING_MULTIPART.with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                previous = slot.replace((store_ptr, multipart));
-                active = true;
-            }
-        });
-        Self { previous, active }
-    }
-}
-
-impl Drop for PendingMultipartGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let previous = self.previous.take();
-        PENDING_MULTIPART.with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = previous;
-            }
-        });
-    }
-}
-
-/// Resolves the store for `url` and, when `registry` is a [`DynamicObjectStoreRegistry`],
-/// also captures its associated [`MultipartStore`] if present.
-pub(crate) fn get_store_with_multipart(
-    registry: &dyn ObjectStoreRegistry,
-    url: &Url,
-) -> Result<StoreWithMultipart> {
-    let guard = CapturedMultipartGuard::arm();
-    let store = registry.get_store(url)?;
-    let multipart = guard.finish();
-    Ok((store, multipart))
-}
-
-/// Registers `store` for `url` and, when `registry` is a [`DynamicObjectStoreRegistry`],
-/// attaches `multipart` to the registry entry instead of clearing multipart support.
-pub(crate) fn register_store_preserving_multipart(
-    registry: &dyn ObjectStoreRegistry,
-    url: &Url,
-    store: Arc<dyn ObjectStore>,
-    multipart: Option<Arc<dyn MultipartStore>>,
-) -> Option<Arc<dyn ObjectStore>> {
-    let store_ptr = Arc::as_ptr(&store) as *const ();
-    let _guard = PendingMultipartGuard::arm(store_ptr, multipart);
-    registry.register_store(url, store)
+    out
 }
 
 #[derive(Debug, Eq, PartialEq, Hash)]
@@ -172,9 +78,10 @@ struct ObjectStoreKey {
 
 impl ObjectStoreKey {
     fn new(url: &Url, session_fingerprint: Option<&str>) -> Self {
+        let (scheme, authority) = canonical_object_store_key(url);
         let key = Self {
-            scheme: canonical_scheme(url.scheme()).to_string(),
-            authority: url.authority().to_string(),
+            scheme,
+            authority,
             session_fingerprint: session_fingerprint.map(ToString::to_string),
         };
         debug!("ObjectStoreKey::new({url}, {session_fingerprint:?}) = {key:?}");
@@ -187,7 +94,8 @@ impl ObjectStoreKey {
 struct StoreEntry {
     store: Arc<dyn ObjectStore>,
     /// The multipart upload interface of the same object store, if the object
-    /// store has one and the registry has created the object store itself.
+    /// store has one and the registry created it or it was registered via
+    /// [`DynamicObjectStoreRegistry::register_store_with_multipart`].
     multipart: Option<Arc<dyn MultipartStore>>,
 }
 
@@ -237,10 +145,19 @@ impl DynamicObjectStoreRegistry {
     ///
     /// The interface is available for the object stores that the registry
     /// creates for Amazon S3 and the object stores with the same protocol,
-    /// Google Cloud Storage, Azure Blob Storage, and the in-memory object store.
-    /// It is not available for an object store that was registered.
+    /// Google Cloud Storage, Azure Blob Storage, and the in-memory object store,
+    /// as well as object stores registered via [`Self::register_store_with_multipart`].
+    /// It is not available for an object store registered via
+    /// [`ObjectStoreRegistry::register_store`].
     pub fn multipart_store(&self, url: &Url) -> Result<Option<Arc<dyn MultipartStore>>> {
         Ok(self.entry(url)?.multipart)
+    }
+
+    /// Returns the object store for `url` together with its multipart upload
+    /// interface, if available.
+    pub fn get_store_with_multipart(&self, url: &Url) -> Result<StoreWithMultipart> {
+        let entry = self.entry(url)?;
+        Ok((entry.store, entry.multipart))
     }
 
     fn entry(&self, url: &Url) -> Result<StoreEntry> {
@@ -320,30 +237,11 @@ impl ObjectStoreRegistry for DynamicObjectStoreRegistry {
         url: &Url,
         store: Arc<dyn ObjectStore>,
     ) -> Option<Arc<dyn ObjectStore>> {
-        let store_ptr = Arc::as_ptr(&store) as *const ();
-        let multipart = PENDING_MULTIPART.with(|cell| {
-            let Ok(mut slot) = cell.try_borrow_mut() else {
-                return None;
-            };
-            if slot.as_ref().is_some_and(|(ptr, _)| *ptr == store_ptr) {
-                slot.take().and_then(|(_, multipart)| multipart)
-            } else {
-                None
-            }
-        });
-        self.register_store_with_multipart(url, store, multipart)
+        self.register_store_with_multipart(url, store, None)
     }
 
     fn get_store(&self, url: &Url) -> Result<Arc<dyn ObjectStore>> {
-        let entry = self.entry(url)?;
-        CAPTURED_MULTIPART.with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut()
-                && let Some(captured) = slot.as_mut()
-            {
-                *captured = entry.multipart.clone();
-            }
-        });
-        Ok(entry.store)
+        Ok(self.entry(url)?.store)
     }
 }
 
@@ -382,6 +280,22 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipar
             let store = LazyObjectStore::new(move || {
                 let url = url.clone();
                 async move { get_s3_object_store(&url).await }
+            });
+            with_multipart(store)
+        }
+        "gs" if url.host_str().is_some() => {
+            let url = if url.scheme() == "gs" {
+                url.clone()
+            } else if let Some(rest) = url.as_str().strip_prefix(url.scheme())
+                && let Ok(rewritten) = Url::parse(&format!("gs{rest}"))
+            {
+                rewritten
+            } else {
+                url.clone()
+            };
+            let store = LazyObjectStore::new(move || {
+                let url = url.clone();
+                async move { get_gcs_object_store(&url).await }
             });
             with_multipart(store)
         }
@@ -676,5 +590,39 @@ mod tests {
         assert!(Arc::ptr_eq(&abfs_store, &abfss_store));
         assert!(registry.multipart_store(&abfs).unwrap().is_some());
         assert!(registry.multipart_store(&abfss).unwrap().is_some());
+
+        let gs = Url::parse("gs://shared-bucket/a").unwrap();
+        let gcs = Url::parse("gcs://shared-bucket/b").unwrap();
+        let (gs_store, gs_multipart) = registry.get_store_with_multipart(&gs).unwrap();
+        let (gcs_store, gcs_multipart) = registry.get_store_with_multipart(&gcs).unwrap();
+        assert!(Arc::ptr_eq(&gs_store, &gcs_store));
+        assert!(gs_multipart.is_some());
+        assert!(gcs_multipart.is_some());
+    }
+
+    #[tokio::test]
+    async fn cloud_host_case_normalization_shares_store_and_multipart() {
+        let registry = test_registry();
+
+        let s3_upper = Url::parse("s3://MyBucket/a").unwrap();
+        let s3_lower = Url::parse("s3a://mybucket/b").unwrap();
+        let (s3_a, mp_a) = registry.get_store_with_multipart(&s3_upper).unwrap();
+        let (s3_b, mp_b) = registry.get_store_with_multipart(&s3_lower).unwrap();
+        assert!(Arc::ptr_eq(&s3_a, &s3_b));
+        assert!(mp_a.is_some() && mp_b.is_some());
+
+        let gs_upper = Url::parse("gcs://MyGcsBucket/a").unwrap();
+        let gs_lower = Url::parse("gs://mygcsbucket/b").unwrap();
+        assert!(Arc::ptr_eq(
+            &registry.get_store(&gs_upper).unwrap(),
+            &registry.get_store(&gs_lower).unwrap(),
+        ));
+
+        let az_upper = Url::parse("abfss://container@MyAccount.dfs.core.windows.net/a").unwrap();
+        let az_lower = Url::parse("abfs://container@myaccount.dfs.core.windows.net/b").unwrap();
+        assert!(Arc::ptr_eq(
+            &registry.get_store(&az_upper).unwrap(),
+            &registry.get_store(&az_lower).unwrap(),
+        ));
     }
 }

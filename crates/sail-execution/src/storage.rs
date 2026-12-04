@@ -504,7 +504,7 @@ mod tests {
             DynamicObjectStoreRegistry, SessionStorageCredentialFetch, VendedStoreFactory,
         };
 
-        use crate::worker::{WorkerStorageSessions, create_job_context_with_storage};
+        use crate::worker::{WorkerStorageState, create_job_context_with_storage};
 
         let handle = tokio::runtime::Handle::current();
         let runtime = RuntimeHandle::new(handle.clone(), handle);
@@ -594,12 +594,29 @@ mod tests {
             }],
         };
 
-        let mut sessions = WorkerStorageSessions::new(runtime, fetch).with_store_factory(factory);
-        sessions.apply(&worker, &routes_a)?;
-        sessions.apply(&worker, &routes_b)?;
+        let mut worker_a = WorkerStorageState::new(runtime.clone(), Arc::clone(&fetch))
+            .with_store_factory(Arc::clone(&factory));
+        let mut worker_b = WorkerStorageState::new(runtime, fetch).with_store_factory(factory);
 
-        let session_a = sessions.get(&token_a).unwrap();
-        let session_b = sessions.get(&token_b).unwrap();
+        // Worker A binds to Session A and rejects foreign Session B routes without
+        // mutating or hijacking Session A's storage environment.
+        worker_a.apply(&worker, &routes_a)?;
+        let foreign_err = worker_a
+            .apply(&worker, &routes_b)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            foreign_err.contains("not from the session"),
+            "{foreign_err}"
+        );
+
+        // Two workers sharing the same base worker `TaskContext` stay isolated from
+        // each other and from the base worker `RuntimeEnv`.
+        worker_b.apply(&worker, &routes_b)?;
+
+        let session_a = worker_a.session().unwrap();
+        let session_b = worker_b.session().unwrap();
         assert!(!Arc::ptr_eq(
             session_a.runtime_env(),
             session_b.runtime_env()
@@ -734,7 +751,7 @@ mod tests {
             DynamicObjectStoreRegistry, SessionStorageCredentialFetch, VendedStoreFactory,
         };
 
-        use crate::worker::{WorkerStorageSessions, create_job_context_with_storage};
+        use crate::worker::{WorkerStorageState, create_job_context_with_storage};
 
         let handle = tokio::runtime::Handle::current();
         let runtime = RuntimeHandle::new(handle.clone(), handle);
@@ -833,10 +850,10 @@ mod tests {
             ],
         };
 
-        let mut sessions = WorkerStorageSessions::new(runtime, fetch).with_store_factory(factory);
-        sessions.apply(&worker, &routes)?;
+        let mut storage_state = WorkerStorageState::new(runtime, fetch).with_store_factory(factory);
+        storage_state.apply(&worker, &routes)?;
 
-        let session = sessions.get(&token).unwrap();
+        let session = storage_state.session().unwrap();
         let ctx = create_job_context_with_storage(&worker, ConfigOptions::default(), Some(session));
         let url = ObjectStoreUrl::parse("memory://")?;
         let store = ctx.runtime_env().object_store(&url)?;
