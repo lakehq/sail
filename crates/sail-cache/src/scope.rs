@@ -400,8 +400,8 @@ mod tests {
         assert!(cache.contains_key(&mem_s2_root_target));
         assert!(cache.contains_key(&mem_s2_root));
 
-        // Percent-encoded partition segments match ancestors/exact/descendants without colliding
-        // with sibling prefixes sharing the same string prefix.
+        // URL-encoded and escaped partition segments match ancestors/exact/descendants without
+        // colliding with sibling prefixes sharing the same string prefix.
         let encoded_listing = ListingTableUrl::parse("s3://bucket-a/warehouse/table/p=a%20b/")?;
         let encoded_path = encoded_listing.prefix().clone();
         let encoded_parent = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
@@ -421,6 +421,26 @@ mod tests {
         assert!(!cache.contains_key(&encoded_exact));
         assert!(!cache.contains_key(&encoded_child));
         assert!(cache.contains_key(&encoded_sibling));
+
+        let slash_path = Path::from_iter(["warehouse", "table", "p=a/b"]);
+        assert_eq!(slash_path.as_ref(), "warehouse/table/p=a%2Fb");
+        let slash_parent = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
+        let slash_exact = put("s3://bucket-a", "s1", &slash_path)?;
+        let slash_child = put(
+            "s3://bucket-a",
+            "s1",
+            &slash_path.clone().join("part-0.parquet"),
+        )?;
+        let slash_sibling = put(
+            "s3://bucket-a",
+            "s1",
+            &Path::from_iter(["warehouse", "table", "p=a/b_other"]),
+        )?;
+        invalidate_listing_cache_prefix(&cache, &s3_a, "s1", &slash_path);
+        assert!(!cache.contains_key(&slash_parent));
+        assert!(!cache.contains_key(&slash_exact));
+        assert!(!cache.contains_key(&slash_child));
+        assert!(cache.contains_key(&slash_sibling));
         Ok(())
     }
 }

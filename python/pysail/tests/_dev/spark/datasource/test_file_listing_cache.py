@@ -36,7 +36,7 @@ def global_cache_spark(global_cache_sessions: _SparkSessionFactory) -> SparkSess
     return global_cache_sessions.create()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def session_cache_spark() -> Iterator[SparkSession]:
     with (
         spark_connect_server(envs={"SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": "session"}) as server,
@@ -45,7 +45,7 @@ def session_cache_spark() -> Iterator[SparkSession]:
         yield sessions.create()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def local_cluster_global_cache_spark() -> Iterator[SparkSession]:
     with (
         spark_connect_server(
@@ -96,7 +96,7 @@ def test_global_cache_parquet_overwrite_schema_change(global_cache_spark: SparkS
 
     v1 = global_cache_spark.createDataFrame([(1,), (2,)], schema="id INT")
     v1.write.mode("overwrite").parquet(location)
-    assert sorted(row.id for row in global_cache_spark.read.parquet(location).collect()) == [1, 2]
+    assert _sorted_ids(global_cache_spark, location) == [1, 2]
 
     v2 = global_cache_spark.createDataFrame([(10, "a"), (20, "b")], schema="id INT, label STRING")
     v2.write.mode("overwrite").parquet(location)
@@ -139,15 +139,19 @@ def test_global_cache_input_files_reflect_overwrite_and_append(
 def test_global_cache_partitioned_pruned_read_and_full_overwrite(
     global_cache_spark: SparkSession, tmp_path: Path
 ) -> None:
-    location = str(tmp_path / "partitioned_full_overwrite")
+    table_dir = tmp_path / "partitioned_full_overwrite"
+    location = str(table_dir)
+    part_location = str(table_dir / "p=1")
 
     v1 = global_cache_spark.createDataFrame([(1, 1), (2, 1), (3, 2)], schema="id INT, p INT")
     v1.write.mode("overwrite").partitionBy("p").parquet(location)
     assert sorted(row.id for row in global_cache_spark.read.parquet(location).filter("p = 1").collect()) == [1, 2]
+    assert _sorted_ids(global_cache_spark, part_location) == [1, 2]
 
     v2 = global_cache_spark.createDataFrame([(10, 1), (20, 2), (30, 3)], schema="id INT, p INT")
     v2.write.mode("overwrite").partitionBy("p").parquet(location)
     assert sorted(row.id for row in global_cache_spark.read.parquet(location).filter("p = 1").collect()) == [10]
+    assert _sorted_ids(global_cache_spark, part_location) == [10]
     assert sorted((row.id, int(row.p)) for row in global_cache_spark.read.parquet(location).collect()) == [
         (10, 1),
         (20, 2),
@@ -212,69 +216,50 @@ def test_global_cache_sql_catalog_table_dml(global_cache_spark: SparkSession, tm
             .option("path", location)
             .saveAsTable(table)
         )
-        assert sorted(row.id for row in global_cache_spark.sql(f"SELECT id FROM {table}").collect()) == [1, 2]
+        assert sorted(row.id for row in global_cache_spark.table(table).collect()) == [1, 2]
 
-        global_cache_spark.sql(f"INSERT INTO {table} VALUES (3), (4)")
-        assert sorted(row.id for row in global_cache_spark.sql(f"SELECT id FROM {table}").collect()) == [1, 2, 3, 4]
+        global_cache_spark.sql(f"INSERT INTO {table} VALUES (3), (4)")  # noqa: S608
+        assert sorted(row.id for row in global_cache_spark.table(table).collect()) == [1, 2, 3, 4]
 
-        global_cache_spark.sql(f"INSERT OVERWRITE {table} VALUES (10), (20)")
-        assert sorted(row.id for row in global_cache_spark.sql(f"SELECT id FROM {table}").collect()) == [10, 20]
+        global_cache_spark.sql(f"INSERT OVERWRITE {table} VALUES (10), (20)")  # noqa: S608
+        assert sorted(row.id for row in global_cache_spark.table(table).collect()) == [10, 20]
     finally:
         global_cache_spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-def test_session_cache_overwrite_append_and_partitioned_overwrite(
-    session_cache_spark: SparkSession, tmp_path: Path
-) -> None:
-    location = str(tmp_path / "session_table")
-    session_cache_spark.range(0, 3).write.mode("overwrite").parquet(location)
-    assert _sorted_ids(session_cache_spark, location) == [0, 1, 2]
+def _assert_overwrite_append_and_partitioned_overwrite(spark: SparkSession, tmp_path: Path, prefix: str) -> None:
+    location = str(tmp_path / f"{prefix}_table")
+    spark.range(0, 3).write.mode("overwrite").parquet(location)
+    assert _sorted_ids(spark, location) == [0, 1, 2]
 
-    session_cache_spark.range(10, 12).write.mode("overwrite").parquet(location)
-    assert _sorted_ids(session_cache_spark, location) == [10, 11]
+    spark.range(10, 12).write.mode("overwrite").parquet(location)
+    assert _sorted_ids(spark, location) == [10, 11]
 
-    session_cache_spark.range(12, 14).write.mode("append").parquet(location)
-    assert _sorted_ids(session_cache_spark, location) == [10, 11, 12, 13]
+    spark.range(12, 14).write.mode("append").parquet(location)
+    assert _sorted_ids(spark, location) == [10, 11, 12, 13]
 
-    part_location = str(tmp_path / "session_partitioned")
-    session_cache_spark.createDataFrame([(1, 1), (2, 2)], schema="id INT, p INT").write.mode("overwrite").partitionBy(
-        "p"
-    ).parquet(part_location)
-    assert sorted(row.id for row in session_cache_spark.read.parquet(part_location).filter("p = 1").collect()) == [1]
+    part_location = str(tmp_path / f"{prefix}_partitioned")
+    spark.createDataFrame([(1, 1), (2, 2)], schema="id INT, p INT").write.mode("overwrite").partitionBy("p").parquet(
+        part_location
+    )
+    assert sorted(row.id for row in spark.read.parquet(part_location).filter("p = 1").collect()) == [1]
 
-    session_cache_spark.createDataFrame([(10, 1), (20, 2)], schema="id INT, p INT").write.mode("overwrite").partitionBy(
-        "p"
-    ).parquet(part_location)
-    assert sorted((row.id, int(row.p)) for row in session_cache_spark.read.parquet(part_location).collect()) == [
+    spark.createDataFrame([(10, 1), (20, 2)], schema="id INT, p INT").write.mode("overwrite").partitionBy("p").parquet(
+        part_location
+    )
+    assert sorted((row.id, int(row.p)) for row in spark.read.parquet(part_location).collect()) == [
         (10, 1),
         (20, 2),
     ]
 
 
+def test_session_cache_overwrite_append_and_partitioned_overwrite(
+    session_cache_spark: SparkSession, tmp_path: Path
+) -> None:
+    _assert_overwrite_append_and_partitioned_overwrite(session_cache_spark, tmp_path, "session")
+
+
 def test_local_cluster_global_cache_overwrite_append_and_partitioned_overwrite(
     local_cluster_global_cache_spark: SparkSession, tmp_path: Path
 ) -> None:
-    location = str(tmp_path / "cluster_table")
-    local_cluster_global_cache_spark.range(0, 4).write.mode("overwrite").parquet(location)
-    assert _sorted_ids(local_cluster_global_cache_spark, location) == [0, 1, 2, 3]
-
-    local_cluster_global_cache_spark.range(10, 13).write.mode("overwrite").parquet(location)
-    assert _sorted_ids(local_cluster_global_cache_spark, location) == [10, 11, 12]
-
-    local_cluster_global_cache_spark.range(13, 15).write.mode("append").parquet(location)
-    assert _sorted_ids(local_cluster_global_cache_spark, location) == [10, 11, 12, 13, 14]
-
-    part_location = str(tmp_path / "cluster_partitioned")
-    local_cluster_global_cache_spark.createDataFrame([(1, 1), (2, 2)], schema="id INT, p INT").write.mode(
-        "overwrite"
-    ).partitionBy("p").parquet(part_location)
-    assert sorted(
-        row.id for row in local_cluster_global_cache_spark.read.parquet(part_location).filter("p = 1").collect()
-    ) == [1]
-
-    local_cluster_global_cache_spark.createDataFrame([(10, 1), (20, 2)], schema="id INT, p INT").write.mode(
-        "overwrite"
-    ).partitionBy("p").parquet(part_location)
-    assert sorted(
-        (row.id, int(row.p)) for row in local_cluster_global_cache_spark.read.parquet(part_location).collect()
-    ) == [(10, 1), (20, 2)]
+    _assert_overwrite_append_and_partitioned_overwrite(local_cluster_global_cache_spark, tmp_path, "cluster")
