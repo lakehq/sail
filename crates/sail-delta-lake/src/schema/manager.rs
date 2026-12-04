@@ -228,6 +228,7 @@ pub fn metadata_for_create_with_struct_type(
     mut configuration: HashMap<String, String>,
 ) -> DeltaResult<Metadata> {
     let resolved_partition_columns = canonicalize_partition_columns(&schema, partition_columns)?;
+    crate::transaction::row_tracking::add_materialized_column_names(&mut configuration);
     Metadata::try_new(
         None,
         configuration.remove("comment"),
@@ -444,6 +445,17 @@ pub fn protocol_for_create(
             reader_features.insert(TableFeature::TypeWidening);
             writer_features.insert(TableFeature::TypeWidening);
         }
+    }
+
+    // `delta.enableRowTracking = "true"` activates RowTracking. Both RowTracking and
+    // Clustering depend on DomainMetadata (`PROTOCOL.md`).
+    if crate::transaction::row_tracking::row_tracking_enabled(configuration) {
+        writer_features.insert(TableFeature::RowTracking);
+    }
+    if writer_features.contains(&TableFeature::RowTracking)
+        || writer_features.contains(&TableFeature::Clustering)
+    {
+        writer_features.insert(TableFeature::DomainMetadata);
     }
 
     // `delta.checkpointPolicy = "v2"` implicitly activates V2Checkpoint
@@ -1120,6 +1132,36 @@ mod tests {
             protocol_for_create(false, false, false, false, false, false, false, &config)?;
         assert!(!protocol.has_reader_feature(&TableFeature::DeletionVectors));
         assert!(!protocol.has_writer_feature(&TableFeature::DeletionVectors));
+        Ok(())
+    }
+
+    #[test]
+    fn protocol_for_create_clustering_auto_adds_domain_metadata() -> DeltaResult<()> {
+        let configuration = HashMap::from([(
+            "delta.feature.clustering".to_string(),
+            "supported".to_string(),
+        )]);
+        let protocol = protocol_for_create(
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &configuration,
+        )?;
+        assert_eq!(protocol.min_reader_version(), 1);
+        assert_eq!(protocol.min_writer_version(), 7);
+        assert_eq!(protocol.reader_features(), None);
+        assert!(protocol.has_writer_feature(&TableFeature::Clustering));
+        assert!(protocol.has_writer_feature(&TableFeature::DomainMetadata));
+
+        let schema = StructType::try_new([StructField::nullable("id", DataType::INTEGER)])?;
+        let metadata = Metadata::try_new(None, None, schema, vec![], 0, configuration)?;
+        let from_metadata = protocol_for_metadata(&metadata)?;
+        assert!(from_metadata.has_writer_feature(&TableFeature::Clustering));
+        assert!(from_metadata.has_writer_feature(&TableFeature::DomainMetadata));
         Ok(())
     }
 }
