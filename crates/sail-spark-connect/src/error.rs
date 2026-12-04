@@ -491,6 +491,11 @@ impl From<CommonErrorCause> for SparkThrowable {
                 }
             }
             CommonErrorCause::DeltaTable(x) => SparkThrowable::QueryExecutionException(x),
+            CommonErrorCause::StreamAborted(Some(cause))
+            | CommonErrorCause::NonRetryable(cause) => Self::from(*cause),
+            CommonErrorCause::StreamAborted(None) => {
+                SparkThrowable::SparkRuntimeException("task stream aborted".to_string())
+            }
         }
     }
 }
@@ -620,5 +625,30 @@ mod tests {
 
         assert!(matches!(&throwable, SparkThrowable::DateTimeException(_)));
         assert_eq!(throwable.class_name(), "java.time.DateTimeException");
+    }
+
+    #[test]
+    fn python_without_traceback_and_remote_wrapped_causes_map_cleanly() {
+        let throwable = SparkThrowable::from(CommonErrorCause::Python(PythonErrorCause {
+            summary: "ValueError: tiny budget".to_string(),
+            traceback: None,
+        }));
+        assert!(matches!(
+            &throwable,
+            SparkThrowable::PythonException(msg) if msg == "ValueError: tiny budget\n"
+        ));
+
+        let wrapped = ExecutionError::RemoteError(sail_common_datafusion::error::RemoteError {
+            cause: CommonErrorCause::StreamAborted(Some(Box::new(CommonErrorCause::NonRetryable(
+                Box::new(CommonErrorCause::InvalidArgument("bad arg".to_string())),
+            )))),
+        });
+        let spark_error = SparkError::from(wrapped);
+        let cause = CommonErrorCause::new::<PyErrExtractor>(&spark_error);
+        let throwable = SparkThrowable::from(cause);
+        assert!(matches!(
+            &throwable,
+            SparkThrowable::IllegalArgumentException(msg) if msg == "bad arg"
+        ));
     }
 }

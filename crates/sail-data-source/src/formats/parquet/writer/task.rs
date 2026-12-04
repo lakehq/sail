@@ -18,7 +18,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use object_store::path::Path;
 use sail_common_datafusion::data_type::coalesce_batch_size;
 use sail_common_datafusion::error::panic_message;
-use sail_common_datafusion::extension::{TaskCommitMessageRefusal, TaskCommitMessages};
+use sail_common_datafusion::extension::TaskAttemptNumber;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -32,7 +32,10 @@ use crate::formats::parquet::writer::resources::{
 };
 use crate::formats::parquet::writer::schema::{check_file_columns, file_schema};
 use crate::formats::parquet::writer::sorting::lex_ordering_to_sorting_columns;
-use crate::listing::commit::{commit_messages, writer_output_batch};
+use crate::listing::commit::{
+    InProcessStagedFiles, InProcessWriteFiles, WRITER_OUTPUT_BATCH_BYTES, WRITER_OUTPUT_BATCH_ROWS,
+    file_wire_bytes, writer_empty_batch, writer_files_batch,
+};
 use crate::listing::part_file::part_file_name;
 use crate::listing::staging::{Publisher, StagedFile};
 
@@ -105,34 +108,43 @@ impl ParquetWriteMetrics {
     }
 }
 
-/// The files that a writer task has staged and not reported.
+/// The files that a writer task has staged and not yet emitted.
 ///
-/// The task owns these files until it has added its commit message.
-/// It removes them when it fails or is canceled before that. None of the files
-/// is visible to the readers of the table in either case. The files stay in
-/// the object store as staged files when the process is stopped.
+/// The task owns each file until it emits the file in an output batch, and
+/// removes any unemitted files when it fails or is canceled before that. None
+/// of the files is visible to the readers of the table in either case. The
+/// files stay in the object store as staged files when the process is stopped.
 struct TaskFiles {
     publisher: Publisher,
     table_path: Path,
     write_id: Uuid,
+    in_process: Option<InProcessWriteFiles>,
     state: Mutex<TaskFilesState>,
-    /// Canceled when the task has ended without adding its commit message.
+    /// Canceled when the task has ended without emitting all staged files.
     abandoned: CancellationToken,
 }
 
 #[derive(Default)]
 struct TaskFilesState {
     staged: Vec<Option<StagedFile>>,
-    /// Whether the task has ended without adding its commit messages.
+    next: usize,
+    done: bool,
+    /// Whether the task has ended without emitting all staged files.
     abandoned: bool,
 }
 
 impl TaskFiles {
-    fn new(publisher: Publisher, table_path: Path, write_id: Uuid) -> Self {
+    fn new(
+        publisher: Publisher,
+        table_path: Path,
+        write_id: Uuid,
+        in_process: Option<InProcessWriteFiles>,
+    ) -> Self {
         Self {
             publisher,
             table_path,
             write_id,
+            in_process,
             state: Mutex::new(TaskFilesState::default()),
             abandoned: CancellationToken::new(),
         }
@@ -204,31 +216,56 @@ impl TaskFiles {
         }
     }
 
-    /// Adds the commit messages of the staged files to `messages`, releasing
-    /// the staged file list from this task when accepted, and returns the
-    /// number of rows written.
-    fn report(&self, messages: &TaskCommitMessages) -> Result<u64> {
+    /// Builds the next output batch of staged files, releasing the files in that
+    /// slice from [`TaskFiles`] only after the batch is constructed.
+    fn next_batch(
+        &self,
+        partition: usize,
+        partitions: usize,
+        retried: bool,
+    ) -> Result<Option<RecordBatch>> {
         let mut state = self.state();
-        let file_count = state.staged.iter().flatten().count();
-        let count = state
-            .staged
-            .iter()
-            .flatten()
-            .map(|file| file.num_rows)
-            .sum();
-        let encoded = commit_messages(&self.table_path, state.staged.iter().flatten())?;
-        match messages.add_all(encoded) {
-            Ok(()) => {
-                state.staged = Vec::new();
-                Ok(count)
-            }
-            Err(TaskCommitMessageRefusal::TaskEnded) => exec_err!("the write is canceled"),
-            Err(TaskCommitMessageRefusal::TooLarge { limit }) => exec_err!(
-                "a writer task of the write cannot report its {file_count} files: the entry \
-                of one file in the list is larger than the {limit} bytes that \
-                a task can report in one message"
-            ),
+        if state.done {
+            return Ok(None);
         }
+        let total_files = state.staged.len();
+        if total_files == 0 {
+            state.done = true;
+            return writer_empty_batch(partition, partitions, retried).map(Some);
+        }
+        let start = state.next;
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < total_files && end - start < WRITER_OUTPUT_BATCH_ROWS {
+            let item_bytes = state.staged[end].as_ref().map_or(0, file_wire_bytes);
+            if end > start && bytes.saturating_add(item_bytes) > WRITER_OUTPUT_BATCH_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(item_bytes);
+            end += 1;
+        }
+        let batch = writer_files_batch(
+            &self.table_path,
+            partition,
+            partitions,
+            total_files,
+            retried,
+            &state.staged[start..end],
+        )?;
+        match &self.in_process {
+            Some(in_process) => in_process.take_from_slots(&mut state.staged[start..end])?,
+            None => {
+                for slot in &mut state.staged[start..end] {
+                    slot.take();
+                }
+            }
+        }
+        state.next = end;
+        if state.next >= total_files {
+            state.staged = Vec::new();
+            state.done = true;
+        }
+        Ok(Some(batch))
     }
 }
 
@@ -301,6 +338,7 @@ impl FileFactory {
         files: Arc<TaskFiles>,
         input_schema: &SchemaRef,
         schema: SchemaRef,
+        skip_partition_columns: bool,
         resources: Arc<EncodeResources>,
     ) -> Result<Self> {
         let schema = file_schema(&schema);
@@ -310,7 +348,9 @@ impl FileFactory {
             .ordering
             .as_ref()
             .filter(|_| task.write_sorting_columns)
-            .and_then(|ordering| sorting_columns(ordering, input_schema, &schema))
+            .and_then(|ordering| {
+                sorting_columns(ordering, input_schema, &schema, skip_partition_columns)
+            })
         {
             builder = builder.set_sorting_columns(Some(sorting));
         }
@@ -374,8 +414,9 @@ fn sorting_columns(
     ordering: &LexOrdering,
     input_schema: &SchemaRef,
     schema: &SchemaRef,
+    skip_partition_columns: bool,
 ) -> Option<Vec<SortingColumn>> {
-    lex_ordering_to_sorting_columns(ordering, input_schema, schema)
+    lex_ordering_to_sorting_columns(ordering, input_schema, schema, skip_partition_columns)
         .ok()
         .filter(|columns| !columns.is_empty())
 }
@@ -636,15 +677,12 @@ pub(super) fn try_reserve(
 
 /// Writes one input partition.
 ///
-/// The stream has a single item, which is the number of rows written and
-/// the number of writer partitions of the write.
-/// The task has staged the files, and none of them is visible to the readers
-/// of the table. Before the item is returned, the task adds its commit
-/// message, which lists the files, to the [`TaskCommitMessages`] of its task
-/// context, and the commit of the write owns the files from then on.
-/// If the task fails, if the stream is dropped before that, or if the message
-/// is refused since the task has been ended, the task removes what it has
-/// staged.
+/// Once all input rows of the partition are written and its files are closed,
+/// the stream yields one or more batches describing the staged files (or one
+/// empty-partition row when zero files were written) for `FileWriteCommitExec`.
+/// Each staged file remains guarded by [`AbandonGuard`] until its batch is
+/// emitted, so any failure or drop during writing or mid-emission aborts all
+/// unemitted files on the worker.
 ///
 /// A panic of the task or of its input is returned as an error.
 pub(super) fn write_partition(
@@ -653,6 +691,27 @@ pub(super) fn write_partition(
     reservation: MemoryReservation,
     metrics: ParquetWriteMetrics,
 ) -> impl Stream<Item = Result<RecordBatch>> + Send {
+    struct Emitter {
+        guard: AbandonGuard,
+        partition: usize,
+        partitions: usize,
+        retried: bool,
+    }
+
+    impl Emitter {
+        fn next(self) -> Option<(Result<RecordBatch>, State)> {
+            match self
+                .guard
+                .0
+                .next_batch(self.partition, self.partitions, self.retried)
+            {
+                Ok(Some(batch)) => Some((Ok(batch), State::Emit(self))),
+                Ok(None) => None,
+                Err(e) => Some((Err(e), State::Ended)),
+            }
+        }
+    }
+
     enum State {
         Write(
             Box<(
@@ -662,6 +721,7 @@ pub(super) fn write_partition(
                 ParquetWriteMetrics,
             )>,
         ),
+        Emit(Emitter),
         Ended,
     }
 
@@ -674,38 +734,31 @@ pub(super) fn write_partition(
                     task.publisher.clone(),
                     task.table_path.clone(),
                     task.write_id,
+                    InProcessStagedFiles::for_write(&task.context, &task.write_id),
                 ));
-                let guard = AbandonGuard(Arc::clone(&files));
-                let messages = TaskCommitMessages::of(&task.context);
-                let partitions = task.partitions;
-                let written = AssertUnwindSafe(write_files(
-                    task,
-                    Arc::clone(&files),
-                    input,
-                    reservation,
-                    metrics,
-                ))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|panic| {
-                    internal_err!(
-                        "a writer task of the write has panicked: {}",
-                        panic_message(panic.as_ref())
-                    )
-                });
-                // The commit of the write owns the files once it has the commit
-                // messages of the task. The task removes them in any other case.
-                let reported = written.and_then(|()| {
-                    let Some(messages) = messages else {
-                        return internal_err!(
-                            "a writer task is executed without the commit of its write"
-                        );
-                    };
-                    let count = guard.0.report(&messages)?;
-                    writer_output_batch(count, partitions)
-                });
-                Some((reported, State::Ended))
+                let emitter = Emitter {
+                    guard: AbandonGuard(Arc::clone(&files)),
+                    partition: task.partition,
+                    partitions: task.partitions,
+                    retried: TaskAttemptNumber::of(&task.context)
+                        .is_some_and(|attempt| attempt > 0),
+                };
+                let written =
+                    AssertUnwindSafe(write_files(task, files, input, reservation, metrics))
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|panic| {
+                            internal_err!(
+                                "a writer task of the write has panicked: {}",
+                                panic_message(panic.as_ref())
+                            )
+                        });
+                match written {
+                    Ok(()) => emitter.next(),
+                    Err(e) => Some((Err(e), State::Ended)),
+                }
             }
+            State::Emit(emitter) => emitter.next(),
             State::Ended => None,
         }
     })
@@ -793,7 +846,18 @@ async fn write_files(
     };
     let batch_size = task.context.session_config().batch_size();
     let partitioned = !task.partition_columns.is_empty();
-    let factory = FileFactory::try_new(task, Arc::clone(&files), &input_schema, schema, resources)?;
+    let skip_partition_columns = match &output {
+        TaskOutput::Directory(_) => true,
+        TaskOutput::Partitioned(x) => x.is_clustered(),
+    };
+    let factory = FileFactory::try_new(
+        task,
+        Arc::clone(&files),
+        &input_schema,
+        schema,
+        skip_partition_columns,
+        resources,
+    )?;
     // The batches of a partitioned write are divided by their partition keys,
     // which has a cost for each batch and each key that does not depend on
     // the rows. So batches with fewer rows than half a batch of the session,

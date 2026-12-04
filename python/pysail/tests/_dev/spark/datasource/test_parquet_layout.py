@@ -1206,6 +1206,267 @@ def test_parquet_write_rejects_invalid_arrow_decimal_at_plan_time(spark, tmp_pat
     assert not out_ree_part.exists()
 
 
+@pytest.mark.skipif(is_jvm_spark(), reason="Checks Sail Parquet row-group and slab sizing invariants")
+def test_parquet_row_group_sizing_with_large_rows_and_shifting_column_skew(spark, tmp_path):
+    # 12 rows of ~2.5 MiB each on a 2-column schema (slab_bytes = 2 MiB, < 128 MiB cap)
+    # must pack into a single 12-row row group rather than sealing 12 separate 1-row row groups.
+    large_rows_out = tmp_path / "large_rows"
+    spark.sql(
+        "SELECT id, concat(lpad(CAST(id AS STRING), 4, '0'), repeat('x', 2621440)) AS payload FROM range(0, 12, 1, 1)"
+    ).coalesce(1).write.parquet(str(large_rows_out))
+    (large_file,) = data_files(large_rows_out)
+    large_meta = pq.read_metadata(large_rows_out / large_file)
+    assert large_meta.num_rows == 12
+    assert large_meta.num_row_groups == 1
+    actual_len = spark.read.parquet(str(large_rows_out)).selectExpr("sum(length(payload)) AS n").collect()[0].n
+    assert actual_len == 12 * 2_621_444
+
+    # Shifting column skew across row groups (`c1..c3` heavy in rows 0..1400, then `c0` heavy
+    # in rows 1400..4200 at 100 KiB/row) must reset per-column byte tracking on row-group seal and cap
+    # `c0` near 128 MiB (~1,310 rows/row group) instead of letting file-wide skew triple the cap.
+    skew_out = tmp_path / "shifting_skew"
+    spark.sql(
+        "SELECT "
+        "CASE WHEN id < 1400 THEN '' ELSE repeat(chr(65 + CAST(id % 4 AS INT)), 102400) END AS c0, "
+        "CASE WHEN id < 1400 THEN repeat(chr(69 + CAST(id % 4 AS INT)), 102400) ELSE '' END AS c1, "
+        "CASE WHEN id < 1400 THEN repeat(chr(73 + CAST(id % 4 AS INT)), 102400) ELSE '' END AS c2, "
+        "CASE WHEN id < 1400 THEN repeat(chr(77 + CAST(id % 4 AS INT)), 102400) ELSE '' END AS c3 "
+        "FROM range(0, 4200, 1, 1)"
+    ).coalesce(1).write.parquet(str(skew_out))
+    (skew_file,) = data_files(skew_out)
+    skew_meta = pq.read_metadata(skew_out / skew_file)
+    rg_rows = [skew_meta.row_group(i).num_rows for i in range(skew_meta.num_row_groups)]
+    assert sum(rg_rows) == 4200
+    assert len(rg_rows) == 4, rg_rows
+    assert all(r <= 1400 for r in rg_rows), rg_rows
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Checks Sail Parquet sizing on sub-additive Arrow types")
+def test_parquet_sub_additive_arrow_types_sizing_and_readback(spark, tmp_path):
+    # 1. RunEndEncoded(Int32, Utf8) under default settings must slice uniformly instead of
+    #    dumping a mega-slab that overflows Arrow StringArray i32 offsets.
+    ree_src = tmp_path / "ree_src"
+    ree_src.mkdir()
+    run_ends = pa.array([(i + 1) * 164 if i < 99 else 16_384 for i in range(100)], type=pa.int32())
+    ree_vals = pa.array([f"{i:04d}-" + ("R" * (300 * 1024 - 5)) for i in range(100)], type=pa.string())
+    ree_tbl = pa.table({"r": pa.RunEndEncodedArray.from_arrays(run_ends, ree_vals)})
+    with pa.OSFile(str(ree_src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, ree_tbl.schema) as writer:
+        writer.write_table(ree_tbl)
+    ree_out = tmp_path / "ree_out"
+    spark.read.format("arrow").load(str(ree_src)).write.parquet(str(ree_out))
+    ree_metas = [pq.read_metadata(ree_out / f) for f in data_files(ree_out)]
+    assert sum(m.num_rows for m in ree_metas) == 16_384
+    assert 8 <= sum(m.num_row_groups for m in ree_metas) <= 60
+
+    # 2. Dictionary(Int32, Utf8) with small max_row_group_bytes must not shatter into tiny RGs.
+    dict_src = tmp_path / "dict_src"
+    dict_src.mkdir()
+    dict_vals = pa.array([f"{i:04d}-" + ("D" * (100 * 1024 - 5)) for i in range(100)], type=pa.string())
+    dict_indices = pa.array([i % 100 for i in range(40_000)], type=pa.int32())
+    dict_tbl = pa.table({"d": pa.DictionaryArray.from_arrays(dict_indices, dict_vals)})
+    with pa.OSFile(str(dict_src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, dict_tbl.schema) as writer:
+        writer.write_table(dict_tbl)
+    dict_out = tmp_path / "dict_out"
+    spark.sql("SET datafusion.execution.batch_size = 40000")
+    try:
+        (
+            spark.read.format("arrow")
+            .load(str(dict_src))
+            .write.option("compression", "lz4_raw")
+            .option("max_row_group_bytes", str(8 * 1024 * 1024))
+            .parquet(str(dict_out))
+        )
+    finally:
+        spark.sql("RESET datafusion.execution.batch_size")
+    dict_metas = [pq.read_metadata(dict_out / f) for f in data_files(dict_out)]
+    assert sum(m.num_rows for m in dict_metas) == 40_000
+    assert all(m.num_row_groups <= 55 for m in dict_metas), [m.num_row_groups for m in dict_metas]
+
+    # 3. ListView(Utf8) with reused backing values and small max_row_group_bytes must not shatter.
+    lv_src = tmp_path / "lv_src"
+    lv_src.mkdir()
+    lv_vals = pa.array([f"{i:04d}-" + ("L" * (20 * 1024 - 5)) for i in range(1_000)], type=pa.string())
+    lv_offsets = pa.array([(i * 7) % 980 for i in range(2_000)], type=pa.int32())
+    lv_sizes = pa.array([20] * 2_000, type=pa.int32())
+    lv_arr = pa.ListViewArray.from_arrays(lv_offsets, lv_sizes, lv_vals)
+    lv_tbl = pa.table({"lv": lv_arr})
+    with pa.OSFile(str(lv_src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, lv_tbl.schema) as writer:
+        writer.write_table(lv_tbl)
+    lv_out = tmp_path / "lv_out"
+    (
+        spark.read.format("arrow")
+        .load(str(lv_src))
+        .write.option("compression", "lz4_raw")
+        .option("max_row_group_bytes", str(8 * 1024 * 1024))
+        .parquet(str(lv_out))
+    )
+    lv_metas = [pq.read_metadata(lv_out / f) for f in data_files(lv_out)]
+    assert sum(m.num_rows for m in lv_metas) == 2_000
+    assert all(m.num_row_groups <= 60 for m in lv_metas), [m.num_row_groups for m in lv_metas]
+
+    # 4. Mixed Dictionary + front-loaded skewed Utf8 still refines cleanly around a 5 MiB row.
+    mixed_src = tmp_path / "mixed_src"
+    mixed_src.mkdir()
+    small_dict = pa.DictionaryArray.from_arrays(
+        pa.array([i % 4 for i in range(50)], type=pa.int32()),
+        pa.array(["alpha", "beta", "gamma", "delta"], type=pa.string()),
+    )
+    s100k = "a" * (100 * 1024)
+    s5m = "b" * (5 * 1024 * 1024)
+    skewed_utf8 = pa.array([s100k, s5m] + [s100k] * 48, type=pa.string())
+    mixed_tbl = pa.table({"d": small_dict, "s": skewed_utf8})
+    with pa.OSFile(str(mixed_src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, mixed_tbl.schema) as writer:
+        writer.write_table(mixed_tbl)
+    mixed_out = tmp_path / "mixed_out"
+    (
+        spark.read.format("arrow")
+        .load(str(mixed_src))
+        .coalesce(1)
+        .write.option("compression", "lz4_raw")
+        .option("dictionary_enabled", "false")
+        .option("max_row_group_bytes", str(2 * 1024 * 1024))
+        .parquet(str(mixed_out))
+    )
+    (mixed_file,) = data_files(mixed_out)
+    mixed_meta = pq.read_metadata(mixed_out / mixed_file)
+    mixed_rgs = [mixed_meta.row_group(i).num_rows for i in range(mixed_meta.num_row_groups)]
+    assert mixed_rgs == [1, 1, 20, 20, 8], mixed_rgs
+
+
+def _non_byte_array_dict_case(case, n):
+    # 1. Default settings (`max_row_group_bytes` unset): non-byte-array Dictionary wrappers
+    #    stripped by `file_schema` must still slice proportionally without `Offset overflow error`.
+    if case == "dict_struct":
+        keys_20 = pa.array([i % 20 for i in range(n)], type=pa.int32())
+        u_vals = pa.array([f"{i:04d}-" + ("U" * (500 * 1024 - 5)) for i in range(20)], type=pa.string())
+        spec = (
+            pa.table({"d": pa.DictionaryArray.from_arrays(keys_20, pa.StructArray.from_arrays([u_vals], names=["s"]))}),
+            {},
+            10,
+            lambda v: v["s"].startswith("0000-"),
+            lambda v: v["s"].startswith(f"{(n - 1) % 20:04d}-"),
+        )
+    elif case == "dict_list":
+        keys_20 = pa.array([i % 20 for i in range(n)], type=pa.int32())
+        list_vals = pa.array([[f"{i:04d}-" + ("L" * (500 * 1024 - 5))] for i in range(20)], type=pa.list_(pa.string()))
+        spec = (
+            pa.table({"d": pa.DictionaryArray.from_arrays(keys_20, list_vals)}),
+            {},
+            10,
+            lambda v: v[0].startswith("0000-"),
+            lambda v: v[0].startswith(f"{(n - 1) % 20:04d}-"),
+        )
+    elif case == "dict_map":
+        keys_20 = pa.array([i % 20 for i in range(n)], type=pa.int32())
+        u_vals = pa.array([f"{i:04d}-" + ("U" * (500 * 1024 - 5)) for i in range(20)], type=pa.string())
+        spec = (
+            pa.table(
+                {
+                    "d": pa.DictionaryArray.from_arrays(
+                        keys_20,
+                        pa.MapArray.from_arrays(
+                            pa.array(list(range(21)), type=pa.int32()),
+                            pa.array([f"k{i}" for i in range(20)], type=pa.string()),
+                            u_vals,
+                        ),
+                    )
+                }
+            ),
+            {},
+            10,
+            lambda v: v[0][1].startswith("0000-"),
+            lambda v: v[0][1].startswith(f"{(n - 1) % 20:04d}-"),
+        )
+    elif case == "dict_fsl":
+        keys_20 = pa.array([i % 20 for i in range(n)], type=pa.int32())
+        fsl_inner = pa.array([f"{i:04d}-" + ("F" * (250 * 1024 - 5)) for i in range(40)], type=pa.string())
+        spec = (
+            pa.table({"d": pa.DictionaryArray.from_arrays(keys_20, pa.FixedSizeListArray.from_arrays(fsl_inner, 2))}),
+            {},
+            10,
+            lambda v: v[0].startswith("0000-"),
+            lambda v: v[0].startswith(f"{((n - 1) % 20) * 2:04d}-"),
+        )
+    # 2. Explicit `max_row_group_bytes = 2 MiB`: top-level and nested stripped
+    #    `Dictionary(Int32, FixedSizeBinary)` must not shatter into tiny row groups.
+    elif case == "dict_fsb_1m":
+        fsb_1m_vals = pa.array([bytes([65 + i]) * (1024 * 1024) for i in range(10)], type=pa.binary(1024 * 1024))
+        d_fsb_1m = pa.DictionaryArray.from_arrays(pa.array([i % 10 for i in range(n)], type=pa.int32()), fsb_1m_vals)
+        spec = (
+            pa.table({"d": d_fsb_1m}),
+            {"compression": "lz4_raw", "max_row_group_bytes": str(2 * 1024 * 1024)},
+            100,
+            lambda v: v == bytes([65]) * (1024 * 1024),
+            lambda v: v == bytes([65 + (n - 1) % 10]) * (1024 * 1024),
+        )
+    elif case == "struct_dict_fsb_200k":
+        fsb_200k_vals = pa.array([bytes([65 + (i % 26)]) * (200 * 1024) for i in range(50)], type=pa.binary(200 * 1024))
+        d_fsb_200k = pa.DictionaryArray.from_arrays(
+            pa.array([i % 50 for i in range(n)], type=pa.int32()), fsb_200k_vals
+        )
+        struct_dict_fsb = pa.StructArray.from_arrays([d_fsb_200k], names=["inner"])
+        spec = (
+            pa.table({"d": struct_dict_fsb}),
+            {"compression": "lz4_raw", "max_row_group_bytes": str(2 * 1024 * 1024)},
+            100,
+            lambda v: v["inner"] == bytes([65]) * (200 * 1024),
+            lambda v: v["inner"] == bytes([65 + ((n - 1) % 50) % 26]) * (200 * 1024),
+        )
+    else:
+        msg = f"unknown case: {case}"
+        raise ValueError(msg)
+    return spec
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Arrow IPC non-byte-array Dictionary source is specific to Sail")
+@pytest.mark.parametrize(
+    "case",
+    ["dict_struct", "dict_list", "dict_map", "dict_fsl", "dict_fsb_1m", "struct_dict_fsb_200k"],
+)
+def test_parquet_non_byte_array_dictionary_sizing_and_readback(spark, tmp_path, case):
+    n = 10_000
+    tbl, options, max_rgs, check_first, check_last = _non_byte_array_dict_case(case, n)
+
+    src = tmp_path / f"src_{case}"
+    src.mkdir()
+    with pa.OSFile(str(src / "part0.arrow"), "wb") as sink, ipc.new_file(sink, tbl.schema) as writer:
+        writer.write_table(tbl)
+
+    out = tmp_path / f"out_{case}"
+    spark.sql("SET datafusion.execution.batch_size = 20000")
+    try:
+        writer = spark.read.format("arrow").load(str(src)).write
+        for key, value in options.items():
+            writer = writer.option(key, value)
+        writer.parquet(str(out))
+    finally:
+        spark.sql("RESET datafusion.execution.batch_size")
+
+    files = data_files(out)
+    assert files, case
+    meta_rows = 0
+    total_rgs = 0
+    total = 0
+    first_val = None
+    last_val = None
+    for file in files:
+        pf = pq.ParquetFile(out / file)
+        meta_rows += pf.metadata.num_rows
+        total_rgs += pf.metadata.num_row_groups
+        for batch in pf.iter_batches(batch_size=128):
+            col = batch.column("d")
+            if first_val is None and len(col) > 0:
+                first_val = col[0].as_py()
+            if len(col) > 0:
+                last_val = col[len(col) - 1].as_py()
+            total += len(col)
+    assert meta_rows == n, (case, meta_rows)
+    assert total == n, (case, total)
+    assert 1 <= total_rgs <= max_rgs, (case, total_rgs)
+    assert check_first(first_val), case
+    assert check_last(last_val), case
+
+
 @pytest.mark.skipif(is_jvm_spark(), reason="Standalone DataFrameWriter.sortBy writes Parquet SortingColumn in Sail")
 def test_parquet_write_sort_by_metadata_and_row_order(spark, tmp_path):
     df = spark.createDataFrame(
