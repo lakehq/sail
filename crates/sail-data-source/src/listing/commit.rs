@@ -38,8 +38,9 @@ use uuid::Uuid;
 
 use crate::listing::catalog_commit::{
     PreparedCatalogCommit, PublishMoveOutcome, delete_objects_by_store,
-    execute_catalog_table_replace, finalize_catalog_partitions, is_commit_state_unknown,
-    is_staged_object, prepare_catalog_commit, probe_destination_exists, publish_object_to_store,
+    execute_catalog_table_replace, finalize_catalog_partitions, has_io_error_kind,
+    is_commit_state_unknown, is_staged_object, prepare_catalog_commit,
+    probe_uncertain_destinations, publish_object_to_store, resolve_effective_store,
     restore_moved_aside_by_store, same_physical_store, stage_aside_blockers_by_store,
 };
 use crate::listing::staged_commit::{AbortedStagedWriteCleanup, StagedFileWriteCommitExec};
@@ -414,20 +415,6 @@ impl WriterOutputs {
         }
         Ok((self.total_rows, self.any_retried))
     }
-}
-
-fn has_io_error_kind(error: &object_store::Error, kind: std::io::ErrorKind) -> bool {
-    let mut source = std::error::Error::source(error);
-    while let Some(err) = source {
-        if err
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == kind)
-        {
-            return true;
-        }
-        source = err.source();
-    }
-    false
 }
 
 /// Deletes the files. A file that does not exist is not an error, including
@@ -1043,205 +1030,25 @@ impl WriteCommit {
             }
         };
 
-        enum CatalogPublishOutcome {
-            Published(ObjectStoreUrl, Path),
-            Failed {
-                error: DataFusionError,
-                published: Vec<(ObjectStoreUrl, Path)>,
-                remaining: Option<StagedFile>,
-                uncertain: Option<(Arc<dyn ObjectStore>, ObjectStoreUrl, Path)>,
-            },
-        }
-
         let publish_items: Vec<(StagedFile, ObjectStoreUrl, Path)> = files
             .into_iter()
             .zip(prepared.destinations.iter().cloned())
             .map(|(file, (dest_store_url, dest_path))| (file, dest_store_url, dest_path))
             .collect();
-        let publisher = &self.publisher;
-        let table_path = &self.table_path;
-        let write_id = &self.write_id;
-        let stores_ref = &prepared.stores;
-        let context_ref = &context;
-        let table_store_ref = &table_store;
-        let table_store_url_ref = &table_store_url;
-        let needs_sweep_ref = &needs_leftover_sweep;
 
         let outcomes: Vec<CatalogPublishOutcome> = stream::iter(publish_items)
-            .map(|(file, dest_store_url, dest_path)| async move {
-                let is_same_store = same_physical_store(&dest_store_url, table_store_url_ref);
-                if is_same_store && dest_path == file.location {
-                    match publisher.publish(table_path, write_id, &file).await {
-                        Ok(()) => CatalogPublishOutcome::Published(
-                            table_store_url_ref.clone(),
-                            file.location,
-                        ),
-                        Err(e) => {
-                            let target = file.location.clone();
-                            CatalogPublishOutcome::Failed {
-                                error: e,
-                                published: vec![],
-                                remaining: Some(file),
-                                uncertain: Some((
-                                    Arc::clone(table_store_ref),
-                                    table_store_url_ref.clone(),
-                                    target,
-                                )),
-                            }
-                        }
-                    }
-                } else if is_same_store && matches!(file.publish, Publish::Rename(_)) {
-                    let mut relocated = file;
-                    relocated.location = dest_path.clone();
-                    match publisher.publish(table_path, write_id, &relocated).await {
-                        Ok(()) => {
-                            CatalogPublishOutcome::Published(table_store_url_ref.clone(), dest_path)
-                        }
-                        Err(e) => CatalogPublishOutcome::Failed {
-                            error: e,
-                            published: vec![],
-                            remaining: Some(relocated),
-                            uncertain: Some((
-                                Arc::clone(table_store_ref),
-                                table_store_url_ref.clone(),
-                                dest_path,
-                            )),
-                        },
-                    }
-                } else {
-                    let (effective_store, effective_store_url) = if is_same_store {
-                        (Arc::clone(table_store_ref), table_store_url_ref.clone())
-                    } else {
-                        let store = match stores_ref.get(&dest_store_url) {
-                            Some(store) => Arc::clone(store),
-                            None => match context_ref.runtime_env().object_store(&dest_store_url) {
-                                Ok(store) => store,
-                                Err(e) => {
-                                    return CatalogPublishOutcome::Failed {
-                                        error: e,
-                                        published: vec![],
-                                        remaining: Some(file),
-                                        uncertain: None,
-                                    };
-                                }
-                            },
-                        };
-                        (store, dest_store_url)
-                    };
-                    match &file.publish {
-                        Publish::Rename(id) => {
-                            let staged_src = staged_file_path(table_path, write_id, id);
-                            match publish_object_to_store(
-                                table_store_ref,
-                                table_store_url_ref,
-                                &staged_src,
-                                &effective_store,
-                                &effective_store_url,
-                                &dest_path,
-                                use_atomic_rename,
-                            )
-                            .await
-                            {
-                                Ok(outcome) => {
-                                    if outcome == PublishMoveOutcome::Copied
-                                        && let Err(e) = table_store_ref.delete(&staged_src).await
-                                    {
-                                        needs_sweep_ref.store(true, Ordering::Release);
-                                        log::warn!(
-                                            "failed to remove staged file {} after copy to {}: {e}",
-                                            staged_src,
-                                            dest_path
-                                        );
-                                    }
-                                    CatalogPublishOutcome::Published(effective_store_url, dest_path)
-                                }
-                                Err(e) => CatalogPublishOutcome::Failed {
-                                    error: e,
-                                    published: vec![],
-                                    remaining: Some(file),
-                                    uncertain: Some((
-                                        effective_store,
-                                        effective_store_url,
-                                        dest_path,
-                                    )),
-                                },
-                            }
-                        }
-                        Publish::Multipart { .. } => {
-                            match publisher.publish(table_path, write_id, &file).await {
-                                Ok(()) => {
-                                    match publish_object_to_store(
-                                        table_store_ref,
-                                        table_store_url_ref,
-                                        &file.location,
-                                        &effective_store,
-                                        &effective_store_url,
-                                        &dest_path,
-                                        false,
-                                    )
-                                    .await
-                                    {
-                                        Ok(PublishMoveOutcome::Renamed) => {
-                                            CatalogPublishOutcome::Published(
-                                                effective_store_url,
-                                                dest_path,
-                                            )
-                                        }
-                                        Ok(PublishMoveOutcome::Copied) => {
-                                            if let Err(e) =
-                                                table_store_ref.delete(&file.location).await
-                                            {
-                                                CatalogPublishOutcome::Failed {
-                                                    error: e.into(),
-                                                    published: vec![
-                                                        (effective_store_url, dest_path),
-                                                        (
-                                                            table_store_url_ref.clone(),
-                                                            file.location,
-                                                        ),
-                                                    ],
-                                                    remaining: None,
-                                                    uncertain: None,
-                                                }
-                                            } else {
-                                                CatalogPublishOutcome::Published(
-                                                    effective_store_url,
-                                                    dest_path,
-                                                )
-                                            }
-                                        }
-                                        Err(e) => CatalogPublishOutcome::Failed {
-                                            error: e,
-                                            published: vec![(
-                                                table_store_url_ref.clone(),
-                                                file.location,
-                                            )],
-                                            remaining: None,
-                                            uncertain: Some((
-                                                effective_store,
-                                                effective_store_url,
-                                                dest_path,
-                                            )),
-                                        },
-                                    }
-                                }
-                                Err(e) => {
-                                    let target = file.location.clone();
-                                    CatalogPublishOutcome::Failed {
-                                        error: e,
-                                        published: vec![],
-                                        remaining: Some(file),
-                                        uncertain: Some((
-                                            Arc::clone(table_store_ref),
-                                            table_store_url_ref.clone(),
-                                            target,
-                                        )),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            .map(|(file, dest_store_url, dest_path)| {
+                self.publish_single_catalog_file(
+                    &context,
+                    &table_store,
+                    &table_store_url,
+                    &prepared.stores,
+                    &needs_leftover_sweep,
+                    use_atomic_rename,
+                    file,
+                    dest_store_url,
+                    dest_path,
+                )
             })
             .buffer_unordered(PUBLISH_CONCURRENCY)
             .collect()
@@ -1290,92 +1097,43 @@ impl WriteCommit {
                     .or_default()
                     .extend(extra_published);
             }
-            let mut probe_error: Option<DataFusionError> = None;
-            for (dest_store, dest_store_url, dest_path) in uncertain_dests {
-                if published
-                    .get(&dest_store_url)
-                    .is_some_and(|paths| paths.contains(&dest_path))
-                {
-                    continue;
-                }
-                match probe_destination_exists(&dest_store, &dest_path).await {
-                    Ok(true) => {
-                        published.entry(dest_store_url).or_default().push(dest_path);
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        if probe_error.is_none() {
-                            probe_error = Some(err);
-                        }
-                    }
-                }
-            }
-            let deleted = delete_objects_by_store(&prepared.stores, &context, &published).await;
-            let restored_aside = restore_moved_aside_by_store(
+            let probe_error = probe_uncertain_destinations(uncertain_dests, &mut published).await;
+            return Err(rollback_catalog_publish(
+                &table_store,
                 &prepared.stores,
                 &context,
                 &prepared.destinations,
+                &published,
                 moved_aside,
-            )
-            .await;
-            let restored = match (
-                deleted.and(restored_aside),
-                probe_error,
+                &success_file,
                 prepared.has_success_file,
-            ) {
-                (Ok(()), None, true) => table_store
-                    .put(&success_file, PutPayload::default())
-                    .await
-                    .map(|_| ())
-                    .map_err(DataFusionError::from),
-                (Ok(()), Some(probe_err), _) => Err(probe_err),
-                (other, _, _) => other,
-            };
-            return Err(match restored {
-                Ok(()) => error,
-                Err(restore_err) => {
-                    let _ = delete_files(&table_store, vec![success_file]).await;
-                    commit_state_unknown(
-                        format!(
-                            "the files of the write could not be published ({error}), \
-                            and the partial publication could not be undone"
-                        ),
-                        restore_err,
-                    )
-                }
-            });
+                probe_error,
+                error,
+                "the files of the write could not be published",
+                "the partial publication could not be undone",
+            )
+            .await);
         }
 
         if let Err(error) = execute_catalog_table_replace(&context, &prepared).await {
             if is_commit_state_unknown(&error) {
                 return Err(error);
             }
-            let deleted = delete_objects_by_store(&prepared.stores, &context, &published).await;
-            let restored_aside = restore_moved_aside_by_store(
+            return Err(rollback_catalog_publish(
+                &table_store,
                 &prepared.stores,
                 &context,
                 &prepared.destinations,
+                &published,
                 moved_aside,
+                &success_file,
+                prepared.has_success_file,
+                None,
+                error,
+                "the table replacement failed",
+                "the newly published files could not be removed",
             )
-            .await;
-            let restored = match (deleted.and(restored_aside), prepared.has_success_file) {
-                (Ok(()), true) => table_store
-                    .put(&success_file, PutPayload::default())
-                    .await
-                    .map(|_| ())
-                    .map_err(DataFusionError::from),
-                (other, _) => other,
-            };
-            return Err(match restored {
-                Ok(()) => error,
-                Err(restore_err) => commit_state_unknown(
-                    format!(
-                        "the table replacement failed ({error}), \
-                        and the newly published files could not be removed"
-                    ),
-                    restore_err,
-                ),
-            });
+            .await);
         }
 
         // Synchronize catalog partitions before deleting old files or writing `_SUCCESS`
@@ -1415,6 +1173,161 @@ impl WriteCommit {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
+    async fn publish_single_catalog_file(
+        &self,
+        context: &TaskContext,
+        table_store: &Arc<dyn ObjectStore>,
+        table_store_url: &ObjectStoreUrl,
+        stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+        needs_leftover_sweep: &AtomicBool,
+        use_atomic_rename: bool,
+        file: StagedFile,
+        dest_store_url: ObjectStoreUrl,
+        dest_path: Path,
+    ) -> CatalogPublishOutcome {
+        let is_same_store = same_physical_store(&dest_store_url, table_store_url);
+        if is_same_store && dest_path == file.location {
+            return match self
+                .publisher
+                .publish(&self.table_path, &self.write_id, &file)
+                .await
+            {
+                Ok(()) => CatalogPublishOutcome::Published(table_store_url.clone(), file.location),
+                Err(e) => {
+                    let target = file.location.clone();
+                    CatalogPublishOutcome::Failed {
+                        error: e,
+                        published: vec![],
+                        remaining: Some(file),
+                        uncertain: Some((Arc::clone(table_store), table_store_url.clone(), target)),
+                    }
+                }
+            };
+        }
+        if is_same_store && matches!(file.publish, Publish::Rename(_)) {
+            let mut relocated = file;
+            relocated.location = dest_path.clone();
+            return match self
+                .publisher
+                .publish(&self.table_path, &self.write_id, &relocated)
+                .await
+            {
+                Ok(()) => CatalogPublishOutcome::Published(table_store_url.clone(), dest_path),
+                Err(e) => CatalogPublishOutcome::Failed {
+                    error: e,
+                    published: vec![],
+                    remaining: Some(relocated),
+                    uncertain: Some((Arc::clone(table_store), table_store_url.clone(), dest_path)),
+                },
+            };
+        }
+        let (effective_store, effective_store_url) = match resolve_effective_store(
+            table_store,
+            table_store_url,
+            stores,
+            context,
+            dest_store_url,
+        ) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                return CatalogPublishOutcome::Failed {
+                    error: e,
+                    published: vec![],
+                    remaining: Some(file),
+                    uncertain: None,
+                };
+            }
+        };
+        match &file.publish {
+            Publish::Rename(id) => {
+                let staged_src = staged_file_path(&self.table_path, &self.write_id, id);
+                match publish_object_to_store(
+                    table_store,
+                    table_store_url,
+                    &staged_src,
+                    &effective_store,
+                    &effective_store_url,
+                    &dest_path,
+                    use_atomic_rename,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        if outcome == PublishMoveOutcome::Copied
+                            && let Err(e) = table_store.delete(&staged_src).await
+                        {
+                            needs_leftover_sweep.store(true, Ordering::Release);
+                            log::warn!(
+                                "failed to remove staged file {} after copy to {}: {e}",
+                                staged_src,
+                                dest_path
+                            );
+                        }
+                        CatalogPublishOutcome::Published(effective_store_url, dest_path)
+                    }
+                    Err(e) => CatalogPublishOutcome::Failed {
+                        error: e,
+                        published: vec![],
+                        remaining: Some(file),
+                        uncertain: Some((effective_store, effective_store_url, dest_path)),
+                    },
+                }
+            }
+            Publish::Multipart { .. } => {
+                if let Err(e) = self
+                    .publisher
+                    .publish(&self.table_path, &self.write_id, &file)
+                    .await
+                {
+                    let target = file.location.clone();
+                    return CatalogPublishOutcome::Failed {
+                        error: e,
+                        published: vec![],
+                        remaining: Some(file),
+                        uncertain: Some((Arc::clone(table_store), table_store_url.clone(), target)),
+                    };
+                }
+                match publish_object_to_store(
+                    table_store,
+                    table_store_url,
+                    &file.location,
+                    &effective_store,
+                    &effective_store_url,
+                    &dest_path,
+                    false,
+                )
+                .await
+                {
+                    Ok(PublishMoveOutcome::Renamed) => {
+                        CatalogPublishOutcome::Published(effective_store_url, dest_path)
+                    }
+                    Ok(PublishMoveOutcome::Copied) => {
+                        if let Err(e) = table_store.delete(&file.location).await {
+                            CatalogPublishOutcome::Failed {
+                                error: e.into(),
+                                published: vec![
+                                    (effective_store_url, dest_path),
+                                    (table_store_url.clone(), file.location),
+                                ],
+                                remaining: None,
+                                uncertain: None,
+                            }
+                        } else {
+                            CatalogPublishOutcome::Published(effective_store_url, dest_path)
+                        }
+                    }
+                    Err(e) => CatalogPublishOutcome::Failed {
+                        error: e,
+                        published: vec![(table_store_url.clone(), file.location)],
+                        remaining: None,
+                        uncertain: Some((effective_store, effective_store_url, dest_path)),
+                    },
+                }
+            }
+        }
+    }
+
     async fn commit_files_with_catalog(
         &self,
         context: Arc<TaskContext>,
@@ -1443,6 +1356,55 @@ impl WriteCommit {
         })
         .await
         .map_err(NonRetryableError::wrap)
+    }
+}
+
+enum CatalogPublishOutcome {
+    Published(ObjectStoreUrl, Path),
+    Failed {
+        error: DataFusionError,
+        published: Vec<(ObjectStoreUrl, Path)>,
+        remaining: Option<StagedFile>,
+        uncertain: Option<(Arc<dyn ObjectStore>, ObjectStoreUrl, Path)>,
+    },
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn rollback_catalog_publish(
+    table_store: &Arc<dyn ObjectStore>,
+    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    context: &TaskContext,
+    destinations: &[(ObjectStoreUrl, Path)],
+    published: &BTreeMap<ObjectStoreUrl, Vec<Path>>,
+    moved_aside: BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>>,
+    success_file: &Path,
+    had_success_file: bool,
+    probe_error: Option<DataFusionError>,
+    error: DataFusionError,
+    failure_context: &str,
+    rollback_context: &str,
+) -> DataFusionError {
+    let deleted = delete_objects_by_store(stores, context, published).await;
+    let restored_aside =
+        restore_moved_aside_by_store(stores, context, destinations, moved_aside).await;
+    let restored = match (deleted.and(restored_aside), probe_error, had_success_file) {
+        (Ok(()), None, true) => table_store
+            .put(success_file, PutPayload::default())
+            .await
+            .map(|_| ())
+            .map_err(DataFusionError::from),
+        (Ok(()), Some(probe_err), _) => Err(probe_err),
+        (other, _, _) => other,
+    };
+    match restored {
+        Ok(()) => error,
+        Err(restore_err) => {
+            let _ = delete_files(table_store, vec![success_file.clone()]).await;
+            commit_state_unknown(
+                format!("{failure_context} ({error}), and {rollback_context}"),
+                restore_err,
+            )
+        }
     }
 }
 

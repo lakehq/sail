@@ -86,6 +86,15 @@ pub(crate) fn normalize_compression_option(value: &str) -> String {
     }
 }
 
+pub(crate) fn resolve_write_compression<E>(
+    parsed: std::result::Result<CompressionTypeVariant, E>,
+    raw: &str,
+) -> String {
+    parsed
+        .map(canonical_compression_name)
+        .unwrap_or_else(|_| normalize_compression_option(raw))
+}
+
 pub(crate) fn is_staged_object(location: &Path) -> bool {
     location.filename().is_some_and(is_staged_name)
         || location
@@ -128,6 +137,82 @@ pub(crate) fn canonical_store_identity(url: &ObjectStoreUrl) -> (String, String)
 /// Returns whether two object store URLs refer to the same physical store/bucket.
 pub(crate) fn same_physical_store(a: &ObjectStoreUrl, b: &ObjectStoreUrl) -> bool {
     a == b || canonical_store_identity(a) == canonical_store_identity(b)
+}
+
+/// Returns the effective `(store, store_url)` to use when publishing/probing `dest_store_url`,
+/// normalizing alias URLs (such as `s3a://` vs `s3://`) onto `table_store` when they target
+/// the same physical store.
+pub(crate) fn resolve_effective_store(
+    table_store: &Arc<dyn ObjectStore>,
+    table_store_url: &ObjectStoreUrl,
+    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    context: &TaskContext,
+    dest_store_url: ObjectStoreUrl,
+) -> Result<(Arc<dyn ObjectStore>, ObjectStoreUrl)> {
+    if same_physical_store(table_store_url, &dest_store_url) {
+        return Ok((Arc::clone(table_store), table_store_url.clone()));
+    }
+    let store = match stores.get(&dest_store_url) {
+        Some(store) => Arc::clone(store),
+        None => context.runtime_env().object_store(&dest_store_url)?,
+    };
+    Ok((store, dest_store_url))
+}
+
+/// Probes every destination whose publish outcome is uncertain, adding confirmed objects
+/// to `published` (skipping any already recorded) and returning the first probe error.
+pub(crate) async fn probe_uncertain_destinations(
+    uncertain_dests: Vec<(Arc<dyn ObjectStore>, ObjectStoreUrl, Path)>,
+    published: &mut BTreeMap<ObjectStoreUrl, Vec<Path>>,
+) -> Option<DataFusionError> {
+    let mut probe_error: Option<DataFusionError> = None;
+    for (dest_store, dest_store_url, dest_path) in uncertain_dests {
+        if published
+            .get(&dest_store_url)
+            .is_some_and(|paths| paths.contains(&dest_path))
+        {
+            continue;
+        }
+        match probe_destination_exists(&dest_store, &dest_path).await {
+            Ok(true) => {
+                published.entry(dest_store_url).or_default().push(dest_path);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if probe_error.is_none() {
+                    probe_error = Some(err);
+                }
+            }
+        }
+    }
+    probe_error
+}
+
+async fn list_table_root_old_files(
+    table_store: &Arc<dyn ObjectStore>,
+    table_store_url: &ObjectStoreUrl,
+    table_path: &Path,
+    overwrite: &FileWriteOverwriteMode,
+    own_paths: &HashSet<Path>,
+    success_file: Option<&Path>,
+) -> Result<(BTreeMap<ObjectStoreUrl, Vec<Path>>, bool)> {
+    let mut old_files = BTreeMap::new();
+    let mut has_success_file = false;
+    if overwrite.is_overwrite() {
+        let mut objects = table_store.list(Some(table_path));
+        let mut table_old = Vec::new();
+        while let Some(object) = objects.try_next().await? {
+            if success_file == Some(&object.location) {
+                has_success_file = true;
+            } else if !is_staged_object(&object.location) && !own_paths.contains(&object.location) {
+                table_old.push(object.location);
+            }
+        }
+        if !table_old.is_empty() {
+            old_files.insert(table_store_url.clone(), table_old);
+        }
+    }
+    Ok((old_files, has_success_file))
 }
 
 /// Resolves registered partition destinations, validates existing partition formats,
@@ -177,24 +262,15 @@ pub(crate) async fn prepare_catalog_commit(
                 }
             }
         }
-        let mut old_files = BTreeMap::new();
-        let mut has_success_file = false;
-        if overwrite.is_overwrite() {
-            let mut objects = table_store.list(Some(table_path));
-            let mut table_old = Vec::new();
-            while let Some(object) = objects.try_next().await? {
-                if success_file.as_ref() == Some(&object.location) {
-                    has_success_file = true;
-                } else if !is_staged_object(&object.location)
-                    && !own_paths.contains(&object.location)
-                {
-                    table_old.push(object.location);
-                }
-            }
-            if !table_old.is_empty() {
-                old_files.insert(table_store_url.clone(), table_old);
-            }
-        }
+        let (old_files, has_success_file) = list_table_root_old_files(
+            &table_store,
+            table_store_url,
+            table_path,
+            overwrite,
+            &own_paths,
+            success_file.as_ref(),
+        )
+        .await?;
         let to_create = written_partitions
             .into_iter()
             .map(|(values, location)| CreateFilePartitionOptions {
@@ -223,24 +299,15 @@ pub(crate) async fn prepare_catalog_commit(
             own_paths.insert(dst.clone());
             destinations.push((table_store_url.clone(), dst));
         }
-        let mut old_files = BTreeMap::new();
-        let mut has_success_file = false;
-        if overwrite.is_overwrite() {
-            let mut objects = table_store.list(Some(table_path));
-            let mut table_old = Vec::new();
-            while let Some(object) = objects.try_next().await? {
-                if success_file.as_ref() == Some(&object.location) {
-                    has_success_file = true;
-                } else if !is_staged_object(&object.location)
-                    && !own_paths.contains(&object.location)
-                {
-                    table_old.push(object.location);
-                }
-            }
-            if !table_old.is_empty() {
-                old_files.insert(table_store_url.clone(), table_old);
-            }
-        }
+        let (old_files, has_success_file) = list_table_root_old_files(
+            &table_store,
+            table_store_url,
+            table_path,
+            overwrite,
+            &own_paths,
+            success_file.as_ref(),
+        )
+        .await?;
         return Ok(PreparedCatalogCommit {
             destinations,
             stores,
@@ -709,20 +776,22 @@ pub(crate) async fn finalize_catalog_partitions(
     Ok(())
 }
 
-pub(crate) fn is_not_found_or_not_dir_error(e: &object_store::Error) -> bool {
-    if matches!(e, object_store::Error::NotFound { .. }) {
-        return true;
-    }
+pub(crate) fn has_io_error_kind(e: &object_store::Error, kind: std::io::ErrorKind) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = source {
         if let Some(io) = err.downcast_ref::<std::io::Error>()
-            && io.kind() == std::io::ErrorKind::NotADirectory
+            && io.kind() == kind
         {
             return true;
         }
         source = err.source();
     }
     false
+}
+
+pub(crate) fn is_not_found_or_not_dir_error(e: &object_store::Error) -> bool {
+    matches!(e, object_store::Error::NotFound { .. })
+        || has_io_error_kind(e, std::io::ErrorKind::NotADirectory)
 }
 
 pub(crate) async fn delete_objects_by_store(
@@ -896,19 +965,6 @@ async fn remove_empty_local_dirs_for_paths(
     }
 }
 
-fn is_directory_io_error(e: &object_store::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(err) = source {
-        if let Some(io) = err.downcast_ref::<std::io::Error>()
-            && io.kind() == std::io::ErrorKind::IsADirectory
-        {
-            return true;
-        }
-        source = err.source();
-    }
-    false
-}
-
 /// Restores old files moved aside before publication across all affected stores.
 pub(crate) async fn restore_moved_aside_by_store(
     stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
@@ -939,7 +995,7 @@ pub(crate) async fn restore_moved_aside_by_store(
             let mut outcome = store.rename(&aside, &original).await;
             if let Err(err) = &outcome
                 && is_local
-                && is_directory_io_error(err)
+                && has_io_error_kind(err, std::io::ErrorKind::IsADirectory)
             {
                 remove_empty_local_dirs_for_paths(destinations, &store_url, &original).await;
                 outcome = store.rename(&aside, &original).await;

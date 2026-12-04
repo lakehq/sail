@@ -12,7 +12,7 @@ use aws_sdk_glue::types::{
     ViewDefinitionInput, ViewRepresentationInput,
 };
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
-use sail_catalog::hive_format::{HiveDetectedFormat, HiveStorageFormat};
+use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat};
 use sail_catalog::lakehouse::{
     LakehouseResolvedTable, RegisteredFileTable, ResolveLakehouseTableRequest,
     resolve_lakehouse_table_status,
@@ -632,6 +632,42 @@ fn csv_table_property_matches_option(property_key: &str, option_key: &str) -> bo
     }
 }
 
+fn upsert_option(options: &mut Vec<(String, String)>, key: String, value: String) {
+    if let Some((_, existing)) = options
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+    {
+        *existing = value;
+    } else {
+        options.push((key, value));
+    }
+}
+
+fn is_lazy_simple_serde(lib: &str) -> bool {
+    lib == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"
+        || lib == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerde"
+}
+
+fn csv_option_value_matches(key: &str, writer_val: Option<&str>, partition_val: &str) -> bool {
+    if key.eq_ignore_ascii_case("header") {
+        writer_val.is_some_and(
+            |v| match (parse_bool_option(v), parse_bool_option(partition_val)) {
+                (Some(a), Some(b)) => a == b,
+                _ => v.trim().eq_ignore_ascii_case(partition_val.trim()),
+            },
+        )
+    } else if key.eq_ignore_ascii_case("quote") {
+        writer_val
+            .is_some_and(|v| normalize_quote_option(v) == normalize_quote_option(partition_val))
+    } else if key.eq_ignore_ascii_case("compression") {
+        writer_val.is_some_and(|v| {
+            normalize_compression_option(v) == normalize_compression_option(partition_val)
+        })
+    } else {
+        writer_val == Some(partition_val)
+    }
+}
+
 fn csv_table_option_overrides(
     table_parameters: Option<&HashMap<String, String>>,
 ) -> Vec<(String, String)> {
@@ -640,18 +676,10 @@ fn csv_table_option_overrides(
     };
     let mut overrides: Vec<(String, String)> = Vec::new();
     for (key, value) in params {
-        let Some(opt) = strip_ascii_prefix_ignore_case(key, "option.") else {
-            continue;
-        };
-        if let Some(canonical) = canonical_csv_option_name(opt) {
-            if let Some((_, existing)) = overrides
-                .iter_mut()
-                .find(|(k, _)| k.eq_ignore_ascii_case(canonical))
-            {
-                *existing = value.clone();
-            } else {
-                overrides.push((canonical.to_string(), value.clone()));
-            }
+        if let Some(opt) = strip_ascii_prefix_ignore_case(key, "option.")
+            && let Some(canonical) = canonical_csv_option_name(opt)
+        {
+            upsert_option(&mut overrides, canonical.to_string(), value.clone());
         }
     }
     overrides
@@ -679,10 +707,7 @@ fn csv_read_options(
 
     let mut options = Vec::new();
     let is_open_csv = serde_lib.is_none_or(|s| s == "org.apache.hadoop.hive.serde2.OpenCSVSerde");
-    let is_lazy_simple = serde_lib.is_some_and(|s| {
-        s == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"
-            || s == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerde"
-    });
+    let is_lazy_simple = serde_lib.is_some_and(is_lazy_simple_serde);
 
     if let Some(params) = serde_params {
         if is_open_csv {
@@ -775,10 +800,7 @@ fn storage_uses_placeholder_lazy_simple(storage: Option<&StorageDescriptor>) -> 
     let output = storage
         .and_then(|sd| sd.output_format())
         .filter(|s| !s.is_empty());
-    let is_lazy_simple = serde.is_some_and(|s| {
-        s == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"
-            || s == "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerde"
-    });
+    let is_lazy_simple = serde.is_some_and(is_lazy_simple_serde);
     let text = HiveStorageFormat::textfile();
     is_lazy_simple
         && input.is_none_or(|i| i == text.input_format)
@@ -881,45 +903,12 @@ fn table_classification_format(parameters: Option<&HashMap<String, String>>) -> 
 }
 
 fn is_csv_format(format: &str) -> bool {
-    matches!(
-        format.trim().to_ascii_lowercase().as_str(),
-        "csv"
-            | "org.apache.spark.sql.csv"
-            | "org.apache.spark.sql.csv.defaultsource"
-            | "org.apache.spark.sql.execution.datasources.csv"
-            | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
-            | "org.apache.spark.sql.execution.datasources.csv.csvfileformat"
-    )
+    canonical_file_format(format) == "csv"
 }
 
-pub(crate) fn is_file_provider_for_partition_inference(provider: &str) -> bool {
-    HiveStorageFormat::from_format(provider).is_ok()
-        || matches!(
-            provider,
-            "org.apache.spark.sql.json"
-                | "org.apache.spark.sql.json.defaultsource"
-                | "org.apache.spark.sql.execution.datasources.json"
-                | "org.apache.spark.sql.execution.datasources.json.defaultsource"
-                | "org.apache.spark.sql.execution.datasources.json.jsonfileformat"
-                | "org.apache.spark.sql.parquet"
-                | "org.apache.spark.sql.parquet.defaultsource"
-                | "org.apache.spark.sql.execution.datasources.parquet"
-                | "org.apache.spark.sql.execution.datasources.parquet.defaultsource"
-                | "org.apache.spark.sql.execution.datasources.parquet.parquetfileformat"
-                | "org.apache.spark.sql.csv"
-                | "org.apache.spark.sql.csv.defaultsource"
-                | "org.apache.spark.sql.execution.datasources.csv"
-                | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
-                | "org.apache.spark.sql.execution.datasources.csv.csvfileformat"
-                | "org.apache.spark.sql.text"
-                | "org.apache.spark.sql.text.defaultsource"
-                | "org.apache.spark.sql.execution.datasources.text"
-                | "org.apache.spark.sql.execution.datasources.text.defaultsource"
-                | "org.apache.spark.sql.execution.datasources.text.textfileformat"
-                | "org.apache.spark.sql.avro"
-                | "org.apache.spark.sql.avro.defaultsource"
-                | "org.apache.spark.sql.avro.avrofileformat"
-        )
+fn is_file_provider_for_partition_inference(provider: &str) -> bool {
+    HiveCatalogFormat::from_format(provider)
+        .is_ok_and(|f| !matches!(f.logical_format, "delta" | "iceberg"))
 }
 
 fn table_format(table: &Table) -> String {
@@ -940,36 +929,108 @@ fn table_format(table: &Table) -> String {
 }
 
 fn canonical_file_format(format: &str) -> String {
-    let normalized = format.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "org.apache.spark.sql.json"
-        | "org.apache.spark.sql.json.defaultsource"
-        | "org.apache.spark.sql.execution.datasources.json"
-        | "org.apache.spark.sql.execution.datasources.json.defaultsource"
-        | "org.apache.spark.sql.execution.datasources.json.jsonfileformat" => "json".to_string(),
-        "org.apache.spark.sql.parquet"
-        | "org.apache.spark.sql.parquet.defaultsource"
-        | "org.apache.spark.sql.execution.datasources.parquet"
-        | "org.apache.spark.sql.execution.datasources.parquet.defaultsource"
-        | "org.apache.spark.sql.execution.datasources.parquet.parquetfileformat" => {
-            "parquet".to_string()
-        }
-        "org.apache.spark.sql.csv"
-        | "org.apache.spark.sql.csv.defaultsource"
-        | "org.apache.spark.sql.execution.datasources.csv"
-        | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
-        | "org.apache.spark.sql.execution.datasources.csv.csvfileformat" => "csv".to_string(),
-        "textfile"
-        | "org.apache.spark.sql.text"
-        | "org.apache.spark.sql.text.defaultsource"
-        | "org.apache.spark.sql.execution.datasources.text"
-        | "org.apache.spark.sql.execution.datasources.text.defaultsource"
-        | "org.apache.spark.sql.execution.datasources.text.textfileformat" => "text".to_string(),
-        "org.apache.spark.sql.avro"
-        | "org.apache.spark.sql.avro.defaultsource"
-        | "org.apache.spark.sql.avro.avrofileformat" => "avro".to_string(),
-        _ => normalized,
+    match HiveCatalogFormat::from_format(format) {
+        Ok(HiveCatalogFormat {
+            logical_format: "textfile",
+            ..
+        }) => "text".to_string(),
+        Ok(info) => info.logical_format.to_string(),
+        Err(_) => format.trim().to_ascii_lowercase(),
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn verify_concurrent_partition(
+    client: &Client,
+    catalog_id: Option<String>,
+    database_name: &str,
+    table: &str,
+    values: &[String],
+    inherit_lazy_simple: bool,
+    expected_table_format: &str,
+    table_csv_options: &[(String, String)],
+    expected_options: Option<&[(String, String)]>,
+    expected_location: Option<&str>,
+) -> CatalogResult<()> {
+    let winning = client
+        .get_partition()
+        .set_catalog_id(catalog_id)
+        .database_name(database_name)
+        .table_name(table)
+        .set_partition_values(Some(values.to_vec()))
+        .send()
+        .await
+        .map_err(|sdk_err| {
+            CatalogError::External(format!(
+                "Failed to verify existing Glue partition {:?} after AlreadyExistsException: {}",
+                values,
+                DisplayErrorContext(&sdk_err)
+            ))
+        })?
+        .partition
+        .ok_or_else(|| {
+            CatalogError::External(format!(
+                "Existing Glue partition {:?} returned empty descriptor after AlreadyExistsException",
+                values
+            ))
+        })?;
+    let winning_raw_location = winning
+        .storage_descriptor()
+        .and_then(|sd| sd.location())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let registered = registered_file_partition(winning, inherit_lazy_simple);
+    let winning_format = canonical_file_format(&registered.format.resolve(expected_table_format));
+    if winning_format != expected_table_format {
+        return Err(CatalogError::External(format!(
+            "Concurrent Glue partition {:?} was registered with incompatible format '{}' (expected '{}')",
+            values, winning_format, expected_table_format
+        )));
+    }
+    if winning_format == "csv"
+        && let Some(expected_options) = expected_options
+    {
+        let mut effective_options = table_csv_options.to_vec();
+        for (key, value) in &registered.read_options {
+            upsert_option(&mut effective_options, key.clone(), value.clone());
+        }
+        for (key, partition_val) in &effective_options {
+            if !is_csv_writer_compatible_option(key) {
+                continue;
+            }
+            let writer_val = expected_options
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str());
+            if !csv_option_value_matches(key, writer_val, partition_val) {
+                return Err(CatalogError::External(format!(
+                    "Concurrent Glue partition {:?} was registered with incompatible option '{}' \
+                    (partition expects '{}', writer uses '{}')",
+                    values,
+                    key,
+                    partition_val,
+                    writer_val.unwrap_or("<unset>")
+                )));
+            }
+        }
+    }
+    if let Some(expected_location) = expected_location {
+        let Some(actual_location) = winning_raw_location.as_deref() else {
+            return Err(CatalogError::External(format!(
+                "Concurrent Glue partition {:?} has no storage location (expected '{}')",
+                values, expected_location
+            )));
+        };
+        if normalize_location_for_comparison(actual_location)
+            != normalize_location_for_comparison(expected_location)
+        {
+            return Err(CatalogError::External(format!(
+                "Concurrent Glue partition {:?} was registered at '{}' instead of '{}'",
+                values, actual_location, expected_location
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -1778,13 +1839,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 true,
             );
             for (key, value) in &csv_option_overrides {
-                if let Some((_, existing)) =
-                    opts.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key))
-                {
-                    *existing = value.clone();
-                } else {
-                    opts.push((key.clone(), value.clone()));
-                }
+                upsert_option(&mut opts, key.clone(), value.clone());
             }
             opts
         } else {
@@ -1871,113 +1926,22 @@ impl CatalogProvider for GlueCatalogProvider {
                     .and_then(|detail| detail.error_code())
                     .unwrap_or_default();
                 if if_not_exists && code == "AlreadyExistsException" {
-                    let values = error.partition_values().to_vec();
-                    let winning = client
-                        .get_partition()
-                        .set_catalog_id(self.catalog_id())
-                        .database_name(&database_name)
-                        .table_name(table)
-                        .set_partition_values(Some(values.clone()))
-                        .send()
-                        .await
-                        .map_err(|sdk_err| {
-                            CatalogError::External(format!(
-                                "Failed to verify existing Glue partition {:?} after AlreadyExistsException: {}",
-                                values,
-                                DisplayErrorContext(&sdk_err)
-                            ))
-                        })?
-                        .partition
-                        .ok_or_else(|| {
-                            CatalogError::External(format!(
-                                "Existing Glue partition {:?} returned empty descriptor after AlreadyExistsException",
-                                values
-                            ))
-                        })?;
-                    let winning_raw_location = winning
-                        .storage_descriptor()
-                        .and_then(|sd| sd.location())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let registered = registered_file_partition(winning, inherit_lazy_simple);
-                    let winning_format =
-                        canonical_file_format(&registered.format.resolve(&expected_table_format));
-                    if winning_format != expected_table_format {
-                        return Err(CatalogError::External(format!(
-                            "Concurrent Glue partition {:?} was registered with incompatible format '{}' (expected '{}')",
-                            values, winning_format, expected_table_format
-                        )));
-                    }
-                    if winning_format == "csv"
-                        && let Some(expected_options) = expected_options_by_values.get(&values)
-                    {
-                        let mut effective_options = table_csv_options.clone();
-                        for (key, value) in &registered.read_options {
-                            if let Some((_, existing)) = effective_options
-                                .iter_mut()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                            {
-                                *existing = value.clone();
-                            } else {
-                                effective_options.push((key.clone(), value.clone()));
-                            }
-                        }
-                        for (key, partition_val) in &effective_options {
-                            if !is_csv_writer_compatible_option(key) {
-                                continue;
-                            }
-                            let writer_val = expected_options
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                                .map(|(_, v)| v.as_str());
-                            let matches = if key.eq_ignore_ascii_case("header") {
-                                writer_val.is_some_and(|v| {
-                                    match (parse_bool_option(v), parse_bool_option(partition_val)) {
-                                        (Some(a), Some(b)) => a == b,
-                                        _ => v.trim().eq_ignore_ascii_case(partition_val.trim()),
-                                    }
-                                })
-                            } else if key.eq_ignore_ascii_case("quote") {
-                                writer_val.is_some_and(|v| {
-                                    normalize_quote_option(v)
-                                        == normalize_quote_option(partition_val)
-                                })
-                            } else if key.eq_ignore_ascii_case("compression") {
-                                writer_val.is_some_and(|v| {
-                                    normalize_compression_option(v)
-                                        == normalize_compression_option(partition_val)
-                                })
-                            } else {
-                                writer_val == Some(partition_val.as_str())
-                            };
-                            if !matches {
-                                return Err(CatalogError::External(format!(
-                                    "Concurrent Glue partition {:?} was registered with incompatible option '{}' \
-                                    (partition expects '{}', writer uses '{}')",
-                                    values,
-                                    key,
-                                    partition_val,
-                                    writer_val.unwrap_or("<unset>")
-                                )));
-                            }
-                        }
-                    }
-                    if let Some(Some(expected_location)) = expected_locations.get(&values) {
-                        let Some(actual_location) = winning_raw_location.as_deref() else {
-                            return Err(CatalogError::External(format!(
-                                "Concurrent Glue partition {:?} has no storage location (expected '{}')",
-                                values, expected_location
-                            )));
-                        };
-                        if normalize_location_for_comparison(actual_location)
-                            != normalize_location_for_comparison(expected_location)
-                        {
-                            return Err(CatalogError::External(format!(
-                                "Concurrent Glue partition {:?} was registered at '{}' instead of '{}'",
-                                values, actual_location, expected_location
-                            )));
-                        }
-                    }
+                    let values = error.partition_values();
+                    verify_concurrent_partition(
+                        client,
+                        self.catalog_id(),
+                        &database_name,
+                        table,
+                        values,
+                        inherit_lazy_simple,
+                        &expected_table_format,
+                        &table_csv_options,
+                        expected_options_by_values.get(values).map(Vec::as_slice),
+                        expected_locations
+                            .get(values)
+                            .and_then(|loc| loc.as_deref()),
+                    )
+                    .await?;
                     continue;
                 }
                 let message = error

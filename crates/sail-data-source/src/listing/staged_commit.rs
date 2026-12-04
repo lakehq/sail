@@ -39,8 +39,8 @@ use crate::listing::catalog_commit::{
     PreparedCatalogCommit, PublishMoveOutcome, canonical_store_identity, delete_objects_by_store,
     delete_store_paths, execute_catalog_table_replace, finalize_catalog_partitions,
     is_commit_state_unknown, is_not_found_or_not_dir_error, is_staged_object, join_raw_path,
-    prepare_catalog_commit, probe_destination_exists, publish_object_to_store,
-    restore_moved_aside_by_store, same_physical_store, stage_aside_blockers_by_store,
+    prepare_catalog_commit, probe_uncertain_destinations, publish_object_to_store,
+    resolve_effective_store, restore_moved_aside_by_store, stage_aside_blockers_by_store,
 };
 use crate::listing::commit::{
     FileWriteOverwriteMode, WriteCommitGate, WriteCommitGates, commit_state_unknown, count_schema,
@@ -565,6 +565,12 @@ struct StagedCommitAbandonGuard {
     armed: bool,
 }
 
+enum AbandonAction {
+    None,
+    DeleteFiles(Vec<Path>),
+    SweepStaging { path: Path, local_fs_root: bool },
+}
+
 impl StagedCommitAbandonGuard {
     fn new(
         store: Arc<dyn ObjectStore>,
@@ -593,7 +599,10 @@ impl StagedCommitAbandonGuard {
         self.reported_files.clear();
     }
 
-    async fn cleanup(&mut self) {
+    fn take_abandon_action(&mut self) -> AbandonAction {
+        if !self.armed {
+            return AbandonAction::None;
+        }
         self.armed = false;
         let files = std::mem::take(&mut self.reported_files);
         if let Some(gate) = &self.gate {
@@ -602,49 +611,61 @@ impl StagedCommitAbandonGuard {
             // Job-wide staging cleanup is handled by `AbortedWriteCleanup` on job abort and
             // by post-publish `cleanup_staging` on commit completion.
             if !gate.persisted_input() && !gate.is_publishing() && !files.is_empty() {
-                let _ = delete_store_paths(&self.store, files).await;
+                AbandonAction::DeleteFiles(files)
+            } else {
+                AbandonAction::None
             }
         } else {
-            cleanup_staging(&self.store, &self.staging_path, self.local_fs_root).await;
+            AbandonAction::SweepStaging {
+                path: self.staging_path.clone(),
+                local_fs_root: self.local_fs_root,
+            }
+        }
+    }
+
+    async fn cleanup(&mut self) {
+        match self.take_abandon_action() {
+            AbandonAction::None => {}
+            AbandonAction::DeleteFiles(files) => {
+                let _ = delete_store_paths(&self.store, files).await;
+            }
+            AbandonAction::SweepStaging {
+                path,
+                local_fs_root,
+            } => {
+                cleanup_staging(&self.store, &path, local_fs_root).await;
+            }
         }
     }
 }
 
 impl Drop for StagedCommitAbandonGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        let action = self.take_abandon_action();
+        if matches!(action, AbandonAction::None) {
             return;
         }
-        let files = std::mem::take(&mut self.reported_files);
         let store = Arc::clone(&self.store);
-        if let Some(gate) = &self.gate {
-            if gate.persisted_input() || gate.is_publishing() || files.is_empty() {
-                return;
-            }
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => {
-                    runtime.spawn(async move {
-                        let _ = delete_store_paths(&store, files).await;
-                    });
-                }
-                Err(e) => log::warn!(
-                    "{} staged files under {} are not removed on drop: {e}",
-                    files.len(),
-                    self.staging_path
-                ),
-            }
-            return;
-        }
         let staging_path = self.staging_path.clone();
-        let local_fs_root = self.local_fs_root;
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
-                    cleanup_staging(&store, &staging_path, local_fs_root).await;
+                    match action {
+                        AbandonAction::None => {}
+                        AbandonAction::DeleteFiles(files) => {
+                            let _ = delete_store_paths(&store, files).await;
+                        }
+                        AbandonAction::SweepStaging {
+                            path,
+                            local_fs_root,
+                        } => {
+                            cleanup_staging(&store, &path, local_fs_root).await;
+                        }
+                    }
                 });
             }
             Err(e) => log::warn!(
-                "staged directory {} is not removed on drop: {e}",
+                "staged artifacts under {} are not removed on drop: {e}",
                 staging_path
             ),
         }
@@ -1172,24 +1193,21 @@ async fn publish_staged_commit(
 
     let outcomes: Vec<StagedPublishOutcome> = stream::iter(publish_items)
         .map(|(src, dest_store_url, dst)| async move {
-            let (effective_store, effective_store_url) =
-                if same_physical_store(table_store_url, &dest_store_url) {
-                    (Arc::clone(table_store), table_store_url.clone())
-                } else {
-                    let store = match stores_ref.get(&dest_store_url) {
-                        Some(store) => Arc::clone(store),
-                        None => match context.runtime_env().object_store(&dest_store_url) {
-                            Ok(store) => store,
-                            Err(err) => {
-                                return StagedPublishOutcome::Failed {
-                                    error: err,
-                                    uncertain: None,
-                                };
-                            }
-                        },
+            let (effective_store, effective_store_url) = match resolve_effective_store(
+                table_store,
+                table_store_url,
+                stores_ref,
+                context,
+                dest_store_url,
+            ) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    return StagedPublishOutcome::Failed {
+                        error: err,
+                        uncertain: None,
                     };
-                    (store, dest_store_url)
-                };
+                }
+            };
             match publish_object_to_store(
                 table_store,
                 table_store_url,
@@ -1238,20 +1256,7 @@ async fn publish_staged_commit(
     }
 
     if let Some(err) = publish_error {
-        let mut probe_error: Option<datafusion_common::DataFusionError> = None;
-        for (dest_store, dest_store_url, dst) in uncertain_dests {
-            match probe_destination_exists(&dest_store, &dst).await {
-                Ok(true) => {
-                    published.entry(dest_store_url).or_default().push(dst);
-                }
-                Ok(false) => {}
-                Err(probe_err) => {
-                    if probe_error.is_none() {
-                        probe_error = Some(probe_err);
-                    }
-                }
-            }
-        }
+        let probe_error = probe_uncertain_destinations(uncertain_dests, &mut published).await;
         let deleted = delete_objects_by_store(&stores, context, &published).await;
         let restored_aside =
             restore_moved_aside_by_store(&stores, context, &destinations, moved_aside).await;
