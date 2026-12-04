@@ -34,19 +34,21 @@ use tokio::sync::OnceCell;
 use crate::data_type::{arrow_to_glue_type, glue_type_to_arrow};
 use crate::{hive, iceberg, managed_table};
 
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
 fn normalize_location_for_comparison(location: &str) -> String {
     let trimmed = location.trim().trim_end_matches('/');
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        let rest = &trimmed[7..];
-        if let Some(after_host) = rest.strip_prefix("localhost/").or_else(|| {
-            (rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/")).then(|| &rest[10..])
-        }) {
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "file://") {
+        if let Some(after_host) = strip_ascii_prefix_ignore_case(rest, "localhost/") {
             format!("file:///{}", after_host.trim_end_matches('/'))
         } else {
             format!("file://{}", rest.trim_end_matches('/'))
         }
-    } else if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("file:/") {
-        let path = &trimmed[6..];
+    } else if let Some(path) = strip_ascii_prefix_ignore_case(trimmed, "file:/") {
         format!(
             "file:///{}",
             path.trim_start_matches('/').trim_end_matches('/')
@@ -344,15 +346,21 @@ impl GlueCatalogProvider {
             .and_then(|si| si.parameters())
         {
             for (key, value) in serde_params {
+                let lower = key.to_ascii_lowercase();
                 if matches!(
-                    key.to_ascii_lowercase().as_str(),
+                    lower.as_str(),
                     "pathglobfilter" | "path_glob_filter" | "recursivefilelookup" | "basepath"
                 ) {
                     let option = format!("option.{key}");
-                    if !properties
-                        .iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case(&option))
-                    {
+                    let is_glob_filter =
+                        matches!(lower.as_str(), "pathglobfilter" | "path_glob_filter");
+                    let has_existing = properties.iter().any(|(k, _)| {
+                        k.eq_ignore_ascii_case(&option)
+                            || (is_glob_filter
+                                && (k.eq_ignore_ascii_case("option.pathGlobFilter")
+                                    || k.eq_ignore_ascii_case("option.path_glob_filter")))
+                    });
+                    if !has_existing {
                         properties.push((option, value.clone()));
                     }
                 }
@@ -586,21 +594,18 @@ fn is_csv_writer_compatible_option(key: &str) -> bool {
 
 fn normalize_compression_option(value: &str) -> String {
     let trimmed = value.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.eq_ignore_ascii_case("uncompressed")
-    {
-        "UNCOMPRESSED".to_string()
-    } else {
-        trimmed.to_ascii_uppercase()
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "none" | "uncompressed" => "UNCOMPRESSED".to_string(),
+        "gz" | "gzip" => "GZIP".to_string(),
+        "bz2" | "bzip2" => "BZIP2".to_string(),
+        "zst" | "zstd" => "ZSTD".to_string(),
+        "xz" => "XZ".to_string(),
+        _ => trimmed.to_ascii_uppercase(),
     }
 }
 
 fn csv_table_property_matches_option(property_key: &str, option_key: &str) -> bool {
-    let Some(prop_option) = property_key.strip_prefix("option.").or_else(|| {
-        (property_key.len() > 7 && property_key[..7].eq_ignore_ascii_case("option."))
-            .then(|| &property_key[7..])
-    }) else {
+    let Some(prop_option) = strip_ascii_prefix_ignore_case(property_key, "option.") else {
         return false;
     };
     if prop_option.eq_ignore_ascii_case(option_key) {
@@ -623,9 +628,7 @@ fn csv_table_option_overrides(
     };
     let mut overrides: Vec<(String, String)> = Vec::new();
     for (key, value) in params {
-        let Some(opt) = key.strip_prefix("option.").or_else(|| {
-            (key.len() > 7 && key[..7].eq_ignore_ascii_case("option.")).then(|| &key[7..])
-        }) else {
+        let Some(opt) = strip_ascii_prefix_ignore_case(key, "option.") else {
             continue;
         };
         if let Some(canonical) = canonical_csv_option_name(opt) {
@@ -771,8 +774,11 @@ fn storage_uses_placeholder_lazy_simple(storage: Option<&StorageDescriptor>) -> 
 }
 
 fn table_uses_placeholder_lazy_simple(table: &Table) -> bool {
-    table_provider_format(table.parameters()).is_some()
-        && table_classification_format(table.parameters()).is_none()
+    let Some(provider) = table_provider_format(table.parameters()) else {
+        return false;
+    };
+    let canonical = canonical_file_format(&provider);
+    table_classification_format(table.parameters()).is_none_or(|c| c == canonical)
         && storage_uses_placeholder_lazy_simple(table.storage_descriptor())
 }
 
@@ -2748,5 +2754,24 @@ mod tests {
             super::normalize_location_for_comparison("s3n://bucket/a/b"),
             super::normalize_location_for_comparison("s3://bucket/a/b/")
         );
+        assert_eq!(
+            super::normalize_location_for_comparison("FILE:/tmp/s=café/"),
+            super::normalize_location_for_comparison("file://LOCALHOST/tmp/s=café")
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("file:///tp/s=café"),
+            "file:///tp/s=café"
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("/a中文测试"),
+            "file:///a中文测试"
+        );
+        assert!(!super::csv_table_property_matches_option(
+            "属性名称123",
+            "delimiter"
+        ));
+        assert_eq!(super::normalize_compression_option("gz"), "GZIP");
+        assert_eq!(super::normalize_compression_option("bz2"), "BZIP2");
+        assert_eq!(super::normalize_compression_option("zst"), "ZSTD");
     }
 }

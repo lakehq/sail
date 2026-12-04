@@ -151,7 +151,18 @@ pub(crate) async fn create_hive_table(
                 if let Some(version_id) = &expected_version_id {
                     update = update.version_id(version_id.clone());
                 }
-                if let Err(sdk_err) = update.send().await {
+                // Disable SDK automatic retries so a lost response after server-side commit
+                // surfaces as a transport error and enters readback confirmation instead of
+                // retrying with a stale version_id into ConcurrentModificationException.
+                let update_result = update
+                    .customize()
+                    .config_override(
+                        aws_sdk_glue::config::Config::builder()
+                            .retry_config(aws_sdk_glue::config::retry::RetryConfig::disabled()),
+                    )
+                    .send()
+                    .await;
+                if let Err(sdk_err) = update_result {
                     let err_detail = DisplayErrorContext(&sdk_err).to_string();
                     let service_err = sdk_err.as_service_error();
                     if service_err.is_some_and(|e| e.is_entity_not_found_exception()) {
@@ -267,39 +278,37 @@ pub(crate) async fn create_hive_table(
                     ));
                 }
 
-                // When partition keys are unchanged, list and drop all existing partitions after
-                // UpdateTable so concurrently registered partitions are also cleaned up and a
-                // rejected UpdateTable leaves the existing table and partitions untouched.
-                if !partition_keys_changed {
-                    let old_partitions =
-                        list_glue_partitions(client, provider.catalog_id(), &database_name, table)
-                            .await
-                            .map_err(|e| {
-                                CatalogError::CommitStateUnknown(
-                                    format!(
-                                        "Glue table '{database_name}.{table}' was replaced, \
-                                        but existing partitions could not be listed: {e}"
-                                    )
-                                    .into(),
+                // Always list and drop any remaining partitions after UpdateTable succeeds,
+                // including partitions concurrently registered between pre-drop and UpdateTable
+                // (Glue CreatePartition does not increment Table.VersionId).
+                let old_partitions =
+                    list_glue_partitions(client, provider.catalog_id(), &database_name, table)
+                        .await
+                        .map_err(|e| {
+                            CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Glue table '{database_name}.{table}' was replaced, \
+                                    but existing partitions could not be listed: {e}"
                                 )
-                            })?;
-                    let old_partition_values: Vec<Vec<String>> = old_partitions
-                        .into_iter()
-                        .map(|p| p.values().to_vec())
-                        .collect();
-                    if !old_partition_values.is_empty()
-                        && let Err(e) = provider
-                            .drop_file_partitions(database, table, old_partition_values, true)
-                            .await
-                    {
-                        return Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Glue table '{database_name}.{table}' was replaced, \
-                                but old partitions could not be dropped: {e}"
+                                .into(),
                             )
-                            .into(),
-                        ));
-                    }
+                        })?;
+                let old_partition_values: Vec<Vec<String>> = old_partitions
+                    .into_iter()
+                    .map(|p| p.values().to_vec())
+                    .collect();
+                if !old_partition_values.is_empty()
+                    && let Err(e) = provider
+                        .drop_file_partitions(database, table, old_partition_values, true)
+                        .await
+                {
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Glue table '{database_name}.{table}' was replaced, \
+                            but old partitions could not be dropped: {e}"
+                        )
+                        .into(),
+                    ));
                 }
 
                 return provider.get_table(database, table).await.map_err(|e| {
@@ -334,13 +343,25 @@ pub(crate) async fn create_hive_table(
     }
 
     let if_not_exists = mode.ignore_if_exists();
-    let result = client
+    let create_request = client
         .create_table()
         .set_catalog_id(provider.catalog_id())
         .database_name(&database_name)
-        .table_input(table_input)
-        .send()
-        .await;
+        .table_input(table_input);
+    let result = if mode.is_replace() {
+        // Disable SDK retries during replace so a lost response after server-side creation
+        // enters readback confirmation instead of retrying into AlreadyExistsException.
+        create_request
+            .customize()
+            .config_override(
+                aws_sdk_glue::config::Config::builder()
+                    .retry_config(aws_sdk_glue::config::retry::RetryConfig::disabled()),
+            )
+            .send()
+            .await
+    } else {
+        create_request.send().await
+    };
 
     match result {
         Ok(_) => {

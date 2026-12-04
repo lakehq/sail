@@ -76,13 +76,13 @@ pub(crate) fn canonical_compression_name(compression: CompressionTypeVariant) ->
 
 pub(crate) fn normalize_compression_option(value: &str) -> String {
     let trimmed = value.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.eq_ignore_ascii_case("uncompressed")
-    {
-        "UNCOMPRESSED".to_string()
-    } else {
-        trimmed.to_ascii_uppercase()
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "none" | "uncompressed" => "UNCOMPRESSED".to_string(),
+        "gz" | "gzip" => "GZIP".to_string(),
+        "bz2" | "bzip2" => "BZIP2".to_string(),
+        "zst" | "zstd" => "ZSTD".to_string(),
+        "xz" => "XZ".to_string(),
+        _ => trimmed.to_ascii_uppercase(),
     }
 }
 
@@ -444,9 +444,10 @@ pub(crate) async fn prepare_catalog_commit(
         }
     }
 
-    // Locations of existing partitions untouched by this write must not be overwritten or shared.
-    let mut protected_dirs: HashMap<(String, String), Vec<Path>> = HashMap::new();
-    let mut active_owners: HashMap<((String, String), Path), Vec<String>> = HashMap::new();
+    // Locations of existing partitions untouched by this write must not be overwritten,
+    // shared, or nested inside/outside a written partition location.
+    type StorePartitionDirs = HashMap<(String, String), Vec<(Path, Vec<String>)>>;
+    let mut protected_dirs: StorePartitionDirs = HashMap::new();
     for (values, existing_partition) in &existing_by_values {
         if written_partitions.contains_key(values) || to_drop_set.contains(values) {
             continue;
@@ -456,18 +457,22 @@ pub(crate) async fn prepare_catalog_commit(
         };
         let (store_url, dir_path) = parse_store_and_path(location)?;
         let store_id = canonical_store_identity(&store_url);
-        active_owners
-            .entry((store_id.clone(), dir_path.clone()))
-            .or_insert_with(|| values.clone());
-        protected_dirs.entry(store_id).or_default().push(dir_path);
+        protected_dirs
+            .entry(store_id)
+            .or_default()
+            .push((dir_path, values.clone()));
     }
 
-    // Reject writes whose resolved destination directory is already owned by another partition.
-    let mut claimed_destinations: HashMap<((String, String), Path), Vec<String>> =
-        HashMap::with_capacity(resolved_written_dirs.len());
+    // Reject writes whose resolved destination directory equals or overlaps with an untouched
+    // partition location or another partition written in the same commit.
+    let mut claimed_destinations: StorePartitionDirs = HashMap::new();
     for (values, (dest_store_url, dest_dir)) in &resolved_written_dirs {
-        let key = (canonical_store_identity(dest_store_url), dest_dir.clone());
-        if let Some(owner) = active_owners.get(&key) {
+        let store_id = canonical_store_identity(dest_store_url);
+        if let Some(dirs) = protected_dirs.get(&store_id)
+            && let Some((_, owner)) = dirs.iter().find(|(protected_dir, _)| {
+                is_under_prefix(dest_dir, protected_dir) || is_under_prefix(protected_dir, dest_dir)
+            })
+        {
             return exec_err!(
                 "cannot write partition {:?} to location '{}/{}' because it is already owned by partition {:?}",
                 values,
@@ -476,15 +481,19 @@ pub(crate) async fn prepare_catalog_commit(
                 owner
             );
         }
-        if let Some(other) = claimed_destinations.insert(key, values.clone()) {
+        let claimed = claimed_destinations.entry(store_id).or_default();
+        if let Some((_, other)) = claimed.iter().find(|(claimed_dir, _)| {
+            is_under_prefix(dest_dir, claimed_dir) || is_under_prefix(claimed_dir, dest_dir)
+        }) {
             return exec_err!(
-                "cannot write partitions {:?} and {:?} to the same location '{}/{}'",
+                "cannot write partitions {:?} and {:?} to overlapping location '{}/{}'",
                 other,
                 values,
                 dest_store_url.as_str().trim_end_matches('/'),
                 dest_dir
             );
         }
+        claimed.push((dest_dir.clone(), values.clone()));
     }
 
     // On multipart object stores, relocating a partition to a custom location completes the
@@ -501,7 +510,7 @@ pub(crate) async fn prepare_catalog_commit(
             if let Some(dirs) = protected_dirs.get(&table_store_id)
                 && dirs
                     .iter()
-                    .any(|protected_dir| is_under_prefix(default_dir, protected_dir))
+                    .any(|(protected_dir, _)| is_under_prefix(default_dir, protected_dir))
             {
                 return exec_err!(
                     "cannot relocate multipart upload for partition {:?} because its default path \
@@ -598,14 +607,18 @@ pub(crate) async fn prepare_catalog_commit(
         let mut seen_old: HashMap<(String, String), HashSet<Path>> = HashMap::new();
         for ((store_id, dir), store_url) in dirs_to_clear {
             let protected = protected_dirs.get(&store_id);
-            if protected.is_some_and(|dirs| dirs.iter().any(|protected_dir| protected_dir == &dir))
-            {
+            if protected.is_some_and(|dirs| {
+                dirs.iter()
+                    .any(|(protected_dir, _)| is_under_prefix(&dir, protected_dir))
+            }) {
                 continue;
             }
             let overlapping_protected: Vec<&Path> = protected
                 .map(|dirs| {
                     dirs.iter()
-                        .filter(|protected_dir| is_under_prefix(protected_dir, &dir))
+                        .filter_map(|(protected_dir, _)| {
+                            is_under_prefix(protected_dir, &dir).then_some(protected_dir)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -997,7 +1010,7 @@ pub(crate) async fn probe_destination_exists(
 ) -> Result<bool> {
     match dest_store.head(dst).await {
         Ok(_) => Ok(true),
-        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(err) if is_not_found_or_not_dir_error(&err) => Ok(false),
         Err(err) => Err(err.into()),
     }
 }
@@ -1071,7 +1084,7 @@ async fn infer_partition_compression(
         if filename.starts_with('.') || filename.starts_with('_') {
             continue;
         }
-        let path = object.location.as_ref();
+        let path_bytes = object.location.as_ref().as_bytes();
         let compression = [
             CompressionTypeVariant::GZIP,
             CompressionTypeVariant::BZIP2,
@@ -1081,7 +1094,9 @@ async fn infer_partition_compression(
         .into_iter()
         .find(|variant| {
             let ext = FileCompressionType::from(*variant).get_ext();
-            path.len() >= ext.len() && path[path.len() - ext.len()..].eq_ignore_ascii_case(&ext)
+            let ext_bytes = ext.as_bytes();
+            path_bytes.len() >= ext_bytes.len()
+                && path_bytes[path_bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
         })
         .unwrap_or(CompressionTypeVariant::UNCOMPRESSED);
         match inferred {
@@ -1423,5 +1438,29 @@ mod tests {
         .unwrap();
         assert_eq!(noop, PublishMoveOutcome::Renamed);
         assert!(store.head(&dst_path).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn infer_partition_compression_handles_non_ascii_utf8_paths() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dir = Path::from("tbl/p=1");
+        let non_ascii = Path::from("tbl/p=1/data_é.c");
+        let cjk = Path::from("tbl/p=1/日本語");
+        store
+            .put(&non_ascii, b"a\n".as_slice().into())
+            .await
+            .unwrap();
+        store.put(&cjk, b"b\n".as_slice().into()).await.unwrap();
+
+        let inferred = super::infer_partition_compression(&store, &dir, "csv", &["1".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            inferred,
+            Some(datafusion_common::parsers::CompressionTypeVariant::UNCOMPRESSED)
+        );
+        assert_eq!(super::normalize_compression_option("gz"), "GZIP");
+        assert_eq!(super::normalize_compression_option("bz2"), "BZIP2");
+        assert_eq!(super::normalize_compression_option("zst"), "ZSTD");
     }
 }
