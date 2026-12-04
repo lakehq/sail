@@ -213,23 +213,24 @@ async fn delete_candidates(
     let mut deleted = 0;
     // Bound the interval between identity checks and deletion while allowing backend batching.
     for batch in candidates.chunks(1000) {
-        let checks = batch
-            .iter()
-            .filter(|candidate| !protected.contains(&candidate.location))
-            .map(|candidate| {
-                let store = store.clone();
-                let candidate = candidate.clone();
-                async move {
-                    let current = match store.head(&candidate.location).await {
-                        Ok(meta) => meta,
-                        Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                        Err(error) => return Err(error),
-                    };
-                    Ok(same_listed_object(&candidate, &current)
-                        .then(|| candidate.location.clone()))
-                }
-            })
-            .collect::<Vec<_>>();
+        let checks =
+            batch
+                .iter()
+                .filter(|candidate| !protected.contains(&candidate.location))
+                .map(|candidate| {
+                    let store = store.clone();
+                    let candidate = candidate.clone();
+                    async move {
+                        let current = match store.head(&candidate.location).await {
+                            Ok(meta) => meta,
+                            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                            Err(error) => return Err(error),
+                        };
+                        Ok(same_listed_object(&candidate, &current)
+                            .then(|| candidate.location.clone()))
+                    }
+                })
+                .collect::<Vec<_>>();
         let locations = stream::iter(checks)
             .buffer_unordered(concurrency.max(1))
             .try_filter_map(|path| futures::future::ready(Ok(path)))
