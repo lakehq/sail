@@ -957,6 +957,9 @@ def test_rest_empty_create_or_replace_table_without_as_select(spark, iceberg_res
     assert created.get("snapshots", []) == []
     assert spark.sql(f"SELECT id, val FROM {name}").collect() == []
 
+    spark.sql(f"REPLACE TABLE {name} (id INT NOT NULL, val STRING) USING iceberg").collect()
+    assert _load_table(iceberg_rest_endpoint, table)["metadata"].get("snapshots", []) == []
+
     # Insert a row so we can verify empty replacement clears current data while keeping history
     spark.sql(f"INSERT INTO {name} VALUES (1, 'before')").collect()
     before_replace = _load_table(iceberg_rest_endpoint, table)["metadata"]
@@ -972,7 +975,11 @@ def test_rest_empty_create_or_replace_table_without_as_select(spark, iceberg_res
     assert replaced["table-uuid"] == created["table-uuid"]
     assert _current_schema_field_names(replaced) == ["k", "p"]
     assert replaced["properties"].get("custom.empty") == "yes"
-    assert len(replaced["snapshots"]) == 1
+    snapshot = _current_snapshot(replaced)
+    assert replaced["refs"]["main"]["snapshot-id"] == snapshot["snapshot-id"] != before_replace["current-snapshot-id"]
+    assert snapshot.get("parent-snapshot-id") is None
+    assert len(replaced["snapshots"]) == 2
+    assert before_replace["snapshots"][0] in replaced["snapshots"]
     assert spark.sql(f"SELECT k, p FROM {name}").collect() == []
 
     # New inserts work on the replaced empty table

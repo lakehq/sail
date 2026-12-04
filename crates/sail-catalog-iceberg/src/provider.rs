@@ -1906,7 +1906,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         .execution;
         let authority = if existing {
             ReplacementAuthority::IcebergRestExisting {
-                retain_main_ref: false,
                 metadata_json,
                 metadata_location: metadata_location.ok_or_else(|| {
                     CatalogError::InvalidArgument(

@@ -8235,7 +8235,6 @@ mod tests {
                 .map_err(|error| plan_datafusion_err!("{error}"))?;
             rest.catalog.authority = if existing {
                 ReplacementAuthority::IcebergRestExisting {
-                    retain_main_ref: true,
                     metadata_json,
                     metadata_location: "s3://warehouse/table/metadata/catalog.json".into(),
                     execution,

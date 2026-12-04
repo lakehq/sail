@@ -784,22 +784,6 @@ pub(crate) fn rest_table_changes(
             updates: properties,
         });
     }
-    let retain_main_ref = matches!(
-        authority,
-        ReplacementAuthority::IcebergRestExisting {
-            retain_main_ref: true,
-            ..
-        }
-    );
-    if !create
-        && !retain_main_ref
-        && (base.refs.contains_key(MAIN_BRANCH)
-            || base.current_snapshot_id.is_some_and(|id| id >= 0))
-    {
-        updates.push(TableUpdate::RemoveSnapshotRef {
-            ref_name: MAIN_BRANCH.into(),
-        });
-    }
     Ok((requirements, updates))
 }
 
@@ -1246,17 +1230,18 @@ pub(crate) async fn commit_empty_replacement(
         ReplacementAuthority::IcebergRestExisting {
             metadata_json,
             execution,
-            retain_main_ref,
             ..
         } => {
-            let retain_main_ref = *retain_main_ref;
             let mut base: TableMetadata = serde_json::from_str(metadata_json)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             let execution = execution.clone();
             let mut replacement =
                 prepare_replacement(&table_url, catalog, None, Some(&base), &input_schema)?;
             register_replacement_layout(context, &mut replacement, &mut base).await?;
-            if retain_main_ref && base.current_snapshot_id.is_some_and(|id| id >= 0) {
+            // Publish an empty snapshot so the catalog and metadata file agree on main.
+            if base.current_snapshot_id.is_some_and(|id| id >= 0)
+                || base.refs.contains_key(MAIN_BRANCH)
+            {
                 let object_store = context
                     .runtime_env()
                     .object_store_registry
@@ -1467,7 +1452,6 @@ mod tests {
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         catalog.authority = if existing {
             ReplacementAuthority::IcebergRestExisting {
-                retain_main_ref: false,
                 metadata_json,
                 metadata_location: "memory:///table/metadata/catalog.json".into(),
                 execution,
@@ -1590,7 +1574,7 @@ mod tests {
             Field::new("replacement", DataType::Int64, false),
         ]);
         let request = rest_catalog(true, &base)?;
-        let mut replacement = prepare_replacement(
+        let replacement = prepare_replacement(
             &Url::parse("memory:///table")?,
             request,
             None,
@@ -1635,7 +1619,7 @@ mod tests {
         let remove_main = TableUpdate::RemoveSnapshotRef {
             ref_name: MAIN_BRANCH.into(),
         };
-        assert!(updates.contains(&remove_main));
+        assert!(!updates.contains(&remove_main));
         let properties = updates
             .iter()
             .find_map(|update| match update {
@@ -1648,21 +1632,6 @@ mod tests {
             update,
             TableUpdate::SetLocation { .. } | TableUpdate::AssignUuid { .. }
         )));
-        let ReplacementAuthority::IcebergRestExisting {
-            retain_main_ref, ..
-        } = &mut replacement.catalog.authority
-        else {
-            return Err("expected existing REST table".into());
-        };
-        *retain_main_ref = true;
-        let (retained_requirements, retained_updates) =
-            rest_replacement_changes(&replacement, &base)?;
-        assert_eq!(retained_requirements, requirements);
-        let expected = updates
-            .into_iter()
-            .filter(|update| update != &remove_main)
-            .collect::<Vec<_>>();
-        assert_eq!(retained_updates, expected);
         Ok(())
     }
 
