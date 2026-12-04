@@ -596,12 +596,15 @@ impl DeltaWriterExec {
         {
             return Ok(());
         }
-        let Some(planned_metadata) = write_context.initial_actions.iter().find_map(|action| {
-            match action {
-                Action::Metadata(metadata) => Some(metadata),
-                _ => None,
-            }
-        }) else {
+        let Some(planned_metadata) =
+            write_context
+                .initial_actions
+                .iter()
+                .find_map(|action| match action {
+                    Action::Metadata(metadata) => Some(metadata),
+                    _ => None,
+                })
+        else {
             return Ok(());
         };
         let existing_schema = existing_metadata
@@ -640,8 +643,10 @@ impl DeltaWriterExec {
                 .with_schema(&existing_schema)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             if let Some(max_id) = &max_column_id {
-                updated = updated
-                    .add_config_key("delta.columnMapping.maxColumnId".to_string(), max_id.clone());
+                updated = updated.add_config_key(
+                    "delta.columnMapping.maxColumnId".to_string(),
+                    max_id.clone(),
+                );
             }
             Ok(updated)
         };
@@ -1957,10 +1962,25 @@ mod tests {
         // Simulate DeltaWrite planned before v0 existed (gets different random UUIDs).
         let planned_config =
             HashMap::from([("delta.columnMapping.mode".to_string(), "id".to_string())]);
+        let options = DeltaWriterExecOptions {
+            target_file_size: 1,
+            write_batch_size: std::num::NonZeroUsize::MIN,
+            merge_schema: false,
+            change_data: false,
+            merge_change_data_preimage: None,
+            change_data_row_tags: false,
+            merge_on_read: false,
+            overwrite_schema: false,
+            replace_where: None,
+            generation_expressions: HashMap::new(),
+            default_expressions: HashMap::new(),
+            target_nullability: HashMap::new(),
+            identity_columns: HashMap::new(),
+        };
         let mut write_context = prepare_delta_write_context(
             &table_url,
             None,
-            &DeltaWriterExecOptions::default(),
+            &options,
             &planned_config,
             &["grp".to_string()],
             &PhysicalSinkMode::ErrorIfExists,
@@ -1991,7 +2011,10 @@ mod tests {
             .unwrap()
             .physical_name(ColumnMappingMode::Id)
             .to_string();
-        assert_eq!(write_context.physical_partition_columns, vec![v0_grp_physical]);
+        assert_eq!(
+            write_context.physical_partition_columns,
+            vec![v0_grp_physical]
+        );
         let adopted_meta = write_context
             .initial_actions
             .iter()

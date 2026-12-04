@@ -143,7 +143,8 @@ fn parse_i64(config: &HashMap<String, String>, key: &str) -> Option<i64> {
 }
 
 fn is_valid_http_endpoint(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
+    Url::parse(url)
+        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
 }
 
 fn merge_configs(
@@ -293,7 +294,11 @@ fn extract_adls_credential(
                     .iter()
                     .find(|(suffix, _)| suffix.eq_ignore_ascii_case(short_account))
             })
-            .or_else(|| (sas_entries.len() == 1).then(|| sas_entries.first()).flatten())
+            .or_else(|| {
+                (sas_entries.len() == 1)
+                    .then(|| sas_entries.first())
+                    .flatten()
+            })
             .copied()
     } else if sas_entries.len() == 1 {
         sas_entries.first().copied()
@@ -430,8 +435,11 @@ pub(crate) fn extract_table_storage_credentials(
         }
     }
 
-    let mut result =
-        Vec::with_capacity(additional.len().saturating_add(usize::from(best_table_match.is_some())));
+    let mut result = Vec::with_capacity(
+        additional
+            .len()
+            .saturating_add(usize::from(best_table_match.is_some())),
+    );
     if let Some((_, credentials)) = best_table_match {
         result.push(ScopedTableStorageCredentials {
             location: trimmed_table_location.to_string(),
@@ -926,8 +934,12 @@ mod tests {
         );
 
         // Legacy table_config fallback when storage-credentials is None or empty.
-        let legacy =
-            extract_table_storage_credentials(location, &catalog_props, Some(&table_cfg), Some(&[]));
+        let legacy = extract_table_storage_credentials(
+            location,
+            &catalog_props,
+            Some(&table_cfg),
+            Some(&[]),
+        );
         assert_eq!(
             legacy[0].credentials.credential,
             StorageCredential::S3 {

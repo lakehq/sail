@@ -2242,7 +2242,9 @@ impl VendedObjectStores {
         } else {
             for route in routes {
                 let key = (owner.to_string(), Self::canonical_place(&route.location));
-                session.routes.insert(key, SessionRoute { version, ..route });
+                session
+                    .routes
+                    .insert(key, SessionRoute { version, ..route });
             }
             true
         };
@@ -3835,8 +3837,10 @@ mod tests {
             );
             apply(&routes);
             assert_eq!(
-                worker.session().routes
-                    [&("table".to_string(), VendedObjectStores::canonical_place(&items))]
+                worker.session().routes[&(
+                    "table".to_string(),
+                    VendedObjectStores::canonical_place(&items)
+                )]
                     .version,
                 version
             );
@@ -4672,9 +4676,18 @@ mod tests {
         store_a.put(&data_path, "data".into()).await.unwrap();
         store_b.put(&ext_path, "ext".into()).await.unwrap();
 
-        assert_eq!(paths(root_store.as_ref(), None).await, vec![meta_path.to_string()]);
-        assert_eq!(paths(sub_store.as_ref(), None).await, vec![data_path.to_string()]);
-        assert_eq!(paths(ext_store.as_ref(), None).await, vec![ext_path.to_string()]);
+        assert_eq!(
+            paths(root_store.as_ref(), None).await,
+            vec![meta_path.to_string()]
+        );
+        assert_eq!(
+            paths(sub_store.as_ref(), None).await,
+            vec![data_path.to_string()]
+        );
+        assert_eq!(
+            paths(ext_store.as_ref(), None).await,
+            vec![ext_path.to_string()]
+        );
 
         // `credentials(&request)` looks up by `(owner, canonical_place)` and longest-prefix fallback.
         let routes = stores.routes().unwrap();
@@ -4683,7 +4696,10 @@ mod tests {
         for (loc, expected_key) in [
             ("s3://bucket-a/warehouse/db/t1", "key-root"),
             ("s3a://bucket-a/warehouse/db/t1/data/", "key-sub"),
-            ("s3://bucket-a/warehouse/db/t1/data/part-0.parquet", "key-sub"),
+            (
+                "s3://bucket-a/warehouse/db/t1/data/part-0.parquet",
+                "key-sub",
+            ),
             ("s3://bucket-a/warehouse/db/t1/metadata/v1.json", "key-root"),
             ("s3://bucket-b/external/imported", "key-ext"),
             ("s3://bucket-b/external/imported/part-1.parquet", "key-ext"),
@@ -4739,28 +4755,37 @@ mod tests {
         let session_registry = registry();
         let (fetch, _) = counting_fetch(None);
         let now = now_ms();
-        let cred = |key: &str, exp_offset_ms: i64, endpoint: Option<&str>| TableStorageCredentials {
-            credential: StorageCredential::S3 {
-                access_key_id: key.to_string(),
-                secret_access_key: "secret-value".to_string(),
-                session_token: Some("token-value".to_string()),
-                endpoint: endpoint.map(|url| S3Endpoint {
-                    url: url.to_string(),
-                    region: Some("us-east-1".to_string()),
-                    path_style_access: Some(true),
-                }),
-            },
-            expires_at_ms: Some(now + exp_offset_ms),
-            access: StorageAccess::ReadWrite,
-        };
+        let cred =
+            |key: &str, exp_offset_ms: i64, endpoint: Option<&str>| TableStorageCredentials {
+                credential: StorageCredential::S3 {
+                    access_key_id: key.to_string(),
+                    secret_access_key: "secret-value".to_string(),
+                    session_token: Some("token-value".to_string()),
+                    endpoint: endpoint.map(|url| S3Endpoint {
+                        url: url.to_string(),
+                        region: Some("us-east-1".to_string()),
+                        path_style_access: Some(true),
+                    }),
+                },
+                expires_at_ms: Some(now + exp_offset_ms),
+                access: StorageAccess::ReadWrite,
+            };
 
         stores
             .install_all(
                 &session_registry,
                 "t1",
                 vec![
-                    (root.clone(), cred("root-v1", 600_000, Some("http://s3:9000")), fetch.clone()),
-                    (sub.clone(), cred("sub-v1", 600_000, Some("http://s3:9000")), fetch.clone()),
+                    (
+                        root.clone(),
+                        cred("root-v1", 600_000, Some("http://s3:9000")),
+                        fetch.clone(),
+                    ),
+                    (
+                        sub.clone(),
+                        cred("sub-v1", 600_000, Some("http://s3:9000")),
+                        fetch.clone(),
+                    ),
                 ],
             )
             .unwrap();
@@ -4813,8 +4838,16 @@ mod tests {
                 &session_registry,
                 "t1",
                 vec![
-                    (root.clone(), cred("root-v3", 1_200_000, Some("http://s3-other:9000")), fetch.clone()),
-                    (sub.clone(), cred("sub-v3", 1_200_000, Some("http://s3-other:9000")), fetch.clone()),
+                    (
+                        root.clone(),
+                        cred("root-v3", 1_200_000, Some("http://s3-other:9000")),
+                        fetch.clone(),
+                    ),
+                    (
+                        sub.clone(),
+                        cred("sub-v3", 1_200_000, Some("http://s3-other:9000")),
+                        fetch.clone(),
+                    ),
                 ],
             )
             .unwrap();
@@ -4917,9 +4950,18 @@ mod tests {
         store_a.put(&data_path, "data".into()).await.unwrap();
         store_b.put(&ext_path, "ext".into()).await.unwrap();
 
-        assert_eq!(paths(worker_root.as_ref(), None).await, vec![meta_path.to_string()]);
-        assert_eq!(paths(worker_sub.as_ref(), None).await, vec![data_path.to_string()]);
-        assert_eq!(paths(worker_ext.as_ref(), None).await, vec![ext_path.to_string()]);
+        assert_eq!(
+            paths(worker_root.as_ref(), None).await,
+            vec![meta_path.to_string()]
+        );
+        assert_eq!(
+            paths(worker_sub.as_ref(), None).await,
+            vec![data_path.to_string()]
+        );
+        assert_eq!(
+            paths(worker_ext.as_ref(), None).await,
+            vec![ext_path.to_string()]
+        );
 
         // Drop `ext` while keeping `root` and `sub` at version 1 in a crafted snapshot:
         // `root` and `sub` must remain installed without rebuilding.
@@ -4934,7 +4976,10 @@ mod tests {
         assert!(!worker.contains(&ext, "t1"));
         let before_count = created_keys.lock().unwrap().len();
         store_a
-            .put(&Path::from("warehouse/t1/data/part-2.parquet"), "data2".into())
+            .put(
+                &Path::from("warehouse/t1/data/part-2.parquet"),
+                "data2".into(),
+            )
             .await
             .unwrap();
         assert_eq!(created_keys.lock().unwrap().len(), before_count);

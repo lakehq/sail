@@ -125,7 +125,10 @@ impl CatalogConfig<'_> {
         let value = self
             .properties
             .get(REST_CATALOG_PROP_ACCESS_DELEGATION)
-            .or_else(|| self.properties.get(REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION))
+            .or_else(|| {
+                self.properties
+                    .get(REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION)
+            })
             .or_else(|| {
                 self.properties
                     .iter()
@@ -2371,7 +2374,8 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     catalog_config,
                     &result,
                 );
-                let initial_credentials = Self::extract_initial_credentials(catalog_config, &result);
+                let initial_credentials =
+                    Self::extract_initial_credentials(catalog_config, &result);
                 (rest_session, initial_credentials)
             }
         };
@@ -7370,9 +7374,15 @@ mod tests {
                 "format-version": 2,
                 "table-uuid": "12345678-1234-1234-1234-123456789012",
                 "location": location,
+                "last-sequence-number": 0,
+                "last-updated-ms": 1,
+                "last-column-id": 1,
                 "current-schema-id": 0,
                 "default-spec-id": 0,
+                "last-partition-id": 999,
                 "partition-specs": [{ "spec-id": 0, "fields": [] }],
+                "default-sort-order-id": 0,
+                "sort-orders": [{ "order-id": 0, "fields": [] }],
                 "schemas": [
                     {
                         "type": "struct",
@@ -7404,7 +7414,7 @@ mod tests {
 
     #[tokio::test]
     async fn vended_credentials_refresh_uses_load_credentials_when_advertised_and_preserves_s3_defaults()
-    {
+     {
         use sail_common_datafusion::catalog::{S3Endpoint, StorageAccess, StorageCredential};
 
         let server = MockServer::start().await;
@@ -7520,12 +7530,14 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v1/namespaces/db1/tables/tbl1"))
             .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vended_table_response(
-                "s3://bucket/warehouse/db1/tbl1",
-                "ASIA-FROM-LOAD",
-                "secret-from-load",
-                Some("tok-from-load"),
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vended_table_response(
+                    "s3://bucket/warehouse/db1/tbl1",
+                    "ASIA-FROM-LOAD",
+                    "secret-from-load",
+                    Some("tok-from-load"),
+                )),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -7599,12 +7611,14 @@ mod tests {
             Mock::given(method("GET"))
                 .and(path("/v1/namespaces/db1/tables/tbl1"))
                 .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(vended_table_response(
-                    "s3://bucket/warehouse/db1/tbl1",
-                    "ASIA-FALLBACK",
-                    "fallback-secret",
-                    Some("fallback-tok"),
-                )))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(vended_table_response(
+                        "s3://bucket/warehouse/db1/tbl1",
+                        "ASIA-FALLBACK",
+                        "fallback-secret",
+                        Some("fallback-tok"),
+                    )),
+                )
                 .expect(2)
                 .mount(&server)
                 .await;
@@ -7731,12 +7745,14 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v1/namespaces/db1/tables/tbl1"))
             .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vended_table_response(
-                "s3://bucket/warehouse/db1/tbl1",
-                "ASIA-HDR",
-                "hdr-secret",
-                Some("hdr-tok"),
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vended_table_response(
+                    "s3://bucket/warehouse/db1/tbl1",
+                    "ASIA-HDR",
+                    "hdr-secret",
+                    Some("hdr-tok"),
+                )),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -7793,19 +7809,21 @@ mod tests {
                     .and_then(|v| v.get("stage-create").and_then(serde_json::Value::as_bool))
                     == Some(false)
             })
-            .respond_with(ResponseTemplate::new(200).set_body_json(vended_table_response(
-                "s3://bucket/warehouse/db1/t_ctas",
-                "ASIA-CTAS",
-                "ctas-secret",
-                Some("ctas-tok"),
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vended_table_response(
+                    "s3://bucket/warehouse/db1/tctas",
+                    "ASIA-CTAS",
+                    "ctas-secret",
+                    Some("ctas-tok"),
+                )),
+            )
             .expect(1)
             .mount(&ctx.server)
             .await;
 
         let (_, creds) = ctx
             .catalog
-            .create_table_with_credentials(&namespace, "t_ctas", simple_create_table_options())
+            .create_table_with_credentials(&namespace, "tctas", simple_create_table_options())
             .await
             .unwrap();
         let creds = creds.unwrap();
@@ -7820,7 +7838,7 @@ mod tests {
 
         // 2. `stage_table_replacement` (`stage-create: true` for missing table)
         Mock::given(method("GET"))
-            .and(path(ctx.path("/namespaces/db1/tables/t_staged")))
+            .and(path(ctx.path("/namespaces/db1/tables/tstaged")))
             .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
             .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
                 "error": {
@@ -7842,12 +7860,14 @@ mod tests {
                     .and_then(|v| v.get("stage-create").and_then(serde_json::Value::as_bool))
                     == Some(true)
             })
-            .respond_with(ResponseTemplate::new(200).set_body_json(vended_table_response(
-                "s3://bucket/warehouse/db1/t_staged",
-                "ASIA-STAGED",
-                "staged-secret",
-                Some("staged-tok"),
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vended_table_response(
+                    "s3://bucket/warehouse/db1/tstaged",
+                    "ASIA-STAGED",
+                    "staged-secret",
+                    Some("staged-tok"),
+                )),
+            )
             .expect(1)
             .mount(&ctx.server)
             .await;
@@ -7858,7 +7878,7 @@ mod tests {
             .catalog
             .stage_table_replacement(
                 &namespace,
-                "t_staged",
+                "tstaged",
                 StageTableOptions::Definition(replace_options),
             )
             .await
@@ -7890,14 +7910,16 @@ mod tests {
         let access_key = "ASIA-ACCESS-KEY-777";
 
         Mock::given(method("GET"))
-            .and(path(ctx.path("/namespaces/db1/tables/secret_tbl")))
+            .and(path(ctx.path("/namespaces/db1/tables/secrettbl")))
             .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vended_table_response(
-                "s3://bucket/warehouse/db1/secret_tbl",
-                access_key,
-                secret_key,
-                Some(secret_token),
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vended_table_response(
+                    "s3://bucket/warehouse/db1/secrettbl",
+                    access_key,
+                    secret_key,
+                    Some(secret_token),
+                )),
+            )
             .expect(3)
             .mount(&ctx.server)
             .await;
@@ -7906,9 +7928,9 @@ mod tests {
             .catalog
             .get_lakehouse_table(
                 &namespace,
-                "secret_tbl",
+                "secrettbl",
                 sail_catalog::lakehouse::ResolveLakehouseTableRequest {
-                    catalog_table: vec!["rest".into(), "db1".into(), "secret_tbl".into()],
+                    catalog_table: vec!["rest".into(), "db1".into(), "secrettbl".into()],
                     operation: LakehouseOperation::Read,
                     requested_format: Some(LakehouseFormat::Iceberg),
                     options: vec![],
@@ -7922,7 +7944,7 @@ mod tests {
         reload_request.context.rest_session = None;
         let session = ctx
             .catalog
-            .begin_table_access(&namespace, "secret_tbl", reload_request)
+            .begin_table_access(&namespace, "secrettbl", reload_request)
             .await
             .unwrap();
         assert!(session.initial_credentials.is_some());
@@ -7933,7 +7955,7 @@ mod tests {
             .catalog
             .stage_table_replacement(
                 &namespace,
-                "secret_tbl",
+                "secrettbl",
                 StageTableOptions::Definition(replace_options),
             )
             .await

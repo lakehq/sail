@@ -4456,10 +4456,7 @@ mod tests {
                 "true".to_string(),
             ),
             ("delta.appendOnly".to_string(), "true".to_string()),
-            (
-                "delta.enableChangeDataFeed".to_string(),
-                "true".to_string(),
-            ),
+            ("delta.enableChangeDataFeed".to_string(), "true".to_string()),
             ("clusteringColumns".to_string(), "[[\"id\"]]".to_string()),
             (
                 "delta.clusteringColumns".to_string(),

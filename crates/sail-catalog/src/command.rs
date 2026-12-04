@@ -1294,7 +1294,12 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
             .status
             .location
             .as_deref()
-            .or(create_plan.table.execution.table_identity.table_uri.as_deref())
+            .or(create_plan
+                .table
+                .execution
+                .table_identity
+                .table_uri
+                .as_deref())
             .map(|location| InitialStorageCredentials::from_single(location, credentials))
             .unwrap_or(InitialStorageCredentials::NotProvided),
         None if create_plan.table.execution.format

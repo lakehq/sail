@@ -710,6 +710,14 @@ impl PlanResolver<'_> {
                         is_write_precondition: true,
                         staged: None,
                     };
+                    if let Some(data_source) = self
+                        .ctx
+                        .extension::<DataSourceRegistry>()?
+                        .get_data_source_if_registered(&write_format)?
+                    {
+                        data_source
+                            .validate_write_options(&self.ctx.state(), &sink_info.options)?;
+                    }
                     let manager = self.ctx.extension::<CatalogManager>()?;
                     if write_format.eq_ignore_ascii_case("delta")
                         && matches!(mode, WriteMode::Replace { .. })
@@ -824,23 +832,54 @@ impl PlanResolver<'_> {
                             .for_operation(LakehouseOperation::Write)
                             .with_catalog_state_of(resolved_table);
                         sink_info.lakehouse_table = Some(write_table);
-                        if write_format.eq_ignore_ascii_case("iceberg")
-                            && matches!(mode, WriteMode::Replace { .. })
-                        {
-                            if info.is_none()
-                                && !write_options_had_location
-                                && sink_info.lakehouse_table.as_ref().is_some_and(|binding| {
-                                    matches!(
-                                        binding.commit,
-                                        sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
-                                    )
-                                })
-                            {
-                                create_options.location = None;
+                        let is_iceberg_rest =
+                            sink_info.lakehouse_table.as_ref().is_some_and(|binding| {
+                                matches!(
+                                    binding.commit,
+                                    sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                                )
+                            });
+                        // Stage Iceberg replacements and Iceberg REST CTAS before physical
+                        // planning so authoritative server metadata, location, and vended
+                        // storage credentials are available before write stages execute in
+                        // both local and cluster modes.
+                        let stage_iceberg_write = write_format.eq_ignore_ascii_case("iceberg")
+                            && create_options.bucket_by.is_none()
+                            && (matches!(mode, WriteMode::Replace { .. })
+                                || (is_iceberg_rest
+                                    && matches!(
+                                        mode,
+                                        WriteMode::ErrorIfExists
+                                            | WriteMode::IgnoreIfExists
+                                            | WriteMode::Append {
+                                                error_if_absent: false
+                                            }
+                                    )));
+                        if stage_iceberg_write {
+                            let mut stage_options = create_options.clone();
+                            if matches!(
+                                mode,
+                                WriteMode::Append {
+                                    error_if_absent: false
+                                }
+                            ) {
+                                stage_options.mode = CreateTableMode::Create;
                             }
-                            let mut replacement = manager
-                                .stage_table_replacement(&catalog_table, create_options.clone())
-                                .await?;
+                            if info.is_none() && !write_options_had_location && is_iceberg_rest {
+                                stage_options.location = None;
+                            }
+                            let mut replacement = match manager
+                                .stage_table_replacement(&catalog_table, stage_options)
+                                .await
+                            {
+                                Ok(replacement) => replacement,
+                                Err(CatalogError::AlreadyExists(_, _))
+                                    if matches!(mode, WriteMode::IgnoreIfExists) =>
+                                {
+                                    return Ok(LogicalPlanBuilder::empty(false).build()?);
+                                }
+                                Err(e) => return Err(e.into()),
+                            };
                             let replacement_credentials = replacement.initial_credentials.take();
                             if let Some(execution) = replacement.authority.execution() {
                                 let initial =

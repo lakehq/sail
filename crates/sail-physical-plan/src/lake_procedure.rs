@@ -306,14 +306,15 @@ async fn prepare_table_target(
         }
         Err(error) => return Err(catalog_error(error)),
     };
-    let initial = sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
-        resolved
-            .initial_credentials
-            .clone()
-            .filter(|credentials| !credentials.is_empty())
-            .or(session_credentials),
-        resolved.execution.format == LakehouseFormat::Delta,
-    );
+    let initial =
+        sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
+            resolved
+                .initial_credentials
+                .clone()
+                .filter(|credentials| !credentials.is_empty())
+                .or(session_credentials),
+            resolved.execution.format == LakehouseFormat::Delta,
+        );
     sail_catalog::storage_credentials::install_table_storage_credentials(
         context, table, &resolved, None, initial,
     )

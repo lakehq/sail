@@ -716,13 +716,15 @@ def test_full_lifecycle_dml_ddl_and_zero_extra_round_trips(
             assert _load_table_requests(vending_catalog, read_start) == [(load_path, 200, DELEGATION_VALUE)]
             assert _load_credentials_requests(vending_catalog, read_start) == []
 
-        # CTAS uses credentials vended on createTable with zero loadCredentials calls.
+        # CTAS stages via createTable (stage-create: true) so vended credentials and
+        # authoritative server metadata/location are available before writes begin
+        # in both local and cluster modes, with zero loadCredentials calls.
         start = vending_catalog.mark()
         spark.sql(
             f"CREATE TABLE {ctas} USING iceberg AS SELECT id, id * 10 AS v FROM VALUES (1), (2), (3) AS t(id)"
         ).collect()
         assert _create_table_requests(vending_catalog, start) == [
-            (f"{NAMESPACE}/tables", ctas_name, False, 200, DELEGATION_VALUE)
+            (f"{NAMESPACE}/tables", ctas_name, True, 200, DELEGATION_VALUE)
         ]
         assert _load_credentials_requests(vending_catalog, start) == []
         assert [(r.id, r.v) for r in new_session.sql(f"SELECT id, v FROM {ctas} ORDER BY id").collect()] == [

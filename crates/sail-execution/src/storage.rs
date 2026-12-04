@@ -782,22 +782,24 @@ mod tests {
 
         let factory: VendedStoreFactory = {
             let (root_store, data_store) = (Arc::clone(&root_store), Arc::clone(&data_store));
-            Arc::new(move |request| match request.initial.as_ref().map(|c| &c.credential) {
-                Some(StorageCredential::S3 { access_key_id, .. })
-                    if access_key_id == "key-root" =>
-                {
-                    Ok(Arc::clone(&root_store) as Arc<dyn ObjectStore>)
-                }
-                Some(StorageCredential::S3 { access_key_id, .. })
-                    if access_key_id == "key-data" =>
-                {
-                    Ok(Arc::clone(&data_store) as Arc<dyn ObjectStore>)
-                }
-                _ => Err(object_store::Error::Generic {
-                    store: "test",
-                    source: "unexpected credential".into(),
-                }),
-            })
+            Arc::new(
+                move |request| match request.initial.as_ref().map(|c| &c.credential) {
+                    Some(StorageCredential::S3 { access_key_id, .. })
+                        if access_key_id == "key-root" =>
+                    {
+                        Ok(Arc::clone(&root_store) as Arc<dyn ObjectStore>)
+                    }
+                    Some(StorageCredential::S3 { access_key_id, .. })
+                        if access_key_id == "key-data" =>
+                    {
+                        Ok(Arc::clone(&data_store) as Arc<dyn ObjectStore>)
+                    }
+                    _ => Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "unexpected credential".into(),
+                    }),
+                },
+            )
         };
 
         let base_registry = Arc::new(DynamicObjectStoreRegistry::new(runtime.clone()));
@@ -930,7 +932,9 @@ mod tests {
         for i in 0..file_count {
             let path = format!("warehouse/items/part-{i}.json");
             let data = format!("{{\"x\": {i}}}\n");
-            storage.put(&Path::from(path.as_str()), data.clone().into()).await?;
+            storage
+                .put(&Path::from(path.as_str()), data.clone().into())
+                .await?;
             file_groups.push(FileGroup::new(vec![PartitionedFile::new(
                 path,
                 data.len() as u64,
@@ -1005,8 +1009,8 @@ mod tests {
         let plan = DataSourceExec::from_data_source(scan);
 
         let stream = runner.execute(&driver, plan).await?;
-        let batches = tokio::time::timeout(std::time::Duration::from_secs(60), collect(stream))
-            .await??;
+        let batches =
+            tokio::time::timeout(std::time::Duration::from_secs(60), collect(stream)).await??;
         let rows = batches.iter().map(|x| x.num_rows()).sum::<usize>();
         assert_eq!(rows, file_count);
         let keys = worker_keys.lock().unwrap().clone();

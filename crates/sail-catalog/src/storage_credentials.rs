@@ -50,10 +50,7 @@ pub enum InitialStorageCredentials {
 
 impl InitialStorageCredentials {
     /// Wraps a single-prefix credential for `location` as [`Self::Provided`].
-    pub fn from_single(
-        location: impl Into<String>,
-        credentials: TableStorageCredentials,
-    ) -> Self {
+    pub fn from_single(location: impl Into<String>, credentials: TableStorageCredentials) -> Self {
         Self::Provided(vec![ScopedTableStorageCredentials {
             location: location.into(),
             credentials,
@@ -293,7 +290,9 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                     CatalogError::Unauthorized(message)
                     | CatalogError::Forbidden(message)
                     | CatalogError::CredentialUnavailable(message),
-                ) => return not_issued(ctx, &stores, &url, &owner, &name, &message, NOT_ISSUED_TTL),
+                ) => {
+                    return not_issued(ctx, &stores, &url, &owner, &name, &message, NOT_ISSUED_TTL);
+                }
                 Err(CatalogError::External(message)) => {
                     return not_issued(ctx, &stores, &url, &owner, &name, &message, FAILED_TTL);
                 }
