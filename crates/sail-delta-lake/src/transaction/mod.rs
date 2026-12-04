@@ -1787,6 +1787,40 @@ pub struct PostCommit {
     metrics: CommitMetrics,
 }
 
+fn parse_checksum_domain_metadata(
+    domains: Vec<crate::spec::DomainMetadata>,
+) -> Option<HashMap<String, crate::spec::DomainMetadata>> {
+    let mut map = HashMap::with_capacity(domains.len());
+    for domain in domains {
+        if domain.removed || map.insert(domain.domain.clone(), domain).is_some() {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+fn apply_domain_metadata_actions(
+    domain_map: &mut HashMap<String, crate::spec::DomainMetadata>,
+    commit_domains: Vec<crate::spec::DomainMetadata>,
+) {
+    for dm in commit_domains {
+        if dm.removed {
+            domain_map.remove(&dm.domain);
+        } else {
+            domain_map.insert(dm.domain.clone(), dm);
+        }
+    }
+}
+
+fn format_checksum_domain_metadata(
+    protocol: &Protocol,
+    domain_map: HashMap<String, crate::spec::DomainMetadata>,
+) -> Option<Vec<crate::spec::DomainMetadata>> {
+    let mut domain_metadata: Vec<_> = domain_map.into_values().filter(|d| !d.removed).collect();
+    domain_metadata.sort_by(|a, b| a.domain.cmp(&b.domain));
+    (protocol.may_have_domain_metadata() || !domain_metadata.is_empty()).then_some(domain_metadata)
+}
+
 impl PostCommit {
     /// Build a version checksum incrementally from the previous version's CRC and the
     /// current commit's actions, without requiring a full file list.
@@ -1795,7 +1829,10 @@ impl PostCommit {
     /// vectors in the commit). Falls back to [`Self::build_full_checksum_fallback`] when
     /// the previous CRC is missing, corrupt, or when a [`CommitAction::Remove`] action
     /// has no `size` field (which would otherwise produce an inaccurate `table_size_bytes`).
-    async fn build_incremental_checksum(&self) -> Option<VersionChecksum> {
+    async fn build_incremental_checksum(
+        &self,
+        post_commit_snapshot: Option<&DeltaSnapshot>,
+    ) -> Option<VersionChecksum> {
         let actions = &self.data.actions;
 
         // Resolve effective protocol and metadata from the commit actions directly.
@@ -1924,9 +1961,9 @@ impl PostCommit {
             let mut set_transactions = commit_txns;
             set_transactions
                 .sort_by(|a, b| a.app_id.cmp(&b.app_id).then(a.version.cmp(&b.version)));
-            let mut domain_metadata: Vec<_> =
-                commit_domains.into_iter().filter(|d| !d.removed).collect();
-            domain_metadata.sort_by(|a, b| a.domain.cmp(&b.domain));
+            let mut domain_map = HashMap::new();
+            apply_domain_metadata_actions(&mut domain_map, commit_domains);
+            let domain_metadata = format_checksum_domain_metadata(&protocol, domain_map);
 
             return Some(VersionChecksum {
                 txn_id: self.data.version_checksum_txn_id(),
@@ -1936,7 +1973,7 @@ impl PostCommit {
                 num_protocol: 1,
                 in_commit_timestamp_opt: self.data.version_checksum_in_commit_timestamp(),
                 set_transactions: (!set_transactions.is_empty()).then_some(set_transactions),
-                domain_metadata: (!domain_metadata.is_empty()).then_some(domain_metadata),
+                domain_metadata,
                 metadata: metadata.clone(),
                 protocol: protocol.clone(),
                 file_size_histogram: None,
@@ -2000,22 +2037,39 @@ impl PostCommit {
         let mut set_transactions: Vec<Transaction> = txn_map.into_values().collect();
         set_transactions.sort_by(|a, b| a.app_id.cmp(&b.app_id).then(a.version.cmp(&b.version)));
 
-        // Merge domain metadata: previous + commit updates (commit wins, removed=true removes).
-        let mut domain_map: HashMap<String, crate::spec::DomainMetadata> = prev_checksum
+        // Merge domain metadata only when the previous baseline is known. Per PROTOCOL.md,
+        // `domainMetadata: None` in a CRC means it was omitted (not empty), so never synthesize
+        // an empty baseline on a domainMetadata-enabled protocol.
+        let domain_metadata = match prev_checksum
             .domain_metadata
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| (d.domain.clone(), d))
-            .collect();
-        for dm in commit_domains {
-            if dm.removed {
-                domain_map.remove(&dm.domain);
-            } else {
-                domain_map.insert(dm.domain.clone(), dm);
+            .map(parse_checksum_domain_metadata)
+        {
+            Some(Some(mut domain_map)) => {
+                apply_domain_metadata_actions(&mut domain_map, commit_domains);
+                format_checksum_domain_metadata(&protocol, domain_map)
             }
-        }
-        let mut domain_metadata: Vec<_> = domain_map.into_values().collect();
-        domain_metadata.sort_by(|a, b| a.domain.cmp(&b.domain));
+            None if !prev_checksum.protocol.may_have_domain_metadata() => {
+                let mut domain_map = HashMap::new();
+                apply_domain_metadata_actions(&mut domain_map, commit_domains);
+                format_checksum_domain_metadata(&protocol, domain_map)
+            }
+            Some(None) | None => {
+                if let Some(snapshot) = post_commit_snapshot.filter(|s| s.version() == self.version)
+                {
+                    format_checksum_domain_metadata(&protocol, snapshot.domain_metadata().clone())
+                } else if let Some(prev_snapshot) = self
+                    .table_data
+                    .as_deref()
+                    .filter(|s| s.version() == prev_version)
+                {
+                    let mut domain_map = prev_snapshot.domain_metadata().clone();
+                    apply_domain_metadata_actions(&mut domain_map, commit_domains);
+                    format_checksum_domain_metadata(&protocol, domain_map)
+                } else {
+                    None
+                }
+            }
+        };
 
         Some(VersionChecksum {
             txn_id: self.data.version_checksum_txn_id(),
@@ -2025,7 +2079,7 @@ impl PostCommit {
             num_protocol: 1,
             in_commit_timestamp_opt: self.data.version_checksum_in_commit_timestamp(),
             set_transactions: (!set_transactions.is_empty()).then_some(set_transactions),
-            domain_metadata: (!domain_metadata.is_empty()).then_some(domain_metadata),
+            domain_metadata,
             metadata: metadata.clone(),
             protocol: protocol.clone(),
             file_size_histogram: None,
@@ -2121,7 +2175,11 @@ impl PostCommit {
         }
     }
 
-    async fn write_version_checksum_incremental(&self, operation_id: Uuid) {
+    async fn write_version_checksum_incremental(
+        &self,
+        operation_id: Uuid,
+        post_commit_snapshot: Option<&DeltaSnapshot>,
+    ) {
         // Check table property via snapshot or commit actions.
         let write_checksum_enabled = if let Some(s) = self.table_data.as_ref() {
             s.table_properties().write_checksum_file_enabled()
@@ -2147,7 +2205,7 @@ impl PostCommit {
             return;
         }
 
-        let checksum = match self.build_incremental_checksum().await {
+        let checksum = match self.build_incremental_checksum(post_commit_snapshot).await {
             Some(c) => c,
             None => {
                 debug!(
@@ -2284,7 +2342,7 @@ impl std::future::IntoFuture for PostCommit {
                 .and_then(|s| s.table_properties().log_compaction_interval())
                 .filter(|&interval| should_create_compaction(this.version, interval));
 
-            this.write_version_checksum_incremental(post_commit_operation_id)
+            this.write_version_checksum_incremental(post_commit_operation_id, state.as_deref())
                 .await;
 
             // --- Post-commit heavy work (checkpoint, cleanup, compaction) ---
@@ -5762,6 +5820,140 @@ mod tests {
                 DeltaError::Transaction(TransactionError::MaxCommitAttempts(0))
             ),
             "{fs_replace_err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn domain_metadata_enabled_table_with_empty_domains_writes_empty_array_and_uses_crc_fast_path()
+    -> DeltaResult<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = test_log_store(store.clone());
+        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::DomainMetadata]));
+        let metadata = test_metadata([]);
+
+        let created = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: log_store.root_uri(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await?;
+
+        let v0_crc_bytes = store.get(&checksum_path(0)).await?.bytes().await?;
+        let v0_crc_json: Value = serde_json::from_slice(&v0_crc_bytes)?;
+        assert_eq!(
+            v0_crc_json.get("domainMetadata"),
+            Some(&serde_json::json!([]))
+        );
+        let v0_crc: VersionChecksum = serde_json::from_slice(&v0_crc_bytes)?;
+        assert_eq!(v0_crc.domain_metadata, Some(vec![]));
+
+        // Append at v1 without any domainMetadata actions; v1.crc must retain `"domainMetadata": []`.
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(row_tracking_add("a.parquet", 2))])
+            .build(created.snapshot, log_store.clone(), append_operation())
+            .await?;
+        let v1_crc_bytes = store.get(&checksum_path(1)).await?.bytes().await?;
+        let v1_crc_json: Value = serde_json::from_slice(&v1_crc_bytes)?;
+        assert_eq!(
+            v1_crc_json.get("domainMetadata"),
+            Some(&serde_json::json!([]))
+        );
+
+        // Delete the commit JSON files so only v1.crc remains; the .crc fast path must still load
+        // cleanly because `"domainMetadata": []` proves the live domain set is genuinely empty.
+        store.delete(&commit_path(0)).await?;
+        store.delete(&commit_path(1)).await?;
+        let fast = DeltaSnapshot::try_new(
+            log_store.as_ref(),
+            DeltaSnapshotConfig {
+                require_files: false,
+                ..Default::default()
+            },
+            Some(1),
+            None,
+        )
+        .await?;
+        assert_eq!(fast.version(), 1);
+        assert!(fast.domain_metadata().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incremental_checksum_omits_domain_metadata_when_prev_crc_omits_it_and_no_snapshot_available()
+    -> DeltaResult<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = test_log_store(store.clone());
+        let protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![
+                TableFeature::RowTracking,
+                TableFeature::Clustering,
+                TableFeature::DomainMetadata,
+            ]),
+        );
+        let metadata = test_metadata([("delta.enableRowTracking", "true")]);
+
+        // Write v0.crc omitting optional `domainMetadata`.
+        let v0_crc = VersionChecksum {
+            txn_id: None,
+            table_size_bytes: 0,
+            num_files: 0,
+            num_metadata: 1,
+            num_protocol: 1,
+            in_commit_timestamp_opt: None,
+            set_transactions: None,
+            domain_metadata: None,
+            metadata: metadata.clone(),
+            protocol: protocol.clone(),
+            file_size_histogram: None,
+            all_files: None,
+        };
+        store
+            .put(&checksum_path(0), serde_json::to_vec(&v0_crc)?.into())
+            .await?;
+
+        let post_commit = PostCommit {
+            version: 1,
+            data: CommitData {
+                actions: vec![
+                    CommitAction::Protocol(protocol),
+                    CommitAction::Metadata(metadata),
+                    CommitAction::DomainMetadata(DomainMetadata {
+                        domain: "delta.rowTracking".to_string(),
+                        configuration: r#"{"rowIdHighWaterMark":4}"#.to_string(),
+                        removed: false,
+                    }),
+                ],
+                operation: append_operation(),
+            },
+            create_checkpoint: false,
+            cleanup_expired_logs: Some(false),
+            log_store,
+            table_data: None,
+            custom_execute_handler: None,
+            metrics: CommitMetrics { num_retries: 0 },
+        };
+
+        let checksum = post_commit
+            .build_incremental_checksum(None)
+            .await
+            .ok_or_else(|| DeltaError::generic("expected incremental checksum"))?;
+        assert_eq!(
+            checksum.domain_metadata, None,
+            "must omit domainMetadata rather than synthesizing a partial list when baseline is unknown"
         );
         Ok(())
     }
