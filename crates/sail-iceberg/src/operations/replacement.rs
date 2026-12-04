@@ -76,7 +76,7 @@ fn replacement_types_compatible(
     }
 }
 
-fn validate_replacement_properties(properties: &HashMap<String, String>) -> Result<()> {
+pub(crate) fn validate_replacement_properties(properties: &HashMap<String, String>) -> Result<()> {
     for key in ["write.format.default", "write.delete.format.default"] {
         if let Some(format) = properties.get(key)
             && !format.eq_ignore_ascii_case("parquet")

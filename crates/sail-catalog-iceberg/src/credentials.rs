@@ -30,21 +30,19 @@ const GCS_OAUTH2_TOKEN_EXPIRES_AT_KEY: &str = "gcs.oauth2.token-expires-at";
 enum NormalizedPrefix {
     /// Scheme-only prefix such as `"s3"`, `"s3a"`, `"s3://"`, `"gs"`, `"abfss://"`.
     SchemeOnly(String),
-    /// Full URL prefix with equivalent schemes normalized and trailing slashes stripped.
-    Url { scheme: String, normalized: String },
+    /// Full URL prefix with equivalent schemes normalized, authority case preserved,
+    /// trailing slashes stripped, and path segments percent-decoded.
+    Url {
+        scheme: String,
+        authority: String,
+        segments: Vec<String>,
+    },
 }
 
 impl NormalizedPrefix {
     fn scheme(&self) -> &str {
         match self {
             Self::SchemeOnly(scheme) | Self::Url { scheme, .. } => scheme.as_str(),
-        }
-    }
-
-    fn as_url_key(&self) -> Option<&str> {
-        match self {
-            Self::SchemeOnly(_) => None,
-            Self::Url { normalized, .. } => Some(normalized.as_str()),
         }
     }
 }
@@ -54,6 +52,41 @@ fn is_supported_cloud_scheme(scheme: &str) -> bool {
         canonical_storage_scheme(scheme).as_ref(),
         "s3" | "abfs" | "wasb" | "gs"
     )
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_segment(segment: &str) -> String {
+    if !segment.contains('%') {
+        return segment.to_string();
+    }
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let (Some(&b'%'), Some(&hi), Some(&lo)) = (
+            bytes.get(i),
+            bytes.get(i.saturating_add(1)),
+            bytes.get(i.saturating_add(2)),
+        ) && let (Some(h), Some(l)) = (hex_value(hi), hex_value(lo))
+        {
+            out.push((h << 4) | l);
+            i = i.saturating_add(3);
+            continue;
+        }
+        if let Some(&b) = bytes.get(i) {
+            out.push(b);
+        }
+        i = i.saturating_add(1);
+    }
+    String::from_utf8(out).unwrap_or_else(|_| segment.to_string())
 }
 
 fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
@@ -71,9 +104,33 @@ fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
         if rest_trimmed.is_empty() {
             return Some(NormalizedPrefix::SchemeOnly(normalized_scheme));
         }
+        if rest.contains(['?', '#', '\\']) {
+            return None;
+        }
+        let (authority, raw_path) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, path.trim_end_matches('/')),
+            None => (rest, ""),
+        };
+        if authority.is_empty() {
+            return None;
+        }
+        let segments = if raw_path.is_empty() {
+            Vec::new()
+        } else {
+            let mut decoded_segments = Vec::new();
+            for segment in raw_path.split('/') {
+                let decoded = decode_percent_segment(segment);
+                if decoded == "." || decoded == ".." {
+                    return None;
+                }
+                decoded_segments.push(decoded);
+            }
+            decoded_segments
+        };
         return Some(NormalizedPrefix::Url {
-            normalized: format!("{normalized_scheme}://{rest_trimmed}"),
             scheme: normalized_scheme,
+            authority: authority.to_string(),
+            segments,
         });
     }
     let without_colon = trimmed.trim_end_matches('/').trim_end_matches(':');
@@ -96,15 +153,21 @@ fn prefix_covers(prefix: &NormalizedPrefix, target: &NormalizedPrefix) -> Option
         }
         (
             NormalizedPrefix::Url {
-                normalized: p_norm, ..
+                scheme: p_scheme,
+                authority: p_authority,
+                segments: p_segments,
             },
             NormalizedPrefix::Url {
-                normalized: t_norm, ..
+                scheme: t_scheme,
+                authority: t_authority,
+                segments: t_segments,
             },
-        ) => t_norm
-            .strip_prefix(p_norm.as_str())
-            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-            .map(|_| (1, p_norm.len())),
+        ) if p_scheme == t_scheme
+            && p_authority == t_authority
+            && t_segments.starts_with(p_segments) =>
+        {
+            Some((1, p_segments.len()))
+        }
         _ => None,
     }
 }
@@ -411,7 +474,7 @@ pub(crate) fn extract_table_storage_credentials(
     }
 
     let mut best_table_match: Option<((u8, usize), TableStorageCredentials)> = None;
-    let mut additional: Vec<(String, ScopedTableStorageCredentials)> = Vec::new();
+    let mut additional: Vec<(NormalizedPrefix, ScopedTableStorageCredentials)> = Vec::new();
 
     if let Some(entries) = storage_credentials {
         for entry in entries {
@@ -442,7 +505,7 @@ pub(crate) fn extract_table_storage_credentials(
                 if replace {
                     best_table_match = Some((rank, credentials));
                 }
-            } else if let Some(url_key) = entry_prefix.as_url_key()
+            } else if matches!(entry_prefix, NormalizedPrefix::Url { .. })
                 && is_routable_disjoint_prefix(&entry.prefix)
             {
                 let Some(credentials) = extract_credential(
@@ -461,10 +524,11 @@ pub(crate) fn extract_table_storage_credentials(
                     location: entry.prefix.trim().to_string(),
                     credentials,
                 };
-                if let Some((_, existing)) = additional.iter_mut().find(|(k, _)| k == url_key) {
+                if let Some((_, existing)) = additional.iter_mut().find(|(k, _)| k == &entry_prefix)
+                {
                     *existing = scoped;
                 } else {
-                    additional.push((url_key.to_string(), scoped));
+                    additional.push((entry_prefix, scoped));
                 }
             }
         }
@@ -1563,5 +1627,123 @@ mod tests {
         )
         .unwrap();
         assert!(az_case_mismatch.is_none());
+    }
+
+    #[test]
+    fn prefix_matching_normalizes_spaces_percent_encoding_and_utf8_while_rejecting_traversal() {
+        fn s3_key(k: &str) -> [(&'static str, &str); 2] {
+            [
+                ("s3.access-key-id", k),
+                ("s3.secret-access-key", "secret-val"),
+            ]
+        }
+
+        // Space vs %20 in both directions (location vs prefix), plus sub-prefix preservation.
+        for (location, prefix, key) in [
+            (
+                "s3://icebucket/ice/db/sp4/my table",
+                "s3://icebucket/ice/db/sp4/my%20table",
+                "KEY_SPACE_PCT20",
+            ),
+            (
+                "s3://icebucket/ice/db/sp4/my%20table",
+                "s3://icebucket/ice/db/sp4/my table",
+                "KEY_PCT20_SPACE",
+            ),
+            (
+                "s3://icebucket/ice/db/sp5/café",
+                "s3://icebucket/ice/db/sp5/caf%C3%A9",
+                "KEY_UTF8_UPPER",
+            ),
+            (
+                "s3://icebucket/ice/db/sp5/caf%c3%a9",
+                "s3://icebucket/ice/db/sp5/café",
+                "KEY_UTF8_LOWER",
+            ),
+            (
+                "s3://icebucket/ice/db/a+b/tbl",
+                "s3://icebucket/ice/db/a+b",
+                "KEY_PLUS_PRESERVED",
+            ),
+        ] {
+            let extracted = extract_table_storage_credentials(
+                location,
+                &HashMap::new(),
+                None,
+                Some(&[cred(prefix, &s3_key(key))]),
+            )
+            .unwrap();
+            assert_eq!(extracted.len(), 1, "location={location}, prefix={prefix}");
+            assert_eq!(extracted[0].location, location);
+            assert_eq!(
+                extracted[0].credentials.credential,
+                StorageCredential::S3 {
+                    access_key_id: key.to_string(),
+                    secret_access_key: "secret-val".to_string(),
+                    session_token: None,
+                    endpoint: None,
+                }
+            );
+
+            let refreshed = select_refreshed_storage_credential(
+                location,
+                &HashMap::new(),
+                None,
+                &[cred(prefix, &s3_key(key))],
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                refreshed.credential,
+                StorageCredential::S3 {
+                    access_key_id: key.to_string(),
+                    secret_access_key: "secret-val".to_string(),
+                    session_token: None,
+                    endpoint: None,
+                }
+            );
+        }
+
+        // `+` is NOT equivalent to space in URL paths.
+        let plus_vs_space = extract_table_storage_credentials(
+            "s3://icebucket/ice/db/a+b",
+            &HashMap::new(),
+            None,
+            Some(&[cred("s3://icebucket/ice/db/a b", &s3_key("KEY_WRONG"))]),
+        )
+        .unwrap();
+        assert_eq!(plus_vs_space.len(), 1);
+        assert_eq!(plus_vs_space[0].location, "s3://icebucket/ice/db/a b");
+
+        // Encoded slash `%2F` does NOT cross segment boundaries to cover `a/b`.
+        let encoded_slash = select_refreshed_storage_credential(
+            "s3://icebucket/a/b",
+            &HashMap::new(),
+            None,
+            &[cred("s3://icebucket/a%2Fb", &s3_key("KEY_SLASH"))],
+            None,
+        )
+        .unwrap();
+        assert!(encoded_slash.is_none());
+
+        // Raw and encoded traversal, query, fragment, and backslash prefixes are still rejected.
+        for evil in [
+            "s3://icebucket/ice/db/sp4/../sp4/my%20table",
+            "s3://icebucket/ice/db/%2e%2e/ice/db/sp4/my%20table",
+            "s3://icebucket/ice/db/.%2e/other",
+            "s3://icebucket/ice/db/sp4/my%20table?x=1",
+            "s3://icebucket/ice/db/sp4/my%20table#frag",
+            "s3://icebucket/ice\\db/sp4/my%20table",
+        ] {
+            let res = extract_table_storage_credentials(
+                "s3://icebucket/ice/db/sp4/my table",
+                &HashMap::new(),
+                None,
+                Some(&[cred(evil, &s3_key("KEY_EVIL"))]),
+            )
+            .unwrap();
+            assert!(res.is_empty(), "evil prefix must be rejected: {evil}");
+        }
     }
 }

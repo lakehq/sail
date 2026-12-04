@@ -464,10 +464,25 @@ impl fmt::Debug for Route {
 /// `routes` is pre-sorted by descending `prefix_len`, then vended routes before
 /// `not_issued` routes, then descending insertion sequence, so the first match
 /// is guaranteed to be the longest matching prefix.
+///
+/// Route prefixes are registered via [`Path::from_url_path`] (percent-decoded),
+/// while some callers (such as Iceberg) build object paths via [`Path::parse`]
+/// preserving percent-escapes (e.g. `%20`, `%C3%A9`). When `location` contains
+/// `%`, we also check its percent-decoded path in the same priority scan so both
+/// representations match the longest vended prefix without allocating on the
+/// common path without `%`.
 fn select_route<'a>(routes: &'a [Route], location: &Path) -> Option<&'a Route> {
-    routes
-        .iter()
-        .find(|route| location.prefix_matches(&route.prefix))
+    let decoded = location
+        .as_ref()
+        .contains('%')
+        .then(|| Path::from_url_path(location.as_ref()).ok())
+        .flatten();
+    routes.iter().find(|route| {
+        location.prefix_matches(&route.prefix)
+            || decoded
+                .as_ref()
+                .is_some_and(|path| path.prefix_matches(&route.prefix))
+    })
 }
 
 fn sort_routes(routes: &mut [Route]) {
