@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::{fmt, mem};
 
 use datafusion::arrow::array::RecordBatch;
@@ -13,10 +13,11 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream::SelectAll;
 use futures::{Stream, StreamExt};
+use indexmap::IndexMap;
 use sail_common::actor::ActorContext;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::session::job::QueryCancellation;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 
 use crate::driver::{DriverActor, DriverMessage};
@@ -84,6 +85,11 @@ struct JobOutputStream {
     state: JobOutputState,
     /// Keep output history after completed streams have been removed from `SelectAll`.
     emitted: HashSet<OutputPartition>,
+    /// The latest task attempt whose stream has been added for each output partition.
+    latest_attempts: HashMap<OutputPartition, usize>,
+    /// Aborted attempt errors observed while `Active`, cleared if a retry stream replaces
+    /// that partition or surfaced when `receiver` closes into `Draining` without replacement.
+    aborted: IndexMap<OutputPartition, TaskStreamError>,
 }
 
 impl JobOutputStream {
@@ -94,6 +100,8 @@ impl JobOutputStream {
                 inner: Box::pin(SelectAll::new()),
             },
             emitted: HashSet::new(),
+            latest_attempts: HashMap::new(),
+            aborted: IndexMap::new(),
         }
     }
 }
@@ -117,40 +125,12 @@ pub fn build_job_output(
             () = shutdown.cancelled() => return,
             outcome = forward_job_output(JobOutputStream::new(receiver), &tx) => outcome,
         };
-        // The commit of a job that has completed is run before the job ends,
-        // so that the job has failed when it fails.
-        let mut failure = None;
-        if outcome == JobOutputOutcome::Completed {
-            let (sender, result) = oneshot::channel();
-            let _ = handle
-                .send(DriverMessage::CommitJob {
-                    job_id,
-                    result: sender,
-                })
-                .await;
-            failure = result
-                .await
-                .unwrap_or_else(|_| {
-                    datafusion::common::exec_err!(
-                        "the job is not committed: the driver has stopped before the job has ended"
-                    )
-                })
-                .err();
-        }
-        let outcome = match failure {
-            Some(_) => JobOutputOutcome::Failed,
-            None => outcome,
-        };
         // Output errors and consumer cancellation can precede terminal task updates.
         // Tell the scheduler why output ended so cleanup records the correct job status.
         // Keep `tx` alive until cleanup has been sent, before signaling EOF to the client.
         let _ = handle
             .send(DriverMessage::CleanUpJob { job_id, outcome })
             .await;
-        // The client sees the error of the commit in place of the end of the job.
-        if let Some(e) = failure {
-            let _ = tx.send(Err(e)).await;
-        }
     });
     (
         JobOutputManager { sender },
@@ -227,7 +207,15 @@ impl Stream for JobOutputStream {
                     stream,
                     retry_cause,
                 })) => {
-                    if self.emitted.contains(&OutputPartition::from(&key)) {
+                    let partition = OutputPartition::from(&key);
+                    // The driver sends each stream from its own task, so the stream of an
+                    // earlier attempt can arrive after the stream of a later attempt, even
+                    // after the later attempt has produced output. It is never read.
+                    let superseded = self
+                        .latest_attempts
+                        .get(&partition)
+                        .is_some_and(|latest| *latest > key.attempt);
+                    if !superseded && self.emitted.contains(&partition) {
                         self.state = JobOutputState::Failed;
                         // The output of the earlier attempt cannot be taken back, so the
                         // job fails with the cause of its task failures so far.
@@ -240,8 +228,12 @@ impl Stream for JobOutputStream {
                         };
                         return Poll::Ready(Some(Err(DataFusionError::External(Box::new(error)))));
                     }
-                    inner.iter_mut().for_each(|s| s.mute_if_needed(&key));
-                    inner.push(TaskStreamWrapper::new(key, stream));
+                    if !superseded {
+                        self.latest_attempts.insert(partition, key.attempt);
+                        self.aborted.shift_remove(&partition);
+                        inner.iter_mut().for_each(|s| s.mute_if_needed(&key));
+                        inner.push(TaskStreamWrapper::new(key, stream));
+                    }
                     self.state = JobOutputState::Active { receiver, inner };
                     // Receiving an item does not register the receiver's waker. Even if
                     // the new stream is immediately empty, poll again for queued items
@@ -249,6 +241,10 @@ impl Stream for JobOutputStream {
                     cx.waker().wake_by_ref();
                 }
                 Poll::Ready(None) => {
+                    if let Some(error) = mem::take(&mut self.aborted).into_values().next() {
+                        self.state = JobOutputState::Failed;
+                        return Poll::Ready(Some(Err(DataFusionError::External(Box::new(error)))));
+                    }
                     self.state = JobOutputState::Draining { inner };
                 }
             },
@@ -265,7 +261,19 @@ impl Stream for JobOutputStream {
                         // because new streams may still be added.
                         Poll::Pending
                     }
-                    Poll::Ready(Some(result)) => Poll::Ready(Some(result)),
+                    Poll::Ready(Some((partition, Err(error @ TaskStreamError::Aborted(_))))) => {
+                        // A canceled or failed task attempt aborts its stream before the
+                        // scheduler sends either the retry stream or `JobOutputItem::Error`.
+                        self.aborted.insert(partition, error);
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                    Poll::Ready(Some((partition, result))) => {
+                        if result.is_err() {
+                            self.state = JobOutputState::Failed;
+                        }
+                        Poll::Ready(Some((partition, result)))
+                    }
                 }
             }
             JobOutputState::Modifying => Poll::Pending,
@@ -275,7 +283,12 @@ impl Stream for JobOutputStream {
                     self.state = JobOutputState::Completed;
                     Poll::Ready(None)
                 }
-                Poll::Ready(Some(result)) => Poll::Ready(Some(result)),
+                Poll::Ready(Some((partition, result))) => {
+                    if result.is_err() {
+                        self.state = JobOutputState::Failed;
+                    }
+                    Poll::Ready(Some((partition, result)))
+                }
             },
             JobOutputState::Completed | JobOutputState::Failed => Poll::Ready(None),
         };
@@ -313,6 +326,8 @@ impl From<&TaskStreamKey> for OutputPartition {
 struct TaskStreamWrapper {
     key: TaskStreamKey,
     inner: Option<TaskStreamSource>,
+    /// The waker of the last poll that returned pending.
+    waker: Option<Waker>,
 }
 
 impl TaskStreamWrapper {
@@ -320,6 +335,7 @@ impl TaskStreamWrapper {
         Self {
             key,
             inner: Some(inner),
+            waker: None,
         }
     }
 
@@ -328,8 +344,15 @@ impl TaskStreamWrapper {
             && self.key.stage == key.stage
             && self.key.partition == key.partition
             && self.key.channel == key.channel
+            && self.key.attempt < key.attempt
         {
             self.inner = None;
+            // `SelectAll` polls the wrapper again only when it is woken, and the waker
+            // was registered with the inner stream that has just been dropped.
+            // Wake it so that the wrapper ends and is removed from `SelectAll`.
+            if let Some(waker) = self.waker.take() {
+                waker.wake();
+            }
         }
     }
 }
@@ -342,6 +365,20 @@ impl Stream for TaskStreamWrapper {
             return Poll::Ready(None);
         };
         let poll = inner.as_mut().poll_next(cx);
+        if poll.is_pending() {
+            if !self
+                .waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(cx.waker()))
+            {
+                self.waker = Some(cx.waker().clone());
+            }
+        } else {
+            self.waker = None;
+            if matches!(&poll, Poll::Ready(None | Some(Err(_)))) {
+                self.inner = None;
+            }
+        }
         poll.map(|item| item.map(|result| (OutputPartition::from(&self.key), result)))
     }
 }
@@ -353,11 +390,9 @@ mod tests {
 
     use datafusion::arrow::array::{ArrayRef, Int32Array};
     use futures::task::{ArcWake, waker};
-    use sail_common::actor::ActorSystem;
 
     use super::*;
     use crate::driver::job_scheduler::JobState;
-    use crate::driver::job_scheduler::commit_tests::driver_options;
 
     #[derive(Default)]
     struct WakeCounter(AtomicUsize);
@@ -564,6 +599,171 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn retry_of_pending_attempt_does_not_keep_output_open() -> Result<()> {
+        let batch = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int32Array::from(vec![42])) as ArrayRef,
+        )])?;
+        let (sender, receiver) = mpsc::channel(2);
+        let mut output = JobOutputStream::new(receiver);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // The first attempt's stream is pending when the retry replaces it,
+        // and it is never woken again.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::pending()),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(futures::stream::iter([Ok(batch.clone())])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        drop(sender);
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch
+        ));
+
+        // The output ends once the retry has ended and no more streams can be added.
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(&output.state, JobOutputState::Completed));
+        Ok(())
+    }
+
+    #[test]
+    fn late_stream_of_earlier_attempt_does_not_replace_retry() -> Result<()> {
+        let batch = |value| {
+            RecordBatch::try_from_iter([(
+                "value",
+                Arc::new(Int32Array::from(vec![value])) as ArrayRef,
+            )])
+        };
+        let (sender, receiver) = mpsc::channel(2);
+        let mut output = JobOutputStream::new(receiver);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let (retry, retry_stream) = futures::channel::mpsc::unbounded();
+
+        // The retry's stream arrives first, before the retry has produced output.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(retry_stream),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        // The stream of the earlier attempt arrives late, with output of its own.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Ok(batch(7)?)])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        drop(sender);
+
+        // Only the retry's output is returned.
+        assert!(retry.unbounded_send(Ok(batch(42)?)).is_ok());
+        drop(retry);
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch(42)?
+        ));
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn late_stream_of_earlier_attempt_is_ignored_after_retry_output() -> Result<()> {
+        let batch = |value| {
+            RecordBatch::try_from_iter([(
+                "value",
+                Arc::new(Int32Array::from(vec![value])) as ArrayRef,
+            )])
+        };
+        let (sender, receiver) = mpsc::channel(2);
+        let mut output = JobOutputStream::new(receiver);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let (retry, retry_stream) = futures::channel::mpsc::unbounded();
+
+        // The retry's stream arrives first and produces output.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(retry_stream),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(retry.unbounded_send(Ok(batch(42)?)).is_ok());
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch(42)?
+        ));
+        // The stream of the earlier attempt arrives after that output. It is ignored
+        // rather than failing the job as a conflicting attempt.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Ok(batch(7)?)])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        drop(sender);
+
+        assert!(retry.unbounded_send(Ok(batch(43)?)).is_ok());
+        drop(retry);
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch(43)?
+        ));
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(&output.state, JobOutputState::Completed));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn output_conflict_fails_running_and_draining_jobs() {
         for disconnected in [false, true] {
@@ -679,147 +879,290 @@ mod tests {
         }
     }
 
-    type TestError = Box<dyn std::error::Error>;
-
-    fn batch() -> Result<RecordBatch> {
-        Ok(RecordBatch::try_from_iter([(
+    #[tokio::test]
+    async fn aborted_stream_is_muted_while_active_and_allows_retry_or_scheduler_error() -> Result<()>
+    {
+        let batch = RecordBatch::try_from_iter([(
             "value",
             Arc::new(Int32Array::from(vec![42])) as ArrayRef,
-        )])?)
-    }
+        )])?;
 
-    /// The output of a job, as its client sees it.
-    struct TestOutput {
-        manager: JobOutputManager,
-        stream: SendableRecordBatchStream,
-        /// The work that forwards the output stops when this is dropped.
-        _ctx: ActorContext<DriverActor>,
-    }
-
-    /// Returns the output of a job whose driver is running or has stopped.
-    /// The driver does not have the job, so a driver that is running confirms
-    /// the end of the job without an error.
-    async fn job_output(
-        system: &mut ActorSystem,
-        name: &str,
-        running: bool,
-    ) -> std::result::Result<TestOutput, TestError> {
-        let driver = system.spawn::<DriverActor>(driver_options(name, 4)?);
-        if !running {
-            let (result, stopped) = oneshot::channel();
-            driver
-                .send(DriverMessage::Shutdown {
-                    result: Some(result),
+        // 1. Attempt 0 aborts while `Active`, followed by succeeding Attempt 1 + channel close.
+        let (sender, receiver) = mpsc::channel(4);
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::aborted(None))])),
+                    retry_cause: None,
                 })
-                .await
-                .map_err(|_| "the driver must be running")?;
-            stopped.await?;
-        }
-        let mut ctx = ActorContext::new(&driver);
-        let schema = batch()?.schema();
-        let shutdown = Arc::new(QueryCancellation::default());
-        let (manager, stream) = build_job_output(&mut ctx, stream_key().job_id, schema, shutdown);
-        Ok(TestOutput {
-            manager,
-            stream,
-            _ctx: ctx,
-        })
-    }
-
-    async fn with_timeout(
-        test: impl Future<Output = std::result::Result<(), TestError>>,
-    ) -> std::result::Result<(), TestError> {
-        tokio::time::timeout(std::time::Duration::from_secs(30), test).await?
-    }
-
-    #[tokio::test]
-    async fn completed_output_ends_without_an_error_when_the_driver_has_ended_the_job()
-    -> std::result::Result<(), TestError> {
-        with_timeout(async {
-            let mut system = ActorSystem::new();
-            let TestOutput {
-                manager,
-                stream: mut output,
-                _ctx,
-            } = job_output(&mut system, "output-completed", true).await?;
-            let stream = JobOutputItem::Stream {
-                key: stream_key(),
-                stream: Box::pin(futures::stream::iter([Ok(batch()?)])),
-                retry_cause: None,
-            };
-            manager.handle().send(stream).await;
-            drop(manager);
-
-            assert_eq!(output.next().await.transpose()?, Some(batch()?));
-            assert!(output.next().await.is_none());
-            Ok(())
-        })
-        .await
-    }
-
-    /// The client of a job whose output has completed sees the end of the job
-    /// only when the driver has run the commit of the job. A driver that has
-    /// stopped does not run it, so the job does not end as one that has succeeded.
-    #[tokio::test]
-    async fn completed_output_fails_when_the_driver_has_not_ended_the_job()
-    -> std::result::Result<(), TestError> {
-        with_timeout(async {
-            let mut system = ActorSystem::new();
-            let TestOutput {
-                manager,
-                stream: mut output,
-                _ctx,
-            } = job_output(&mut system, "output-stopped", false).await?;
-            let stream = JobOutputItem::Stream {
-                key: stream_key(),
-                stream: Box::pin(futures::stream::iter([Ok(batch()?)])),
-                retry_cause: None,
-            };
-            manager.handle().send(stream).await;
-            drop(manager);
-
-            assert_eq!(output.next().await.transpose()?, Some(batch()?));
-            let next = output.next().await;
-            assert!(
-                matches!(&next, Some(Err(e)) if e.to_string().contains(
-                    "the job is not committed: the driver has stopped before the job has ended"
-                )),
-                "{next:?}"
+                .is_ok()
+        );
+        let (tx, mut rx) = mpsc::channel(2);
+        let forward =
+            tokio::spawn(
+                async move { forward_job_output(JobOutputStream::new(receiver), &tx).await },
             );
-            assert!(output.next().await.is_none());
-            Ok(())
-        })
-        .await
+        tokio::task::yield_now().await;
+        assert!(!forward.is_finished());
+
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(futures::stream::iter([Ok(batch.clone())])),
+                    retry_cause: Some(CommonErrorCause::Execution("worker restarted".into())),
+                })
+                .is_ok()
+        );
+        drop(sender);
+        assert_eq!(rx.recv().await.transpose()?, Some(batch));
+        assert_eq!(
+            forward
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            JobOutputOutcome::Completed
+        );
+
+        // 2. Attempt 0 aborts while `Active`, followed by `JobOutputItem::Error` from scheduler.
+        let (sender, receiver) = mpsc::channel(4);
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::aborted(None))])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(
+            sender
+                .try_send(JobOutputItem::Error {
+                    cause: CommonErrorCause::Execution("permanent producer error".into()),
+                })
+                .is_ok()
+        );
+        let (tx, mut rx) = mpsc::channel(2);
+        let outcome = forward_job_output(JobOutputStream::new(receiver), &tx).await;
+        assert_eq!(outcome, JobOutputOutcome::Failed);
+        assert!(matches!(
+            rx.recv().await,
+            Some(Err(err)) if err.to_string().contains("permanent producer error")
+        ));
+        Ok(())
     }
 
-    /// The commit of a job whose output has failed is aborted, and its
-    /// result is not a part of the output.
     #[tokio::test]
-    async fn failed_output_ends_with_its_error_only() -> std::result::Result<(), TestError> {
-        with_timeout(async {
-            for running in [false, true] {
-                let mut system = ActorSystem::new();
-                let TestOutput {
-                    manager,
-                    stream: mut output,
-                    _ctx,
-                } = job_output(&mut system, "output-failed", running).await?;
-                let error = JobOutputItem::Error {
-                    cause: CommonErrorCause::Execution("test failure".to_string()),
-                };
-                manager.handle().send(error).await;
-                drop(manager);
+    async fn aborted_stream_fails_draining_job() {
+        let (sender, receiver) = mpsc::channel(2);
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::aborted(None))])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        drop(sender);
+        let (tx, mut rx) = mpsc::channel(2);
+        let outcome = forward_job_output(JobOutputStream::new(receiver), &tx).await;
+        assert_eq!(outcome, JobOutputOutcome::Failed);
+        assert!(matches!(
+            rx.recv().await,
+            Some(Err(err)) if err.to_string().contains("task stream aborted")
+        ));
+    }
 
-                let next = output.next().await;
-                assert!(
-                    matches!(&next, Some(Err(e)) if e.to_string().contains("test failure")),
-                    "{next:?}"
-                );
-                assert!(output.next().await.is_none());
-            }
-            Ok(())
-        })
-        .await
+    #[tokio::test]
+    async fn late_superseded_attempt_does_not_clear_retry_abort() -> Result<()> {
+        let batch = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int32Array::from(vec![7])) as ArrayRef,
+        )])?;
+        let (sender, receiver) = mpsc::channel(4);
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::aborted(None))])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        let (tx, mut rx) = mpsc::channel(2);
+        let forward =
+            tokio::spawn(
+                async move { forward_job_output(JobOutputStream::new(receiver), &tx).await },
+            );
+        tokio::task::yield_now().await;
+        assert!(!forward.is_finished());
+
+        // Late Attempt 0 arrives after Attempt 1 aborted. It must be ignored and must not
+        // clear the recorded abort for this partition.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Ok(batch)])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        drop(sender);
+
+        let outcome = forward
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert_eq!(outcome, JobOutputOutcome::Failed);
+        assert!(matches!(
+            rx.recv().await,
+            Some(Err(err)) if err.to_string().contains("task stream aborted")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_chain_with_pending_and_aborted_attempts_completes() -> Result<()> {
+        let batch = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int32Array::from(vec![42])) as ArrayRef,
+        )])?;
+        let (sender, receiver) = mpsc::channel(4);
+        let mut output = JobOutputStream::new(receiver);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Attempt 0 is pending and registers its waker with SelectAll.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::pending()),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+
+        // Attempt 1 replaces pending Attempt 0 and immediately aborts.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::aborted(None))])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        assert!(
+            output
+                .aborted
+                .contains_key(&OutputPartition::from(&stream_key()))
+        );
+
+        // Attempt 2 replaces aborted Attempt 1 and produces the batch.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 2,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(futures::stream::iter([Ok(batch.clone())])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        drop(sender);
+
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch
+        ));
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(&output.state, JobOutputState::Completed));
+        Ok(())
+    }
+
+    #[test]
+    fn remote_stream_aborted_from_extend_job_output_buffers_until_retry() -> Result<()> {
+        use sail_common_datafusion::error::RemoteError;
+
+        use crate::error::ExecutionError;
+
+        let batch = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int32Array::from(vec![7])) as ArrayRef,
+        )])?;
+        let (sender, receiver) = mpsc::channel(4);
+        let mut output = JobOutputStream::new(receiver);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Simulate `ExtendJobOutput` / `WorkerPool::fetch_task_streams` mapping an upfront
+        // `ExecutionError::RemoteError(StreamAborted)` via `TaskStreamError::from`.
+        let remote_aborted = ExecutionError::RemoteError(RemoteError {
+            cause: CommonErrorCause::StreamAborted(Some(Box::new(CommonErrorCause::Execution(
+                "upstream aborted".into(),
+            )))),
+        });
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::from(
+                        remote_aborted,
+                    ))])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        assert!(
+            output
+                .aborted
+                .contains_key(&OutputPartition::from(&stream_key()))
+        );
+
+        // Attempt 1 replaces the buffered abort and delivers the batch cleanly.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(futures::stream::iter([Ok(batch.clone())])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        drop(sender);
+
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch
+        ));
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(&output.state, JobOutputState::Completed));
+        Ok(())
     }
 
     fn active_job_states() -> [JobState; 2] {

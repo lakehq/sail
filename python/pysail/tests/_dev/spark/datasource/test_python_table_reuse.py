@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from uuid import uuid4
 
 import pytest
+from pyspark.errors import UnsupportedOperationException
 
 from pysail.testing.spark.utils.common import is_jvm_spark
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
@@ -157,3 +158,24 @@ def test_volatile_cte_over_python_data_source_is_evaluated_once(spark, counting_
     assert spark.sql(query).collect() == [(1,)]
     if not is_jvm_spark():
         assert reads(counter) == 1
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Checks eligibility of the Sail grouping domain rewrite")
+@pytest.mark.parametrize("reader_side", ["outer", "inner"])
+def test_grouped_scalar_domain_avoids_repeated_source_reads(spark, counting_table, reader_side):
+    table, counter = counting_table
+    source = f"(SELECT CAST(x AS STRING) k FROM {table})"  # noqa: S608
+    inner, outer = (source, "VALUES ('7')") if reader_side == "inner" else ("VALUES ('7')", source)
+    query = f"""
+        SELECT (SELECT max(z) FROM (
+            SELECT explode(array(c, c + 1)) z FROM (
+                SELECT count(*) c FROM {inner} i(k)
+                WHERE CAST(i.k AS BIGINT) = o.id AND i.k = o.s GROUP BY GROUPING SETS ((k), ())
+            ) g
+        ) q) n FROM (SELECT CAST(k AS BIGINT) id, k AS s FROM {outer} r(k)) o
+    """  # noqa: S608
+    # The fallback cannot decorrelate this plan. Planning must leave the single
+    # source reference intact because a reader may return fresh values on each scan.
+    with pytest.raises(UnsupportedOperationException, match="ScalarSubquery"):
+        spark.sql(query).collect()
+    assert reads(counter) == 0

@@ -14,12 +14,16 @@ use opentelemetry::InstrumentationScope;
 use opentelemetry::logs::LoggerProvider;
 use opentelemetry::metrics::{Meter, MeterProvider};
 use opentelemetry_appender_log::OpenTelemetryLogBridge;
-use opentelemetry_otlp::{LogExporter, Protocol, WithExportConfig};
+use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
+use opentelemetry_otlp::{LogExporter, Protocol, WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::{BatchConfigBuilder, BatchLogProcessor, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
 use sail_common::actor::ActorSystem;
-use sail_common::config::{OtlpProtocol, SystemCatalogConfig, SystemCatalogStore, TelemetryConfig};
+use sail_common::config::{
+    OtlpProtocol, SystemCatalogConfig, SystemCatalogStore, TelemetryConfig,
+    TelemetryOtlpExporterConfig,
+};
 use sail_system_store::{SystemStoreHandle, SystemStoreReader};
 
 use crate::error::{TelemetryError, TelemetryResult};
@@ -128,12 +132,12 @@ fn init_traces(
     if config.export_traces
         && let Some(endpoint) = &config.exporter.otlp.endpoint
     {
-        let exporter = opentelemetry_otlp::SpanExporter::builder()
-            .with_tonic()
-            .with_endpoint(endpoint.clone())
-            .with_protocol(get_otlp_protocol(&config.exporter.otlp.protocol))
-            .with_timeout(Duration::from_secs(config.exporter.otlp.timeout_secs))
-            .build()?;
+        let exporter = configure_tonic_exporter(
+            opentelemetry_otlp::SpanExporter::builder().with_tonic(),
+            endpoint,
+            &config.exporter.otlp,
+        )
+        .build()?;
         let reporter = OpenTelemetryReporter::new(
             exporter,
             Cow::Owned(get_resource(resource)),
@@ -174,15 +178,15 @@ fn init_metrics(
             provider = provider.with_reader(system_reader);
         }
         if let Some(endpoint) = &config.exporter.otlp.endpoint {
-            let exporter = opentelemetry_otlp::MetricExporter::builder()
-                .with_tonic()
-                .with_endpoint(endpoint.clone())
-                .with_protocol(get_otlp_protocol(&config.exporter.otlp.protocol))
-                .with_timeout(Duration::from_secs(config.exporter.otlp.timeout_secs))
-                // Emit only active metrics. Since metrics may have attributes for sessions or jobs,
-                // we do not want to emit metrics after the session or job has ended.
-                .with_temporality(Temporality::Delta)
-                .build()?;
+            let exporter = configure_tonic_exporter(
+                opentelemetry_otlp::MetricExporter::builder().with_tonic(),
+                endpoint,
+                &config.exporter.otlp,
+            )
+            // Emit only active metrics. Since metrics may have attributes for sessions or jobs,
+            // we do not want to emit metrics after the session or job has ended.
+            .with_temporality(Temporality::Delta)
+            .build()?;
             let reader = PeriodicReader::builder(exporter)
                 .with_interval(Duration::from_secs(config.metrics_export_interval_secs))
                 .build();
@@ -229,12 +233,12 @@ fn init_logs(
     if config.export_logs
         && let Some(endpoint) = &config.exporter.otlp.endpoint
     {
-        let exporter = LogExporter::builder()
-            .with_tonic()
-            .with_endpoint(endpoint.clone())
-            .with_protocol(get_otlp_protocol(&config.exporter.otlp.protocol))
-            .with_timeout(Duration::from_secs(config.exporter.otlp.timeout_secs))
-            .build()?;
+        let exporter = configure_tonic_exporter(
+            LogExporter::builder().with_tonic(),
+            endpoint,
+            &config.exporter.otlp,
+        )
+        .build()?;
         let batch_config = BatchConfigBuilder::default()
             .with_scheduled_delay(Duration::from_secs(config.logs_export_interval_secs))
             .with_max_queue_size(
@@ -357,6 +361,32 @@ impl Reporter for NoOpReporter {
     fn report(&mut self, _spans: Vec<SpanRecord>) {}
 }
 
+fn configure_tonic_exporter<B>(
+    builder: B,
+    endpoint: &str,
+    config: &TelemetryOtlpExporterConfig,
+) -> B
+where
+    B: WithExportConfig + WithTonicConfig,
+{
+    let builder = builder
+        .with_endpoint(endpoint.to_string())
+        .with_protocol(get_otlp_protocol(&config.protocol))
+        .with_timeout(Duration::from_secs(config.timeout_secs));
+    if is_https_endpoint(endpoint) {
+        builder.with_tls_config(ClientTlsConfig::new().with_enabled_roots())
+    } else {
+        builder
+    }
+}
+
+fn is_https_endpoint(endpoint: &str) -> bool {
+    endpoint
+        .trim_start()
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+}
+
 fn get_otlp_protocol(protocol: &OtlpProtocol) -> Protocol {
     match protocol {
         OtlpProtocol::Grpc => Protocol::Grpc,
@@ -375,4 +405,50 @@ fn get_instrumentation_scope() -> InstrumentationScope {
     InstrumentationScope::builder(SCOPE_NAME)
         .with_version(env!("CARGO_PKG_VERSION"))
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_https_endpoint() {
+        assert!(is_https_endpoint("https://otel-collector.example.com:4317"));
+        assert!(is_https_endpoint("HTTPS://otel-collector.example.com:4317"));
+        assert!(is_https_endpoint("  https://localhost:4317"));
+        assert!(!is_https_endpoint("http://localhost:4317"));
+        assert!(!is_https_endpoint("localhost:4317"));
+        assert!(!is_https_endpoint(""));
+    }
+
+    #[tokio::test]
+    async fn test_configure_tonic_exporter_http_and_https() -> TelemetryResult<()> {
+        let config = TelemetryOtlpExporterConfig {
+            endpoint: None,
+            protocol: OtlpProtocol::Grpc,
+            timeout_secs: 10,
+        };
+        for endpoint in [
+            "http://localhost:4317",
+            "https://otel-collector.example.com:4317",
+        ] {
+            let _span = configure_tonic_exporter(
+                opentelemetry_otlp::SpanExporter::builder().with_tonic(),
+                endpoint,
+                &config,
+            )
+            .build()?;
+            let _metrics = configure_tonic_exporter(
+                opentelemetry_otlp::MetricExporter::builder().with_tonic(),
+                endpoint,
+                &config,
+            )
+            .with_temporality(Temporality::Delta)
+            .build()?;
+            let _logs =
+                configure_tonic_exporter(LogExporter::builder().with_tonic(), endpoint, &config)
+                    .build()?;
+        }
+        Ok(())
+    }
 }

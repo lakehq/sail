@@ -569,7 +569,7 @@ fn get_case_insensitive<'a>(
         .map(|(_, value)| value.as_str())
 }
 
-fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
+pub(crate) fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
     parameters.is_some_and(|properties| {
         properties
             .iter()
@@ -834,7 +834,7 @@ pub(crate) fn map_to_vec(values: Option<&HashMap<String, String>>) -> Vec<(Strin
     values
 }
 
-fn build_columns(
+pub(crate) fn build_columns(
     columns: Vec<CreateTableColumnOptions>,
     partition_columns: &[String],
 ) -> CatalogResult<(Vec<FieldSchema>, Vec<FieldSchema>)> {

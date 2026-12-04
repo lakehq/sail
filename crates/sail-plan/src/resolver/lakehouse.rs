@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, ResolveLakehouseTableRequest, TableAccessPurpose,
+    BeginTableAccessRequest, LakehouseResolvedTable, ResolveLakehouseTableRequest,
+    TableAccessPurpose,
 };
 use sail_catalog::manager::CatalogManager;
+use sail_catalog::provider::{CatalogProvider, Namespace};
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
 };
@@ -35,30 +39,53 @@ impl PlanResolver<'_> {
             .await?;
         self.begin_lakehouse_table_access(
             table,
+            None,
             resolved.execution,
             table_access_purpose(operation),
         )
         .await
     }
 
-    /// Begins access to a table that the catalog has already resolved.
+    /// Begins access for `operation` to a table from a catalog table lookup of the query.
+    pub(super) async fn begin_resolved_table_access(
+        &self,
+        resolved: &LakehouseResolvedTable,
+        operation: LakehouseOperation,
+    ) -> PlanResult<LakehouseExecutionContext> {
+        self.begin_lakehouse_table_access(
+            &resolved.execution.catalog_table,
+            None,
+            resolved.execution.for_operation(operation),
+            table_access_purpose(operation),
+        )
+        .await
+    }
+
+    /// Begins access to a table that the catalog has already resolved. For a global temporary
+    /// view over a session-local catalog from another session, `session_catalog` supplies
+    /// that catalog provider directly.
     pub(super) async fn begin_lakehouse_table_access(
         &self,
         table: &[String],
+        session_catalog: Option<&Arc<dyn CatalogProvider>>,
         execution: LakehouseExecutionContext,
         access_purpose: TableAccessPurpose,
     ) -> PlanResult<LakehouseExecutionContext> {
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        match manager
-            .begin_table_access(
-                table,
-                BeginTableAccessRequest {
-                    context: execution.clone(),
-                    purpose: access_purpose,
-                },
-            )
-            .await
-        {
+        let request = BeginTableAccessRequest {
+            context: execution.clone(),
+            purpose: access_purpose,
+        };
+        let session = match session_catalog {
+            Some(provider) => {
+                let (database, name) = split_fqn_database_and_table(table)?;
+                provider.begin_table_access(&database, name, request).await
+            }
+            None => {
+                let manager = self.ctx.extension::<CatalogManager>()?;
+                manager.begin_table_access(table, request).await
+            }
+        };
+        match session {
             Ok(session) => Ok(session.context),
             Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
                 Ok(execution)
@@ -66,6 +93,19 @@ impl PlanResolver<'_> {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+pub(super) fn split_fqn_database_and_table(
+    table: &[String],
+) -> Result<(Namespace, &str), CatalogError> {
+    if table.len() < 3 {
+        return Err(CatalogError::Internal(format!(
+            "expected fully qualified table name [catalog, database..., table], got: {table:?}"
+        )));
+    }
+    let database = Namespace::try_from(table[1..table.len() - 1].to_vec())?;
+    let name = table[table.len() - 1].as_str();
+    Ok((database, name))
 }
 
 fn table_access_purpose(operation: LakehouseOperation) -> TableAccessPurpose {

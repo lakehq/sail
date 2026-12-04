@@ -7,7 +7,7 @@ mod options;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
@@ -22,6 +22,9 @@ pub struct TaskRunnerActor {
     session_id: String,
     compute: tokio::runtime::Handle,
     signals: HashMap<TaskKey, oneshot::Sender<()>>,
+    /// Pipelined tasks whose initial `Running` status report is held until their
+    /// local streams are created.
+    deferred_running: HashSet<TaskKey>,
     tasks: TaskRegistry,
     /// The task context of each job that runs on this worker, built from the driver session.
     job_contexts: HashMap<JobId, Arc<TaskContext>>,

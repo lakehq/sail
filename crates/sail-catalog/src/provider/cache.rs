@@ -340,6 +340,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.create_table_metadata_requirement(options)
     }
 
+    fn is_session_local(&self) -> bool {
+        self.inner.is_session_local()
+    }
+
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         self.inner.lakehouse_capabilities()
     }
@@ -494,12 +498,12 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        self.inner.alter_table(database, table, options).await?;
+        let result = self.inner.alter_table(database, table, options).await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(())
+        result
     }
 
     async fn alter_table_with_schema(
@@ -509,14 +513,15 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         options: AlterTableOptions,
         schema: SchemaRef,
     ) -> CatalogResult<()> {
-        self.inner
+        let result = self
+            .inner
             .alter_table_with_schema(database, table, options, schema)
-            .await?;
+            .await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(())
+        result
     }
 
     async fn alter_table_atomically(
@@ -525,14 +530,15 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
-        self.inner
+        let result = self
+            .inner
             .alter_table_atomically(database, table, options)
-            .await?;
+            .await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(())
+        result
     }
 
     async fn create_view(

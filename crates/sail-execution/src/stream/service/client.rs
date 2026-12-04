@@ -9,10 +9,11 @@ use futures::{Stream, TryStreamExt};
 use prost::Message;
 use sail_common::runtime::spawn_stream_on;
 use sail_common_datafusion::array::record_batch::cast_record_batch_positionally;
+use sail_common_datafusion::error::RemoteError;
 use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
-use crate::error::ExecutionResult;
+use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{DriverId, TaskStreamKeySet};
 use crate::rpc::{ClientBuilder, ClientOptions};
 use crate::stream::error::TaskStreamError;
@@ -82,7 +83,13 @@ impl TaskStreamFlightClient {
             .get_or_try_init(|| FlightClient::connect(&self.inner.options))
             .await?
             .clone();
-        let response = client.do_get(request).await?;
+        let response =
+            client.do_get(request).await.map_err(
+                |status| match TaskStreamError::cause_from_status(&status) {
+                    Some(cause) => ExecutionError::RemoteError(RemoteError { cause }),
+                    None => ExecutionError::TonicStatusError(status),
+                },
+            )?;
         Ok(decode_task_stream(response.into_inner(), schema))
     }
 }

@@ -19,6 +19,7 @@ use sail_common_datafusion::utils::datetime::{
 };
 use serde_json::Value;
 
+use crate::scalar::datetime::date::Date;
 use crate::scalar::datetime::timestamp::TimestampParser;
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::datetime::utils::parser::parse_timestamp_string;
@@ -45,34 +46,34 @@ pub struct FromJson {
 #[derive(Debug)]
 struct FromJsonOptions {
     timezone: SparkZone,
+    timezone_name: String,
     timestamp_ntz_format: Option<DateTimeFormat>,
-    timestamp_format: DateTimeFormat,
-    date_format: DateTimeFormat,
+    timestamp_format: Option<DateTimeFormat>,
+    date_format: Option<DateTimeFormat>,
 }
 
 impl FromJsonOptions {
     pub const TIMESTAMP_FORMAT_OPTION: &'static str = "timestampFormat";
     pub const DATE_FORMAT_OPTION: &'static str = "dateFormat";
-    // Default formats matching Spark's behavior (Java DateTimeFormatter patterns)
-    pub const TIMESTAMP_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd HH:mm:ss";
-    pub const DATE_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd";
 
     fn new(map: Option<&MapArray>, session_timezone: &str) -> Result<Self> {
         let option = |key| map.and_then(|m| find_key_value(m, key));
-        let format = |key, default: &str| {
-            DateTimeFormat::for_parsing(option(key).as_deref().unwrap_or(default))
+        let format = |key| {
+            option(key)
+                .as_deref()
+                .map(DateTimeFormat::for_parsing)
+                .transpose()
         };
+        let timezone_name = option("timeZone").unwrap_or_else(|| session_timezone.to_string());
         Ok(Self {
-            timezone: SparkZone::parse(option("timeZone").as_deref().unwrap_or(session_timezone))?,
-            timestamp_format: format(
-                Self::TIMESTAMP_FORMAT_OPTION,
-                Self::TIMESTAMP_FORMAT_DEFAULT,
-            )?,
+            timezone: SparkZone::parse(&timezone_name)?,
+            timezone_name,
+            timestamp_format: format(Self::TIMESTAMP_FORMAT_OPTION)?,
             timestamp_ntz_format: option("timestampNTZFormat")
                 .as_deref()
                 .map(DateTimeFormat::for_parsing)
                 .transpose()?,
-            date_format: format(Self::DATE_FORMAT_OPTION, Self::DATE_FORMAT_DEFAULT)?,
+            date_format: format(Self::DATE_FORMAT_OPTION)?,
         })
     }
 }
@@ -83,7 +84,8 @@ impl FromJson {
     pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
             session_timezone,
-            signature: Signature::user_defined(Volatility::Immutable),
+            // Time-only timestamps resolve against the current date, so results are not constant.
+            signature: Signature::user_defined(Volatility::Stable),
         }
     }
 
@@ -463,8 +465,7 @@ fn append_to_builder(
         },
         FieldBuilder::Date32(b) => match value {
             Value::String(string) => {
-                let date32 = parse_date32(string, options)?;
-                b.append_value(date32);
+                b.append_option(parse_date32(string, options));
             }
             _ => b.append_null(),
         },
@@ -636,32 +637,29 @@ fn append_to_builder(
         }
         FieldBuilder::TimestampMicrosecond { builder, ntz } => match value {
             Value::String(string) => {
-                let utc_datetime = parse_timestamp(string, *ntz, options)?;
-                builder
-                    .append_option(utc_datetime.and_then(TimestampMicrosecondType::from_datetime));
+                let parsed = parse_timestamp(string, *ntz, options);
+                builder.append_option(parsed.and_then(|x| x.to_micros()));
             }
             _ => builder.append_null(),
         },
         FieldBuilder::TimestampMillisecond { builder, ntz } => match value {
             Value::String(string) => {
-                let utc_datetime = parse_timestamp(string, *ntz, options)?;
-                builder
-                    .append_option(utc_datetime.and_then(TimestampMillisecondType::from_datetime));
+                let parsed = parse_timestamp(string, *ntz, options);
+                builder.append_option(parsed.and_then(|x| x.to_millis()));
             }
             _ => builder.append_null(),
         },
         FieldBuilder::TimestampNanosecond { builder, ntz } => match value {
             Value::String(string) => {
-                let utc_datetime = parse_timestamp(string, *ntz, options)?;
-                builder
-                    .append_option(utc_datetime.and_then(TimestampNanosecondType::from_datetime));
+                let parsed = parse_timestamp(string, *ntz, options);
+                builder.append_option(parsed.and_then(|x| x.to_nanos()));
             }
             _ => builder.append_null(),
         },
         FieldBuilder::TimestampSecond { builder, ntz } => match value {
             Value::String(string) => {
-                let utc_datetime = parse_timestamp(string, *ntz, options)?;
-                builder.append_option(utc_datetime.and_then(TimestampSecondType::from_datetime));
+                let parsed = parse_timestamp(string, *ntz, options);
+                builder.append_option(parsed.and_then(|x| x.to_seconds()));
             }
             _ => builder.append_null(),
         },
@@ -901,56 +899,102 @@ fn parse_decimal_to_i128(
     Ok(result)
 }
 
-fn parse_date32(
-    s: &str,
-    options: &FromJsonOptions,
-) -> Result<<Date32Type as ArrowPrimitiveType>::Native> {
-    let format = &options.date_format;
-    let parsed = format.parse_datetime_value(s)?;
-    Ok(Date32Type::from_naive_date(parsed.datetime.date()))
+fn parse_date32(s: &str, options: &FromJsonOptions) -> Option<i32> {
+    match &options.date_format {
+        None => Date::string_to_date32(s, true).ok().flatten(),
+        Some(format) => format
+            .parse_datetime_value(s)
+            .ok()
+            .map(|parsed| Date32Type::from_naive_date(parsed.datetime.date())),
+    }
 }
 
-fn parse_timestamp(s: &str, ntz: bool, options: &FromJsonOptions) -> Result<Option<DateTime<Utc>>> {
+/// A parsed timestamp. CAST-style parsing yields an integer count of microseconds,
+/// which can lie outside the range of chrono's `DateTime`, so it is kept as an integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedTimestamp {
+    Micros(i64),
+    DateTime(DateTime<Utc>),
+}
+
+impl ParsedTimestamp {
+    fn to_seconds(self) -> Option<i64> {
+        match self {
+            Self::Micros(x) => Some(x.div_euclid(1_000_000)),
+            Self::DateTime(x) => TimestampSecondType::from_datetime(x),
+        }
+    }
+
+    fn to_millis(self) -> Option<i64> {
+        match self {
+            Self::Micros(x) => Some(x.div_euclid(1_000)),
+            Self::DateTime(x) => TimestampMillisecondType::from_datetime(x),
+        }
+    }
+
+    fn to_micros(self) -> Option<i64> {
+        match self {
+            Self::Micros(x) => Some(x),
+            Self::DateTime(x) => TimestampMicrosecondType::from_datetime(x),
+        }
+    }
+
+    fn to_nanos(self) -> Option<i64> {
+        match self {
+            Self::Micros(x) => x.checked_mul(1_000),
+            Self::DateTime(x) => TimestampNanosecondType::from_datetime(x),
+        }
+    }
+}
+
+fn parse_timestamp(s: &str, ntz: bool, options: &FromJsonOptions) -> Option<ParsedTimestamp> {
     if ntz {
         let datetime = if let Some(format) = &options.timestamp_ntz_format {
             format
                 .parse_datetime_value(s)
                 .ok()
                 .filter(|parsed| parsed.offset.is_none() && parsed.timezone.is_none())
-                .map(|parsed| parsed.datetime.and_utc())
+                .map(|parsed| ParsedTimestamp::DateTime(parsed.datetime.and_utc()))
         } else if parse_timestamp_string(s).is_some_and(|parsed| parsed.timezone.is_none()) {
             TimestampParser::Ntz
                 .parse_unformatted(s)
                 .ok()
-                .and_then(DateTime::from_timestamp_micros)
+                .map(ParsedTimestamp::Micros)
         } else {
             None
         };
-        return Ok(datetime);
+        return datetime;
     }
-    let format = &options.timestamp_format;
-    let parsed = format.parse_datetime_value(s)?;
+    let Some(format) = &options.timestamp_format else {
+        return TimestampParser::Ltz {
+            default_timezone: options.timezone_name.clone(),
+        }
+        .parse_unformatted(s)
+        .ok()
+        .map(ParsedTimestamp::Micros);
+    };
+    let parsed = format.parse_datetime_value(s).ok()?;
 
     let datetime = if let Some(offset) = parsed.offset {
         parsed
             .datetime
             .and_local_timezone(offset)
             .single()
-            .map(|x| x.to_utc())
-            .ok_or_else(|| DataFusionError::Execution("cannot apply parsed offset".to_string()))?
+            .map(|x| x.to_utc())?
     } else {
         let zone = parsed
             .timezone
             .as_deref()
             .map(SparkZone::parse)
-            .transpose()?;
+            .transpose()
+            .ok()?;
         match zone.as_ref().unwrap_or(&options.timezone) {
-            SparkZone::Fixed(zone) => localize_with_fallback(zone, &parsed.datetime)?,
-            SparkZone::Named(zone) => localize_with_fallback(zone, &parsed.datetime)?,
+            SparkZone::Fixed(zone) => localize_with_fallback(zone, &parsed.datetime).ok()?,
+            SparkZone::Named(zone) => localize_with_fallback(zone, &parsed.datetime).ok()?,
         }
     };
 
-    Ok(Some(datetime))
+    Some(ParsedTimestamp::DateTime(datetime))
 }
 
 /// Parses a schema string into an Arrow DataType. The schema may be a bare field list
@@ -1078,6 +1122,39 @@ fn find_key_value(options: &MapArray, search_key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_from_json_is_stable() {
+        let udf = FromJson::new(Arc::from("UTC"));
+        assert_eq!(udf.signature().volatility, Volatility::Stable);
+    }
+
+    #[test]
+    fn test_parse_timestamp_keeps_values_beyond_chrono_range() -> Result<()> {
+        let options = FromJsonOptions::new(None, "UTC")?;
+        let parsed = ParsedTimestamp::Micros(i64::MAX);
+        assert_eq!(
+            parse_timestamp("294247-01-10T04:00:54.775807Z", false, &options),
+            Some(parsed)
+        );
+        assert_eq!(parsed.to_micros(), Some(i64::MAX));
+        assert_eq!(parsed.to_millis(), Some(i64::MAX / 1_000));
+        assert_eq!(parsed.to_seconds(), Some(i64::MAX / 1_000_000));
+        assert_eq!(parsed.to_nanos(), None);
+
+        let ntz = parse_timestamp("294247-01-10T04:00:54.775807", true, &options);
+        assert_eq!(ntz, Some(ParsedTimestamp::Micros(i64::MAX)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parsed_timestamp_floors_negative_values() {
+        let parsed = ParsedTimestamp::Micros(-1);
+        assert_eq!(parsed.to_seconds(), Some(-1));
+        assert_eq!(parsed.to_millis(), Some(-1));
+        assert_eq!(parsed.to_micros(), Some(-1));
+        assert_eq!(parsed.to_nanos(), Some(-1_000));
+    }
 
     #[test]
     fn test_parse_simple_spark_json_schema_string() -> Result<()> {

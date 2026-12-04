@@ -904,14 +904,6 @@ data:
     placement=Driver
     DeltaCommitExec(table_path=file://<tmp>/delta_update/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 8 ===
-    inputs=[StageInput(stage=7, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_explain_update_on_a_dvenabled_table_writes_changed_rows_and_deletion_vectors"
 data:

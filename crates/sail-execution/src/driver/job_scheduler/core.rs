@@ -4,25 +4,27 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Utc;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
-use futures::future::BoxFuture;
-use futures::{FutureExt, future};
 use indexmap::{IndexMap, IndexSet};
 use log::{debug, warn};
 use sail_common::actor::ActorContext;
-use sail_common_datafusion::error::{CommitStateUnknownError, CommonErrorCause};
-use sail_data_source::listing::commit::job_commit;
+use sail_common_datafusion::error::CommonErrorCause;
+use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
+use sail_data_source::listing::commit::{AbortedWriteCleanup, FileWriteCommitExec};
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
+use uuid::Uuid;
 
 use crate::driver::DriverActor;
 use crate::driver::job_scheduler::state::{
-    JobDescriptor, RangeShuffleState, StageState, TaskAttemptDescriptor, TaskRegionState, TaskState,
+    JobAbortCleanup, JobDescriptor, RangeShuffleState, StageState, TaskAttemptDescriptor,
+    TaskRegionState, TaskState,
 };
 use crate::driver::job_scheduler::topology::{TaskRegionTopology, TaskTopology};
 use crate::driver::job_scheduler::{JobAction, JobScheduler, JobState};
@@ -32,6 +34,7 @@ use crate::id::{JobId, TaskKey, TaskKeyDisplay, TaskStreamKey};
 use crate::job_graph::{
     InputMode, JobGraph, OutputDistribution, OutputMode, Stage, StageInput, TaskPlacement,
 };
+use crate::plan::StageInputExec;
 use crate::proto::{
     encode_remote_partitioning, encode_remote_physical_expr, encode_remote_physical_plan,
 };
@@ -62,9 +65,6 @@ impl JobScheduler {
             "job {job_id} execution plan\n{}",
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
-        // The commit of the job is known before any of its tasks runs, so
-        // that the work of every task can be removed when the job fails.
-        let commit = job_commit(&plan, &context)?;
         let graph = JobGraph::try_new(
             plan,
             crate::job_graph::JobGraphOptions {
@@ -72,11 +72,12 @@ impl JobScheduler {
             },
         )?;
         debug!("job {job_id} job graph \n{graph}");
+        let (context, abort_cleanups) = Self::register_abort_cleanups(&graph, &context)?;
 
         let (output, stream) =
             build_job_output(ctx, job_id, graph.schema().clone(), self.shutdown.clone());
         let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
-        descriptor.commits.commit = commit;
+        descriptor.abort_cleanups = abort_cleanups;
         self.jobs.insert(job_id, descriptor);
 
         if let Some(job) = self.jobs.get(&job_id) {
@@ -108,124 +109,71 @@ impl JobScheduler {
         Ok((job_id, stream))
     }
 
-    /// Records the commit messages of a task attempt.
-    /// Returns the work that aborts the messages when the job has ended.
-    pub fn add_commit_messages(
-        &mut self,
-        key: &TaskKey,
-        messages: Vec<Vec<u8>>,
-    ) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
-        if messages.is_empty() {
-            return None;
-        }
-        let Some(job) = self.jobs.get_mut(&key.job_id) else {
-            warn!("{} not found for its commit messages", TaskKeyDisplay(key));
-            return None;
-        };
-        if job.commits.ended {
-            return Some(job.commits.abort(messages, false));
-        }
-        job.commits
-            .messages
-            .entry((key.stage, key.partition, key.attempt))
-            .or_default()
-            .extend(messages);
-        None
+    fn is_persisted_commit_input(
+        graph: &JobGraph,
+        stage_idx: usize,
+        write: &FileWriteCommitExec,
+    ) -> bool {
+        let stage = &graph.stages()[stage_idx];
+        let mut persisted = false;
+        let _ = write.input().apply(|node| {
+            if let Some(placeholder) = node.downcast_ref::<StageInputExec<usize>>()
+                && let Some(input) = stage.inputs.get(*placeholder.input())
+                && let Some(producer) = graph.stages().get(input.stage)
+                && (!matches!(producer.mode, OutputMode::Pipelined)
+                    || graph.reads_after_range_split_points(input.stage, stage_idx))
+            {
+                persisted = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        persisted
     }
 
-    /// Ends the commit of a job, and returns the work that runs it when
-    /// the job has succeeded, or that aborts it otherwise.
-    ///
-    /// The commit is run with the messages of the last attempt of each task.
-    /// A job has succeeded when the last attempt of each of its tasks has
-    /// succeeded, and each attempt has read the last attempts of its inputs.
-    /// The messages of all other attempts are aborted.
-    pub fn end_job_commits(
-        &mut self,
-        job_id: JobId,
-        outcome: JobOutputOutcome,
-    ) -> BoxFuture<'static, datafusion::common::Result<()>> {
-        let Some(job) = self.jobs.get_mut(&job_id) else {
-            return future::ready(Ok(())).boxed();
-        };
-        let ended = std::mem::replace(&mut job.commits.ended, true);
-        let Some(commit) = job.commits.commit.clone().filter(|_| !ended) else {
-            return future::ready(Ok(())).boxed();
-        };
-        let succeeded =
-            outcome == JobOutputOutcome::Completed && matches!(job.state, JobState::Draining);
-        let mut committed = vec![];
-        let mut aborted = vec![];
-        for ((stage, partition, attempt), messages) in job.commits.messages.drain() {
-            let last = job
-                .stages
-                .get(stage)
-                .and_then(|stage| stage.tasks.get(partition))
-                .is_some_and(|task| task.attempts.len() == attempt + 1);
-            if succeeded && last {
-                committed.extend(messages);
-            } else {
-                aborted.extend(messages);
-            }
-        }
-        if succeeded {
-            let abort = job.commits.abort(aborted, false);
-            // A task attempt that has not reported its messages, since its
-            // worker was lost, is followed by another attempt of the task.
-            // Only then can the job have work that no message tells of.
-            let retried = job
-                .stages
-                .iter()
-                .flat_map(|stage| &stage.tasks)
-                .any(|task| task.attempts.len() > 1);
-            // The commit runs in a task of its own from here on, so that
-            // it runs to its end when the driver stops in the meantime.
-            let work = tokio::spawn(async move {
-                abort.await;
-                let result = commit.commit(committed).await;
-                if retried {
-                    commit.abort(vec![], true).await;
+    fn register_abort_cleanups(
+        graph: &JobGraph,
+        context: &Arc<TaskContext>,
+    ) -> ExecutionResult<(Arc<TaskContext>, Vec<JobAbortCleanup>)> {
+        let mut writes = Vec::new();
+        let mut writer_stages: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        for (s, stage) in graph.stages().iter().enumerate() {
+            stage.plan.apply(|node| {
+                if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
+                    writes.push((write, Self::is_persisted_commit_input(graph, s, write)));
+                } else if let Some(writer) = node.downcast_ref::<ParquetWriteExec>() {
+                    let stages = writer_stages.entry(*writer.write_id()).or_default();
+                    if !stages.contains(&s) {
+                        stages.push(s);
+                    }
                 }
-                result
-            });
-            async move {
-                work.await.unwrap_or_else(|e| {
-                    Err(datafusion::common::DataFusionError::External(Box::new(
-                        CommitStateUnknownError::with_source(
-                            "the commit of the job has not ended",
-                            e,
-                        ),
-                    )))
-                })
-            }
-            .boxed()
-        } else {
-            let abort = job.commits.abort(aborted, true);
-            let completed = outcome == JobOutputOutcome::Completed;
-            async move {
-                abort.await;
-                if completed {
-                    datafusion::common::exec_err!(
-                        "the job is not committed: its output has ended before the job has succeeded"
-                    )
-                } else {
-                    Ok(())
-                }
-            }
-            .boxed()
+                Ok(TreeNodeRecursion::Continue)
+            })?;
         }
+        let (context, cleanups) = AbortedWriteCleanup::from_writes(writes, context)?;
+        let abort_cleanups = cleanups
+            .into_iter()
+            .map(|cleanup| {
+                let stages = writer_stages
+                    .get(cleanup.write_id())
+                    .cloned()
+                    .unwrap_or_default();
+                JobAbortCleanup {
+                    cleanup,
+                    writer_stages: stages,
+                }
+            })
+            .collect();
+        Ok((context, abort_cleanups))
     }
 
-    /// Updates the status of a task attempt, and returns `true` when the task
-    /// attempt changed. Repeated `Running` status reports that only carry
-    /// intermediate commit messages leave an already-running attempt unchanged.
     pub fn update_task(
         &mut self,
         key: &TaskKey,
         state: TaskState,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
-    ) -> bool {
+    ) {
         let event_reporter = self.event_reporter.clone();
         let session_id = self.options.session_id.clone();
         let Some(attempt) = self
@@ -236,17 +184,9 @@ impl JobScheduler {
             .and_then(|task| task.attempts.get_mut(key.attempt))
         else {
             warn!("{} not found", TaskKeyDisplay(key));
-            return false;
+            return;
         };
-        let next = attempt.state.consolidate(state);
-        if matches!(state, TaskState::Running)
-            && next == attempt.state
-            && message.is_none()
-            && cause.is_none()
-        {
-            return false;
-        }
-        attempt.state = next;
+        attempt.state = attempt.state.consolidate(state);
         attempt.messages.extend(message);
         if let Some(cause) = cause {
             attempt.cause = Some(cause);
@@ -260,7 +200,6 @@ impl JobScheduler {
             status: attempt.state.status().to_string(),
             updated_at: Utc::now(),
         });
-        true
     }
 
     pub fn get_task_state(&self, key: &TaskKey) -> Option<TaskState> {
@@ -284,7 +223,7 @@ impl JobScheduler {
     ///   1. For each task region, if any task attempt fails, all existing task attempts
     ///      in the region are canceled if not already.
     ///   2. If any task in the final stages is running or has succeeded, all its channels are
-    ///      added as job output streams if not already (deferred until step 5 for commit jobs).
+    ///      added as job output streams if not already.
     ///   3. If any task fails without allowing a retry or exceeds the maximum allowed
     ///      attempts, the task region and the job are marked as failed.
     ///   4. For each stage, if the task regions of the stage and all the stages that consume
@@ -311,12 +250,7 @@ impl JobScheduler {
             &event_reporter,
             &session_id,
         ));
-        // A job with a commit produces a single postcondition output batch that
-        // is valid only once every task region has succeeded, whereas non-commit
-        // queries stream output incrementally while running.
-        if job.commits.commit.is_none() {
-            actions.extend(Self::extend_job_output(job_id, job));
-        }
+        actions.extend(Self::extend_job_output(job_id, job));
 
         Self::update_task_regions(job, self.options.task_max_attempts);
 
@@ -354,9 +288,6 @@ impl JobScheduler {
             .iter()
             .all(|x| matches!(x.state, TaskRegionState::Succeeded))
         {
-            if job.commits.commit.is_some() {
-                actions.extend(Self::extend_job_output(job_id, job));
-            }
             // This drops `JobOutputManager` in the job state,
             // so that `JobOutputStream` turns to the draining state as well.
             job.state = JobState::Draining;
@@ -608,6 +539,7 @@ impl JobScheduler {
                     job_id,
                     stage: Some(s),
                     context: job.context.clone(),
+                    abort_cleanups: vec![],
                 });
             }
         }
@@ -820,44 +752,92 @@ impl JobScheduler {
     /// Returns the cause of the task failures of the job, if any task attempt has
     /// failed with a known cause.
     fn find_job_failure_cause(job: &JobDescriptor) -> Option<CommonErrorCause> {
-        // a map from (stage, partition) to a list of causes
-        let mut causes: HashMap<(usize, usize), Vec<&CommonErrorCause>> = HashMap::new();
-        let mut terminal_cause = None;
+        let mut failed_causes: HashMap<(usize, usize), Vec<&CommonErrorCause>> = HashMap::new();
+        let mut canceled_causes: HashMap<(usize, usize), Vec<&CommonErrorCause>> = HashMap::new();
+        let mut aborted_causes: HashMap<(usize, usize), Vec<&CommonErrorCause>> = HashMap::new();
+        let mut bare_aborted: HashMap<(usize, usize), Vec<&CommonErrorCause>> = HashMap::new();
+        let mut primary_terminal = None;
+        let mut aborted_terminal = None;
         for (s, stage) in job.stages.iter().enumerate() {
             for (t, task) in stage.tasks.iter().enumerate() {
                 for attempt in task.attempts.iter() {
-                    if let Some(cause) = &attempt.cause {
-                        if matches!(cause, CommonErrorCause::CommitStateUnknown(_)) {
+                    let Some(cause) = &attempt.cause else {
+                        continue;
+                    };
+                    match cause {
+                        CommonErrorCause::CommitStateUnknown(_) => {
                             return Some(cause.clone());
                         }
-                        if !cause.is_retryable() {
-                            terminal_cause.get_or_insert(cause);
+                        CommonErrorCause::StreamAborted(Some(inner))
+                            if matches!(
+                                inner.as_ref(),
+                                CommonErrorCause::CommitStateUnknown(_)
+                            ) =>
+                        {
+                            return Some((**inner).clone());
+                        }
+                        _ => {}
+                    }
+                    if !cause.is_retryable() {
+                        if matches!(cause, CommonErrorCause::StreamAborted(_)) {
+                            aborted_terminal.get_or_insert(cause);
+                        } else {
+                            primary_terminal.get_or_insert(cause);
                         }
                     }
-                    if matches!(attempt.state, TaskState::Failed)
-                        && let Some(cause) = &attempt.cause
-                    {
-                        causes.entry((s, t)).or_default().push(cause);
+                    match (attempt.state, cause) {
+                        (
+                            TaskState::Failed | TaskState::Canceled,
+                            CommonErrorCause::StreamAborted(Some(_)),
+                        ) => {
+                            aborted_causes.entry((s, t)).or_default().push(cause);
+                        }
+                        (
+                            TaskState::Failed | TaskState::Canceled,
+                            CommonErrorCause::StreamAborted(None),
+                        ) => {
+                            bare_aborted.entry((s, t)).or_default().push(cause);
+                        }
+                        (TaskState::Failed, _) => {
+                            failed_causes.entry((s, t)).or_default().push(cause);
+                        }
+                        (TaskState::Canceled, _) => {
+                            canceled_causes.entry((s, t)).or_default().push(cause);
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-        if let Some(cause) = terminal_cause {
-            return Some(cause.clone());
+        let unwrap_aborted = |cause: CommonErrorCause| match cause {
+            CommonErrorCause::StreamAborted(Some(inner)) => *inner,
+            other => other,
+        };
+        if let Some(cause) = primary_terminal.or(aborted_terminal) {
+            return Some(unwrap_aborted(cause.clone()));
         }
-        // Get the most recent cause from the most likely failed task.
-        if let Some((_, &[.., cause])) = causes.iter().map(|(k, v)| (k, v.as_slice())).min_by(
-            |((s1, p1), v1), ((s2, p2), v2)| {
-                // Find the task that fails the most number of times,
-                // and if there is a tie, choose the one with the smallest
-                // stage and partition.
-                v2.len().cmp(&v1.len()).then(s1.cmp(s2)).then(p1.cmp(p2))
-            },
-        ) {
-            Some(cause.clone())
-        } else {
-            None
-        }
+        let most_frequent = |causes: &HashMap<(usize, usize), Vec<&CommonErrorCause>>| {
+            causes
+                .iter()
+                .map(|(k, v)| (k, v.as_slice()))
+                .min_by(|((s1, p1), v1), ((s2, p2), v2)| {
+                    // Find the task that fails the most number of times,
+                    // and if there is a tie, choose the one with the smallest
+                    // stage and partition.
+                    v2.len().cmp(&v1.len()).then(s1.cmp(s2)).then(p1.cmp(p2))
+                })
+                .and_then(|(_, causes)| causes.last().map(|cause| (*cause).clone()))
+        };
+        // Prefer direct `Failed` task causes first, then direct causes recorded on
+        // cascade-canceled attempts, and finally secondary `StreamAborted` causes
+        // (preferring aborts carrying a producer cause over bare aborts).
+        most_frequent(&failed_causes)
+            .or_else(|| most_frequent(&canceled_causes))
+            .or_else(|| {
+                most_frequent(&aborted_causes)
+                    .or_else(|| most_frequent(&bare_aborted))
+                    .map(unwrap_aborted)
+            })
     }
 
     /// Determine the actions needed in the driver to clean up the job.
@@ -869,6 +849,17 @@ impl JobScheduler {
         let Some(job) = self.jobs.get_mut(&job_id) else {
             warn!("job {job_id} not found");
             return vec![];
+        };
+        let abort_cleanups = if outcome != JobOutputOutcome::Completed {
+            job.aborted = true;
+            job.abort_cleanups
+                .iter()
+                .filter(|entry| entry.cleanup.mark_aborted())
+                .map(|entry| entry.cleanup.clone())
+                .collect()
+        } else {
+            job.abort_cleanups.clear();
+            vec![]
         };
         let mut actions = vec![];
         for (s, stage) in job.stages.iter().enumerate() {
@@ -906,6 +897,7 @@ impl JobScheduler {
             job_id,
             stage: None,
             context: job.context.clone(),
+            abort_cleanups,
         });
         job.state.finish_output(outcome);
         event_reporter.report(SystemEvent::JobUpdated {
@@ -915,6 +907,26 @@ impl JobScheduler {
             updated_at: Utc::now(),
         });
         actions
+    }
+
+    /// Returns aborted-write cleanups for a job whose initial post-`CloseJob` sweep has
+    /// started and whose writer stages include `stage` (or have no known writer stages),
+    /// so a late terminal worker task update can sweep any newly staged objects.
+    pub fn late_abort_cleanups(&self, job_id: JobId, stage: usize) -> Vec<AbortedWriteCleanup> {
+        let Some(job) = self.jobs.get(&job_id) else {
+            return vec![];
+        };
+        if !job.aborted {
+            return vec![];
+        }
+        job.abort_cleanups
+            .iter()
+            .filter(|entry| {
+                (entry.writer_stages.is_empty() || entry.writer_stages.contains(&stage))
+                    && entry.cleanup.needs_late_sweep()
+            })
+            .map(|entry| entry.cleanup.clone())
+            .collect()
     }
 
     /// Returns the retry region containing a task partition.
@@ -970,12 +982,15 @@ impl JobScheduler {
         let session_id = self.options.session_id.clone();
         for (job_id, job) in self.jobs.iter_mut() {
             let job_id = u64::from(*job_id);
-            if !job.commits.ended {
-                job.commits.ended = true;
-                let messages = job.commits.messages.drain().flat_map(|(_, x)| x).collect();
-                drop(job.commits.abort(messages, true));
-            }
             if matches!(job.state, JobState::Running { .. } | JobState::Draining) {
+                if !job.aborted {
+                    job.aborted = true;
+                    for entry in &job.abort_cleanups {
+                        if entry.cleanup.mark_aborted() {
+                            entry.cleanup.schedule();
+                        }
+                    }
+                }
                 job.state = JobState::Canceled;
                 event_reporter.report(SystemEvent::JobUpdated {
                     session_id: session_id.to_string(),
@@ -1431,6 +1446,45 @@ pub(super) mod tests {
         Ok(global_system_event_reporter().ok_or("missing event reporter")?)
     }
 
+    pub(crate) fn test_driver_args(
+        session_id: &str,
+    ) -> Result<
+        (
+            crate::driver::DriverOptions,
+            crate::driver::DriverComponents,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        use datafusion::prelude::SessionContext;
+        use sail_common::config::{AppConfig, SystemCatalogStore};
+        use sail_common::runtime::RuntimeHandle;
+
+        use crate::driver::{DriverComponents, DriverOptions};
+        use crate::id::DriverId;
+        use crate::worker_manager::LocalWorkerManager;
+
+        let mut config = AppConfig::load()?;
+        config.catalog.system.store = SystemCatalogStore::Memory;
+        config.telemetry.export_traces = false;
+        config.telemetry.export_metrics = false;
+        config.telemetry.export_logs = false;
+        let reporter = event_reporter(&config)?;
+        let handle = tokio::runtime::Handle::current();
+        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let options = DriverOptions::try_new(
+            &config,
+            runtime.clone(),
+            session_id.into(),
+            DriverId::from(1),
+            0,
+        )?;
+        let components = DriverComponents {
+            worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
+            event_reporter: reporter,
+        };
+        Ok((options, components))
+    }
+
     #[tokio::test]
     async fn late_unknown_commit_cancels_queued_retry() -> Result<(), Box<dyn std::error::Error>> {
         late_terminal_commit_cancels_queued_retry(
@@ -1460,6 +1514,7 @@ pub(super) mod tests {
         use datafusion::arrow::datatypes::Schema;
         use datafusion::datasource::memory::MemorySourceConfig;
         use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
         use datafusion::prelude::SessionContext;
         use sail_common::actor::{ActorContext, ActorSystem};
         use sail_common::config::{AppConfig, SystemCatalogStore};
@@ -1506,7 +1561,9 @@ pub(super) mod tests {
             },
         ));
         let mut ctx = ActorContext::new(&driver);
-        let input = MemorySourceConfig::try_new_exec(&[vec![]], Arc::new(Schema::empty()), None)?;
+        let input = Arc::new(CoalescePartitionsExec::new(
+            MemorySourceConfig::try_new_exec(&[vec![]], Arc::new(Schema::empty()), None)?,
+        ));
         let plan = Arc::new(IcebergCommitExec::new(
             input,
             Url::parse("memory://bucket/late-unknown-commit")?,
@@ -1518,22 +1575,22 @@ pub(super) mod tests {
         scheduler.refresh_job(job_id);
         let original = TaskKey {
             job_id,
-            stage: 0,
+            stage: 1,
             partition: 0,
             attempt: 0,
         };
         scheduler.update_task(&original, TaskState::Running, None, None);
-        // Losing the output worker cancels the driver commit in the same region.
-        let output_task = TaskKey {
-            stage: 1,
+        // Losing the upstream writer worker cancels the driver commit in the same region.
+        let writer_task = TaskKey {
+            stage: 0,
             ..original.clone()
         };
         assert_eq!(
             scheduler.task_region(&original),
-            scheduler.task_region(&output_task)
+            scheduler.task_region(&writer_task)
         );
         scheduler.update_task(
-            &output_task,
+            &writer_task,
             TaskState::Failed,
             None,
             Some(CommonErrorCause::Execution(
@@ -2299,6 +2356,591 @@ pub(super) mod tests {
         for (partition, keys) in keys.iter().enumerate() {
             assert!(!keys.is_empty());
             assert!(keys.iter().all(|(_, key)| key.partition == partition));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_aborted_causes_defer_to_primary_task_failure_causes()
+    -> crate::error::ExecutionResult<()> {
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+        use sail_common_datafusion::error::CommonErrorCause;
+
+        use super::{JobDescriptor, JobScheduler, JobState, TaskAttemptDescriptor, TaskState};
+        use crate::job_graph::{JobGraph, JobGraphOptions};
+        use crate::shuffle::{ShuffleBackendKind, ShuffleCompression};
+
+        let make_job = || -> crate::error::ExecutionResult<JobDescriptor> {
+            let input = MemorySourceConfig::try_new_exec(
+                &[vec![], vec![]],
+                Arc::new(Schema::empty()),
+                None,
+            )?;
+            let graph = JobGraph::try_new(
+                Arc::new(RepartitionExec::try_new(
+                    input,
+                    Partitioning::RoundRobinBatch(1),
+                )?),
+                JobGraphOptions {
+                    shuffle_backend: ShuffleBackendKind::Flight {
+                        compression: ShuffleCompression::None,
+                        connection_count: std::num::NonZeroUsize::MIN,
+                        initial_stream_window_size: None,
+                        initial_connection_window_size: None,
+                    },
+                },
+            )?;
+            JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))
+        };
+        let attempt = |state, cause| TaskAttemptDescriptor {
+            state,
+            messages: vec![],
+            cause,
+            job_output_fetched: false,
+        };
+
+        // Stage 0 partitions (0, 0) and (0, 1) each fail twice while consumer Stage 1 (1, 0)
+        // observes 4 secondary `TaskStreamError::Aborted` failures wrapped in `DataFusionError`.
+        // Primary Stage 0 cause must win.
+        let consumer_abort = |remote| {
+            let err = datafusion::common::DataFusionError::External(Box::new(
+                crate::stream::error::TaskStreamError::aborted(remote),
+            ));
+            CommonErrorCause::new::<sail_python_udf::error::PyErrExtractor>(&err)
+        };
+        let mut job = make_job()?;
+        for _ in 0..2 {
+            job.stages[0].tasks[0].attempts.push(attempt(
+                TaskState::Failed,
+                Some(CommonErrorCause::Io("primary disk 0".into())),
+            ));
+            job.stages[0].tasks[1].attempts.push(attempt(
+                TaskState::Failed,
+                Some(CommonErrorCause::Io("primary disk 1".into())),
+            ));
+        }
+        for _ in 0..4 {
+            job.stages[1].tasks[0]
+                .attempts
+                .push(attempt(TaskState::Failed, Some(consumer_abort(None))));
+        }
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&job),
+            CommonErrorCause::Io(message) if message == "primary disk 0"
+        ));
+
+        // Even when consumers observe `TaskStreamError::Aborted(Some(RemoteError))` from an
+        // earlier retryable failure, a later primary task cause still wins over those secondary
+        // stream-abort causes.
+        let mut retry_then_permanent = make_job()?;
+        for _ in 0..3 {
+            retry_then_permanent.stages[1].tasks[0]
+                .attempts
+                .push(attempt(
+                    TaskState::Failed,
+                    Some(consumer_abort(Some(
+                        sail_common_datafusion::error::RemoteError {
+                            cause: CommonErrorCause::Io("transient stage 0".into()),
+                        },
+                    ))),
+                ));
+        }
+        retry_then_permanent.stages[0].tasks[0]
+            .attempts
+            .push(attempt(
+                TaskState::Failed,
+                Some(CommonErrorCause::Execution("permanent stage 0".into())),
+            ));
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&retry_then_permanent),
+            CommonErrorCause::Execution(message) if message == "permanent stage 0"
+        ));
+
+        // When only `StreamAborted` causes have arrived so far, a producer cause beats `None`
+        // and unwraps its inner `CommonErrorCause`, and `CommitStateUnknown` still wins first.
+        let mut aborted_only = make_job()?;
+        aborted_only.stages[1].tasks[0]
+            .attempts
+            .push(attempt(TaskState::Failed, Some(consumer_abort(None))));
+        aborted_only.stages[1].tasks[0].attempts.push(attempt(
+            TaskState::Failed,
+            Some(consumer_abort(Some(
+                sail_common_datafusion::error::RemoteError {
+                    cause: CommonErrorCause::Io("upstream io".into()),
+                },
+            ))),
+        ));
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&aborted_only),
+            CommonErrorCause::Io(message) if message == "upstream io"
+        ));
+
+        aborted_only.stages[1].tasks[0].attempts.push(attempt(
+            TaskState::Canceled,
+            Some(CommonErrorCause::StreamAborted(Some(Box::new(
+                CommonErrorCause::NonRetryable(Box::new(CommonErrorCause::Execution(
+                    "publish failed".into(),
+                ))),
+            )))),
+        ));
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&aborted_only),
+            CommonErrorCause::NonRetryable(inner)
+                if matches!(inner.as_ref(), CommonErrorCause::Execution(msg) if msg == "publish failed")
+        ));
+
+        aborted_only.stages[1].tasks[0].attempts.push(attempt(
+            TaskState::Canceled,
+            Some(CommonErrorCause::StreamAborted(Some(Box::new(
+                CommonErrorCause::CommitStateUnknown("ambiguous".into()),
+            )))),
+        ));
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&aborted_only),
+            CommonErrorCause::CommitStateUnknown(message) if message == "ambiguous"
+        ));
+
+        // When a consumer fails with `StreamAborted(None)` first and cascade-cancels the
+        // producer attempt before the producer's `Failed` status arrives, `update_task` retains
+        // `TaskState::Canceled` alongside the producer's primary `cause`. The primary cause
+        // must still win over the consumer's `StreamAborted(None)`.
+        let mut cascade_canceled_primary = make_job()?;
+        cascade_canceled_primary.stages[0].tasks[0]
+            .attempts
+            .push(attempt(
+                TaskState::Canceled,
+                Some(CommonErrorCause::Execution(
+                    "upstream primary failure".into(),
+                )),
+            ));
+        cascade_canceled_primary.stages[1].tasks[0]
+            .attempts
+            .push(attempt(TaskState::Failed, Some(consumer_abort(None))));
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&cascade_canceled_primary),
+            CommonErrorCause::Execution(message) if message == "upstream primary failure"
+        ));
+
+        // A direct `TaskState::Failed` cause on a higher partition `(0, 1)` must strictly beat
+        // cancellation-induced non-`StreamAborted` causes recorded on a lower `TaskState::Canceled`
+        // sibling `(0, 0)` even if the canceled sibling failed more times.
+        let mut failed_beats_canceled = make_job()?;
+        for _ in 0..2 {
+            failed_beats_canceled.stages[0].tasks[0]
+                .attempts
+                .push(attempt(
+                    TaskState::Canceled,
+                    Some(CommonErrorCause::Unknown(
+                        "invalid argument: task or job has been canceled".into(),
+                    )),
+                ));
+        }
+        failed_beats_canceled.stages[0].tasks[1]
+            .attempts
+            .push(attempt(
+                TaskState::Failed,
+                Some(CommonErrorCause::ArrowDivideByZero(
+                    "division by zero".into(),
+                )),
+            ));
+        assert!(matches!(
+            JobScheduler::infer_job_failure_cause(&failed_beats_canceled),
+            CommonErrorCause::ArrowDivideByZero(message) if message == "division by zero"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aborted_write_cleanup_sweeps_staged_objects_only_on_uncommitted_end_or_stop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::prelude::SessionContext;
+        use futures::TryStreamExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+        use sail_common::actor::{ActorContext, ActorSystem};
+        use sail_data_source::listing::commit::FileWriteCommitExec;
+        use url::Url;
+        use uuid::Uuid;
+
+        use super::{JobAction, JobScheduler};
+        use crate::driver::DriverActor;
+        use crate::driver::job_scheduler::JobSchedulerOptions;
+        use crate::driver::output::JobOutputOutcome;
+
+        let (options, components) = test_driver_args("aborted-write-cleanup")?;
+        let mut scheduler = JobScheduler::new(
+            JobSchedulerOptions::from(&options),
+            components.event_reporter.clone(),
+        );
+        let mut system = ActorSystem::new();
+        let driver = system.spawn::<DriverActor>((options, components));
+        let mut ctx = ActorContext::new(&driver);
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory://test/")?, Arc::clone(&store));
+        let store_url = ObjectStoreUrl::parse("memory://test/")?;
+        let table_path = ObjectPath::from("tbl");
+
+        let accept_write = |scheduler: &mut JobScheduler, ctx: &mut ActorContext<DriverActor>| {
+            let write_id = Uuid::new_v4();
+            let input =
+                MemorySourceConfig::try_new_exec(&[vec![]], Arc::new(Schema::empty()), None)?;
+            let plan = Arc::new(FileWriteCommitExec::new(
+                input,
+                store_url.clone(),
+                table_path.clone(),
+                write_id,
+            ));
+            let (job_id, _output) = scheduler.accept_job(ctx, plan, session.task_ctx())?;
+            Ok::<_, Box<dyn std::error::Error>>((job_id, write_id))
+        };
+        let stage_object = |write_id: Uuid| {
+            let store = Arc::clone(&store);
+            let path = ObjectPath::from(format!(
+                "tbl/_staged-{}-{}",
+                write_id.as_hyphenated(),
+                Uuid::new_v4().as_hyphenated()
+            ));
+            async move {
+                store.put(&path, PutPayload::from_static(b"x")).await?;
+                Ok::<_, Box<dyn std::error::Error>>(path)
+            }
+        };
+        let list_paths = || {
+            let store = Arc::clone(&store);
+            let prefix = table_path.clone();
+            async move {
+                let mut paths: Vec<String> = store
+                    .list(Some(&prefix))
+                    .map_ok(|meta| meta.location.to_string())
+                    .try_collect()
+                    .await?;
+                paths.sort();
+                Ok::<_, Box<dyn std::error::Error>>(paths)
+            }
+        };
+
+        let keep = ObjectPath::from("tbl/existing.parquet");
+        store.put(&keep, PutPayload::from_static(b"keep")).await?;
+
+        // 1. Completed job neither marks aborted nor sweeps staged objects.
+        let (completed_job, completed_id) = accept_write(&mut scheduler, &mut ctx)?;
+        let completed_staged = stage_object(completed_id).await?;
+        let actions = scheduler.clean_up_job(completed_job, JobOutputOutcome::Completed);
+        assert!(actions.iter().all(|a| matches!(
+            a,
+            JobAction::CleanUpJob { abort_cleanups, .. } if abort_cleanups.is_empty()
+        ) || matches!(a, JobAction::CancelTask { .. })));
+        assert!(scheduler.late_abort_cleanups(completed_job, 0).is_empty());
+        assert!(list_paths().await?.contains(&completed_staged.to_string()));
+        store.delete(&completed_staged).await?;
+
+        // 2. Failed job returns `abort_cleanups` and `late_abort_cleanups`, sweeping only its write_id.
+        let (failed_job, failed_id) = accept_write(&mut scheduler, &mut ctx)?;
+        let other_id = Uuid::new_v4();
+        let _failed_staged = stage_object(failed_id).await?;
+        let other_staged = stage_object(other_id).await?;
+        let mut expected_remaining = vec![keep.to_string(), other_staged.to_string()];
+        expected_remaining.sort();
+        for action in scheduler.clean_up_job(failed_job, JobOutputOutcome::Failed) {
+            if let JobAction::CleanUpJob { abort_cleanups, .. } = action {
+                assert_eq!(abort_cleanups.len(), 1);
+                for cleanup in abort_cleanups {
+                    cleanup.run().await;
+                }
+            }
+        }
+        assert_eq!(list_paths().await?, expected_remaining);
+
+        let _late_staged = stage_object(failed_id).await?;
+        let late = scheduler.late_abort_cleanups(failed_job, 0);
+        assert_eq!(late.len(), 1);
+        for cleanup in late {
+            cleanup.run().await;
+        }
+        assert_eq!(list_paths().await?, expected_remaining);
+
+        // 3. `stop()` sweeps staged objects of still-running write jobs.
+        let (_running_job, running_id) = accept_write(&mut scheduler, &mut ctx)?;
+        let _running_staged = stage_object(running_id).await?;
+        scheduler.stop();
+        for _ in 0..50 {
+            if list_paths().await? == expected_remaining {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(list_paths().await?, expected_remaining);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_abort_cleanups_filters_to_writer_stages_across_flight_and_storage_shuffles()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::num::NonZeroUsize;
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::config::TableParquetOptions;
+        use datafusion::common::tree_node::TreeNode;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+        use datafusion::prelude::SessionContext;
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use sail_common::actor::{ActorContext, ActorSystem};
+        use sail_common::config::{
+            AppConfig, FlightShuffleBackend, ShuffleBackend, ShuffleCompression,
+            StorageShuffleBackend, SystemCatalogStore,
+        };
+        use sail_common::runtime::RuntimeHandle;
+        use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
+        use sail_data_source::listing::commit::FileWriteCommitExec;
+        use url::Url;
+        use uuid::Uuid;
+
+        use super::{JobAction, JobScheduler};
+        use crate::driver::job_scheduler::JobSchedulerOptions;
+        use crate::driver::output::JobOutputOutcome;
+        use crate::driver::{DriverActor, DriverComponents, DriverOptions};
+        use crate::id::DriverId;
+        use crate::worker_manager::LocalWorkerManager;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory://test/")?, Arc::clone(&store));
+        let store_url = ObjectStoreUrl::parse("memory://test/")?;
+        let table_path = ObjectPath::from("tbl");
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+
+        let backends = [
+            (
+                "flight",
+                ShuffleBackend::Flight(FlightShuffleBackend {
+                    compression: ShuffleCompression::None,
+                    connection_count: NonZeroUsize::MIN,
+                    initial_stream_window_size: None,
+                    initial_connection_window_size: None,
+                }),
+            ),
+            (
+                "storage",
+                ShuffleBackend::Storage(StorageShuffleBackend {
+                    path: None,
+                    max_file_size: 1024 * 1024,
+                    compression: ShuffleCompression::None,
+                }),
+            ),
+        ];
+
+        for (label, shuffle_backend) in backends {
+            let mut config = AppConfig::load()?;
+            config.catalog.system.store = SystemCatalogStore::Memory;
+            config.telemetry.export_traces = false;
+            config.telemetry.export_metrics = false;
+            config.telemetry.export_logs = false;
+            config.cluster.shuffle_backend = shuffle_backend;
+            let reporter = event_reporter(&config)?;
+            let handle = tokio::runtime::Handle::current();
+            let runtime = RuntimeHandle::new(handle.clone(), handle);
+            let options = DriverOptions::try_new(
+                &config,
+                runtime.clone(),
+                format!("writer-stages-{label}"),
+                DriverId::from(1),
+                0,
+            )?;
+            let components = DriverComponents {
+                worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
+                event_reporter: reporter,
+            };
+            let mut scheduler = JobScheduler::new(
+                JobSchedulerOptions::from(&options),
+                components.event_reporter.clone(),
+            );
+            let mut system = ActorSystem::new();
+            let driver = system.spawn::<DriverActor>((options, components));
+            let mut ctx = ActorContext::new(&driver);
+
+            let write_id = Uuid::new_v4();
+            let source =
+                MemorySourceConfig::try_new_exec(&[vec![], vec![]], Arc::clone(&schema), None)?;
+            let repartition = Arc::new(RepartitionExec::try_new(
+                source,
+                Partitioning::RoundRobinBatch(2),
+            )?);
+            let writer: Arc<dyn ExecutionPlan> = Arc::new(ParquetWriteExec::try_new(
+                repartition,
+                store_url.clone(),
+                table_path.clone(),
+                write_id,
+                vec![],
+                TableParquetOptions::default(),
+                ".parquet".to_string(),
+                None,
+                false,
+                NonZeroUsize::MIN,
+            )?);
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(FileWriteCommitExec::new(
+                Arc::new(CoalescePartitionsExec::new(writer)),
+                store_url.clone(),
+                table_path.clone(),
+                write_id,
+            ));
+
+            let (job_id, _output) = scheduler.accept_job(&mut ctx, plan, session.task_ctx())?;
+            let job = scheduler
+                .jobs
+                .get(&job_id)
+                .ok_or("missing accepted job descriptor")?;
+            let num_stages = job.graph.stages().len();
+            let min_stages = if label == "storage" { 4 } else { 3 };
+            assert!(
+                num_stages >= min_stages,
+                "{label}: expected at least {min_stages} stages, got {num_stages}"
+            );
+            let writer_stages: Vec<usize> = job
+                .graph
+                .stages()
+                .iter()
+                .enumerate()
+                .filter(|(_, stage)| {
+                    stage
+                        .plan
+                        .exists(|node| Ok(node.is::<ParquetWriteExec>()))
+                        .unwrap_or(false)
+                })
+                .map(|(s, _)| s)
+                .collect();
+            assert_eq!(writer_stages.len(), 1, "{label}");
+            let writer_stage = writer_stages[0];
+
+            for action in scheduler.clean_up_job(job_id, JobOutputOutcome::Failed) {
+                if let JobAction::CleanUpJob { abort_cleanups, .. } = action {
+                    assert_eq!(abort_cleanups.len(), 1, "{label}");
+                    for cleanup in abort_cleanups {
+                        cleanup.run().await;
+                    }
+                }
+            }
+
+            for s in 0..num_stages {
+                let late = scheduler.late_abort_cleanups(job_id, s);
+                if s == writer_stage {
+                    assert_eq!(
+                        late.len(),
+                        1,
+                        "{label}: expected writer stage {s} to trigger late sweep"
+                    );
+                } else {
+                    assert!(
+                        late.is_empty(),
+                        "{label}: expected non-writer stage {s} to be filtered out"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_persisted_commit_input_by_shuffle_backend() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::num::NonZeroUsize;
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use object_store::path::Path as ObjectPath;
+        use sail_celeborn::common::{CompressionCodec, PartitionSplitMode};
+        use sail_data_source::listing::commit::FileWriteCommitExec;
+        use uuid::Uuid;
+
+        use super::JobScheduler;
+        use crate::job_graph::{JobGraph, JobGraphOptions};
+        use crate::shuffle::{ShuffleBackendKind, ShuffleCompression};
+
+        let store_url = ObjectStoreUrl::parse("memory://test/")?;
+        let table_path = ObjectPath::from("tbl");
+        let backends = [
+            (
+                "flight",
+                ShuffleBackendKind::Flight {
+                    compression: ShuffleCompression::None,
+                    connection_count: NonZeroUsize::MIN,
+                    initial_stream_window_size: None,
+                    initial_connection_window_size: None,
+                },
+                false,
+            ),
+            (
+                "storage",
+                ShuffleBackendKind::Storage {
+                    path: None,
+                    max_file_size: 1024 * 1024,
+                    compression: ShuffleCompression::None,
+                },
+                true,
+            ),
+            (
+                "celeborn",
+                ShuffleBackendKind::Celeborn {
+                    master_endpoints: vec![],
+                    compression: CompressionCodec::None,
+                    heartbeat_interval_secs: 10,
+                    endpoint_overrides: vec![],
+                    partition_split_threshold: 0,
+                    partition_split_mode: PartitionSplitMode::Soft,
+                },
+                true,
+            ),
+        ];
+
+        for (label, shuffle_backend, expected) in backends {
+            let source = MemorySourceConfig::try_new_exec(
+                &[vec![], vec![]],
+                Arc::new(Schema::empty()),
+                None,
+            )?;
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(FileWriteCommitExec::new(
+                Arc::new(CoalescePartitionsExec::new(source)),
+                store_url.clone(),
+                table_path.clone(),
+                Uuid::new_v4(),
+            ));
+            let graph = JobGraph::try_new(plan, JobGraphOptions { shuffle_backend })?;
+            let mut found = Vec::new();
+            for (s, stage) in graph.stages().iter().enumerate() {
+                stage.plan.apply(|node| {
+                    if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
+                        found.push(JobScheduler::is_persisted_commit_input(&graph, s, write));
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+            assert_eq!(found, vec![expected], "{label}");
         }
         Ok(())
     }

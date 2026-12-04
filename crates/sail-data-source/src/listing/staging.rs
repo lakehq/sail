@@ -4,8 +4,8 @@
 //! the commit of the write.
 //!
 //! A writer task never creates an object that a reader of the table can see.
-//! It uploads each file in one of two ways, and reports how the file is
-//! published in its commit message.
+//! It uploads each file in one of two ways, and emits how the file is
+//! published in its output batches to the commit operator.
 //!
 //!   1. **Rename.** The file is written to a hidden name in the table
 //!      directory, and the commit renames it to its location. This is used for
@@ -29,21 +29,27 @@
 //! a file takes the requests of a direct write and the rename.
 //!
 //! Each staged file has one owner that removes it when it is not published.
-//! A writer task owns what it has staged until it has given its commit
-//! message to whoever runs the task, and it removes that when it fails or is
-//! canceled before. From then on the files belong to the commit of the write,
-//! which publishes the files of the task attempts that count when the job of
-//! the write has succeeded, and which removes the files of all other commit
-//! messages. When the job has failed, is canceled, or has attempted a task
-//! more than once, the commit also lists the table directory
-//! and deletes the objects with the name `_staged-<write id>-<random id>`
-//! that are left, which are of the writer tasks whose process was killed.
+//! A writer task owns what it has staged until it emits the file in an output
+//! batch, and it removes its unemitted files when it fails or is canceled
+//! before that. Once emitted, the files belong to the commit operator, which
+//! publishes them when all writer partitions succeed and removes any files it
+//! received when the commit fails or is canceled before publication. On
+//! blocking/persisted shuffles (where the commit stage sits in a separate retry
+//! region from the writer stage), a failed or canceled commit attempt leaves
+//! upstream staged files intact so a commit-stage retry can publish them, while
+//! recording received multipart uploads in the write gate; if the job itself
+//! fails or is canceled before publication, `AbortedWriteCleanup` sweeps any
+//! leftover `_staged-<write id>-<random id>` objects on rename stores and aborts
+//! any recorded multipart uploads. When a distributed write retries a writer
+//! task on a rename store, the table directory is also listed after publication
+//! to delete any leftover `_staged-<write id>-<random id>` objects.
 //!
-//! Two cases leave something behind that no reader can see. If the process
-//! that runs the job is killed, the staged objects of the write stay in
-//! the table directory. If any process is killed while it uploads a file with
-//! a multipart upload, the upload is not completed, and nothing lists and
-//! removes it. An object store
+//! Two cases leave something behind that no reader can see. If the driver
+//! process is killed before cleanup runs, the staged objects of the write stay
+//! in the table directory. If a worker process is killed while uploading a file
+//! with a multipart upload, or if a distributed write using persisted shuffle
+//! fails in the write stage before the commit stage runs, unreceived multipart
+//! uploads are not completed and nothing lists and removes them. An object store
 //! keeps the parts of such an upload and charges for them until the upload
 //! is aborted, and it has no listing of them that is available here. The
 //! bucket therefore needs a lifecycle rule that aborts incomplete multipart
@@ -82,7 +88,6 @@ use object_store::{
     WriteMultipart,
 };
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
-use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -128,7 +133,7 @@ pub(crate) fn is_staged_name_of_write(name: &str, write_id: &Uuid) -> bool {
 pub(crate) const PUBLISH_CONCURRENCY: usize = 64;
 
 /// How a file that a writer task has uploaded becomes visible.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Publish {
     /// The file is an object at a hidden location in the table directory,
     /// identified by this UUID, which is renamed.
@@ -142,7 +147,7 @@ pub(crate) enum Publish {
 }
 
 /// A file that a writer task has uploaded and that no reader can see yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct StagedFile {
     /// The location that the file has when it is published.
     pub(crate) location: Path,

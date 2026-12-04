@@ -129,7 +129,6 @@ impl DriverService for DriverServer {
             status,
             message,
             cause,
-            commit_messages,
             sequence,
         } = request;
         let status = r#gen::TaskStatus::try_from(status).map_err(ExecutionError::from)?;
@@ -147,7 +146,6 @@ impl DriverService for DriverServer {
             status: status.into(),
             message,
             cause,
-            commit_messages,
             sequence: Some(sequence),
         };
         self.registry

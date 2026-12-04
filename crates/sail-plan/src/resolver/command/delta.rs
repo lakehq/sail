@@ -54,7 +54,7 @@ impl PlanResolver<'_> {
         if !self.alter_table_target_is_delta(table, false).await? {
             return Ok(());
         }
-        let Some(info) = self.resolve_table_info(table).await? else {
+        let Some(info) = self.resolve_table_info(table, state).await? else {
             return Ok(());
         };
         let generated = requested
@@ -205,6 +205,7 @@ impl PlanResolver<'_> {
             sort_order: vec![],
             options: vec![],
             read_case_sensitive: self.config.case_sensitive,
+            snapshot_pins: state.existing_lake_snapshot_pins(),
         };
         let metadata = match lake_source
             .infer_metadata(&self.ctx.state(), source_info)
@@ -261,6 +262,7 @@ impl PlanResolver<'_> {
         }
 
         let table_info = TableInfo {
+            catalog_table: None,
             default_values: Default::default(),
             lakehouse_table: info.lakehouse_table.clone(),
             columns,
@@ -270,6 +272,7 @@ impl PlanResolver<'_> {
             sort_by: vec![],
             bucket_by: None,
             properties: metadata.properties,
+            write_options: vec![],
         };
         info.identity_columns_to_track
             .extend(Self::omitted_identity_columns(
@@ -431,7 +434,7 @@ impl PlanResolver<'_> {
         if !is_delta_format(&info.format) {
             return Ok(input);
         }
-        let constraints = self.delta_constraints_from_table_info(info).await?;
+        let constraints = self.delta_constraints_from_table_info(info, state).await?;
         self.apply_delta_check_constraints(input, constraints, state)
             .await
     }
@@ -610,8 +613,9 @@ impl PlanResolver<'_> {
     async fn delta_constraints_from_table_info(
         &self,
         info: &TableInfo,
+        state: &PlanResolverState,
     ) -> PlanResult<Vec<DeltaCheckConstraint>> {
-        if let Some(metadata) = self.infer_existing_delta_metadata(info).await? {
+        if let Some(metadata) = self.infer_existing_delta_metadata(info, state).await? {
             return Ok(delta_constraints_from_schema_and_properties(
                 metadata.schema.fields().iter().map(|field| field.as_ref()),
                 &metadata.properties,
@@ -631,6 +635,7 @@ impl PlanResolver<'_> {
     async fn infer_existing_delta_metadata(
         &self,
         info: &TableInfo,
+        state: &PlanResolverState,
     ) -> PlanResult<Option<sail_common_datafusion::lakesource::LakeSourceMetadata>> {
         let Some(location) = info.location.as_ref() else {
             return Ok(None);
@@ -658,6 +663,7 @@ impl PlanResolver<'_> {
                 items: info.properties.clone(),
             }],
             read_case_sensitive: self.config.case_sensitive,
+            snapshot_pins: state.existing_lake_snapshot_pins(),
         };
         match lake_source.infer_metadata(&self.ctx.state(), source).await {
             Ok(metadata) => Ok(Some(metadata)),

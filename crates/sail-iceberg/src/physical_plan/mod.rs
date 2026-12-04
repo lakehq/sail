@@ -19,7 +19,7 @@ pub mod procedure_exec;
 mod rewrite_exec;
 pub mod scan_by_data_files_exec;
 pub(crate) mod write_context;
-mod write_location;
+pub(crate) mod write_location;
 mod writer_exec;
 mod writer_options;
 
