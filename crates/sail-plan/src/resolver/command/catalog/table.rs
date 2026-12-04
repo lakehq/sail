@@ -6,8 +6,10 @@ use sail_catalog::command::{CatalogCommand, CloneTarget};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
+    PartitionTransform,
 };
 use sail_common::spec;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
 };
@@ -18,6 +20,178 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
+
+#[derive(Debug, Clone)]
+pub(in super::super) struct UnresolvedPartitionField {
+    pub(in super::super) column: Vec<String>,
+    pub(in super::super) transform: Option<PartitionTransform>,
+}
+
+impl UnresolvedPartitionField {
+    pub(in super::super) fn into_catalog_field(self) -> CatalogPartitionField {
+        CatalogPartitionField {
+            column: self.column.join("."),
+            column_path: self.column,
+            transform: self.transform,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in super::super) enum LayoutClause {
+    Partition,
+    Bucket,
+    Sort,
+}
+
+impl LayoutClause {
+    fn lower(self) -> &'static str {
+        match self {
+            Self::Partition => "partition",
+            Self::Bucket => "bucket",
+            Self::Sort => "sort",
+        }
+    }
+
+    fn capitalized(self) -> &'static str {
+        match self {
+            Self::Partition => "Partition",
+            Self::Bucket => "Bucket",
+            Self::Sort => "Sort",
+        }
+    }
+}
+
+pub(in super::super) fn layout_names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
+    left == right || (!case_sensitive && spark_case_insensitive_name_eq(left, right))
+}
+
+pub(in super::super) fn layout_parts_match(
+    left: &[String],
+    right: &[String],
+    case_sensitive: bool,
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(l, r)| layout_names_match(l, r, case_sensitive))
+}
+
+pub(in super::super) fn normalize_partition_transform(
+    transform: Option<PartitionTransform>,
+) -> Option<PartitionTransform> {
+    match transform {
+        None | Some(PartitionTransform::Identity) => None,
+        Some(other) => Some(other),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in super::super) enum LayoutColumnLookup<'a> {
+    None,
+    Strict(&'a [(&'a str, &'a DataType)]),
+    /// Canonicalize unambiguous matches against `columns`, while keeping unresolved names intact
+    /// so path-based `SaveMode::IgnoreIfExists` writes can short-circuit when the target exists.
+    BestEffort(&'a [(&'a str, &'a DataType)]),
+}
+
+impl<'a> LayoutColumnLookup<'a> {
+    pub(in super::super) fn from_optional(columns: Option<&'a [(&'a str, &'a DataType)]>) -> Self {
+        match columns {
+            Some(columns) => Self::Strict(columns),
+            None => Self::None,
+        }
+    }
+
+    fn resolve(
+        self,
+        parts: &[String],
+        case_sensitive: bool,
+        clause: LayoutClause,
+    ) -> PlanResult<Vec<String>> {
+        match self {
+            Self::None => Ok(parts.to_vec()),
+            Self::Strict(columns) => {
+                resolve_layout_column_path(columns.iter().copied(), parts, case_sensitive, clause)
+            }
+            Self::BestEffort(columns) => Ok(resolve_layout_column_path(
+                columns.iter().copied(),
+                parts,
+                case_sensitive,
+                clause,
+            )
+            .unwrap_or_else(|_| parts.to_vec())),
+        }
+    }
+}
+
+pub(in super::super) fn resolve_layout_column_path<'a, I>(
+    top_fields: I,
+    parts: &[String],
+    case_sensitive: bool,
+    clause: LayoutClause,
+) -> PlanResult<Vec<String>>
+where
+    I: IntoIterator<Item = (&'a str, &'a DataType)>,
+{
+    let [first, rest @ ..] = parts else {
+        return Err(PlanError::invalid(format!(
+            "{} column name cannot be empty",
+            clause.lower()
+        )));
+    };
+    let display = parts.join(".");
+    let mut matches = top_fields
+        .into_iter()
+        .filter(|(name, _)| layout_names_match(name, first, case_sensitive));
+    let (top_name, mut current_type) = match (matches.next(), matches.next()) {
+        (Some(matched), None) => matched,
+        (Some(_), Some(_)) => {
+            return Err(PlanError::analysis(format!(
+                "Ambiguous {} column: {display}",
+                clause.lower()
+            )));
+        }
+        (None, _) => {
+            return Err(PlanError::analysis(format!(
+                "{} column not found: {display}",
+                clause.capitalized()
+            )));
+        }
+    };
+    let mut resolved = Vec::with_capacity(parts.len());
+    resolved.push(top_name.to_string());
+    for part in rest {
+        let DataType::Struct(fields) = current_type else {
+            return Err(PlanError::analysis(format!(
+                "{} column not found: {display}",
+                clause.capitalized()
+            )));
+        };
+        let mut child_matches = fields
+            .iter()
+            .filter(|f| layout_names_match(f.name(), part, case_sensitive));
+        let field = match (child_matches.next(), child_matches.next()) {
+            (Some(field), None) => field,
+            (Some(_), Some(_)) => {
+                return Err(PlanError::analysis(format!(
+                    "Ambiguous {} column: {display}",
+                    clause.lower()
+                )));
+            }
+            (None, _) => {
+                return Err(PlanError::analysis(format!(
+                    "{} column not found: {display}",
+                    clause.capitalized()
+                )));
+            }
+        };
+        resolved.push(field.name().clone());
+        current_type = field.data_type();
+    }
+    Ok(resolved)
+}
 
 impl PlanResolver<'_> {
     fn resolve_column_change(
@@ -145,7 +319,9 @@ impl PlanResolver<'_> {
             self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
         for partition in &partition_by {
             if columns.iter().any(|column| {
-                column.identity.is_some() && column.name.eq_ignore_ascii_case(&partition.column)
+                column.identity.is_some()
+                    && partition.effective_column_path().as_ref()
+                        == std::slice::from_ref(&column.name)
             }) {
                 return Err(PlanError::invalid(format!(
                     "PARTITIONED BY IDENTITY column `{}` is not supported",
@@ -153,8 +329,22 @@ impl PlanResolver<'_> {
                 )));
             }
         }
-        let sort_by = self.resolve_catalog_table_sort(sort_by)?;
-        let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by)?;
+        let column_fields = (!columns.is_empty()).then(|| {
+            columns
+                .iter()
+                .map(|c| (c.name.as_str(), &c.data_type))
+                .collect::<Vec<_>>()
+        });
+        let lookup = LayoutColumnLookup::from_optional(column_fields.as_deref());
+        let sort_by = self.resolve_catalog_table_sort(sort_by, lookup)?;
+        let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by, lookup)?;
+        if format.eq_ignore_ascii_case("iceberg") {
+            sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
+                &partition_by,
+                bucket_by.as_ref(),
+            )
+            .map_err(PlanError::analysis)?;
+        }
         let properties = properties
             .into_iter()
             .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
@@ -353,34 +543,88 @@ impl PlanResolver<'_> {
         columns: &mut Vec<CreateTableColumnOptions>,
         state: &mut PlanResolverState,
     ) -> PlanResult<Vec<CatalogPartitionField>> {
-        let mut result = Vec::with_capacity(partition_by.len());
+        let case_sensitive = self.config.case_sensitive;
+        let mut unresolved = Vec::with_capacity(partition_by.len());
         for item in partition_by {
             match item {
                 spec::PartitionColumn::Expression(expr) => {
-                    result.push(self.resolve_partition_by_expression(expr)?);
+                    unresolved.push(self.resolve_partition_by_expression_raw(expr)?);
                 }
                 spec::PartitionColumn::Definition(column) => {
                     let resolved = self.resolve_table_columns(vec![column], state)?.one()?;
-                    if let Some(existing) = columns
+                    let mut matches = columns
                         .iter()
-                        .find(|c| c.name.eq_ignore_ascii_case(&resolved.name))
-                    {
-                        if existing.data_type != resolved.data_type {
-                            return Err(PlanError::invalid(format!(
-                                "partition column '{}' has incompatible type: \
-                                 column definition has {:?} but PARTITIONED BY clause has {:?}",
-                                resolved.name, existing.data_type, resolved.data_type
+                        .filter(|c| layout_names_match(&c.name, &resolved.name, case_sensitive));
+                    let column_name = match (matches.next(), matches.next()) {
+                        (Some(existing), None) => {
+                            if existing.data_type != resolved.data_type {
+                                return Err(PlanError::invalid(format!(
+                                    "partition column '{}' has incompatible type: \
+                                     column definition has {:?} but PARTITIONED BY clause has {:?}",
+                                    resolved.name, existing.data_type, resolved.data_type
+                                )));
+                            }
+                            existing.name.clone()
+                        }
+                        (Some(_), Some(_)) => {
+                            return Err(PlanError::analysis(format!(
+                                "Ambiguous partition column: {}",
+                                resolved.name
                             )));
                         }
-                    } else {
-                        columns.push(resolved.clone());
-                    }
-                    result.push(CatalogPartitionField {
-                        column: resolved.name,
+                        (None, _) => {
+                            let name = resolved.name.clone();
+                            columns.push(resolved);
+                            name
+                        }
+                    };
+                    unresolved.push(UnresolvedPartitionField {
+                        column: vec![column_name],
                         transform: None,
                     });
                 }
             }
+        }
+        let column_fields = (!columns.is_empty()).then(|| {
+            columns
+                .iter()
+                .map(|c| (c.name.as_str(), &c.data_type))
+                .collect::<Vec<_>>()
+        });
+        self.resolve_partition_fields(
+            unresolved,
+            LayoutColumnLookup::from_optional(column_fields.as_deref()),
+        )
+    }
+
+    pub(in super::super) fn resolve_partition_fields(
+        &self,
+        partition_by: Vec<UnresolvedPartitionField>,
+        columns: LayoutColumnLookup<'_>,
+    ) -> PlanResult<Vec<CatalogPartitionField>> {
+        let case_sensitive = self.config.case_sensitive;
+        let mut seen: Vec<(Vec<String>, Option<PartitionTransform>)> =
+            Vec::with_capacity(partition_by.len());
+        let mut result = Vec::with_capacity(partition_by.len());
+        for field in partition_by {
+            let norm_transform = normalize_partition_transform(field.transform);
+            if seen.iter().any(|(prev_parts, prev_transform)| {
+                *prev_transform == norm_transform
+                    && layout_parts_match(prev_parts, &field.column, case_sensitive)
+            }) {
+                return Err(PlanError::analysis(format!(
+                    "Duplicate partition column: {}",
+                    field.column.join(".")
+                )));
+            }
+            let column_path =
+                columns.resolve(&field.column, case_sensitive, LayoutClause::Partition)?;
+            seen.push((field.column, norm_transform));
+            result.push(CatalogPartitionField {
+                column: column_path.join("."),
+                column_path,
+                transform: field.transform,
+            });
         }
         Ok(result)
     }
@@ -502,59 +746,128 @@ impl PlanResolver<'_> {
     pub(in super::super) fn resolve_catalog_table_sort(
         &self,
         sort: Vec<spec::SortOrder>,
+        columns: LayoutColumnLookup<'_>,
     ) -> PlanResult<Vec<CatalogTableSort>> {
-        sort.into_iter()
-            .map(|x| {
-                let spec::SortOrder {
-                    child,
-                    direction,
-                    null_ordering,
-                } = x;
-                let column = match *child {
-                    spec::Expr::UnresolvedAttribute {
-                        name,
-                        plan_id: None,
-                        is_metadata_column: false,
-                    } => {
-                        let name: Vec<String> = name.into();
-                        name.one()?
+        let case_sensitive = self.config.case_sensitive;
+        let mut seen: Vec<(Vec<String>, Option<PartitionTransform>)> =
+            Vec::with_capacity(sort.len());
+        let mut result = Vec::with_capacity(sort.len());
+        for x in sort {
+            let spec::SortOrder {
+                child,
+                direction,
+                null_ordering,
+            } = x;
+            let (parts, transform, function_name_lower) = match *child {
+                spec::Expr::UnresolvedAttribute {
+                    name,
+                    plan_id: None,
+                    is_metadata_column: false,
+                } => {
+                    let parts: Vec<String> = name.into();
+                    if parts.is_empty() {
+                        return Err(PlanError::invalid("sort column name cannot be empty"));
                     }
-                    spec::Expr::UnresolvedFunction(function) => {
-                        resolve_catalog_sort_transform_function(function)?
-                    }
-                    _ => {
-                        return Err(PlanError::unsupported(
-                            "sort column must be a column reference or transform function in CREATE TABLE statement",
-                        ));
-                    }
-                };
-                let ascending = match direction {
-                    spec::SortDirection::Ascending | spec::SortDirection::Unspecified => true,
-                    spec::SortDirection::Descending => false,
-                };
-                if !matches!(null_ordering, spec::NullOrdering::Unspecified) {
+                    (parts, None, None)
+                }
+                spec::Expr::UnresolvedFunction(function) => {
+                    let (parts, transform, fn_name) =
+                        resolve_catalog_sort_transform_function(function)?;
+                    (parts, Some(transform), Some(fn_name))
+                }
+                _ => {
                     return Err(PlanError::unsupported(
-                        "sort column null ordering in CREATE TABLE statement",
+                        "sort column must be a column reference or transform function in CREATE TABLE statement",
                     ));
                 }
-                Ok(CatalogTableSort { column, ascending })
-            })
-            .collect()
+            };
+            let ascending = match direction {
+                spec::SortDirection::Ascending | spec::SortDirection::Unspecified => true,
+                spec::SortDirection::Descending => false,
+            };
+            if !matches!(null_ordering, spec::NullOrdering::Unspecified) {
+                return Err(PlanError::unsupported(
+                    "sort column null ordering in CREATE TABLE statement",
+                ));
+            }
+            let norm_transform = normalize_partition_transform(transform);
+            if seen.iter().any(|(prev_parts, prev_transform)| {
+                *prev_transform == norm_transform
+                    && layout_parts_match(prev_parts, &parts, case_sensitive)
+            }) {
+                return Err(PlanError::analysis(format!(
+                    "Duplicate sort column: {}",
+                    parts.join(".")
+                )));
+            }
+            let column_path = columns.resolve(&parts, case_sensitive, LayoutClause::Sort)?;
+            let resolved_col = column_path.join(".");
+            seen.push((parts, norm_transform));
+            let column = match transform {
+                None | Some(PartitionTransform::Identity) => resolved_col,
+                Some(
+                    PartitionTransform::Year
+                    | PartitionTransform::Month
+                    | PartitionTransform::Day
+                    | PartitionTransform::Hour,
+                ) => {
+                    let fn_name = function_name_lower.as_deref().unwrap_or("years");
+                    format!("{fn_name}({resolved_col})")
+                }
+                Some(PartitionTransform::Bucket(num_buckets)) => {
+                    format!("bucket({num_buckets}, {resolved_col})")
+                }
+                Some(PartitionTransform::Truncate(width)) => {
+                    format!("truncate({width}, {resolved_col})")
+                }
+            };
+            result.push(CatalogTableSort {
+                column,
+                column_path,
+                ascending,
+            });
+        }
+        Ok(result)
     }
 
     pub(in super::super) fn resolve_catalog_table_bucket_by(
         &self,
         bucket_by: Option<spec::SaveBucketBy>,
+        columns: LayoutColumnLookup<'_>,
     ) -> PlanResult<Option<CatalogTableBucketBy>> {
-        Ok(bucket_by.map(|x| {
-            let spec::SaveBucketBy {
-                bucket_column_names,
-                num_buckets,
-            } = x;
-            CatalogTableBucketBy {
-                columns: bucket_column_names.into_iter().map(|x| x.into()).collect(),
-                num_buckets,
+        let Some(spec::SaveBucketBy {
+            bucket_column_names,
+            num_buckets,
+        }) = bucket_by
+        else {
+            return Ok(None);
+        };
+        let case_sensitive = self.config.case_sensitive;
+        let mut seen: Vec<String> = Vec::with_capacity(bucket_column_names.len());
+        let mut resolved_columns = Vec::with_capacity(bucket_column_names.len());
+        for raw_col in bucket_column_names {
+            let col: String = raw_col.into();
+            if seen
+                .iter()
+                .any(|prev| layout_names_match(prev, &col, case_sensitive))
+            {
+                return Err(PlanError::analysis(format!(
+                    "Duplicate bucket column: {col}"
+                )));
             }
+            let resolved = columns
+                .resolve(
+                    std::slice::from_ref(&col),
+                    case_sensitive,
+                    LayoutClause::Bucket,
+                )?
+                .one()?;
+            seen.push(col);
+            resolved_columns.push(resolved);
+        }
+        Ok(Some(CatalogTableBucketBy {
+            columns: resolved_columns,
+            num_buckets,
         }))
     }
 
@@ -699,11 +1012,13 @@ impl PlanResolver<'_> {
     }
 }
 
-/// Resolves a CREATE TABLE sort transform into the string format consumed by catalogs.
+/// Resolves a CREATE TABLE sort transform into its column path, transform, and lowercase function name.
 ///
 /// Supported transforms are year/month/day/hour (singular or plural), bucket(count, column),
 /// and truncate(width, column) or truncate(column, width).
-fn resolve_catalog_sort_transform_function(func: spec::UnresolvedFunction) -> PlanResult<String> {
+fn resolve_catalog_sort_transform_function(
+    func: spec::UnresolvedFunction,
+) -> PlanResult<(Vec<String>, PartitionTransform, String)> {
     let function_name: Vec<String> = func.function_name.into();
     let function_name = function_name.one()?;
     let function_name_lower = function_name.to_lowercase();
@@ -715,17 +1030,32 @@ fn resolve_catalog_sort_transform_function(func: spec::UnresolvedFunction) -> Pl
                     "{function_name} sort transform expects a single column"
                 )));
             }
+            let transform = match function_name_lower.as_str() {
+                "year" | "years" => PartitionTransform::Year,
+                "month" | "months" => PartitionTransform::Month,
+                "day" | "days" => PartitionTransform::Day,
+                "hour" | "hours" => PartitionTransform::Hour,
+                _ => unreachable!(),
+            };
             let column = extract_sort_column_from_args(&func.arguments, 0)?;
-            Ok(format!("{function_name_lower}({column})"))
+            Ok((column, transform, function_name_lower))
         }
         "bucket" => {
             let num_buckets = extract_sort_int_arg(&func.arguments, 0, "bucket count")?;
             let column = extract_sort_column_from_args(&func.arguments, 1)?;
-            Ok(format!("bucket({num_buckets}, {column})"))
+            Ok((
+                column,
+                PartitionTransform::Bucket(num_buckets),
+                function_name_lower,
+            ))
         }
         "truncate" => {
             let (column, width) = extract_sort_truncate_args(&func.arguments)?;
-            Ok(format!("truncate({width}, {column})"))
+            Ok((
+                column,
+                PartitionTransform::Truncate(width),
+                function_name_lower,
+            ))
         }
         _ => Err(PlanError::invalid(format!(
             "unsupported sort transform function: {function_name}"
@@ -733,7 +1063,7 @@ fn resolve_catalog_sort_transform_function(func: spec::UnresolvedFunction) -> Pl
     }
 }
 
-fn extract_sort_truncate_args(args: &[spec::Expr]) -> PlanResult<(String, u32)> {
+fn extract_sort_truncate_args(args: &[spec::Expr]) -> PlanResult<(Vec<String>, u32)> {
     if let (Ok(column), Ok(width)) = (
         extract_sort_column_from_args(args, 0),
         extract_sort_int_arg(args, 1, "truncate width"),
@@ -751,7 +1081,7 @@ fn extract_sort_truncate_args(args: &[spec::Expr]) -> PlanResult<(String, u32)> 
     ))
 }
 
-fn extract_sort_column_from_args(args: &[spec::Expr], index: usize) -> PlanResult<String> {
+fn extract_sort_column_from_args(args: &[spec::Expr], index: usize) -> PlanResult<Vec<String>> {
     let arg = args.get(index).ok_or_else(|| {
         PlanError::invalid(format!(
             "sort transform function requires argument at index {index}"
@@ -764,7 +1094,10 @@ fn extract_sort_column_from_args(args: &[spec::Expr], index: usize) -> PlanResul
             is_metadata_column: false,
         } => {
             let name: Vec<String> = name.clone().into();
-            Ok(name.one()?)
+            if name.is_empty() {
+                return Err(PlanError::invalid("sort column name cannot be empty"));
+            }
+            Ok(name)
         }
         _ => Err(PlanError::invalid(
             "sort transform function argument must be a column reference",
@@ -812,4 +1145,349 @@ fn extract_sort_int_arg(args: &[spec::Expr], index: usize, description: &str) ->
         )));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{Field, Fields};
+    use datafusion::prelude::SessionContext;
+
+    use super::*;
+    use crate::config::PlanConfig;
+
+    fn resolver_with_case_sensitivity<'a>(
+        ctx: &'a SessionContext,
+        case_sensitive: bool,
+    ) -> PlanResult<PlanResolver<'a>> {
+        let mut config = PlanConfig::new()?;
+        config.case_sensitive = case_sensitive;
+        Ok(PlanResolver::new(ctx, Arc::new(config)))
+    }
+
+    fn attr_expr(parts: &[&str]) -> spec::Expr {
+        spec::Expr::UnresolvedAttribute {
+            name: spec::ObjectName::from(
+                parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+            ),
+            plan_id: None,
+            is_metadata_column: false,
+        }
+    }
+
+    fn transform_expr(func: &str, args: Vec<spec::Expr>) -> spec::Expr {
+        spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+            function_name: spec::ObjectName::bare(func),
+            arguments: args,
+            named_arguments: vec![],
+            is_distinct: false,
+            is_user_defined_function: false,
+            is_internal: None,
+            ignore_nulls: None,
+            filter: None,
+            order_by: None,
+        })
+    }
+
+    fn assert_err_contains<T: std::fmt::Debug>(res: PlanResult<T>, needle: &str) {
+        assert!(
+            matches!(&res, Err(err) if err.to_string().contains(needle)),
+            "expected error containing {needle:?}, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn resolves_layout_columns_respecting_case_sensitivity_and_nesting() -> PlanResult<()> {
+        let ctx = SessionContext::new();
+        let nested_type =
+            DataType::Struct(Fields::from(vec![Field::new("id", DataType::Int32, true)]));
+        let dotted_type = DataType::Utf8;
+        let int_type = DataType::Int32;
+        let columns = [
+            ("id", &int_type),
+            ("nested", &nested_type),
+            ("p.x", &dotted_type),
+        ];
+
+        let ci = resolver_with_case_sensitivity(&ctx, false)?;
+        let part = ci.resolve_partition_fields(
+            vec![
+                UnresolvedPartitionField {
+                    column: vec!["ID".into()],
+                    transform: Some(PartitionTransform::Bucket(4)),
+                },
+                UnresolvedPartitionField {
+                    column: vec!["NESTED".into(), "ID".into()],
+                    transform: None,
+                },
+                UnresolvedPartitionField {
+                    column: vec!["P.X".into()],
+                    transform: None,
+                },
+            ],
+            LayoutColumnLookup::Strict(&columns),
+        )?;
+        assert_eq!(part[0].column, "id");
+        assert_eq!(part[0].transform, Some(PartitionTransform::Bucket(4)));
+        assert_eq!(part[1].column, "nested.id");
+        assert_eq!(part[2].column, "p.x");
+
+        let bucket = ci.resolve_catalog_table_bucket_by(
+            Some(spec::SaveBucketBy {
+                bucket_column_names: vec!["ID".into()],
+                num_buckets: 4,
+            }),
+            LayoutColumnLookup::Strict(&columns),
+        )?;
+        assert_eq!(bucket.map(|b| b.columns), Some(vec!["id".to_string()]));
+
+        let sort = ci.resolve_catalog_table_sort(
+            vec![
+                spec::SortOrder {
+                    child: Box::new(attr_expr(&["NESTED", "ID"])),
+                    direction: spec::SortDirection::Descending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                },
+                spec::SortOrder {
+                    child: Box::new(transform_expr(
+                        "bucket",
+                        vec![
+                            spec::Expr::Literal(spec::Literal::Int32 { value: Some(8) }),
+                            attr_expr(&["ID"]),
+                        ],
+                    )),
+                    direction: spec::SortDirection::Ascending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                },
+            ],
+            LayoutColumnLookup::Strict(&columns),
+        )?;
+        assert_eq!(sort[0].column, "nested.id");
+        assert!(!sort[0].ascending);
+        assert_eq!(sort[1].column, "bucket(8, id)");
+
+        let cs = resolver_with_case_sensitivity(&ctx, true)?;
+        assert_err_contains(
+            cs.resolve_partition_fields(
+                vec![UnresolvedPartitionField {
+                    column: vec!["ID".into()],
+                    transform: None,
+                }],
+                LayoutColumnLookup::Strict(&columns),
+            ),
+            "Partition column not found: ID",
+        );
+        assert_err_contains(
+            cs.resolve_catalog_table_bucket_by(
+                Some(spec::SaveBucketBy {
+                    bucket_column_names: vec!["ID".into()],
+                    num_buckets: 4,
+                }),
+                LayoutColumnLookup::Strict(&columns),
+            ),
+            "Bucket column not found: ID",
+        );
+        assert_err_contains(
+            cs.resolve_catalog_table_sort(
+                vec![spec::SortOrder {
+                    child: Box::new(attr_expr(&["ID"])),
+                    direction: spec::SortDirection::Ascending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                }],
+                LayoutColumnLookup::Strict(&columns),
+            ),
+            "Sort column not found: ID",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_ambiguous_and_duplicate_layout_columns() -> PlanResult<()> {
+        let ctx = SessionContext::new();
+        let int_type = DataType::Int32;
+        let ts_type =
+            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None);
+        let ambig_columns = [("id", &int_type), ("ID", &int_type), ("ts", &ts_type)];
+
+        let ci = resolver_with_case_sensitivity(&ctx, false)?;
+        assert_err_contains(
+            ci.resolve_partition_fields(
+                vec![UnresolvedPartitionField {
+                    column: vec!["id".into()],
+                    transform: None,
+                }],
+                LayoutColumnLookup::Strict(&ambig_columns),
+            ),
+            "Ambiguous partition column: id",
+        );
+        assert_err_contains(
+            ci.resolve_partition_fields(
+                vec![UnresolvedPartitionField {
+                    column: vec!["nope".into()],
+                    transform: None,
+                }],
+                LayoutColumnLookup::Strict(&ambig_columns),
+            ),
+            "Partition column not found: nope",
+        );
+
+        // Duplicate checks apply even without declared columns (`columns = None`).
+        assert_err_contains(
+            ci.resolve_partition_fields(
+                vec![
+                    UnresolvedPartitionField {
+                        column: vec!["p".into()],
+                        transform: None,
+                    },
+                    UnresolvedPartitionField {
+                        column: vec!["P".into()],
+                        transform: Some(PartitionTransform::Identity),
+                    },
+                ],
+                LayoutColumnLookup::None,
+            ),
+            "Duplicate partition column: P",
+        );
+        assert_err_contains(
+            ci.resolve_catalog_table_bucket_by(
+                Some(spec::SaveBucketBy {
+                    bucket_column_names: vec!["b".into(), "B".into()],
+                    num_buckets: 4,
+                }),
+                LayoutColumnLookup::None,
+            ),
+            "Duplicate bucket column: B",
+        );
+        assert_err_contains(
+            ci.resolve_catalog_table_sort(
+                vec![
+                    spec::SortOrder {
+                        child: Box::new(transform_expr("years", vec![attr_expr(&["ts"])])),
+                        direction: spec::SortDirection::Ascending,
+                        null_ordering: spec::NullOrdering::Unspecified,
+                    },
+                    spec::SortOrder {
+                        child: Box::new(transform_expr("year", vec![attr_expr(&["TS"])])),
+                        direction: spec::SortDirection::Descending,
+                        null_ordering: spec::NullOrdering::Unspecified,
+                    },
+                ],
+                LayoutColumnLookup::Strict(&ambig_columns),
+            ),
+            "Duplicate sort column: TS",
+        );
+
+        // Distinct temporal transforms on the same column remain valid.
+        let distinct_transforms = ci.resolve_catalog_table_sort(
+            vec![
+                spec::SortOrder {
+                    child: Box::new(transform_expr("years", vec![attr_expr(&["TS"])])),
+                    direction: spec::SortDirection::Ascending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                },
+                spec::SortOrder {
+                    child: Box::new(transform_expr("months", vec![attr_expr(&["TS"])])),
+                    direction: spec::SortDirection::Descending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                },
+            ],
+            LayoutColumnLookup::Strict(&ambig_columns),
+        )?;
+        assert_eq!(distinct_transforms[0].column, "years(ts)");
+        assert_eq!(distinct_transforms[1].column, "months(ts)");
+
+        // Under case_sensitive=true, exact match among ("id", "ID") resolves unambiguously.
+        let cs = resolver_with_case_sensitivity(&ctx, true)?;
+        let exact = cs.resolve_partition_fields(
+            vec![UnresolvedPartitionField {
+                column: vec!["ID".into()],
+                transform: None,
+            }],
+            LayoutColumnLookup::Strict(&ambig_columns),
+        )?;
+        assert_eq!(exact[0].column, "ID");
+        Ok(())
+    }
+
+    #[test]
+    fn distinguishes_dotted_top_level_column_from_nested_struct_field_and_builds_sort_expr()
+    -> PlanResult<()> {
+        let ctx = SessionContext::new();
+        let struct_p = DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, true)]));
+        let int_type = DataType::Int32;
+        let columns = [("p.x", &int_type), ("p", &struct_p)];
+
+        let ci = resolver_with_case_sensitivity(&ctx, false)?;
+        let part = ci.resolve_partition_fields(
+            vec![
+                UnresolvedPartitionField {
+                    column: vec!["P.X".into()],
+                    transform: None,
+                },
+                UnresolvedPartitionField {
+                    column: vec!["P".into(), "X".into()],
+                    transform: None,
+                },
+            ],
+            LayoutColumnLookup::Strict(&columns),
+        )?;
+        assert_eq!(part[0].column, "p.x");
+        assert_eq!(part[0].column_path, vec!["p.x".to_string()]);
+        assert_eq!(part[1].column, "p.x");
+        assert_eq!(part[1].column_path, vec!["p".to_string(), "x".to_string()]);
+        assert_ne!(part[0], part[1]);
+
+        let sort = ci.resolve_catalog_table_sort(
+            vec![
+                spec::SortOrder {
+                    child: Box::new(attr_expr(&["P.X"])),
+                    direction: spec::SortDirection::Ascending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                },
+                spec::SortOrder {
+                    child: Box::new(attr_expr(&["P", "X"])),
+                    direction: spec::SortDirection::Descending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                },
+            ],
+            LayoutColumnLookup::Strict(&columns),
+        )?;
+        assert_eq!(sort[0].column_path, vec!["p.x".to_string()]);
+        assert_eq!(sort[1].column_path, vec!["p".to_string(), "x".to_string()]);
+        assert_ne!(sort[0], sort[1]);
+
+        let dotted_expr = sort[0].clone().into_sort_expr(true);
+        assert!(dotted_expr.asc);
+        assert!(dotted_expr.nulls_first);
+        assert!(matches!(
+            &dotted_expr.expr,
+            datafusion_expr::Expr::Column(col) if col.name == "p.x"
+        ));
+
+        let nested_expr = sort[1].clone().into_sort_expr(false);
+        assert!(!nested_expr.asc);
+        assert!(!nested_expr.nulls_first);
+        assert!(matches!(
+            &nested_expr.expr,
+            datafusion_expr::Expr::ScalarFunction(func) if func.name() == "get_field"
+        ));
+
+        let best_effort = ci.resolve_partition_fields(
+            vec![
+                UnresolvedPartitionField {
+                    column: vec!["P.X".into()],
+                    transform: None,
+                },
+                UnresolvedPartitionField {
+                    column: vec!["missing".into()],
+                    transform: None,
+                },
+            ],
+            LayoutColumnLookup::BestEffort(&columns),
+        )?;
+        assert_eq!(best_effort[0].column_path, vec!["p.x".to_string()]);
+        assert_eq!(best_effort[1].column_path, vec!["missing".to_string()]);
+        Ok(())
+    }
 }

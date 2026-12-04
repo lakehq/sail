@@ -161,6 +161,7 @@ impl DataSource for DeltaLakeSource {
             sort_order,
             options,
             lakehouse_table,
+            deferred_layout_error,
             snapshot_pins,
         } = info;
         if bucket_by.is_some() {
@@ -200,6 +201,7 @@ impl DataSource for DeltaLakeSource {
                     sort_order,
                     options,
                     lakehouse_table,
+                    deferred_layout_error,
                     snapshot_pins,
                 },
             )),
@@ -777,6 +779,7 @@ pub struct DeltaWriteNodeOptions {
     #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub options: Vec<OptionLayer>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub deferred_layout_error: Option<String>,
     #[educe(Debug(ignore), PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
 }
@@ -851,6 +854,7 @@ pub(crate) async fn plan_delta_write(
         sort_order,
         options,
         lakehouse_table,
+        deferred_layout_error,
         snapshot_pins,
     } = node.options().clone();
 
@@ -873,7 +877,6 @@ pub(crate) async fn plan_delta_write(
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
         SinkMode::ReplaceTable(_) => return plan_err!("staged table replacement requires Iceberg"),
     };
-    let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;
     let requested_partition_columns = partition_by
         .into_iter()
         .map(|field| field.column)
@@ -1009,6 +1012,12 @@ pub(crate) async fn plan_delta_write(
         }
         _ => {}
     }
+
+    if let Some(err) = deferred_layout_error {
+        return plan_err!("{err}");
+    }
+
+    let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;
 
     let partition_by = if requested_partition_columns.is_empty() {
         requested_partition_columns

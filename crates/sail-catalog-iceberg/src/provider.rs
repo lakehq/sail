@@ -26,7 +26,7 @@ use sail_common_datafusion::catalog::{
     DatabaseStatus, IcebergRestTableSessionRef, ScanAuthority, TableAccessSessionRef,
     TableColumnStatus, TableKind, TableStatus,
 };
-use sail_iceberg::utils::partition_transform::catalog_partition_field_from_iceberg;
+use sail_iceberg::utils::partition_transform::catalog_partition_field_from_iceberg_path;
 use sail_iceberg::{
     FormatVersion, Literal, NestedField, StructType, arrow_field_to_iceberg, arrow_type_to_iceberg,
     iceberg_field_to_arrow,
@@ -839,28 +839,42 @@ impl IcebergRestCatalogProvider {
             })
             .unwrap_or_default();
 
-        let partition_by = match (current_schema, default_partition_spec) {
-            (Some(schema), Some(spec)) => spec
-                .fields
-                .iter()
-                .map(|field| {
-                    let source_column = schema
-                        .fields
-                        .iter()
-                        .find(|f| f.id == field.source_id)
-                        .ok_or_else(|| {
-                            CatalogError::External(format!(
-                                "Partition field source id {} not found in schema",
-                                field.source_id
-                            ))
-                        })?
-                        .name
-                        .clone();
-                    let transform = field.transform.0.parse().map_err(CatalogError::External)?;
-                    catalog_partition_field_from_iceberg(source_column, transform)
-                        .map_err(CatalogError::External)
-                })
-                .collect::<CatalogResult<Vec<_>>>()?,
+        let parsed_current_schema: Option<sail_iceberg::spec::Schema> = current_schema
+            .map(|schema| {
+                serde_json::to_value(schema)
+                    .and_then(serde_json::from_value)
+                    .map_err(|error| {
+                        CatalogError::External(format!("Invalid Iceberg schema: {error}"))
+                    })
+            })
+            .transpose()?;
+
+        let partition_by = match (parsed_current_schema.as_ref(), default_partition_spec) {
+            (Some(schema), Some(spec)) => {
+                let mut fields = Vec::with_capacity(spec.fields.len());
+                for field in &spec.fields {
+                    let transform: sail_iceberg::Transform =
+                        field.transform.0.parse().map_err(CatalogError::External)?;
+                    if transform == sail_iceberg::Transform::Void {
+                        continue;
+                    }
+                    let col_path = if let Some(path) = schema.field_path_by_id(field.source_id) {
+                        path.into_iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+                    } else if let Some(name) = schema.name_by_field_id(field.source_id) {
+                        vec![name.to_string()]
+                    } else {
+                        return Err(CatalogError::External(format!(
+                            "Partition field source id {} not found in schema",
+                            field.source_id
+                        )));
+                    };
+                    fields.push(
+                        catalog_partition_field_from_iceberg_path(col_path, transform)
+                            .map_err(CatalogError::External)?,
+                    );
+                }
+                fields
+            }
             _ => Vec::new(),
         };
 
@@ -913,21 +927,22 @@ impl IcebergRestCatalogProvider {
                     .iter()
                     .filter_map(|sort_field| {
                         let field_id = sort_field.source_id;
-                        current_schema.and_then(|schema| {
-                            schema
-                                .fields
-                                .iter()
-                                .find(|f| f.id == field_id)
-                                .map(|field| {
-                                    let ascending = match *sort_field.direction {
-                                        crate::r#gen::SortDirection::Asc => true,
-                                        crate::r#gen::SortDirection::Desc => false,
-                                    };
-                                    CatalogTableSort {
-                                        column: field.name.clone(),
-                                        ascending,
-                                    }
-                                })
+                        parsed_current_schema.as_ref().and_then(|schema| {
+                            let column_path = if let Some(path) = schema.field_path_by_id(field_id)
+                            {
+                                path.into_iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+                            } else {
+                                vec![schema.name_by_field_id(field_id)?.to_string()]
+                            };
+                            let ascending = match *sort_field.direction {
+                                crate::r#gen::SortDirection::Asc => true,
+                                crate::r#gen::SortDirection::Desc => false,
+                            };
+                            Some(CatalogTableSort {
+                                column: column_path.join("."),
+                                column_path,
+                                ascending,
+                            })
                         })
                     })
                     .collect()
@@ -1712,8 +1727,8 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .with_identifier_field_ids(identifier_field_ids.clone())
             .build()
             .map_err(|e| CatalogError::External(format!("Failed to build schema: {e}")))?;
-        let partition_spec = build_partition_spec(&partition_by, bucket_by.as_ref(), &name_to_id)?;
-        let write_order = build_sort_order(&sort_by, &name_to_id)?;
+        let partition_spec = build_partition_spec(&partition_by, bucket_by.as_ref(), &schema)?;
+        let write_order = build_sort_order(&sort_by, &schema)?;
 
         let mut props = HashMap::new();
         if let Some(c) = comment {
@@ -1804,9 +1819,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             {
                 let version = requested_iceberg_format_version(&property_updates)?;
                 let fields = columns_to_nested_fields(&options.columns, version)?;
-                let (names, _) = sail_iceberg::spec::SchemaBuilder::build_name_indexes(
-                    &StructType::new(fields.clone()),
-                );
                 let schema = sail_iceberg::spec::Schema::builder()
                     .with_fields(fields)
                     .build()
@@ -1823,13 +1835,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         (minimum.max(version) as i32).to_string(),
                     );
                 }
-                let partition_spec = build_partition_spec(&options.partition_by, None, &names)?;
+                let partition_spec = build_partition_spec(&options.partition_by, None, &schema)?;
+                let write_order = build_sort_order(&options.sort_by, &schema)?;
                 let request = crate::r#gen::CreateTableRequest {
                     name: table.to_string(),
                     location: options.location.clone(),
                     schema: Box::new(crate::r#gen::Schema::try_from(schema)?),
                     partition_spec: Some(Box::new(partition_spec)),
-                    write_order: build_sort_order(&options.sort_by, &names)?,
+                    write_order,
                     stage_create: Some(true),
                     properties: Some(properties),
                 };
@@ -2812,8 +2825,13 @@ fn columns_to_nested_fields(
 
         // `default` is not supported until Iceberg V3.
         let default_literal = if let Some(default) = default {
-            if format_version >= FormatVersion::V3 {
-                Some(Literal::try_from_str(default, &field_type)
+            if format_version < FormatVersion::V3 {
+                return Err(CatalogError::InvalidArgument(
+                    "Iceberg column defaults require format-version=3".to_string(),
+                ));
+            }
+            Some(
+                Literal::try_from_str(default, &field_type)
                     .map_err(|e| {
                         CatalogError::InvalidArgument(format!(
                             "Failed to convert default value to Iceberg literal for column '{name}': {e}"
@@ -2823,10 +2841,8 @@ fn columns_to_nested_fields(
                         CatalogError::InvalidArgument(format!(
                             "column '{name}' has NULL/null default; null defaults are not supported here"
                         ))
-                    })?)
-            } else {
-                None
-            }
+                    })?,
+            )
         } else {
             None
         };
@@ -2863,42 +2879,56 @@ fn columns_to_nested_fields(
 fn build_partition_spec(
     partition_by: &[CatalogPartitionField],
     bucket_by: Option<&CatalogTableBucketBy>,
-    name_to_id: &HashMap<String, i32>,
+    schema: &sail_iceberg::spec::Schema,
 ) -> CatalogResult<crate::r#gen::PartitionSpec> {
     let mut partition_spec_builder = sail_iceberg::PartitionSpec::builder();
+    let mut seen_names = HashSet::new();
+    let mut seen_transforms: Vec<(i32, sail_iceberg::Transform)> = Vec::new();
     for field in partition_by {
-        if let Some(&source_id) = name_to_id.get(&field.column) {
-            let (transform, name) = match &field.transform {
-                None | Some(PartitionTransform::Identity) => {
-                    (sail_iceberg::Transform::Identity, field.column.clone())
-                }
-                Some(PartitionTransform::Year) => (
-                    sail_iceberg::Transform::Year,
-                    format!("{}_year", field.column),
-                ),
-                Some(PartitionTransform::Month) => (
-                    sail_iceberg::Transform::Month,
-                    format!("{}_month", field.column),
-                ),
-                Some(PartitionTransform::Day) => (
-                    sail_iceberg::Transform::Day,
-                    format!("{}_day", field.column),
-                ),
-                Some(PartitionTransform::Hour) => (
-                    sail_iceberg::Transform::Hour,
-                    format!("{}_hour", field.column),
-                ),
-                Some(PartitionTransform::Bucket(n)) => (
-                    sail_iceberg::Transform::Bucket(*n),
-                    format!("{}_bucket", field.column),
-                ),
-                Some(PartitionTransform::Truncate(w)) => (
-                    sail_iceberg::Transform::Truncate(*w),
-                    format!("{}_trunc", field.column),
-                ),
-            };
-            partition_spec_builder = partition_spec_builder.add_field(source_id, &name, transform);
+        let source_id = schema
+            .resolve_field_id(&field.column_path, &field.column)
+            .ok_or_else(|| {
+                CatalogError::InvalidArgument(format!(
+                    "Partition column not found in schema: {}",
+                    field.column
+                ))
+            })?;
+        let (transform, name) = match &field.transform {
+            None | Some(PartitionTransform::Identity) => {
+                (sail_iceberg::Transform::Identity, field.column.clone())
+            }
+            Some(PartitionTransform::Year) => (
+                sail_iceberg::Transform::Year,
+                format!("{}_year", field.column),
+            ),
+            Some(PartitionTransform::Month) => (
+                sail_iceberg::Transform::Month,
+                format!("{}_month", field.column),
+            ),
+            Some(PartitionTransform::Day) => (
+                sail_iceberg::Transform::Day,
+                format!("{}_day", field.column),
+            ),
+            Some(PartitionTransform::Hour) => (
+                sail_iceberg::Transform::Hour,
+                format!("{}_hour", field.column),
+            ),
+            Some(PartitionTransform::Bucket(n)) => (
+                sail_iceberg::Transform::Bucket(*n),
+                format!("{}_bucket", field.column),
+            ),
+            Some(PartitionTransform::Truncate(w)) => (
+                sail_iceberg::Transform::Truncate(*w),
+                format!("{}_trunc", field.column),
+            ),
+        };
+        if !seen_names.insert(name.clone()) || seen_transforms.contains(&(source_id, transform)) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Duplicate partition field: {name}"
+            )));
         }
+        seen_transforms.push((source_id, transform));
+        partition_spec_builder = partition_spec_builder.add_field(source_id, &name, transform);
     }
     if let Some(bucket_by) = bucket_by {
         let num_buckets = u32::try_from(bucket_by.num_buckets).map_err(|e| {
@@ -2910,13 +2940,23 @@ fn build_partition_spec(
             ));
         }
         for column in &bucket_by.columns {
-            if let Some(&source_id) = name_to_id.get(column) {
-                partition_spec_builder = partition_spec_builder.add_field(
-                    source_id,
-                    format!("{column}_bucket"),
-                    sail_iceberg::Transform::Bucket(num_buckets),
-                );
+            let source_id = schema
+                .field_id_by_path(std::slice::from_ref(column))
+                .ok_or_else(|| {
+                    CatalogError::InvalidArgument(format!(
+                        "Bucket column not found in schema: {column}"
+                    ))
+                })?;
+            let name = format!("{column}_bucket");
+            let transform = sail_iceberg::Transform::Bucket(num_buckets);
+            if !seen_names.insert(name.clone()) || seen_transforms.contains(&(source_id, transform))
+            {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Duplicate partition field: {name}"
+                )));
             }
+            seen_transforms.push((source_id, transform));
+            partition_spec_builder = partition_spec_builder.add_field(source_id, name, transform);
         }
     }
     let spec = partition_spec_builder.build();
@@ -2937,32 +2977,44 @@ fn build_partition_spec(
 
 fn build_sort_order(
     sort_by: &[CatalogTableSort],
-    name_to_id: &HashMap<String, i32>,
+    schema: &sail_iceberg::spec::Schema,
 ) -> CatalogResult<Option<Box<crate::r#gen::SortOrder>>> {
     if sort_by.is_empty() {
         return Ok(None);
     }
 
-    let mut sort_fields = Vec::new();
+    let mut sort_fields = Vec::with_capacity(sort_by.len());
+    let mut seen_sorts: Vec<(i32, sail_iceberg::Transform)> = Vec::with_capacity(sort_by.len());
     for sort in sort_by {
-        let (column, transform) = parse_sort_column(&sort.column)?;
-        if let Some(&source_id) = name_to_id.get(&column) {
-            sort_fields.push(sail_iceberg::spec::sort::SortField {
-                source_id,
-                source_ids: vec![],
-                transform,
-                direction: if sort.ascending {
-                    sail_iceberg::spec::sort::SortDirection::Ascending
-                } else {
-                    sail_iceberg::spec::sort::SortDirection::Descending
-                },
-                null_order: sail_iceberg::spec::sort::NullOrder::Last, // TODO: Use specified null order when supported by `resolve_catalog_table_sort` in @crates/sail-plan/src/resolver/command/catalog/table.rs
-            });
+        let (column, transform) =
+            if !sort.column_path.is_empty() && sort.column == sort.column_path.join(".") {
+                (sort.column.clone(), sail_iceberg::Transform::Identity)
+            } else {
+                parse_sort_column(&sort.column)?
+            };
+        let source_id = schema
+            .resolve_field_id(&sort.column_path, &column)
+            .ok_or_else(|| {
+                CatalogError::InvalidArgument(format!("Sort column not found in schema: {column}"))
+            })?;
+        if seen_sorts.contains(&(source_id, transform)) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Duplicate sort field: {}",
+                sort.column
+            )));
         }
-    }
-
-    if sort_fields.is_empty() {
-        return Ok(None);
+        seen_sorts.push((source_id, transform));
+        sort_fields.push(sail_iceberg::spec::sort::SortField {
+            source_id,
+            source_ids: vec![],
+            transform,
+            direction: if sort.ascending {
+                sail_iceberg::spec::sort::SortDirection::Ascending
+            } else {
+                sail_iceberg::spec::sort::SortDirection::Descending
+            },
+            null_order: sail_iceberg::spec::sort::NullOrder::Last, // TODO: Use specified null order when supported by `resolve_catalog_table_sort` in @crates/sail-plan/src/resolver/command/catalog/table.rs
+        });
     }
 
     let order = sail_iceberg::spec::sort::SortOrder {
@@ -4679,6 +4731,7 @@ mod tests {
                     partition_by,
                     vec![CatalogPartitionField {
                         column: "category".to_string(),
+                        column_path: vec!["category".to_string()],
                         transform: None,
                     }]
                 );
@@ -6946,6 +6999,228 @@ mod tests {
         let catalog =
             IcebergRestCatalogProvider::new(String::new(), test_options(properties)).unwrap();
         catalog.list_databases(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_table_rejects_unknown_or_duplicate_layout_columns_and_pre_v3_defaults() {
+        let ctx = TestContext::new(Some("test")).await;
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        Mock::given(method("POST"))
+            .and(path(ctx.path("/namespaces/db1/tables")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&ctx.server)
+            .await;
+
+        let mut bad_partition = simple_create_table_options();
+        bad_partition.partition_by = vec![CatalogPartitionField {
+            column: "ID".to_string(),
+            column_path: vec!["ID".to_string()],
+            transform: None,
+        }];
+        let err = ctx
+            .catalog
+            .create_table(&namespace, "t1", bad_partition)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Partition column not found"));
+
+        let mut dup_partition = simple_create_table_options();
+        dup_partition.partition_by = vec![CatalogPartitionField {
+            column: "id".to_string(),
+            column_path: vec!["id".to_string()],
+            transform: Some(PartitionTransform::Bucket(4)),
+        }];
+        dup_partition.bucket_by = Some(CatalogTableBucketBy {
+            columns: vec!["id".to_string()],
+            num_buckets: 4,
+        });
+        let err = ctx
+            .catalog
+            .create_table(&namespace, "t2", dup_partition)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Duplicate partition field"));
+
+        let mut bad_bucket = simple_create_table_options();
+        bad_bucket.bucket_by = Some(CatalogTableBucketBy {
+            columns: vec!["nope".to_string()],
+            num_buckets: 4,
+        });
+        let err = ctx
+            .catalog
+            .create_table(&namespace, "t3", bad_bucket)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Bucket column not found"));
+
+        let mut bad_sort = simple_create_table_options();
+        bad_sort.sort_by = vec![CatalogTableSort {
+            column: "nope".to_string(),
+            column_path: vec!["nope".to_string()],
+            ascending: true,
+        }];
+        let err = ctx
+            .catalog
+            .create_table(&namespace, "t4", bad_sort)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Sort column not found"));
+
+        let mut dup_sort = simple_create_table_options();
+        dup_sort.sort_by = vec![
+            CatalogTableSort {
+                column: "id".to_string(),
+                column_path: vec!["id".to_string()],
+                ascending: true,
+            },
+            CatalogTableSort {
+                column: "id".to_string(),
+                column_path: vec!["id".to_string()],
+                ascending: false,
+            },
+        ];
+        let err = ctx
+            .catalog
+            .create_table(&namespace, "t5", dup_sort)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Duplicate sort field"));
+
+        for version in [None, Some("1"), Some("2")] {
+            let mut bad_default = simple_create_table_options();
+            bad_default.columns[0].default = Some("5".to_string());
+            if let Some(v) = version {
+                bad_default
+                    .properties
+                    .push(("format-version".to_string(), v.to_string()));
+            }
+            let err = ctx
+                .catalog
+                .create_table(&namespace, "t6", bad_default)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Iceberg column defaults require format-version=3"),
+                "unexpected error for version {version:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn partition_spec_and_sort_order_distinguish_literal_dot_from_nested_struct_field() {
+        use std::sync::Arc;
+
+        use sail_iceberg::spec::types::{NestedField, PrimitiveType, StructType, Type};
+
+        let schema = sail_iceberg::spec::Schema::builder()
+            .with_fields(vec![
+                Arc::new(NestedField::optional(
+                    1,
+                    "p.x",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "p",
+                    Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                        3,
+                        "x",
+                        Type::Primitive(PrimitiveType::Int),
+                    ))])),
+                )),
+            ])
+            .build()
+            .unwrap();
+
+        let dot_spec = build_partition_spec(
+            &[CatalogPartitionField {
+                column: "p.x".to_string(),
+                column_path: vec!["p.x".to_string()],
+                transform: None,
+            }],
+            None,
+            &schema,
+        )
+        .unwrap();
+        assert_eq!(dot_spec.fields.len(), 1);
+        assert_eq!(dot_spec.fields[0].source_id, 1);
+
+        let nested_spec = build_partition_spec(
+            &[CatalogPartitionField {
+                column: "p.x".to_string(),
+                column_path: vec!["p".to_string(), "x".to_string()],
+                transform: None,
+            }],
+            None,
+            &schema,
+        )
+        .unwrap();
+        assert_eq!(nested_spec.fields.len(), 1);
+        assert_eq!(nested_spec.fields[0].source_id, 3);
+
+        let sort_order = build_sort_order(
+            &[
+                CatalogTableSort {
+                    column: "p.x".to_string(),
+                    column_path: vec!["p.x".to_string()],
+                    ascending: true,
+                },
+                CatalogTableSort {
+                    column: "p.x".to_string(),
+                    column_path: vec!["p".to_string(), "x".to_string()],
+                    ascending: false,
+                },
+            ],
+            &schema,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sort_order.fields.len(), 2);
+        assert_eq!(sort_order.fields[0].source_id, 1);
+        assert_eq!(sort_order.fields[1].source_id, 3);
+
+        let expr_named_schema = sail_iceberg::spec::Schema::builder()
+            .with_fields(vec![
+                Arc::new(NestedField::optional(
+                    10,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+                Arc::new(NestedField::optional(
+                    11,
+                    "years(ts)",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+            ])
+            .build()
+            .unwrap();
+
+        // Structured path `["years(ts)"]` refers to the literal column with identity transform,
+        // while legacy empty `column_path` parses `"years(ts)"` as `Year` on `"ts"`.
+        let mixed_sort = build_sort_order(
+            &[
+                CatalogTableSort {
+                    column: "years(ts)".to_string(),
+                    column_path: vec!["years(ts)".to_string()],
+                    ascending: true,
+                },
+                CatalogTableSort {
+                    column: "years(ts)".to_string(),
+                    column_path: vec![],
+                    ascending: false,
+                },
+            ],
+            &expr_named_schema,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(mixed_sort.fields.len(), 2);
+        assert_eq!(mixed_sort.fields[0].source_id, 11);
+        assert_eq!(mixed_sort.fields[0].transform.0, "identity");
+        assert_eq!(mixed_sort.fields[1].source_id, 10);
+        assert_eq!(mixed_sort.fields[1].transform.0, "year");
     }
 
     #[tokio::test]

@@ -40,6 +40,10 @@ use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
 
+use super::catalog::table::{
+    LayoutColumnLookup, UnresolvedPartitionField, layout_names_match, layout_parts_match,
+    normalize_partition_transform,
+};
 use super::delta::parse_delta_generation_expr;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -141,7 +145,7 @@ pub(super) struct WritePlanBuilder {
     target: Option<WriteTarget>,
     mode: Option<WriteMode>,
     format: Option<String>,
-    partition_by: Vec<CatalogPartitionField>,
+    partition_by: Vec<UnresolvedPartitionField>,
     insert_partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
     bucket_by: Option<spec::SaveBucketBy>,
     sort_by: Vec<spec::SortOrder>,
@@ -204,7 +208,7 @@ impl WritePlanBuilder {
     }
 
     /// Sets the partitioning fields for the builder.
-    pub fn with_partition_by(mut self, partition_by: Vec<CatalogPartitionField>) -> Self {
+    pub fn with_partition_by(mut self, partition_by: Vec<UnresolvedPartitionField>) -> Self {
         self.partition_by = partition_by;
         self
     }
@@ -304,16 +308,15 @@ impl PlanResolver<'_> {
             sql_insert,
             // The mode will be set later so the value here is just a placeholder.
             mode: SinkMode::ErrorIfExists,
-            partition_by: partition_by.clone(),
-            sort_order: self
-                .resolve_sort_orders(sort_by.clone(), true, input.schema(), state)
-                .await?,
-            bucket_by: self.resolve_write_bucket_by(bucket_by.clone())?,
+            partition_by: vec![],
+            sort_order: vec![],
+            bucket_by: None,
             options: options
                 .into_iter()
                 .map(|items| OptionLayer::OptionList { items })
                 .collect(),
             lakehouse_table: None,
+            deferred_layout_error: None,
             snapshot_pins: None,
         };
         let mut preconditions = vec![];
@@ -346,6 +349,70 @@ impl PlanResolver<'_> {
                         )
                         .await?;
                 }
+                let writer_fields = input
+                    .schema()
+                    .inner()
+                    .fields()
+                    .iter()
+                    .map(|f| (f.name().as_str(), f.data_type()))
+                    .collect::<Vec<_>>();
+                if matches!(mode, WriteMode::IgnoreIfExists) {
+                    let best_effort = LayoutColumnLookup::BestEffort(&writer_fields);
+                    sink_info.partition_by =
+                        self.resolve_partition_fields(partition_by.clone(), best_effort)?;
+                    sink_info.bucket_by = self
+                        .resolve_catalog_table_bucket_by(bucket_by.clone(), best_effort)?
+                        .map(Into::into);
+                    sink_info.sort_order = self
+                        .resolve_catalog_table_sort(sort_by.clone(), best_effort)?
+                        .into_iter()
+                        .map(|s| {
+                            let asc = s.ascending;
+                            s.into_sort_expr(asc)
+                        })
+                        .collect();
+
+                    let strict = LayoutColumnLookup::Strict(&writer_fields);
+                    let strict_validation = (|| -> PlanResult<()> {
+                        let strict_partition_by =
+                            self.resolve_partition_fields(partition_by, strict)?;
+                        let strict_bucket_by =
+                            self.resolve_catalog_table_bucket_by(bucket_by, strict)?;
+                        self.resolve_catalog_table_sort(sort_by, strict)?;
+                        if write_format.eq_ignore_ascii_case("iceberg") {
+                            sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
+                                &strict_partition_by,
+                                strict_bucket_by.as_ref(),
+                            )
+                            .map_err(PlanError::analysis)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = strict_validation {
+                        sink_info.deferred_layout_error = Some(err.to_string());
+                    }
+                } else {
+                    let strict = LayoutColumnLookup::Strict(&writer_fields);
+                    sink_info.partition_by = self.resolve_partition_fields(partition_by, strict)?;
+                    sink_info.bucket_by = self
+                        .resolve_catalog_table_bucket_by(bucket_by, strict)?
+                        .map(Into::into);
+                    if write_format.eq_ignore_ascii_case("iceberg") {
+                        sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
+                            &sink_info.partition_by,
+                            None,
+                        )
+                        .map_err(PlanError::analysis)?;
+                    }
+                    sink_info.sort_order = self
+                        .resolve_catalog_table_sort(sort_by, strict)?
+                        .into_iter()
+                        .map(|s| {
+                            let asc = s.ascending;
+                            s.into_sort_expr(asc)
+                        })
+                        .collect();
+                }
                 let schema_for_cond =
                     matches!(mode, WriteMode::TruncateIf { .. }).then_some(input_schema.as_ref());
                 sink_info.mode = self
@@ -374,11 +441,6 @@ impl PlanResolver<'_> {
                     }
                     mode => mode,
                 };
-
-                // Return early if the target exists and the mode says to skip
-                if matches!(mode, WriteMode::IgnoreIfExists) && info.is_some() {
-                    return Ok(LogicalPlanBuilder::empty(false).build()?);
-                }
 
                 // Error if the mode requires an existing target but it does not exist
                 let requires_existing = matches!(
@@ -420,6 +482,19 @@ impl PlanResolver<'_> {
                         | WriteMode::TruncatePartitions
                 );
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
+                    sink_info.partition_by = self
+                        .resolve_partition_fields(partition_by.clone(), LayoutColumnLookup::None)?;
+                    sink_info.bucket_by = self
+                        .resolve_catalog_table_bucket_by(bucket_by, LayoutColumnLookup::None)?
+                        .map(Into::into);
+                    sink_info.sort_order = self
+                        .resolve_catalog_table_sort(sort_by, LayoutColumnLookup::None)?
+                        .into_iter()
+                        .map(|s| {
+                            let asc = s.ascending;
+                            s.into_sort_expr(asc)
+                        })
+                        .collect();
                     let static_values = self
                         .resolve_insert_partition(insert_partition, info, state)
                         .await?;
@@ -439,7 +514,11 @@ impl PlanResolver<'_> {
                             "cannot specify table properties when writing to an existing table",
                         ));
                     }
-                    info.validate_write_info(&write_format, &sink_info)?;
+                    info.validate_write_info(
+                        &write_format,
+                        &sink_info,
+                        self.config.case_sensitive,
+                    )?;
                     let lake_source_merge_schema = (info.format.eq_ignore_ascii_case("delta")
                         || info.format.eq_ignore_ascii_case("iceberg"))
                         && Self::has_truthy_option(
@@ -510,6 +589,18 @@ impl PlanResolver<'_> {
                         || !info.format.eq_ignore_ascii_case("iceberg")
                     {
                         sink_info.partition_by = info.partition_by.clone();
+                    } else {
+                        let writer_fields = input
+                            .schema()
+                            .inner()
+                            .fields()
+                            .iter()
+                            .map(|f| (f.name().as_str(), f.data_type()))
+                            .collect::<Vec<_>>();
+                        sink_info.partition_by = self.resolve_partition_fields(
+                            partition_by,
+                            LayoutColumnLookup::Strict(&writer_fields),
+                        )?;
                     }
                     sink_info.sort_order = info.sort_by.iter().cloned().map(|x| x.into()).collect();
                     sink_info.bucket_by = info.bucket_by.clone().map(|x| x.into());
@@ -527,6 +618,55 @@ impl PlanResolver<'_> {
                         },
                     );
                 } else {
+                    // Return early if the target exists and the mode says to skip, after
+                    // running schema-independent duplicate and syntax checks.
+                    if matches!(mode, WriteMode::IgnoreIfExists) && info.is_some() {
+                        self.resolve_partition_fields(partition_by, LayoutColumnLookup::None)?;
+                        self.resolve_catalog_table_sort(sort_by, LayoutColumnLookup::None)?;
+                        self.resolve_catalog_table_bucket_by(bucket_by, LayoutColumnLookup::None)?;
+                        return Ok(LogicalPlanBuilder::empty(false).build()?);
+                    }
+
+                    let create_fields = input
+                        .schema()
+                        .inner()
+                        .fields()
+                        .iter()
+                        .map(|f| (f.name().as_str(), f.data_type()))
+                        .collect::<Vec<_>>();
+                    let create_lookup = LayoutColumnLookup::Strict(&create_fields);
+                    let partition_by =
+                        self.resolve_partition_fields(partition_by, create_lookup)?;
+                    let sort_by = self.resolve_catalog_table_sort(sort_by, create_lookup)?;
+                    let bucket_by =
+                        self.resolve_catalog_table_bucket_by(bucket_by, create_lookup)?;
+                    let effective_format = if write_format.is_empty() {
+                        info.as_ref()
+                            .map_or(self.config.default_table_file_format.as_str(), |x| {
+                                x.format.as_str()
+                            })
+                    } else {
+                        write_format.as_str()
+                    };
+                    if effective_format.eq_ignore_ascii_case("iceberg") {
+                        sail_common_datafusion::catalog::validate_iceberg_partition_field_names(
+                            &partition_by,
+                            bucket_by.as_ref(),
+                        )
+                        .map_err(PlanError::analysis)?;
+                    }
+
+                    sink_info.partition_by = partition_by.clone();
+                    sink_info.sort_order = sort_by
+                        .iter()
+                        .cloned()
+                        .map(|s| {
+                            let asc = s.ascending;
+                            s.into_sort_expr(asc)
+                        })
+                        .collect();
+                    sink_info.bucket_by = bucket_by.clone().map(Into::into);
+
                     let write_options_had_location =
                         find_path_in_options(&sink_info.options).is_some();
                     sink_info.options.insert(
@@ -661,8 +801,6 @@ impl PlanResolver<'_> {
                             _ => vec![],
                         })
                         .collect();
-                    let sort_by = self.resolve_catalog_table_sort(sort_by)?;
-                    let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by)?;
                     if let Some(comment) = &table_comment
                         && (is_iceberg || write_format.eq_ignore_ascii_case("delta"))
                     {
@@ -1946,10 +2084,10 @@ impl PlanResolver<'_> {
         Some(FieldMetadata::from(metadata))
     }
 
-    pub(super) fn resolve_partition_by_expression(
+    pub(super) fn resolve_partition_by_expression_raw(
         &self,
         expr: spec::Expr,
-    ) -> PlanResult<CatalogPartitionField> {
+    ) -> PlanResult<UnresolvedPartitionField> {
         match expr {
             spec::Expr::UnresolvedAttribute {
                 name,
@@ -1957,8 +2095,11 @@ impl PlanResolver<'_> {
                 is_metadata_column: false,
             } => {
                 let name: Vec<String> = name.into();
-                Ok(CatalogPartitionField {
-                    column: name.join("."),
+                if name.is_empty() {
+                    return Err(PlanError::invalid("partition column name cannot be empty"));
+                }
+                Ok(UnresolvedPartitionField {
+                    column: name,
                     transform: None,
                 })
             }
@@ -1969,31 +2110,24 @@ impl PlanResolver<'_> {
         }
     }
 
-    /// Resolves partition expressions into catalog partition fields for a write.
+    pub(super) fn resolve_partition_by_expression(
+        &self,
+        expr: spec::Expr,
+    ) -> PlanResult<CatalogPartitionField> {
+        Ok(self
+            .resolve_partition_by_expression_raw(expr)?
+            .into_catalog_field())
+    }
+
+    /// Resolves partition expressions into unresolved partition fields for a write.
     pub(super) fn resolve_write_partition_by_expressions(
         &self,
         partition_by: Vec<spec::Expr>,
-    ) -> PlanResult<Vec<CatalogPartitionField>> {
+    ) -> PlanResult<Vec<UnresolvedPartitionField>> {
         partition_by
             .into_iter()
-            .map(|x| self.resolve_partition_by_expression(x))
+            .map(|x| self.resolve_partition_by_expression_raw(x))
             .collect()
-    }
-
-    fn resolve_write_bucket_by(
-        &self,
-        bucket_by: Option<spec::SaveBucketBy>,
-    ) -> PlanResult<Option<BucketBy>> {
-        Ok(bucket_by.map(|x| {
-            let spec::SaveBucketBy {
-                bucket_column_names,
-                num_buckets,
-            } = x;
-            BucketBy {
-                columns: bucket_column_names.into_iter().map(|x| x.into()).collect(),
-                num_buckets,
-            }
-        }))
     }
 
     fn has_truthy_option(options: &[OptionLayer], keys: &[&str]) -> bool {
@@ -2011,7 +2145,7 @@ impl PlanResolver<'_> {
 
 fn resolve_partition_transform_function(
     func: spec::UnresolvedFunction,
-) -> PlanResult<CatalogPartitionField> {
+) -> PlanResult<UnresolvedPartitionField> {
     let function_name: Vec<String> = func.function_name.into();
     let function_name = function_name.one()?;
     let function_name_lower = function_name.to_lowercase();
@@ -2026,7 +2160,7 @@ fn resolve_partition_transform_function(
                 _ => unreachable!(),
             };
             let column = extract_partition_column_from_args(&func.arguments, 0)?;
-            Ok(CatalogPartitionField {
+            Ok(UnresolvedPartitionField {
                 column,
                 transform: Some(transform),
             })
@@ -2034,14 +2168,14 @@ fn resolve_partition_transform_function(
         "bucket" => {
             let num_buckets = extract_partition_int_arg(&func.arguments, 0, "bucket count")?;
             let column = extract_partition_column_from_args(&func.arguments, 1)?;
-            Ok(CatalogPartitionField {
+            Ok(UnresolvedPartitionField {
                 column,
                 transform: Some(PartitionTransform::Bucket(num_buckets)),
             })
         }
         "truncate" => {
             let (column, width) = extract_partition_truncate_args(&func.arguments)?;
-            Ok(CatalogPartitionField {
+            Ok(UnresolvedPartitionField {
                 column,
                 transform: Some(PartitionTransform::Truncate(width)),
             })
@@ -2052,7 +2186,7 @@ fn resolve_partition_transform_function(
     }
 }
 
-fn extract_partition_truncate_args(args: &[spec::Expr]) -> PlanResult<(String, u32)> {
+fn extract_partition_truncate_args(args: &[spec::Expr]) -> PlanResult<(Vec<String>, u32)> {
     if let (Ok(column), Ok(width)) = (
         extract_partition_column_from_args(args, 0),
         extract_partition_int_arg(args, 1, "truncate width"),
@@ -2070,7 +2204,10 @@ fn extract_partition_truncate_args(args: &[spec::Expr]) -> PlanResult<(String, u
     ))
 }
 
-fn extract_partition_column_from_args(args: &[spec::Expr], index: usize) -> PlanResult<String> {
+fn extract_partition_column_from_args(
+    args: &[spec::Expr],
+    index: usize,
+) -> PlanResult<Vec<String>> {
     let arg = args.get(index).ok_or_else(|| {
         PlanError::invalid(format!(
             "partition transform function requires argument at index {index}"
@@ -2083,7 +2220,10 @@ fn extract_partition_column_from_args(args: &[spec::Expr], index: usize) -> Plan
             is_metadata_column: false,
         } => {
             let name: Vec<String> = name.clone().into();
-            Ok(name.join("."))
+            if name.is_empty() {
+                return Err(PlanError::invalid("partition column name cannot be empty"));
+            }
+            Ok(name)
         }
         _ => Err(PlanError::invalid(
             "partition transform function argument must be a column reference",
@@ -2172,15 +2312,21 @@ impl TableInfo {
         Schema::new(fields)
     }
 
-    fn validate_write_info(&self, format: &str, info: &SinkInfo) -> PlanResult<()> {
+    fn validate_write_info(
+        &self,
+        format: &str,
+        info: &SinkInfo,
+        case_sensitive: bool,
+    ) -> PlanResult<()> {
         if !self.format.eq_ignore_ascii_case("iceberg")
-            && !self.is_empty_or_equivalent_partitioning(&info.partition_by)
+            && !self.is_empty_or_equivalent_partitioning(&info.partition_by, case_sensitive)
         {
             return Err(PlanError::invalid(
                 "cannot specify a different partitioning when writing to an existing table",
             ));
         }
-        if !self.is_empty_or_equivalent_bucketing(&info.bucket_by, &info.sort_order) {
+        if !self.is_empty_or_equivalent_bucketing(&info.bucket_by, &info.sort_order, case_sensitive)
+        {
             return Err(PlanError::invalid(
                 "cannot specify a different bucketing when writing to an existing table",
             ));
@@ -2194,33 +2340,37 @@ impl TableInfo {
         Ok(())
     }
 
-    fn is_empty_or_equivalent_partitioning(&self, partition_by: &[CatalogPartitionField]) -> bool {
+    fn is_empty_or_equivalent_partitioning(
+        &self,
+        partition_by: &[CatalogPartitionField],
+        case_sensitive: bool,
+    ) -> bool {
         partition_by.is_empty()
             || (partition_by.len() == self.partition_by.len()
                 && partition_by
                     .iter()
                     .zip(self.partition_by.iter())
-                    .all(|(a, b)| Self::partition_fields_match(a, b)))
+                    .all(|(a, b)| Self::partition_fields_match(a, b, case_sensitive)))
     }
 
-    fn partition_fields_match(a: &CatalogPartitionField, b: &CatalogPartitionField) -> bool {
-        fn normalize_transform(
-            transform: Option<PartitionTransform>,
-        ) -> Option<PartitionTransform> {
-            match transform {
-                None | Some(PartitionTransform::Identity) => None,
-                Some(transform) => Some(transform),
-            }
-        }
-
-        a.column.eq_ignore_ascii_case(&b.column)
-            && normalize_transform(a.transform) == normalize_transform(b.transform)
+    fn partition_fields_match(
+        a: &CatalogPartitionField,
+        b: &CatalogPartitionField,
+        case_sensitive: bool,
+    ) -> bool {
+        layout_parts_match(
+            &a.effective_column_path(),
+            &b.effective_column_path(),
+            case_sensitive,
+        ) && normalize_partition_transform(a.transform)
+            == normalize_partition_transform(b.transform)
     }
 
     fn is_empty_or_equivalent_bucketing(
         &self,
         bucket_by: &Option<BucketBy>,
         sort_by: &[Sort],
+        case_sensitive: bool,
     ) -> bool {
         let bucket_by_match = match (bucket_by, &self.bucket_by) {
             (None, _) => true,
@@ -2231,7 +2381,7 @@ impl TableInfo {
                         .columns
                         .iter()
                         .zip(&b2.columns)
-                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                        .all(|(a, b)| layout_names_match(a, b, case_sensitive))
             }
             (Some(_), None) => false,
         };
@@ -2241,23 +2391,38 @@ impl TableInfo {
             (s1, s2) => {
                 s1.len() == s2.len()
                     && s1.iter().zip(s2.iter()).all(|(a, b)| {
-                        let Sort {
-                            expr:
-                                Expr::Column(Column {
-                                    relation: _,
-                                    name,
-                                    spans: _,
-                                }),
-                            asc,
-                            nulls_first: _,
-                        } = a
-                        else {
+                        let Some(path) = extract_sort_column_path(&a.expr) else {
                             return false;
                         };
-                        name.eq_ignore_ascii_case(&b.column) && *asc == b.ascending
+                        layout_parts_match(&path, &b.effective_column_path(), case_sensitive)
+                            && a.asc == b.ascending
                     })
             }
         };
         bucket_by_match && sort_by_match
+    }
+}
+
+fn extract_sort_column_path(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Column(Column { name, .. }) => Some(vec![name.clone()]),
+        Expr::ScalarFunction(func) if func.name() == "get_field" => {
+            let [
+                parent,
+                Expr::Literal(
+                    ScalarValue::Utf8(Some(field))
+                    | ScalarValue::LargeUtf8(Some(field))
+                    | ScalarValue::Utf8View(Some(field)),
+                    _,
+                ),
+            ] = func.args.as_slice()
+            else {
+                return None;
+            };
+            let mut path = extract_sort_column_path(parent)?;
+            path.push(field.clone());
+            Some(path)
+        }
+        _ => None,
     }
 }

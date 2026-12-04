@@ -327,6 +327,9 @@ pub struct SinkInfo {
     pub options: Vec<OptionLayer>,
     /// Unified lakehouse catalog context for catalog-coordinated writes.
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    /// Strict layout resolution error deferred until an `IgnoreIfExists` path write determines
+    /// that target creation is required (`!table_exists`).
+    pub deferred_layout_error: Option<String>,
     /// The table snapshots that the reads of the statement read, so that a write that reads
     /// its own table writes on the snapshot that it read.
     pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,

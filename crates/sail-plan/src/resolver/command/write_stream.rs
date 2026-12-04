@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion_expr::LogicalPlan;
-use sail_catalog::provider::CatalogPartitionField;
 use sail_common::spec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::command::catalog::table::UnresolvedPartitionField;
 use crate::resolver::command::write::{WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget};
 use crate::resolver::state::PlanResolverState;
 
@@ -41,8 +41,8 @@ impl PlanResolver<'_> {
         let clustering_columns = self.resolve_write_cluster_by_columns(clustering_column_names)?;
         let partition_by = partitioning_column_names
             .into_iter()
-            .map(|c| CatalogPartitionField {
-                column: c.into(),
+            .map(|c| UnresolvedPartitionField {
+                column: vec![c.into()],
                 transform: None,
             })
             .collect();

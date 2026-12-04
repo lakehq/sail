@@ -261,6 +261,7 @@ mod tests {
                 ],
             }],
             lakehouse_table: None,
+            deferred_layout_error: None,
             snapshot_pins: None,
         };
         let checked = DeltaLakeSource.create_writer(&state, info.clone()).await?;

@@ -557,7 +557,7 @@ fn alter_partition_spec(
     // V1 tombstones are retained by assign_ids when constructing the next spec.
     fields.retain(|field| field.transform != Transform::Void);
     if let Some(drop) = drop {
-        let source = schema.field_id_by_name(&drop.column);
+        let source = schema.resolve_field_id(&drop.column_path, &drop.column);
         let transform = iceberg_transform_from_partition_field(drop);
         let index = fields
             .iter()
@@ -571,9 +571,11 @@ fn alter_partition_spec(
         fields.remove(index);
     }
     if let Some((add, name)) = add {
-        let source = schema.field_by_name(&add.column).ok_or_else(|| {
-            DataFusionError::Plan(format!("Partition source '{}' does not exist", add.column))
-        })?;
+        let source = schema
+            .resolve_field(&add.column_path, &add.column)
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!("Partition source '{}' does not exist", add.column))
+            })?;
         if !matches!(source.field_type.as_ref(), Type::Primitive(_))
             || schema.field_path_by_id(source.id).is_none()
         {
@@ -630,10 +632,10 @@ fn set_write_order(
         .iter()
         .map(|field| {
             let source = if case_sensitive {
-                schema.field_by_name(&field.field.column)
+                schema.resolve_field(&field.field.column_path, &field.field.column)
             } else {
                 schema
-                    .field_by_name_case_insensitive(&field.field.column)
+                    .field_by_path_case_insensitive(&field.field.effective_column_path())
                     .map_err(DataFusionError::Plan)?
             }
             .ok_or_else(|| {

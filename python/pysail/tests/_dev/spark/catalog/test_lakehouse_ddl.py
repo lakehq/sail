@@ -199,3 +199,168 @@ def test_iceberg_temporal_defaults(spark, tmp_path, data_type, expression, expec
         assert [tuple(r) for r in spark.table(table).orderBy("id").collect()] == [(1, expected), (2, expected)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_create_table_layout_column_validation_and_case_sensitivity(spark, tmp_path, fmt):
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    spark.conf.set("spark.sql.warehouse.dir", str(tmp_path / "warehouse"))
+    try:
+        spark.conf.set(key, "false")
+        ok_dir = tmp_path / f"ok_{fmt}"
+        ok_loc = escape_sql_string_literal(str(ok_dir))
+        spark.sql(
+            f"CREATE TABLE default.ok_{fmt} (s STRING, id INT) USING {fmt} PARTITIONED BY (ID) LOCATION '{ok_loc}'"
+        )
+        spark.sql(f"INSERT INTO default.ok_{fmt} VALUES ('a', 1)")
+        assert [tuple(r) for r in spark.sql(f"SELECT id, s FROM default.ok_{fmt}").collect()] == [(1, "a")]
+        if fmt == "parquet":
+            assert (ok_dir / "id=1").is_dir()
+
+        for clause in ["PARTITIONED BY (nope)", "PARTITIONED BY (id, ID)"]:
+            bad_loc = escape_sql_string_literal(str(tmp_path / f"bad_{fmt}"))
+            with pytest.raises(Exception, match=r"(?i)not found|duplicate"):
+                spark.sql(
+                    f"CREATE TABLE default.bad_{fmt} (id INT, s STRING) USING {fmt} {clause} LOCATION '{bad_loc}'"
+                )
+
+        with pytest.raises(Exception, match=r"(?i)not found"):
+            spark.sql(
+                f"CREATE TABLE IF NOT EXISTS default.ok_{fmt} (id INT, s STRING) USING {fmt} PARTITIONED BY (nope)"
+            )
+
+        if fmt == "parquet":
+            frame = spark.createDataFrame([(1, "a")], schema="id INT, s STRING")
+            with pytest.raises(Exception, match=r"(?i)duplicate"):
+                frame.write.format("parquet").bucketBy(4, "id", "ID").saveAsTable("default.dup_bucket")
+            with pytest.raises(Exception, match=r"(?i)duplicate"):
+                frame.write.format("parquet").bucketBy(4, "id").sortBy("s", "S").saveAsTable("default.dup_sort")
+
+        spark.conf.set(key, "true")
+        cs_loc = escape_sql_string_literal(str(tmp_path / f"cs_{fmt}"))
+        with pytest.raises(Exception, match=r"(?i)not found"):
+            spark.sql(
+                f"CREATE TABLE default.cs_{fmt} (id INT, s STRING) USING {fmt} PARTITIONED BY (ID) LOCATION '{cs_loc}'"
+            )
+    finally:
+        spark.conf.set(key, previous)
+        for name in (f"ok_{fmt}", f"bad_{fmt}", f"cs_{fmt}", "dup_bucket", "dup_sort"):
+            spark.sql(f"DROP TABLE IF EXISTS default.{name}")
+
+
+def test_writer_sort_by_preserves_ascending_nulls_first(spark, tmp_path):
+    import pyarrow.parquet as pq
+
+    spark.conf.set("spark.sql.warehouse.dir", str(tmp_path / "warehouse"))
+    out_dir = tmp_path / "sorted_parquet"
+    tbl_dir = tmp_path / "sorted_table"
+    try:
+        frame = spark.createDataFrame([(2,), (None,), (1,)], schema="v INT")
+        frame.coalesce(1).write.sortBy("v").parquet(str(out_dir))
+        parquet_files = sorted(out_dir.glob("*.parquet"))
+        assert len(parquet_files) == 1
+        assert pq.read_table(parquet_files[0]).column("v").to_pylist() == [None, 1, 2]
+
+        frame.coalesce(1).write.format("parquet").option("path", str(tbl_dir)).sortBy("v").saveAsTable(
+            "default.sorted_tbl"
+        )
+        tbl_files = sorted(tbl_dir.glob("*.parquet"))
+        assert len(tbl_files) == 1
+        assert pq.read_table(tbl_files[0]).column("v").to_pylist() == [None, 1, 2]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS default.sorted_tbl")
+
+
+def test_iceberg_create_table_distinguishes_dotted_column_from_nested_struct_field(spark, tmp_path):
+    dot_dir = tmp_path / "iceberg_dot"
+    nested_dir = tmp_path / "iceberg_nested"
+    dot_loc = escape_sql_string_literal(str(dot_dir))
+    nested_loc = escape_sql_string_literal(str(nested_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE default.iceberg_dot (`p.x` INT, p STRUCT<x: INT>) USING iceberg "
+            f"PARTITIONED BY (`p.x`) LOCATION '{dot_loc}'"
+        )
+        dot_meta = _find_latest_metadata(dot_dir)
+        dot_schema = next(s for s in dot_meta["schemas"] if s["schema-id"] == dot_meta["current-schema-id"])
+        top_id = next(f["id"] for f in dot_schema["fields"] if f["name"] == "p.x")
+        nested_id = next(f for f in dot_schema["fields"] if f["name"] == "p")["type"]["fields"][0]["id"]
+        dot_spec = next(s for s in dot_meta["partition-specs"] if s["spec-id"] == dot_meta["default-spec-id"])
+        assert [f["source-id"] for f in dot_spec["fields"]] == [top_id]
+
+        spark.sql(
+            f"CREATE TABLE default.iceberg_nested (`p.x` INT, p STRUCT<x: INT>) USING iceberg "
+            f"PARTITIONED BY (p.x) LOCATION '{nested_loc}'"
+        )
+        nested_meta = _find_latest_metadata(nested_dir)
+        nested_spec = next(s for s in nested_meta["partition-specs"] if s["spec-id"] == nested_meta["default-spec-id"])
+        assert [f["source-id"] for f in nested_spec["fields"]] == [nested_id]
+
+        dup_loc = escape_sql_string_literal(str(tmp_path / "iceberg_dup"))
+        with pytest.raises(Exception, match=r"(?i)duplicate partition field"):
+            spark.sql(
+                f"CREATE TABLE default.iceberg_dup (`p.x` INT, p STRUCT<x: INT>) USING iceberg "
+                f"PARTITIONED BY (`p.x`, p.x) LOCATION '{dup_loc}'"
+            )
+        with pytest.raises(Exception, match=r"(?i)duplicate partition field"):
+            spark.sql(
+                "CREATE TABLE IF NOT EXISTS default.iceberg_dot (`p.x` INT, p STRUCT<x: INT>) USING iceberg "
+                "PARTITIONED BY (`p.x`, p.x)"
+            )
+        with pytest.raises(Exception, match=r"(?i)duplicate partition field"):
+            spark.sql(
+                f"CREATE TABLE default.iceberg_dup_ctas USING iceberg PARTITIONED BY (`p.x`, p.x) "
+                f"LOCATION '{dup_loc}' AS SELECT 1 AS `p.x`, named_struct('x', 2) AS p"
+            )
+    finally:
+        for name in ("iceberg_dot", "iceberg_nested", "iceberg_dup", "iceberg_dup_ctas"):
+            spark.sql(f"DROP TABLE IF EXISTS default.{name}")
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_ignore_mode_skips_missing_layout_columns_only_when_target_exists(spark, tmp_path, fmt):
+    key = "spark.sql.caseSensitive"
+    prev_case = spark.conf.get(key)
+    existing_dir = tmp_path / f"existing_{fmt}"
+    new_bad_dir = tmp_path / f"new_bad_{fmt}"
+    new_case_dir = tmp_path / f"new_case_{fmt}"
+    new_cs_bad_dir = tmp_path / f"new_cs_bad_{fmt}"
+    tbl_dir = tmp_path / f"existing_tbl_{fmt}"
+    try:
+        spark.conf.set(key, "false")
+        df1 = spark.createDataFrame([(1, "a")], schema="id INT, s STRING")
+        df1.write.format(fmt).mode("overwrite").save(str(existing_dir))
+        df1.write.format(fmt).mode("overwrite").option("path", str(tbl_dir)).saveAsTable(f"default.ign_{fmt}")
+
+        df2 = spark.createDataFrame([(2, "b")], schema="id INT, s STRING")
+        df2.write.format(fmt).mode("ignore").partitionBy("missing").save(str(existing_dir))
+        df2.write.format(fmt).mode("ignore").sortBy("missing").save(str(existing_dir))
+        df2.write.format(fmt).mode("ignore").partitionBy("missing").saveAsTable(f"default.ign_{fmt}")
+        assert [tuple(r) for r in spark.read.format(fmt).load(str(existing_dir)).select("id", "s").collect()] == [
+            (1, "a")
+        ]
+
+        with pytest.raises(Exception, match=r"(?i)duplicate partition column"):
+            df2.write.format(fmt).mode("ignore").partitionBy("id", "ID").save(str(existing_dir))
+        with pytest.raises(Exception, match=r"(?i)duplicate partition column"):
+            df2.write.format(fmt).mode("ignore").partitionBy("id", "ID").saveAsTable(f"default.ign_{fmt}")
+
+        with pytest.raises(Exception, match=r"(?i)partition column not found"):
+            df2.write.format(fmt).mode("ignore").partitionBy("missing").save(str(new_bad_dir))
+
+        df2.write.format(fmt).mode("ignore").partitionBy("ID").save(str(new_case_dir))
+        if fmt == "parquet":
+            assert (new_case_dir / "id=2").is_dir()
+        assert [
+            tuple(r)
+            for r in spark.read.format(fmt).load(str(new_case_dir)).selectExpr("CAST(id AS INT) AS id", "s").collect()
+        ] == [(2, "b")]
+
+        spark.conf.set(key, "true")
+        df2.write.format(fmt).mode("ignore").partitionBy("ID").save(str(existing_dir))
+        with pytest.raises(Exception, match=r"(?i)partition column not found"):
+            df2.write.format(fmt).mode("ignore").partitionBy("ID").save(str(new_cs_bad_dir))
+    finally:
+        spark.conf.set(key, prev_case)
+        spark.sql(f"DROP TABLE IF EXISTS default.ign_{fmt}")

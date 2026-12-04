@@ -5,15 +5,7 @@ use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform}
 use crate::spec::transform::Transform;
 
 pub fn partition_field_name(field: &CatalogPartitionField) -> String {
-    match field.transform.unwrap_or(PartitionTransform::Identity) {
-        PartitionTransform::Identity => field.column.clone(),
-        PartitionTransform::Year => format!("{}_year", field.column),
-        PartitionTransform::Month => format!("{}_month", field.column),
-        PartitionTransform::Day => format!("{}_day", field.column),
-        PartitionTransform::Hour => format!("{}_hour", field.column),
-        PartitionTransform::Bucket(_) => format!("{}_bucket", field.column),
-        PartitionTransform::Truncate(_) => format!("{}_trunc", field.column),
-    }
+    field.iceberg_field_name()
 }
 
 pub fn format_partition_expr(field: &CatalogPartitionField) -> String {
@@ -44,10 +36,11 @@ pub fn iceberg_transform_from_partition_field(field: &CatalogPartitionField) -> 
     }
 }
 
-pub fn catalog_partition_field_from_iceberg(
-    source_column: String,
+pub fn catalog_partition_field_from_iceberg_path(
+    column_path: Vec<String>,
     transform: Transform,
 ) -> Result<CatalogPartitionField, String> {
+    let source_column = column_path.join(".");
     let transform = match transform {
         Transform::Identity => None,
         Transform::Year => Some(PartitionTransform::Year),
@@ -64,8 +57,16 @@ pub fn catalog_partition_field_from_iceberg(
     };
     Ok(CatalogPartitionField {
         column: source_column,
+        column_path,
         transform,
     })
+}
+
+pub fn catalog_partition_field_from_iceberg(
+    source_column: String,
+    transform: Transform,
+) -> Result<CatalogPartitionField, String> {
+    catalog_partition_field_from_iceberg_path(vec![source_column], transform)
 }
 
 #[cfg(test)]
@@ -76,6 +77,7 @@ mod tests {
     fn format_identity_column() {
         let field = CatalogPartitionField {
             column: "event_date".to_string(),
+            column_path: vec!["event_date".to_string()],
             transform: None,
         };
         assert_eq!(partition_field_name(&field), "event_date");
@@ -86,6 +88,7 @@ mod tests {
     fn format_years() {
         let field = CatalogPartitionField {
             column: "event_date".to_string(),
+            column_path: vec!["event_date".to_string()],
             transform: Some(PartitionTransform::Year),
         };
         assert_eq!(partition_field_name(&field), "event_date_year");
@@ -96,6 +99,7 @@ mod tests {
     fn format_truncate() {
         let field = CatalogPartitionField {
             column: "user_id".to_string(),
+            column_path: vec!["user_id".to_string()],
             transform: Some(PartitionTransform::Truncate(8)),
         };
         assert_eq!(partition_field_name(&field), "user_id_trunc");
@@ -110,6 +114,7 @@ mod tests {
             field,
             CatalogPartitionField {
                 column: "event_date".to_string(),
+                column_path: vec!["event_date".to_string()],
                 transform: Some(PartitionTransform::Year),
             }
         );

@@ -170,7 +170,11 @@ impl PyCatalogProvider {
             sort_by: sort_by
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(column, ascending)| CatalogTableSort { column, ascending })
+                .map(|(column, ascending)| CatalogTableSort {
+                    column,
+                    column_path: Vec::new(),
+                    ascending,
+                })
                 .collect(),
             bucket_by: bucket_by.map(|(columns, num_buckets)| CatalogTableBucketBy {
                 columns,
@@ -406,6 +410,7 @@ fn partition_fields(fields: Vec<PyPartitionField>) -> PyResult<Vec<CatalogPartit
         .map(|(column, transform)| {
             Ok(CatalogPartitionField {
                 column,
+                column_path: Vec::new(),
                 transform: transform
                     .as_deref()
                     .map(parse_partition_transform)
