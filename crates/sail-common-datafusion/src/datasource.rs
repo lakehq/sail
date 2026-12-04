@@ -577,7 +577,12 @@ pub trait DataSource: Send + Sync {
     }
 
     /// Validates write options before catalog table creation or replacement staging.
-    fn validate_write_options(&self, _ctx: &dyn Session, _options: &[OptionLayer]) -> Result<()> {
+    fn validate_write_options(
+        &self,
+        _ctx: &dyn Session,
+        _options: &[OptionLayer],
+        _is_replace: bool,
+    ) -> Result<()> {
         Ok(())
     }
 

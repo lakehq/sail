@@ -76,17 +76,24 @@ fn replacement_types_compatible(
     }
 }
 
-pub(crate) fn validate_replacement_properties(properties: &HashMap<String, String>) -> Result<()> {
+pub(crate) fn validate_write_file_format_properties(
+    properties: &HashMap<String, String>,
+    operation: &str,
+) -> Result<()> {
     for key in ["write.format.default", "write.delete.format.default"] {
         if let Some(format) = properties.get(key)
             && !format.eq_ignore_ascii_case("parquet")
         {
             return plan_err!(
-                "unsupported Iceberg replacement file format {format} for {key}; only parquet is supported"
+                "unsupported Iceberg {operation} file format {format} for {key}; only parquet is supported"
             );
         }
     }
     crate::properties::validate_write_properties(properties)
+}
+
+pub(crate) fn validate_replacement_properties(properties: &HashMap<String, String>) -> Result<()> {
+    validate_write_file_format_properties(properties, "replacement")
 }
 
 pub(crate) fn prepare_replacement(
