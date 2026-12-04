@@ -462,14 +462,6 @@ fn next_catalog_commit_start_version(
     }
 }
 
-fn is_missing_delta_log_error(error: &DeltaTableError) -> bool {
-    matches!(
-        error,
-        DeltaTableError::InvalidTableLocation(message)
-            if message.contains("No commit files found in _delta_log")
-    )
-}
-
 pub(crate) fn catalog_managed_commit_context(
     lakehouse_table: Option<&LakehouseExecutionContext>,
 ) -> Option<&LakehouseExecutionContext> {
@@ -803,7 +795,7 @@ where
                 Ok(None)
             }
         }
-        Err(err) if is_missing_delta_log_error(&err) => {
+        Err(err @ DeltaTableError::TableNotFound(_)) => {
             if bootstrap_catalog_managed_delta_table(
                 ctx,
                 catalog_table,
@@ -992,18 +984,45 @@ pub(crate) async fn load_delta_read_state(
                         }
                     }
                 }
-                // Any snapshot inserted into `LakeSnapshotPins` must be loaded authoritatively
-                // from the Delta log (never via `.crc` checksum fast paths) so subsequent
-                // `reload_pinned_snapshot` calls always compare authoritative metadata/protocol.
-                None if will_pin => Arc::new(
-                    DeltaSnapshot::try_new_authoritative(log_store.as_ref(), table_config, None)
-                        .await?,
-                ),
-                // Load the table state according to the provided time travel options.
                 None => {
-                    let mut deltalake_table = DeltaTable::new(log_store.clone(), table_config);
-                    load_table_by_options(&mut deltalake_table, &options).await?;
-                    Arc::clone(deltalake_table.snapshot()?)
+                    let result = if will_pin {
+                        // Any snapshot inserted into `LakeSnapshotPins` must be loaded authoritatively
+                        // from the Delta log (never via `.crc` checksum fast paths) so subsequent
+                        // `reload_pinned_snapshot` calls always compare authoritative metadata/protocol.
+                        DeltaSnapshot::try_new_authoritative(log_store.as_ref(), table_config, None)
+                            .await
+                            .map(Arc::new)
+                    } else {
+                        // Load the table state according to the provided time travel options.
+                        let mut deltalake_table = DeltaTable::new(log_store.clone(), table_config);
+                        match load_table_by_options(&mut deltalake_table, &options).await {
+                            Ok(()) => deltalake_table.snapshot().cloned(),
+                            Err(err) => Err(err),
+                        }
+                    };
+                    match result {
+                        Ok(snapshot) => snapshot,
+                        Err(err) => {
+                            if !reads_catalog_table {
+                                let time_travel = options.version_as_of.is_some()
+                                    || options.timestamp_as_of.is_some();
+                                if matches!(err, DeltaTableError::TableNotFound(_))
+                                    || (time_travel
+                                        && matches!(
+                                            log_store.get_latest_version(-1).await,
+                                            Err(DeltaError::MissingVersion)
+                                        ))
+                                {
+                                    sail_data_source::ensure_read_path_exists(ctx, &url).await?;
+                                    return Err(DeltaTableError::TableNotFound(
+                                        log_store.root_uri(),
+                                    )
+                                    .into());
+                                }
+                            }
+                            return Err(err.into());
+                        }
+                    }
                 }
             };
             if will_pin && let (Some(pins), Some(pin_key)) = (pins, pin_key) {
@@ -1146,7 +1165,10 @@ fn refresh_catalog_delta_map_entries(catalog_entries: &Field, snapshot_entries: 
 }
 
 /// Helper function to load a DeltaTable based on version or timestamp options.
-async fn load_table_by_options(table: &mut DeltaTable, options: &DeltaReadOptions) -> Result<()> {
+async fn load_table_by_options(
+    table: &mut DeltaTable,
+    options: &DeltaReadOptions,
+) -> DeltaResult<()> {
     // Precedence: version > timestamp > latest.
     if let Some(version) = options.version_as_of {
         table.load_version(version).await?;
