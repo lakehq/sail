@@ -16,9 +16,7 @@ use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
-use crate::provider::staging::{
-    delta_create_table_request, is_delta_replace_carry_forward_property,
-};
+use crate::provider::staging::delta_create_table_request;
 
 #[tokio::test]
 async fn test_managed_delta_create_uses_delta_api() {
@@ -1004,12 +1002,12 @@ async fn test_stage_table_replacement_handles_unknown_column_type_geography() {
     );
 }
 
-/// Dynamic `delta.*` carry-forward on REPLACE matches upstream `UCDeltaCatalogClientImpl`:
-/// carries forward non-derived `delta.*` properties with caller-wins precedence, drops
-/// derived/engine-managed keys and non-`delta.*` user properties, and rejects `LOCATION`
-/// on managed UC tables.
+/// `REPLACE` passes only the caller's `property_updates` (plus table comment) and encodes
+/// column features, without carrying forward user-specified existing `delta.*` properties
+/// (catalog-required properties are retained from the authoritative Delta log during commit),
+/// and rejects `LOCATION` on managed UC tables.
 #[tokio::test]
-async fn test_stage_table_replacement_carries_forward_delta_properties_and_encodes_features() {
+async fn test_stage_table_replacement_encodes_features_and_keeps_only_caller_properties() {
     let server = MockServer::start().await;
     mount_delta_config_ok(&server).await;
     mount_legacy_table(
@@ -1022,6 +1020,7 @@ async fn test_stage_table_replacement_carries_forward_delta_properties_and_encod
             "delta.columnMapping.maxColumnId": "42",
             "delta.enableTypeWidening": "true",
             "delta.appendOnly": "true",
+            "delta.enableChangeDataFeed": "true",
             "delta.targetFileSize": "1048576",
             "delta.feature.catalogManaged": "supported",
             "delta.feature.clustering": "supported",
@@ -1101,7 +1100,8 @@ async fn test_stage_table_replacement_carries_forward_delta_properties_and_encod
         Some("2")
     );
 
-    // Verify dynamic `delta.*` carry-forward + caller-wins + table comment + skip-list.
+    // Only caller-supplied properties and comment appear in `property_updates`;
+    // existing user and Delta properties are not carried forward here.
     let props: std::collections::HashMap<_, _> = replacement.property_updates.into_iter().collect();
     assert_eq!(
         props.get("comment").map(String::as_str),
@@ -1110,24 +1110,16 @@ async fn test_stage_table_replacement_carries_forward_delta_properties_and_encod
     assert_eq!(
         props.get("delta.targetFileSize").map(String::as_str),
         Some("2097152"),
-        "caller property must win"
-    );
-    assert_eq!(
-        props.get("delta.columnMapping.mode").map(String::as_str),
-        Some("name")
-    );
-    assert_eq!(
-        props.get("delta.enableTypeWidening").map(String::as_str),
-        Some("true")
-    );
-    assert_eq!(
-        props.get("delta.appendOnly").map(String::as_str),
-        Some("true")
+        "caller property must be preserved"
     );
     assert_eq!(props.get("new_user_prop").map(String::as_str), Some("kept"));
-    for skipped in [
+    for not_carried in [
         "legacy_user_prop",
+        "delta.appendOnly",
+        "delta.enableChangeDataFeed",
+        "delta.columnMapping.mode",
         "delta.columnMapping.maxColumnId",
+        "delta.enableTypeWidening",
         "delta.feature.catalogManaged",
         "delta.feature.clustering",
         "delta.clusteringColumns",
@@ -1140,8 +1132,8 @@ async fn test_stage_table_replacement_carries_forward_delta_properties_and_encod
         "delta.lastCommitTimestamp",
     ] {
         assert!(
-            !props.contains_key(skipped),
-            "should not carry forward {skipped}: {props:?}"
+            !props.contains_key(not_carried),
+            "should not carry forward {not_carried}: {props:?}"
         );
     }
 
@@ -1211,11 +1203,4 @@ fn test_delta_create_table_request_filters_derived_properties() {
             .map(String::as_str),
         Some(DELTA_TABLE_ID)
     );
-    assert!(is_delta_replace_carry_forward_property(
-        "delta.columnMapping.mode"
-    ));
-    assert!(!is_delta_replace_carry_forward_property(
-        "delta.clusteringColumns"
-    ));
-    assert!(!is_delta_replace_carry_forward_property("owner"));
 }

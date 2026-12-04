@@ -335,7 +335,7 @@ impl PlanResolver<'_> {
             &table_parts,
             &resolved,
             None,
-            None,
+            sail_catalog::storage_credentials::InitialStorageCredentials::Fetch,
         )
         .await?;
 
@@ -356,11 +356,11 @@ impl PlanResolver<'_> {
                 "ALTER TABLE ADD CONSTRAINT is only supported for Delta Lake tables",
             ));
         }
-        let location = location.ok_or_else(|| {
-            PlanError::invalid(format!(
+        if location.is_none() {
+            return Err(PlanError::invalid(format!(
                 "Delta table `{table:?}` does not have a storage location"
-            ))
-        })?;
+            )));
+        }
         if delta_check_constraints_from_properties(&properties)
             .iter()
             .any(|constraint| delta_constraint_names_equal(&constraint.name, &name))
@@ -380,16 +380,17 @@ impl PlanResolver<'_> {
             ))
         })?;
 
+        let qualified_table =
+            spec::ObjectName::from(manager.resolve_fully_qualified_object_name(table.parts())?);
         let scan = self
             .resolve_query_plan(
                 spec::QueryPlan {
                     node: spec::QueryNode::Read {
-                        read_type: spec::ReadType::DataSource(Box::new(spec::ReadDataSource {
-                            format: Some(DELTA_FORMAT.to_string()),
-                            schema: None,
+                        read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                            name: qualified_table,
+                            temporal: None,
+                            sample: None,
                             options: vec![],
-                            paths: vec![location.clone()],
-                            predicates: vec![],
                         })),
                         is_streaming: false,
                     },

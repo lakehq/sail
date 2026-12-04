@@ -11,7 +11,9 @@ pub use namespace::*;
 pub use options::*;
 pub use runtime::*;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
+use sail_common_datafusion::catalog::{
+    DatabaseStatus, ScopedTableStorageCredentials, TableStatus, TableStorageCredentials,
+};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -92,6 +94,19 @@ pub trait CatalogProvider: Send + Sync {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus>;
+
+    /// Creates a table in the catalog and returns any initial storage credentials
+    /// vended by the create response.
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, Option<Vec<ScopedTableStorageCredentials>>)> {
+        self.create_table(database, table, options)
+            .await
+            .map(|status| (status, None))
+    }
 
     /// Register a metadata file on the catalog server and return its current snapshot summary.
     async fn register_iceberg_table(

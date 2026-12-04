@@ -97,8 +97,11 @@ fn has_column(schema: &StructType, mode: ColumnMappingMode, column: &ColumnName)
 /// A table that becomes a clustered table gets the `delta.clustering` metadata domain
 /// without clustering columns. A `REPLACE TABLE` without `CLUSTER BY` always resets
 /// `delta.clustering` to empty clustering columns (whether column mapping is enabled or
-/// not), matching Delta Spark. Any other commit (including `INSERT OVERWRITE`) must keep
-/// the clustering columns, and no commit can partition the table.
+/// not), matching Delta Spark. An unconditional full table overwrite that overwrites the
+/// schema and drops a clustering column also resets `delta.clustering` to empty clustering
+/// columns, matching Delta Spark's DataFrameWriter overwrite behavior. Any other commit
+/// (such as `ALTER TABLE DROP COLUMNS` or `replaceWhere`) must keep the clustering columns,
+/// and no commit can partition the table.
 pub(super) fn finalize_clustering(
     actions: &mut Vec<CommitAction>,
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
@@ -154,6 +157,10 @@ pub(super) fn finalize_clustering(
         .map(|column| column.path().join("."))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
+        if overwrites_table(operation) {
+            actions.push(CommitAction::DomainMetadata(no_clustering_columns()?));
+            return Ok(());
+        }
         return Err(DeltaError::Unsupported(format!(
             "Removing the clustering columns ({}) of a Delta table is not supported",
             missing.join(", ")
@@ -163,13 +170,24 @@ pub(super) fn finalize_clustering(
 }
 
 /// Whether the operation replaces the table (`REPLACE TABLE` / `CREATE OR REPLACE TABLE`).
-/// `INSERT OVERWRITE` (`DeltaOperation::Write { mode: SaveMode::Overwrite, .. }`) is not a
-/// table replacement.
 fn replaces_table(operation: &DeltaOperation) -> bool {
     matches!(
         operation,
         DeltaOperation::Create {
             mode: SaveMode::Overwrite,
+            ..
+        }
+    )
+}
+
+/// Whether the operation overwrites the entire table unconditionally (e.g.,
+/// `df.write.mode("overwrite").option("overwriteSchema", "true")`).
+fn overwrites_table(operation: &DeltaOperation) -> bool {
+    matches!(
+        operation,
+        DeltaOperation::Write {
+            mode: SaveMode::Overwrite,
+            predicate: None,
             ..
         }
     )
@@ -444,14 +462,28 @@ mod tests {
         finalize_clustering(&mut actions, Some(&snapshot), &insert_overwrite_op())?;
         assert!(clustering_domain_config(&actions).is_empty());
 
-        // INSERT OVERWRITE dropping a clustering column must be rejected (not reset to []).
+        // Full overwrite with overwriteSchema dropping a clustering column resets
+        // delta.clustering to [], matching Delta Spark's DataFrameWriter overwrite behavior.
         let dropping_metadata = make_metadata(
             vec![StructField::nullable("name", DataType::STRING)],
             vec![],
             HashMap::new(),
         )?;
+        let mut actions = vec![CommitAction::Metadata(dropping_metadata.clone())];
+        finalize_clustering(&mut actions, Some(&snapshot), &insert_overwrite_op())?;
+        assert_eq!(
+            clustering_domain_config(&actions),
+            vec![serde_json::json!({ "clusteringColumns": [] })]
+        );
+
+        // Conditional overwrite (`replaceWhere`) dropping a clustering column must be rejected.
+        let conditional_overwrite_op = DeltaOperation::Write {
+            mode: SaveMode::Overwrite,
+            partition_by: None,
+            predicate: Some("id > 0".to_string()),
+        };
         let mut actions = vec![CommitAction::Metadata(dropping_metadata)];
-        let err = finalize_clustering(&mut actions, Some(&snapshot), &insert_overwrite_op())
+        let err = finalize_clustering(&mut actions, Some(&snapshot), &conditional_overwrite_op)
             .err()
             .ok_or_else(|| DeltaError::generic("expected error"))?;
         assert!(

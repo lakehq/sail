@@ -173,6 +173,7 @@ pub(super) fn select_storage_credentials(
             let endpoint = take(S3_ENDPOINT_STORAGE_CREDENTIAL_KEY).map(|url| S3Endpoint {
                 url,
                 region: take(S3_REGION_STORAGE_CREDENTIAL_KEY),
+                path_style_access: None,
             });
             let keys = (take("s3.access-key-id"), take("s3.secret-access-key"));
             let session_token = take("s3.session-token");

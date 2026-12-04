@@ -371,6 +371,30 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
         }
         self.get().await
     }
+
+    /// Updates the cached credential in place when `credentials` is valid and at least
+    /// as fresh as the currently cached credential.
+    fn update_if_newer(&self, credentials: TableStorageCredentials) {
+        let Ok(new_current) = CredentialSource::<C>::current(credentials) else {
+            return;
+        };
+        if new_current.is_expired() {
+            return;
+        }
+        let mut state = self.source.state();
+        let should_replace = match state.current.as_ref() {
+            None => true,
+            Some(existing) if existing.is_expired() => true,
+            Some(existing) => match (new_current.expires_at_ms, existing.expires_at_ms) {
+                (Some(new_exp), Some(old_exp)) => new_exp >= old_exp,
+                _ => true,
+            },
+        };
+        if should_replace {
+            state.current = Some(new_current);
+            state.failure = None;
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -485,6 +509,13 @@ impl SessionCredentials {
             access,
         })
     }
+
+    fn update_initial(&self, initial: TableStorageCredentials) {
+        self.read.update_if_newer(initial.clone());
+        if initial.access == StorageAccess::ReadWrite {
+            self.write.update_if_newer(initial);
+        }
+    }
 }
 
 /// A storage location that the workers of a session access in the same way as
@@ -552,12 +583,18 @@ pub enum StorageCredentialsError {
     Unavailable(String),
 }
 
+type CanonicalPlace = (String, String, String);
+type SessionRouteKey = (String, CanonicalPlace);
+
 #[derive(Clone)]
 struct SessionRoute {
     location: Url,
     /// The version of the routes of the session in which the route was added.
     version: u64,
     not_issued: Option<String>,
+    /// The storage credential kind this route's object stores were created for,
+    /// used to refresh credentials in place without rebuilding object stores.
+    kind: Option<StorageCredential>,
     /// The credentials issued for the owner, which a worker does not have.
     credentials: Option<Arc<SessionCredentials>>,
 }
@@ -575,8 +612,9 @@ struct SessionRoutes {
     /// The number of changes to the routes in the session, or for a worker, the version
     /// of the routes that it has from its session.
     version: u64,
-    /// The routes by owner. Multiple owners may share the same canonical storage location.
-    routes: HashMap<String, SessionRoute>,
+    /// The routes by `(owner, canonical_place)`. A single owner may have multiple
+    /// prefix routes, and multiple owners may share the same canonical storage location.
+    routes: HashMap<SessionRouteKey, SessionRoute>,
     /// The routes for the workers of the session, until the routes change.
     snapshot: Option<Arc<StorageRoutes>>,
     /// For a worker, the token of the session whose routes it has. The worker only
@@ -1410,6 +1448,23 @@ impl PrefixRoutingObjectStore {
         *guard = Arc::from(updated);
     }
 
+    /// Removes the object stores registered for a specific `(prefix, owner)`.
+    pub fn remove_route(&self, prefix: &Path, owner: &str) {
+        let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
+        if !guard
+            .iter()
+            .any(|route| &route.prefix == prefix && route.owner == owner)
+        {
+            return;
+        }
+        let updated: Vec<Route> = guard
+            .iter()
+            .filter(|route| !(&route.prefix == prefix && route.owner == owner))
+            .cloned()
+            .collect();
+        *guard = Arc::from(updated);
+    }
+
     /// Whether the path prefix is accessed with credentials issued for the owner.
     fn has_route(&self, prefix: &Path, owner: &str) -> bool {
         self.routes().iter().any(|route| {
@@ -1674,6 +1729,21 @@ impl VendedObjectStores {
         Self::with_store_factory(StoreFactory::CustomMultipart(factory))
     }
 
+    /// Creates an empty [`VendedObjectStores`] reusing this instance's store factory
+    /// without sharing routes, session token, or object store registry bindings.
+    pub fn new_with_same_factory(&self) -> Self {
+        Self {
+            factory: Arc::clone(&self.factory),
+            stores: Mutex::new(HashMap::new()),
+            reported_refused: Mutex::new(HashSet::new()),
+            not_issued: Mutex::new(HashMap::new()),
+            storage_changed: Arc::default(),
+            session: Mutex::new(SessionRoutes::default()),
+            routes_version: AtomicU64::new(0),
+            token: Arc::from(rand::random::<[u8; 32]>()),
+        }
+    }
+
     fn with_store_factory(factory: StoreFactory) -> Self {
         Self {
             factory: Arc::new(factory),
@@ -1717,26 +1787,19 @@ impl VendedObjectStores {
             .map_err(|e| plan_datafusion_err!("invalid storage location {location}: {e}"))
     }
 
-    /// Returns what identifies the path prefix of the storage location among the
-    /// object stores of the session.
-    fn place(location: &Url) -> ((String, String), Option<Path>) {
-        (Self::key(location), Self::prefix(location).ok())
-    }
-
-    fn not_issued_key(location: &Url, owner: &str) -> NotIssuedKey {
+    /// Returns what identifies the canonical `(scheme, authority, path)` of a storage
+    /// location among the object stores of the session.
+    fn canonical_place(location: &Url) -> CanonicalPlace {
+        let (scheme, authority) = Self::key(location);
         let path = Self::prefix(location)
             .map(|prefix| prefix.to_string())
             .unwrap_or_else(|_| location.path().to_string());
-        (owner.to_string(), Self::key(location), path)
+        (scheme, authority, path)
     }
 
-    fn same_canonical_location(route_location: &Url, request_location: &str) -> bool {
-        if route_location.as_str() == request_location {
-            return true;
-        }
-        Url::parse(request_location)
-            .ok()
-            .is_some_and(|parsed| Self::place(route_location) == Self::place(&parsed))
+    fn not_issued_key(location: &Url, owner: &str) -> NotIssuedKey {
+        let (scheme, authority, path) = Self::canonical_place(location);
+        (owner.to_string(), (scheme, authority), path)
     }
 
     /// Whether the storage location is accessed with the credentials issued for the owner.
@@ -1803,7 +1866,7 @@ impl VendedObjectStores {
             store.remove_routes(owner);
         }
         drop(stores);
-        self.record(owner, None);
+        self.record_owner_routes(owner, Vec::new());
         self.not_issued
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1831,157 +1894,294 @@ impl VendedObjectStores {
         initial: TableStorageCredentials,
         fetch: StorageCredentialFetch,
     ) -> DataFusionResult<()> {
-        let prefix = Self::prefix(location)?;
-        let kind = initial.credential.clone();
-        // An object store keeps sending its requests to the storage that it is created
-        // for, so a credential for another storage (e.g. after the endpoint of the
-        // storage changed in the catalog) is not given to it.
-        let fetch: StorageCredentialFetch = {
-            let (kind, owner) = (kind.clone(), owner.to_string());
-            let changed = Arc::clone(&self.storage_changed);
-            Arc::new(move |access| {
-                let fetched = fetch(access);
-                let (kind, owner, changed) = (kind.clone(), owner.clone(), Arc::clone(&changed));
-                Box::pin(async move {
-                    let credentials = fetched.await?;
-                    if credentials.credential.is_for_storage_of(&kind) {
-                        return Ok(credentials);
-                    }
-                    let mut changed = changed.lock().unwrap_or_else(|e| e.into_inner());
-                    changed.insert(owner);
-                    Err(
-                        "the catalog issued a storage credential for another storage than \
-                         before, which is used when the table is next used"
-                            .to_string(),
-                    )
-                })
-            })
-        };
-        let mut changed = self
-            .storage_changed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        changed.remove(owner);
-        drop(changed);
-        // A credential that the catalog issued for writing is also the first credential
-        // for writing, so that the catalog is not asked again before it expires.
-        let initial_write = (initial.access == StorageAccess::ReadWrite).then(|| initial.clone());
-        // The object stores and the workers of the session share this single driver-side
-        // credential cache, which asks the catalog.
-        let credentials = Arc::new(SessionCredentials {
-            read: VendedCredentialProvider::try_new(
-                StorageAccess::Read,
-                Some(initial.clone()),
-                Arc::clone(&fetch),
-            )?,
-            write: VendedCredentialProvider::try_new(
-                StorageAccess::ReadWrite,
-                initial_write.clone(),
-                fetch,
-            )?,
-        });
-        let (read, write, write_multipart) = match self.factory.as_ref() {
-            StoreFactory::Default { runtime, regions } => {
-                // Production cloud stores are constructed lazily and adapt credentials
-                // directly from `SessionCredentials` without a second refresh layer.
-                let (read, _) = create_vended_store(
-                    runtime,
-                    regions,
-                    location,
-                    &kind,
-                    credentials.provider(StorageAccess::Read),
-                    None,
-                )?;
-                let (write, write_multipart) = create_vended_store(
-                    runtime,
-                    regions,
-                    location,
-                    &kind,
-                    credentials.provider(StorageAccess::ReadWrite),
-                    None,
-                )?;
-                (read, write, write_multipart)
-            }
-            StoreFactory::Custom(factory) => {
-                let fetch: StorageCredentialFetch = {
-                    let credentials = Arc::clone(&credentials);
-                    Arc::new(move |access| {
-                        let credentials = Arc::clone(&credentials);
-                        Box::pin(async move { credentials.get(access).await })
-                    })
-                };
-                let read = factory(VendedStoreRequest {
-                    location,
-                    access: StorageAccess::Read,
-                    kind: &kind,
-                    initial: Some(initial),
-                    fetch: Arc::clone(&fetch),
-                })?;
-                // The object store for writing is created when the location is first written.
-                let write: Arc<dyn ObjectStore> = {
-                    let factory = Arc::clone(factory);
-                    let location = location.clone();
-                    Arc::new(LazyObjectStore::new(move || {
-                        let store = factory(VendedStoreRequest {
-                            location: &location,
-                            access: StorageAccess::ReadWrite,
-                            kind: &kind,
-                            initial: initial_write.clone(),
-                            fetch: Arc::clone(&fetch),
-                        });
-                        async move { store }
-                    }))
-                };
-                (read, write, None)
-            }
-            StoreFactory::CustomMultipart(factory) => {
-                let fetch: StorageCredentialFetch = {
-                    let credentials = Arc::clone(&credentials);
-                    Arc::new(move |access| {
-                        let credentials = Arc::clone(&credentials);
-                        Box::pin(async move { credentials.get(access).await })
-                    })
-                };
-                let (read, _) = factory(VendedStoreRequest {
-                    location,
-                    access: StorageAccess::Read,
-                    kind: &kind,
-                    initial: Some(initial),
-                    fetch: Arc::clone(&fetch),
-                })?;
-                let write_lazy = {
-                    let factory = Arc::clone(factory);
-                    let location = location.clone();
-                    Arc::new(LazyStorePair::new(move || {
-                        let pair = factory(VendedStoreRequest {
-                            location: &location,
-                            access: StorageAccess::ReadWrite,
-                            kind: &kind,
-                            initial: initial_write.clone(),
-                            fetch: Arc::clone(&fetch),
-                        });
-                        async move { pair }
-                    }))
-                };
-                (
-                    read,
-                    Arc::clone(&write_lazy) as Arc<dyn ObjectStore>,
-                    Some(write_lazy as Arc<dyn MultipartStore>),
-                )
-            }
-        };
-        let needs_multipart = write_multipart.is_some();
-        self.routing_store(registry, location, owner, needs_multipart)?
-            .set_route_with_multipart(prefix, owner, read, write, write_multipart);
-        self.record(
+        self.install_entries(
+            registry,
             owner,
-            Some(SessionRoute {
-                location: location.clone(),
-                version: 0,
-                not_issued: None,
-                credentials: Some(credentials),
-            }),
-        );
+            vec![(location.clone(), initial, fetch)],
+            false,
+        )
+    }
+
+    /// Accesses all given storage locations with the credentials issued for `owner`.
+    ///
+    /// When `owner` already has active vended routes for the exact same canonical
+    /// prefixes and compatible storage kinds, cached credentials are updated in place
+    /// without rebuilding object stores or incrementing [`Self::routes_version`].
+    /// Otherwise all prior routes for `owner` are replaced atomically in a single
+    /// version bump.
+    pub fn install_all(
+        &self,
+        registry: &dyn ObjectStoreRegistry,
+        owner: &str,
+        entries: Vec<(Url, TableStorageCredentials, StorageCredentialFetch)>,
+    ) -> DataFusionResult<()> {
+        self.install_entries(registry, owner, entries, true)
+    }
+
+    fn install_entries(
+        &self,
+        registry: &dyn ObjectStoreRegistry,
+        owner: &str,
+        entries: Vec<(Url, TableStorageCredentials, StorageCredentialFetch)>,
+        reuse_if_compatible: bool,
+    ) -> DataFusionResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        // Validate every URL and deduplicate identical canonical places (last wins)
+        // before mutating any state.
+        let mut prepared = Vec::with_capacity(entries.len());
+        let mut place_indices: HashMap<CanonicalPlace, usize> = HashMap::new();
+        for (location, initial, fetch) in entries {
+            let prefix = Self::prefix(&location)?;
+            let place = Self::canonical_place(&location);
+            if let Some(&idx) = place_indices.get(&place) {
+                if let Some(slot) = prepared.get_mut(idx) {
+                    *slot = (location, prefix, place, initial, fetch);
+                }
+            } else {
+                place_indices.insert(place.clone(), prepared.len());
+                prepared.push((location, prefix, place, initial, fetch));
+            }
+        }
+
+        if reuse_if_compatible {
+            let storage_changed = self
+                .storage_changed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(owner);
+            if !storage_changed {
+                let session = self.session();
+                let existing_count = session
+                    .routes
+                    .keys()
+                    .filter(|(route_owner, _)| route_owner == owner)
+                    .count();
+                let compatible = existing_count == prepared.len()
+                    && prepared.iter().all(|(_, _, place, initial, _)| {
+                        session
+                            .routes
+                            .get(&(owner.to_string(), place.clone()))
+                            .is_some_and(|route| {
+                                route.not_issued.is_none()
+                                    && route.credentials.is_some()
+                                    && route
+                                        .kind
+                                        .as_ref()
+                                        .is_some_and(|k| k.is_for_storage_of(&initial.credential))
+                            })
+                    });
+                if compatible {
+                    for (_, _, place, initial, _) in prepared {
+                        if let Some(credentials) = session
+                            .routes
+                            .get(&(owner.to_string(), place))
+                            .and_then(|route| route.credentials.as_ref())
+                        {
+                            credentials.update_initial(initial);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        // Build all stores and resolve all routing stores before mutating existing routes
+        // so that an error leaves prior routes untouched.
+        struct PreparedRoute {
+            location: Url,
+            prefix: Path,
+            kind: StorageCredential,
+            credentials: Arc<SessionCredentials>,
+            read: Arc<dyn ObjectStore>,
+            write: Arc<dyn ObjectStore>,
+            write_multipart: Option<Arc<dyn MultipartStore>>,
+            routing_store: Arc<PrefixRoutingObjectStore>,
+        }
+
+        let mut built = Vec::with_capacity(prepared.len());
+        for (location, prefix, _place, initial, fetch) in prepared {
+            let kind = initial.credential.clone();
+            // An object store keeps sending its requests to the storage that it is created
+            // for, so a credential for another storage (e.g. after the endpoint of the
+            // storage changed in the catalog) is not given to it.
+            let fetch: StorageCredentialFetch = {
+                let (kind, owner) = (kind.clone(), owner.to_string());
+                let changed = Arc::clone(&self.storage_changed);
+                Arc::new(move |access| {
+                    let fetched = fetch(access);
+                    let (kind, owner, changed) =
+                        (kind.clone(), owner.clone(), Arc::clone(&changed));
+                    Box::pin(async move {
+                        let credentials = fetched.await?;
+                        if credentials.credential.is_for_storage_of(&kind) {
+                            return Ok(credentials);
+                        }
+                        let mut changed = changed.lock().unwrap_or_else(|e| e.into_inner());
+                        changed.insert(owner);
+                        Err(
+                            "the catalog issued a storage credential for another storage than \
+                             before, which is used when the table is next used"
+                                .to_string(),
+                        )
+                    })
+                })
+            };
+            // A credential that the catalog issued for writing is also the first credential
+            // for writing, so that the catalog is not asked again before it expires.
+            let initial_write =
+                (initial.access == StorageAccess::ReadWrite).then(|| initial.clone());
+            // The object stores and the workers of the session share this single driver-side
+            // credential cache, which asks the catalog.
+            let credentials = Arc::new(SessionCredentials {
+                read: VendedCredentialProvider::try_new(
+                    StorageAccess::Read,
+                    Some(initial.clone()),
+                    Arc::clone(&fetch),
+                )?,
+                write: VendedCredentialProvider::try_new(
+                    StorageAccess::ReadWrite,
+                    initial_write.clone(),
+                    fetch,
+                )?,
+            });
+            let (read, write, write_multipart) = match self.factory.as_ref() {
+                StoreFactory::Default { runtime, regions } => {
+                    // Production cloud stores are constructed lazily and adapt credentials
+                    // directly from `SessionCredentials` without a second refresh layer.
+                    let (read, _) = create_vended_store(
+                        runtime,
+                        regions,
+                        &location,
+                        &kind,
+                        credentials.provider(StorageAccess::Read),
+                        None,
+                    )?;
+                    let (write, write_multipart) = create_vended_store(
+                        runtime,
+                        regions,
+                        &location,
+                        &kind,
+                        credentials.provider(StorageAccess::ReadWrite),
+                        None,
+                    )?;
+                    (read, write, write_multipart)
+                }
+                StoreFactory::Custom(factory) => {
+                    let fetch: StorageCredentialFetch = {
+                        let credentials = Arc::clone(&credentials);
+                        Arc::new(move |access| {
+                            let credentials = Arc::clone(&credentials);
+                            Box::pin(async move { credentials.get(access).await })
+                        })
+                    };
+                    let read = factory(VendedStoreRequest {
+                        location: &location,
+                        access: StorageAccess::Read,
+                        kind: &kind,
+                        initial: Some(initial),
+                        fetch: Arc::clone(&fetch),
+                    })?;
+                    // The object store for writing is created when the location is first written.
+                    let write: Arc<dyn ObjectStore> = {
+                        let factory = Arc::clone(factory);
+                        let location = location.clone();
+                        let kind = kind.clone();
+                        Arc::new(LazyObjectStore::new(move || {
+                            let store = factory(VendedStoreRequest {
+                                location: &location,
+                                access: StorageAccess::ReadWrite,
+                                kind: &kind,
+                                initial: initial_write.clone(),
+                                fetch: Arc::clone(&fetch),
+                            });
+                            async move { store }
+                        }))
+                    };
+                    (read, write, None)
+                }
+                StoreFactory::CustomMultipart(factory) => {
+                    let fetch: StorageCredentialFetch = {
+                        let credentials = Arc::clone(&credentials);
+                        Arc::new(move |access| {
+                            let credentials = Arc::clone(&credentials);
+                            Box::pin(async move { credentials.get(access).await })
+                        })
+                    };
+                    let (read, _) = factory(VendedStoreRequest {
+                        location: &location,
+                        access: StorageAccess::Read,
+                        kind: &kind,
+                        initial: Some(initial),
+                        fetch: Arc::clone(&fetch),
+                    })?;
+                    let write_lazy = {
+                        let factory = Arc::clone(factory);
+                        let location = location.clone();
+                        let kind = kind.clone();
+                        Arc::new(LazyStorePair::new(move || {
+                            let pair = factory(VendedStoreRequest {
+                                location: &location,
+                                access: StorageAccess::ReadWrite,
+                                kind: &kind,
+                                initial: initial_write.clone(),
+                                fetch: Arc::clone(&fetch),
+                            });
+                            async move { pair }
+                        }))
+                    };
+                    (
+                        read,
+                        Arc::clone(&write_lazy) as Arc<dyn ObjectStore>,
+                        Some(write_lazy as Arc<dyn MultipartStore>),
+                    )
+                }
+            };
+            let needs_multipart = write_multipart.is_some();
+            let routing_store =
+                self.get_or_create_routing_store(registry, &location, needs_multipart)?;
+            built.push(PreparedRoute {
+                location,
+                prefix,
+                kind,
+                credentials,
+                read,
+                write,
+                write_multipart,
+                routing_store,
+            });
+        }
+
+        self.storage_changed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(owner);
+
+        let mut session_routes = Vec::with_capacity(built.len());
+        {
+            let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+            for store in stores.values() {
+                store.remove_routes(owner);
+            }
+            for item in built {
+                item.routing_store.set_route_with_multipart(
+                    item.prefix,
+                    owner,
+                    item.read,
+                    item.write,
+                    item.write_multipart,
+                );
+                session_routes.push(SessionRoute {
+                    location: item.location,
+                    version: 0,
+                    not_issued: None,
+                    kind: Some(item.kind),
+                    credentials: Some(item.credentials),
+                });
+            }
+        }
+        self.record_owner_routes(owner, session_routes);
         Ok(())
     }
 
@@ -1997,16 +2197,23 @@ impl VendedObjectStores {
         reason: &str,
     ) -> DataFusionResult<()> {
         let prefix = Self::prefix(location)?;
-        self.routing_store(registry, location, owner, false)?
-            .set_not_issued_route(prefix, owner, reason);
-        self.record(
+        let routing_store = self.get_or_create_routing_store(registry, location, false)?;
+        {
+            let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+            for store in stores.values() {
+                store.remove_routes(owner);
+            }
+            routing_store.set_not_issued_route(prefix, owner, reason);
+        }
+        self.record_owner_routes(
             owner,
-            Some(SessionRoute {
+            vec![SessionRoute {
                 location: location.clone(),
                 version: 0,
                 not_issued: Some(reason.to_string()),
+                kind: None,
                 credentials: None,
-            }),
+            }],
         );
         Ok(())
     }
@@ -2015,18 +2222,29 @@ impl VendedObjectStores {
         self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Remembers the route of the owner for the workers of the session without
-    /// evicting other owners that share the same canonical storage location.
-    fn record(&self, owner: &str, route: Option<SessionRoute>) {
+    /// Replaces all routes of `owner` for the workers of the session in a single
+    /// version bump, without evicting other owners that share the same canonical
+    /// storage location.
+    fn record_owner_routes(&self, owner: &str, routes: Vec<SessionRoute>) {
         let mut session = self.session();
-        let version = session.version + 1;
-        let changed = match route {
-            Some(route) => {
-                let route = SessionRoute { version, ..route };
-                session.routes.insert(owner.to_string(), route);
+        let mut removed_any = false;
+        session.routes.retain(|(route_owner, _), _| {
+            if route_owner == owner {
+                removed_any = true;
+                false
+            } else {
                 true
             }
-            None => session.routes.remove(owner).is_some(),
+        });
+        let version = session.version + 1;
+        let changed = if routes.is_empty() {
+            removed_any
+        } else {
+            for route in routes {
+                let key = (owner.to_string(), Self::canonical_place(&route.location));
+                session.routes.insert(key, SessionRoute { version, ..route });
+            }
+            true
         };
         if changed {
             session.version = version;
@@ -2056,18 +2274,19 @@ impl VendedObjectStores {
             let mut routes = session
                 .routes
                 .iter()
-                .map(|(owner, route)| StorageRoute {
+                .map(|((owner, _), route)| StorageRoute {
                     location: route.location.to_string(),
                     owner: owner.clone(),
                     version: route.version,
                     not_issued: route.not_issued.clone(),
                 })
                 .collect::<Vec<_>>();
-            // Deterministic order: by version added, then owner name.
+            // Deterministic order: by version added, then owner name, then location.
             routes.sort_by(|a, b| {
                 a.version
                     .cmp(&b.version)
                     .then_with(|| a.owner.cmp(&b.owner))
+                    .then_with(|| a.location.cmp(&b.location))
             });
             session.snapshot = Some(Arc::new(StorageRoutes {
                 version: session.version,
@@ -2104,18 +2323,49 @@ impl VendedObjectStores {
         if !same_token(&request.token, &self.token) {
             return Err(StorageCredentialsError::Denied);
         }
-        let credentials = self
-            .session()
-            .routes
-            .get(&request.owner)
-            .filter(|route| Self::same_canonical_location(&route.location, &request.location))
-            .and_then(|route| route.credentials.clone())
-            .ok_or_else(|| {
-                StorageCredentialsError::Unavailable(format!(
-                    "the session has no storage credentials for {}",
-                    request.location
-                ))
-            })?;
+        let parsed = Url::parse(&request.location).ok();
+        let credentials = {
+            let session = self.session();
+            let exact = parsed.as_ref().and_then(|url| {
+                session
+                    .routes
+                    .get(&(request.owner.clone(), Self::canonical_place(url)))
+                    .and_then(|route| route.credentials.clone())
+            });
+            exact.or_else(|| {
+                let req_url = parsed.as_ref()?;
+                let req_key = Self::key(req_url);
+                let req_path = Self::prefix(req_url).ok()?;
+                session
+                    .routes
+                    .iter()
+                    .filter(|((owner, _), route)| {
+                        owner == &request.owner && route.credentials.is_some()
+                    })
+                    .filter_map(|(_, route)| {
+                        if Self::key(&route.location) != req_key {
+                            return None;
+                        }
+                        let route_prefix = Self::prefix(&route.location).ok()?;
+                        if !req_path.prefix_matches(&route_prefix) {
+                            return None;
+                        }
+                        let len = route_prefix.parts().count();
+                        route
+                            .credentials
+                            .clone()
+                            .map(|creds| (len, route.version, creds))
+                    })
+                    .max_by_key(|(len, version, _)| (*len, *version))
+                    .map(|(_, _, creds)| creds)
+            })
+        }
+        .ok_or_else(|| {
+            StorageCredentialsError::Unavailable(format!(
+                "the session has no storage credentials for {}",
+                request.location
+            ))
+        })?;
         credentials
             .get(request.access)
             .await
@@ -2148,7 +2398,7 @@ impl VendedObjectStores {
             Some(token) => Arc::clone(token),
             None => Arc::from(routes.token.as_slice()),
         };
-        let locations = routes
+        let prepared = routes
             .routes
             .iter()
             .map(|route| {
@@ -2156,35 +2406,37 @@ impl VendedObjectStores {
                     plan_datafusion_err!("invalid storage location {}: {e}", route.location)
                 })?;
                 let prefix = Self::prefix(&location)?;
-                Ok((location, prefix))
+                let place = Self::canonical_place(&location);
+                Ok((route, location, prefix, place))
             })
             .collect::<DataFusionResult<Vec<_>>>()?;
-        let current = |owner: &String, route: &SessionRoute| {
-            routes
-                .routes
-                .iter()
-                .any(|x| &x.owner == owner && route.is(x))
-        };
         let removed = session
             .routes
-            .extract_if(|owner, route| !current(owner, route))
-            .map(|(owner, _)| owner)
+            .extract_if(|(owner, place), route| {
+                !prepared
+                    .iter()
+                    .any(|(x, _, _, x_place)| &x.owner == owner && x_place == place && route.is(x))
+            })
+            .map(|((owner, _), route)| (owner, route.location))
             .collect::<Vec<_>>();
         if !removed.is_empty() {
             let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
-            for store in stores.values() {
-                for owner in &removed {
-                    store.remove_routes(owner);
+            for (owner, location) in &removed {
+                if let (Some(store), Ok(prefix)) =
+                    (stores.get(&Self::key(location)), Self::prefix(location))
+                {
+                    store.remove_route(&prefix, owner);
                 }
             }
         }
         let factory_supports_multipart = self.factory.supports_multipart();
-        for (route, (location, prefix)) in routes.routes.iter().zip(locations) {
-            if session.routes.contains_key(&route.owner) {
+        for (route, location, prefix, place) in prepared {
+            let key = (route.owner.clone(), place);
+            if session.routes.contains_key(&key) {
                 continue;
             }
             let needs_multipart = route.not_issued.is_none() && factory_supports_multipart;
-            let store = self.routing_store(registry, &location, &route.owner, needs_multipart)?;
+            let store = self.get_or_create_routing_store(registry, &location, needs_multipart)?;
             match &route.not_issued {
                 Some(reason) => store.set_not_issued_route(prefix, &route.owner, reason),
                 None => {
@@ -2291,11 +2543,12 @@ impl VendedObjectStores {
                 }
             }
             session.routes.insert(
-                route.owner.clone(),
+                key,
                 SessionRoute {
                     location,
                     version: route.version,
                     not_issued: route.not_issued.clone(),
+                    kind: None,
                     credentials: None,
                 },
             );
@@ -2307,20 +2560,15 @@ impl VendedObjectStores {
     }
 
     /// Returns the object store that is registered for the storage location in the
-    /// session, without the routes of the owner, preserving the bucket's multipart
-    /// upload support in [`crate::DynamicObjectStoreRegistry`].
-    fn routing_store(
+    /// session, creating and registering one if needed while preserving the bucket's
+    /// multipart upload support in [`crate::DynamicObjectStoreRegistry`].
+    fn get_or_create_routing_store(
         &self,
         registry: &dyn ObjectStoreRegistry,
         location: &Url,
-        owner: &str,
         needs_multipart: bool,
     ) -> DataFusionResult<Arc<PrefixRoutingObjectStore>> {
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
-        // The table may have been dropped and created again at another location.
-        for store in stores.values() {
-            store.remove_routes(owner);
-        }
         let key = Self::key(location);
         if let Some(store) = stores.get(&key) {
             if needs_multipart && !store.multipart_registered() {
@@ -3205,6 +3453,7 @@ mod tests {
                 *x = endpoint.map(|url| S3Endpoint {
                     url: url.to_string(),
                     region: None,
+                    path_style_access: None,
                 });
             }
             credentials
@@ -3585,7 +3834,12 @@ mod tests {
                 (version, version)
             );
             apply(&routes);
-            assert_eq!(worker.session().routes["table"].version, version);
+            assert_eq!(
+                worker.session().routes
+                    [&("table".to_string(), VendedObjectStores::canonical_place(&items))]
+                    .version,
+                version
+            );
         }
         // The credentials are requested when a location is read or written only.
         assert!(requests.lock().unwrap().is_empty());
@@ -3830,6 +4084,7 @@ mod tests {
                 *x = Some(S3Endpoint {
                     url: endpoint.to_string(),
                     region: None,
+                    path_style_access: None,
                 });
             }
             credentials
@@ -4344,10 +4599,358 @@ mod tests {
             endpoint: Some(sail_common_datafusion::catalog::S3Endpoint {
                 url: "http://other:9000".to_string(),
                 region: None,
+                path_style_access: None,
             }),
         };
         let mismatched = VendedCredentialAdapter::<AwsCredential>::new(shared, Some(expected));
         let err = mismatched.get_credential().await.unwrap_err().to_string();
         assert!(err.contains("another storage"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn install_all_routes_multiple_prefixes_longest_match_and_cleans_on_remove() {
+        let root = Url::parse("s3://bucket-a/warehouse/db/t1").unwrap();
+        let sub = Url::parse("s3://bucket-a/warehouse/db/t1/data").unwrap();
+        let ext = Url::parse("s3://bucket-b/external/imported").unwrap();
+
+        let root_store = Arc::new(InMemory::new());
+        let sub_store = Arc::new(InMemory::new());
+        let ext_store = Arc::new(InMemory::new());
+        let factory: VendedStoreFactory = {
+            let (root_store, sub_store, ext_store) =
+                (root_store.clone(), sub_store.clone(), ext_store.clone());
+            Arc::new(move |request| match request.kind {
+                StorageCredential::S3 { access_key_id, .. } if access_key_id == "key-root" => {
+                    Ok(root_store.clone() as Arc<dyn ObjectStore>)
+                }
+                StorageCredential::S3 { access_key_id, .. } if access_key_id == "key-sub" => {
+                    Ok(sub_store.clone() as Arc<dyn ObjectStore>)
+                }
+                StorageCredential::S3 { access_key_id, .. } if access_key_id == "key-ext" => {
+                    Ok(ext_store.clone() as Arc<dyn ObjectStore>)
+                }
+                _ => Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "unexpected key".into(),
+                }),
+            })
+        };
+
+        let stores = Arc::new(VendedObjectStores::with_factory(factory));
+        let session_registry = registry();
+        let (fetch, _) = counting_fetch(None);
+        let cred = |key: &str| TableStorageCredentials {
+            access: StorageAccess::ReadWrite,
+            ..s3_credentials(key, None)
+        };
+
+        stores
+            .install_all(
+                &session_registry,
+                "t1",
+                vec![
+                    (root.clone(), cred("key-root"), fetch.clone()),
+                    (sub.clone(), cred("key-sub"), fetch.clone()),
+                    (ext.clone(), cred("key-ext"), fetch.clone()),
+                ],
+            )
+            .unwrap();
+
+        // Single atomic version bump for all 3 prefixes.
+        assert_eq!(stores.routes_version(), 1);
+        assert!(stores.contains(&root, "t1"));
+        assert!(stores.contains(&sub, "t1"));
+        assert!(stores.contains(&ext, "t1"));
+
+        // Longest-prefix routing on bucket-a and separate bucket-b routing.
+        let store_a = session_registry.get_store(&root).unwrap();
+        let store_b = session_registry.get_store(&ext).unwrap();
+        let meta_path = Path::from("warehouse/db/t1/metadata/v1.json");
+        let data_path = Path::from("warehouse/db/t1/data/part-0.parquet");
+        let ext_path = Path::from("external/imported/part-1.parquet");
+        store_a.put(&meta_path, "meta".into()).await.unwrap();
+        store_a.put(&data_path, "data".into()).await.unwrap();
+        store_b.put(&ext_path, "ext".into()).await.unwrap();
+
+        assert_eq!(paths(root_store.as_ref(), None).await, vec![meta_path.to_string()]);
+        assert_eq!(paths(sub_store.as_ref(), None).await, vec![data_path.to_string()]);
+        assert_eq!(paths(ext_store.as_ref(), None).await, vec![ext_path.to_string()]);
+
+        // `credentials(&request)` looks up by `(owner, canonical_place)` and longest-prefix fallback.
+        let routes = stores.routes().unwrap();
+        assert_eq!(routes.routes.len(), 3);
+        let token = Arc::from(routes.token.as_slice());
+        for (loc, expected_key) in [
+            ("s3://bucket-a/warehouse/db/t1", "key-root"),
+            ("s3a://bucket-a/warehouse/db/t1/data/", "key-sub"),
+            ("s3://bucket-a/warehouse/db/t1/data/part-0.parquet", "key-sub"),
+            ("s3://bucket-a/warehouse/db/t1/metadata/v1.json", "key-root"),
+            ("s3://bucket-b/external/imported", "key-ext"),
+            ("s3://bucket-b/external/imported/part-1.parquet", "key-ext"),
+        ] {
+            let got = stores
+                .credentials(&StorageCredentialsRequest {
+                    token: Arc::clone(&token),
+                    owner: "t1".to_string(),
+                    location: loc.to_string(),
+                    access: StorageAccess::Read,
+                })
+                .await
+                .unwrap();
+            assert_eq!(got, s3_credentials(expected_key, None), "loc={loc}");
+        }
+        // Unrelated path under bucket-a returns Unavailable.
+        assert!(matches!(
+            stores
+                .credentials(&StorageCredentialsRequest {
+                    token: Arc::clone(&token),
+                    owner: "t1".to_string(),
+                    location: "s3://bucket-a/warehouse/db/t2/file".to_string(),
+                    access: StorageAccess::Read,
+                })
+                .await,
+            Err(StorageCredentialsError::Unavailable(_))
+        ));
+
+        // `remove("t1")` removes all prefixes across both buckets in one version bump.
+        stores.remove("t1");
+        assert_eq!(stores.routes_version(), 2);
+        assert!(!stores.contains(&root, "t1"));
+        assert!(!stores.contains(&sub, "t1"));
+        assert!(!stores.contains(&ext, "t1"));
+        assert!(stores.routes().unwrap().routes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn install_all_refreshes_in_place_without_bumping_routes_version_or_rebuilding_stores() {
+        use sail_common_datafusion::catalog::S3Endpoint;
+
+        let root = Url::parse("s3://bucket-a/warehouse/t1").unwrap();
+        let sub = Url::parse("s3://bucket-a/warehouse/t1/data").unwrap();
+        let created_count = Arc::new(Mutex::new(0usize));
+        let factory: VendedStoreFactory = {
+            let created_count = Arc::clone(&created_count);
+            Arc::new(move |_| {
+                *created_count.lock().unwrap() += 1;
+                Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>)
+            })
+        };
+        let stores = VendedObjectStores::with_factory(factory);
+        let session_registry = registry();
+        let (fetch, _) = counting_fetch(None);
+        let now = now_ms();
+        let cred = |key: &str, exp_offset_ms: i64, endpoint: Option<&str>| TableStorageCredentials {
+            credential: StorageCredential::S3 {
+                access_key_id: key.to_string(),
+                secret_access_key: "secret-value".to_string(),
+                session_token: Some("token-value".to_string()),
+                endpoint: endpoint.map(|url| S3Endpoint {
+                    url: url.to_string(),
+                    region: Some("us-east-1".to_string()),
+                    path_style_access: Some(true),
+                }),
+            },
+            expires_at_ms: Some(now + exp_offset_ms),
+            access: StorageAccess::ReadWrite,
+        };
+
+        stores
+            .install_all(
+                &session_registry,
+                "t1",
+                vec![
+                    (root.clone(), cred("root-v1", 600_000, Some("http://s3:9000")), fetch.clone()),
+                    (sub.clone(), cred("sub-v1", 600_000, Some("http://s3:9000")), fetch.clone()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(stores.routes_version(), 1);
+        assert_eq!(*created_count.lock().unwrap(), 2);
+
+        // Repeated `install_all` with exact same canonical prefixes (even via `s3a://` and trailing `/`)
+        // and compatible storage kind refreshes cached credentials in place with ZERO version bump
+        // and ZERO object store rebuilds.
+        let root_alias = Url::parse("s3a://bucket-a/warehouse/t1/").unwrap();
+        stores
+            .install_all(
+                &session_registry,
+                "t1",
+                vec![
+                    (
+                        root_alias,
+                        cred("root-v2", 1_200_000, Some("http://s3:9000")),
+                        fetch.clone(),
+                    ),
+                    (
+                        sub.clone(),
+                        cred("sub-v2", 1_200_000, Some("http://s3:9000")),
+                        fetch.clone(),
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(stores.routes_version(), 1);
+        assert_eq!(*created_count.lock().unwrap(), 2);
+
+        let token = Arc::from(stores.routes().unwrap().token.as_slice());
+        let refreshed_root = stores
+            .credentials(&StorageCredentialsRequest {
+                token: Arc::clone(&token),
+                owner: "t1".to_string(),
+                location: root.to_string(),
+                access: StorageAccess::ReadWrite,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            refreshed_root,
+            cred("root-v2", 1_200_000, Some("http://s3:9000"))
+        );
+
+        // Changing storage endpoint forces a rebuild and bumps `routes_version`.
+        stores
+            .install_all(
+                &session_registry,
+                "t1",
+                vec![
+                    (root.clone(), cred("root-v3", 1_200_000, Some("http://s3-other:9000")), fetch.clone()),
+                    (sub.clone(), cred("sub-v3", 1_200_000, Some("http://s3-other:9000")), fetch.clone()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(stores.routes_version(), 2);
+        assert_eq!(*created_count.lock().unwrap(), 4);
+
+        // Changing the prefix set (removing `sub`) forces a rebuild and bumps `routes_version`.
+        stores
+            .install_all(
+                &session_registry,
+                "t1",
+                vec![(
+                    root.clone(),
+                    cred("root-v4", 1_200_000, Some("http://s3-other:9000")),
+                    fetch,
+                )],
+            )
+            .unwrap();
+        assert_eq!(stores.routes_version(), 3);
+        assert!(stores.contains(&root, "t1"));
+        assert!(!stores.contains(&sub, "t1"));
+    }
+
+    #[tokio::test]
+    async fn worker_apply_routes_handles_multi_prefix_single_owner_and_partial_updates() {
+        let root = Url::parse("s3://bucket-a/warehouse/t1").unwrap();
+        let sub = Url::parse("s3://bucket-a/warehouse/t1/data").unwrap();
+        let ext = Url::parse("s3://bucket-b/ext/t1").unwrap();
+
+        let (session, _) = provider_stores();
+        let session_registry = registry();
+        let (catalog_fetch, _) = counting_fetch(None);
+        let cred = |key: &str| TableStorageCredentials {
+            access: StorageAccess::ReadWrite,
+            ..s3_credentials(key, None)
+        };
+
+        session
+            .install_all(
+                &session_registry,
+                "t1",
+                vec![
+                    (root.clone(), cred("key-root"), catalog_fetch.clone()),
+                    (sub.clone(), cred("key-sub"), catalog_fetch.clone()),
+                    (ext.clone(), cred("key-ext"), catalog_fetch.clone()),
+                ],
+            )
+            .unwrap();
+
+        let worker_root = Arc::new(InMemory::new());
+        let worker_sub = Arc::new(InMemory::new());
+        let worker_ext = Arc::new(InMemory::new());
+        let created_keys = Arc::new(Mutex::new(Vec::new()));
+        let worker_factory: VendedStoreFactory = {
+            let (worker_root, worker_sub, worker_ext, created_keys) = (
+                worker_root.clone(),
+                worker_sub.clone(),
+                worker_ext.clone(),
+                created_keys.clone(),
+            );
+            Arc::new(move |request| match request.kind {
+                StorageCredential::S3 { access_key_id, .. } => {
+                    created_keys.lock().unwrap().push(access_key_id.clone());
+                    match access_key_id.as_str() {
+                        "key-root" => Ok(worker_root.clone() as Arc<dyn ObjectStore>),
+                        "key-sub" => Ok(worker_sub.clone() as Arc<dyn ObjectStore>),
+                        "key-ext" => Ok(worker_ext.clone() as Arc<dyn ObjectStore>),
+                        _ => Err(object_store::Error::Generic {
+                            store: "test",
+                            source: "unexpected key".into(),
+                        }),
+                    }
+                }
+                _ => Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "unexpected cred".into(),
+                }),
+            })
+        };
+
+        let worker = VendedObjectStores::with_factory(worker_factory);
+        let worker_registry = registry();
+        let (fetch, _) = session_fetch(&session);
+
+        let routes_v1 = session.routes().unwrap();
+        assert_eq!(routes_v1.routes.len(), 3);
+        worker
+            .apply_routes(&worker_registry, &routes_v1, &fetch)
+            .unwrap();
+        assert!(worker.contains(&root, "t1"));
+        assert!(worker.contains(&sub, "t1"));
+        assert!(worker.contains(&ext, "t1"));
+
+        let store_a = worker_registry.get_store(&root).unwrap();
+        let store_b = worker_registry.get_store(&ext).unwrap();
+        let meta_path = Path::from("warehouse/t1/metadata/v1.json");
+        let data_path = Path::from("warehouse/t1/data/part-0.parquet");
+        let ext_path = Path::from("ext/t1/part-1.parquet");
+        store_a.put(&meta_path, "meta".into()).await.unwrap();
+        store_a.put(&data_path, "data".into()).await.unwrap();
+        store_b.put(&ext_path, "ext".into()).await.unwrap();
+
+        assert_eq!(paths(worker_root.as_ref(), None).await, vec![meta_path.to_string()]);
+        assert_eq!(paths(worker_sub.as_ref(), None).await, vec![data_path.to_string()]);
+        assert_eq!(paths(worker_ext.as_ref(), None).await, vec![ext_path.to_string()]);
+
+        // Drop `ext` while keeping `root` and `sub` at version 1 in a crafted snapshot:
+        // `root` and `sub` must remain installed without rebuilding.
+        let mut routes_v2 = routes_v1.as_ref().clone();
+        routes_v2.version = 2;
+        routes_v2.routes.retain(|r| r.location != ext.as_str());
+        worker
+            .apply_routes(&worker_registry, &routes_v2, &fetch)
+            .unwrap();
+        assert!(worker.contains(&root, "t1"));
+        assert!(worker.contains(&sub, "t1"));
+        assert!(!worker.contains(&ext, "t1"));
+        let before_count = created_keys.lock().unwrap().len();
+        store_a
+            .put(&Path::from("warehouse/t1/data/part-2.parquet"), "data2".into())
+            .await
+            .unwrap();
+        assert_eq!(created_keys.lock().unwrap().len(), before_count);
+
+        // Removing the owner on the driver removes all remaining prefixes on the worker.
+        session.remove("t1");
+        let routes_v3 = session.routes().unwrap();
+        // Ensure version is strictly higher than routes_v2 (2).
+        let mut routes_v3 = routes_v3.as_ref().clone();
+        routes_v3.version = 3;
+        worker
+            .apply_routes(&worker_registry, &routes_v3, &fetch)
+            .unwrap();
+        assert!(!worker.contains(&root, "t1"));
+        assert!(!worker.contains(&sub, "t1"));
+        assert!(!worker.contains(&ext, "t1"));
+        assert!(worker.session().routes.is_empty());
     }
 }

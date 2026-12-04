@@ -323,28 +323,6 @@ impl UnityCatalogProvider {
             property_updates.push(("comment".to_string(), comment));
         }
 
-        // Dynamic `delta.*` carry-forward on REPLACE for catalog-managed UC Delta tables,
-        // matching upstream `UCDeltaCatalogClientImpl.loadTableAndBuildReplaceProps`:
-        // carry forward existing `delta.*` properties (excluding derived/managed keys) with
-        // caller-wins precedence, while dropping non-`delta.*` user properties unless re-supplied.
-        if is_catalog_managed && replace_metadata {
-            let mut carried = existing_properties
-                .iter()
-                .filter(|(key, _)| is_delta_replace_carry_forward_property(key))
-                .filter(|(key, _)| {
-                    !property_updates.iter().any(|(supplied, _)| {
-                        supplied
-                            .strip_prefix("option.")
-                            .unwrap_or(supplied)
-                            .eq_ignore_ascii_case(key)
-                    })
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            carried.sort();
-            property_updates.extend(carried);
-        }
-
         let catalog_table = resolved.execution.catalog_table.clone();
         let execution = resolved.execution.for_operation(LakehouseOperation::Write);
 
@@ -365,6 +343,7 @@ impl UnityCatalogProvider {
             properties: existing_properties.clone(),
             property_updates,
             is_external: *existing_is_external,
+            initial_credentials: None,
         })
     }
 
@@ -807,25 +786,6 @@ fn required_property_matches(existing: &str, required: &str) -> bool {
     existing == required
         || ((required.eq_ignore_ascii_case("true") || required.eq_ignore_ascii_case("false"))
             && existing.eq_ignore_ascii_case(required))
-}
-
-/// Whether an existing table property is eligible to carry forward on `REPLACE` for a
-/// catalog-managed UC Delta table, matching upstream `UCDeltaCatalogClientImpl.scala`.
-///
-/// Only `delta.*` properties are carried forward (non-`delta.*` user properties follow
-/// standard `REPLACE` semantics where the caller's new `TBLPROPERTIES` is authoritative).
-/// Derived, protocol-feature, and engine-managed keys are excluded.
-pub(super) fn is_delta_replace_carry_forward_property(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    if !lower.starts_with("delta.") || is_delta_derived_property(&lower) {
-        return false;
-    }
-    !matches!(
-        lower.as_str(),
-        "delta.columnmapping.maxcolumnid"
-            | "delta.rowtracking.materializedrowidcolumnname"
-            | "delta.rowtracking.materializedrowcommitversioncolumnname"
-    )
 }
 
 /// Whether the two locations refer to the same directory. A local path is compared

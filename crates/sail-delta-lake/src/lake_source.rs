@@ -847,7 +847,7 @@ fn reject_catalog_managed_delta_alter(
         )
     {
         return not_impl_err!(
-            "{} is not yet supported for Unity Catalog managed Delta tables",
+            "{} is not yet supported for catalog-managed Delta tables",
             delta_alter_operation_name(operation)
         );
     }
@@ -2753,10 +2753,13 @@ fn delta_replace_configuration(
                 .iter()
                 .map(|(key, value)| (key.as_str(), Some(value.as_str()))),
         )?;
-        // A catalog-managed table keeps its catalog identity/coordination properties and
-        // dynamically carries forward existing `delta.*` properties (minus derived and
-        // schema/definition-scoped properties that REPLACE resets), while letting caller
-        // properties win. Non-`delta.*` user properties are replaced by the statement.
+        // A catalog-managed table keeps its identity in the catalog, the catalog
+        // coordination, and the in-commit timestamps that the coordination requires,
+        // as Delta Spark retains them on REPLACE. It also keeps the properties that
+        // Unity Catalog requires for managed tables, which the catalog does not check
+        // again unless the protocol changes. All other properties (such as
+        // `delta.appendOnly` or `delta.enableChangeDataFeed`) are replaced by the
+        // ones of the statement, matching Delta Spark `CreateDeltaTableCommand`.
         for (key, value) in snapshot.metadata().configuration() {
             if is_delta_replace_retained_property(key)
                 && !configuration
@@ -2775,45 +2778,19 @@ fn delta_replace_configuration(
     Ok(configuration)
 }
 
-/// Whether a property is a server-derived or schema/definition-scoped property that
-/// `REPLACE` must not carry forward automatically from the replaced table's configuration.
-fn is_delta_replace_skipped_property(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "clusteringcolumns"
-            | "delta.clusteringcolumns"
-            | "delta.minreaderversion"
-            | "delta.minwriterversion"
-            | "delta.rowtracking.rowidhighwatermark"
-            | "delta.lastupdateversion"
-            | "delta.lastcommittimestamp"
-            | "delta.columnmapping.mode"
-            | "delta.columnmapping.maxcolumnid"
-            | "delta.dataskippingstatscolumns"
-            | "delta.enablerowtracking"
-            | "delta.rowtracking.materializedrowidcolumnname"
-            | "delta.rowtracking.materializedrowcommitversioncolumnname"
-    ) || lower.starts_with("delta.constraints.")
-        || (lower.starts_with("delta.feature.") && lower != "delta.feature.catalogmanaged")
-}
-
 /// Whether REPLACE keeps a property of a catalog-managed table that the statement
 /// does not set.
 fn is_delta_replace_retained_property(key: &str) -> bool {
-    if key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
-        || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
-        || key.eq_ignore_ascii_case("delta.feature.catalogManaged")
-        || key.eq_ignore_ascii_case("delta.inCommitTimestampEnablementVersion")
-        || key.eq_ignore_ascii_case("delta.inCommitTimestampEnablementTimestamp")
-    {
-        return true;
-    }
-    if is_delta_replace_skipped_property(key) {
-        return false;
-    }
-    key.get(.."delta.".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("delta."))
+    [
+        DELTA_UNITY_TABLE_ID_KEY,
+        DELTA_UNITY_TABLE_ID_LEGACY_KEY,
+        "delta.feature.catalogManaged",
+        "delta.inCommitTimestampEnablementVersion",
+        "delta.inCommitTimestampEnablementTimestamp",
+    ]
+    .iter()
+    .chain(UNITY_FIXED_PROPERTIES.iter())
+    .any(|retained| key.eq_ignore_ascii_case(retained))
 }
 
 /// Fails if the changes to the properties of a catalog-managed table set a property
@@ -4435,7 +4412,7 @@ mod tests {
     }
 
     #[test]
-    fn delta_replace_configuration_dynamically_carries_forward_delta_properties() -> Result<()> {
+    fn delta_replace_configuration_retains_only_catalog_and_required_properties() -> Result<()> {
         let protocol = Protocol::new(
             3,
             7,
@@ -4463,10 +4440,26 @@ mod tests {
             ),
             ("delta.checkpointPolicy".to_string(), "v2".to_string()),
             (
+                "delta.enableDeletionVectors".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "delta.checkpoint.writeStatsAsStruct".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "delta.checkpoint.writeStatsAsJson".to_string(),
+                "true".to_string(),
+            ),
+            (
                 "delta.autoOptimize.optimizeWrite".to_string(),
                 "true".to_string(),
             ),
             ("delta.appendOnly".to_string(), "true".to_string()),
+            (
+                "delta.enableChangeDataFeed".to_string(),
+                "true".to_string(),
+            ),
             ("clusteringColumns".to_string(), "[[\"id\"]]".to_string()),
             (
                 "delta.clusteringColumns".to_string(),
@@ -4490,14 +4483,29 @@ mod tests {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let snapshot = crate::physical_plan::metadata_only_snapshot(protocol, metadata)?;
 
-        let caller = HashMap::from([
-            ("delta.appendOnly".to_string(), "false".to_string()),
-            ("user_new".to_string(), "keep_me".to_string()),
-        ]);
+        let caller = HashMap::from([("user_new".to_string(), "keep_me".to_string())]);
         let merged = delta_replace_configuration(&snapshot, true, caller)?;
         assert_eq!(
             merged.get("io.unitycatalog.tableId").map(String::as_str),
             Some("tid-1")
+        );
+        assert_eq!(
+            merged
+                .get("delta.enableInCommitTimestamps")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            merged
+                .get("delta.inCommitTimestampEnablementVersion")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            merged
+                .get("delta.inCommitTimestampEnablementTimestamp")
+                .map(String::as_str),
+            Some("42")
         );
         assert_eq!(
             merged.get("delta.checkpointPolicy").map(String::as_str),
@@ -4505,19 +4513,29 @@ mod tests {
         );
         assert_eq!(
             merged
-                .get("delta.autoOptimize.optimizeWrite")
+                .get("delta.enableDeletionVectors")
                 .map(String::as_str),
             Some("true")
         );
-        // Caller wins over carried-forward mutable delta.* property.
         assert_eq!(
-            merged.get("delta.appendOnly").map(String::as_str),
-            Some("false")
+            merged
+                .get("delta.checkpoint.writeStatsAsStruct")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            merged
+                .get("delta.checkpoint.writeStatsAsJson")
+                .map(String::as_str),
+            Some("true")
         );
         assert_eq!(merged.get("user_new").map(String::as_str), Some("keep_me"));
-        // Non-delta user properties and derived/resettable properties are not carried forward.
+        // User-specified Delta and non-Delta properties not supplied on REPLACE are dropped.
         for dropped in [
             "user_old",
+            "delta.appendOnly",
+            "delta.enableChangeDataFeed",
+            "delta.autoOptimize.optimizeWrite",
             "clusteringColumns",
             "delta.clusteringColumns",
             "delta.constraints.c1",
@@ -4529,7 +4547,7 @@ mod tests {
         ] {
             assert!(
                 !merged.contains_key(dropped),
-                "unexpected carried key: {dropped}"
+                "unexpected retained key: {dropped}"
             );
         }
         Ok(())

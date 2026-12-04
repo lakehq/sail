@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, LakehouseFormat, StorageAccess,
-    TableStorageCredentials,
+    CommitAuthority, LakehouseExecutionContext, LakehouseFormat, S3Endpoint,
+    ScopedTableStorageCredentials, StorageAccess, TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_object_store::{StorageCredentialFetch, VendedObjectStores};
@@ -33,23 +33,67 @@ fn table_owner(manager: &CatalogManager, table: &[String]) -> CatalogResult<(Vec
     Ok((name, owner))
 }
 
+/// Initial storage credentials supplied to [`install_table_storage_credentials`] or
+/// [`install_execution_storage_credentials`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum InitialStorageCredentials {
+    /// Install the provided scoped credentials directly without making an extra
+    /// catalog request. An empty vector is treated as [`Self::NotProvided`].
+    Provided(Vec<ScopedTableStorageCredentials>),
+    /// The catalog response that produced this table state did not include vended
+    /// credentials; return immediately without making an extra catalog request.
+    NotProvided,
+    /// No initial credentials were provided by the caller; fetch them from the
+    /// catalog if not already installed or negatively cached.
+    Fetch,
+}
+
+impl InitialStorageCredentials {
+    /// Wraps a single-prefix credential for `location` as [`Self::Provided`].
+    pub fn from_single(
+        location: impl Into<String>,
+        credentials: TableStorageCredentials,
+    ) -> Self {
+        Self::Provided(vec![ScopedTableStorageCredentials {
+            location: location.into(),
+            credentials,
+        }])
+    }
+
+    /// Converts an optional list of scoped credentials into [`Self::Provided`] when
+    /// non-empty, or falls back to [`Self::Fetch`] / [`Self::NotProvided`] depending
+    /// on `fetch_if_missing`.
+    pub fn from_optional_scoped(
+        credentials: Option<Vec<ScopedTableStorageCredentials>>,
+        fetch_if_missing: bool,
+    ) -> Self {
+        match credentials {
+            Some(entries) if !entries.is_empty() => Self::Provided(entries),
+            _ if fetch_if_missing => Self::Fetch,
+            _ => Self::NotProvided,
+        }
+    }
+}
+
 /// Accesses the storage location of the table with the storage credentials that the
 /// catalog issues for the table, for the rest of the session.
 ///
 /// Nothing changes if the catalog does not issue storage credentials for the table,
 /// or refuses to issue them, or fails to issue them, in which case the storage is
 /// accessed with the credentials of the environment as before.
-/// Only Delta tables whose commits are coordinated by the catalog are considered.
+/// Only catalog-coordinated Delta (`DeltaRatifiedCommit`) and Iceberg REST
+/// (`IcebergRestCommit`) tables are considered.
 ///
-/// When `initial` is provided (for example, credentials returned when creating a
-/// staging table), those credentials are installed immediately without an extra
-/// catalog request, and later refreshes pass `staging_table_id`.
+/// When `initial` is [`InitialStorageCredentials::Provided`] (for example, credentials
+/// returned when loading/creating/staging a table), those credentials are installed
+/// immediately without an extra catalog request. When `initial` is
+/// [`InitialStorageCredentials::NotProvided`], no catalog request is made.
 pub async fn install_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     table: &[String],
     resolved: &LakehouseResolvedTable,
     staging_table_id: Option<String>,
-    initial: Option<TableStorageCredentials>,
+    initial: InitialStorageCredentials,
 ) -> CatalogResult<()> {
     install_execution_storage_credentials(
         ctx,
@@ -74,19 +118,23 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
     execution: &LakehouseExecutionContext,
     session_catalog: Option<&Arc<dyn CatalogProvider>>,
     staging_table_id: Option<String>,
-    initial: Option<TableStorageCredentials>,
+    initial: InitialStorageCredentials,
 ) -> CatalogResult<()> {
-    if execution.format != LakehouseFormat::Delta
-        || execution.commit != CommitAuthority::DeltaRatifiedCommit
+    let supported = (execution.format == LakehouseFormat::Delta
+        && execution.commit == CommitAuthority::DeltaRatifiedCommit)
+        || (execution.format == LakehouseFormat::Iceberg
+            && execution.commit == CommitAuthority::IcebergRestCommit);
+    if !supported {
+        return Ok(());
+    }
+    if matches!(initial, InitialStorageCredentials::NotProvided) {
+        return Ok(());
+    }
+    if let InitialStorageCredentials::Provided(entries) = &initial
+        && entries.is_empty()
     {
         return Ok(());
     }
-    let Some(location) = location.or(execution.table_identity.table_uri.as_deref()) else {
-        return Ok(());
-    };
-    let Ok(url) = Url::parse(location) else {
-        return Ok(());
-    };
     let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
         return Ok(());
     };
@@ -135,22 +183,24 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             CredentialSource::Manager { manager, table },
         )
     };
-    if initial.is_none() && (stores.contains(&url, &owner) || stores.is_not_issued(&url, &owner)) {
-        return Ok(());
-    }
     let source = Arc::new(source);
-    let get = {
+    let make_fetch = |entry_location: String,
+                      entry_staging_id: Option<String>,
+                      s3_defaults: Option<S3Endpoint>|
+     -> StorageCredentialFetch {
         let source = Arc::clone(&source);
-        let location = location.to_string();
-        move |access: StorageAccess| {
+        let name = name.clone();
+        Arc::new(move |access: StorageAccess| {
             let source = Arc::clone(&source);
+            let name = name.clone();
             let request = TableStorageCredentialsRequest {
-                location: location.clone(),
+                location: entry_location.clone(),
                 access,
-                staging_table_id: staging_table_id.clone(),
+                staging_table_id: entry_staging_id.clone(),
+                s3_defaults: s3_defaults.clone(),
             };
-            async move {
-                match source.as_ref() {
+            Box::pin(async move {
+                let result = match source.as_ref() {
                     CredentialSource::Manager { manager, table } => {
                         manager.get_table_storage_credentials(table, request).await
                     }
@@ -163,56 +213,105 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                             .get_table_storage_credentials(database, name, request)
                             .await
                     }
+                };
+                match result {
+                    Ok(Some(credentials)) => Ok::<TableStorageCredentials, String>(credentials),
+                    Ok(None) => Err(format!(
+                        "the catalog does not issue storage credentials for table {name}"
+                    )),
+                    Err(e) => Err(format!(
+                        "failed to get storage credentials for table {name}: {e}"
+                    )),
                 }
-            }
-        }
+            })
+        })
     };
-    let initial = match initial {
-        Some(initial) => initial,
-        None => match get(StorageAccess::Read).await {
-            Ok(Some(initial)) => initial,
-            Ok(None) => {
-                stores.set_not_issued(&url, &owner, NOT_ISSUED_TTL);
+
+    match initial {
+        InitialStorageCredentials::NotProvided => Ok(()),
+        InitialStorageCredentials::Provided(entries) => {
+            let prepared = entries
+                .into_iter()
+                .filter_map(|entry| {
+                    let url = Url::parse(&entry.location).ok()?;
+                    let s3_defaults = entry.credentials.credential.s3_endpoint().cloned();
+                    let fetch = make_fetch(entry.location, staging_table_id.clone(), s3_defaults);
+                    Some((url, entry.credentials, fetch))
+                })
+                .collect::<Vec<_>>();
+            if prepared.is_empty() {
                 return Ok(());
             }
-            // The storage may be accessible with the credentials of the environment
-            // when the catalog refuses or fails to issue credentials. If it is not, the
-            // error of the storage has the answer of the catalog.
-            Err(
-                CatalogError::Unauthorized(message)
-                | CatalogError::Forbidden(message)
-                | CatalogError::CredentialUnavailable(message),
-            ) => return not_issued(ctx, &stores, &url, &owner, &name, &message, NOT_ISSUED_TTL),
-            Err(CatalogError::External(message)) => {
-                return not_issued(ctx, &stores, &url, &owner, &name, &message, FAILED_TTL);
+            stores
+                .install_all(
+                    ctx.runtime_env().object_store_registry.as_ref(),
+                    &owner,
+                    prepared,
+                )
+                .map_err(|e| CatalogError::External(e.to_string()))
+        }
+        InitialStorageCredentials::Fetch => {
+            let Some(location) = location.or(execution.table_identity.table_uri.as_deref()) else {
+                return Ok(());
+            };
+            let Ok(url) = Url::parse(location) else {
+                return Ok(());
+            };
+            if stores.contains(&url, &owner) || stores.is_not_issued(&url, &owner) {
+                return Ok(());
             }
-            Err(e) => return Err(e),
-        },
-    };
-    let fetch: StorageCredentialFetch = Arc::new(move |access| {
-        let get = get(access);
-        let name = name.clone();
-        Box::pin(async move {
-            match get.await {
-                Ok(Some(credentials)) => Ok::<TableStorageCredentials, String>(credentials),
-                Ok(None) => Err(format!(
-                    "the catalog does not issue storage credentials for table {name}"
-                )),
-                Err(e) => Err(format!(
-                    "failed to get storage credentials for table {name}: {e}"
-                )),
-            }
-        })
-    });
-    stores
-        .install(
-            ctx.runtime_env().object_store_registry.as_ref(),
-            &url,
-            &owner,
-            initial,
-            fetch,
-        )
-        .map_err(|e| CatalogError::External(e.to_string()))
+            let request = TableStorageCredentialsRequest {
+                location: location.to_string(),
+                access: StorageAccess::Read,
+                staging_table_id: staging_table_id.clone(),
+                s3_defaults: None,
+            };
+            let initial_result = match source.as_ref() {
+                CredentialSource::Manager { manager, table } => {
+                    manager.get_table_storage_credentials(table, request).await
+                }
+                CredentialSource::Provider {
+                    provider,
+                    database,
+                    name,
+                } => {
+                    provider
+                        .get_table_storage_credentials(database, name, request)
+                        .await
+                }
+            };
+            let initial = match initial_result {
+                Ok(Some(initial)) => initial,
+                Ok(None) => {
+                    stores.set_not_issued(&url, &owner, NOT_ISSUED_TTL);
+                    return Ok(());
+                }
+                // The storage may be accessible with the credentials of the environment
+                // when the catalog refuses or fails to issue credentials. If it is not, the
+                // error of the storage has the answer of the catalog.
+                Err(
+                    CatalogError::Unauthorized(message)
+                    | CatalogError::Forbidden(message)
+                    | CatalogError::CredentialUnavailable(message),
+                ) => return not_issued(ctx, &stores, &url, &owner, &name, &message, NOT_ISSUED_TTL),
+                Err(CatalogError::External(message)) => {
+                    return not_issued(ctx, &stores, &url, &owner, &name, &message, FAILED_TTL);
+                }
+                Err(e) => return Err(e),
+            };
+            let s3_defaults = initial.credential.s3_endpoint().cloned();
+            let fetch = make_fetch(location.to_string(), staging_table_id, s3_defaults);
+            stores
+                .install(
+                    ctx.runtime_env().object_store_registry.as_ref(),
+                    &url,
+                    &owner,
+                    initial,
+                    fetch,
+                )
+                .map_err(|e| CatalogError::External(e.to_string()))
+        }
+    }
 }
 
 /// Keeps accessing the storage location of the table with the credentials of the
@@ -361,8 +460,16 @@ mod tests {
                     ScanAuthority::ClientLakeSource,
                 ),
                 runtime: None,
+                initial_credentials: None,
             };
-            install_table_storage_credentials(&self.ctx, &reference, &resolved, None, None).await
+            install_table_storage_credentials(
+                &self.ctx,
+                &reference,
+                &resolved,
+                None,
+                InitialStorageCredentials::Fetch,
+            )
+            .await
         }
 
         /// Whether the table location is accessed with the credentials issued by the catalog.
@@ -722,9 +829,15 @@ mod tests {
         assert!(!resolve.is_vended().await);
 
         // Explicit installation during table access installs the credentials.
-        install_table_storage_credentials(&resolve.ctx, &table, &resolved, None, None)
-            .await
-            .unwrap();
+        install_table_storage_credentials(
+            &resolve.ctx,
+            &table,
+            &resolved,
+            None,
+            InitialStorageCredentials::Fetch,
+        )
+        .await
+        .unwrap();
         assert!(resolve.is_vended().await);
         assert_eq!(resolve.requests(), vec![StorageAccess::Read]);
     }
@@ -752,7 +865,7 @@ mod tests {
             &table,
             &resolved,
             Some("staging-uuid-1".to_string()),
-            Some(initial),
+            InitialStorageCredentials::from_single(LOCATION, initial),
         )
         .await
         .unwrap();
@@ -768,5 +881,111 @@ mod tests {
             requests[0].1.staging_table_id.as_deref(),
             Some("staging-uuid-1")
         );
+    }
+
+    #[tokio::test]
+    async fn iceberg_rest_provided_and_not_provided_credentials_make_zero_extra_calls() {
+        use sail_common_datafusion::catalog::StorageCredential;
+
+        let table = vec!["default".to_string(), "items".to_string()];
+        let session = TestSession::new(issued_storage_credentials, true);
+        let execution = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("iceberg_rest".to_string()),
+            table.clone(),
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(LOCATION.to_string()),
+            },
+            LakehouseOperation::Read,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+
+        // `NotProvided` returns immediately with zero catalog requests.
+        install_execution_storage_credentials(
+            &session.ctx,
+            &table,
+            Some(LOCATION),
+            &execution,
+            None,
+            None,
+            InitialStorageCredentials::NotProvided,
+        )
+        .await
+        .unwrap();
+        assert!(session.requests().is_empty());
+        assert!(!session.is_vended().await);
+
+        // `Provided` with `ReadWrite` installs credentials directly without calling
+        // `get_table_storage_credentials`, and serves reads/writes from cache with zero calls.
+        let endpoint = S3Endpoint {
+            url: "http://seaweedfs:8333".to_string(),
+            region: Some("us-east-1".to_string()),
+            path_style_access: Some(true),
+        };
+        let creds = TableStorageCredentials {
+            credential: StorageCredential::S3 {
+                access_key_id: "iceberg-key".to_string(),
+                secret_access_key: "iceberg-secret".to_string(),
+                session_token: Some("iceberg-token".to_string()),
+                endpoint: Some(endpoint.clone()),
+            },
+            expires_at_ms: None,
+            access: StorageAccess::ReadWrite,
+        };
+        install_execution_storage_credentials(
+            &session.ctx,
+            &table,
+            Some(LOCATION),
+            &execution,
+            None,
+            None,
+            InitialStorageCredentials::Provided(vec![ScopedTableStorageCredentials {
+                location: LOCATION.to_string(),
+                credentials: creds.clone(),
+            }]),
+        )
+        .await
+        .unwrap();
+        assert!(session.requests().is_empty());
+        assert!(session.is_vended().await);
+
+        let fetch = session.fetch.lock().unwrap().clone().unwrap();
+        assert_eq!(fetch(StorageAccess::ReadWrite).await.unwrap(), creds);
+        assert!(session.requests().is_empty());
+
+        // When the cached credential expires, the installed refresh callback forwards
+        // `location` and `s3_defaults` to `get_table_storage_credentials`.
+        remove_table_storage_credentials(&session.ctx, &table);
+        let expired_creds = TableStorageCredentials {
+            expires_at_ms: Some(1),
+            ..creds
+        };
+        install_execution_storage_credentials(
+            &session.ctx,
+            &table,
+            Some(LOCATION),
+            &execution,
+            None,
+            None,
+            InitialStorageCredentials::Provided(vec![ScopedTableStorageCredentials {
+                location: LOCATION.to_string(),
+                credentials: expired_creds,
+            }]),
+        )
+        .await
+        .unwrap();
+        assert!(session.requests().is_empty());
+        let fetch = session.fetch.lock().unwrap().clone().unwrap();
+        let _ = fetch(StorageAccess::ReadWrite).await;
+        let requests = session.provider.credential_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1.location, LOCATION);
+        assert_eq!(requests[0].1.s3_defaults.as_ref(), Some(&endpoint));
     }
 }

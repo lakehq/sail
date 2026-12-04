@@ -221,6 +221,9 @@ pub(crate) async fn get_s3_object_store_with_credentials(
     {
         return with_s3_endpoint(builder, endpoint).build();
     }
+    if let Some(path_style) = endpoint.and_then(|e| e.path_style_access) {
+        builder = builder.with_virtual_hosted_style_request(!path_style);
+    }
     let bucket = builder
         .get_config_value(&AmazonS3ConfigKey::Bucket)
         .ok_or_else(|| object_store::Error::Generic {
@@ -261,7 +264,8 @@ pub(crate) async fn get_s3_object_store_with_credentials(
     builder.build()
 }
 
-/// Sends the requests to the S3-compatible storage with path-style addressing.
+/// Sends the requests to the S3-compatible storage, honoring `path_style_access`
+/// (defaulting to path-style addressing when `None`).
 /// The region of the bucket is not discovered, since the bucket is not in AWS S3.
 fn with_s3_endpoint(builder: AmazonS3Builder, endpoint: &S3Endpoint) -> AmazonS3Builder {
     // The region of the environment is not for this storage.
@@ -270,10 +274,11 @@ fn with_s3_endpoint(builder: AmazonS3Builder, endpoint: &S3Endpoint) -> AmazonS3
         .as_deref()
         .filter(|r| !r.is_empty())
         .unwrap_or("us-east-1");
+    let path_style = endpoint.path_style_access.unwrap_or(true);
     builder
         .with_endpoint(endpoint.url.as_str())
         .with_allow_http(endpoint.url.starts_with("http://"))
-        .with_virtual_hosted_style_request(false)
+        .with_virtual_hosted_style_request(!path_style)
         .with_s3_express(false)
         .with_region(region)
 }
@@ -503,6 +508,7 @@ mod tests {
         let endpoint = S3Endpoint {
             url: "http://storage.test:9000".to_string(),
             region: None,
+            path_style_access: None,
         };
         let error = provider(Some(&endpoint))
             .get_credential()
@@ -552,6 +558,7 @@ mod tests {
             let endpoint = S3Endpoint {
                 url: format!("http://{address}"),
                 region: region.map(|x| x.to_string()),
+                path_style_access: None,
             };
             let credentials = Arc::new(StaticCredentialProvider::new(AwsCredential {
                 key_id: "vended-key".to_string(),
@@ -591,6 +598,7 @@ mod tests {
         let endpoint = S3Endpoint {
             url: "https://minio.example.com".to_string(),
             region: Some("xx-test-1".to_string()),
+            path_style_access: None,
         };
         let builder = with_s3_endpoint(parse_s3_url(builder, &url).unwrap(), &endpoint);
         for (key, value) in [
@@ -662,6 +670,7 @@ mod tests {
         let endpoint = S3Endpoint {
             url: String::new(),
             region: Some("eu-west-1".to_string()),
+            path_style_access: None,
         };
         let credentials = Arc::new(StaticCredentialProvider::new(AwsCredential {
             key_id: "vended-key".to_string(),
@@ -673,5 +682,62 @@ mod tests {
             get_s3_object_store_with_credentials(&url, Some(credentials), None, Some(&endpoint))
                 .await;
         assert!(store.is_ok(), "{store:?}");
+    }
+
+    #[test]
+    fn s3_endpoint_honors_path_style_access() {
+        let url = Url::parse("s3://bucket/table").unwrap();
+        for (path_style_access, expected_virtual_hosted) in [
+            (Some(false), "true"),
+            (Some(true), "false"),
+            (None, "false"),
+        ] {
+            let endpoint = S3Endpoint {
+                url: "https://s3.example.com".to_string(),
+                region: Some("us-west-2".to_string()),
+                path_style_access,
+            };
+            let builder = with_s3_endpoint(
+                parse_s3_url(AmazonS3Builder::new(), &url).unwrap(),
+                &endpoint,
+            );
+            assert_eq!(
+                builder
+                    .get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest)
+                    .as_deref(),
+                Some(expected_virtual_hosted),
+                "path_style_access={path_style_access:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_without_custom_endpoint_honors_path_style_access() {
+        use object_store::StaticCredentialProvider;
+
+        let url = Url::parse("s3://nonexistent-bucket-path-style/table").unwrap();
+        for path_style_access in [Some(false), Some(true), None] {
+            let endpoint = S3Endpoint {
+                url: String::new(),
+                region: Some("us-west-2".to_string()),
+                path_style_access,
+            };
+            let credentials = Arc::new(StaticCredentialProvider::new(AwsCredential {
+                key_id: "vended-key".to_string(),
+                secret_key: "secret".to_string(),
+                token: None,
+            }));
+            let store = get_s3_object_store_with_credentials(
+                &url,
+                Some(credentials),
+                None,
+                Some(&endpoint),
+            )
+            .await;
+            assert!(
+                store.is_ok(),
+                "path_style_access={path_style_access:?}: {store:?}"
+            );
+        }
     }
 }

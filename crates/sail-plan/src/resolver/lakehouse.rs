@@ -8,7 +8,9 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{CatalogProvider, Namespace};
-use sail_common_datafusion::catalog::{LakehouseExecutionContext, LakehouseOperation};
+use sail_common_datafusion::catalog::{
+    LakehouseExecutionContext, LakehouseOperation, ScopedTableStorageCredentials,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::error::PlanResult;
@@ -26,6 +28,7 @@ impl PlanResolver<'_> {
             None,
             resolved.execution.for_operation(operation),
             table_access_purpose(operation),
+            resolved.initial_credentials.clone(),
         )
         .await
     }
@@ -39,17 +42,8 @@ impl PlanResolver<'_> {
         session_catalog: Option<&Arc<dyn CatalogProvider>>,
         execution: LakehouseExecutionContext,
         access_purpose: TableAccessPurpose,
+        initial_credentials: Option<Vec<ScopedTableStorageCredentials>>,
     ) -> PlanResult<LakehouseExecutionContext> {
-        sail_catalog::storage_credentials::install_execution_storage_credentials(
-            self.ctx,
-            table,
-            None,
-            &execution,
-            session_catalog,
-            None,
-            None,
-        )
-        .await?;
         let request = BeginTableAccessRequest {
             context: execution.clone(),
             purpose: access_purpose,
@@ -64,13 +58,31 @@ impl PlanResolver<'_> {
                 manager.begin_table_access(table, request).await
             }
         };
-        match session {
-            Ok(session) => Ok(session.context),
+        let (context, session_credentials) = match session {
+            Ok(session) => (session.context, session.initial_credentials),
             Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-                Ok(execution)
+                (execution, None)
             }
-            Err(error) => Err(error.into()),
-        }
+            Err(error) => return Err(error.into()),
+        };
+        let initial =
+            sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
+                initial_credentials
+                    .filter(|credentials| !credentials.is_empty())
+                    .or(session_credentials),
+                context.format == sail_common_datafusion::catalog::LakehouseFormat::Delta,
+            );
+        sail_catalog::storage_credentials::install_execution_storage_credentials(
+            self.ctx,
+            table,
+            None,
+            &context,
+            session_catalog,
+            None,
+            initial,
+        )
+        .await?;
+        Ok(context)
     }
 }
 

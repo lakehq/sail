@@ -1426,6 +1426,7 @@ mod tests {
             properties: vec![("owner".into(), "old".into())],
             property_updates: vec![("owner".into(), "new".into())],
             is_external: true,
+            initial_credentials: None,
         }
     }
 

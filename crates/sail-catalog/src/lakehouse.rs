@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
 pub use sail_common_datafusion::catalog::delta::DeltaRatifiedCommit;
 use sail_common_datafusion::catalog::delta::{
     DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DeltaRatifiedCommits,
@@ -8,8 +12,9 @@ use sail_common_datafusion::catalog::delta::{
 use sail_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogProviderId, CatalogTableIdentity, CommitAuthority,
     LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
-    LakehouseRuntimeAccess, LakehouseStatusHints, MetadataPointerAuthority, ScanAuthority,
-    StorageAccess, TableAccessSessionRef, TableKind, TableLifecycle, TableStatus,
+    LakehouseRuntimeAccess, LakehouseStatusHints, MetadataPointerAuthority, S3Endpoint,
+    ScanAuthority, ScopedTableStorageCredentials, StorageAccess, TableAccessSessionRef, TableKind,
+    TableLifecycle, TableStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,13 +61,69 @@ pub struct RegisteredFileTable {
     pub infer_reader_from_partitions: bool,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LakehouseResolvedTable {
     #[serde(default)]
     pub registered_file_table: Option<RegisteredFileTable>,
     pub status: LakehouseStatusHints,
     pub execution: LakehouseExecutionContext,
     pub runtime: Option<LakehouseRuntimeAccess>,
+    /// Initial temporary storage credentials returned by the catalog when resolving
+    /// the table. Never serialized and always redacted in `Debug`.
+    #[serde(skip)]
+    pub initial_credentials: Option<Vec<ScopedTableStorageCredentials>>,
+}
+
+impl fmt::Debug for LakehouseResolvedTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LakehouseResolvedTable")
+            .field("registered_file_table", &self.registered_file_table)
+            .field("status", &self.status)
+            .field("execution", &self.execution)
+            .field("runtime", &self.runtime)
+            .field(
+                "initial_credentials",
+                &self.initial_credentials.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for LakehouseResolvedTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.registered_file_table == other.registered_file_table
+            && self.status == other.status
+            && self.execution == other.execution
+            && self.runtime == other.runtime
+    }
+}
+
+impl Eq for LakehouseResolvedTable {}
+
+impl Hash for LakehouseResolvedTable {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.registered_file_table.hash(state);
+        self.status.hash(state);
+        self.execution.hash(state);
+        self.runtime.hash(state);
+    }
+}
+
+impl PartialOrd for LakehouseResolvedTable {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (
+            &self.registered_file_table,
+            &self.status,
+            &self.execution,
+            &self.runtime,
+        )
+            .partial_cmp(&(
+                &other.registered_file_table,
+                &other.status,
+                &other.execution,
+                &other.runtime,
+            ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -115,13 +176,74 @@ pub enum TableAccessPurpose {
     ScanPlanning,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TableAccessSession {
     pub reference: TableAccessSessionRef,
     pub context: LakehouseExecutionContext,
     pub expires_at_ms: Option<i64>,
     pub credential_scope: Option<String>,
     pub capability_fingerprint: CapabilityFingerprint,
+    /// Initial temporary storage credentials returned when beginning table access.
+    /// Never serialized and always redacted in `Debug`.
+    #[serde(skip)]
+    pub initial_credentials: Option<Vec<ScopedTableStorageCredentials>>,
+}
+
+impl fmt::Debug for TableAccessSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TableAccessSession")
+            .field("reference", &self.reference)
+            .field("context", &self.context)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("credential_scope", &self.credential_scope)
+            .field("capability_fingerprint", &self.capability_fingerprint)
+            .field(
+                "initial_credentials",
+                &self.initial_credentials.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for TableAccessSession {
+    fn eq(&self, other: &Self) -> bool {
+        self.reference == other.reference
+            && self.context == other.context
+            && self.expires_at_ms == other.expires_at_ms
+            && self.credential_scope == other.credential_scope
+            && self.capability_fingerprint == other.capability_fingerprint
+    }
+}
+
+impl Eq for TableAccessSession {}
+
+impl Hash for TableAccessSession {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.reference.hash(state);
+        self.context.hash(state);
+        self.expires_at_ms.hash(state);
+        self.credential_scope.hash(state);
+        self.capability_fingerprint.hash(state);
+    }
+}
+
+impl PartialOrd for TableAccessSession {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (
+            &self.reference,
+            &self.context,
+            &self.expires_at_ms,
+            &self.credential_scope,
+            &self.capability_fingerprint,
+        )
+            .partial_cmp(&(
+                &other.reference,
+                &other.context,
+                &other.expires_at_ms,
+                &other.credential_scope,
+                &other.capability_fingerprint,
+            ))
+    }
 }
 
 /// A request for the storage credentials that the catalog issues for a table.
@@ -133,6 +255,10 @@ pub struct TableStorageCredentialsRequest {
     /// The staging table ID allocated by the catalog, when the table has not been
     /// registered yet.
     pub staging_table_id: Option<String>,
+    /// Non-secret S3 endpoint defaults (endpoint URL, region, path-style) carried
+    /// from the initial table load so credential refresh responses that omit top-level
+    /// table config preserve the same storage endpoint identity.
+    pub s3_defaults: Option<S3Endpoint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -267,6 +393,7 @@ pub fn resolve_lakehouse_table_status(
         },
         execution,
         runtime: None,
+        initial_credentials: None,
     }
 }
 
@@ -343,6 +470,7 @@ pub fn plan_lakehouse_create_from_requirement(
             },
             execution,
             runtime: None,
+            initial_credentials: None,
         },
         materialization,
         staged: options.staged.clone(),

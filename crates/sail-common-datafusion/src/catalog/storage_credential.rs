@@ -9,13 +9,17 @@ pub enum StorageAccess {
     ReadWrite,
 }
 
-/// An S3-compatible storage that a catalog names as the storage of a location,
-/// instead of AWS S3. The requests to it use path-style addressing.
-#[derive(Debug, Clone, Eq, PartialEq)]
+/// An S3-compatible storage (or AWS S3 configuration override) that a catalog names
+/// for a location.
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct S3Endpoint {
     pub url: String,
     /// The region that the requests are signed with.
     pub region: Option<String>,
+    /// Whether to use path-style addressing (`Some(true)`) or virtual-hosted-style
+    /// addressing (`Some(false)`). When `None`, custom endpoints default to path-style
+    /// addressing and AWS S3 keeps the default of the environment/client.
+    pub path_style_access: Option<bool>,
 }
 
 /// A temporary storage credential issued by a catalog.
@@ -84,4 +88,15 @@ pub struct TableStorageCredentials {
     /// can give more than the requested access. A credential that a worker gets from
     /// its session has the requested access here, whatever the credential gives.
     pub access: StorageAccess,
+}
+
+/// Temporary storage credentials issued by a catalog for a specific storage location
+/// prefix of a table.
+///
+/// Like [`TableStorageCredentials`], this type is not serializable and its secret
+/// values are redacted when formatted with [`fmt::Debug`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ScopedTableStorageCredentials {
+    pub location: String,
+    pub credentials: TableStorageCredentials,
 }

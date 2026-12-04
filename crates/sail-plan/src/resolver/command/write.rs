@@ -776,12 +776,37 @@ impl PlanResolver<'_> {
                                 )
                             })
                             .unwrap_or((None, None));
+                        let initial = match initial_credentials {
+                            Some(credentials) => create_plan
+                                .table
+                                .status
+                                .location
+                                .as_deref()
+                                .or(create_plan.table.execution.table_identity.table_uri.as_deref())
+                                .map(|location| {
+                                    sail_catalog::storage_credentials::InitialStorageCredentials::from_single(
+                                        location,
+                                        credentials,
+                                    )
+                                })
+                                .unwrap_or(
+                                    sail_catalog::storage_credentials::InitialStorageCredentials::NotProvided,
+                                ),
+                            None if create_plan.table.execution.format
+                                == sail_common_datafusion::catalog::LakehouseFormat::Delta =>
+                            {
+                                sail_catalog::storage_credentials::InitialStorageCredentials::Fetch
+                            }
+                            None => {
+                                sail_catalog::storage_credentials::InitialStorageCredentials::NotProvided
+                            }
+                        };
                         sail_catalog::storage_credentials::install_table_storage_credentials(
                             self.ctx,
                             &catalog_table,
                             &create_plan.table,
                             staging_table_id,
-                            initial_credentials,
+                            initial,
                         )
                         .await?;
                         // The catalog may stage the table and require properties for it.
@@ -813,9 +838,27 @@ impl PlanResolver<'_> {
                             {
                                 create_options.location = None;
                             }
-                            let replacement = manager
+                            let mut replacement = manager
                                 .stage_table_replacement(&catalog_table, create_options.clone())
                                 .await?;
+                            let replacement_credentials = replacement.initial_credentials.take();
+                            if let Some(execution) = replacement.authority.execution() {
+                                let initial =
+                                    sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
+                                        replacement_credentials,
+                                        false,
+                                    );
+                                sail_catalog::storage_credentials::install_execution_storage_credentials(
+                                    self.ctx,
+                                    &catalog_table,
+                                    Some(&replacement.location),
+                                    execution,
+                                    None,
+                                    None,
+                                    initial,
+                                )
+                                .await?;
+                            }
                             sink_info.options.push(OptionLayer::OptionList {
                                 items: vec![("path".to_string(), replacement.location.clone())],
                             });

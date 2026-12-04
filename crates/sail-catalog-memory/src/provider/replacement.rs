@@ -133,6 +133,7 @@ impl MemoryCatalogProvider {
                 .chain(options.comment.map(|value| ("comment".to_string(), value)))
                 .collect(),
             is_external: options.is_external,
+            initial_credentials: None,
         })
     }
 

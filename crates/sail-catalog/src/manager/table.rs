@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
-use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
+use sail_common_datafusion::catalog::{
+    ScopedTableStorageCredentials, TableStatus, TableStorageCredentials,
+};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
@@ -138,6 +140,17 @@ impl CatalogManager {
     ) -> CatalogResult<TableStatus> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider.create_table(&database, &table, options).await
+    }
+
+    pub async fn create_table_with_credentials<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, Option<Vec<ScopedTableStorageCredentials>>)> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .create_table_with_credentials(&database, &table, options)
+            .await
     }
 
     pub async fn register_iceberg_table(

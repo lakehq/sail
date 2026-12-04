@@ -227,8 +227,10 @@ def test_replace_external_delta_table(
         spark.sql(f"REPLACE TABLE {table} (id INT, name STRING) USING delta PARTITIONED BY (name)")
     with pytest.raises(Exception, match="cannot change the columns"):
         other.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
-    with pytest.raises(Exception, match=r"(?i)schema|not found"):
+    with pytest.raises(Exception, match="cannot change the columns"):
         other.writeTo(table).using("delta").createOrReplace()
+    with pytest.raises(Exception, match=r"(?i)schema|not found"):
+        other.write.format("delta").mode("overwrite").saveAsTable(table)
     assert _latest_commit(path)[0] == metadata_version + 1
     assert _rows(spark, table, "id") == [(4, "four")]
     assert _columns(unity_rest_url, table) == [("id", "INT"), ("name", "STRING")]

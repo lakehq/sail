@@ -716,12 +716,8 @@ async fn resolve_procedure_table_planning(
             },
         )
         .await?;
-    sail_catalog::storage_credentials::install_table_storage_credentials(
-        ctx, table, &resolved, None, None,
-    )
-    .await?;
-    let binding = resolved.execution;
-    let access = match manager
+    let binding = resolved.execution.clone();
+    let (access, session_credentials) = match manager
         .begin_table_access(
             table,
             BeginTableAccessRequest {
@@ -731,12 +727,24 @@ async fn resolve_procedure_table_planning(
         )
         .await
     {
-        Ok(session) => session.context,
+        Ok(session) => (session.context, session.initial_credentials),
         Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            binding.clone()
+            (binding.clone(), None)
         }
         Err(error) => return Err(error.into()),
     };
+    let initial = sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
+        resolved
+            .initial_credentials
+            .clone()
+            .filter(|credentials| !credentials.is_empty())
+            .or(session_credentials),
+        resolved.execution.format == LakehouseFormat::Delta,
+    );
+    sail_catalog::storage_credentials::install_table_storage_credentials(
+        ctx, table, &resolved, None, initial,
+    )
+    .await?;
     Ok(ProcedureTablePlanning { binding, access })
 }
 

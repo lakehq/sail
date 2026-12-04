@@ -28,8 +28,8 @@ use crate::provider::{
     DropViewOptions,
 };
 use crate::storage_credentials::{
-    install_execution_storage_credentials, install_table_storage_credentials,
-    remove_table_storage_credentials,
+    InitialStorageCredentials, install_execution_storage_credentials,
+    install_table_storage_credentials, remove_table_storage_credentials,
 };
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
 
@@ -408,7 +408,7 @@ impl CatalogCommand {
                                     execution,
                                     None,
                                     None,
-                                    None,
+                                    InitialStorageCredentials::Fetch,
                                 )
                                 .await?;
                             }
@@ -477,13 +477,29 @@ impl CatalogCommand {
                             stage_options.location = Some(existing_location.clone());
                         }
                     }
-                    let replacement = manager
+                    let mut replacement = manager
                         .stage_table_replacement(&table, stage_options)
                         .await?;
                     if !matches!(
                         replacement.authority,
                         sail_common_datafusion::catalog::ReplacementAuthority::Path { .. }
                     ) {
+                        if let Some(execution) = replacement.authority.execution() {
+                            let initial = InitialStorageCredentials::from_optional_scoped(
+                                replacement.initial_credentials.take(),
+                                false,
+                            );
+                            install_execution_storage_credentials(
+                                ctx,
+                                &table,
+                                Some(&replacement.location),
+                                execution,
+                                None,
+                                None,
+                                initial,
+                            )
+                            .await?;
+                        }
                         let registry = ctx.extension::<DataSourceRegistry>().map_err(|e| {
                             CatalogError::External(format!(
                                 "missing DataSourceRegistry for empty Iceberg table replacement: {e}"
@@ -517,11 +533,32 @@ impl CatalogCommand {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
                 let was_staged = options.staged.is_some();
-                let status = manager.create_table(&table, options).await;
+                let created = manager.create_table_with_credentials(&table, options).await;
                 if was_staged {
                     remove_table_storage_credentials(ctx, &table);
                 }
-                let status = status?;
+                let (status, initial_credentials) = created?;
+                if let Some(entries) = initial_credentials
+                    && !entries.is_empty()
+                    && create_plan.table.execution.commit
+                        == sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                {
+                    let location = match &status.kind {
+                        TableKind::Table { location, .. } => location.as_deref(),
+                        _ => None,
+                    }
+                    .or(create_plan.table.status.location.as_deref());
+                    install_execution_storage_credentials(
+                        ctx,
+                        &table,
+                        location,
+                        &create_plan.table.execution,
+                        None,
+                        None,
+                        InitialStorageCredentials::Provided(entries),
+                    )
+                    .await?;
+                }
                 if !existed_before {
                     prepare_created_table_storage_metadata(
                         ctx,
@@ -650,6 +687,7 @@ impl CatalogCommand {
                     Err(CatalogError::NotFound(CatalogObject::Table, _)) if if_exists => {}
                     result => result?,
                 };
+                remove_table_storage_credentials(ctx, &table);
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::AlterTable {
@@ -791,16 +829,25 @@ impl CatalogCommand {
                             LakehouseOperation::Alter,
                         )
                         .await?;
-                    install_table_storage_credentials(ctx, &table, &resolved, None, None).await?;
-                    let lakehouse_table = resolved.execution;
                     if !matches!(options, AlterTableOptions::AlterSnapshotReference { .. })
-                        && matches!(lakehouse_table.commit,
-                        sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
-                        | sail_common_datafusion::catalog::CommitAuthority::VersionedCatalogCommit)
+                        && matches!(
+                            resolved.execution.commit,
+                            sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                                | sail_common_datafusion::catalog::CommitAuthority::VersionedCatalogCommit
+                        )
                     {
                         manager.alter_table(&table, options).await?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
+                    install_table_storage_credentials(
+                        ctx,
+                        &table,
+                        &resolved,
+                        None,
+                        InitialStorageCredentials::Fetch,
+                    )
+                    .await?;
+                    let lakehouse_table = resolved.execution;
                     let result = lake_source
                         .alter_table(ctx, &location, storage_operation, Some(lakehouse_table))
                         .await
@@ -1241,14 +1288,24 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
             )
         })
         .unwrap_or((None, None));
-    install_table_storage_credentials(
-        ctx,
-        table,
-        &create_plan.table,
-        staging_table_id,
-        initial_credentials,
-    )
-    .await?;
+    let initial = match initial_credentials {
+        Some(credentials) => create_plan
+            .table
+            .status
+            .location
+            .as_deref()
+            .or(create_plan.table.execution.table_identity.table_uri.as_deref())
+            .map(|location| InitialStorageCredentials::from_single(location, credentials))
+            .unwrap_or(InitialStorageCredentials::NotProvided),
+        None if create_plan.table.execution.format
+            == sail_common_datafusion::catalog::LakehouseFormat::Delta =>
+        {
+            InitialStorageCredentials::Fetch
+        }
+        None => InitialStorageCredentials::NotProvided,
+    };
+    install_table_storage_credentials(ctx, table, &create_plan.table, staging_table_id, initial)
+        .await?;
 
     let LakehouseCreateMaterialization::BeforeCatalogLakeSource { context, .. } =
         &create_plan.materialization
@@ -1348,7 +1405,12 @@ async fn prepare_created_table_storage_metadata<C: SessionExtensionAccessor>(
                     sail_common_datafusion::catalog::LakehouseOperation::Create,
                 )
                 .await?;
-            install_table_storage_credentials(ctx, table, &resolved, None, None).await?;
+            let initial = InitialStorageCredentials::from_optional_scoped(
+                resolved.initial_credentials.clone(),
+                resolved.execution.format
+                    == sail_common_datafusion::catalog::LakehouseFormat::Delta,
+            );
+            install_table_storage_credentials(ctx, table, &resolved, None, initial).await?;
             Some(resolved.execution)
         }
     };

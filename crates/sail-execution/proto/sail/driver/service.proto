@@ -103,6 +103,7 @@ message S3StorageCredential {
 message S3StorageEndpoint {
   string url = 1;
   optional string region = 2;
+  optional bool path_style_access = 3;
 }
 
 message AzureSasStorageCredential {

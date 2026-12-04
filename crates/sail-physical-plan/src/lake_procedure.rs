@@ -280,11 +280,6 @@ async fn prepare_table_target(
         )
         .await
         .map_err(catalog_error)?;
-    sail_catalog::storage_credentials::install_table_storage_credentials(
-        context, table, &resolved, None, None,
-    )
-    .await
-    .map_err(catalog_error)?;
     if !binding.matches_execution(&resolved.execution) {
         return Err(catalog_error(CatalogError::StaleMetadata(format!(
             "procedure target binding changed after planning: {}",
@@ -295,7 +290,7 @@ async fn prepare_table_target(
         LakeProcedureAccess::MetadataRead => TableAccessPurpose::MetadataRead,
         LakeProcedureAccess::MetadataCommit => TableAccessPurpose::Commit,
     };
-    let lakehouse_table = match manager
+    let (lakehouse_table, session_credentials) = match manager
         .begin_table_access(
             table,
             BeginTableAccessRequest {
@@ -305,12 +300,25 @@ async fn prepare_table_target(
         )
         .await
     {
-        Ok(session) => session.context,
+        Ok(session) => (session.context, session.initial_credentials),
         Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            resolved.execution
+            (resolved.execution.clone(), None)
         }
         Err(error) => return Err(catalog_error(error)),
     };
+    let initial = sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
+        resolved
+            .initial_credentials
+            .clone()
+            .filter(|credentials| !credentials.is_empty())
+            .or(session_credentials),
+        resolved.execution.format == LakehouseFormat::Delta,
+    );
+    sail_catalog::storage_credentials::install_table_storage_credentials(
+        context, table, &resolved, None, initial,
+    )
+    .await
+    .map_err(catalog_error)?;
 
     Ok(LakeProcedureExecutionTarget::Table(Box::new(SourceInfo {
         paths: location.into_iter().collect(),

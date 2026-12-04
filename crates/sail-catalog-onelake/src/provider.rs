@@ -25,7 +25,8 @@ use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
 use sail_common::utils::http::SAIL_USER_AGENT;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{
-    DatabaseStatus, ReplacementAuthority, TableKind, TableStatus, TableStorageCredentials,
+    DatabaseStatus, ReplacementAuthority, ScopedTableStorageCredentials, TableKind, TableStatus,
+    TableStorageCredentials,
 };
 use tokio::sync::OnceCell;
 use url::Url;
@@ -289,6 +290,16 @@ impl CatalogProvider for OneLakeCatalogProvider {
         Ok(self.normalize_table_status(status))
     }
 
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, Option<Vec<ScopedTableStorageCredentials>>)> {
+        let status = self.create_table(database, table, options).await?;
+        Ok((status, None))
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -320,6 +331,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
                 execution.table_identity.table_uri = Some(abfss);
             }
         }
+        replacement.initial_credentials = None;
         Ok(replacement)
     }
 
@@ -350,10 +362,11 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        let (status, resolved) = self
+        let (status, mut resolved) = self
             .inner
             .get_lakehouse_table(database, table, request)
             .await?;
+        resolved.initial_credentials = None;
         Ok((self.normalize_table_status(status), resolved))
     }
 
@@ -386,9 +399,12 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: BeginTableAccessRequest,
     ) -> CatalogResult<TableAccessSession> {
-        self.inner
+        let mut session = self
+            .inner
             .begin_table_access(database, table, request)
-            .await
+            .await?;
+        session.initial_credentials = None;
+        Ok(session)
     }
 
     async fn get_table_storage_credentials(
@@ -663,6 +679,7 @@ mod tests {
                 properties: vec![],
                 property_updates: vec![],
                 is_external: false,
+                initial_credentials: None,
             })
         }
 
@@ -875,6 +892,7 @@ mod tests {
                                 .into(),
                         access: sail_common_datafusion::catalog::StorageAccess::Read,
                         staging_table_id: None,
+                        s3_defaults: None,
                     },
                 )
                 .await

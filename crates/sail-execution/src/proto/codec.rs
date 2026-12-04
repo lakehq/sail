@@ -8404,6 +8404,7 @@ mod tests {
                 partition_by: vec![CatalogPartitionField { column: "id".into(), transform: Some(PartitionTransform::Identity) }],
                 sort_by: vec![], properties: vec![("owner".into(), "test".into())],
                 property_updates: vec![("owner".into(), "requested".into())], is_external: true,
+                initial_credentials: None,
             },
             "base_metadata_file": "tmp/replacement-codec/metadata/v7.metadata.json",
             // The captured base codec differs from the candidate properties.
@@ -8591,6 +8592,7 @@ mod tests {
                 properties: vec![],
                 property_updates: vec![("delta.enableRowTracking".into(), "true".into())],
                 is_external: false,
+                initial_credentials: None,
             };
             let json = serde_json::to_string(&replacement)
                 .map_err(|e| plan_datafusion_err!("failed to encode TableReplacement: {e}"))?;

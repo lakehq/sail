@@ -1192,6 +1192,7 @@ pub(super) fn storage_credentials_request(access: StorageAccess) -> TableStorage
         location: format!("{DELTA_TABLE_URI}/"),
         access,
         staging_table_id: None,
+        s3_defaults: None,
     }
 }
 

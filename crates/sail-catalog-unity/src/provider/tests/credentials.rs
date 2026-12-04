@@ -250,6 +250,7 @@ async fn test_table_storage_credentials_for_s3_compatible_storage() {
     let endpoint = |url: &str, region: Option<&str>| S3Endpoint {
         url: url.to_string(),
         region: region.map(|x| x.to_string()),
+        path_style_access: None,
     };
     let keys = |session_token: Option<&str>, endpoint| StorageCredential::S3 {
         access_key_id: "key".to_string(),
@@ -1095,6 +1096,7 @@ async fn test_table_storage_credentials_normalizes_s3a_and_abfss_schemes() {
                     location: table_location.to_string(),
                     access: StorageAccess::Read,
                     staging_table_id: None,
+                    s3_defaults: None,
                 },
             )
             .await

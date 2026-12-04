@@ -76,6 +76,7 @@ impl From<S3Endpoint> for driver::S3StorageEndpoint {
         Self {
             url: value.url,
             region: value.region,
+            path_style_access: value.path_style_access,
         }
     }
 }
@@ -85,6 +86,7 @@ impl From<driver::S3StorageEndpoint> for S3Endpoint {
         Self {
             url: value.url,
             region: value.region,
+            path_style_access: value.path_style_access,
         }
     }
 }
@@ -660,12 +662,24 @@ mod tests {
                 endpoint: Some(S3Endpoint {
                     url: "http://storage:9000".to_string(),
                     region: Some("us-east-1".to_string()),
+                    path_style_access: Some(true),
+                }),
+            },
+            StorageCredential::S3 {
+                access_key_id: "key".to_string(),
+                secret_access_key: "secret".to_string(),
+                session_token: None,
+                endpoint: Some(S3Endpoint {
+                    url: "https://s3.example.com".to_string(),
+                    region: Some("us-west-2".to_string()),
+                    path_style_access: Some(false),
                 }),
             },
             StorageCredential::S3Environment {
                 endpoint: S3Endpoint {
                     url: "http://storage:9000".to_string(),
                     region: None,
+                    path_style_access: None,
                 },
             },
             StorageCredential::AzureSas {
@@ -700,5 +714,309 @@ mod tests {
             expires_at_ms: None,
         };
         assert!(storage_credentials_from_response(empty, StorageAccess::Read).is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_storage_session_routes_multiple_prefixes_for_single_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use datafusion::common::config::ConfigOptions;
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+        use sail_common::runtime::RuntimeHandle;
+        use sail_object_store::{
+            DynamicObjectStoreRegistry, SessionStorageCredentialFetch, VendedStoreFactory,
+        };
+
+        use crate::worker::{WorkerStorageSessions, create_job_context_with_storage};
+
+        let handle = tokio::runtime::Handle::current();
+        let runtime = RuntimeHandle::new(handle.clone(), handle);
+
+        let root_store = Arc::new(InMemory::new());
+        let data_store = Arc::new(InMemory::new());
+        let meta_path = ObjectPath::from("warehouse/t1/metadata/v1.json");
+        let data_path = ObjectPath::from("warehouse/t1/data/part-0.parquet");
+        root_store
+            .put(&meta_path, PutPayload::from_static(b"meta-bytes"))
+            .await?;
+        data_store
+            .put(&data_path, PutPayload::from_static(b"data-bytes"))
+            .await?;
+
+        let token = vec![9u8; 32];
+        let root_loc = "memory:///warehouse/t1".to_string();
+        let data_loc = "memory:///warehouse/t1/data".to_string();
+
+        let fetch: SessionStorageCredentialFetch = {
+            let (root_loc, data_loc) = (root_loc.clone(), data_loc.clone());
+            Arc::new(move |request| {
+                let key = if request.location == data_loc {
+                    "key-data"
+                } else if request.location == root_loc {
+                    "key-root"
+                } else {
+                    "unexpected"
+                }
+                .to_string();
+                Box::pin(async move {
+                    Ok(TableStorageCredentials {
+                        credential: StorageCredential::S3 {
+                            access_key_id: key,
+                            secret_access_key: "secret".to_string(),
+                            session_token: None,
+                            endpoint: None,
+                        },
+                        expires_at_ms: None,
+                        access: request.access,
+                    })
+                })
+            })
+        };
+
+        let factory: VendedStoreFactory = {
+            let (root_store, data_store) = (Arc::clone(&root_store), Arc::clone(&data_store));
+            Arc::new(move |request| match request.initial.as_ref().map(|c| &c.credential) {
+                Some(StorageCredential::S3 { access_key_id, .. })
+                    if access_key_id == "key-root" =>
+                {
+                    Ok(Arc::clone(&root_store) as Arc<dyn ObjectStore>)
+                }
+                Some(StorageCredential::S3 { access_key_id, .. })
+                    if access_key_id == "key-data" =>
+                {
+                    Ok(Arc::clone(&data_store) as Arc<dyn ObjectStore>)
+                }
+                _ => Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "unexpected credential".into(),
+                }),
+            })
+        };
+
+        let base_registry = Arc::new(DynamicObjectStoreRegistry::new(runtime.clone()));
+        let base_env = RuntimeEnvBuilder::new()
+            .with_object_store_registry(base_registry)
+            .build_arc()?;
+        let worker = SessionContext::new_with_state(
+            SessionStateBuilder::new()
+                .with_config(SessionConfig::new())
+                .with_runtime_env(base_env)
+                .build(),
+        )
+        .task_ctx();
+
+        let routes = StorageRoutes {
+            version: 1,
+            token: token.clone(),
+            routes: vec![
+                StorageRoute {
+                    location: root_loc,
+                    owner: "iceberg.db.t1".to_string(),
+                    version: 1,
+                    not_issued: None,
+                },
+                StorageRoute {
+                    location: data_loc,
+                    owner: "iceberg.db.t1".to_string(),
+                    version: 1,
+                    not_issued: None,
+                },
+            ],
+        };
+
+        let mut sessions = WorkerStorageSessions::new(runtime, fetch).with_store_factory(factory);
+        sessions.apply(&worker, &routes)?;
+
+        let session = sessions.get(&token).unwrap();
+        let ctx = create_job_context_with_storage(&worker, ConfigOptions::default(), Some(session));
+        let url = ObjectStoreUrl::parse("memory://")?;
+        let store = ctx.runtime_env().object_store(&url)?;
+
+        let meta = store.get(&meta_path).await?.bytes().await?;
+        let data = store.get(&data_path).await?.bytes().await?;
+        assert_eq!(meta.as_ref(), b"meta-bytes");
+        assert_eq!(data.as_ref(), b"data-bytes");
+        Ok(())
+    }
+
+    /// Regression test for `[local-cluster]`: when `LocalWorkerManager` clones one
+    /// `worker_session` across multiple workers, every worker must get its own
+    /// `VendedObjectStores` bound to its own `DynamicObjectStoreRegistry` so all
+    /// workers apply routes and read with vended credentials.
+    #[tokio::test]
+    async fn local_cluster_multi_worker_all_workers_apply_vended_routes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, Mutex};
+
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, JsonSource};
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::common::collect;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+        use object_store::{ObjectStore, ObjectStoreExt};
+        use sail_common::actor::ActorSystem;
+        use sail_common::config::{AppConfig, SystemCatalogStore};
+        use sail_common::runtime::RuntimeHandle;
+        use sail_common_datafusion::session::job::JobRunner;
+        use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
+        use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
+        use sail_object_store::{
+            DynamicObjectStoreRegistry, StorageCredentialFetch, VendedObjectStores,
+            VendedStoreFactory,
+        };
+
+        use crate::driver::job_scheduler::event_reporter;
+        use crate::driver::{
+            DriverComponents, DriverGateway, DriverGatewayOptions, DriverHandle, DriverOptions,
+            DriverRegistryAccessor,
+        };
+        use crate::id::DriverId;
+        use crate::job_runner::ClusterJobRunner;
+        use crate::worker_manager::LocalWorkerManager;
+
+        struct OneDriver(DriverHandle);
+
+        #[tonic::async_trait]
+        impl DriverRegistryAccessor for OneDriver {
+            async fn get(&self, _driver_id: DriverId) -> ExecutionResult<DriverHandle> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let handle = tokio::runtime::Handle::current();
+        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let make_session = |vended: Arc<InMemory>, keys: Arc<Mutex<Vec<String>>>| {
+            let factory: VendedStoreFactory = Arc::new(move |request| {
+                if let Some(StorageCredential::S3 { access_key_id, .. }) =
+                    request.initial.map(|x| x.credential)
+                {
+                    keys.lock().unwrap().push(access_key_id);
+                }
+                Ok(Arc::clone(&vended) as Arc<dyn ObjectStore>)
+            });
+            let stores = Arc::new(VendedObjectStores::with_factory(factory));
+            let registry = Arc::new(DynamicObjectStoreRegistry::new(runtime.clone()));
+            let env = RuntimeEnvBuilder::new()
+                .with_object_store_registry(registry)
+                .build_arc()?;
+            let state = SessionStateBuilder::new()
+                .with_config(
+                    SessionConfig::new()
+                        .with_extension(Arc::clone(&stores))
+                        .with_extension(Arc::new(RepartitionBufferConfig::new(1 << 20)))
+                        .with_extension(Arc::new(ShuffleWriteConfig::new(1 << 20))),
+                )
+                .with_runtime_env(env)
+                .build();
+            Ok::<_, Box<dyn std::error::Error>>((SessionContext::new_with_state(state), stores))
+        };
+
+        let storage = Arc::new(InMemory::new());
+        let file_count = 8usize;
+        let mut file_groups = Vec::with_capacity(file_count);
+        for i in 0..file_count {
+            let path = format!("warehouse/items/part-{i}.json");
+            let data = format!("{{\"x\": {i}}}\n");
+            storage.put(&Path::from(path.as_str()), data.clone().into()).await?;
+            file_groups.push(FileGroup::new(vec![PartitionedFile::new(
+                path,
+                data.len() as u64,
+            )]));
+        }
+
+        let worker_keys = Arc::new(Mutex::new(Vec::new()));
+        let (worker, _) = make_session(Arc::clone(&storage), Arc::clone(&worker_keys))?;
+        let (driver, stores) = make_session(storage, Arc::default())?;
+
+        let credentials = TableStorageCredentials {
+            credential: StorageCredential::S3 {
+                access_key_id: "multi-worker-key".to_string(),
+                secret_access_key: "secret-value".to_string(),
+                session_token: None,
+                endpoint: None,
+            },
+            expires_at_ms: None,
+            access: StorageAccess::Read,
+        };
+        let fetch: StorageCredentialFetch = {
+            let credentials = credentials.clone();
+            Arc::new(move |_| {
+                let credentials = credentials.clone();
+                Box::pin(async move { Ok(credentials) })
+            })
+        };
+        let location = url::Url::parse("memory:///warehouse/items")?;
+        stores.install(
+            driver.runtime_env().object_store_registry.as_ref(),
+            &location,
+            "table",
+            credentials,
+            fetch,
+        )?;
+
+        let mut config = AppConfig::load()?;
+        config.cluster.worker_initial_count = 4;
+        config.cluster.worker_max_count = 4;
+        config.catalog.system.store = SystemCatalogStore::Memory;
+        config.telemetry.export_traces = false;
+        config.telemetry.export_metrics = false;
+        config.telemetry.export_logs = false;
+        let reporter = event_reporter(&config)?;
+        let mut gateway = DriverGateway::try_new(DriverGatewayOptions::new(&config)).await?;
+        let options = DriverOptions::try_new(
+            &config,
+            runtime.clone(),
+            "multi-worker-vended".into(),
+            DriverId::from(1),
+            gateway.port(),
+        )?;
+        let mut system = ActorSystem::new();
+        let runner = ClusterJobRunner::new(
+            &mut system,
+            options,
+            DriverComponents {
+                worker_manager: Box::new(LocalWorkerManager::new(runtime, worker)),
+                event_reporter: reporter,
+            },
+        );
+        gateway.start(Arc::new(OneDriver(runner.driver())));
+        runner.driver().activate().await?;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+        let scan = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://")?,
+            Arc::new(JsonSource::new(schema)),
+        )
+        .with_file_groups(file_groups)
+        .build();
+        let plan = DataSourceExec::from_data_source(scan);
+
+        let stream = runner.execute(&driver, plan).await?;
+        let batches = tokio::time::timeout(std::time::Duration::from_secs(60), collect(stream))
+            .await??;
+        let rows = batches.iter().map(|x| x.num_rows()).sum::<usize>();
+        assert_eq!(rows, file_count);
+        let keys = worker_keys.lock().unwrap().clone();
+        assert!(
+            !keys.is_empty() && keys.iter().all(|k| k == "multi-worker-key"),
+            "{keys:?}"
+        );
+
+        runner.driver().shutdown_and_wait().await?;
+        gateway.stop().await;
+        Ok(())
     }
 }

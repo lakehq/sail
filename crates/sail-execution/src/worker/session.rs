@@ -184,7 +184,6 @@ pub(crate) struct WorkerStorageSessions {
     active_token: Option<Box<[u8]>>,
     runtime: RuntimeHandle,
     storage_credentials: SessionStorageCredentialFetch,
-    base_stores_claimed: bool,
     #[cfg(test)]
     store_factory: Option<VendedStoreFactory>,
 }
@@ -199,7 +198,6 @@ impl WorkerStorageSessions {
             active_token: None,
             runtime,
             storage_credentials,
-            base_stores_claimed: false,
             #[cfg(test)]
             store_factory: None,
         }
@@ -232,17 +230,13 @@ impl WorkerStorageSessions {
             }
             Entry::Vacant(entry) => {
                 #[cfg(test)]
-                let (stores, claimed_base) = if let Some(factory) = &self.store_factory {
-                    (
-                        Arc::new(VendedObjectStores::with_factory(Arc::clone(factory))),
-                        false,
-                    )
+                let stores = if let Some(factory) = &self.store_factory {
+                    Arc::new(VendedObjectStores::with_factory(Arc::clone(factory)))
                 } else {
-                    Self::create_stores(&self.runtime, self.base_stores_claimed, worker)
+                    Self::create_stores(&self.runtime, worker)
                 };
                 #[cfg(not(test))]
-                let (stores, claimed_base) =
-                    Self::create_stores(&self.runtime, self.base_stores_claimed, worker);
+                let stores = Self::create_stores(&self.runtime, worker);
                 let registry = Arc::new(DynamicObjectStoreRegistry::new(self.runtime.clone()));
                 let multipart = {
                     let registry = Arc::clone(&registry);
@@ -258,9 +252,6 @@ impl WorkerStorageSessions {
                     routes,
                     &self.storage_credentials,
                 )?;
-                if claimed_base {
-                    self.base_stores_claimed = true;
-                }
                 self.active_token = Some(token);
                 Ok(entry.insert(WorkerStorageSession {
                     stores,
@@ -281,19 +272,14 @@ impl WorkerStorageSessions {
             .and_then(|token| self.sessions.get(token))
     }
 
-    fn create_stores(
-        runtime: &RuntimeHandle,
-        base_stores_claimed: bool,
-        worker: &TaskContext,
-    ) -> (Arc<VendedObjectStores>, bool) {
-        if !base_stores_claimed
-            && let Some(stores) = worker
-                .session_config()
-                .get_extension::<VendedObjectStores>()
+    fn create_stores(runtime: &RuntimeHandle, worker: &TaskContext) -> Arc<VendedObjectStores> {
+        if let Some(base) = worker
+            .session_config()
+            .get_extension::<VendedObjectStores>()
         {
-            return (stores, true);
+            return Arc::new(base.new_with_same_factory());
         }
-        (Arc::new(VendedObjectStores::new(runtime.clone())), false)
+        Arc::new(VendedObjectStores::new(runtime.clone()))
     }
 }
 
