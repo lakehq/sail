@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use aws_sdk_glue::Client;
-use aws_sdk_glue::error::ProvideErrorMetadata;
-use aws_sdk_glue::types::{SerDeInfo, StorageDescriptor, TableInput};
+use aws_sdk_glue::error::{DisplayErrorContext, ProvideErrorMetadata};
+use aws_sdk_glue::types::{Partition, PartitionInput, SerDeInfo, StorageDescriptor, TableInput};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveStorageFormat};
 use sail_catalog::provider::{
@@ -88,34 +88,49 @@ pub(crate) async fn create_hive_table(
                         table.to_string(),
                     ));
                 }
-                let mut old_partition_values = Vec::new();
-                let mut next_token: Option<String> = None;
-                loop {
-                    let partitions_output = client
-                        .get_partitions()
-                        .set_catalog_id(provider.catalog_id())
-                        .database_name(&database_name)
-                        .table_name(table)
-                        .set_next_token(next_token)
-                        .send()
-                        .await
-                        .map_err(|sdk_err| {
-                            CatalogError::External(format!(
-                                "Failed to list existing Glue partitions during replace: {}",
-                                sdk_err.into_service_error()
-                            ))
-                        })?;
-                    for partition in partitions_output.partitions() {
-                        old_partition_values.push(partition.values().to_vec());
-                    }
-                    next_token = partitions_output.next_token().map(str::to_string);
-                    if next_token.is_none() {
-                        break;
+
+                let existing_partition_keys = existing_table
+                    .map(|t| t.partition_keys())
+                    .unwrap_or_default();
+                let new_partition_keys = table_input.partition_keys();
+                let partition_keys_changed = existing_partition_keys.len()
+                    != new_partition_keys.len()
+                    || existing_partition_keys
+                        .iter()
+                        .zip(new_partition_keys.iter())
+                        .any(|(old_pk, new_pk)| {
+                            !old_pk.name().eq_ignore_ascii_case(new_pk.name())
+                                || old_pk.r#type() != new_pk.r#type()
+                        });
+
+                // When partition keys change (especially arity), AWS Glue requires deleting old
+                // partitions under the previous PartitionKeys schema before UpdateTable. Snapshot
+                // full Partition records so a rejected UpdateTable can restore them.
+                let mut pre_dropped_partitions: Vec<Partition> = Vec::new();
+                if partition_keys_changed {
+                    pre_dropped_partitions =
+                        list_glue_partitions(client, provider.catalog_id(), &database_name, table)
+                            .await?;
+                    if !pre_dropped_partitions.is_empty() {
+                        let old_values: Vec<Vec<String>> = pre_dropped_partitions
+                            .iter()
+                            .map(|p| p.values().to_vec())
+                            .collect();
+                        provider
+                            .drop_file_partitions(database, table, old_values, true)
+                            .await
+                            .map_err(|e| {
+                                CatalogError::CommitStateUnknown(
+                                    format!(
+                                        "Failed to drop old Glue partitions before replacing \
+                                        '{database_name}.{table}': {e}"
+                                    )
+                                    .into(),
+                                )
+                            })?;
                     }
                 }
 
-                // Update in place so a rejected replacement preserves the existing table
-                // and all of its partition registrations.
                 let expected_version_id = existing_table
                     .and_then(|t| t.version_id())
                     .map(str::to_string);
@@ -128,59 +143,107 @@ pub(crate) async fn create_hive_table(
                     update = update.version_id(version_id.clone());
                 }
                 if let Err(sdk_err) = update.send().await {
-                    let service_err = sdk_err.into_service_error();
-                    if service_err.is_concurrent_modification_exception() {
-                        return Err(CatalogError::Conflict(format!(
-                            "Concurrent Glue update during table replace for '{database_name}.{table}': {service_err}"
-                        )));
-                    }
-                    if service_err.is_invalid_input_exception()
-                        || service_err.is_entity_not_found_exception()
-                        || service_err.code() == Some("AccessDeniedException")
+                    let err_detail = DisplayErrorContext(&sdk_err).to_string();
+                    let service_err = sdk_err.as_service_error();
+                    let definite_error = if service_err
+                        .is_some_and(|e| e.is_concurrent_modification_exception())
                     {
-                        return Err(CatalogError::External(format!(
-                            "Failed to update table during replace: {service_err}"
-                        )));
-                    }
-                    let readback = client
-                        .get_table()
-                        .set_catalog_id(provider.catalog_id())
-                        .database_name(&database_name)
-                        .name(table)
-                        .send()
-                        .await;
-                    if let Ok(readback_output) = readback
-                        && expected_version_id.is_some()
-                        && readback_output
-                            .table()
-                            .and_then(|t| t.version_id())
-                            .map(str::to_string)
-                            == expected_version_id
-                    {
-                        return Err(CatalogError::External(format!(
-                            "Failed to update table during replace: {service_err}"
-                        )));
+                        Some(CatalogError::Conflict(format!(
+                            "Concurrent Glue update during table replace for '{database_name}.{table}': {err_detail}"
+                        )))
+                    } else if service_err.is_some_and(|e| {
+                        e.is_invalid_input_exception()
+                            || e.is_entity_not_found_exception()
+                            || e.code() == Some("AccessDeniedException")
+                    }) {
+                        Some(CatalogError::External(format!(
+                            "Failed to update table during replace: {err_detail}"
+                        )))
+                    } else {
+                        let readback = client
+                            .get_table()
+                            .set_catalog_id(provider.catalog_id())
+                            .database_name(&database_name)
+                            .name(table)
+                            .send()
+                            .await;
+                        if let Ok(readback_output) = readback
+                            && expected_version_id.is_some()
+                            && readback_output
+                                .table()
+                                .and_then(|t| t.version_id())
+                                .map(str::to_string)
+                                == expected_version_id
+                        {
+                            Some(CatalogError::External(format!(
+                                "Failed to update table during replace: {err_detail}"
+                            )))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(err) = definite_error {
+                        if !pre_dropped_partitions.is_empty()
+                            && let Err(restore_err) = restore_glue_partitions(
+                                client,
+                                provider.catalog_id(),
+                                &database_name,
+                                table,
+                                pre_dropped_partitions,
+                            )
+                            .await
+                        {
+                            return Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Glue table replace failed ({err}), and previously dropped \
+                                    partitions could not be restored: {restore_err}"
+                                )
+                                .into(),
+                            ));
+                        }
+                        return Err(err);
                     }
                     return Err(CatalogError::CommitStateUnknown(
                         format!(
-                            "Could not confirm Glue table replace for '{database_name}.{table}': {service_err}"
+                            "Could not confirm Glue table replace for '{database_name}.{table}': {err_detail}"
                         )
                         .into(),
                     ));
                 }
 
-                if !old_partition_values.is_empty()
-                    && let Err(e) = provider
-                        .drop_file_partitions(database, table, old_partition_values, true)
-                        .await
-                {
-                    return Err(CatalogError::CommitStateUnknown(
-                        format!(
-                            "Glue table '{database_name}.{table}' was replaced, \
-                            but old partitions could not be dropped: {e}"
-                        )
-                        .into(),
-                    ));
+                // When partition keys are unchanged, list and drop all existing partitions after
+                // UpdateTable so concurrently registered partitions are also cleaned up and a
+                // rejected UpdateTable leaves the existing table and partitions untouched.
+                if !partition_keys_changed {
+                    let old_partitions =
+                        list_glue_partitions(client, provider.catalog_id(), &database_name, table)
+                            .await
+                            .map_err(|e| {
+                                CatalogError::CommitStateUnknown(
+                                    format!(
+                                        "Glue table '{database_name}.{table}' was replaced, \
+                                        but existing partitions could not be listed: {e}"
+                                    )
+                                    .into(),
+                                )
+                            })?;
+                    let old_partition_values: Vec<Vec<String>> = old_partitions
+                        .into_iter()
+                        .map(|p| p.values().to_vec())
+                        .collect();
+                    if !old_partition_values.is_empty()
+                        && let Err(e) = provider
+                            .drop_file_partitions(database, table, old_partition_values, true)
+                            .await
+                    {
+                        return Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Glue table '{database_name}.{table}' was replaced, \
+                                but old partitions could not be dropped: {e}"
+                            )
+                            .into(),
+                        ));
+                    }
                 }
 
                 return provider.get_table(database, table).await.map_err(|e| {
@@ -194,8 +257,10 @@ pub(crate) async fn create_hive_table(
                 });
             }
             Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() {
+                if sdk_err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_entity_not_found_exception())
+                {
                     if mode.replace_requires_existing() {
                         return Err(CatalogError::NotFound(
                             CatalogObject::Table,
@@ -204,7 +269,8 @@ pub(crate) async fn create_hive_table(
                     }
                 } else {
                     return Err(CatalogError::External(format!(
-                        "Failed to get table during replace: {service_err}"
+                        "Failed to get table during replace: {}",
+                        DisplayErrorContext(&sdk_err)
                     )));
                 }
             }
@@ -237,8 +303,9 @@ pub(crate) async fn create_hive_table(
             }
         }
         Err(sdk_err) => {
-            let service_err = sdk_err.into_service_error();
-            if service_err.is_already_exists_exception() {
+            let err_detail = DisplayErrorContext(&sdk_err).to_string();
+            let service_err = sdk_err.as_service_error();
+            if service_err.is_some_and(|e| e.is_already_exists_exception()) {
                 if if_not_exists {
                     provider.get_table(database, table).await
                 } else {
@@ -248,9 +315,11 @@ pub(crate) async fn create_hive_table(
                     ))
                 }
             } else if mode.is_replace()
-                && !(service_err.is_invalid_input_exception()
-                    || service_err.is_entity_not_found_exception()
-                    || service_err.code() == Some("AccessDeniedException"))
+                && !service_err.is_some_and(|e| {
+                    e.is_invalid_input_exception()
+                        || e.is_entity_not_found_exception()
+                        || e.code() == Some("AccessDeniedException")
+                })
             {
                 let readback = client
                     .get_table()
@@ -265,23 +334,111 @@ pub(crate) async fn create_hive_table(
                         .is_some_and(|e| e.is_entity_not_found_exception())
                 {
                     Err(CatalogError::External(format!(
-                        "Failed to create table: {service_err}"
+                        "Failed to create table: {err_detail}"
                     )))
                 } else {
                     Err(CatalogError::CommitStateUnknown(
                         format!(
-                            "Could not confirm Glue table creation during replace for '{database_name}.{table}': {service_err}"
+                            "Could not confirm Glue table creation during replace for '{database_name}.{table}': {err_detail}"
                         )
                         .into(),
                     ))
                 }
             } else {
                 Err(CatalogError::External(format!(
-                    "Failed to create table: {service_err}"
+                    "Failed to create table: {err_detail}"
                 )))
             }
         }
     }
+}
+
+async fn list_glue_partitions(
+    client: &Client,
+    catalog_id: Option<String>,
+    database_name: &str,
+    table: &str,
+) -> CatalogResult<Vec<Partition>> {
+    let mut partitions = Vec::new();
+    let mut next_token: Option<String> = None;
+    loop {
+        let partitions_output = client
+            .get_partitions()
+            .set_catalog_id(catalog_id.clone())
+            .database_name(database_name)
+            .table_name(table)
+            .set_next_token(next_token)
+            .send()
+            .await
+            .map_err(|sdk_err| {
+                CatalogError::External(format!(
+                    "Failed to list existing Glue partitions during replace: {}",
+                    DisplayErrorContext(&sdk_err)
+                ))
+            })?;
+        partitions.extend(partitions_output.partitions.unwrap_or_default());
+        next_token = partitions_output.next_token;
+        if next_token.is_none() {
+            break;
+        }
+    }
+    Ok(partitions)
+}
+
+async fn restore_glue_partitions(
+    client: &Client,
+    catalog_id: Option<String>,
+    database_name: &str,
+    table: &str,
+    partitions: Vec<Partition>,
+) -> CatalogResult<()> {
+    const BATCH_SIZE: usize = 100;
+    let inputs: Vec<PartitionInput> = partitions
+        .into_iter()
+        .map(|partition| {
+            PartitionInput::builder()
+                .set_values(partition.values)
+                .set_last_access_time(partition.last_access_time)
+                .set_storage_descriptor(partition.storage_descriptor)
+                .set_parameters(partition.parameters)
+                .set_last_analyzed_time(partition.last_analyzed_time)
+                .build()
+        })
+        .collect();
+    for chunk in inputs.chunks(BATCH_SIZE) {
+        let output = client
+            .batch_create_partition()
+            .set_catalog_id(catalog_id.clone())
+            .database_name(database_name)
+            .table_name(table)
+            .set_partition_input_list(Some(chunk.to_vec()))
+            .send()
+            .await
+            .map_err(|sdk_err| {
+                CatalogError::External(format!(
+                    "Failed to restore Glue partitions: {}",
+                    DisplayErrorContext(&sdk_err)
+                ))
+            })?;
+        for error in output.errors() {
+            let code = error
+                .error_detail()
+                .and_then(|detail| detail.error_code())
+                .unwrap_or_default();
+            if code == "AlreadyExistsException" {
+                continue;
+            }
+            let message = error
+                .error_detail()
+                .and_then(|detail| detail.error_message())
+                .unwrap_or("unknown error");
+            return Err(CatalogError::External(format!(
+                "Failed to restore Glue partition {:?} ({code}): {message}",
+                error.partition_values()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_deferred_hive_replace_format(format: &str) -> bool {

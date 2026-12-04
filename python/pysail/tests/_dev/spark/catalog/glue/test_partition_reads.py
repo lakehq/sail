@@ -657,3 +657,65 @@ def test_read_binary_and_tinyint_ansi_overflow_partition(spark, moto_endpoint, t
             spark.conf.set(ansi, previous)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS test_db.{name}")
+
+
+def test_read_csv_partition_explicit_zero_header_overrides_table_header(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "csv_zero_header_override"
+    part_with_header = tmp_path / "p=1"
+    part_without_header = tmp_path / "p=2"
+    part_with_header.mkdir(parents=True)
+    part_without_header.mkdir(parents=True)
+    (part_with_header / "data.csv").write_text("id,label\n1,one\n")
+    (part_without_header / "data.csv").write_text("11,eleven\n12,twelve\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "classification": "csv",
+                "skip.header.line.count": "1",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "Location": tmp_path.as_uri(),
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                    "Parameters": {"field.delim": ","},
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {"Location": f"file://{part_with_header}"},
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["2"],
+                "Parameters": {"skip.header.line.count": "0"},
+                "StorageDescriptor": {"Location": f"file://{part_without_header}"},
+            },
+        )
+        assert spark.table(f"test_db.{name}").orderBy("id").collect() == [
+            (1, "one", 1),
+            (11, "eleven", 2),
+            (12, "twelve", 2),
+        ]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)

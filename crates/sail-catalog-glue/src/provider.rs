@@ -6,6 +6,7 @@ use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
 use aws_sdk_glue::Client;
 use aws_sdk_glue::config::Region;
+use aws_sdk_glue::error::DisplayErrorContext;
 use aws_sdk_glue::types::{
     Partition, PartitionInput, PartitionValueList, StorageDescriptor, Table, TableInput,
     ViewDefinitionInput, ViewRepresentationInput,
@@ -44,6 +45,22 @@ fn normalize_location_for_comparison(location: &str) -> String {
         )
     } else if trimmed.starts_with('/') {
         format!("file://{trimmed}")
+    } else if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let canonical_scheme = match scheme.to_ascii_lowercase().as_str() {
+            "s3" | "s3a" | "s3n" => "s3".to_string(),
+            "gs" | "gcs" => "gs".to_string(),
+            "abfs" | "abfss" => "abfss".to_string(),
+            other => other.to_string(),
+        };
+        if let Some((authority, path)) = rest.split_once('/') {
+            format!(
+                "{canonical_scheme}://{}/{}",
+                authority.to_ascii_lowercase(),
+                path.trim_end_matches('/')
+            )
+        } else {
+            format!("{canonical_scheme}://{}", rest.to_ascii_lowercase())
+        }
     } else {
         trimmed.to_string()
     }
@@ -597,14 +614,16 @@ fn csv_read_options(
 
     if is_csv_table
         && let Some(params) = table_parameters
-        && params
-            .get("skip.header.line.count")
-            .is_some_and(|v| v.trim() == "1")
+        && let Some(skip_header) = params.get("skip.header.line.count")
         && !options
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("header"))
     {
-        options.push(("header".to_string(), "true".to_string()));
+        match skip_header.trim() {
+            "1" => options.push(("header".to_string(), "true".to_string())),
+            "0" => options.push(("header".to_string(), "false".to_string())),
+            _ => {}
+        }
     }
 
     options
@@ -629,7 +648,7 @@ fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
     let text = HiveStorageFormat::textfile();
     let format = if serde.is_none() && input.is_none() && output.is_none() {
         PartitionFileFormat::Inherit
-    } else if (serde.is_none() || is_lazy_simple)
+    } else if serde.is_none()
         && input.is_none_or(|i| i == text.input_format)
         && output.is_none_or(|o| o == text.output_format)
     {
@@ -637,6 +656,15 @@ fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
             PartitionFileFormat::Explicit(classification)
         } else {
             PartitionFileFormat::HiveText
+        }
+    } else if is_lazy_simple
+        && input.is_none_or(|i| i == text.input_format)
+        && output.is_none_or(|o| o == text.output_format)
+    {
+        if let Some(classification) = table_classification_format(partition.parameters()) {
+            PartitionFileFormat::Explicit(classification)
+        } else {
+            PartitionFileFormat::HiveLazySimple
         }
     } else {
         let detected = hive_storage_format(storage);
@@ -650,7 +678,9 @@ fn registered_file_partition(partition: Partition) -> CatalogFilePartition {
     };
     let allow_csv_options = matches!(
         &format,
-        PartitionFileFormat::Inherit | PartitionFileFormat::HiveText
+        PartitionFileFormat::Inherit
+            | PartitionFileFormat::HiveText
+            | PartitionFileFormat::HiveLazySimple
     ) || matches!(&format, PartitionFileFormat::Explicit(fmt) if is_csv_format(fmt));
     CatalogFilePartition {
         read_options: csv_read_options(storage, partition.parameters(), allow_csv_options),
@@ -1552,6 +1582,15 @@ impl CatalogProvider for GlueCatalogProvider {
         let database_name = Self::database_name(database)?;
         let glue_table = self.fetch_table(database, table).await?;
         let expected_table_format = canonical_file_format(&table_format(&glue_table));
+        let table_csv_options = if expected_table_format == "csv" {
+            csv_read_options(
+                glue_table.storage_descriptor(),
+                glue_table.parameters(),
+                true,
+            )
+        } else {
+            vec![]
+        };
         let base_sd = glue_table
             .storage_descriptor
             .unwrap_or_else(|| StorageDescriptor::builder().build());
@@ -1563,10 +1602,16 @@ impl CatalogProvider for GlueCatalogProvider {
 
         let mut expected_locations: HashMap<Vec<String>, Option<String>> =
             HashMap::with_capacity(partitions.len());
+        let mut expected_options_by_values: HashMap<Vec<String>, Vec<(String, String)>> =
+            HashMap::with_capacity(partitions.len());
         let inputs: Vec<PartitionInput> = partitions
             .into_iter()
             .map(|partition| {
                 expected_locations.insert(partition.values.clone(), partition.location.clone());
+                if !partition.expected_options.is_empty() {
+                    expected_options_by_values
+                        .insert(partition.values.clone(), partition.expected_options);
+                }
                 let mut sd = base_sd.clone();
                 if let Some(location) = partition.location {
                     if let Some(serde) = sd.serde_info.as_mut()
@@ -1603,7 +1648,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 .map_err(|sdk_err| {
                     CatalogError::External(format!(
                         "Failed to create Glue partitions: {}",
-                        sdk_err.into_service_error()
+                        DisplayErrorContext(&sdk_err)
                     ))
                 })?;
 
@@ -1626,7 +1671,7 @@ impl CatalogProvider for GlueCatalogProvider {
                             CatalogError::External(format!(
                                 "Failed to verify existing Glue partition {:?} after AlreadyExistsException: {}",
                                 values,
-                                sdk_err.into_service_error()
+                                DisplayErrorContext(&sdk_err)
                             ))
                         })?
                         .partition
@@ -1649,6 +1694,46 @@ impl CatalogProvider for GlueCatalogProvider {
                             "Concurrent Glue partition {:?} was registered with incompatible format '{}' (expected '{}')",
                             values, winning_format, expected_table_format
                         )));
+                    }
+                    if winning_format == "csv"
+                        && let Some(expected_options) = expected_options_by_values.get(&values)
+                    {
+                        let mut effective_options = table_csv_options.clone();
+                        for (key, value) in &registered.read_options {
+                            if let Some((_, existing)) = effective_options
+                                .iter_mut()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                            {
+                                *existing = value.clone();
+                            } else {
+                                effective_options.push((key.clone(), value.clone()));
+                            }
+                        }
+                        for (key, partition_val) in &effective_options {
+                            let writer_val = expected_options
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                                .map(|(_, v)| v.as_str());
+                            let matches = if key.eq_ignore_ascii_case("header")
+                                || key.eq_ignore_ascii_case("compression")
+                            {
+                                writer_val.is_some_and(|v| {
+                                    v.trim().eq_ignore_ascii_case(partition_val.trim())
+                                })
+                            } else {
+                                writer_val == Some(partition_val.as_str())
+                            };
+                            if !matches {
+                                return Err(CatalogError::External(format!(
+                                    "Concurrent Glue partition {:?} was registered with incompatible option '{}' \
+                                    (partition expects '{}', writer uses '{}')",
+                                    values,
+                                    key,
+                                    partition_val,
+                                    writer_val.unwrap_or("<unset>")
+                                )));
+                            }
+                        }
                     }
                     if let Some(Some(expected_location)) = expected_locations.get(&values) {
                         let Some(actual_location) = winning_raw_location.as_deref() else {
@@ -1722,7 +1807,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 .map_err(|sdk_err| {
                     CatalogError::External(format!(
                         "Failed to drop Glue partitions: {}",
-                        sdk_err.into_service_error()
+                        DisplayErrorContext(&sdk_err)
                     ))
                 })?;
 
@@ -2415,5 +2500,49 @@ mod tests {
             panic!("expected table");
         };
         assert_eq!(location.as_deref(), Some("s3://bucket/real_data/my_tbl"));
+    }
+
+    #[test]
+    fn csv_read_options_maps_explicit_zero_header_count_to_false() {
+        let params = HashMap::from([("skip.header.line.count".to_string(), "0".to_string())]);
+        let options = super::csv_read_options(None, Some(&params), true);
+        assert!(options.contains(&("header".to_string(), "false".to_string())));
+    }
+
+    #[test]
+    fn registered_lazy_simple_partition_does_not_resolve_as_json() {
+        let partition = aws_sdk_glue::types::Partition::builder()
+            .values("1")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .location("s3://bucket/t/p=1")
+                    .input_format("org.apache.hadoop.mapred.TextInputFormat")
+                    .output_format("org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat")
+                    .serde_info(
+                        SerDeInfo::builder()
+                            .serialization_library(
+                                "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                            )
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build();
+        let registered = super::registered_file_partition(partition);
+        assert_eq!(registered.format.resolve("csv"), "csv");
+        assert_eq!(registered.format.resolve("json"), "text");
+        assert_eq!(registered.format.resolve("parquet"), "text");
+    }
+
+    #[test]
+    fn normalize_location_for_comparison_handles_s3_aliases() {
+        assert_eq!(
+            super::normalize_location_for_comparison("s3://My-Bucket/t/p=1/"),
+            super::normalize_location_for_comparison("s3a://my-bucket/t/p=1")
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("s3n://bucket/a/b"),
+            super::normalize_location_for_comparison("s3://bucket/a/b/")
+        );
     }
 }

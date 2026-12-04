@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::datasource::listing::ListingTableUrl;
@@ -86,6 +86,26 @@ fn ensure_store(
     Ok(store)
 }
 
+/// Canonical `(scheme, authority)` identity for comparing whether two object store URLs
+/// target the same physical bucket/container (for example `s3://bucket` and `s3a://bucket`).
+pub(crate) fn canonical_store_identity(url: &ObjectStoreUrl) -> (String, String) {
+    let parsed: &Url = url.as_ref();
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let canonical_scheme = match scheme.as_str() {
+        "s3" | "s3a" | "s3n" => "s3".to_string(),
+        "gs" | "gcs" => "gs".to_string(),
+        "abfs" | "abfss" => "abfss".to_string(),
+        _ => scheme,
+    };
+    let authority = parsed.authority().to_ascii_lowercase();
+    (canonical_scheme, authority)
+}
+
+/// Returns whether two object store URLs refer to the same physical store/bucket.
+pub(crate) fn same_physical_store(a: &ObjectStoreUrl, b: &ObjectStoreUrl) -> bool {
+    a == b || canonical_store_identity(a) == canonical_store_identity(b)
+}
+
 /// Resolves registered partition destinations, validates existing partition formats,
 /// options, locations, and ownership, resolves all target object stores, and computes
 /// overwrite cleanup targets before any files are published or deleted.
@@ -97,13 +117,20 @@ pub(crate) async fn prepare_catalog_commit(
     overwrite: &FileWriteOverwriteMode,
     rel_files: &[String],
     success_file_name: Option<&str>,
+    is_multipart_publisher: bool,
 ) -> Result<PreparedCatalogCommit> {
     let parsed_table_url = Url::parse(&config.table_url)
         .map_err(|e| exec_datafusion_err!("invalid table URL {}: {e}", config.table_url))?;
     let table_origin = &parsed_table_url[..Position::BeforePath];
+    let table_store_id = canonical_store_identity(table_store_url);
     let success_file = success_file_name.map(|name| table_path.clone().join(name));
     let mut stores: BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>> = BTreeMap::new();
     let table_store = ensure_store(context, &mut stores, table_store_url)?;
+    let expected_partition_options = if config.write_format.eq_ignore_ascii_case("csv") {
+        config.write_options.clone()
+    } else {
+        vec![]
+    };
 
     if let Some(replace_json) = &config.replace_table_json {
         let create_options: CreateTableOptions = serde_json::from_str(replace_json)
@@ -149,6 +176,7 @@ pub(crate) async fn prepare_catalog_commit(
             .map(|(values, location)| CreateFilePartitionOptions {
                 values,
                 location: Some(location),
+                expected_options: expected_partition_options.clone(),
             })
             .collect();
         return Ok(PreparedCatalogCommit {
@@ -273,16 +301,15 @@ pub(crate) async fn prepare_catalog_commit(
         .map(|partition| (partition.values.clone(), partition))
         .collect();
 
-    // Validate format, CSV options, and locations before resolving stores or mutating storage.
+    // Validate format, options, and locations before resolving stores or mutating storage.
     let mut resolved_written_dirs: BTreeMap<Vec<String>, (ObjectStoreUrl, Path)> = BTreeMap::new();
     let mut to_create = Vec::new();
     for (values, (default_dir, default_hadoop_location)) in &written_partitions {
         match existing_by_values.get(values) {
             None => {
-                if config.write_format.eq_ignore_ascii_case("csv")
-                    && !config.table_options.is_empty()
-                {
-                    validate_csv_partition_options(
+                if !config.table_options.is_empty() {
+                    validate_format_partition_options(
+                        &config.write_format,
                         values,
                         &config.table_options,
                         &config.write_options,
@@ -295,6 +322,7 @@ pub(crate) async fn prepare_catalog_commit(
                 to_create.push(CreateFilePartitionOptions {
                     values: values.clone(),
                     location: Some(default_hadoop_location.clone()),
+                    expected_options: expected_partition_options.clone(),
                 });
             }
             Some(existing_partition) => {
@@ -312,9 +340,17 @@ pub(crate) async fn prepare_catalog_commit(
                         &config.table_options,
                         &existing_partition.read_options,
                     );
-                    validate_csv_partition_options(
+                    validate_format_partition_options(
+                        &config.write_format,
                         values,
                         &effective_options,
+                        &config.write_options,
+                    )?;
+                } else if !config.table_options.is_empty() {
+                    validate_format_partition_options(
+                        &config.write_format,
+                        values,
+                        &config.table_options,
                         &config.write_options,
                     )?;
                 }
@@ -349,8 +385,8 @@ pub(crate) async fn prepare_catalog_commit(
     }
 
     // Locations of existing partitions untouched by this write must not be overwritten or shared.
-    let mut protected_dirs: HashMap<ObjectStoreUrl, Vec<Path>> = HashMap::new();
-    let mut active_owners: HashMap<(ObjectStoreUrl, Path), Vec<String>> = HashMap::new();
+    let mut protected_dirs: HashMap<(String, String), Vec<Path>> = HashMap::new();
+    let mut active_owners: HashMap<((String, String), Path), Vec<String>> = HashMap::new();
     for (values, existing_partition) in &existing_by_values {
         if written_partitions.contains_key(values) || to_drop_set.contains(values) {
             continue;
@@ -359,17 +395,18 @@ pub(crate) async fn prepare_catalog_commit(
             continue;
         };
         let (store_url, dir_path) = parse_store_and_path(location)?;
+        let store_id = canonical_store_identity(&store_url);
         active_owners
-            .entry((store_url.clone(), dir_path.clone()))
+            .entry((store_id.clone(), dir_path.clone()))
             .or_insert_with(|| values.clone());
-        protected_dirs.entry(store_url).or_default().push(dir_path);
+        protected_dirs.entry(store_id).or_default().push(dir_path);
     }
 
     // Reject writes whose resolved destination directory is already owned by another partition.
-    let mut claimed_destinations: HashMap<(ObjectStoreUrl, Path), Vec<String>> =
+    let mut claimed_destinations: HashMap<((String, String), Path), Vec<String>> =
         HashMap::with_capacity(resolved_written_dirs.len());
     for (values, (dest_store_url, dest_dir)) in &resolved_written_dirs {
-        let key = (dest_store_url.clone(), dest_dir.clone());
+        let key = (canonical_store_identity(dest_store_url), dest_dir.clone());
         if let Some(owner) = active_owners.get(&key) {
             return exec_err!(
                 "cannot write partition {:?} to location '{}/{}' because it is already owned by partition {:?}",
@@ -390,15 +427,57 @@ pub(crate) async fn prepare_catalog_commit(
         }
     }
 
+    // On multipart object stores, relocating a partition to a custom location completes the
+    // upload at the default table path before copying and deleting it. Reject relocation if
+    // that temporary path falls inside a directory owned by another partition.
+    if is_multipart_publisher {
+        for (values, (default_dir, _)) in &written_partitions {
+            let Some((dest_store_url, dest_dir)) = resolved_written_dirs.get(values) else {
+                continue;
+            };
+            if same_physical_store(dest_store_url, table_store_url) && dest_dir == default_dir {
+                continue;
+            }
+            if let Some(dirs) = protected_dirs.get(&table_store_id)
+                && dirs
+                    .iter()
+                    .any(|protected_dir| is_under_prefix(default_dir, protected_dir))
+            {
+                return exec_err!(
+                    "cannot relocate multipart upload for partition {:?} because its default path \
+                    '{}/{}' falls inside another partition location",
+                    values,
+                    table_store_url.as_str().trim_end_matches('/'),
+                    default_dir
+                );
+            }
+            for (other_values, (other_store_url, other_dir)) in &resolved_written_dirs {
+                if other_values != values
+                    && same_physical_store(other_store_url, table_store_url)
+                    && is_under_prefix(default_dir, other_dir)
+                {
+                    return exec_err!(
+                        "cannot relocate multipart upload for partition {:?} because its default path \
+                        '{}/{}' falls inside partition {:?} location",
+                        values,
+                        table_store_url.as_str().trim_end_matches('/'),
+                        default_dir,
+                        other_values
+                    );
+                }
+            }
+        }
+    }
+
     let mut destinations = Vec::with_capacity(file_partition_values.len());
-    let mut own_by_store: HashMap<ObjectStoreUrl, HashSet<Path>> = HashMap::new();
+    let mut own_by_store: HashMap<(String, String), HashSet<Path>> = HashMap::new();
     for (values, filename) in file_partition_values {
         let Some((dest_store_url, dest_dir)) = resolved_written_dirs.get(&values) else {
             return internal_err!("missing resolved destination for partition {:?}", values);
         };
         let dest_path = join_raw_path(dest_dir, filename)?;
         own_by_store
-            .entry(dest_store_url.clone())
+            .entry(canonical_store_identity(dest_store_url))
             .or_default()
             .insert(dest_path.clone());
         destinations.push((dest_store_url.clone(), dest_path));
@@ -407,23 +486,28 @@ pub(crate) async fn prepare_catalog_commit(
     let mut old_files: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
     let mut has_success_file = false;
     if overwrite.is_overwrite() {
-        let mut dirs_to_clear: BTreeSet<(ObjectStoreUrl, Path)> = BTreeSet::new();
+        let mut dirs_to_clear: BTreeMap<((String, String), Path), ObjectStoreUrl> = BTreeMap::new();
+        let mut insert_clear_dir = |store_url: ObjectStoreUrl, dir: Path| {
+            let key = (canonical_store_identity(&store_url), dir);
+            dirs_to_clear.entry(key).or_insert(store_url);
+        };
         match overwrite {
             FileWriteOverwriteMode::None => {}
             FileWriteOverwriteMode::Dynamic => {
-                for dest in resolved_written_dirs.values() {
-                    dirs_to_clear.insert(dest.clone());
+                for (store_url, dir) in resolved_written_dirs.values() {
+                    insert_clear_dir(store_url.clone(), dir.clone());
                 }
             }
             FileWriteOverwriteMode::Static { prefix } => {
-                for dest in resolved_written_dirs.values() {
-                    dirs_to_clear.insert(dest.clone());
+                for (store_url, dir) in resolved_written_dirs.values() {
+                    insert_clear_dir(store_url.clone(), dir.clone());
                 }
                 for dropped in &to_drop {
                     if let Some(existing_partition) = existing_by_values.get(dropped)
                         && let Some(location) = &existing_partition.location
                     {
-                        dirs_to_clear.insert(parse_store_and_path(location)?);
+                        let (store_url, dir) = parse_store_and_path(location)?;
+                        insert_clear_dir(store_url, dir);
                     }
                 }
                 if !is_full_static || written_partitions.is_empty() {
@@ -432,32 +516,33 @@ pub(crate) async fn prepare_catalog_commit(
                     } else {
                         join_raw_path(table_path, prefix.as_ref())?
                     };
-                    dirs_to_clear.insert((table_store_url.clone(), static_target));
+                    insert_clear_dir(table_store_url.clone(), static_target);
                 }
             }
             FileWriteOverwriteMode::Full => {
-                dirs_to_clear.insert((table_store_url.clone(), table_path.clone()));
-                for dest in resolved_written_dirs.values() {
-                    dirs_to_clear.insert(dest.clone());
+                insert_clear_dir(table_store_url.clone(), table_path.clone());
+                for (store_url, dir) in resolved_written_dirs.values() {
+                    insert_clear_dir(store_url.clone(), dir.clone());
                 }
                 for dropped in &to_drop {
                     if let Some(existing_partition) = existing_by_values.get(dropped)
                         && let Some(location) = &existing_partition.location
                     {
-                        dirs_to_clear.insert(parse_store_and_path(location)?);
+                        let (store_url, dir) = parse_store_and_path(location)?;
+                        insert_clear_dir(store_url, dir);
                     }
                 }
             }
         }
 
-        let mut seen_old: HashMap<ObjectStoreUrl, HashSet<Path>> = HashMap::new();
-        for (store_url, dir) in dirs_to_clear {
+        let mut seen_old: HashMap<(String, String), HashSet<Path>> = HashMap::new();
+        for ((store_id, dir), store_url) in dirs_to_clear {
             let store = ensure_store(context, &mut stores, &store_url)?;
-            let own = own_by_store.get(&store_url);
-            let protected = protected_dirs.get(&store_url);
-            let seen = seen_old.entry(store_url.clone()).or_default();
+            let own = own_by_store.get(&store_id);
+            let protected = protected_dirs.get(&store_id);
+            let seen = seen_old.entry(store_id.clone()).or_default();
             let is_table_root_full = matches!(overwrite, FileWriteOverwriteMode::Full)
-                && &store_url == table_store_url
+                && same_physical_store(&store_url, table_store_url)
                 && &dir == table_path;
 
             let mut objects = store.list(Some(&dir));
@@ -578,6 +663,10 @@ pub(crate) async fn delete_store_paths(
 
 /// Publishes `src` to `dst` without deleting `src` on copy/stream paths so callers
 /// can record `dst` in their rollback set before removing `src`.
+///
+/// Only uses `ObjectStore::rename` when `use_atomic_rename` is true. On object stores
+/// like S3 where `rename` is implemented as copy-then-delete, uses `copy` directly so
+/// a delete failure cannot leave an untracked object at `dst`.
 pub(crate) async fn publish_object_to_store(
     source_store: &Arc<dyn ObjectStore>,
     source_store_url: &ObjectStoreUrl,
@@ -585,22 +674,44 @@ pub(crate) async fn publish_object_to_store(
     dest_store: &Arc<dyn ObjectStore>,
     dest_store_url: &ObjectStoreUrl,
     dst: &Path,
+    use_atomic_rename: bool,
 ) -> Result<PublishMoveOutcome> {
-    if source_store_url == dest_store_url {
-        match source_store.rename(src, dst).await {
-            Ok(()) => Ok(PublishMoveOutcome::Renamed),
-            Err(
-                object_store::Error::NotSupported { .. }
-                | object_store::Error::NotImplemented { .. },
-            ) => {
-                source_store.copy(src, dst).await?;
-                Ok(PublishMoveOutcome::Copied)
+    if same_physical_store(source_store_url, dest_store_url) {
+        if src == dst {
+            return Ok(PublishMoveOutcome::Renamed);
+        }
+        if use_atomic_rename {
+            match source_store.rename(src, dst).await {
+                Ok(()) => Ok(PublishMoveOutcome::Renamed),
+                Err(
+                    object_store::Error::NotSupported { .. }
+                    | object_store::Error::NotImplemented { .. },
+                ) => {
+                    source_store.copy(src, dst).await?;
+                    Ok(PublishMoveOutcome::Copied)
+                }
+                Err(e) => Err(e.into()),
             }
-            Err(e) => Err(e.into()),
+        } else {
+            source_store.copy(src, dst).await?;
+            Ok(PublishMoveOutcome::Copied)
         }
     } else {
         stream_copy_across_stores(source_store, src, dest_store, dst).await?;
         Ok(PublishMoveOutcome::Copied)
+    }
+}
+
+/// Checks whether a destination object exists after a failed move or copy so rollback can
+/// delete it if the server completed the write before returning an error.
+pub(crate) async fn probe_destination_exists(
+    dest_store: &Arc<dyn ObjectStore>,
+    dst: &Path,
+) -> Result<bool> {
+    match dest_store.head(dst).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -655,7 +766,8 @@ fn effective_csv_partition_options(
     effective
 }
 
-fn validate_csv_partition_options(
+fn validate_format_partition_options(
+    format: &str,
     values: &[String],
     partition_options: &[(String, String)],
     write_options: &[(String, String)],
@@ -668,14 +780,15 @@ fn validate_csv_partition_options(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.as_str());
-        let matches = if key.eq_ignore_ascii_case("header") {
-            actual.is_some_and(|v| v.trim().eq_ignore_ascii_case(expected.trim()))
-        } else {
-            actual == Some(expected.as_str())
-        };
+        let matches =
+            if key.eq_ignore_ascii_case("header") || key.eq_ignore_ascii_case("compression") {
+                actual.is_some_and(|v| v.trim().eq_ignore_ascii_case(expected.trim()))
+            } else {
+                actual == Some(expected.as_str())
+            };
         if !matches {
             return exec_err!(
-                "cannot write csv data into existing partition {:?} with incompatible option '{}' \
+                "cannot write {format} data into partition {:?} with incompatible option '{}' \
                 (partition expects '{}', writer uses '{}')",
                 values,
                 key,
@@ -738,6 +851,9 @@ pub(crate) fn join_raw_path(prefix: &Path, relative: &str) -> Result<Path> {
 }
 
 fn format_hadoop_location(origin: &str, dir_path: &Path) -> String {
+    // Hive/Glue storage descriptors store Hadoop Path strings where `%`, `#`, and `?` are
+    // literal in the path component. `sail_catalog::hive_format::file_source_location` escapes
+    // them back to RFC 3986 URLs when reading partition metadata.
     if dir_path.as_ref().is_empty() {
         format!("{origin}/")
     } else {
@@ -776,8 +892,9 @@ mod tests {
     use object_store::{ObjectStore, ObjectStoreExt};
 
     use super::{
-        PublishMoveOutcome, effective_csv_partition_options, matches_static_filter,
-        parse_partition_values, publish_object_to_store, validate_csv_partition_options,
+        PublishMoveOutcome, effective_csv_partition_options, format_hadoop_location,
+        matches_static_filter, parse_partition_values, parse_store_and_path,
+        publish_object_to_store, same_physical_store, validate_format_partition_options,
     };
 
     #[test]
@@ -798,7 +915,10 @@ mod tests {
         ];
         let write_opts = table_opts.clone();
         let inherited = effective_csv_partition_options(&table_opts, &[]);
-        assert!(validate_csv_partition_options(&["1".into()], &inherited, &write_opts).is_ok());
+        assert!(
+            validate_format_partition_options("csv", &["1".into()], &inherited, &write_opts)
+                .is_ok()
+        );
 
         let pipe_write_opts = vec![
             ("delimiter".into(), "|".into()),
@@ -808,19 +928,63 @@ mod tests {
             ("nullValue".into(), "".into()),
         ];
         assert!(
-            validate_csv_partition_options(&["1".into()], &inherited, &pipe_write_opts).is_err()
+            validate_format_partition_options("csv", &["1".into()], &inherited, &pipe_write_opts)
+                .is_err()
         );
 
         let overridden =
             effective_csv_partition_options(&table_opts, &[("delimiter".into(), "|".into())]);
         assert!(
-            validate_csv_partition_options(&["1".into()], &overridden, &pipe_write_opts).is_ok()
+            validate_format_partition_options("csv", &["1".into()], &overridden, &pipe_write_opts)
+                .is_ok()
         );
-        assert!(validate_csv_partition_options(&["1".into()], &overridden, &write_opts).is_err());
+        assert!(
+            validate_format_partition_options("csv", &["1".into()], &overridden, &write_opts)
+                .is_err()
+        );
 
         let with_escape =
             effective_csv_partition_options(&table_opts, &[("escape".into(), "\\".into())]);
-        assert!(validate_csv_partition_options(&["1".into()], &with_escape, &write_opts).is_err());
+        assert!(
+            validate_format_partition_options("csv", &["1".into()], &with_escape, &write_opts)
+                .is_err()
+        );
+
+        let uncompressed = vec![("compression".into(), "UNCOMPRESSED".into())];
+        let gzip = vec![("compression".into(), "GZIP".into())];
+        assert!(
+            validate_format_partition_options("csv", &["1".into()], &uncompressed, &gzip).is_err()
+        );
+        assert!(validate_format_partition_options("csv", &["1".into()], &gzip, &gzip).is_ok());
+    }
+
+    #[test]
+    fn format_hadoop_location_roundtrips_through_hive_file_source_location() {
+        let local = object_store::local::LocalFileSystem::new();
+        let table_base = Path::from_url_path("/tmp/table%231").unwrap();
+        for value in ["ok", "a/b", "50%", "a%2Fb", "é", "a#b", "a?b", "a#b?c"] {
+            let part_dir = table_base.clone().join(format!("s={value}"));
+            let hadoop_loc = format_hadoop_location("file://", &part_dir);
+            let url_loc = sail_catalog::hive_format::file_source_location(hadoop_loc);
+            let (_, parsed_part_dir) = parse_store_and_path(&url_loc).unwrap();
+            assert_eq!(parsed_part_dir, part_dir, "value={value}");
+            assert_eq!(
+                local.path_to_filesystem(&parsed_part_dir).unwrap(),
+                local.path_to_filesystem(&part_dir).unwrap(),
+                "value={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_physical_store_normalizes_s3_and_gcs_aliases() {
+        let s3 = ObjectStoreUrl::parse("s3://my-bucket").unwrap();
+        let s3a = ObjectStoreUrl::parse("s3a://my-bucket").unwrap();
+        let s3n = ObjectStoreUrl::parse("s3n://MY-BUCKET").unwrap();
+        let other = ObjectStoreUrl::parse("s3://other-bucket").unwrap();
+        assert!(same_physical_store(&s3, &s3a));
+        assert!(same_physical_store(&s3, &s3n));
+        assert!(!same_physical_store(&s3, &other));
     }
 
     #[test]
@@ -850,7 +1014,7 @@ mod tests {
             .unwrap();
 
         let outcome = publish_object_to_store(
-            &src_store, &src_url, &src_path, &dst_store, &dst_url, &dst_path,
+            &src_store, &src_url, &src_path, &dst_store, &dst_url, &dst_path, false,
         )
         .await
         .unwrap();
@@ -863,5 +1027,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(copied.as_ref(), payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn publish_object_to_store_non_atomic_uses_copy_and_preserves_same_key() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let s3_url = ObjectStoreUrl::parse("s3://bucket").unwrap();
+        let s3a_url = ObjectStoreUrl::parse("s3a://bucket").unwrap();
+        let src_path = Path::from("tbl/._sail_staging/part.csv");
+        let dst_path = Path::from("tbl/p=1/part.csv");
+        store
+            .put(&src_path, b"1,a\n".as_slice().into())
+            .await
+            .unwrap();
+
+        // Non-atomic store (`use_atomic_rename = false`) must copy and keep `src` until caller deletes it.
+        let outcome = publish_object_to_store(
+            &store, &s3_url, &src_path, &store, &s3a_url, &dst_path, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, PublishMoveOutcome::Copied);
+        assert!(store.head(&src_path).await.is_ok());
+        assert!(store.head(&dst_path).await.is_ok());
+
+        // Same physical store and same key must be a no-op returning `Renamed` so caller never deletes `dst`.
+        let noop = publish_object_to_store(
+            &store, &s3_url, &dst_path, &store, &s3a_url, &dst_path, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(noop, PublishMoveOutcome::Renamed);
+        assert!(store.head(&dst_path).await.is_ok());
     }
 }

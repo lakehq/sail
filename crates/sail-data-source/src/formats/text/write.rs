@@ -49,4 +49,14 @@ impl WriteFormat for TextWriteFormat {
             input.sort_order,
         )))
     }
+
+    fn catalog_write_options(&self) -> Vec<(String, String)> {
+        let compression = self
+            .options
+            .clone()
+            .into_table_options()
+            .map(|o| o.compression.to_string())
+            .unwrap_or_else(|_| self.options.compression.clone());
+        vec![("compression".to_string(), compression)]
+    }
 }

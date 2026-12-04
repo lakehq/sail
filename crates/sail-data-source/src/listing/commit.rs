@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Formatter;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use datafusion::arrow::array::{
@@ -38,7 +39,7 @@ use uuid::Uuid;
 use crate::listing::catalog_commit::{
     PreparedCatalogCommit, PublishMoveOutcome, delete_objects_by_store,
     execute_catalog_table_replace, finalize_catalog_partitions, is_commit_state_unknown,
-    prepare_catalog_commit, publish_object_to_store,
+    prepare_catalog_commit, probe_destination_exists, publish_object_to_store, same_physical_store,
 };
 use crate::listing::staged_commit::{AbortedStagedWriteCleanup, StagedFileWriteCommitExec};
 use crate::listing::staging::{
@@ -982,10 +983,11 @@ impl WriteCommit {
         table_store_url: ObjectStoreUrl,
         files: Vec<StagedFile>,
         prepared: PreparedCatalogCommit,
-    ) -> Result<bool> {
+        needs_leftover_sweep: Arc<AtomicBool>,
+    ) -> Result<()> {
         let table_store = Arc::clone(self.publisher.store());
+        let use_atomic_rename = matches!(self.publisher, Publisher::Rename { .. });
         let success_file = self.table_path.clone().join(SUCCESS_FILE_NAME);
-        let mut needs_leftover_sweep = false;
 
         if let Some(file) = files.iter().find(|file| !self.publisher.accepts(file)) {
             let loc = file.location.clone();
@@ -1008,6 +1010,7 @@ impl WriteCommit {
         let mut published: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
         let mut remaining: Vec<StagedFile> = Vec::new();
         let mut publish_error: Option<DataFusionError> = None;
+        let mut uncertain_dest: Option<(Arc<dyn ObjectStore>, ObjectStoreUrl, Path)> = None;
 
         for (idx, (file, (dest_store_url, dest_path))) in
             files.iter().zip(prepared.destinations.iter()).enumerate()
@@ -1016,7 +1019,8 @@ impl WriteCommit {
                 remaining.push(file.clone());
                 continue;
             }
-            if dest_store_url == &table_store_url && dest_path == &file.location {
+            if same_physical_store(dest_store_url, &table_store_url) && dest_path == &file.location
+            {
                 match self
                     .publisher
                     .publish(&self.table_path, &self.write_id, file)
@@ -1024,16 +1028,16 @@ impl WriteCommit {
                 {
                     Ok(()) => {
                         published
-                            .entry(dest_store_url.clone())
+                            .entry(table_store_url.clone())
                             .or_default()
-                            .push(dest_path.clone());
+                            .push(file.location.clone());
                     }
                     Err(e) => {
                         remaining.push(file.clone());
                         publish_error = Some(e);
                     }
                 }
-            } else if dest_store_url == &table_store_url
+            } else if same_physical_store(dest_store_url, &table_store_url)
                 && matches!(file.publish, Publish::Rename(_))
             {
                 let mut relocated = file.clone();
@@ -1045,7 +1049,7 @@ impl WriteCommit {
                 {
                     Ok(()) => {
                         published
-                            .entry(dest_store_url.clone())
+                            .entry(table_store_url.clone())
                             .or_default()
                             .push(dest_path.clone());
                     }
@@ -1078,6 +1082,7 @@ impl WriteCommit {
                             &dest_store,
                             dest_store_url,
                             dest_path,
+                            use_atomic_rename,
                         )
                         .await
                         {
@@ -1089,7 +1094,7 @@ impl WriteCommit {
                                 if outcome == PublishMoveOutcome::Copied
                                     && let Err(e) = table_store.delete(&staged_src).await
                                 {
-                                    needs_leftover_sweep = true;
+                                    needs_leftover_sweep.store(true, Ordering::Release);
                                     log::warn!(
                                         "failed to remove staged file {} after copy to {}: {e}",
                                         staged_src,
@@ -1098,6 +1103,11 @@ impl WriteCommit {
                                 }
                             }
                             Err(e) => {
+                                uncertain_dest = Some((
+                                    Arc::clone(&dest_store),
+                                    dest_store_url.clone(),
+                                    dest_path.clone(),
+                                ));
                                 remaining.push(file.clone());
                                 publish_error = Some(e);
                             }
@@ -1117,6 +1127,7 @@ impl WriteCommit {
                                     &dest_store,
                                     dest_store_url,
                                     dest_path,
+                                    false,
                                 )
                                 .await
                                 {
@@ -1144,6 +1155,11 @@ impl WriteCommit {
                                             .entry(table_store_url.clone())
                                             .or_default()
                                             .push(file.location.clone());
+                                        uncertain_dest = Some((
+                                            Arc::clone(&dest_store),
+                                            dest_store_url.clone(),
+                                            dest_path.clone(),
+                                        ));
                                         publish_error = Some(e);
                                     }
                                 }
@@ -1169,14 +1185,27 @@ impl WriteCommit {
                     .or_default()
                     .extend(extra_published);
             }
+            let mut probe_error: Option<DataFusionError> = None;
+            if let Some((dest_store, dest_store_url, dest_path)) = uncertain_dest {
+                match probe_destination_exists(&dest_store, &dest_path).await {
+                    Ok(true) => {
+                        published.entry(dest_store_url).or_default().push(dest_path);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        probe_error = Some(err);
+                    }
+                }
+            }
             let deleted = delete_objects_by_store(&prepared.stores, &context, &published).await;
-            let restored = match (deleted, prepared.has_success_file) {
-                (Ok(()), true) => table_store
+            let restored = match (deleted, probe_error, prepared.has_success_file) {
+                (Ok(()), None, true) => table_store
                     .put(&success_file, PutPayload::default())
                     .await
                     .map(|_| ())
                     .map_err(DataFusionError::from),
-                (other, _) => other,
+                (Ok(()), Some(probe_err), _) => Err(probe_err),
+                (other, _, _) => other,
             };
             return Err(match restored {
                 Ok(()) => error,
@@ -1252,7 +1281,7 @@ impl WriteCommit {
                     )
                 })?;
         }
-        Ok(needs_leftover_sweep)
+        Ok(())
     }
 
     async fn commit_files_with_catalog(
@@ -1265,15 +1294,21 @@ impl WriteCommit {
     ) -> Result<()> {
         let commit = self.clone();
         run_to_end(async move {
+            let needs_leftover_sweep = Arc::new(AtomicBool::new(any_retried));
             let result = commit
                 .clone()
-                .publish_with_catalog(context, table_store_url, files, prepared)
+                .publish_with_catalog(
+                    context,
+                    table_store_url,
+                    files,
+                    prepared,
+                    Arc::clone(&needs_leftover_sweep),
+                )
                 .await;
-            let needs_sweep = any_retried || matches!(result, Ok(true));
-            if needs_sweep {
+            if needs_leftover_sweep.load(Ordering::Acquire) {
                 commit.remove_leftover().await;
             }
-            result.map(|_| ())
+            result
         })
         .await
         .map_err(NonRetryableError::wrap)
@@ -2239,6 +2274,7 @@ impl ExecutionPlan for FileWriteCommitExec {
                     &commit.overwrite,
                     &rel_files,
                     Some(SUCCESS_FILE_NAME),
+                    matches!(commit.publisher, Publisher::Multipart { .. }),
                 )
                 .await
                 {
@@ -4679,6 +4715,82 @@ mod tests {
         assert_eq!(store.list_count(), 2);
         assert_eq!(store.max_concurrent_ops(), 1);
         assert_eq!(store.objects().await?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_publish_with_catalog_preserves_multipart_file_across_s3_s3a_aliases() -> Result<()>
+    {
+        use object_store::memory::InMemory;
+        use object_store::multipart::MultipartStore;
+
+        let store = Arc::new(InMemory::new());
+        let s3_url = ObjectStoreUrl::parse("s3://bucket")?;
+        let s3a_url = ObjectStoreUrl::parse("s3a://bucket")?;
+        let table_path = Path::from("t");
+        let file_path = Path::from("t/p=1/part-0.parquet");
+
+        let multipart = Arc::clone(&store) as Arc<dyn MultipartStore>;
+        let upload_id = multipart.create_multipart(&file_path).await?;
+        let part = multipart
+            .put_part(&file_path, &upload_id, 0, b"PAR1dataPAR1".as_slice().into())
+            .await?;
+
+        let publisher = Publisher::Multipart {
+            store: Arc::clone(&store) as Arc<dyn ObjectStore>,
+            multipart,
+        };
+        let commit = WriteCommit {
+            publisher,
+            table_path: table_path.clone(),
+            write_id: WRITE_ID,
+            overwrite: FileWriteOverwriteMode::None,
+            write_success_file: true,
+            local_fs_root: false,
+        };
+        let context = Arc::new(TaskContext::default());
+        context
+            .runtime_env()
+            .register_object_store(s3_url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+        context
+            .runtime_env()
+            .register_object_store(s3a_url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+
+        let mut stores = BTreeMap::new();
+        stores.insert(s3_url.clone(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+        stores.insert(s3a_url.clone(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let prepared = PreparedCatalogCommit {
+            destinations: vec![(s3a_url.clone(), file_path.clone())],
+            stores,
+            old_files: BTreeMap::new(),
+            has_success_file: false,
+            replace_table: None,
+            to_create: vec![],
+            to_drop: vec![],
+            catalog_table: vec!["glue".into(), "db".into(), "t".into()],
+        };
+        let staged = vec![StagedFile {
+            location: file_path.clone(),
+            size: 12,
+            num_rows: 1,
+            publish: Publish::Multipart {
+                upload_id,
+                parts: vec![part.content_id],
+            },
+        }];
+
+        commit
+            .commit_files_with_catalog(context, s3_url, staged, false, prepared)
+            .await?;
+
+        let data = store.get(&file_path).await?.bytes().await?;
+        assert_eq!(data.as_ref(), b"PAR1dataPAR1");
+        assert!(
+            store
+                .head(&table_path.join(SUCCESS_FILE_NAME))
+                .await
+                .is_ok()
+        );
         Ok(())
     }
 }

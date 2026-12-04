@@ -924,8 +924,12 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
     state: dict[str, object] = {
         "inject_conflict_table": None,
         "conflict_location": None,
+        "conflict_serde": None,
+        "conflict_params": None,
         "fail_next_get_table_after_update": False,
         "saw_update_table": False,
+        "fail_next_update_table_invalid": False,
+        "recorded_ops": [],
     }
 
     class GlueFaultProxy(http.server.BaseHTTPRequestHandler):
@@ -933,19 +937,39 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length)
             target = self.headers.get("X-Amz-Target", "")
+            recorded = state["recorded_ops"]
+            assert isinstance(recorded, list)
+            recorded.append(target)
 
             if target == "AWSGlue.BatchCreatePartition" and state["inject_conflict_table"]:
                 table_name = state["inject_conflict_table"]
                 conflict_loc = state["conflict_location"]
+                conflict_serde = state["conflict_serde"]
+                conflict_params = state["conflict_params"]
                 state["inject_conflict_table"] = None
+                state["conflict_serde"] = None
+                state["conflict_params"] = None
+                sd: dict[str, object] = {"Location": conflict_loc}
+                if conflict_serde is not None:
+                    sd["SerdeInfo"] = conflict_serde
+                partition_input: dict[str, object] = {"Values": ["1"], "StorageDescriptor": sd}
+                if conflict_params is not None:
+                    partition_input["Parameters"] = conflict_params
                 glue.create_partition(
                     DatabaseName="test_db",
                     TableName=table_name,
-                    PartitionInput={
-                        "Values": ["1"],
-                        "StorageDescriptor": {"Location": conflict_loc},
-                    },
+                    PartitionInput=partition_input,
                 )
+
+            if target == "AWSGlue.UpdateTable" and state["fail_next_update_table_invalid"]:
+                state["fail_next_update_table_invalid"] = False
+                payload = b'{"__type":"InvalidInputException","message":"injected invalid update"}'
+                self.send_response(400)
+                self.send_header("Content-Type", "application/x-amz-json-1.1")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
 
             if target == "AWSGlue.GetTable" and state["fail_next_get_table_after_update"] and state["saw_update_table"]:
                 payload = b'{"__type":"InternalServiceException","message":"injected lookup failure"}'
@@ -1042,8 +1066,100 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
                     assert list((replace_root / "p=b").glob("*.parquet")) != []
                 finally:
                     proxy_spark.sql(f"DROP TABLE IF EXISTS {replace_table}")
+
+                # 3. Concurrent CSV partition creation at the same location with incompatible options must fail.
+                csv_conflict_name = "concurrent_csv_opt_conflict"
+                csv_conflict_table = f"test_db.{csv_conflict_name}"
+                csv_conflict_root = tmp_path / csv_conflict_name
+                proxy_spark.sql(
+                    f"CREATE TABLE {csv_conflict_table} (id INT, label STRING, p INT) USING csv "
+                    f"PARTITIONED BY (p) LOCATION '{csv_conflict_root.as_uri()}'"
+                )
+                try:
+                    state["inject_conflict_table"] = csv_conflict_name
+                    state["conflict_location"] = (csv_conflict_root / "p=1").as_uri()
+                    state["conflict_serde"] = {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": "|"},
+                    }
+                    with pytest.raises(Exception, match="incompatible option 'delimiter'"):
+                        proxy_spark.sql(f"INSERT INTO {csv_conflict_table} VALUES (1, 'one', 1)")
+                finally:
+                    proxy_spark.sql(f"DROP TABLE IF EXISTS {csv_conflict_table}")
+
+                # 4. Changing partition arity drops old partitions before UpdateTable and restores them if rejected.
+                arity_name = "replace_arity_order_and_restore"
+                arity_table = f"test_db.{arity_name}"
+                arity_root = tmp_path / arity_name
+                df_old = proxy_spark.createDataFrame([(1, "x")], "id INT, p STRING")
+                df_old.write.format("parquet").mode("overwrite").partitionBy("p").option(
+                    "path", arity_root.as_uri()
+                ).saveAsTable(arity_table)
+                try:
+                    state["recorded_ops"] = []
+                    state["fail_next_update_table_invalid"] = True
+                    df_new = proxy_spark.createDataFrame([(10, 2025, 1)], "k INT, yr INT, mo INT")
+                    with pytest.raises(Exception, match="injected invalid update"):
+                        df_new.write.format("parquet").mode("overwrite").partitionBy("yr", "mo").option(
+                            "path", arity_root.as_uri()
+                        ).saveAsTable(arity_table)
+                    ops = state["recorded_ops"]
+                    assert isinstance(ops, list)
+                    assert ops.index("AWSGlue.BatchDeletePartition") < ops.index("AWSGlue.UpdateTable")
+                    # Old partition and data must be restored after UpdateTable rejection.
+                    assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, arity_name)} == {("x",)}
+                    assert proxy_spark.table(arity_table).collect() == [(1, "x")]
+                finally:
+                    proxy_spark.sql(f"DROP TABLE IF EXISTS {arity_table}")
             finally:
                 proxy_spark.stop()
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_partition_values_with_hash_and_question_mark_roundtrip(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "hash_query_partitions"
+    table = f"test_db.{name}"
+    location = tmp_path / "dir#1"
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, s STRING) USING parquet PARTITIONED BY (s) LOCATION '{location.as_uri()}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'a#b'), (2, 'a?b')")
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("a#b",), ("a?b",)}
+        assert sorted(spark.table(table).collect()) == [(1, "a#b"), (2, "a?b")]
+
+        # A second append into the same partitions must resolve their registered locations cleanly.
+        spark.sql(f"INSERT INTO {table} VALUES (3, 'a#b'), (4, 'a?b')")
+        assert sorted(spark.table(table).collect()) == [
+            (1, "a#b"),
+            (2, "a?b"),
+            (3, "a#b"),
+            (4, "a?b"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("file_format", ["csv", "json"])
+def test_reject_incompatible_compression_append(spark, tmp_path, file_format):
+    name = f"mixed_compression_{file_format}"
+    table = f"test_db.{name}"
+    location = tmp_path / name
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, label STRING, p INT) USING {file_format} "
+        f"PARTITIONED BY (p) LOCATION '{location.as_uri()}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'one', 1)")
+        df = spark.createDataFrame([(2, "two", 1)], "id INT, label STRING, p INT")
+        with pytest.raises(Exception, match="incompatible option 'compression'"):
+            df.write.format(file_format).option("compression", "gzip").mode("append").insertInto(table)
+        # Table remains readable without mixed-compression errors.
+        assert spark.table(table).collect() == [(1, "one", 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

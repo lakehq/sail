@@ -39,4 +39,14 @@ impl WriteFormat for JsonWriteFormat {
             .create_writer_physical_plan(input.input, ctx, input.sink, input.sort_order)
             .await
     }
+
+    fn catalog_write_options(&self) -> Vec<(String, String)> {
+        let compression = self
+            .options
+            .clone()
+            .into_table_options()
+            .map(|o| o.compression.to_string())
+            .unwrap_or_else(|_| self.options.compression.clone());
+        vec![("compression".to_string(), compression)]
+    }
 }

@@ -38,11 +38,13 @@ use uuid::Uuid;
 use crate::listing::catalog_commit::{
     PreparedCatalogCommit, PublishMoveOutcome, delete_objects_by_store, delete_store_paths,
     execute_catalog_table_replace, finalize_catalog_partitions, is_commit_state_unknown,
-    is_staged_object, join_raw_path, prepare_catalog_commit, publish_object_to_store,
+    is_staged_object, join_raw_path, prepare_catalog_commit, probe_destination_exists,
+    publish_object_to_store,
 };
 use crate::listing::commit::{
     FileWriteOverwriteMode, WriteCommitGates, commit_state_unknown, count_schema, run_to_end,
 };
+use crate::listing::staging::Publisher;
 
 /// Returns the hidden staging directory path for a staged listing write.
 pub fn staging_directory_path(table_path: &Path, write_id: &Uuid) -> Path {
@@ -481,7 +483,15 @@ impl ObjectStore for AttemptStagingObjectStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+        let rewritten_prefix = prefix
+            .and_then(|p| self.rewrite_location(p))
+            .map(|(p, _)| p);
+        let rewritten_offset = self
+            .rewrite_location(offset)
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| offset.clone());
+        self.inner
+            .list_with_offset(rewritten_prefix.as_ref().or(prefix), &rewritten_offset)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -921,6 +931,7 @@ async fn prepare_staged_commit(
             overwrite,
             &unique_rels,
             None,
+            false,
         )
         .await?;
         let destinations = prepared.destinations.clone();
@@ -979,6 +990,10 @@ async fn publish_staged_commit(
 
     // Publish all replacement files before updating catalog metadata or deleting old files
     // so any publish failure can roll back cleanly and preserve existing table data.
+    let use_atomic_rename = matches!(
+        Publisher::try_new(context, table_store_url),
+        Ok(Publisher::Rename { .. })
+    );
     let mut published: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
     for (src, (dest_store_url, dst)) in staged_sources.into_iter().zip(destinations) {
         let dest_store = match stores.get(&dest_store_url) {
@@ -997,6 +1012,7 @@ async fn publish_staged_commit(
             &dest_store,
             &dest_store_url,
             &dst,
+            use_atomic_rename,
         )
         .await
         {
@@ -1008,6 +1024,22 @@ async fn publish_staged_commit(
                 }
             }
             Err(err) => {
+                match probe_destination_exists(&dest_store, &dst).await {
+                    Ok(true) => {
+                        published.entry(dest_store_url).or_default().push(dst);
+                    }
+                    Ok(false) => {}
+                    Err(probe_err) => {
+                        let _ = delete_objects_by_store(&stores, context, &published).await;
+                        return Err(commit_state_unknown(
+                            format!(
+                                "the files of the write could not be published ({err}), \
+                                and the destination state could not be verified"
+                            ),
+                            probe_err,
+                        ));
+                    }
+                }
                 return Err(rollback_staged_publish(&stores, context, &published, err).await);
             }
         }
@@ -1377,5 +1409,152 @@ mod tests {
         assert!(collect(commit, ctx).await.is_err());
         // The staged file must survive the failed commit attempt on a persisted shuffle.
         assert!(store.head(&good).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn staged_commit_rolls_back_destination_written_before_move_error() {
+        use std::fmt::{Display, Formatter};
+
+        use async_trait::async_trait;
+        use futures::stream::BoxStream;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        };
+
+        /// Wraps `InMemory` so `rename_opts` copies `from` to `to` and then fails (like S3
+        /// copy-then-delete failing on delete) so we verify rollback removes `to`.
+        #[derive(Debug)]
+        struct FailingAfterCopyStore {
+            inner: Arc<InMemory>,
+        }
+
+        impl Display for FailingAfterCopyStore {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                write!(f, "FailingAfterCopyStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for FailingAfterCopyStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                _options: RenameOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy(from, to).await?;
+                Err(object_store::Error::Generic {
+                    store: "FailingAfterCopyStore",
+                    source: "injected source delete failure after copy".into(),
+                })
+            }
+        }
+
+        let inner = Arc::new(InMemory::new());
+        let store: Arc<dyn ObjectStore> = Arc::new(FailingAfterCopyStore {
+            inner: Arc::clone(&inner),
+        });
+        let store_url = ObjectStoreUrl::parse("memory://fail-rename").unwrap();
+        let table_path = Path::from("tbl");
+        let write_id = Uuid::new_v4();
+        let staging = staging_directory_path(&table_path, &write_id);
+        let good = staging.clone().join("attempt-ok/p=a/good.json");
+        inner
+            .put(&good, b"{\"id\":1}\n".as_slice().into())
+            .await
+            .unwrap();
+
+        let batch = RecordBatch::try_new(
+            staged_writer_output_schema(),
+            vec![
+                Arc::new(UInt64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![Some(good.as_ref())])),
+                Arc::new(StringArray::from(vec![Some("p=a/good.json")])),
+            ],
+        )
+        .unwrap();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], staged_writer_output_schema(), None)
+                .unwrap();
+
+        let commit = Arc::new(StagedFileWriteCommitExec::new(
+            input,
+            store_url.clone(),
+            table_path.clone(),
+            write_id,
+            FileWriteOverwriteMode::None,
+            None,
+        ));
+        let context = Arc::new(TaskContext::default());
+        context
+            .runtime_env()
+            .register_object_store(store_url.as_ref(), store);
+
+        assert!(collect(commit, context).await.is_err());
+
+        // Rollback must have probed and deleted the destination written before `rename` failed.
+        let remaining: Vec<Path> = inner
+            .list(Some(&table_path))
+            .map_ok(|m| m.location)
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(remaining.is_empty(), "leaked objects: {remaining:?}");
     }
 }

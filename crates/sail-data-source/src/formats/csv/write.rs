@@ -51,12 +51,19 @@ impl WriteFormat for CsvWriteFormat {
             .escape
             .map(|c| c.to_string())
             .unwrap_or_default();
+        let compression = self
+            .options
+            .clone()
+            .into_table_options()
+            .map(|o| o.compression.to_string())
+            .unwrap_or_else(|_| self.options.compression.clone());
         vec![
             ("delimiter".to_string(), self.options.delimiter.to_string()),
             ("quote".to_string(), quote.to_string()),
             ("escape".to_string(), escape),
             ("header".to_string(), self.options.header.to_string()),
             ("nullValue".to_string(), self.options.null_value.clone()),
+            ("compression".to_string(), compression),
         ]
     }
 }
