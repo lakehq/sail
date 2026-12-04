@@ -1,0 +1,23 @@
+name = "Sail"
+version = "0.1.0"
+srcDir = "lean"
+defaultTargets = ["RustStd", "CommonUtils"]
+
+[[lean_lib]]
+name = "RustStd"
+globs = ["RustStd.+"]
+
+[[lean_lib]]
+name = "CommonUtils"
+srcDir = "scenarios/common-utils"
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/pereq-dev/aeneas"
+rev = "build-2b9e3ea"
+subDir = "backends/lean"
+
+[[require]]
+name = "hax"
+git = "https://github.com/cryspen/hax-lean"
+rev = "v0.3.41"
