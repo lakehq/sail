@@ -385,6 +385,19 @@ impl Protocol {
         self.supports_in_commit_timestamps() && table_properties.enable_in_commit_timestamps()
     }
 
+    /// Returns `true` if the table protocol supports the `domainMetadata` writer feature.
+    pub fn supports_domain_metadata(&self) -> bool {
+        self.min_writer_version() >= 7 && self.has_writer_feature(&TableFeature::DomainMetadata)
+    }
+
+    /// Returns `true` if the table protocol enables `domainMetadata` or any feature that
+    /// stores state in `domainMetadata` actions.
+    pub(crate) fn may_have_domain_metadata(&self) -> bool {
+        self.supports_domain_metadata()
+            || self.has_writer_feature(&TableFeature::RowTracking)
+            || self.has_writer_feature(&TableFeature::Clustering)
+    }
+
     pub(crate) fn table_features_for_upgrade(&self) -> (Vec<TableFeature>, Vec<TableFeature>) {
         let mut reader_features = self.reader_features().unwrap_or(&[]).to_vec();
         let mut writer_features = self.writer_features().unwrap_or(&[]).to_vec();
