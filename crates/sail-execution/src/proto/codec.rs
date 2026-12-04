@@ -8416,6 +8416,43 @@ mod tests {
             };
             cases.push(rest);
         }
+        for existing in [true, false] {
+            use sail_common_datafusion::catalog::*;
+            let mut cas = replacement.clone();
+            cas.catalog.existing = existing;
+            cas.catalog.require_existing = existing;
+            cas.base_metadata_file =
+                existing.then(|| "tmp/replacement-codec/metadata/00001-base.metadata.json".into());
+            if !existing {
+                cas.metadata.snapshots.clear();
+                cas.metadata.snapshot_log.clear();
+                cas.metadata.metadata_log.clear();
+                cas.metadata.refs.clear();
+            }
+            let execution = LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("hms".into()),
+                cas.catalog.catalog_table.clone(),
+                CatalogTableIdentity {
+                    table_id: None,
+                    table_uri: Some(cas.metadata.location.clone()),
+                },
+                LakehouseOperation::Write,
+                LakehouseFormat::Iceberg,
+                LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: TableLifecycle::External,
+                    pointer: MetadataPointerAuthority::CatalogPropertyCas,
+                    commit: CommitAuthority::IcebergMetadataLocationCas,
+                },
+                ScanAuthority::ClientLakeSource,
+            );
+            cas.catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+                metadata_location: existing.then(|| {
+                    "file:///tmp/replacement-codec/metadata/00001-base.metadata.json".into()
+                }),
+                execution,
+            };
+            cases.push(cas);
+        }
         for replacement in cases {
             let expected =
                 serde_json::to_value(&replacement).map_err(|e| plan_datafusion_err!("{e}"))?;
