@@ -546,7 +546,7 @@ impl DeltaSnapshot {
             .into_iter()
             .flatten()
             .chain(self.protocol().writer_features().into_iter().flatten())
-            .any(|feature| matches!(feature, TableFeature::Unknown))
+            .any(|feature| matches!(feature, TableFeature::Unknown(_)))
         {
             return true;
         }
@@ -974,8 +974,12 @@ impl DeltaSnapshot {
         }
     }
 
-    fn row_tracking_high_water_mark(&self) -> DeltaResult<Option<i64>> {
-        let Some(domain) = self.domain_metadata().get("delta.rowTracking") else {
+    pub(crate) fn row_tracking_high_water_mark(&self) -> DeltaResult<Option<i64>> {
+        let Some(domain) = self
+            .domain_metadata()
+            .get("delta.rowTracking")
+            .filter(|domain| !domain.removed)
+        else {
             return Ok(None);
         };
         let configuration: Value = serde_json::from_str(&domain.configuration)?;
@@ -1949,8 +1953,11 @@ mod tests {
         let protocol = Protocol::new(
             3,
             7,
-            Some(vec![TableFeature::Unknown]),
-            Some(vec![TableFeature::AppendOnly, TableFeature::Unknown]),
+            Some(vec![TableFeature::Unknown("mystery".to_string())]),
+            Some(vec![
+                TableFeature::AppendOnly,
+                TableFeature::Unknown("mystery".to_string()),
+            ]),
         );
         let snapshot = Arc::new(test_snapshot(protocol, test_metadata([]), Vec::new()));
 
@@ -1967,7 +1974,7 @@ mod tests {
 
         assert!(matches!(
             err,
-            crate::spec::DeltaError::Unsupported(message) if message.contains("Unknown")
+            crate::spec::DeltaError::Unsupported(message) if message.contains("mystery")
         ));
     }
 
@@ -2076,5 +2083,40 @@ mod tests {
         assert_eq!(authoritative.version(), 0);
         assert_eq!(authoritative.protocol(), &protocol);
         assert_eq!(authoritative.metadata(), &metadata);
+    }
+
+    #[test]
+    fn row_tracking_high_water_mark_ignores_removed_tombstone() -> crate::spec::DeltaResult<()> {
+        let protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![
+                TableFeature::RowTracking,
+                TableFeature::DomainMetadata,
+            ]),
+        );
+        let removed_snapshot = test_snapshot(
+            protocol.clone(),
+            test_metadata([]),
+            vec![DomainMetadata {
+                domain: "delta.rowTracking".to_string(),
+                configuration: r#"{"rowIdHighWaterMark":42}"#.to_string(),
+                removed: true,
+            }],
+        );
+        assert_eq!(removed_snapshot.row_tracking_high_water_mark()?, None);
+
+        let active_snapshot = test_snapshot(
+            protocol,
+            test_metadata([]),
+            vec![DomainMetadata {
+                domain: "delta.rowTracking".to_string(),
+                configuration: r#"{"rowIdHighWaterMark":42}"#.to_string(),
+                removed: false,
+            }],
+        );
+        assert_eq!(active_snapshot.row_tracking_high_water_mark()?, Some(42));
+        Ok(())
     }
 }
