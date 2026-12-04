@@ -1101,19 +1101,11 @@ async fn test_table_storage_credentials_normalizes_s3a_and_abfss_schemes() {
             },
         ),
         (
-            "gcs://MyGcsBucket/tables/events",
+            "gcs://mygcsbucket/tables/events",
             "gs://mygcsbucket/tables",
             serde_json::json!({"gcs.oauth-token": "ya29.gcs-tok"}),
             StorageCredential::GcsOauth {
                 token: "ya29.gcs-tok".to_string(),
-            },
-        ),
-        (
-            "abfss://container@MyAccount.dfs.core.windows.net/tables/events",
-            "abfs://container@myaccount.dfs.core.windows.net/tables",
-            serde_json::json!({"azure.sas-token": "sv=2024&sig=xyz"}),
-            StorageCredential::AzureSas {
-                token: "sv=2024&sig=xyz".to_string(),
             },
         ),
     ] {
@@ -1152,50 +1144,67 @@ async fn test_table_storage_credentials_normalizes_s3a_and_abfss_schemes() {
     }
 }
 
-/// P1d: S3 bucket names preserve exact case so a credential issued for `s3://testbucket/...`
-/// is NOT mis-bound onto a table at `s3://TestBucket/...`.
+/// S3, GCS, and Azure authorities preserve exact case so a credential issued for one
+/// bucket/account casing is NOT mis-bound onto a table with different casing.
 #[tokio::test]
-async fn test_table_storage_credentials_preserves_s3_bucket_case() {
-    let server = MockServer::start().await;
-    mount_delta_config_ok(&server).await;
-    mount_table_credentials(
-        &server,
-        "READ",
-        ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "storage-credentials": [{
-                "prefix": "s3://testbucket/wh/t_uc_cross_case_p1d",
-                "operation": "READ",
-                "expiration-time-ms": 10,
-                "config": {
-                    "s3.access-key-id": "KEY_WRONG_UC_LOWER",
-                    "s3.secret-access-key": "secret-lower"
-                }
-            }]
-        })),
-    )
-    .await;
-    let provider = mock_provider(&server, "main");
-    let database = Namespace::try_from(vec!["default"]).unwrap();
-    let err = provider
-        .get_table_storage_credentials(
-            &database,
-            "events",
-            TableStorageCredentialsRequest {
-                location: "s3://TestBucket/wh/t_uc_cross_case_p1d".to_string(),
-                access: StorageAccess::Read,
-                staging_table_id: None,
-                s3_defaults: None,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            &err,
-            CatalogError::CredentialUnavailable(msg)
-                if msg.contains("s3://testbucket/wh/t_uc_cross_case_p1d")
-                    && msg.contains("s3://TestBucket/wh/t_uc_cross_case_p1d")
+async fn test_table_storage_credentials_preserves_cloud_authority_case() {
+    for (prefix, location, config) in [
+        (
+            "s3://testbucket/wh/t_uc_cross_case",
+            "s3://TestBucket/wh/t_uc_cross_case",
+            serde_json::json!({
+                "s3.access-key-id": "KEY_WRONG_UC_LOWER",
+                "s3.secret-access-key": "secret-lower"
+            }),
         ),
-        "expected CredentialUnavailable for mismatched S3 bucket case, got: {err:?}"
-    );
+        (
+            "gs://mygcsbucket/wh/t_uc_cross_case",
+            "gcs://MyGcsBucket/wh/t_uc_cross_case",
+            serde_json::json!({"gcs.oauth-token": "ya29.gcs-wrong"}),
+        ),
+        (
+            "abfs://container@myaccount.dfs.core.windows.net/wh/t_uc_cross_case",
+            "abfss://container@MyAccount.dfs.core.windows.net/wh/t_uc_cross_case",
+            serde_json::json!({"azure.sas-token": "sv=2024&sig=wrong"}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        mount_table_credentials(
+            &server,
+            "READ",
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "storage-credentials": [{
+                    "prefix": prefix,
+                    "operation": "READ",
+                    "expiration-time-ms": 10,
+                    "config": config
+                }]
+            })),
+        )
+        .await;
+        let provider = mock_provider(&server, "main");
+        let database = Namespace::try_from(vec!["default"]).unwrap();
+        let err = provider
+            .get_table_storage_credentials(
+                &database,
+                "events",
+                TableStorageCredentialsRequest {
+                    location: location.to_string(),
+                    access: StorageAccess::Read,
+                    staging_table_id: None,
+                    s3_defaults: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CatalogError::CredentialUnavailable(msg)
+                    if msg.contains(prefix) && msg.contains(location)
+            ),
+            "expected CredentialUnavailable for mismatched authority case ({prefix} vs {location}), got: {err:?}"
+        );
+    }
 }

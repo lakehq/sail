@@ -725,7 +725,7 @@ async fn multipart_store_preserved_for_vended_and_non_vended_paths_in_same_bucke
 }
 
 #[tokio::test]
-async fn canonical_scheme_and_host_case_share_routes_across_cloud_aliases() {
+async fn canonical_scheme_shares_routes_and_preserves_authority_case() {
     let session_registry = Arc::new(registry());
     let (stores, read, write, _) = memory_stores();
     let stores = stores.with_dynamic_registry(Arc::clone(&session_registry));
@@ -784,25 +784,29 @@ async fn canonical_scheme_and_host_case_share_routes_across_cloud_aliases() {
     };
     assert!(stores.credentials(&wrong_case_request).await.is_err());
 
-    // `abfs://` and `abfss://` share routes and negative cache entries across host case.
-    let abfs = Url::parse("abfs://container@account.dfs.core.windows.net/warehouse/t").unwrap();
-    let abfss_upper =
-        Url::parse("abfss://container@MyAccount.dfs.core.windows.net/warehouse/t/").unwrap();
-    let abfs_upper_match =
+    // `abfs://` and `abfss://` share routes and negative cache entries for identical
+    // authorities while keeping different authority case distinct.
+    let abfs_other = Url::parse("abfs://container@other.dfs.core.windows.net/warehouse/t").unwrap();
+    let abfss_lower =
+        Url::parse("abfss://container@myaccount.dfs.core.windows.net/warehouse/t/").unwrap();
+    let abfs_lower =
         Url::parse("abfs://container@myaccount.dfs.core.windows.net/warehouse/t").unwrap();
+    let abfss_upper =
+        Url::parse("abfss://container@MyAccount.dfs.core.windows.net/warehouse/t").unwrap();
     stores.set_not_issued(
-        &abfss_upper,
+        &abfss_lower,
         "az_table",
         StorageAccess::Read,
         Duration::from_secs(60),
     );
-    assert!(stores.is_not_issued(&abfs_upper_match, "az_table", StorageAccess::Read));
-    assert!(stores.is_not_issued(&abfss_upper, "az_table", StorageAccess::Read));
-    assert!(!stores.is_not_issued(&abfs, "az_table", StorageAccess::Read));
+    assert!(stores.is_not_issued(&abfs_lower, "az_table", StorageAccess::Read));
+    assert!(stores.is_not_issued(&abfss_lower, "az_table", StorageAccess::Read));
+    assert!(!stores.is_not_issued(&abfss_upper, "az_table", StorageAccess::Read));
+    assert!(!stores.is_not_issued(&abfs_other, "az_table", StorageAccess::Read));
     stores
         .install(
             session_registry.as_ref(),
-            &abfss_upper,
+            &abfss_lower,
             "az_table",
             TableStorageCredentials {
                 credential: StorageCredential::AzureSas {
@@ -814,20 +818,27 @@ async fn canonical_scheme_and_host_case_share_routes_across_cloud_aliases() {
             fetch.clone(),
         )
         .unwrap();
-    assert!(stores.contains(&abfs_upper_match, "az_table"));
-    assert!(stores.contains(&abfss_upper, "az_table"));
+    assert!(stores.contains(&abfs_lower, "az_table"));
+    assert!(stores.contains(&abfss_lower, "az_table"));
+    assert!(!stores.contains(&abfss_upper, "az_table"));
     assert!(Arc::ptr_eq(
-        &session_registry.get_store(&abfs_upper_match).unwrap(),
+        &session_registry.get_store(&abfs_lower).unwrap(),
+        &session_registry.get_store(&abfss_lower).unwrap(),
+    ));
+    assert!(!Arc::ptr_eq(
+        &session_registry.get_store(&abfs_lower).unwrap(),
         &session_registry.get_store(&abfss_upper).unwrap(),
     ));
 
-    // `gcs://` and `gs://` share routes across host case.
-    let gcs_upper = Url::parse("gcs://MyGcsBucket/warehouse/g").unwrap();
+    // `gcs://` and `gs://` share routes for matching bucket case while keeping
+    // different bucket case distinct.
+    let gcs_lower = Url::parse("gcs://mygcsbucket/warehouse/g").unwrap();
     let gs_lower = Url::parse("gs://mygcsbucket/warehouse/g/").unwrap();
+    let gs_upper = Url::parse("gs://MyGcsBucket/warehouse/g").unwrap();
     stores
         .install(
             session_registry.as_ref(),
-            &gcs_upper,
+            &gcs_lower,
             "gcs_table",
             TableStorageCredentials {
                 credential: StorageCredential::GcsOauth {
@@ -840,9 +851,14 @@ async fn canonical_scheme_and_host_case_share_routes_across_cloud_aliases() {
         )
         .unwrap();
     assert!(stores.contains(&gs_lower, "gcs_table"));
+    assert!(!stores.contains(&gs_upper, "gcs_table"));
     assert!(Arc::ptr_eq(
-        &session_registry.get_store(&gcs_upper).unwrap(),
+        &session_registry.get_store(&gcs_lower).unwrap(),
         &session_registry.get_store(&gs_lower).unwrap(),
+    ));
+    assert!(!Arc::ptr_eq(
+        &session_registry.get_store(&gs_lower).unwrap(),
+        &session_registry.get_store(&gs_upper).unwrap(),
     ));
 }
 

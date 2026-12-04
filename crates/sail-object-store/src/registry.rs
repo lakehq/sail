@@ -562,21 +562,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloud_host_case_normalization_shares_store_and_multipart() {
+    async fn gcs_and_azure_authority_case_is_preserved_in_object_store_keys() {
         let registry = test_registry();
 
-        let gs_upper = Url::parse("gcs://MyGcsBucket/a").unwrap();
-        let gs_lower = Url::parse("gs://mygcsbucket/b").unwrap();
-        assert!(Arc::ptr_eq(
-            &registry.get_store(&gs_upper).unwrap(),
-            &registry.get_store(&gs_lower).unwrap(),
-        ));
+        // GCS bucket names preserve exact case so an uppercase bucket URL never poisons
+        // the cached store for the valid lowercase bucket.
+        let gs_upper = Url::parse("gs://ANACONDA-PUBLIC-DATA/a").unwrap();
+        let gcs_upper = Url::parse("gcs://ANACONDA-PUBLIC-DATA/a").unwrap();
+        let gs_lower = Url::parse("gs://anaconda-public-data/a").unwrap();
+        let gcs_lower = Url::parse("gcs://anaconda-public-data/b").unwrap();
 
+        assert_ne!(
+            ObjectStoreKey::new(&gs_upper, None),
+            ObjectStoreKey::new(&gs_lower, None)
+        );
+        assert_ne!(
+            ObjectStoreKey::new(&gcs_upper, None),
+            ObjectStoreKey::new(&gs_lower, None)
+        );
+        assert_eq!(
+            ObjectStoreKey::new(&gcs_lower, None),
+            ObjectStoreKey::new(&gs_lower, None)
+        );
+        assert_eq!(
+            ObjectStoreKey::new(&gcs_upper, None),
+            ObjectStoreKey::new(&gs_upper, None)
+        );
+
+        let (gs_upper_store, _) = registry.get_store_with_multipart(&gs_upper).unwrap();
+        let (gs_lower_store, gs_lower_mp) = registry.get_store_with_multipart(&gs_lower).unwrap();
+        let (gcs_lower_store, gcs_lower_mp) =
+            registry.get_store_with_multipart(&gcs_lower).unwrap();
+        assert!(!Arc::ptr_eq(&gs_upper_store, &gs_lower_store));
+        assert!(Arc::ptr_eq(&gs_lower_store, &gcs_lower_store));
+        assert!(gs_lower_mp.is_some() && gcs_lower_mp.is_some());
+
+        // Azure preserves exact authority case (both account/host and container-only forms)
+        // while still sharing stores across `abfs`/`abfss` for identical authorities.
         let az_upper = Url::parse("abfss://container@MyAccount.dfs.core.windows.net/a").unwrap();
         let az_lower = Url::parse("abfs://container@myaccount.dfs.core.windows.net/b").unwrap();
-        assert!(Arc::ptr_eq(
+        let az_lower_alias =
+            Url::parse("abfss://container@myaccount.dfs.core.windows.net/c").unwrap();
+        assert_ne!(
+            ObjectStoreKey::new(&az_upper, None),
+            ObjectStoreKey::new(&az_lower, None)
+        );
+        assert_eq!(
+            ObjectStoreKey::new(&az_lower, None),
+            ObjectStoreKey::new(&az_lower_alias, None)
+        );
+        assert!(!Arc::ptr_eq(
             &registry.get_store(&az_upper).unwrap(),
             &registry.get_store(&az_lower).unwrap(),
+        ));
+        assert!(Arc::ptr_eq(
+            &registry.get_store(&az_lower).unwrap(),
+            &registry.get_store(&az_lower_alias).unwrap(),
+        ));
+
+        let az_container_upper = Url::parse("abfs://MyContainer/a").unwrap();
+        let az_container_lower = Url::parse("abfs://mycontainer/a").unwrap();
+        assert_ne!(
+            ObjectStoreKey::new(&az_container_upper, None),
+            ObjectStoreKey::new(&az_container_lower, None)
+        );
+        assert!(!Arc::ptr_eq(
+            &registry.get_store(&az_container_upper).unwrap(),
+            &registry.get_store(&az_container_lower).unwrap(),
         ));
     }
 

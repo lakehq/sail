@@ -25,7 +25,8 @@ use sail_common_datafusion::catalog::managed::METADATA_LOCATION_KEY;
 use sail_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
     DatabaseStatus, IcebergRestTableSessionRef, ScanAuthority, ScopedTableStorageCredentials,
-    TableAccessSessionRef, TableColumnStatus, TableKind, TableStatus, TableStorageCredentials,
+    StorageCredential, TableAccessSessionRef, TableColumnStatus, TableKind, TableStatus,
+    TableStorageCredentials,
 };
 use sail_iceberg::utils::partition_transform::catalog_partition_field_from_iceberg;
 use sail_iceberg::{
@@ -2585,7 +2586,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         && selected.as_ref().is_some_and(|creds| {
                             matches!(
                                 &creds.credential,
-                                sail_common_datafusion::catalog::StorageCredential::S3 { endpoint, .. }
+                                StorageCredential::S3 { endpoint, .. }
                                     if endpoint.as_ref().is_none_or(|ep| ep.url.is_empty())
                             )
                         });
@@ -8860,7 +8861,7 @@ mod tests {
             );
         }
 
-        // Case 3 (O1): Fresh session where `/credentials` returns usable S3 keys without
+        // Case 3: Fresh session where `/credentials` returns usable S3 keys without
         // `s3.endpoint`, and fallback `LoadTableResult` returns a non-empty
         // `storage-credentials` list that does NOT cover `request.location` while
         // `LoadTableResult.config` carries `s3.endpoint`. Must preserve `/credentials`

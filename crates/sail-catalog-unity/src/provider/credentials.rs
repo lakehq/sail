@@ -105,11 +105,6 @@ impl UnityCatalogProvider {
     }
 }
 
-/// Returns the storage location in the form used to compare locations.
-pub(super) fn storage_location_key(location: &str) -> &str {
-    location.trim_end_matches('/')
-}
-
 /// Selects the credential with the longest prefix that covers the storage location
 /// among the credentials issued for the access, preferring a credential issued for
 /// exactly the access. A credential for reading and writing can be used for reading,
@@ -122,7 +117,7 @@ pub(super) fn select_storage_credentials(
     location: &str,
     access: StorageAccess,
 ) -> CatalogResult<Option<TableStorageCredentials>> {
-    let raw_location = storage_location_key(location);
+    let raw_location = location.trim_end_matches('/');
     let normalized_location = canonical_storage_location(raw_location);
     // The prefixes of the credentials that are not for the location.
     let mut other_prefixes = vec![];
@@ -131,7 +126,7 @@ pub(super) fn select_storage_credentials(
         .unwrap_or_default()
         .into_iter()
         .filter_map(|item| {
-            let raw_prefix = storage_location_key(item.prefix.as_deref()?);
+            let raw_prefix = item.prefix.as_deref()?.trim_end_matches('/');
             let normalized_prefix = canonical_storage_location(raw_prefix);
             if !normalized_location
                 .strip_prefix(&normalized_prefix)
