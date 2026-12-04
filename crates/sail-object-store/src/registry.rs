@@ -33,11 +33,13 @@ pub type StoreWithMultipart = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartSto
 /// Returns the canonical `(scheme, authority)` key for `url`.
 ///
 /// Schemes are normalized via [`canonical_storage_scheme`]. For non-special cloud
-/// schemes (`s3`, `gs`, `abfs`, `wasb`), `url::Url` preserves ASCII host case, so
-/// the host portion of the authority is lowercased to match cloud/DNS semantics.
+/// schemes with case-insensitive DNS hosts (`gs`, `abfs`, `wasb`), `url::Url` preserves
+/// ASCII host case, so the host portion of the authority is lowercased. S3 preserves
+/// exact bucket name case because `parse_s3_url` passes the bucket name verbatim and
+/// S3-compatible stores can have case-sensitive bucket names.
 pub(crate) fn canonical_object_store_key(url: &Url) -> (String, String) {
     let scheme = canonical_storage_scheme(url.scheme()).into_owned();
-    let authority = if matches!(scheme.as_str(), "s3" | "gs" | "abfs" | "wasb") {
+    let authority = if matches!(scheme.as_str(), "gs" | "abfs" | "wasb") {
         normalize_authority_host(url)
     } else {
         url.authority().to_string()
@@ -604,13 +606,6 @@ mod tests {
     async fn cloud_host_case_normalization_shares_store_and_multipart() {
         let registry = test_registry();
 
-        let s3_upper = Url::parse("s3://MyBucket/a").unwrap();
-        let s3_lower = Url::parse("s3a://mybucket/b").unwrap();
-        let (s3_a, mp_a) = registry.get_store_with_multipart(&s3_upper).unwrap();
-        let (s3_b, mp_b) = registry.get_store_with_multipart(&s3_lower).unwrap();
-        assert!(Arc::ptr_eq(&s3_a, &s3_b));
-        assert!(mp_a.is_some() && mp_b.is_some());
-
         let gs_upper = Url::parse("gcs://MyGcsBucket/a").unwrap();
         let gs_lower = Url::parse("gs://mygcsbucket/b").unwrap();
         assert!(Arc::ptr_eq(
@@ -624,5 +619,31 @@ mod tests {
             &registry.get_store(&az_upper).unwrap(),
             &registry.get_store(&az_lower).unwrap(),
         ));
+    }
+
+    #[tokio::test]
+    async fn s3_bucket_case_is_preserved_in_object_store_keys() {
+        let registry = test_registry();
+
+        let s3_mixed = Url::parse("s3://TestBucket/a").unwrap();
+        let s3a_mixed = Url::parse("s3a://TestBucket/b").unwrap();
+        let s3_lower = Url::parse("s3://testbucket/b").unwrap();
+        let s3a_lower = Url::parse("s3a://testbucket/c").unwrap();
+
+        let (mixed_store, mixed_mp) = registry.get_store_with_multipart(&s3_mixed).unwrap();
+        let (mixed_alias_store, mixed_alias_mp) =
+            registry.get_store_with_multipart(&s3a_mixed).unwrap();
+        let (lower_store, lower_mp) = registry.get_store_with_multipart(&s3_lower).unwrap();
+        let (lower_alias_store, lower_alias_mp) =
+            registry.get_store_with_multipart(&s3a_lower).unwrap();
+
+        // Same bucket case shares store across s3/s3a aliases.
+        assert!(Arc::ptr_eq(&mixed_store, &mixed_alias_store));
+        assert!(Arc::ptr_eq(&lower_store, &lower_alias_store));
+        assert!(mixed_mp.is_some() && mixed_alias_mp.is_some());
+        assert!(lower_mp.is_some() && lower_alias_mp.is_some());
+
+        // Different bucket case MUST NOT collide.
+        assert!(!Arc::ptr_eq(&mixed_store, &lower_store));
     }
 }

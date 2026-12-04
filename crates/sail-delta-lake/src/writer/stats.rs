@@ -18,6 +18,7 @@ use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 use parquet_variant::{ObjectBuilder, VariantBuilder};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 
 use crate::conversion::ScalarExt;
 use crate::deletion_vector::z85;
@@ -118,7 +119,7 @@ fn path_starts_with(column_path: &[String], prefix: &[String], case_insensitive:
             .zip(prefix)
             .all(|(column_part, prefix_part)| {
                 if case_insensitive {
-                    column_part.eq_ignore_ascii_case(prefix_part)
+                    spark_case_insensitive_name_eq(column_part, prefix_part)
                 } else {
                     column_part == prefix_part
                 }
@@ -220,8 +221,8 @@ fn stats_from_metadata(
     } else {
         let limit = if selection.num_indexed_cols == -1 {
             num_columns
-        } else if selection.num_indexed_cols >= 0 {
-            min(selection.num_indexed_cols as usize, num_columns)
+        } else if let Ok(limit) = usize::try_from(selection.num_indexed_cols) {
+            min(limit, num_columns)
         } else {
             return Err(DeltaTableError::generic(
                 "delta.dataSkippingNumIndexedCols valid values are >=-1".to_string(),
@@ -1009,5 +1010,10 @@ mod tests {
         assert!(!path_starts_with(&column, &too_long, true));
         assert!(!path_starts_with(&column, &[], false));
         assert!(!path_starts_with(&column, &[], true));
+
+        let unicode_column = vec!["Café".to_string(), "Über".to_string()];
+        let unicode_lower = vec!["café".to_string(), "über".to_string()];
+        assert!(!path_starts_with(&unicode_column, &unicode_lower, false));
+        assert!(path_starts_with(&unicode_column, &unicode_lower, true));
     }
 }

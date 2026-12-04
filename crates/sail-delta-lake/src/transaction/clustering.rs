@@ -14,13 +14,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 
-use super::row_tracking::effective_protocol_and_metadata;
+use super::conflict_checker::WinningCommitSummary;
+use super::effective_protocol_and_metadata_for_commit;
 use crate::schema::column_mapping_mode;
 use crate::spec::{
-    ColumnMappingMode, ColumnName, CommitAction, DataType, DeltaError, DeltaOperation, DeltaResult,
-    DomainMetadata, Protocol, SaveMode, StructType, TableFeature,
+    Action, ColumnMappingMode, ColumnName, CommitAction, CommitConflictError, DataType, DeltaError,
+    DeltaOperation, DeltaResult, DomainMetadata, Metadata, Protocol, SaveMode, StructType,
+    TableFeature, TransactionError,
 };
 use crate::table::DeltaSnapshot;
 
@@ -78,7 +81,7 @@ fn has_column(schema: &StructType, mode: ColumnMappingMode, column: &ColumnName)
         let Some(field) = current.fields().find(|field| {
             let physical = field.physical_name(mode);
             if mode == ColumnMappingMode::None {
-                physical.eq_ignore_ascii_case(segment)
+                spark_case_insensitive_name_eq(physical, segment)
             } else {
                 physical == segment
             }
@@ -109,13 +112,15 @@ fn has_column(schema: &StructType, mode: ColumnMappingMode, column: &ColumnName)
 pub(super) fn finalize_clustering(
     actions: &mut Vec<CommitAction>,
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
+    protocol: &Protocol,
+    metadata: &Metadata,
     operation: &DeltaOperation,
 ) -> DeltaResult<()> {
-    let Some((protocol, metadata)) = effective_protocol_and_metadata(actions, read_snapshot) else {
-        return Ok(());
-    };
     if !protocol.has_writer_feature(&TableFeature::Clustering) {
         return Ok(());
+    }
+    if !protocol.has_writer_feature(&TableFeature::DomainMetadata) {
+        return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
     }
     if !metadata.partition_columns().is_empty() {
         return Err(DeltaError::Unsupported(
@@ -197,6 +202,93 @@ fn overwrites_table(operation: &DeltaOperation) -> bool {
     )
 }
 
+fn winning_clustering_columns(winning_commit: &WinningCommitSummary) -> Option<Vec<ColumnName>> {
+    let domain = winning_commit
+        .actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            Action::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN => Some(domain),
+            _ => None,
+        })?;
+    if domain.removed {
+        return Some(vec![]);
+    }
+    parse_clustering_columns(&domain.configuration)
+        .ok()
+        .map(|columns| columns.into_iter().map(ColumnName::new).collect())
+}
+
+fn drops_any_clustering_column(
+    metadata: &Metadata,
+    read_snapshot: &DeltaSnapshot,
+    winning_commit: &WinningCommitSummary,
+) -> bool {
+    let Ok(schema) = metadata.parse_schema() else {
+        return true;
+    };
+    let mode = column_mapping_mode(metadata.configuration());
+    let Ok(existing_columns) =
+        clustering_columns(read_snapshot.protocol(), read_snapshot.domain_metadata())
+    else {
+        return true;
+    };
+    let Some(winning_columns) = winning_clustering_columns(winning_commit) else {
+        return true;
+    };
+    existing_columns
+        .iter()
+        .chain(winning_columns.iter())
+        .any(|column| !has_column(&schema, mode, column))
+}
+
+/// Fails with `ConcurrentDomainMetadata("delta.clustering")` when a winning commit
+/// modified `delta.clustering` and this commit either emits `delta.clustering` (directly or
+/// via `finalize_clustering`) or adds data files to a clustered table whose stats were
+/// computed against the pre-conflict clustering columns.
+pub(super) fn check_concurrent_clustering_conflict(
+    read_snapshot: &DeltaSnapshot,
+    actions: &[CommitAction],
+    operation: &DeltaOperation,
+    winning_commit: &WinningCommitSummary,
+) -> Result<(), CommitConflictError> {
+    if !winning_commit
+        .domain_metadata_domains()
+        .contains(CLUSTERING_DOMAIN)
+    {
+        return Ok(());
+    }
+    let Some((protocol, metadata)) =
+        effective_protocol_and_metadata_for_commit(actions, Some(read_snapshot))
+    else {
+        return Ok(());
+    };
+    let snapshot_clustered = read_snapshot
+        .protocol()
+        .has_writer_feature(&TableFeature::Clustering);
+    let effective_clustered = protocol.has_writer_feature(&TableFeature::Clustering);
+    let local_emits_clustering = actions.iter().any(|action| {
+        matches!(action, CommitAction::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN)
+    }) || (effective_clustered
+        && (!snapshot_clustered
+            || replaces_table(operation)
+            || (overwrites_table(operation)
+                && actions
+                    .iter()
+                    .any(|action| matches!(action, CommitAction::Metadata(_)))
+                && drops_any_clustering_column(metadata, read_snapshot, winning_commit))));
+    let local_adds_files_to_clustered_table = (snapshot_clustered || effective_clustered)
+        && actions
+            .iter()
+            .any(|action| matches!(action, CommitAction::Add(_)));
+    if local_emits_clustering || local_adds_files_to_clustered_table {
+        return Err(CommitConflictError::ConcurrentDomainMetadata(
+            CLUSTERING_DOMAIN.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -210,7 +302,7 @@ mod tests {
 
     use super::*;
     use crate::delta_log::{CommitOrBytes, StorageConfig, default_logstore};
-    use crate::spec::{Action, ColumnMetadataKey, Metadata, MetadataValue, StructField};
+    use crate::spec::{Add, ColumnMetadataKey, MetadataValue, StructField};
 
     fn clustered_protocol(mapped: bool) -> Protocol {
         if mapped {
@@ -358,6 +450,8 @@ mod tests {
         finalize_clustering(
             &mut actions,
             Some(&snapshot),
+            &protocol,
+            &replacement_metadata,
             &replace_op(&protocol, &replacement_metadata),
         )?;
         assert_eq!(
@@ -414,6 +508,8 @@ mod tests {
             finalize_clustering(
                 &mut actions,
                 Some(&snapshot),
+                &protocol,
+                &replacement_metadata,
                 &replace_op(&protocol, &replacement_metadata),
             )?;
             assert_eq!(
@@ -449,7 +545,13 @@ mod tests {
 
         // INSERT OVERWRITE preserving schema keeps existing clustering columns untouched.
         let mut actions = vec![];
-        finalize_clustering(&mut actions, Some(&snapshot), &insert_overwrite_op())?;
+        finalize_clustering(
+            &mut actions,
+            Some(&snapshot),
+            snapshot.protocol(),
+            snapshot.metadata(),
+            &insert_overwrite_op(),
+        )?;
         assert!(clustering_domain_config(&actions).is_empty());
 
         // INSERT OVERWRITE with overwriteSchema keeping clustering column `id` (case-insensitively)
@@ -462,8 +564,14 @@ mod tests {
             vec![],
             HashMap::new(),
         )?;
-        let mut actions = vec![CommitAction::Metadata(keeping_metadata)];
-        finalize_clustering(&mut actions, Some(&snapshot), &insert_overwrite_op())?;
+        let mut actions = vec![CommitAction::Metadata(keeping_metadata.clone())];
+        finalize_clustering(
+            &mut actions,
+            Some(&snapshot),
+            snapshot.protocol(),
+            &keeping_metadata,
+            &insert_overwrite_op(),
+        )?;
         assert!(clustering_domain_config(&actions).is_empty());
 
         // Full overwrite with overwriteSchema dropping a clustering column resets
@@ -474,7 +582,13 @@ mod tests {
             HashMap::new(),
         )?;
         let mut actions = vec![CommitAction::Metadata(dropping_metadata.clone())];
-        finalize_clustering(&mut actions, Some(&snapshot), &insert_overwrite_op())?;
+        finalize_clustering(
+            &mut actions,
+            Some(&snapshot),
+            snapshot.protocol(),
+            &dropping_metadata,
+            &insert_overwrite_op(),
+        )?;
         assert_eq!(
             clustering_domain_config(&actions),
             vec![serde_json::json!({ "clusteringColumns": [] })]
@@ -486,10 +600,16 @@ mod tests {
             partition_by: None,
             predicate: Some("id > 0".to_string()),
         };
-        let mut actions = vec![CommitAction::Metadata(dropping_metadata)];
-        let err = finalize_clustering(&mut actions, Some(&snapshot), &conditional_overwrite_op)
-            .err()
-            .ok_or_else(|| DeltaError::generic("expected error"))?;
+        let mut actions = vec![CommitAction::Metadata(dropping_metadata.clone())];
+        let err = finalize_clustering(
+            &mut actions,
+            Some(&snapshot),
+            snapshot.protocol(),
+            &dropping_metadata,
+            &conditional_overwrite_op,
+        )
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected error"))?;
         assert!(
             matches!(&err, DeltaError::Unsupported(msg) if msg.contains("clustering columns (id)")),
             "{err:?}"
@@ -507,10 +627,16 @@ mod tests {
             CommitAction::Metadata(plain_metadata),
         ])
         .await?;
-        let mut actions = vec![CommitAction::Protocol(protocol)];
-        let err = finalize_clustering(&mut actions, Some(&plain_snapshot), &insert_overwrite_op())
-            .err()
-            .ok_or_else(|| DeltaError::generic("expected error"))?;
+        let mut actions = vec![CommitAction::Protocol(protocol.clone())];
+        let err = finalize_clustering(
+            &mut actions,
+            Some(&plain_snapshot),
+            &protocol,
+            plain_snapshot.metadata(),
+            &insert_overwrite_op(),
+        )
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected error"))?;
         assert!(
             matches!(
                 &err,
@@ -518,6 +644,167 @@ mod tests {
             ),
             "{err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_clustering_requires_domain_metadata_feature() -> DeltaResult<()> {
+        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::Clustering]));
+        let metadata = make_metadata(
+            vec![StructField::nullable("id", DataType::LONG)],
+            vec![],
+            HashMap::new(),
+        )?;
+        let mut actions = vec![
+            CommitAction::Protocol(protocol.clone()),
+            CommitAction::Metadata(metadata.clone()),
+        ];
+        let err = finalize_clustering(
+            &mut actions,
+            None,
+            &protocol,
+            &metadata,
+            &DeltaOperation::Create {
+                mode: SaveMode::ErrorIfExists,
+                location: "memory:///".to_string(),
+                protocol: Box::new(protocol.clone()),
+                metadata: Box::new(metadata.clone()),
+            },
+        )
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected DomainMetadata feature error"))?;
+        assert!(
+            matches!(
+                err,
+                DeltaError::Transaction(TransactionError::TableFeaturesRequired(
+                    TableFeature::DomainMetadata
+                ))
+            ),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn has_column_matches_unicode_case_insensitively_when_unmapped() -> DeltaResult<()> {
+        let schema = StructType::try_new([StructField::nullable("café", DataType::LONG)])?;
+        let column = ColumnName::new(["Café"]);
+        assert!(has_column(&schema, ColumnMappingMode::None, &column));
+        assert!(!has_column(&schema, ColumnMappingMode::Name, &column));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_clustering_conflict_checks_adds_and_domain_updates() -> DeltaResult<()> {
+        let protocol = clustered_protocol(false);
+        let metadata = make_metadata(
+            vec![
+                StructField::nullable("id", DataType::LONG),
+                StructField::nullable("region", DataType::STRING),
+            ],
+            vec![],
+            HashMap::new(),
+        )?;
+        let snapshot = snapshot_from_actions(&[
+            CommitAction::Protocol(protocol.clone()),
+            CommitAction::Metadata(metadata.clone()),
+            CommitAction::DomainMetadata(DomainMetadata {
+                domain: CLUSTERING_DOMAIN.to_string(),
+                configuration: r#"{"clusteringColumns":[["id"]]}"#.to_string(),
+                removed: false,
+            }),
+        ])
+        .await?;
+
+        let winning_commit = WinningCommitSummary {
+            actions: vec![Action::DomainMetadata(DomainMetadata {
+                domain: CLUSTERING_DOMAIN.to_string(),
+                configuration: r#"{"clusteringColumns":[["id"],["region"]]}"#.to_string(),
+                removed: false,
+            })],
+            commit_info: None,
+        };
+
+        // Adding a file against stale clustering columns must fail with ConcurrentDomainMetadata.
+        let add_actions = vec![CommitAction::Add(Add {
+            path: "part-0.parquet".to_string(),
+            size: 100,
+            modification_time: 0,
+            data_change: true,
+            ..Default::default()
+        })];
+        let err = check_concurrent_clustering_conflict(
+            &snapshot,
+            &add_actions,
+            &DeltaOperation::Write {
+                mode: SaveMode::Append,
+                partition_by: None,
+                predicate: None,
+            },
+            &winning_commit,
+        )
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected ConcurrentDomainMetadata error"))?;
+        assert!(
+            matches!(err, CommitConflictError::ConcurrentDomainMetadata(ref d) if d == CLUSTERING_DOMAIN),
+            "{err:?}"
+        );
+
+        // Empty REPLACE TABLE will emit delta.clustering in finalize_clustering and must conflict.
+        let replace_actions = vec![
+            CommitAction::Protocol(protocol.clone()),
+            CommitAction::Metadata(metadata.clone()),
+        ];
+        let err = check_concurrent_clustering_conflict(
+            &snapshot,
+            &replace_actions,
+            &replace_op(&protocol, &metadata),
+            &winning_commit,
+        )
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected ConcurrentDomainMetadata error"))?;
+        assert!(
+            matches!(err, CommitConflictError::ConcurrentDomainMetadata(ref d) if d == CLUSTERING_DOMAIN),
+            "{err:?}"
+        );
+
+        // Empty overwriteSchema dropping the newly added clustering column `region` must conflict.
+        let drop_region_metadata = make_metadata(
+            vec![StructField::nullable("id", DataType::LONG)],
+            vec![],
+            HashMap::new(),
+        )?;
+        let err = check_concurrent_clustering_conflict(
+            &snapshot,
+            &[CommitAction::Metadata(drop_region_metadata)],
+            &insert_overwrite_op(),
+            &winning_commit,
+        )
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected ConcurrentDomainMetadata error"))?;
+        assert!(
+            matches!(err, CommitConflictError::ConcurrentDomainMetadata(ref d) if d == CLUSTERING_DOMAIN),
+            "{err:?}"
+        );
+
+        // Pure Remove-only commit neither adds files nor emits delta.clustering, so it is allowed.
+        let remove_actions = vec![CommitAction::Remove(
+            Add {
+                path: "old.parquet".to_string(),
+                size: 100,
+                modification_time: 0,
+                data_change: true,
+                ..Default::default()
+            }
+            .into_remove(0),
+        )];
+        check_concurrent_clustering_conflict(
+            &snapshot,
+            &remove_actions,
+            &DeltaOperation::Delete { predicate: None },
+            &winning_commit,
+        )
+        .map_err(|err| DeltaError::Transaction(TransactionError::CommitConflict(err)))?;
         Ok(())
     }
 }

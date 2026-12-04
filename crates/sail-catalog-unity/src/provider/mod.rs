@@ -752,8 +752,16 @@ impl CatalogProvider for UnityCatalogProvider {
         } else {
             // The SQL planner supplies generated default locations for managed tables. Unity
             // managed table creation must use a staging location allocated by the catalog.
-            self.create_managed_staging_location(&client, &catalog_name, &schema_name, table)
-                .await?
+            match self
+                .create_managed_staging_location(&client, &catalog_name, &schema_name, table)
+                .await
+            {
+                Ok(location) => location,
+                Err(CatalogError::AlreadyExists(_, _)) if mode.ignore_if_exists() => {
+                    return self.get_table(database, table).await;
+                }
+                Err(e) => return Err(e),
+            }
         };
 
         let request = r#gen::CreateTable {
@@ -783,23 +791,20 @@ impl CatalogProvider for UnityCatalogProvider {
                 let table_info = response.inner;
                 self.table_info_to_table_status(table_info, &catalog_name, &schema_name, true)
             }
-            Err(e)
-                if mode.ignore_if_exists()
-                    && is_already_exists_error(&e, "TABLE_ALREADY_EXISTS") =>
-            {
-                self.get_table(database, table).await
-            }
-            Err(e) => {
-                if let Some(status) = e.status() {
-                    Err(CatalogError::External(format!(
-                        "Failed to create table: HTTP {status}: {e}"
-                    )))
+            Err(e) if is_already_exists_error(&e, "TABLE_ALREADY_EXISTS") => {
+                if mode.ignore_if_exists() {
+                    self.get_table(database, table).await
                 } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to create table: {e}"
-                    )))
+                    Err(CatalogError::AlreadyExists(
+                        CatalogObject::Table,
+                        quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+                    ))
                 }
             }
+            Err(e) => Err(request_error(
+                e.status(),
+                format!("Failed to create table: {e}"),
+            )),
         }
     }
 
@@ -917,7 +922,6 @@ impl CatalogProvider for UnityCatalogProvider {
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
         let status = self.get_table(database, table).await?;
-        ensure_table_access(&status)?;
         let resolved = self
             .resolve_lakehouse_table(database, table, &status, request)
             .await?;
@@ -931,6 +935,7 @@ impl CatalogProvider for UnityCatalogProvider {
         status: &TableStatus,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<LakehouseResolvedTable> {
+        ensure_table_access(status)?;
         let mut resolved = resolve_lakehouse_table_status(
             self.get_name(),
             request.catalog_table,
@@ -1091,7 +1096,7 @@ pub(super) fn request_error(status: Option<reqwest::StatusCode>, message: String
 /// Whether the error of creating an object says that the object exists.
 /// Some servers report it as a bad request with an error code for the kind of object,
 /// such as `SCHEMA_ALREADY_EXISTS`, instead of a conflict.
-fn is_already_exists_error<E>(error: &r#gen::ApiError<E>, error_code: &str) -> bool {
+pub(super) fn is_already_exists_error<E>(error: &r#gen::ApiError<E>, error_code: &str) -> bool {
     match error.status() {
         Some(reqwest::StatusCode::CONFLICT) => true,
         Some(reqwest::StatusCode::BAD_REQUEST) => {

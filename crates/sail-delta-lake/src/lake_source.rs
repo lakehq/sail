@@ -1213,14 +1213,13 @@ pub(crate) async fn plan_delta_write(
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
     }
 
-    // A statement that replaces an existing Unity managed table (`REPLACE TABLE`, or
+    // A statement that replaces an existing Unity Delta table (`REPLACE TABLE`, or
     // `createOrReplace` of a DataFrame) gives the table the definition of the statement in
-    // the commit that overwrites the data, as Delta Spark does: the schema and the
-    // partitioning of the query, and the properties and the comment of the statement.
-    // The statement replaces the table as a whole, so it never overwrites partitions
-    // dynamically.
+    // the commit that overwrites the data, as Delta Spark does: the properties and the
+    // comment of the statement (and, for catalog-managed tables, the schema and the
+    // partitioning of the query). The statement replaces the table as a whole, so it never
+    // overwrites partitions dynamically.
     let replaces_table = replace_table_metadata
-        && catalog_managed_write
         && table_exists
         && matches!(
             mode,
@@ -1228,7 +1227,9 @@ pub(crate) async fn plan_delta_write(
         );
     if replaces_table {
         mode = PhysicalSinkMode::Overwrite;
-        delta_options.overwrite_schema = true;
+        if catalog_managed_write {
+            delta_options.overwrite_schema = true;
+        }
     }
 
     let partition_by = if requested_partition_columns.is_empty() {
@@ -2411,17 +2412,25 @@ fn delta_create_table_metadata_configuration(
     let (options, properties): (Vec<_>, Vec<_>) = properties
         .into_iter()
         .partition(|(key, _)| key.starts_with("option."));
-    let table_properties = options
-        .into_iter()
-        .filter_map(|(key, value)| {
+    let mut configuration = canonicalize_and_validate_table_properties(
+        options.into_iter().filter_map(|(key, value)| {
             let key = key
                 .strip_prefix("option.")
                 .and_then(route_table_property_key)?;
             Some((key, value))
-        })
-        .chain(properties)
-        .collect::<HashMap<_, _>>();
-    canonicalize_and_validate_table_properties(&table_properties)
+        }),
+    )?;
+    for (key, value) in canonicalize_and_validate_table_properties(properties)? {
+        if let Some(existing) = configuration
+            .keys()
+            .find(|existing| existing.eq_ignore_ascii_case(&key) && **existing != key)
+            .cloned()
+        {
+            configuration.remove(&existing);
+        }
+        configuration.insert(key, value);
+    }
+    Ok(configuration)
 }
 
 /// Converts the Delta protocol required by Unity Catalog for a staged managed table.
@@ -2808,6 +2817,12 @@ fn is_delta_replace_retained_property(key: &str) -> bool {
     .any(|retained| key.eq_ignore_ascii_case(retained))
 }
 
+fn unity_fixed_property_matches(value: &str, required: &str) -> bool {
+    value == required
+        || ((required.eq_ignore_ascii_case("true") || required.eq_ignore_ascii_case("false"))
+            && value.eq_ignore_ascii_case(required))
+}
+
 /// Fails if the changes to the properties of a catalog-managed table set a property
 /// with a fixed value that the table has to another value, or remove it.
 /// A removal is a change with no value.
@@ -2827,7 +2842,7 @@ fn ensure_unity_fixed_properties_kept<'a>(
             continue;
         };
         match value {
-            Some(value) if value == required => {}
+            Some(value) if unity_fixed_property_matches(value, required) => {}
             Some(value) => {
                 return plan_err!(
                     "Unity Catalog requires the table property {key}={required} \
@@ -3040,7 +3055,8 @@ fn resolve_delta_metadata_configuration(
 pub fn split_delta_write_options_and_table_properties(
     options: Vec<OptionLayer>,
 ) -> Result<(Vec<OptionLayer>, HashMap<String, String>)> {
-    let mut table_properties = HashMap::new();
+    let mut option_table_properties = Vec::new();
+    let mut explicit_table_properties = Vec::new();
     let clean_options = options
         .into_iter()
         .map(|layer| match layer {
@@ -3052,7 +3068,11 @@ pub fn split_delta_write_options_and_table_properties(
                             "Delta write option `{CATALOG_TABLE_OPTION}` is reserved for internal use"
                         );
                     } else if let Some(property_key) = route_table_property_key(&key) {
-                        table_properties.insert(property_key, value);
+                        let property_key =
+                            crate::spec::properties::canonicalize_alter_table_property_key(
+                                &property_key,
+                            );
+                        option_table_properties.push((property_key, value));
                     } else {
                         clean_items.push((key, value));
                     }
@@ -3069,7 +3089,7 @@ pub fn split_delta_write_options_and_table_properties(
                     } else if key.to_ascii_lowercase().starts_with("delta.") {
                         let property_key =
                             crate::spec::properties::canonicalize_alter_table_property_key(&key);
-                        table_properties.insert(property_key, value);
+                        explicit_table_properties.push((property_key, value));
                     } else if key.starts_with("option.") {
                         // Write option from the OPTIONS clause; keep in clean items
                         // so the caller can resolve it as a data-source write option.
@@ -3077,7 +3097,7 @@ pub fn split_delta_write_options_and_table_properties(
                     } else {
                         // Custom user table property (e.g. from TBLPROPERTIES); include
                         // it in the Delta metadata configuration as-is.
-                        table_properties.insert(key, value);
+                        explicit_table_properties.push((key, value));
                     }
                 }
                 Ok((!clean_items.is_empty())
@@ -3089,6 +3109,21 @@ pub fn split_delta_write_options_and_table_properties(
         .into_iter()
         .flatten()
         .collect();
+    let mut table_properties =
+        HashMap::with_capacity(option_table_properties.len() + explicit_table_properties.len());
+    for (key, value) in option_table_properties {
+        table_properties.insert(key, value);
+    }
+    for (key, value) in explicit_table_properties {
+        if let Some(existing) = table_properties
+            .keys()
+            .find(|existing| existing.eq_ignore_ascii_case(&key) && **existing != key)
+            .cloned()
+        {
+            table_properties.remove(&existing);
+        }
+        table_properties.insert(key, value);
+    }
     Ok((clean_options, table_properties))
 }
 
@@ -4774,6 +4809,246 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn create_table_metadata_configuration_prefers_tblproperties_over_options_regardless_of_case()
+    -> Result<()> {
+        for _ in 0..32 {
+            let configuration = delta_create_table_metadata_configuration(vec![
+                ("option.delta.appendOnly".to_string(), "true".to_string()),
+                ("DELTA.APPENDONLY".to_string(), "false".to_string()),
+                ("option.delta.customKey".to_string(), "opt".to_string()),
+                ("DELTA.CUSTOMKEY".to_string(), "prop".to_string()),
+            ])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            assert_eq!(
+                configuration.get("delta.appendOnly").map(String::as_str),
+                Some("false")
+            );
+            assert_eq!(
+                configuration.get("DELTA.CUSTOMKEY").map(String::as_str),
+                Some("prop")
+            );
+            assert!(!configuration.contains_key("delta.customKey"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_delta_write_options_prefers_tblproperties_over_options() -> Result<()> {
+        // `write.rs` places `TablePropertyList` at index 0, before `OptionList`.
+        let options = vec![
+            OptionLayer::TablePropertyList {
+                items: vec![
+                    ("DELTA.APPENDONLY".to_string(), "false".to_string()),
+                    ("DELTA.CUSTOMKEY".to_string(), "prop".to_string()),
+                ],
+            },
+            OptionLayer::OptionList {
+                items: vec![
+                    ("delta.appendOnly".to_string(), "true".to_string()),
+                    ("delta.customKey".to_string(), "opt".to_string()),
+                    ("delta.enableChangeDataFeed".to_string(), "true".to_string()),
+                ],
+            },
+        ];
+        let (_clean, table_properties) = split_delta_write_options_and_table_properties(options)?;
+        assert_eq!(
+            table_properties.get("delta.appendOnly").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            table_properties.get("DELTA.CUSTOMKEY").map(String::as_str),
+            Some("prop")
+        );
+        assert!(!table_properties.contains_key("delta.customKey"));
+        assert_eq!(
+            table_properties
+                .get("delta.enableChangeDataFeed")
+                .map(String::as_str),
+            Some("true")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_unity_fixed_properties_kept_compares_booleans_case_insensitively() -> Result<()> {
+        let existing = HashMap::from([
+            (
+                "delta.enableDeletionVectors".to_string(),
+                "true".to_string(),
+            ),
+            ("delta.checkpointPolicy".to_string(), "v2".to_string()),
+        ]);
+        ensure_unity_fixed_properties_kept(
+            &existing,
+            [
+                ("delta.enableDeletionVectors", Some("TRUE")),
+                ("delta.checkpointPolicy", Some("v2")),
+            ],
+        )?;
+        let Err(err) = ensure_unity_fixed_properties_kept(
+            &existing,
+            [("delta.enableDeletionVectors", Some("FALSE"))],
+        ) else {
+            return plan_err!("expected changing delta.enableDeletionVectors to FALSE to fail");
+        };
+        assert!(err.to_string().contains("delta.enableDeletionVectors=true"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_replace_as_select_updates_comment_and_tblproperties() -> Result<()> {
+        use datafusion::common::ToDFSchema;
+        use datafusion::logical_expr::EmptyRelation;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::prelude::SessionContext;
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, LakehouseAuthority, LakehouseFormat,
+            MetadataPointerAuthority, ScanAuthority, TableLifecycle,
+        };
+
+        use crate::physical_plan::DeltaWriterExec;
+
+        let ctx = SessionContext::new();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let table_url = Url::parse("memory:///external-replace-props/")
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        ctx.runtime_env()
+            .register_object_store(&table_url, store.clone());
+
+        let schema = StructType::try_new(vec![
+            StructField::new("id", DeltaDataType::INTEGER, true),
+            StructField::new("name", DeltaDataType::STRING, true),
+        ])
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let protocol = Protocol::new(1, 2, None, None);
+        let metadata = Metadata::try_new(
+            None,
+            Some("old ext comment".to_string()),
+            schema,
+            vec![],
+            0,
+            HashMap::from([("custom.ext_old".to_string(), "oldval".to_string())]),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let log_store = create_logstore_with_object_store(store, table_url.clone(), StorageConfig)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store,
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: table_url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let arrow_schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int32, true),
+            Field::new("name", ArrowDataType::Utf8, true),
+        ]));
+        let logical_input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(arrow_schema.clone().to_dfschema()?),
+        });
+        let physical_input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(arrow_schema));
+
+        let execution = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("unity".to_string()),
+            vec![
+                "main".to_string(),
+                "default".to_string(),
+                "t_ext".to_string(),
+            ],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(table_url.to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Delta,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::StorageDiscovery,
+                commit: CommitAuthority::Filesystem,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let replacement = TableReplacement {
+            migration_backup: None,
+            catalog_table: execution.catalog_table.clone(),
+            authority: ReplacementAuthority::DeltaInPlaceReplace {
+                replace_metadata: true,
+                execution,
+            },
+            require_existing: true,
+            existing: true,
+            columns: vec![],
+            location: table_url.to_string(),
+            format: "delta".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            properties: vec![],
+            property_updates: vec![],
+            is_external: true,
+            initial_credentials: None,
+        };
+        let node = DeltaWriteNode::new(
+            Arc::new(logical_input.clone()),
+            DeltaWriteNodeOptions {
+                identity_columns_to_track: vec![],
+                output: CommandOutput::Empty,
+                path: table_url.to_string(),
+                mode: SinkMode::ReplaceTable(Box::new(replacement)),
+                partition_by: vec![],
+                bucket_by: None,
+                sort_order: vec![],
+                options: vec![OptionLayer::TablePropertyList {
+                    items: vec![
+                        ("custom.ext_new".to_string(), "newval".to_string()),
+                        ("comment".to_string(), "new ext comment".to_string()),
+                    ],
+                }],
+                lakehouse_table: None,
+                snapshot_pins: None,
+            },
+        );
+
+        let state = ctx.state();
+        let plan = plan_delta_write(&state, &logical_input, physical_input, &node).await?;
+        fn find_writer(plan: &Arc<dyn ExecutionPlan>) -> Option<&DeltaWriterExec> {
+            if let Some(writer) = plan.downcast_ref::<DeltaWriterExec>() {
+                return Some(writer);
+            }
+            plan.children().into_iter().find_map(find_writer)
+        }
+        let writer_exec = find_writer(&plan)
+            .ok_or_else(|| DataFusionError::Internal("expected DeltaWriterExec".to_string()))?;
+        let Some(DeltaOperation::Create { metadata, .. }) = &writer_exec.write_context().operation
+        else {
+            return Err(DataFusionError::Internal(
+                "expected DeltaOperation::Create".to_string(),
+            ));
+        };
+        assert_eq!(metadata.description(), Some("new ext comment"));
+        assert_eq!(
+            metadata
+                .configuration()
+                .get("custom.ext_new")
+                .map(String::as_str),
+            Some("newval")
+        );
+        assert!(!metadata.configuration().contains_key("custom.ext_old"));
         Ok(())
     }
 }

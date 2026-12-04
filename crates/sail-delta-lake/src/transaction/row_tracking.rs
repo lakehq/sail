@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::conflict_checker::WinningCommitSummary;
-use super::{protocol_has_writer_feature, table_property_enabled};
+use super::{
+    effective_protocol_and_metadata_for_commit, protocol_has_writer_feature, table_property_enabled,
+};
 use crate::spec::{
     Add, ColumnMappingMode, CommitAction, CommitConflictError, DeltaError, DeltaOperation,
     DeltaResult, DomainMetadata, Metadata, Protocol, SaveMode, StructType, TableFeature,
@@ -48,6 +50,13 @@ fn supports_row_tracking(protocol: &Protocol) -> bool {
 /// Whether the table configuration enables row tracking.
 pub(crate) fn row_tracking_enabled(configuration: &HashMap<String, String>) -> bool {
     table_property_enabled(configuration, ENABLE_ROW_TRACKING)
+}
+
+fn is_row_tracking_enabled(protocol: &Protocol, metadata: &Metadata) -> bool {
+    let configuration = metadata.configuration();
+    supports_row_tracking(protocol)
+        && row_tracking_enabled(configuration)
+        && !table_property_enabled(configuration, ROW_TRACKING_SUSPENDED)
 }
 
 /// Adds the names of the materialized row tracking columns to the configuration of a new
@@ -96,30 +105,34 @@ pub(crate) fn retain_for_replace(
     }
 }
 
+fn is_generated_materialized_column_key(key: &str) -> bool {
+    matches!(
+        key,
+        MATERIALIZED_ROW_ID_COLUMN_NAME | MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME
+    )
+}
+
 /// Whether two table configurations are the same, except for the generated names of the
 /// materialized row tracking columns.
 pub(crate) fn same_configuration_for_create(
     left: &HashMap<String, String>,
     right: &HashMap<String, String>,
 ) -> bool {
-    let without_generated_names = |configuration: &HashMap<String, String>| {
-        let mut configuration = configuration.clone();
-        configuration.remove(MATERIALIZED_ROW_ID_COLUMN_NAME);
-        configuration.remove(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME);
-        configuration
-    };
-    left == right || without_generated_names(left) == without_generated_names(right)
-}
-
-pub(super) fn effective_protocol_and_metadata<'a>(
-    actions: &'a [CommitAction],
-    read_snapshot: Option<&'a Arc<DeltaSnapshot>>,
-) -> Option<(&'a Protocol, &'a Metadata)> {
-    let protocol = CommitAction::last_protocol(actions)
-        .or_else(|| read_snapshot.map(|snapshot| snapshot.protocol()))?;
-    let metadata = CommitAction::last_metadata(actions)
-        .or_else(|| read_snapshot.map(|snapshot| snapshot.metadata()))?;
-    Some((protocol, metadata))
+    let mut left_count = 0usize;
+    for (key, value) in left {
+        if is_generated_materialized_column_key(key) {
+            continue;
+        }
+        if right.get(key) != Some(value) {
+            return false;
+        }
+        left_count += 1;
+    }
+    let right_count = right
+        .keys()
+        .filter(|key| !is_generated_materialized_column_key(key))
+        .count();
+    left_count == right_count
 }
 
 fn num_records(add: &Add) -> DeltaResult<i64> {
@@ -152,12 +165,11 @@ fn num_records(add: &Add) -> DeltaResult<i64> {
 pub(super) fn assign_row_tracking(
     actions: &mut Vec<CommitAction>,
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
+    protocol: &Protocol,
+    metadata: &Metadata,
     version: i64,
     operation: &DeltaOperation,
 ) -> DeltaResult<()> {
-    let Some((protocol, metadata)) = effective_protocol_and_metadata(actions, read_snapshot) else {
-        return Ok(());
-    };
     if !supports_row_tracking(protocol) {
         return Ok(());
     }
@@ -262,24 +274,24 @@ pub(super) fn assign_row_tracking(
     Ok(())
 }
 
-/// Fails if a winning commit added files while the commit turns row tracking on for a
-/// table that did not support it. Such a commit assigns row IDs to the files that it adds
-/// and removes the files of the table that it read, so a file that the winning commit
-/// added would stay in the table without row IDs.
+/// Fails if a winning commit added files while this commit transitions row tracking from
+/// inactive (unsupported, suspended, or disabled) to enabled. Such a commit assigns row IDs
+/// to the files that it adds and removes the files of the table that it read, so a file that
+/// the winning commit added could stay in the table without row IDs.
 pub(super) fn check_files_added_concurrently(
     read_snapshot: &DeltaSnapshot,
     actions: &[CommitAction],
     winning_commit: &WinningCommitSummary,
 ) -> Result<(), CommitConflictError> {
-    if supports_row_tracking(read_snapshot.protocol()) {
+    if is_row_tracking_enabled(read_snapshot.protocol(), read_snapshot.metadata()) {
         return Ok(());
     }
-    let protocol = CommitAction::last_protocol(actions);
-    let metadata = CommitAction::last_metadata(actions).unwrap_or_else(|| read_snapshot.metadata());
-    if protocol.is_some_and(supports_row_tracking)
-        && row_tracking_enabled(metadata.configuration())
-        && !winning_commit.added_files().is_empty()
-    {
+    let Some((protocol, metadata)) =
+        effective_protocol_and_metadata_for_commit(actions, Some(read_snapshot))
+    else {
+        return Ok(());
+    };
+    if is_row_tracking_enabled(protocol, metadata) && !winning_commit.added_files().is_empty() {
         return Err(CommitConflictError::ConcurrentAppend);
     }
     Ok(())
@@ -335,15 +347,11 @@ pub(super) fn validate_row_tracking(
             )));
         }
     }
-    if enabled {
-        if !supported {
-            return Err(TransactionError::TableFeaturesRequired(TableFeature::RowTracking).into());
-        }
-        if !protocol.has_writer_feature(&TableFeature::DomainMetadata) {
-            return Err(
-                TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into(),
-            );
-        }
+    if enabled && !supported {
+        return Err(TransactionError::TableFeaturesRequired(TableFeature::RowTracking).into());
+    }
+    if supported && !protocol.has_writer_feature(&TableFeature::DomainMetadata) {
+        return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
     }
     // The files of an existing table need row IDs before the table can track rows. A table
     // that is replaced, or overwritten as a whole, removes all of its files.
@@ -582,14 +590,16 @@ mod tests {
         };
         let fresh = add_file("fresh.parquet", 3);
         let mut actions = vec![
-            CommitAction::Protocol(protocol),
-            CommitAction::Metadata(metadata),
+            CommitAction::Protocol(protocol.clone()),
+            CommitAction::Metadata(metadata.clone()),
             CommitAction::Add(recommitted),
             CommitAction::Add(fresh),
         ];
         assign_row_tracking(
             &mut actions,
             None,
+            &protocol,
+            &metadata,
             4,
             &DeltaOperation::Delete { predicate: None },
         )?;
@@ -636,7 +646,7 @@ mod tests {
             let metadata = test_metadata(&config)?;
             let mut actions = vec![
                 CommitAction::Protocol(protocol.clone()),
-                CommitAction::Metadata(metadata),
+                CommitAction::Metadata(metadata.clone()),
                 CommitAction::DomainMetadata(DomainMetadata {
                     domain: ROW_TRACKING_DOMAIN.to_string(),
                     configuration: r#"{"rowIdHighWaterMark":99}"#.to_string(),
@@ -646,6 +656,8 @@ mod tests {
             let err = assign_row_tracking(
                 &mut actions,
                 None,
+                &protocol,
+                &metadata,
                 1,
                 &DeltaOperation::Write {
                     mode: SaveMode::Append,
@@ -678,6 +690,8 @@ mod tests {
         assign_row_tracking(
             &mut actions,
             None,
+            &protocol,
+            &metadata,
             1,
             &create_op(SaveMode::Overwrite, &protocol, &metadata),
         )?;
@@ -704,10 +718,131 @@ mod tests {
         assign_row_tracking(
             &mut actions,
             None,
+            &protocol,
+            &metadata,
             2,
             &DeltaOperation::Update { predicate: None },
         )?;
         assert_eq!(preserved_tag(&actions).as_deref(), Some("false"));
         Ok(())
+    }
+
+    #[test]
+    fn validate_enforces_row_tracking_and_domain_metadata_features() -> DeltaResult<()> {
+        let schema = test_schema()?;
+
+        // Suspended alone does not require the RowTracking writer feature (matching Delta Spark).
+        let plain_protocol = Protocol::new(1, 2, None, None);
+        let suspended_metadata = test_metadata(&[(ROW_TRACKING_SUSPENDED, "true")])?;
+        let op = create_op(
+            SaveMode::ErrorIfExists,
+            &plain_protocol,
+            &suspended_metadata,
+        );
+        validate_row_tracking(None, &plain_protocol, &suspended_metadata, &schema, &op)?;
+
+        // Enabled without RowTracking writer feature must be rejected.
+        let enabled_metadata = test_metadata(&[
+            (ENABLE_ROW_TRACKING, "true"),
+            (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
+            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
+        ])?;
+        let op = create_op(SaveMode::ErrorIfExists, &plain_protocol, &enabled_metadata);
+        let err = validate_row_tracking(None, &plain_protocol, &enabled_metadata, &schema, &op)
+            .err()
+            .ok_or_else(|| DeltaError::generic("expected RowTracking feature requirement error"))?;
+        assert!(
+            matches!(
+                err,
+                DeltaError::Transaction(TransactionError::TableFeaturesRequired(
+                    TableFeature::RowTracking
+                ))
+            ),
+            "{err:?}"
+        );
+
+        // Enabling both enableRowTracking and rowTrackingSuspended must be rejected even without
+        // the RowTracking writer feature.
+        let both_metadata = test_metadata(&[
+            (ENABLE_ROW_TRACKING, "true"),
+            (ROW_TRACKING_SUSPENDED, "true"),
+        ])?;
+        let op = create_op(SaveMode::ErrorIfExists, &plain_protocol, &both_metadata);
+        let err = validate_row_tracking(None, &plain_protocol, &both_metadata, &schema, &op)
+            .err()
+            .ok_or_else(|| DeltaError::generic("expected illegal property combination error"))?;
+        assert!(err.to_string().contains("cannot both be true"), "{err:?}");
+
+        // Supported-only, suspended, and enabled RowTracking without DomainMetadata must all fail.
+        let missing_dm_protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::RowTracking]));
+        for config in [
+            vec![],
+            vec![(ROW_TRACKING_SUSPENDED, "true")],
+            vec![
+                (ENABLE_ROW_TRACKING, "true"),
+                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
+                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
+            ],
+        ] {
+            let metadata = test_metadata(&config)?;
+            let op = create_op(SaveMode::ErrorIfExists, &missing_dm_protocol, &metadata);
+            let err = validate_row_tracking(None, &missing_dm_protocol, &metadata, &schema, &op)
+                .err()
+                .ok_or_else(|| {
+                    DeltaError::generic("expected DomainMetadata feature requirement error")
+                })?;
+            assert!(
+                matches!(
+                    err,
+                    DeltaError::Transaction(TransactionError::TableFeaturesRequired(
+                        TableFeature::DomainMetadata
+                    ))
+                ),
+                "{config:?}: {err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_configuration_for_create_ignores_only_generated_materialized_names() {
+        let left = HashMap::from([
+            (ENABLE_ROW_TRACKING.to_string(), "true".to_string()),
+            (
+                MATERIALIZED_ROW_ID_COLUMN_NAME.to_string(),
+                "_row-id-col-aaa".to_string(),
+            ),
+            (
+                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME.to_string(),
+                "_row-commit-version-col-bbb".to_string(),
+            ),
+        ]);
+        let right_same = HashMap::from([
+            (ENABLE_ROW_TRACKING.to_string(), "true".to_string()),
+            (
+                MATERIALIZED_ROW_ID_COLUMN_NAME.to_string(),
+                "_row-id-col-ccc".to_string(),
+            ),
+            (
+                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME.to_string(),
+                "_row-commit-version-col-ddd".to_string(),
+            ),
+        ]);
+        let right_extra = HashMap::from([
+            (ENABLE_ROW_TRACKING.to_string(), "true".to_string()),
+            ("delta.appendOnly".to_string(), "true".to_string()),
+        ]);
+        let right_different = HashMap::from([
+            (ENABLE_ROW_TRACKING.to_string(), "false".to_string()),
+            (
+                MATERIALIZED_ROW_ID_COLUMN_NAME.to_string(),
+                "_row-id-col-aaa".to_string(),
+            ),
+        ]);
+
+        assert!(same_configuration_for_create(&left, &right_same));
+        assert!(!same_configuration_for_create(&left, &right_extra));
+        assert!(!same_configuration_for_create(&right_extra, &left));
+        assert!(!same_configuration_for_create(&left, &right_different));
     }
 }

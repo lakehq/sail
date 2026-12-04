@@ -18,8 +18,8 @@ use sail_catalog::lakehouse::{
     LakehouseCreateRequest, ResolveLakehouseTableRequest, TableStorageCredentialsRequest,
 };
 use sail_catalog::provider::{
-    CatalogProvider, CreateDatabaseOptions, CreateTableOptions, DropDatabaseOptions,
-    DropTableOptions, Namespace, StagedTableCreate,
+    CatalogProvider, CreateDatabaseOptions, CreateTableMode, CreateTableOptions,
+    DropDatabaseOptions, DropTableOptions, Namespace, StagedTableCreate,
 };
 use sail_catalog::utils::get_property;
 use sail_common_datafusion::catalog::delta::{
@@ -1275,6 +1275,120 @@ async fn test_create_schema_if_not_exists_with_existing_schema() {
 }
 
 #[tokio::test]
+async fn test_create_table_already_exists_error_mapping() {
+    let already_exists = serde_json::json!({
+        "error_code": "TABLE_ALREADY_EXISTS",
+        "details": [{"reason": "TABLE_ALREADY_EXISTS"}],
+        "message": "Table already exists: main.default.events"
+    });
+    let invalid = serde_json::json!({
+        "error_code": "INVALID_ARGUMENT",
+        "message": "\"TABLE_ALREADY_EXISTS\" is not the error code"
+    });
+    for (response, exists) in [
+        (ResponseTemplate::new(409), true),
+        (
+            ResponseTemplate::new(400).set_body_json(already_exists.clone()),
+            true,
+        ),
+        (ResponseTemplate::new(400).set_body_json(invalid), false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/tables"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        mount_legacy_delta_table(&server).await;
+
+        let provider = mock_provider(&server, "main");
+        let database = Namespace::try_from(vec!["default"]).unwrap();
+        let make_options = |mode| {
+            let mut options = managed_delta_create_options(vec![], false);
+            options.is_external = true;
+            options.mode = mode;
+            options
+        };
+
+        let result_if_not_exists = provider
+            .create_table(
+                &database,
+                "events",
+                make_options(CreateTableMode::CreateIfNotExists),
+            )
+            .await;
+        let result_create = provider
+            .create_table(&database, "events", make_options(CreateTableMode::Create))
+            .await;
+
+        if exists {
+            let status = result_if_not_exists.unwrap();
+            assert_eq!(status.name, "events");
+            let err = result_create.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    CatalogError::AlreadyExists(CatalogObject::Table, name)
+                        if name == "main.default.events"
+                ),
+                "expected AlreadyExists for duplicate table, got: {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(result_if_not_exists, Err(CatalogError::InvalidArgument(_))),
+                "expected InvalidArgument, got: {result_if_not_exists:?}"
+            );
+            assert!(
+                matches!(result_create, Err(CatalogError::InvalidArgument(_))),
+                "expected InvalidArgument, got: {result_create:?}"
+            );
+        }
+    }
+
+    // Legacy managed table creation via POST /staging-tables returning HTTP 400
+    // TABLE_ALREADY_EXISTS also maps to AlreadyExists and honors CreateIfNotExists
+    // if the table appears between the initial GET and staging allocation.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/staging-tables"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(already_exists))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tables/main.default.events"))
+        .respond_with(ResponseTemplate::new(404))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_legacy_delta_table(&server).await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let mut options = managed_delta_create_options(vec![], false);
+    options.mode = CreateTableMode::CreateIfNotExists;
+    let status = provider
+        .create_table(&database, "events", options)
+        .await
+        .unwrap();
+    assert_eq!(status.name, "events");
+
+    let mut options = managed_delta_create_options(vec![], false);
+    options.mode = CreateTableMode::Create;
+    let err = provider
+        .create_table(&database, "events", options)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CatalogError::AlreadyExists(CatalogObject::Table, name)
+                if name == "main.default.events"
+        ),
+        "expected AlreadyExists for duplicate staging table, got: {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_delta_api_configuration_for_missing_catalog() {
     // The error type is found in an error body that is longer than what is reported.
     for message in [
@@ -1696,14 +1810,14 @@ async fn test_views_and_other_objects_are_not_accessed_as_tables() {
             columns,
             properties,
             ..
-        } = status.kind
+        } = &status.kind
         else {
             panic!("expected table status");
         };
         assert_eq!(columns.len(), 1);
         assert_eq!(columns[0].name, "id");
         assert_eq!(
-            get_property(&properties.into_iter().collect(), "table_type").as_deref(),
+            get_property(&properties.iter().cloned().collect(), "table_type").as_deref(),
             Some(table_type)
         );
 
@@ -1713,27 +1827,33 @@ async fn test_views_and_other_objects_are_not_accessed_as_tables() {
             "Unity Catalog object main.default.events of type {table_type} cannot be read or written as a table"
         );
         for operation in [LakehouseOperation::Read, LakehouseOperation::Write] {
+            let request = ResolveLakehouseTableRequest {
+                catalog_table: vec![
+                    "main".to_string(),
+                    "default".to_string(),
+                    "events".to_string(),
+                ],
+                operation,
+                requested_format: None,
+                options: vec![],
+            };
             let error = provider
-                .get_lakehouse_table(
-                    &database,
-                    "events",
-                    ResolveLakehouseTableRequest {
-                        catalog_table: vec![
-                            "main".to_string(),
-                            "default".to_string(),
-                            "events".to_string(),
-                        ],
-                        operation,
-                        requested_format: None,
-                        options: vec![],
-                    },
-                )
+                .get_lakehouse_table(&database, "events", request.clone())
                 .await
                 .map(|_| ())
                 .unwrap_err();
             assert!(
                 matches!(&error, CatalogError::NotSupported(message) if *message == expected),
                 "unexpected error: {error:?}"
+            );
+            let error = provider
+                .resolve_lakehouse_table(&database, "events", &status, request)
+                .await
+                .map(|_| ())
+                .unwrap_err();
+            assert!(
+                matches!(&error, CatalogError::NotSupported(message) if *message == expected),
+                "unexpected error from resolve_lakehouse_table: {error:?}"
             );
         }
         // The commits of the object are not requested when it is looked up for them.

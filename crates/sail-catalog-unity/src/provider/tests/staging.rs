@@ -1250,3 +1250,124 @@ fn test_delta_create_table_request_filters_derived_properties() {
         Some(DELTA_TABLE_ID)
     );
 }
+
+#[tokio::test]
+async fn test_staging_required_properties_prefer_tblproperties_over_options_and_materialize_option_only()
+ {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    let mut staging_json = delta_staging_table_json();
+    staging_json["required-properties"]["custom.server.req"] = serde_json::json!("required_val");
+    mount_delta_staging_table(&server, staging_json).await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    // Case 1: `option.*` conflicts, `TBLPROPERTIES` matches -> `TBLPROPERTIES` wins and succeeds.
+    // Also `custom.server.req` is supplied only via `option.*` -> materialized as a bare property.
+    let options = managed_delta_create_options(
+        vec![
+            ("option.delta.enableDeletionVectors", "false"),
+            ("delta.enableDeletionVectors", "true"),
+            ("option.custom.server.req", "required_val"),
+        ],
+        false,
+    );
+    let plan = provider
+        .plan_lakehouse_create(&database, "events", lakehouse_create_request(options))
+        .await
+        .unwrap();
+    let staged_props = &plan.staged.as_ref().unwrap().properties;
+    assert!(
+        staged_props
+            .iter()
+            .any(|(k, v)| k == "custom.server.req" && v == "required_val"),
+        "expected bare required property in staged props: {staged_props:?}"
+    );
+
+    // Case 2: `option.*` matches, `TBLPROPERTIES` conflicts -> `TBLPROPERTIES` wins and fails.
+    let options = managed_delta_create_options(
+        vec![
+            ("option.delta.enableDeletionVectors", "true"),
+            ("delta.enableDeletionVectors", "false"),
+        ],
+        false,
+    );
+    let err = provider
+        .plan_lakehouse_create(&database, "events", lakehouse_create_request(options))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::InvalidArgument(msg) if msg.contains("delta.enableDeletionVectors=true")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_replace_rejects_mismatching_second_table_id_property() {
+    let server = MockServer::start().await;
+    mount_existing_table(&server, "MANAGED", "DELTA").await;
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    let mut options = replace_options(CreateTableMode::CreateOrReplace, false);
+    options.properties = vec![
+        (
+            DELTA_UNITY_TABLE_ID_KEY.to_string(),
+            DELTA_TABLE_ID.to_string(),
+        ),
+        ("table_id".to_string(), "wrong-table-id".to_string()),
+    ];
+    let err = provider
+        .stage_table_replacement(&database, "events", StageTableOptions::Definition(options))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::InvalidArgument(msg) if msg.contains("table_id")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_managed_delta_create_recovery_retries_transient_load_table_error() {
+    let server = MockServer::start().await;
+    mount_legacy_delta_table(&server).await;
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLES_PATH))
+        .respond_with(ResponseTemplate::new(500).set_body_string("server error"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(DELTA_TABLE_PATH))
+        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(DELTA_TABLE_PATH))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(delta_load_table_json(
+                DELTA_TABLE_ID,
+                None,
+                Some(0),
+            )),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let status = provider
+        .create_table(&database, "events", staged_delta_create_options())
+        .await
+        .unwrap();
+    assert_eq!(status.name, "events");
+    assert_eq!(
+        received_targets(&server).await,
+        vec![
+            format!("POST {DELTA_TABLES_PATH}"),
+            format!("GET {DELTA_TABLE_PATH}"),
+            format!("GET {DELTA_TABLE_PATH}"),
+        ]
+    );
+}

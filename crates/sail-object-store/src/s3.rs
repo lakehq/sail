@@ -304,6 +304,15 @@ async fn discover_bucket_region(
     Ok(region)
 }
 
+fn apply_vended_s3_credentials(
+    builder: AmazonS3Builder,
+    credentials: AwsCredentialProvider,
+) -> AmazonS3Builder {
+    builder
+        .with_credentials(credentials)
+        .with_skip_signature(false)
+}
+
 /// Creates the S3 object store that uses the given credentials if any,
 /// or the credentials of the environment otherwise.
 /// The region of the bucket is not discovered if it is among the given regions.
@@ -323,7 +332,7 @@ pub(crate) async fn get_s3_object_store_with_credentials(
         .await;
 
     if let Some(credentials) = credentials {
-        builder = builder.with_credentials(credentials);
+        builder = apply_vended_s3_credentials(builder, credentials);
     } else if let Some(provider) = config.credentials_provider() {
         let cache = config
             .identity_cache()
@@ -1632,6 +1641,32 @@ mod tests {
         assert_eq!(
             built
                 .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp))
+                .as_deref(),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn vended_s3_credentials_disable_ambient_skip_signature() {
+        use object_store::StaticCredentialProvider;
+
+        let credentials: AwsCredentialProvider =
+            Arc::new(StaticCredentialProvider::new(AwsCredential {
+                key_id: "vended-key".to_string(),
+                secret_key: "secret".to_string(),
+                token: None,
+            }));
+        let builder = AmazonS3Builder::new().with_skip_signature(true);
+        assert_eq!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::SkipSignature)
+                .as_deref(),
+            Some("true")
+        );
+        let builder = apply_vended_s3_credentials(builder, credentials);
+        assert_eq!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::SkipSignature)
                 .as_deref(),
             Some("false")
         );

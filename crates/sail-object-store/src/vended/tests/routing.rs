@@ -486,14 +486,15 @@ async fn vended_object_stores_follow_the_tables_of_the_owners() {
     assert!(!stores.contains(&tab, "t"));
 
     // The table is dropped.
-    stores.set_not_issued(&tab, "t", Duration::from_secs(60));
-    stores.set_not_issued(&tab, "u", Duration::from_secs(60));
-    assert!(stores.is_not_issued(&tab, "t"));
-    assert!(!stores.is_not_issued(&table, "t"));
+    stores.set_not_issued(&tab, "t", StorageAccess::Read, Duration::from_secs(60));
+    stores.set_not_issued(&tab, "u", StorageAccess::Read, Duration::from_secs(60));
+    assert!(stores.is_not_issued(&tab, "t", StorageAccess::Read));
+    assert!(!stores.is_not_issued(&tab, "t", StorageAccess::ReadWrite));
+    assert!(!stores.is_not_issued(&table, "t", StorageAccess::Read));
     stores.remove("t");
     assert!(!stores.contains(&table, "t"));
-    assert!(!stores.is_not_issued(&tab, "t"));
-    assert!(stores.is_not_issued(&tab, "u"));
+    assert!(!stores.is_not_issued(&tab, "t", StorageAccess::Read));
+    assert!(stores.is_not_issued(&tab, "u", StorageAccess::Read));
     store
         .put(&Path::from("b/table/y"), "y".into())
         .await
@@ -504,8 +505,8 @@ async fn vended_object_stores_follow_the_tables_of_the_owners() {
     );
 
     // What is remembered expires.
-    stores.set_not_issued(&tab, "u", Duration::ZERO);
-    assert!(!stores.is_not_issued(&tab, "u"));
+    stores.set_not_issued(&tab, "u", StorageAccess::Read, Duration::ZERO);
+    assert!(!stores.is_not_issued(&tab, "u", StorageAccess::Read));
 }
 
 /// The object stores of a table are for the storage that the catalog names for the
@@ -731,33 +732,33 @@ async fn canonical_scheme_and_host_case_share_routes_across_cloud_aliases() {
     let (fetch, _) = counting_fetch(None);
 
     let s3 = Url::parse("s3://my-bucket/warehouse/items").unwrap();
-    let s3a_upper = Url::parse("s3a://My-Bucket/warehouse/items/").unwrap();
-    let s3n = Url::parse("s3n://MY-BUCKET/warehouse/items").unwrap();
+    let s3a = Url::parse("s3a://my-bucket/warehouse/items/").unwrap();
+    let s3n = Url::parse("s3n://my-bucket/warehouse/items").unwrap();
+    let s3_mixed = Url::parse("s3://My-Bucket/warehouse/items").unwrap();
     stores
         .install(
             session_registry.as_ref(),
-            &s3a_upper,
+            &s3a,
             "s3_table",
             s3_credentials("k", None),
             fetch.clone(),
         )
         .unwrap();
     assert!(stores.contains(&s3, "s3_table"));
-    assert!(stores.contains(&s3a_upper, "s3_table"));
+    assert!(stores.contains(&s3a, "s3_table"));
     assert!(stores.contains(&s3n, "s3_table"));
+    // S3 preserves exact bucket name case so distinct bucket names never collide.
+    assert!(!stores.contains(&s3_mixed, "s3_table"));
 
     let store_s3 = session_registry.get_store(&s3).unwrap();
-    let store_s3a = session_registry.get_store(&s3a_upper).unwrap();
+    let store_s3a = session_registry.get_store(&s3a).unwrap();
     let store_s3n = session_registry.get_store(&s3n).unwrap();
+    let store_s3_mixed = session_registry.get_store(&s3_mixed).unwrap();
     assert!(Arc::ptr_eq(&store_s3, &store_s3a));
     assert!(Arc::ptr_eq(&store_s3, &store_s3n));
+    assert!(!Arc::ptr_eq(&store_s3, &store_s3_mixed));
     assert!(session_registry.multipart_store(&s3).unwrap().is_some());
-    assert!(
-        session_registry
-            .multipart_store(&s3a_upper)
-            .unwrap()
-            .is_some()
-    );
+    assert!(session_registry.multipart_store(&s3a).unwrap().is_some());
 
     let path = Path::from("warehouse/items/data.parquet");
     store_s3.put(&path, "from-s3".into()).await.unwrap();
@@ -765,7 +766,8 @@ async fn canonical_scheme_and_host_case_share_routes_across_cloud_aliases() {
     read.put(&path, "read-s3".into()).await.unwrap();
     assert_eq!(read_bytes(store_s3n.as_ref(), &path).await, b"read-s3");
 
-    // `credentials` matches across `s3a://My-Bucket` and `s3://my-bucket`.
+    // `credentials` matches across `s3a://my-bucket` and `s3://my-bucket`,
+    // and rejects a different bucket case `s3://My-Bucket`.
     let routes = stores.routes().unwrap();
     let request = StorageCredentialsRequest {
         token: Arc::from(routes.token.as_slice()),
@@ -774,6 +776,13 @@ async fn canonical_scheme_and_host_case_share_routes_across_cloud_aliases() {
         access: StorageAccess::Read,
     };
     assert!(stores.credentials(&request).await.is_ok());
+    let wrong_case_request = StorageCredentialsRequest {
+        token: Arc::from(routes.token.as_slice()),
+        owner: "s3_table".to_string(),
+        location: s3_mixed.to_string(),
+        access: StorageAccess::Read,
+    };
+    assert!(stores.credentials(&wrong_case_request).await.is_err());
 
     // `abfs://` and `abfss://` share routes and negative cache entries across host case.
     let abfs = Url::parse("abfs://container@account.dfs.core.windows.net/warehouse/t").unwrap();
@@ -781,10 +790,15 @@ async fn canonical_scheme_and_host_case_share_routes_across_cloud_aliases() {
         Url::parse("abfss://container@MyAccount.dfs.core.windows.net/warehouse/t/").unwrap();
     let abfs_upper_match =
         Url::parse("abfs://container@myaccount.dfs.core.windows.net/warehouse/t").unwrap();
-    stores.set_not_issued(&abfss_upper, "az_table", Duration::from_secs(60));
-    assert!(stores.is_not_issued(&abfs_upper_match, "az_table"));
-    assert!(stores.is_not_issued(&abfss_upper, "az_table"));
-    assert!(!stores.is_not_issued(&abfs, "az_table"));
+    stores.set_not_issued(
+        &abfss_upper,
+        "az_table",
+        StorageAccess::Read,
+        Duration::from_secs(60),
+    );
+    assert!(stores.is_not_issued(&abfs_upper_match, "az_table", StorageAccess::Read));
+    assert!(stores.is_not_issued(&abfss_upper, "az_table", StorageAccess::Read));
+    assert!(!stores.is_not_issued(&abfs, "az_table", StorageAccess::Read));
     stores
         .install(
             session_registry.as_ref(),
@@ -1065,4 +1079,69 @@ async fn install_all_refreshes_in_place_without_bumping_routes_version_or_rebuil
     assert_eq!(stores.routes_version(), 3);
     assert!(stores.contains(&root, "t1"));
     assert!(!stores.contains(&sub, "t1"));
+}
+
+#[tokio::test]
+async fn install_clears_stale_not_issued_and_reported_refused_state() {
+    let session = registry();
+    let (stores, _, _, _) = memory_stores();
+    let (fetch, _) = counting_fetch(None);
+    let loc = Url::parse("memory:///warehouse/t").unwrap();
+
+    assert!(stores.report_refused("t", "db.t", "403 Forbidden"));
+    assert!(!stores.report_refused("t", "db.t", "403 Forbidden"));
+    stores.set_not_issued(&loc, "t", StorageAccess::Read, Duration::from_secs(300));
+    stores
+        .install_not_issued(&session, &loc, "t", "403 Forbidden")
+        .unwrap();
+    assert!(stores.is_not_issued(&loc, "t", StorageAccess::Read));
+
+    // Installing vended credentials must clear both `not_issued` and `reported_refused`.
+    stores
+        .install(&session, &loc, "t", s3_credentials("k1", None), fetch)
+        .unwrap();
+    assert!(stores.contains(&loc, "t"));
+    assert!(!stores.is_not_issued(&loc, "t", StorageAccess::Read));
+    assert!(stores.report_refused("t", "db.t", "new refusal"));
+}
+
+#[test]
+fn vended_gcs_and_azure_builders_rewrite_gcs_scheme_and_disable_skip_signature() {
+    use object_store::StaticCredentialProvider;
+    use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzureBuilder};
+    use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder, GoogleConfigKey};
+
+    let gcs_url = Url::parse("gcs://my-gcs-bucket/warehouse/table").unwrap();
+    let gcp_provider = Arc::new(StaticCredentialProvider::new(GcpCredential {
+        bearer: "ya29.test-token".to_string(),
+    }));
+    let gcs_builder = crate::vended::apply_vended_gcs_builder(
+        GoogleCloudStorageBuilder::new().with_skip_signature(true),
+        &gcs_url,
+        gcp_provider,
+    );
+    assert_eq!(
+        gcs_builder
+            .get_config_value(&GoogleConfigKey::SkipSignature)
+            .as_deref(),
+        Some("false")
+    );
+    // `gcs://` was rewritten to `gs://`, so `build()` succeeds instead of rejecting the scheme.
+    gcs_builder.build().unwrap();
+
+    let azure_provider = Arc::new(StaticCredentialProvider::new(AzureCredential::SASToken(
+        vec![("sv".to_string(), "2024-01-01".to_string())],
+    )));
+    let azure_builder = crate::vended::apply_vended_azure_builder(
+        MicrosoftAzureBuilder::new().with_skip_signature(true),
+        "abfss://container@account.dfs.core.windows.net/warehouse/table".to_string(),
+        azure_provider,
+    );
+    assert_eq!(
+        azure_builder
+            .get_config_value(&AzureConfigKey::SkipSignature)
+            .as_deref(),
+        Some("false")
+    );
+    azure_builder.build().unwrap();
 }

@@ -5,6 +5,7 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -739,12 +740,9 @@ async fn previous_effective_commit_timestamp(
     .map(Some)
 }
 
-/// Resolves the effective protocol and metadata from a slice of commit actions
-/// and an optional read snapshot in a single reverse scan without cloning actions.
-fn effective_protocol_and_metadata_for_commit<'a>(
-    actions: &'a [CommitAction],
-    read_snapshot: Option<&'a Arc<DeltaSnapshot>>,
-) -> Option<(&'a Protocol, &'a Metadata)> {
+fn find_last_protocol_and_metadata(
+    actions: &[CommitAction],
+) -> (Option<&Protocol>, Option<&Metadata>) {
     let mut protocol = None;
     let mut metadata = None;
     for action in actions.iter().rev() {
@@ -757,8 +755,32 @@ fn effective_protocol_and_metadata_for_commit<'a>(
             break;
         }
     }
+    (protocol, metadata)
+}
+
+/// Resolves the effective protocol and metadata from a slice of commit actions
+/// and an optional read snapshot in a single reverse scan without cloning actions.
+pub(super) fn effective_protocol_and_metadata_for_commit<'a>(
+    actions: &'a [CommitAction],
+    read_snapshot: Option<&'a DeltaSnapshot>,
+) -> Option<(&'a Protocol, &'a Metadata)> {
+    let (protocol, metadata) = find_last_protocol_and_metadata(actions);
     let protocol = protocol.or_else(|| read_snapshot.map(|snapshot| snapshot.protocol()))?;
     let metadata = metadata.or_else(|| read_snapshot.map(|snapshot| snapshot.metadata()))?;
+    Some((protocol, metadata))
+}
+
+fn effective_protocol_and_metadata_cow<'a>(
+    actions: &[CommitAction],
+    read_snapshot: Option<&'a DeltaSnapshot>,
+) -> Option<(Cow<'a, Protocol>, Cow<'a, Metadata>)> {
+    let (protocol, metadata) = find_last_protocol_and_metadata(actions);
+    let protocol = protocol
+        .map(|p| Cow::Owned(p.clone()))
+        .or_else(|| read_snapshot.map(|snapshot| Cow::Borrowed(snapshot.protocol())))?;
+    let metadata = metadata
+        .map(|m| Cow::Owned(m.clone()))
+        .or_else(|| read_snapshot.map(|snapshot| Cow::Borrowed(snapshot.metadata())))?;
     Some((protocol, metadata))
 }
 
@@ -780,20 +802,33 @@ async fn finalize_attempt(
         previous_commit_timestamp,
         Utc::now().timestamp_millis(),
     )?;
-    row_tracking::assign_row_tracking(&mut finalized_actions, read_snapshot, version, operation)?;
-    clustering::finalize_clustering(&mut finalized_actions, read_snapshot, operation)?;
-    let (protocol, metadata) = effective_protocol_and_metadata_for_commit(
-        &finalized_actions,
+    let (protocol, metadata) =
+        effective_protocol_and_metadata_cow(&finalized_actions, read_snapshot.map(Arc::as_ref))
+            .ok_or_else(|| {
+                DeltaError::generic(
+                    "Cannot validate commit without effective protocol and metadata",
+                )
+            })?;
+    row_tracking::assign_row_tracking(
+        &mut finalized_actions,
         read_snapshot,
-    )
-    .ok_or_else(|| {
-        DeltaError::generic("Cannot validate commit without effective protocol and metadata")
-    })?;
+        protocol.as_ref(),
+        metadata.as_ref(),
+        version,
+        operation,
+    )?;
+    clustering::finalize_clustering(
+        &mut finalized_actions,
+        read_snapshot,
+        protocol.as_ref(),
+        metadata.as_ref(),
+        operation,
+    )?;
     validate_effective_commit_target(
         read_snapshot,
         &finalized_actions,
-        protocol,
-        metadata,
+        protocol.as_ref(),
+        metadata.as_ref(),
         operation,
     )?;
     Ok(finalized_actions)
@@ -824,14 +859,15 @@ fn finalize_attempt_actions(
     let old_in_commit_timestamps_enabled = read_snapshot
         .map(|snapshot| snapshot.in_commit_timestamps_enabled())
         .unwrap_or(false);
-    let new_in_commit_timestamps_enabled =
-        effective_protocol_and_metadata_for_commit(&finalized_actions, read_snapshot)
-            .map(|(protocol, metadata)| {
-                let table_properties =
-                    crate::spec::TableProperties::from(metadata.configuration().iter());
-                protocol.is_in_commit_timestamps_enabled(&table_properties)
-            })
-            .unwrap_or(false);
+    let new_in_commit_timestamps_enabled = effective_protocol_and_metadata_for_commit(
+        &finalized_actions,
+        read_snapshot.map(Arc::as_ref),
+    )
+    .map(|(protocol, metadata)| {
+        let table_properties = crate::spec::TableProperties::from(metadata.configuration().iter());
+        protocol.is_in_commit_timestamps_enabled(&table_properties)
+    })
+    .unwrap_or(false);
     let mut in_commit_timestamp = None;
 
     {
@@ -1543,6 +1579,13 @@ impl std::future::IntoFuture for PreparedCommit {
                                     &summary,
                                 )
                                 .map_err(TransactionError::CommitConflict)?;
+                                clustering::check_concurrent_clustering_conflict(
+                                    snapshot,
+                                    &local_actions,
+                                    &this.data.operation,
+                                    &summary,
+                                )
+                                .map_err(TransactionError::CommitConflict)?;
                                 let conflict_checker = ConflictChecker::new(
                                     &transaction_info,
                                     summary,
@@ -1775,6 +1818,13 @@ pub(crate) async fn check_catalog_managed_commit_conflicts(
         let summary = WinningCommitSummary::try_from_bytes(version, &bytes)?;
         row_tracking::check_files_added_concurrently(read_snapshot, actions, &summary)
             .map_err(TransactionError::CommitConflict)?;
+        clustering::check_concurrent_clustering_conflict(
+            read_snapshot,
+            actions,
+            operation,
+            &summary,
+        )
+        .map_err(TransactionError::CommitConflict)?;
         ConflictChecker::new(&transaction_info, summary, Some(operation))
             .check_conflicts()
             .map_err(TransactionError::CommitConflict)?;
@@ -3660,21 +3710,22 @@ mod tests {
         actions: &[CommitAction],
         expected_error: Option<&str>,
     ) {
-        let result = effective_protocol_and_metadata_for_commit(actions, read_snapshot)
-            .ok_or_else(|| {
-                DeltaError::generic(
-                    "Cannot validate commit without effective protocol and metadata",
-                )
-            })
-            .and_then(|(protocol, metadata)| {
-                validate_effective_commit_target(
-                    read_snapshot,
-                    actions,
-                    protocol,
-                    metadata,
-                    &append_operation(),
-                )
-            });
+        let result =
+            effective_protocol_and_metadata_for_commit(actions, read_snapshot.map(Arc::as_ref))
+                .ok_or_else(|| {
+                    DeltaError::generic(
+                        "Cannot validate commit without effective protocol and metadata",
+                    )
+                })
+                .and_then(|(protocol, metadata)| {
+                    validate_effective_commit_target(
+                        read_snapshot,
+                        actions,
+                        protocol,
+                        metadata,
+                        &append_operation(),
+                    )
+                });
         if let Some(expected) = expected_error {
             assert!(
                 result.is_err(),
@@ -5652,6 +5703,239 @@ mod tests {
                 ))
             ),
             "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn suspended_to_enabled_replace_table_rejects_concurrent_append() -> DeltaResult<()> {
+        let log_store = test_log_store(Arc::new(InMemory::new()));
+        let rt_protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![
+                TableFeature::RowTracking,
+                TableFeature::DomainMetadata,
+            ]),
+        );
+        let suspended_metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::nullable("id", DataType::LONG)])?,
+            vec![],
+            0,
+            HashMap::from([("delta.rowTrackingSuspended".to_string(), "true".to_string())]),
+        )?;
+        let created = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(rt_protocol.clone()),
+                CommitAction::Metadata(suspended_metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: log_store.root_uri(),
+                    protocol: Box::new(rt_protocol.clone()),
+                    metadata: Box::new(suspended_metadata.clone()),
+                },
+            )
+            .await?;
+        let v0_snapshot = created
+            .snapshot
+            .ok_or_else(|| DeltaError::generic("expected v0 snapshot"))?;
+
+        // Concurrent append at v1 while row tracking is suspended writes a file without baseRowId.
+        let v1_bytes = actions_to_log_bytes(&[CommitAction::Add(row_tracking_add(
+            "suspended_concurrent.parquet",
+            3,
+        ))])?;
+        log_store
+            .write_commit_entry(1, CommitOrBytes::LogBytes(v1_bytes), Uuid::new_v4())
+            .await?;
+
+        // REPLACE TABLE from v0 enabling row tracking emits only Metadata (no Protocol because
+        // rowTracking is already in v0's protocol) and must fail with ConcurrentAppend on
+        // catalog-managed conflict checking.
+        let mut enabled_config =
+            HashMap::from([("delta.enableRowTracking".to_string(), "true".to_string())]);
+        row_tracking::add_materialized_column_names(&mut enabled_config);
+        let enabled_metadata = suspended_metadata.with_configuration(enabled_config);
+        let replace_actions = vec![CommitAction::Metadata(enabled_metadata.clone())];
+        let replace_op = DeltaOperation::Create {
+            mode: SaveMode::Overwrite,
+            location: "memory:///".to_string(),
+            protocol: Box::new(rt_protocol),
+            metadata: Box::new(enabled_metadata),
+        };
+        let err = check_catalog_managed_commit_conflicts(
+            &log_store,
+            &v0_snapshot,
+            None,
+            1,
+            &replace_actions,
+            &replace_op,
+        )
+        .await
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected ConcurrentAppend error"))?;
+        assert!(
+            matches!(
+                err,
+                DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::ConcurrentAppend
+                ))
+            ),
+            "{err:?}"
+        );
+
+        // On filesystem commits, non-blind-append REPLACE TABLE is not retried after v1 wins,
+        // so it also cannot keep the concurrently added file without row IDs.
+        let fs_err = CommitBuilder::default()
+            .with_actions(replace_actions)
+            .build(Some(v0_snapshot), log_store, replace_op)
+            .await
+            .err()
+            .ok_or_else(|| DeltaError::generic("expected MaxCommitAttempts(0) error"))?;
+        assert!(
+            matches!(
+                fs_err,
+                DeltaError::Transaction(TransactionError::MaxCommitAttempts(0))
+            ),
+            "{fs_err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn filesystem_commit_rejects_concurrent_clustering_domain_metadata_conflict()
+    -> DeltaResult<()> {
+        let log_store = test_log_store(Arc::new(InMemory::new()));
+        let protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![TableFeature::Clustering, TableFeature::DomainMetadata]),
+        );
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([
+                StructField::nullable("id", DataType::LONG),
+                StructField::nullable("region", DataType::STRING),
+            ])?,
+            vec![],
+            0,
+            HashMap::new(),
+        )?;
+        let created = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+                CommitAction::DomainMetadata(DomainMetadata {
+                    domain: clustering::CLUSTERING_DOMAIN.to_string(),
+                    configuration: r#"{"clusteringColumns":[["id"]]}"#.to_string(),
+                    removed: false,
+                }),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: log_store.root_uri(),
+                    protocol: Box::new(protocol.clone()),
+                    metadata: Box::new(metadata.clone()),
+                },
+            )
+            .await?;
+        let v0_snapshot = created
+            .snapshot
+            .ok_or_else(|| DeltaError::generic("expected v0 snapshot"))?;
+
+        // Concurrent commit v1 updates delta.clustering to include `region`.
+        let v1_bytes = actions_to_log_bytes(&[CommitAction::DomainMetadata(DomainMetadata {
+            domain: clustering::CLUSTERING_DOMAIN.to_string(),
+            configuration: r#"{"clusteringColumns":[["id"],["region"]]}"#.to_string(),
+            removed: false,
+        })])?;
+        log_store
+            .write_commit_entry(1, CommitOrBytes::LogBytes(v1_bytes), Uuid::new_v4())
+            .await?;
+
+        // Retrying INSERT adding a file computed against v0's clustering columns must fail.
+        let insert_err = CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(row_tracking_add(
+                "part-0.parquet",
+                2,
+            ))])
+            .build(
+                Some(v0_snapshot.clone()),
+                log_store.clone(),
+                DeltaOperation::Write {
+                    mode: SaveMode::Append,
+                    partition_by: None,
+                    predicate: None,
+                },
+            )
+            .await
+            .err()
+            .ok_or_else(|| DeltaError::generic("expected ConcurrentDomainMetadata on INSERT"))?;
+        assert!(
+            matches!(
+                insert_err,
+                DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::ConcurrentDomainMetadata(ref domain)
+                )) if domain == clustering::CLUSTERING_DOMAIN
+            ),
+            "{insert_err:?}"
+        );
+
+        // Empty REPLACE TABLE emitting delta.clustering in finalize_clustering must fail with
+        // ConcurrentDomainMetadata during catalog-managed conflict checking.
+        let replace_actions = vec![CommitAction::Metadata(metadata.clone())];
+        let replace_op = DeltaOperation::Create {
+            mode: SaveMode::Overwrite,
+            location: "memory:///".to_string(),
+            protocol: Box::new(protocol),
+            metadata: Box::new(metadata),
+        };
+        let replace_err = check_catalog_managed_commit_conflicts(
+            &log_store,
+            &v0_snapshot,
+            None,
+            1,
+            &replace_actions,
+            &replace_op,
+        )
+        .await
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected ConcurrentDomainMetadata on REPLACE TABLE"))?;
+        assert!(
+            matches!(
+                replace_err,
+                DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::ConcurrentDomainMetadata(ref domain)
+                )) if domain == clustering::CLUSTERING_DOMAIN
+            ),
+            "{replace_err:?}"
+        );
+
+        // On filesystem commits, non-blind-append REPLACE TABLE is not retried after v1 wins.
+        let fs_replace_err = CommitBuilder::default()
+            .with_actions(replace_actions)
+            .build(Some(v0_snapshot), log_store, replace_op)
+            .await
+            .err()
+            .ok_or_else(|| DeltaError::generic("expected MaxCommitAttempts(0) on REPLACE TABLE"))?;
+        assert!(
+            matches!(
+                fs_replace_err,
+                DeltaError::Transaction(TransactionError::MaxCommitAttempts(0))
+            ),
+            "{fs_replace_err:?}"
         );
         Ok(())
     }

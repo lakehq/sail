@@ -133,10 +133,11 @@ impl<C> CurrentCredential<C> {
     fn remaining(&self) -> Option<Duration> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|x| x.as_millis() as i64)
+            .ok()
+            .and_then(|x| i64::try_from(x.as_millis()).ok())
             .unwrap_or(i64::MAX);
         self.expires_at_ms.map(|expires_at_ms| {
-            Duration::from_millis(expires_at_ms.saturating_sub(now).max(0) as u64)
+            Duration::from_millis(u64::try_from(expires_at_ms.saturating_sub(now)).unwrap_or(0))
         })
     }
 

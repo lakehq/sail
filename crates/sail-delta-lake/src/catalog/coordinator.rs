@@ -139,7 +139,8 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
             if (unknown || matches!(answer, Ok(DeltaCommitOutcome::Throttled(_))))
                 && resends < MAX_COMMIT_RESENDS
             {
-                let base = COMMIT_RESEND_BACKOFF.saturating_mul(1u32 << resends);
+                let base = COMMIT_RESEND_BACKOFF
+                    .saturating_mul(1u32.checked_shl(resends).unwrap_or(u32::MAX));
                 let retry_after = match &answer {
                     Ok(DeltaCommitOutcome::Throttled(message)) => {
                         parse_retry_after_from_message(message)
@@ -508,6 +509,10 @@ async fn staged_commit_state_in(
     let path = ratified_commit_path(response, staged.version);
     if path == staged.staged_path {
         return Ok(StagedCommitState::Ratified);
+    }
+    if path != commit_path(staged.version) {
+        // Another writer's staged commit won this version.
+        return Ok(StagedCommitState::Lost);
     }
     // The file name of a published commit does not tell whose commit it is.
     let store = log_store.object_store(None);
@@ -1655,6 +1660,46 @@ mod tests {
         assert!(store.head(&commit_path(3)).await.is_err());
         // Publishing again finds version 1 published.
         publish_commit(&log_store, &log_file("1.a"), 1).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn another_writers_staged_commit_at_same_version_is_immediately_lost() -> Result<()> {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::transaction::Metrics;
+
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let url = test_table_url()?;
+        let log_store = default_logstore(store.clone(), store.clone(), &url, &StorageConfig);
+        let bytes = Bytes::from(commit_bytes(None, 1));
+        let staged = CatalogManagedStagedCommit {
+            version: 1,
+            file_name: format!("{:020}.writer-a.json", 1),
+            file_size: bytes.len() as i64,
+            file_modification_timestamp: 1,
+            in_commit_timestamp: 1,
+            staged_path: log_file("1.writer-a"),
+            log_bytes: bytes.clone(),
+            domain_metadata: vec![],
+            metrics: Metrics::default(),
+        };
+        // Case 1: Writer B's staged file is missing from storage (e.g. deleted after publication).
+        // Must return Lost immediately without failing on read_object.
+        let response = ratified(1, &[(1, "1.writer-b")]);
+        assert_eq!(
+            staged_commit_state_in(&log_store, &response, &staged).await?,
+            StagedCommitState::Lost
+        );
+        // Case 2: Writer B's staged file exists with identical bytes — still Lost because its UUID differs.
+        store
+            .put(&log_file("1.writer-b"), bytes.into())
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert_eq!(
+            staged_commit_state_in(&log_store, &response, &staged).await?,
+            StagedCommitState::Lost
+        );
         Ok(())
     }
 

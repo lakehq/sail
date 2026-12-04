@@ -121,7 +121,7 @@ pub enum StorageCredentialsError {
 type StoreKey = (String, String);
 type CanonicalPlace = (String, String, String);
 type SessionRouteKey = (String, CanonicalPlace);
-type NotIssuedKey = (String, StoreKey, String);
+type NotIssuedKey = (String, StoreKey, String, StorageAccess);
 
 #[derive(Clone)]
 struct SessionRoute {
@@ -225,6 +225,31 @@ fn lazy_store_pair(store: impl ObjectStore + MultipartStore) -> StorePair {
     (store.clone(), Some(store))
 }
 
+fn apply_vended_azure_builder(
+    builder: MicrosoftAzureBuilder,
+    url: String,
+    azure_provider: AzureCredentialProvider,
+) -> MicrosoftAzureBuilder {
+    builder
+        .with_url(url)
+        .with_credentials(azure_provider)
+        .with_skip_signature(false)
+}
+
+fn apply_vended_gcs_builder(
+    builder: GoogleCloudStorageBuilder,
+    location: &Url,
+    gcp_provider: GcpCredentialProvider,
+) -> GoogleCloudStorageBuilder {
+    let url = canonical_url(location)
+        .unwrap_or_else(|| location.clone())
+        .to_string();
+    builder
+        .with_url(url)
+        .with_credentials(gcp_provider)
+        .with_skip_signature(false)
+}
+
 /// Creates the object store and its multipart upload interface in the same way as
 /// the object store that uses the credentials of the environment, except for the
 /// credentials. All cloud backends (S3, Azure, GCS) are initialized lazily on first
@@ -281,10 +306,12 @@ fn create_vended_store(
                         let url = url.clone();
                         let azure_provider = Arc::clone(&azure_provider);
                         async move {
-                            MicrosoftAzureBuilder::from_env()
-                                .with_url(url)
-                                .with_credentials(azure_provider)
-                                .build()
+                            apply_vended_azure_builder(
+                                MicrosoftAzureBuilder::from_env(),
+                                url,
+                                azure_provider,
+                            )
+                            .build()
                         }
                     }))
                 }
@@ -294,15 +321,17 @@ fn create_vended_store(
                     >::new(
                         provider, expected_kind
                     ));
-                    let url = location.to_string();
+                    let location = location.clone();
                     lazy_store_pair(LazyObjectStore::new(move || {
-                        let url = url.clone();
+                        let location = location.clone();
                         let gcp_provider = Arc::clone(&gcp_provider);
                         async move {
-                            GoogleCloudStorageBuilder::from_env()
-                                .with_url(url)
-                                .with_credentials(gcp_provider)
-                                .build()
+                            apply_vended_gcs_builder(
+                                GoogleCloudStorageBuilder::from_env(),
+                                &location,
+                                gcp_provider,
+                            )
+                            .build()
                         }
                     }))
                 }
@@ -483,12 +512,6 @@ impl SessionExtension for VendedObjectStores {
 }
 
 impl VendedObjectStores {
-    /// Creates the object stores of a session, or of a worker of a session.
-    pub fn new(runtime: RuntimeHandle) -> Self {
-        let regions = Arc::new(BucketRegions::default());
-        Self::with_store_factory(Arc::new(StoreFactory::Default { runtime, regions }), None)
-    }
-
     /// Creates the object stores of a session bound directly to its
     /// [`DynamicObjectStoreRegistry`] so multipart upload interfaces are preserved.
     pub fn with_registry(
@@ -530,12 +553,6 @@ impl VendedObjectStores {
     pub fn with_dynamic_registry(mut self, registry: Arc<DynamicObjectStoreRegistry>) -> Self {
         self.dynamic_registry = Some(registry);
         self
-    }
-
-    /// Creates an empty [`VendedObjectStores`] reusing this instance's store factory
-    /// without sharing routes, session token, or object store registry bindings.
-    pub fn new_with_same_factory(&self) -> Self {
-        Self::with_store_factory(Arc::clone(&self.factory), None)
     }
 
     /// Creates an empty [`VendedObjectStores`] reusing this instance's store factory
@@ -598,9 +615,9 @@ impl VendedObjectStores {
         (scheme, authority, path)
     }
 
-    fn not_issued_key(location: &Url, owner: &str) -> NotIssuedKey {
+    fn not_issued_key(location: &Url, owner: &str, access: StorageAccess) -> NotIssuedKey {
         let (scheme, authority, path) = Self::canonical_place(location);
-        (owner.to_string(), (scheme, authority), path)
+        (owner.to_string(), (scheme, authority), path, access)
     }
 
     /// Whether the storage location is accessed with the credentials issued for the owner.
@@ -617,25 +634,31 @@ impl VendedObjectStores {
     }
 
     /// Remembers for the given time that no credentials are issued for the storage
-    /// location and the owner.
-    pub fn set_not_issued(&self, location: &Url, owner: &str, duration: Duration) {
+    /// location, owner, and access level.
+    pub fn set_not_issued(
+        &self,
+        location: &Url,
+        owner: &str,
+        access: StorageAccess,
+        duration: Duration,
+    ) {
         let now = tokio::time::Instant::now();
         let mut not_issued = lock_unpoisoned(&self.not_issued);
         not_issued.retain(|_, until| *until > now);
         if let Some(until) = now.checked_add(duration) {
-            not_issued.insert(Self::not_issued_key(location, owner), until);
+            not_issued.insert(Self::not_issued_key(location, owner, access), until);
         }
     }
 
     /// Whether it is remembered that no credentials are issued for the storage
-    /// location and the owner.
+    /// location, owner, and access level.
     ///
     /// It is forgotten once an access to the storage location with the credentials of
     /// the environment fails in a way that missing access can cause, so that the catalog
     /// is asked again when the table is next used.
-    pub fn is_not_issued(&self, location: &Url, owner: &str) -> bool {
+    pub fn is_not_issued(&self, location: &Url, owner: &str, access: StorageAccess) -> bool {
         let remembered = lock_unpoisoned(&self.not_issued)
-            .get(&Self::not_issued_key(location, owner))
+            .get(&Self::not_issued_key(location, owner, access))
             .is_some_and(|until| *until > tokio::time::Instant::now());
         if !remembered {
             return false;
@@ -657,7 +680,7 @@ impl VendedObjectStores {
             remove_owner_routes(&stores, owner);
             Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, Vec::new());
         }
-        lock_unpoisoned(&self.not_issued).retain(|(x, _, _), _| x != owner);
+        lock_unpoisoned(&self.not_issued).retain(|(x, _, _, _), _| x != owner);
         lock_unpoisoned(&self.reported_refused).remove(owner);
         lock_unpoisoned(&self.storage_changed).remove(owner);
     }
@@ -903,6 +926,8 @@ impl VendedObjectStores {
         }
         let prepared = Self::prepare_install_entries(entries)?;
         if reuse_if_compatible && self.try_reuse_compatible_routes(owner, &prepared) {
+            lock_unpoisoned(&self.not_issued).retain(|(x, _, _, _), _| x != owner);
+            lock_unpoisoned(&self.reported_refused).remove(owner);
             return Ok(());
         }
         let built = prepared
@@ -949,6 +974,10 @@ impl VendedObjectStores {
             });
         }
         Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, session_routes);
+        drop(stores);
+        drop(session);
+        lock_unpoisoned(&self.not_issued).retain(|(x, _, _, _), _| x != owner);
+        lock_unpoisoned(&self.reported_refused).remove(owner);
         Ok(())
     }
 

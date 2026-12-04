@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, LakehouseFormat, S3Endpoint,
+    CommitAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, S3Endpoint,
     ScopedTableStorageCredentials, StorageAccess, TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -27,11 +27,22 @@ const NOT_ISSUED_TTL: Duration = Duration::from_secs(300);
 /// which may be resolved soon.
 const FAILED_TTL: Duration = Duration::from_secs(15);
 
+/// Canonicalizes a fully-qualified table name into a case-insensitive owner key
+/// so DDL operations such as `DROP TABLE` / `RENAME TABLE` with different letter case
+/// still evict the installed routes.
+fn format_table_owner(name: &[String]) -> String {
+    let normalized = name
+        .iter()
+        .map(|part| part.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    format!("{normalized:?}")
+}
+
 /// Returns the name that identifies the table in the session, regardless of the
 /// current catalog and database.
 fn table_owner(manager: &CatalogManager, table: &[String]) -> CatalogResult<(Vec<String>, String)> {
     let name = manager.resolve_fully_qualified_object_name(table)?;
-    let owner = format!("{name:?}");
+    let owner = format_table_owner(&name);
     Ok((name, owner))
 }
 
@@ -239,7 +250,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
         }
         let database = Namespace::try_from(db.to_vec())?;
         let table_name = table_name.clone();
-        let owner = format!("{table:?}");
+        let owner = format_table_owner(table);
         let display_name = table.join(".");
         (
             owner,
@@ -323,12 +334,21 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             let Ok(url) = Url::parse(location) else {
                 return Ok(());
             };
-            if stores.contains(&url, &owner) || stores.is_not_issued(&url, &owner) {
+            let requested_access = match execution.operation {
+                LakehouseOperation::Write
+                | LakehouseOperation::WritePrecondition
+                | LakehouseOperation::Create
+                | LakehouseOperation::Register
+                | LakehouseOperation::Alter => StorageAccess::ReadWrite,
+                LakehouseOperation::Read | LakehouseOperation::Maintenance => StorageAccess::Read,
+            };
+            if stores.contains(&url, &owner) || stores.is_not_issued(&url, &owner, requested_access)
+            {
                 return Ok(());
             }
             let request = TableStorageCredentialsRequest {
                 location: location.to_string(),
-                access: StorageAccess::Read,
+                access: requested_access,
                 staging_table_id: staging_table_id.clone(),
                 s3_defaults: None,
             };
@@ -336,7 +356,19 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             let initial = match initial_result {
                 Ok(Some(initial)) => initial,
                 Ok(None) => {
-                    stores.set_not_issued(&url, &owner, NOT_ISSUED_TTL);
+                    stores.set_not_issued(&url, &owner, requested_access, NOT_ISSUED_TTL);
+                    let reason = format!(
+                        "the catalog did not issue storage credentials for table {name}, \
+                         so the storage credentials of the environment were used"
+                    );
+                    stores
+                        .install_not_issued(
+                            ctx.runtime_env().object_store_registry.as_ref(),
+                            &url,
+                            &owner,
+                            &reason,
+                        )
+                        .map_err(|e| CatalogError::External(e.to_string()))?;
                     return Ok(());
                 }
                 // The storage may be accessible with the credentials of the environment
@@ -347,10 +379,32 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                     | CatalogError::Forbidden(message)
                     | CatalogError::CredentialUnavailable(message),
                 ) => {
-                    return not_issued(ctx, &stores, &url, &owner, &name, &message, NOT_ISSUED_TTL);
+                    return not_issued(
+                        ctx,
+                        &stores,
+                        NotIssuedInstall {
+                            url: &url,
+                            owner: &owner,
+                            name: &name,
+                            message: &message,
+                            access: requested_access,
+                            duration: NOT_ISSUED_TTL,
+                        },
+                    );
                 }
                 Err(CatalogError::External(message)) => {
-                    return not_issued(ctx, &stores, &url, &owner, &name, &message, FAILED_TTL);
+                    return not_issued(
+                        ctx,
+                        &stores,
+                        NotIssuedInstall {
+                            url: &url,
+                            owner: &owner,
+                            name: &name,
+                            message: &message,
+                            access: requested_access,
+                            duration: FAILED_TTL,
+                        },
+                    );
                 }
                 Err(e) => return Err(e),
             };
@@ -369,6 +423,15 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
     }
 }
 
+struct NotIssuedInstall<'a> {
+    url: &'a Url,
+    owner: &'a str,
+    name: &'a str,
+    message: &'a str,
+    access: StorageAccess,
+    duration: Duration,
+}
+
 /// Keeps accessing the storage location of the table with the credentials of the
 /// environment for the given time, after the catalog refused or failed to issue storage
 /// credentials for the table with the given message. The message is logged once, and
@@ -376,23 +439,20 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
 fn not_issued<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     stores: &VendedObjectStores,
-    url: &Url,
-    owner: &str,
-    name: &str,
-    message: &str,
-    duration: Duration,
+    install: NotIssuedInstall<'_>,
 ) -> CatalogResult<()> {
-    stores.report_refused(owner, name, message);
-    stores.set_not_issued(url, owner, duration);
+    stores.report_refused(install.owner, install.name, install.message);
+    stores.set_not_issued(install.url, install.owner, install.access, install.duration);
     let reason = format!(
-        "the catalog did not issue storage credentials for table {name}, \
-         so the storage credentials of the environment were used: {message}"
+        "the catalog did not issue storage credentials for table {}, \
+         so the storage credentials of the environment were used: {}",
+        install.name, install.message
     );
     stores
         .install_not_issued(
             ctx.runtime_env().object_store_registry.as_ref(),
-            url,
-            owner,
+            install.url,
+            install.owner,
             &reason,
         )
         .map_err(|e| CatalogError::External(e.to_string()))
@@ -664,19 +724,10 @@ mod tests {
             store.put(&path, "data".into()).await.unwrap();
             store.get_range(&path, 100..200).await.unwrap_err()
         };
-        for (response, ttl) in [
-            (
-                (|| Err(CatalogError::CredentialUnavailable(ANSWER.to_string()))) as fn() -> _,
-                NOT_ISSUED_TTL,
-            ),
-            (
-                || Err(CatalogError::Forbidden(ANSWER.to_string())),
-                NOT_ISSUED_TTL,
-            ),
-            (
-                || Err(CatalogError::External(ANSWER.to_string())),
-                FAILED_TTL,
-            ),
+        for response in [
+            (|| Err(CatalogError::CredentialUnavailable(ANSWER.to_string()))) as fn() -> _,
+            || Err(CatalogError::Forbidden(ANSWER.to_string())),
+            || Err(CatalogError::External(ANSWER.to_string())),
         ] {
             let session = TestSession::new(response, true);
             session
@@ -711,7 +762,6 @@ mod tests {
 
             // The catalog is asked again when the table is next used, since the storage
             // could not be accessed with the credentials of the environment.
-            let _ = ttl;
             session
                 .install(CommitAuthority::DeltaRatifiedCommit)
                 .await
@@ -1042,5 +1092,117 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].1.location, LOCATION);
         assert_eq!(requests[0].1.s3_defaults.as_ref(), Some(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn remove_table_storage_credentials_is_case_insensitive_on_owner_name() {
+        let session = TestSession::new(issued_storage_credentials, true);
+        session
+            .install_as(
+                &["Default", "MixedCaseItems"],
+                CommitAuthority::DeltaRatifiedCommit,
+            )
+            .await
+            .unwrap();
+        assert!(session.is_vended().await);
+
+        remove_table_storage_credentials(
+            &session.ctx,
+            &["default".to_string(), "mixedcaseitems".to_string()],
+        );
+        assert!(!session.is_vended().await);
+    }
+
+    #[tokio::test]
+    async fn ok_none_installs_not_issued_wrapper_and_invalidates_on_storage_error() {
+        let url = Url::parse(LOCATION).unwrap();
+        let path = Path::from("warehouse/items/file");
+        let session = TestSession::new(|| Ok(None), true);
+        session
+            .install(CommitAuthority::DeltaRatifiedCommit)
+            .await
+            .unwrap();
+        assert_eq!(session.requests(), vec![StorageAccess::Read]);
+        assert!(!session.is_vended().await);
+
+        // Before any storage error, the 300s negative cache avoids another catalog call.
+        session
+            .install(CommitAuthority::DeltaRatifiedCommit)
+            .await
+            .unwrap();
+        assert_eq!(session.requests(), vec![StorageAccess::Read]);
+
+        // An access-related storage error immediately invalidates the `Ok(None)` cache.
+        let store = session
+            .ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&url)
+            .unwrap();
+        store.put(&path, "data".into()).await.unwrap();
+        let err = store.get_range(&path, 100..200).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("did not issue storage credentials for table unity.default.items"),
+            "{err}"
+        );
+
+        session
+            .install(CommitAuthority::DeltaRatifiedCommit)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.requests(),
+            vec![StorageAccess::Read, StorageAccess::Read]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_not_issued_does_not_suppress_write_credential_request() {
+        let session = TestSession::new(
+            || Err(CatalogError::Forbidden("read denied".to_string())),
+            true,
+        );
+        // First, a Read operation is refused and negatively cached for `Read`.
+        session
+            .install(CommitAuthority::DeltaRatifiedCommit)
+            .await
+            .unwrap();
+        assert_eq!(session.requests(), vec![StorageAccess::Read]);
+
+        // A subsequent Write operation must NOT be skipped by the `Read` negative cache
+        // and must ask the catalog for `ReadWrite`.
+        let table = vec!["default".to_string(), "items".to_string()];
+        let write_execution = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("unity".to_string()),
+            table.clone(),
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(LOCATION.to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Delta,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::StorageDiscovery,
+                commit: CommitAuthority::DeltaRatifiedCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        install_execution_storage_credentials(
+            &session.ctx,
+            &table,
+            Some(LOCATION),
+            &write_execution,
+            None,
+            None,
+            InitialStorageCredentials::Fetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            session.requests(),
+            vec![StorageAccess::Read, StorageAccess::ReadWrite]
+        );
     }
 }

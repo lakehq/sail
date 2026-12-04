@@ -296,6 +296,9 @@ fn decimal_type(name: &str) -> Option<(u8, u8)> {
     let mut parts = inner.split(',');
     let precision = parts.next()?.trim().parse::<u8>().ok()?;
     let scale = parts.next()?.trim().parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     ((1..=38).contains(&precision) && scale <= precision).then_some((precision, scale))
 }
 
@@ -521,6 +524,13 @@ mod tests {
             ),
             (
                 field(serde_json::json!("decimal(39,0)"), serde_json::json!({})),
+                "invalid Delta data type",
+            ),
+            (
+                field(
+                    serde_json::json!("decimal(10,2,extra)"),
+                    serde_json::json!({}),
+                ),
                 "invalid Delta data type",
             ),
             (

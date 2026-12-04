@@ -588,13 +588,67 @@ impl IcebergRestCatalogProvider {
                     _ => {}
                 }
             }
-            CatalogError::External(format!(
+            let message = format!(
                 "Failed to load table {}.{}: {}",
                 quote_namespace_if_needed(database),
                 quote_name_if_needed(table),
                 Self::sanitized_api_error(&error)
-            ))
+            );
+            Self::map_http_status_error(error.status(), message)
         })
+    }
+
+    fn map_http_status_error(status: Option<reqwest::StatusCode>, message: String) -> CatalogError {
+        match status {
+            Some(reqwest::StatusCode::UNAUTHORIZED) => CatalogError::Unauthorized(message),
+            Some(reqwest::StatusCode::FORBIDDEN) => CatalogError::Forbidden(message),
+            Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => CatalogError::RateLimited(message),
+            _ => CatalogError::External(message),
+        }
+    }
+
+    fn is_stage_create_unsupported<E>(error: &ApiError<E>) -> bool {
+        match error.status() {
+            Some(
+                reqwest::StatusCode::NOT_IMPLEMENTED | reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            ) => true,
+            Some(reqwest::StatusCode::BAD_REQUEST) => {
+                let body = match error {
+                    ApiError::Response(response) => response.body.as_str(),
+                    ApiError::Unknown(response) => response.body.as_str(),
+                    ApiError::Sign(_) | ApiError::Request(_) => return false,
+                };
+                if let Ok(parsed) = serde_json::from_str::<crate::r#gen::IcebergErrorResponse>(body)
+                {
+                    if parsed
+                        .error
+                        .r#type
+                        .eq_ignore_ascii_case("UnsupportedOperationException")
+                        || parsed
+                            .error
+                            .r#type
+                            .eq_ignore_ascii_case("NotImplementedException")
+                    {
+                        return true;
+                    }
+                    let msg = parsed.error.message.to_ascii_lowercase();
+                    return (msg.contains("stage-create")
+                        || msg.contains("stage_create")
+                        || msg.contains("staged"))
+                        && (msg.contains("unsupported")
+                            || msg.contains("not supported")
+                            || msg.contains("not implemented"));
+                }
+                let lower = body.to_ascii_lowercase();
+                (lower.contains("stage-create")
+                    || lower.contains("stage_create")
+                    || lower.contains("staged"))
+                    && (lower.contains("unsupported")
+                        || lower.contains("not supported")
+                        || lower.contains("not implemented"))
+            }
+            _ => false,
+        }
     }
 
     /// Formats an API error from a credential-returning endpoint without leaking raw response
@@ -874,10 +928,17 @@ impl IcebergRestCatalogProvider {
                 CatalogError::AlreadyExists(CatalogObject::Table, table.to_owned())
             } else if Self::commit_state_is_unknown(&error) {
                 CatalogError::CommitStateUnknown(
-                    format!("Failed to confirm Iceberg table registration: {error}").into(),
+                    format!(
+                        "Failed to confirm Iceberg table registration: {}",
+                        Self::sanitized_api_error(&error)
+                    )
+                    .into(),
                 )
             } else {
-                CatalogError::External(format!("Failed to register Iceberg table: {error}"))
+                CatalogError::External(format!(
+                    "Failed to register Iceberg table: {}",
+                    Self::sanitized_api_error(&error)
+                ))
             }
         })
     }
@@ -2006,6 +2067,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     .map_err(|error| {
                         if error.status() == Some(reqwest::StatusCode::CONFLICT) {
                             CatalogError::AlreadyExists(CatalogObject::Table, table.to_string())
+                        } else if Self::is_stage_create_unsupported(&error) {
+                            CatalogError::UnsupportedCapability(format!(
+                                "Staged Iceberg table creation is not supported by the catalog: {}",
+                                Self::sanitized_api_error(&error)
+                            ))
                         } else {
                             CatalogError::External(format!(
                                 "Failed to stage Iceberg table: {}",
@@ -2495,6 +2561,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let use_load_credentials = !self.load_credentials_unsupported.load(Ordering::Relaxed)
             && catalog_config.supports_load_credentials().unwrap_or(true);
 
+        let mut load_credentials_entries = Vec::new();
+        let mut fallback_selected = None;
+
         if use_load_credentials {
             let prefix = catalog_config.prefix().map(ToOwned::to_owned);
             let namespace = catalog_config.namespace_string(database)?;
@@ -2509,13 +2578,34 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 .await?;
             match response {
                 Ok(response) => {
-                    return crate::credentials::select_refreshed_storage_credential(
+                    let selected = crate::credentials::select_refreshed_storage_credential(
                         &request.location,
                         catalog_config.properties.as_ref(),
                         request.s3_defaults.as_ref(),
                         &response.inner.storage_credentials,
                         None,
-                    );
+                    )?;
+                    let needs_table_config_endpoint = request.s3_defaults.is_none()
+                        && selected.as_ref().is_some_and(|creds| {
+                            matches!(
+                                creds.credential,
+                                sail_common_datafusion::catalog::StorageCredential::S3 { .. }
+                            ) && creds
+                                .credential
+                                .s3_endpoint()
+                                .is_none_or(|ep| ep.url.is_empty())
+                        });
+                    if needs_table_config_endpoint {
+                        fallback_selected = selected;
+                    } else if let Some(credentials) = selected {
+                        return Ok(Some(credentials));
+                    }
+                    // Either `/credentials` returned no usable entry (e.g. empty
+                    // `storage-credentials` on a legacy `LoadTableResult.config` server)
+                    // or `s3_defaults` was absent and the entry omitted `s3.endpoint`
+                    // (e.g. fresh-session `ALTER TABLE ... CREATE BRANCH`). Fall back
+                    // to `load_table_result` to pick up `LoadTableResult.config`.
+                    load_credentials_entries = response.inner.storage_credentials;
                 }
                 Err(error) => {
                     if let ApiError::Response(response) = &error
@@ -2556,18 +2646,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                             quote_name_if_needed(table),
                             Self::sanitized_api_error(&error)
                         );
-                        return Err(match error.status() {
-                            Some(reqwest::StatusCode::UNAUTHORIZED) => {
-                                CatalogError::Unauthorized(message)
-                            }
-                            Some(reqwest::StatusCode::FORBIDDEN) => {
-                                CatalogError::Forbidden(message)
-                            }
-                            Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => {
-                                CatalogError::RateLimited(message)
-                            }
-                            _ => CatalogError::External(message),
-                        });
+                        return Err(Self::map_http_status_error(error.status(), message));
                     }
                     self.load_credentials_unsupported
                         .store(true, Ordering::Relaxed);
@@ -2575,10 +2654,23 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             }
         }
 
-        let result = self
+        let result = match self
             .load_table_result(database, table, catalog_config.access_delegation())
-            .await?;
-        let storage_credentials = result.storage_credentials.as_deref().unwrap_or(&[]);
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(credentials) = fallback_selected {
+                    return Ok(Some(credentials));
+                }
+                return Err(error);
+            }
+        };
+        let storage_credentials = result
+            .storage_credentials
+            .as_deref()
+            .filter(|entries| !entries.is_empty())
+            .unwrap_or(&load_credentials_entries);
         crate::credentials::select_refreshed_storage_credential(
             &request.location,
             catalog_config.properties.as_ref(),
@@ -6167,7 +6259,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, CatalogError::External(message) if message.contains("403 Forbidden")),
+            matches!(&err, CatalogError::Forbidden(message) if message.contains("403 Forbidden")),
             "{err:?}"
         );
     }
@@ -6178,7 +6270,7 @@ mod tests {
             rejected_access_delegation_context(1, iceberg_error_response(500, "ServerError")).await;
         let err = get_read_lakehouse_table(&ctx).await.unwrap_err();
         assert!(
-            matches!(&err, CatalogError::External(message) if message.contains("403 Forbidden")),
+            matches!(&err, CatalogError::Forbidden(message) if message.contains("403 Forbidden")),
             "{err:?}"
         );
     }
@@ -8443,5 +8535,320 @@ mod tests {
             !debug_headers.contains("Basic ") && !debug_headers.contains("super-secret-pass"),
             "Authorization header leaked in Debug: {debug_headers}"
         );
+    }
+
+    #[tokio::test]
+    async fn register_metadata_file_sanitizes_malformed_response_errors() {
+        let ctx = TestContext::new(Some("test")).await;
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let leaked_secret = "SUPER_SECRET_REGISTER_TOKEN_XYZ";
+
+        Mock::given(method("POST"))
+            .and(path(ctx.path("/namespaces/db1/register")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": leaked_secret
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        let err = ctx
+            .catalog
+            .register_metadata_file(
+                &namespace,
+                "badreg",
+                "s3://bucket/warehouse/db1/badreg/metadata/v1.metadata.json",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains(leaked_secret) && !format!("{err:?}").contains(leaked_secret),
+            "register_metadata_file error leaked secret: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_table_replacement_maps_unsupported_stage_create_to_unsupported_capability() {
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let cases = [
+            (
+                "notimpl501",
+                ResponseTemplate::new(501).set_body_json(serde_json::json!({
+                    "error": {
+                        "message": "stage-create is not supported",
+                        "type": "NotImplementedException",
+                        "code": 501
+                    }
+                })),
+                true,
+            ),
+            ("methodnotallowed405", ResponseTemplate::new(405), true),
+            (
+                "unsupportedop400",
+                ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": {
+                        "message": "staged creation unsupported",
+                        "type": "UnsupportedOperationException",
+                        "code": 400
+                    }
+                })),
+                true,
+            ),
+            (
+                "stagecreatemsg400",
+                ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": {
+                        "message": "stage-create is not supported (HTTP 400)",
+                        "type": "BadRequestException",
+                        "code": 400
+                    }
+                })),
+                true,
+            ),
+            (
+                "genericbadrequest400",
+                ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": {
+                        "message": "invalid schema definition",
+                        "type": "BadRequestException",
+                        "code": 400
+                    }
+                })),
+                false,
+            ),
+        ];
+
+        for (table_name, post_response, expect_unsupported) in cases {
+            let ctx = TestContext::new(Some("test")).await;
+            Mock::given(method("GET"))
+                .and(path(
+                    ctx.path(&format!("/namespaces/db1/tables/{table_name}")),
+                ))
+                .respond_with(iceberg_error_response(404, "NoSuchTableException"))
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(ctx.path("/namespaces/db1/tables")))
+                .respond_with(post_response)
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+
+            let mut stage_options = simple_create_table_options();
+            stage_options.mode = sail_catalog::provider::CreateTableMode::Create;
+            let err = ctx
+                .catalog
+                .stage_table_replacement(
+                    &namespace,
+                    table_name,
+                    StageTableOptions::Definition(stage_options),
+                )
+                .await
+                .unwrap_err();
+            if expect_unsupported {
+                assert!(
+                    matches!(err, CatalogError::UnsupportedCapability(_)),
+                    "case {table_name} expected UnsupportedCapability, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, CatalogError::External(_)),
+                    "case {table_name} expected External, got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn load_table_result_maps_401_403_429_status_errors() {
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        for status in [401u16, 403, 429] {
+            let ctx = TestContext::new(Some("test")).await;
+            Mock::given(method("GET"))
+                .and(path(ctx.path("/namespaces/db1/tables/statustbl")))
+                .respond_with(iceberg_error_response(status, "Error"))
+                .mount(&ctx.server)
+                .await;
+
+            let err = ctx
+                .catalog
+                .load_table_result(&namespace, "statustbl", None)
+                .await
+                .unwrap_err();
+            match status {
+                401 => assert!(matches!(err, CatalogError::Unauthorized(_)), "{err:?}"),
+                403 => assert!(matches!(err, CatalogError::Forbidden(_)), "{err:?}"),
+                429 => assert!(matches!(err, CatalogError::RateLimited(_)), "{err:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_table_storage_credentials_falls_back_on_empty_or_missing_s3_endpoint() {
+        use sail_common_datafusion::catalog::{S3Endpoint, StorageAccess, StorageCredential};
+
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+
+        // Case 1: `/credentials` returns `200 {"storage-credentials": []}` while
+        // `LoadTableResult.config` carries legacy vended credentials + `s3.endpoint`.
+        {
+            let ctx = TestContext::new_with_properties(
+                Some("test"),
+                HashMap::from([(
+                    REST_CATALOG_PROP_ACCESS_DELEGATION.to_string(),
+                    "vended-credentials".to_string(),
+                )]),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path(
+                    ctx.path("/namespaces/db1/tables/legacytbl/credentials"),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "storage-credentials": []
+                })))
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+            let mut table_resp = vended_table_response(
+                "s3://bucket/warehouse/db1/legacytbl",
+                "ASIA-UNUSED",
+                "unused",
+                None,
+            );
+            table_resp
+                .as_object_mut()
+                .unwrap()
+                .remove("storage-credentials");
+            table_resp["config"] = serde_json::json!({
+                "s3.access-key-id": "ASIA-LEGACY",
+                "s3.secret-access-key": "legacy-secret",
+                "s3.session-token": "legacy-tok",
+                "s3.endpoint": "http://127.0.0.1:9001",
+                "client.region": "us-east-1",
+                "s3.path-style-access": "true"
+            });
+            Mock::given(method("GET"))
+                .and(path(ctx.path("/namespaces/db1/tables/legacytbl")))
+                .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(table_resp))
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+
+            let creds = ctx
+                .catalog
+                .get_table_storage_credentials(
+                    &namespace,
+                    "legacytbl",
+                    TableStorageCredentialsRequest {
+                        location: "s3://bucket/warehouse/db1/legacytbl".to_string(),
+                        access: StorageAccess::Read,
+                        staging_table_id: None,
+                        s3_defaults: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                creds.credential,
+                StorageCredential::S3 {
+                    access_key_id: "ASIA-LEGACY".to_string(),
+                    secret_access_key: "legacy-secret".to_string(),
+                    session_token: Some("legacy-tok".to_string()),
+                    endpoint: Some(S3Endpoint {
+                        url: "http://127.0.0.1:9001".to_string(),
+                        region: Some("us-east-1".to_string()),
+                        path_style_access: Some(true),
+                    }),
+                }
+            );
+        }
+
+        // Case 2: Fresh session (`s3_defaults: None`) where `/credentials` returns keys
+        // without `s3.endpoint`, and `LoadTableResult.config` carries `s3.endpoint`.
+        {
+            let ctx = TestContext::new_with_properties(
+                Some("test"),
+                HashMap::from([(
+                    REST_CATALOG_PROP_ACCESS_DELEGATION.to_string(),
+                    "vended-credentials".to_string(),
+                )]),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path(
+                    ctx.path("/namespaces/db1/tables/epcfgtbl/credentials"),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "storage-credentials": [
+                        {
+                            "prefix": "s3://bucket/warehouse/db1/epcfgtbl",
+                            "config": {
+                                "s3.access-key-id": "ASIA-CREDS",
+                                "s3.secret-access-key": "creds-secret",
+                                "s3.session-token": "creds-tok"
+                            }
+                        }
+                    ]
+                })))
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+            let mut table_resp = vended_table_response(
+                "s3://bucket/warehouse/db1/epcfgtbl",
+                "ASIA-UNUSED",
+                "unused",
+                None,
+            );
+            table_resp
+                .as_object_mut()
+                .unwrap()
+                .remove("storage-credentials");
+            table_resp["config"] = serde_json::json!({
+                "s3.endpoint": "http://127.0.0.1:9002",
+                "client.region": "us-west-2",
+                "s3.path-style-access": "true"
+            });
+            Mock::given(method("GET"))
+                .and(path(ctx.path("/namespaces/db1/tables/epcfgtbl")))
+                .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(table_resp))
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+
+            let creds = ctx
+                .catalog
+                .get_table_storage_credentials(
+                    &namespace,
+                    "epcfgtbl",
+                    TableStorageCredentialsRequest {
+                        location: "s3://bucket/warehouse/db1/epcfgtbl".to_string(),
+                        access: StorageAccess::Read,
+                        staging_table_id: None,
+                        s3_defaults: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                creds.credential,
+                StorageCredential::S3 {
+                    access_key_id: "ASIA-CREDS".to_string(),
+                    secret_access_key: "creds-secret".to_string(),
+                    session_token: Some("creds-tok".to_string()),
+                    endpoint: Some(S3Endpoint {
+                        url: "http://127.0.0.1:9002".to_string(),
+                        region: Some("us-west-2".to_string()),
+                        path_style_access: Some(true),
+                    }),
+                }
+            );
+        }
     }
 }

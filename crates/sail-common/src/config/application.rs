@@ -943,7 +943,7 @@ pub enum CatalogType {
         )]
         token: Option<SecretString>,
         /// The value of the `User-Agent` header of the requests to the catalog.
-        /// Defaults to `Sail/<version>`.
+        /// Defaults to `Sail/<version> Delta Spark`.
         #[serde(skip_serializing_if = "Option::is_none")]
         user_agent: Option<String>,
         #[serde(flatten)]

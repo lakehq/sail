@@ -43,7 +43,7 @@ use crate::datasource::{DeltaScanConfig, PATH_COLUMN, build_file_scan_config};
 use crate::delta_log::LogStoreRef;
 use crate::physical_plan::{COL_ACTION, DeltaDecodePath, decode_adds_from_batch, meta_adds};
 use crate::schema::{arrow_field_physical_name, get_physical_schema, restore_logical_record_batch};
-use crate::session_extension::{DeltaTableCache, load_table_uncached};
+use crate::session_extension::{CachedTable, DeltaTableCache, load_table_uncached};
 use crate::snapshot::{CatalogManagedCommitSet, GroupedCountMetadataRow};
 use crate::spec::StructType;
 use crate::table::DeltaSnapshot;
@@ -52,6 +52,15 @@ const ADD_SCAN_CHUNK_FILES: usize = 1024;
 const ADD_SCAN_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
 const FILE_OPEN_COST_BYTES: u64 = 4 * 1024 * 1024;
 type ScanMetrics = Arc<Mutex<Vec<ExecutionPlanMetricsSet>>>;
+
+#[derive(Default, Clone)]
+struct PlanTableCache(Arc<tokio::sync::OnceCell<Arc<CachedTable>>>);
+
+impl fmt::Debug for PlanTableCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PlanTableCache")
+    }
+}
 
 struct ScanByAddsStreamState {
     input: SendableRecordBatchStream,
@@ -63,6 +72,7 @@ struct ScanByAddsStreamState {
     input_file_projection: Option<ProjectionExprs>,
     scan_config: DeltaScanConfig,
     catalog_managed_commits: Option<CatalogManagedCommitSet>,
+    plan_table_cache: PlanTableCache,
     remaining_rows: Option<usize>,
     pushdown_filter: Option<Arc<dyn PhysicalExpr>>,
 
@@ -95,6 +105,7 @@ impl ScanByAddsStreamState {
         input_file_projection: Option<ProjectionExprs>,
         scan_config: DeltaScanConfig,
         catalog_managed_commits: Option<CatalogManagedCommitSet>,
+        plan_table_cache: PlanTableCache,
         limit: Option<usize>,
         pushdown_filter: Option<Arc<dyn PhysicalExpr>>,
         scan_parallelism: usize,
@@ -121,6 +132,7 @@ impl ScanByAddsStreamState {
             input_file_projection,
             scan_config,
             catalog_managed_commits,
+            plan_table_cache,
             remaining_rows: limit,
             pushdown_filter,
             scan_parallelism,
@@ -142,31 +154,38 @@ impl ScanByAddsStreamState {
             return Ok(());
         }
         // The table is loaded at the version of the scan with the catalog commits that the
-        // snapshot of the plan was loaded with, so the catalog is not asked here. Prefer a
-        // session-scoped cache. This avoids leaking state across sessions / RuntimeEnvs.
-        // If the cache extension is not installed, fall back to no caching.
-        let catalog_managed_commits = self.catalog_managed_commits.as_ref();
-        let cached = match self.context.as_ref().extension::<DeltaTableCache>() {
-            Ok(cache) => {
-                cache
-                    .get(
-                        self.context.as_ref(),
-                        &self.table_url,
-                        self.table_version,
-                        catalog_managed_commits,
-                    )
-                    .await?
-            }
-            Err(_) => {
-                load_table_uncached(
-                    self.context.as_ref(),
-                    &self.table_url,
-                    self.table_version,
-                    catalog_managed_commits.cloned(),
-                )
-                .await?
-            }
-        };
+        // snapshot of the plan was loaded with, so the catalog is not asked here. Share the
+        // loaded table across partitions of this plan execution via `plan_table_cache`, and
+        // back it with the session-scoped `DeltaTableCache` across queries.
+        let cached = self
+            .plan_table_cache
+            .0
+            .get_or_try_init(|| async {
+                let catalog_managed_commits = self.catalog_managed_commits.as_ref();
+                match self.context.as_ref().extension::<DeltaTableCache>() {
+                    Ok(cache) => {
+                        cache
+                            .get(
+                                self.context.as_ref(),
+                                &self.table_url,
+                                self.table_version,
+                                catalog_managed_commits,
+                            )
+                            .await
+                    }
+                    Err(_) => {
+                        load_table_uncached(
+                            self.context.as_ref(),
+                            &self.table_url,
+                            self.table_version,
+                            catalog_managed_commits.cloned(),
+                        )
+                        .await
+                    }
+                }
+            })
+            .await?
+            .clone();
 
         let snapshot_state = cached.snapshot.clone();
         snapshot_state
@@ -619,6 +638,7 @@ pub struct DeltaScanByAddsExec {
     catalog_managed_commits: Option<CatalogManagedCommitSet>,
     statistics: Statistics,
     scan_metrics: ScanMetrics,
+    plan_table_cache: PlanTableCache,
     cache: Arc<PlanProperties>,
     preserve_file_groups: bool,
 }
@@ -655,6 +675,7 @@ impl DeltaScanByAddsExec {
             catalog_managed_commits,
             statistics,
             scan_metrics: Arc::new(Mutex::new(Vec::new())),
+            plan_table_cache: PlanTableCache::default(),
             cache,
             preserve_file_groups: false,
         }
@@ -721,6 +742,7 @@ impl DeltaScanByAddsExec {
         };
         self.input_file_projection = projection;
         self.statistics = Statistics::new_unknown(self.output_schema.as_ref());
+        self.plan_table_cache = PlanTableCache::default();
         self.cache = Self::compute_properties(
             self.input.as_ref(),
             Arc::clone(&self.output_schema),
@@ -844,6 +866,7 @@ impl ExecutionPlan for DeltaScanByAddsExec {
         }
         let mut cloned = (*self).clone();
         cloned.input = children[0].clone();
+        cloned.plan_table_cache = PlanTableCache::default();
         cloned.cache = Self::compute_properties(
             cloned.input.as_ref(),
             cloned.output_schema.clone(),
@@ -916,6 +939,7 @@ impl ExecutionPlan for DeltaScanByAddsExec {
             self.input_file_projection.clone(),
             scan_config,
             catalog_managed_commits,
+            self.plan_table_cache.clone(),
             limit,
             pushdown_filter,
             scan_parallelism,

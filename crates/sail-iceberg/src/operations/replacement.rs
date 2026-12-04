@@ -1192,40 +1192,56 @@ pub(crate) async fn commit_empty_replacement(
             metadata_json,
             execution,
         } => {
-            let base: TableMetadata = serde_json::from_str(metadata_json)
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let catalog_table = catalog.catalog_table.clone();
+            let metadata_json = metadata_json.clone();
             let execution = execution.clone();
-            let replacement =
-                prepare_replacement(&table_url, catalog, None, Some(&base), &input_schema)?;
-            let (requirements, updates) = rest_replacement_changes(&replacement, &base)?;
-            let coordinator =
-                IcebergCatalogCommitCoordinator::new(context, &replacement.catalog.catalog_table);
-            match coordinator.commit(&execution, requirements, updates).await {
-                Ok(CatalogCommitOutcome::Committed(response)) => {
-                    let metadata = response
-                        .payload()
-                        .and_then(|payload| payload.get("metadata"))
-                        .cloned()
-                        .and_then(|value| serde_json::from_value::<TableMetadata>(value).ok());
-                    if metadata.as_ref().is_none_or(|metadata| {
-                        metadata.table_uuid != replacement.metadata.table_uuid
-                    }) || response.metadata_location().is_none()
-                    {
-                        return Err(DataFusionError::External(Box::new(
-                            CatalogError::CommitStateUnknown(
-                                "Invalid REST replacement commit response"
-                                    .to_string()
-                                    .into(),
-                            ),
-                        )));
+            let result: Result<()> = async {
+                let base: TableMetadata = serde_json::from_str(&metadata_json)
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                let replacement =
+                    prepare_replacement(&table_url, catalog, None, Some(&base), &input_schema)?;
+                let (requirements, updates) = rest_replacement_changes(&replacement, &base)?;
+                let coordinator = IcebergCatalogCommitCoordinator::new(
+                    context,
+                    &replacement.catalog.catalog_table,
+                );
+                match coordinator.commit(&execution, requirements, updates).await {
+                    Ok(CatalogCommitOutcome::Committed(response)) => {
+                        let metadata = response
+                            .payload()
+                            .and_then(|payload| payload.get("metadata"))
+                            .cloned()
+                            .and_then(|value| serde_json::from_value::<TableMetadata>(value).ok());
+                        if metadata.as_ref().is_none_or(|metadata| {
+                            metadata.table_uuid != replacement.metadata.table_uuid
+                        }) || response.metadata_location().is_none()
+                        {
+                            return Err(DataFusionError::External(Box::new(
+                                CatalogError::CommitStateUnknown(
+                                    "Invalid REST replacement commit response"
+                                        .to_string()
+                                        .into(),
+                                ),
+                            )));
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                    Ok(CatalogCommitOutcome::Conflict | CatalogCommitOutcome::NotSupported) => {
+                        Err(requires_replanning(
+                            "Iceberg REST replacement rejected; replan the operation",
+                        ))
+                    }
+                    Err(error) => Err(replacement_commit_error(error)),
                 }
-                Ok(CatalogCommitOutcome::Conflict | CatalogCommitOutcome::NotSupported) => Err(
-                    requires_replanning("Iceberg REST replacement rejected; replan the operation"),
-                ),
-                Err(error) => Err(replacement_commit_error(error)),
             }
+            .await;
+            if result.is_err() {
+                sail_catalog::storage_credentials::remove_table_storage_credentials(
+                    context,
+                    &catalog_table,
+                );
+            }
+            result
         }
         ReplacementAuthority::IcebergRestExisting {
             metadata_json,

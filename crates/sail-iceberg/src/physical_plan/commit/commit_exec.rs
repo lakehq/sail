@@ -769,6 +769,42 @@ impl ExecutionPlan for IcebergCommitExec {
             );
         }
 
+        struct StagedCreateCleanupGuard {
+            context: Arc<TaskContext>,
+            catalog_table: Option<Vec<String>>,
+        }
+
+        impl StagedCreateCleanupGuard {
+            fn disarm(&mut self) {
+                self.catalog_table = None;
+            }
+        }
+
+        impl Drop for StagedCreateCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(catalog_table) = self.catalog_table.take() {
+                    sail_catalog::storage_credentials::remove_table_storage_credentials(
+                        self.context.as_ref(),
+                        &catalog_table,
+                    );
+                }
+            }
+        }
+
+        let mut staged_cleanup = StagedCreateCleanupGuard {
+            context: Arc::clone(&context),
+            catalog_table: self
+                .table_replacement
+                .as_ref()
+                .filter(|replacement| {
+                    matches!(
+                        replacement.catalog.authority,
+                        sail_common_datafusion::catalog::ReplacementAuthority::IcebergRestStagedCreate { .. }
+                    )
+                })
+                .map(|replacement| replacement.catalog.catalog_table.clone()),
+        };
+
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
         let table_url = self.table_url.clone();
@@ -1464,6 +1500,15 @@ impl ExecutionPlan for IcebergCommitExec {
                     removed_delete_files_count,
                 );
             }
+        };
+
+        let future = async move {
+            let result = future.await;
+            if result.is_ok() {
+                staged_cleanup.disarm();
+            }
+            drop(staged_cleanup);
+            result
         };
 
         let stream = once(future);
@@ -2854,5 +2899,243 @@ mod tests {
                 .await
                 .expect("successfully committed task file");
         });
+    }
+
+    #[tokio::test]
+    async fn failed_iceberg_rest_staged_create_evicts_staging_credentials() {
+        use datafusion::execution::context::SessionConfig;
+        use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
+        use sail_catalog::provider::{CatalogProvider, Namespace};
+        use sail_catalog::storage_credentials::{
+            InitialStorageCredentials, install_execution_storage_credentials,
+        };
+        use sail_catalog_memory::MemoryCatalogProvider;
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
+            LakehouseFormat, LakehouseOperation, MetadataPointerAuthority, ReplacementAuthority,
+            ScanAuthority, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
+            TableLifecycle, TableReplacement, TableStorageCredentials,
+        };
+        use sail_object_store::{VendedObjectStores, VendedStoreFactory};
+
+        #[derive(Debug)]
+        struct FailingInputExec {
+            properties: Arc<PlanProperties>,
+        }
+
+        impl DisplayAs for FailingInputExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                write!(f, "FailingInputExec")
+            }
+        }
+
+        impl ExecutionPlan for FailingInputExec {
+            fn name(&self) -> &str {
+                "FailingInputExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+            ) -> Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+
+            #[expect(deprecated)]
+            fn replace_children(
+                self: Arc<Self>,
+                children: Vec<Arc<dyn ExecutionPlan>>,
+                _options: datafusion::physical_plan::ReplaceChildrenOptions,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                self.with_new_children(children)
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> Result<SendableRecordBatchStream> {
+                let schema = self.schema();
+                let stream = once(async {
+                    Err(DataFusionError::Execution(
+                        "simulated CTAS runtime failure".to_string(),
+                    ))
+                });
+                Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+            }
+        }
+
+        let location = "memory:///warehouse/staged_ctas_fail";
+        let table_url = Url::parse(location).expect("valid table url");
+        let namespace = Namespace::try_from(vec!["ns".to_string()]).expect("valid namespace");
+        let provider = Arc::new(MemoryCatalogProvider::new("ice".into(), namespace, None));
+        let manager = Arc::new(
+            CatalogManager::try_new(CatalogManagerOptions {
+                catalogs: HashMap::from([("ice".into(), provider as Arc<dyn CatalogProvider>)]),
+                default_catalog: "ice".into(),
+                default_database: vec!["ns".into()],
+                global_temporary_database: vec!["global_temp".into()],
+            })
+            .expect("catalog manager"),
+        );
+
+        let vended_store = Arc::new(object_store::memory::InMemory::new());
+        let factory: VendedStoreFactory = {
+            let vended_store = Arc::clone(&vended_store);
+            Arc::new(move |_| Ok(Arc::clone(&vended_store) as Arc<dyn ObjectStore>))
+        };
+        let vended_stores = Arc::new(VendedObjectStores::with_factory(factory));
+
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_extension(manager)
+                .with_extension(vended_stores),
+        );
+        ctx.runtime_env()
+            .register_object_store(&table_url, Arc::new(object_store::memory::InMemory::new()));
+
+        let catalog_table = vec!["ice".to_string(), "ns".to_string(), "ctas_fail".to_string()];
+        let execution = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("ice".to_string()),
+            catalog_table.clone(),
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(location.to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let staging_creds = TableStorageCredentials {
+            credential: StorageCredential::S3 {
+                access_key_id: "STAGING_KEY".to_string(),
+                secret_access_key: "STAGING_SECRET".to_string(),
+                session_token: Some("STAGING_TOKEN".to_string()),
+                endpoint: None,
+            },
+            expires_at_ms: None,
+            access: StorageAccess::ReadWrite,
+        };
+        install_execution_storage_credentials(
+            &ctx,
+            &catalog_table,
+            Some(location),
+            &execution,
+            None,
+            None,
+            InitialStorageCredentials::Provided(vec![ScopedTableStorageCredentials {
+                location: location.to_string(),
+                credentials: staging_creds,
+            }]),
+        )
+        .await
+        .expect("install staging credentials");
+
+        let probe_path = Path::from("warehouse/staged_ctas_fail/probe.parquet");
+        vended_store
+            .put(&probe_path, "secret".into())
+            .await
+            .expect("put probe");
+        let store_before = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)
+            .expect("store before");
+        assert!(
+            store_before.get(&probe_path).await.is_ok(),
+            "staging credentials must be active before commit execution"
+        );
+
+        let mut metadata = table_metadata_at_snapshot(None);
+        metadata.location = location.to_string();
+        let metadata_json = serde_json::to_string(&metadata).expect("metadata json");
+        let table_replacement = crate::operations::replacement::IcebergTableReplacement {
+            catalog: TableReplacement {
+                migration_backup: None,
+                catalog_table: catalog_table.clone(),
+                authority: ReplacementAuthority::IcebergRestStagedCreate {
+                    metadata_json,
+                    execution: execution.clone(),
+                },
+                require_existing: false,
+                existing: false,
+                columns: vec![],
+                location: location.to_string(),
+                format: "iceberg".to_string(),
+                partition_by: vec![],
+                sort_by: vec![],
+                properties: vec![],
+                property_updates: vec![],
+                is_external: false,
+                initial_credentials: None,
+            },
+            base_metadata_file: None,
+            metadata,
+            base_codec: BaseMetadataCodec::capture(None).expect("base codec"),
+        };
+
+        let failing_input: Arc<dyn ExecutionPlan> = Arc::new(FailingInputExec {
+            properties: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(iceberg_action_schema().expect("action schema")),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            )),
+        });
+        let commit_exec = IcebergCommitExec::new(
+            failing_input,
+            table_url.clone(),
+            Some(execution),
+            SnapshotUpdateKind::FullOverwrite,
+        )
+        .with_table_replacement(Some(table_replacement));
+
+        let mut stream = commit_exec
+            .execute(0, ctx.task_ctx())
+            .expect("create commit stream");
+        let err = stream
+            .next()
+            .await
+            .expect("yield one item")
+            .expect_err("commit must propagate input runtime failure");
+        assert!(
+            err.to_string().contains("simulated CTAS runtime failure"),
+            "unexpected error: {err}"
+        );
+        drop(stream);
+
+        let store_after = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)
+            .expect("store after");
+        assert!(
+            store_after.get(&probe_path).await.is_err(),
+            "staging credentials must be evicted after failed IcebergRestStagedCreate execution"
+        );
     }
 }
