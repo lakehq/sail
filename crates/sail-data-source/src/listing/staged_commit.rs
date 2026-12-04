@@ -528,6 +528,64 @@ impl ObjectStore for AttemptStagingObjectStore {
     }
 }
 
+struct StagedCommitAbandonGuard {
+    store: Arc<dyn ObjectStore>,
+    staging_path: Path,
+    local_fs_root: bool,
+    persisted_input: bool,
+    armed: bool,
+}
+
+impl StagedCommitAbandonGuard {
+    fn new(
+        store: Arc<dyn ObjectStore>,
+        staging_path: Path,
+        local_fs_root: bool,
+        persisted_input: bool,
+    ) -> Self {
+        Self {
+            store,
+            staging_path,
+            local_fs_root,
+            persisted_input,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn cleanup(&mut self) {
+        self.armed = false;
+        if !self.persisted_input {
+            cleanup_staging(&self.store, &self.staging_path, self.local_fs_root).await;
+        }
+    }
+}
+
+impl Drop for StagedCommitAbandonGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.persisted_input {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let staging_path = self.staging_path.clone();
+        let local_fs_root = self.local_fs_root;
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    cleanup_staging(&store, &staging_path, local_fs_root).await;
+                });
+            }
+            Err(e) => log::warn!(
+                "staged directory {} is not removed on drop: {e}",
+                staging_path
+            ),
+        }
+    }
+}
+
 /// Commits files reported by successful [`StagedFileWriteExec`] attempts, applying
 /// full, static-partition, or dynamic-partition overwrite semantics and synchronizing
 /// external catalog table and partition metadata before deleting old files.
@@ -692,48 +750,41 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
         let output = stream::once(async move {
             let staging_path = staging_directory_path(&table_path, &write_id);
             let persisted_input = gate.as_ref().is_some_and(|g| g.persisted_input());
+            // Declare `guard` before `input` so `input` drops first on cancellation
+            // or error, stopping writer tasks before `guard` cleans up the staging directory.
+            let mut guard = StagedCommitAbandonGuard::new(
+                Arc::clone(&store),
+                staging_path.clone(),
+                local_fs_root,
+                persisted_input,
+            );
             let mut input = input;
             let mut total_rows: u64 = 0;
             let mut reported_files: Vec<(Path, String)> = Vec::new();
+            let mut read_error = None;
             while let Some(item) = input.next().await {
                 match item {
                     Ok(batch) => {
-                        if batch.num_rows() == 0 {
-                            continue;
-                        }
-                        if batch.num_columns() < 3 {
-                            if !persisted_input {
-                                cleanup_staging(&store, &staging_path, local_fs_root).await;
-                            }
-                            return internal_err!(
-                                "expected 3 columns from StagedFileWriteExec, got {}",
-                                batch.num_columns()
-                            );
-                        }
-                        let counts = as_uint64_array(batch.column(0))?;
-                        let staged_paths = as_string_array(batch.column(1))?;
-                        let rel_paths = as_string_array(batch.column(2))?;
-                        for i in 0..batch.num_rows() {
-                            if !counts.is_null(i) {
-                                total_rows = total_rows.saturating_add(counts.value(i));
-                            }
-                            if !staged_paths.is_null(i) && !rel_paths.is_null(i) {
-                                let src = Path::parse(staged_paths.value(i)).map_err(|e| {
-                                    internal_datafusion_err!("invalid staged file path: {e}")
-                                })?;
-                                reported_files.push((src, rel_paths.value(i).to_string()));
-                            }
+                        if let Err(error) = collect_staged_writer_batch(
+                            &batch,
+                            &mut total_rows,
+                            &mut reported_files,
+                        ) {
+                            read_error = Some(error);
+                            break;
                         }
                     }
                     Err(error) => {
-                        if !persisted_input {
-                            cleanup_staging(&store, &staging_path, local_fs_root).await;
-                        }
-                        return Err(error);
+                        read_error = Some(error);
+                        break;
                     }
                 }
             }
             drop(input);
+            if let Some(error) = read_error {
+                guard.cleanup().await;
+                return Err(error);
+            }
 
             // Prepare destinations, validate catalog metadata, and resolve all target stores
             // before acquiring the publish gate so cancellation or transient errors preserve
@@ -753,9 +804,7 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
             {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    if !persisted_input {
-                        cleanup_staging(&store, &staging_path, local_fs_root).await;
-                    }
+                    guard.cleanup().await;
                     return Err(error);
                 }
             };
@@ -763,11 +812,10 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
             if let Some(gate) = &gate
                 && let Err(error) = gate.begin_publish()
             {
-                if !persisted_input {
-                    cleanup_staging(&store, &staging_path, local_fs_root).await;
-                }
+                guard.cleanup().await;
                 return Err(error);
             }
+            guard.disarm();
 
             // Run publication and staging cleanup in a detached task so dropping the
             // result stream cannot interrupt publication between file moves.
@@ -786,6 +834,36 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
     }
+}
+
+fn collect_staged_writer_batch(
+    batch: &RecordBatch,
+    total_rows: &mut u64,
+    reported_files: &mut Vec<(Path, String)>,
+) -> Result<()> {
+    if batch.num_rows() == 0 {
+        return Ok(());
+    }
+    if batch.num_columns() < 3 {
+        return internal_err!(
+            "expected 3 columns from StagedFileWriteExec, got {}",
+            batch.num_columns()
+        );
+    }
+    let counts = as_uint64_array(batch.column(0))?;
+    let staged_paths = as_string_array(batch.column(1))?;
+    let rel_paths = as_string_array(batch.column(2))?;
+    for i in 0..batch.num_rows() {
+        if !counts.is_null(i) {
+            *total_rows = total_rows.saturating_add(counts.value(i));
+        }
+        if !staged_paths.is_null(i) && !rel_paths.is_null(i) {
+            let src = Path::parse(staged_paths.value(i))
+                .map_err(|e| internal_datafusion_err!("invalid staged file path: {e}"))?;
+            reported_files.push((src, rel_paths.value(i).to_string()));
+        }
+    }
+    Ok(())
 }
 
 fn strip_prefix_relative<'a>(prefix: &Path, location: &'a Path) -> Result<&'a str> {
@@ -925,7 +1003,7 @@ async fn publish_staged_commit(
             Ok(outcome) => {
                 published.entry(dest_store_url).or_default().push(dst);
                 if outcome == PublishMoveOutcome::Copied {
-                    // Best-effort source removal; `cleanup_staging` sweeps the staging tree.
+                    // Best-effort source removal. `cleanup_staging` sweeps the staging tree.
                     let _ = table_store.delete(&src).await;
                 }
             }

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use aws_sdk_glue::Client;
+use aws_sdk_glue::error::ProvideErrorMetadata;
 use aws_sdk_glue::types::{SerDeInfo, StorageDescriptor, TableInput};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveStorageFormat};
@@ -115,26 +116,58 @@ pub(crate) async fn create_hive_table(
 
                 // Update in place so a rejected replacement preserves the existing table
                 // and all of its partition registrations.
+                let expected_version_id = existing_table
+                    .and_then(|t| t.version_id())
+                    .map(str::to_string);
                 let mut update = client
                     .update_table()
                     .set_catalog_id(provider.catalog_id())
                     .database_name(&database_name)
                     .table_input(table_input);
-                if let Some(version_id) = existing_table.and_then(|t| t.version_id()) {
-                    update = update.version_id(version_id.to_string());
+                if let Some(version_id) = &expected_version_id {
+                    update = update.version_id(version_id.clone());
                 }
-                update.send().await.map_err(|sdk_err| {
+                if let Err(sdk_err) = update.send().await {
                     let service_err = sdk_err.into_service_error();
                     if service_err.is_concurrent_modification_exception() {
-                        CatalogError::Conflict(format!(
+                        return Err(CatalogError::Conflict(format!(
                             "Concurrent Glue update during table replace for '{database_name}.{table}': {service_err}"
-                        ))
-                    } else {
-                        CatalogError::External(format!(
-                            "Failed to update table during replace: {service_err}"
-                        ))
+                        )));
                     }
-                })?;
+                    if service_err.is_invalid_input_exception()
+                        || service_err.is_entity_not_found_exception()
+                        || service_err.code() == Some("AccessDeniedException")
+                    {
+                        return Err(CatalogError::External(format!(
+                            "Failed to update table during replace: {service_err}"
+                        )));
+                    }
+                    let readback = client
+                        .get_table()
+                        .set_catalog_id(provider.catalog_id())
+                        .database_name(&database_name)
+                        .name(table)
+                        .send()
+                        .await;
+                    if let Ok(readback_output) = readback
+                        && expected_version_id.is_some()
+                        && readback_output
+                            .table()
+                            .and_then(|t| t.version_id())
+                            .map(str::to_string)
+                            == expected_version_id
+                    {
+                        return Err(CatalogError::External(format!(
+                            "Failed to update table during replace: {service_err}"
+                        )));
+                    }
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Could not confirm Glue table replace for '{database_name}.{table}': {service_err}"
+                        )
+                        .into(),
+                    ));
+                }
 
                 if !old_partition_values.is_empty()
                     && let Err(e) = provider
@@ -150,7 +183,15 @@ pub(crate) async fn create_hive_table(
                     ));
                 }
 
-                return provider.get_table(database, table).await;
+                return provider.get_table(database, table).await.map_err(|e| {
+                    CatalogError::CommitStateUnknown(
+                        format!(
+                            "Glue table '{database_name}.{table}' was replaced, \
+                            but post-replacement lookup failed: {e}"
+                        )
+                        .into(),
+                    )
+                });
             }
             Err(sdk_err) => {
                 let service_err = sdk_err.into_service_error();
@@ -180,7 +221,21 @@ pub(crate) async fn create_hive_table(
         .await;
 
     match result {
-        Ok(_) => provider.get_table(database, table).await,
+        Ok(_) => {
+            if mode.is_replace() {
+                provider.get_table(database, table).await.map_err(|e| {
+                    CatalogError::CommitStateUnknown(
+                        format!(
+                            "Glue table '{database_name}.{table}' was created during replace, \
+                            but post-creation lookup failed: {e}"
+                        )
+                        .into(),
+                    )
+                })
+            } else {
+                provider.get_table(database, table).await
+            }
+        }
         Err(sdk_err) => {
             let service_err = sdk_err.into_service_error();
             if service_err.is_already_exists_exception() {
@@ -192,6 +247,34 @@ pub(crate) async fn create_hive_table(
                         table.to_string(),
                     ))
                 }
+            } else if mode.is_replace()
+                && !(service_err.is_invalid_input_exception()
+                    || service_err.is_entity_not_found_exception()
+                    || service_err.code() == Some("AccessDeniedException"))
+            {
+                let readback = client
+                    .get_table()
+                    .set_catalog_id(provider.catalog_id())
+                    .database_name(&database_name)
+                    .name(table)
+                    .send()
+                    .await;
+                if let Err(readback_err) = readback
+                    && readback_err
+                        .as_service_error()
+                        .is_some_and(|e| e.is_entity_not_found_exception())
+                {
+                    Err(CatalogError::External(format!(
+                        "Failed to create table: {service_err}"
+                    )))
+                } else {
+                    Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Could not confirm Glue table creation during replace for '{database_name}.{table}': {service_err}"
+                        )
+                        .into(),
+                    ))
+                }
             } else {
                 Err(CatalogError::External(format!(
                     "Failed to create table: {service_err}"
@@ -201,11 +284,19 @@ pub(crate) async fn create_hive_table(
     }
 }
 
+fn is_deferred_hive_replace_format(format: &str) -> bool {
+    let normalized = format.trim().to_ascii_lowercase();
+    !matches!(normalized.as_str(), "delta" | "iceberg")
+        && crate::provider::is_file_provider_for_partition_inference(&normalized)
+}
+
 /// Validates CreateTableOptions for Hive-style tables.
 pub(crate) fn validate_hive_create_table_options(
     options: &CreateTableOptions,
 ) -> CatalogResult<()> {
-    if options.mode.is_replace() && !options.is_write_precondition {
+    if options.mode.is_replace()
+        && !(options.is_write_precondition && is_deferred_hive_replace_format(&options.format))
+    {
         return Err(CatalogError::NotSupported(
             "AWS Glue catalog does not support REPLACE".to_string(),
         ));
@@ -442,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_hive_create_table_allows_replace_only_for_write_precondition() {
+    fn validate_hive_create_table_allows_replace_only_for_deferred_file_write_preconditions() {
         let base = CreateTableOptions {
             columns: vec![column("id", DataType::Int64)],
             comment: None,
@@ -461,8 +552,13 @@ mod tests {
             is_write_precondition: false,
         };
         assert!(validate_hive_create_table_options(&base).is_err());
-        let mut precondition = base;
+
+        let mut precondition = base.clone();
         precondition.is_write_precondition = true;
         assert!(validate_hive_create_table_options(&precondition).is_ok());
+
+        let mut delta_precondition = precondition;
+        delta_precondition.format = "delta".to_string();
+        assert!(validate_hive_create_table_options(&delta_precondition).is_err());
     }
 }

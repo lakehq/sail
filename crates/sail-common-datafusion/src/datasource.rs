@@ -320,6 +320,10 @@ pub struct CatalogFileCommit {
     pub write_format: String,
     /// Effective format write options used to validate compatibility with existing partition SerDes.
     pub write_options: Vec<(String, String)>,
+    /// Effective table-level format read options inherited by partitions without explicit SerDe overrides.
+    pub table_options: Vec<(String, String)>,
+    /// Whether this write targets an existing catalog table rather than creating or replacing one.
+    pub is_existing_table: bool,
     /// Partition column names in table partition key order.
     pub partition_columns: Vec<String>,
     /// Static partition values in table partition key order (`None` for dynamic columns).

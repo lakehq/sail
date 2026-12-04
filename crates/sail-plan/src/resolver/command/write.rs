@@ -326,6 +326,7 @@ impl PlanResolver<'_> {
         let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
         let mut target_catalog_table: Option<Vec<String>> = None;
+        let mut is_existing_catalog_table = false;
         let mut static_partition_filter: Vec<Option<String>> = vec![];
         let mut deferred_replace_table_json: Option<String> = None;
         match target {
@@ -448,6 +449,7 @@ impl PlanResolver<'_> {
                     ));
                 }
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
+                    is_existing_catalog_table = true;
                     target_catalog_table = Some(info.catalog_table.clone().unwrap_or_else(|| {
                         table
                             .parts()
@@ -950,6 +952,8 @@ impl PlanResolver<'_> {
                 table_url,
                 write_format: data_source.name().to_string(),
                 write_options: vec![],
+                table_options: vec![],
+                is_existing_table: is_existing_catalog_table,
                 partition_columns,
                 static_partition: static_partition_filter,
                 replace_table_json: deferred_replace_table_json,

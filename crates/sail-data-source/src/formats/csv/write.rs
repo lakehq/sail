@@ -46,15 +46,17 @@ impl WriteFormat for CsvWriteFormat {
             .options
             .quote
             .unwrap_or(CsvOptions::default().quote as char);
-        let mut options = vec![
+        let escape = self
+            .options
+            .escape
+            .map(|c| c.to_string())
+            .unwrap_or_default();
+        vec![
             ("delimiter".to_string(), self.options.delimiter.to_string()),
             ("quote".to_string(), quote.to_string()),
+            ("escape".to_string(), escape),
             ("header".to_string(), self.options.header.to_string()),
             ("nullValue".to_string(), self.options.null_value.clone()),
-        ];
-        if let Some(escape) = self.options.escape {
-            options.push(("escape".to_string(), escape.to_string()));
-        }
-        options
+        ]
     }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::datasource::listing::ListingTableUrl;
@@ -164,15 +164,36 @@ pub(crate) async fn prepare_catalog_commit(
     }
 
     if config.partition_columns.is_empty() {
-        let destinations = rel_files
-            .iter()
-            .map(|rel| Ok((table_store_url.clone(), join_raw_path(table_path, rel)?)))
-            .collect::<Result<Vec<_>>>()?;
+        let mut destinations = Vec::with_capacity(rel_files.len());
+        let mut own_paths: HashSet<Path> = HashSet::with_capacity(rel_files.len());
+        for rel in rel_files {
+            let dst = join_raw_path(table_path, rel)?;
+            own_paths.insert(dst.clone());
+            destinations.push((table_store_url.clone(), dst));
+        }
+        let mut old_files = BTreeMap::new();
+        let mut has_success_file = false;
+        if overwrite.is_overwrite() {
+            let mut objects = table_store.list(Some(table_path));
+            let mut table_old = Vec::new();
+            while let Some(object) = objects.try_next().await? {
+                if success_file.as_ref() == Some(&object.location) {
+                    has_success_file = true;
+                } else if !is_staged_object(&object.location)
+                    && !own_paths.contains(&object.location)
+                {
+                    table_old.push(object.location);
+                }
+            }
+            if !table_old.is_empty() {
+                old_files.insert(table_store_url.clone(), table_old);
+            }
+        }
         return Ok(PreparedCatalogCommit {
             destinations,
             stores,
-            old_files: BTreeMap::new(),
-            has_success_file: false,
+            old_files,
+            has_success_file,
             replace_table: None,
             to_create: vec![],
             to_drop: vec![],
@@ -258,6 +279,15 @@ pub(crate) async fn prepare_catalog_commit(
     for (values, (default_dir, default_hadoop_location)) in &written_partitions {
         match existing_by_values.get(values) {
             None => {
+                if config.write_format.eq_ignore_ascii_case("csv")
+                    && !config.table_options.is_empty()
+                {
+                    validate_csv_partition_options(
+                        values,
+                        &config.table_options,
+                        &config.write_options,
+                    )?;
+                }
                 resolved_written_dirs.insert(
                     values.clone(),
                     (table_store_url.clone(), default_dir.clone()),
@@ -278,9 +308,13 @@ pub(crate) async fn prepare_catalog_commit(
                     );
                 }
                 if existing_format.eq_ignore_ascii_case("csv") {
+                    let effective_options = effective_csv_partition_options(
+                        &config.table_options,
+                        &existing_partition.read_options,
+                    );
                     validate_csv_partition_options(
                         values,
-                        &existing_partition.read_options,
+                        &effective_options,
                         &config.write_options,
                     )?;
                 }
@@ -373,32 +407,23 @@ pub(crate) async fn prepare_catalog_commit(
     let mut old_files: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
     let mut has_success_file = false;
     if overwrite.is_overwrite() {
-        // Track `(store_url, dir, is_static_prefix_dir)` so an untouched partition
-        // sharing a static prefix directory is not cleared while a touched partition
-        // whose own directory sits inside an ancestor partition is still cleared.
-        let mut dirs_to_clear: BTreeMap<(ObjectStoreUrl, Path), bool> = BTreeMap::new();
-        let mut add_dir = |key: (ObjectStoreUrl, Path), is_static_prefix: bool| {
-            dirs_to_clear
-                .entry(key)
-                .and_modify(|existing| *existing &= is_static_prefix)
-                .or_insert(is_static_prefix);
-        };
+        let mut dirs_to_clear: BTreeSet<(ObjectStoreUrl, Path)> = BTreeSet::new();
         match overwrite {
             FileWriteOverwriteMode::None => {}
             FileWriteOverwriteMode::Dynamic => {
                 for dest in resolved_written_dirs.values() {
-                    add_dir(dest.clone(), false);
+                    dirs_to_clear.insert(dest.clone());
                 }
             }
             FileWriteOverwriteMode::Static { prefix } => {
                 for dest in resolved_written_dirs.values() {
-                    add_dir(dest.clone(), false);
+                    dirs_to_clear.insert(dest.clone());
                 }
                 for dropped in &to_drop {
                     if let Some(existing_partition) = existing_by_values.get(dropped)
                         && let Some(location) = &existing_partition.location
                     {
-                        add_dir(parse_store_and_path(location)?, false);
+                        dirs_to_clear.insert(parse_store_and_path(location)?);
                     }
                 }
                 if !is_full_static || written_partitions.is_empty() {
@@ -407,26 +432,26 @@ pub(crate) async fn prepare_catalog_commit(
                     } else {
                         join_raw_path(table_path, prefix.as_ref())?
                     };
-                    add_dir((table_store_url.clone(), static_target), true);
+                    dirs_to_clear.insert((table_store_url.clone(), static_target));
                 }
             }
             FileWriteOverwriteMode::Full => {
-                add_dir((table_store_url.clone(), table_path.clone()), false);
+                dirs_to_clear.insert((table_store_url.clone(), table_path.clone()));
                 for dest in resolved_written_dirs.values() {
-                    add_dir(dest.clone(), false);
+                    dirs_to_clear.insert(dest.clone());
                 }
                 for dropped in &to_drop {
                     if let Some(existing_partition) = existing_by_values.get(dropped)
                         && let Some(location) = &existing_partition.location
                     {
-                        add_dir(parse_store_and_path(location)?, false);
+                        dirs_to_clear.insert(parse_store_and_path(location)?);
                     }
                 }
             }
         }
 
         let mut seen_old: HashMap<ObjectStoreUrl, HashSet<Path>> = HashMap::new();
-        for ((store_url, dir), is_static_prefix_dir) in dirs_to_clear {
+        for (store_url, dir) in dirs_to_clear {
             let store = ensure_store(context, &mut stores, &store_url)?;
             let own = own_by_store.get(&store_url);
             let protected = protected_dirs.get(&store_url);
@@ -449,12 +474,9 @@ pub(crate) async fn prepare_catalog_commit(
                 }
                 if protected.is_some_and(|dirs| {
                     dirs.iter().any(|protected_dir| {
-                        if protected_dir == &dir {
-                            is_static_prefix_dir
-                        } else {
-                            is_under_prefix(protected_dir, &dir)
-                                && is_under_prefix(&object.location, protected_dir)
-                        }
+                        protected_dir == &dir
+                            || (is_under_prefix(protected_dir, &dir)
+                                && is_under_prefix(&object.location, protected_dir))
                     })
                 }) {
                     continue;
@@ -615,6 +637,24 @@ async fn stream_copy_across_stores(
     Ok(())
 }
 
+fn effective_csv_partition_options(
+    table_options: &[(String, String)],
+    partition_options: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut effective = table_options.to_vec();
+    for (key, value) in partition_options {
+        if let Some((_, existing)) = effective
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        {
+            *existing = value.clone();
+        } else {
+            effective.push((key.clone(), value.clone()));
+        }
+    }
+    effective
+}
+
 fn validate_csv_partition_options(
     values: &[String],
     partition_options: &[(String, String)],
@@ -736,8 +776,8 @@ mod tests {
     use object_store::{ObjectStore, ObjectStoreExt};
 
     use super::{
-        PublishMoveOutcome, matches_static_filter, parse_partition_values, publish_object_to_store,
-        validate_csv_partition_options,
+        PublishMoveOutcome, effective_csv_partition_options, matches_static_filter,
+        parse_partition_values, publish_object_to_store, validate_csv_partition_options,
     };
 
     #[test]
@@ -749,36 +789,38 @@ mod tests {
 
     #[test]
     fn validate_csv_partition_options_detects_mismatches() {
-        let write_opts = vec![
+        let table_opts = vec![
             ("delimiter".into(), ",".into()),
             ("quote".into(), "\"".into()),
+            ("escape".into(), "".into()),
+            ("header".into(), "false".into()),
+            ("nullValue".into(), "".into()),
+        ];
+        let write_opts = table_opts.clone();
+        let inherited = effective_csv_partition_options(&table_opts, &[]);
+        assert!(validate_csv_partition_options(&["1".into()], &inherited, &write_opts).is_ok());
+
+        let pipe_write_opts = vec![
+            ("delimiter".into(), "|".into()),
+            ("quote".into(), "\"".into()),
+            ("escape".into(), "".into()),
             ("header".into(), "false".into()),
             ("nullValue".into(), "".into()),
         ];
         assert!(
-            validate_csv_partition_options(
-                &["1".into()],
-                &[("delimiter".into(), ",".into())],
-                &write_opts,
-            )
-            .is_ok()
+            validate_csv_partition_options(&["1".into()], &inherited, &pipe_write_opts).is_err()
         );
+
+        let overridden =
+            effective_csv_partition_options(&table_opts, &[("delimiter".into(), "|".into())]);
         assert!(
-            validate_csv_partition_options(
-                &["1".into()],
-                &[("delimiter".into(), "|".into())],
-                &write_opts,
-            )
-            .is_err()
+            validate_csv_partition_options(&["1".into()], &overridden, &pipe_write_opts).is_ok()
         );
-        assert!(
-            validate_csv_partition_options(
-                &["1".into()],
-                &[("escape".into(), "\\".into())],
-                &write_opts,
-            )
-            .is_err()
-        );
+        assert!(validate_csv_partition_options(&["1".into()], &overridden, &write_opts).is_err());
+
+        let with_escape =
+            effective_csv_partition_options(&table_opts, &[("escape".into(), "\\".into())]);
+        assert!(validate_csv_partition_options(&["1".into()], &with_escape, &write_opts).is_err());
     }
 
     #[test]

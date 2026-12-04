@@ -1753,6 +1753,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .into_iter()
                         .map(|opt| (opt.key, opt.value))
                         .collect(),
+                    table_options: commit
+                        .table_options
+                        .into_iter()
+                        .map(|opt| (opt.key, opt.value))
+                        .collect(),
+                    is_existing_table: commit.is_existing_table,
                     partition_columns: commit.partition_columns,
                     static_partition: commit
                         .static_partition
@@ -1826,6 +1832,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .into_iter()
                         .map(|opt| (opt.key, opt.value))
                         .collect(),
+                    table_options: commit
+                        .table_options
+                        .into_iter()
+                        .map(|opt| (opt.key, opt.value))
+                        .collect(),
+                    is_existing_table: commit.is_existing_table,
                     partition_columns: commit.partition_columns,
                     static_partition: commit
                         .static_partition
@@ -4353,6 +4365,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         value: value.clone(),
                     })
                     .collect(),
+                table_options: c
+                    .table_options
+                    .iter()
+                    .map(|(key, value)| r#gen::CatalogWriteOption {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+                is_existing_table: c.is_existing_table,
                 partition_columns: c.partition_columns.clone(),
                 static_partition: c
                     .static_partition
@@ -4416,6 +4437,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         value: value.clone(),
                     })
                     .collect(),
+                table_options: c
+                    .table_options
+                    .iter()
+                    .map(|(key, value)| r#gen::CatalogWriteOption {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+                is_existing_table: c.is_existing_table,
                 partition_columns: c.partition_columns.clone(),
                 static_partition: c
                     .static_partition
@@ -10970,6 +11000,8 @@ mod tests {
             table_url: "s3://bucket/warehouse/t/".into(),
             write_format: "parquet".into(),
             write_options: vec![("delimiter".into(), "|".into())],
+            table_options: vec![("delimiter".into(), ",".into())],
+            is_existing_table: true,
             partition_columns: vec!["p1".into(), "p2".into()],
             static_partition: vec![Some("1".into()), None],
             replace_table_json: Some("{\"mode\":\"CreateOrReplace\"}".into()),

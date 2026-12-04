@@ -548,10 +548,27 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             }
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
+        let table_only_options = catalog_commit
+            .as_ref()
+            .is_some_and(|commit| commit.is_existing_table)
+            .then(|| {
+                options
+                    .iter()
+                    .filter(|layer| matches!(layer, OptionLayer::TablePropertyList { .. }))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
         let write_format = T::write(ctx, options)?;
         let mut catalog_commit = catalog_commit;
         if let Some(commit) = catalog_commit.as_mut() {
-            commit.write_options = write_format.catalog_write_options();
+            let write_options = write_format.catalog_write_options();
+            if let Some(table_only_options) = table_only_options
+                && !write_options.is_empty()
+            {
+                let table_format = T::write(ctx, table_only_options)?;
+                commit.table_options = table_format.catalog_write_options();
+            }
+            commit.write_options = write_options;
         }
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(FileWriteNode::new(

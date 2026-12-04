@@ -37,6 +37,11 @@ fn normalize_location_for_comparison(location: &str) -> String {
     let trimmed = location.trim().trim_end_matches('/');
     if let Some(path) = trimmed.strip_prefix("file://") {
         format!("file://{}", path.trim_end_matches('/'))
+    } else if let Some(path) = trimmed.strip_prefix("file:/") {
+        format!(
+            "file:///{}",
+            path.trim_start_matches('/').trim_end_matches('/')
+        )
     } else if trimmed.starts_with('/') {
         format!("file://{trimmed}")
     } else {
@@ -212,38 +217,35 @@ impl GlueCatalogProvider {
         // Get storage descriptor info
         let storage = table.storage_descriptor();
 
-        // Extract location, falling back to Spark datasource SerDe path parameter.
-        let location = storage
-            .and_then(|sd| sd.location())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                storage
-                    .and_then(|sd| sd.serde_info())
-                    .and_then(|si| si.parameters())
-                    .and_then(|params| {
-                        params
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("path"))
-                            .map(|(_, v)| v.as_str())
-                    })
-                    .filter(|s| !s.is_empty())
+        // Extract location. Spark data source tables store their actual data directory
+        // in the SerDe `path` parameter and may populate `StorageDescriptor.Location`
+        // with a `-__PLACEHOLDER__` path.
+        let serde_path = storage
+            .and_then(|sd| sd.serde_info())
+            .and_then(|si| si.parameters())
+            .and_then(|params| {
+                params
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                    .map(|(_, v)| v.as_str())
             })
-            .map(|s| s.to_string());
-
-        let format = if iceberg::is_iceberg_parameters(table.parameters()) {
-            "iceberg".to_string()
-        } else if let Some(provider) = table_provider_format(table.parameters()) {
-            provider
+            .filter(|s| !s.is_empty());
+        let sd_location = storage
+            .and_then(|sd| sd.location())
+            .filter(|s| !s.is_empty());
+        let is_spark_datasource = !iceberg::is_iceberg_parameters(table.parameters())
+            && table_provider_format(table.parameters()).is_some();
+        let location = if is_spark_datasource {
+            serde_path.or(sd_location)
         } else {
-            let detected = hive_storage_format(storage);
-            if matches!(detected.as_str(), "textfile" | "unknown")
-                && let Some(classification) = table_classification_format(table.parameters())
-            {
-                classification
-            } else {
-                detected
-            }
-        };
+            sd_location
+                .filter(|loc| !loc.ends_with("-__PLACEHOLDER__"))
+                .or(serde_path)
+                .or(sd_location)
+        }
+        .map(|s| s.to_string());
+
+        let format = table_format(table);
 
         // Extract partition keys
         let partition_keys: Vec<String> = table
@@ -697,7 +699,7 @@ fn is_csv_format(format: &str) -> bool {
     )
 }
 
-fn is_file_provider_for_partition_inference(provider: &str) -> bool {
+pub(crate) fn is_file_provider_for_partition_inference(provider: &str) -> bool {
     HiveStorageFormat::from_format(provider).is_ok()
         || matches!(
             provider,
@@ -725,6 +727,56 @@ fn is_file_provider_for_partition_inference(provider: &str) -> bool {
                 | "org.apache.spark.sql.avro.defaultsource"
                 | "org.apache.spark.sql.avro.avrofileformat"
         )
+}
+
+fn table_format(table: &Table) -> String {
+    if iceberg::is_iceberg_parameters(table.parameters()) {
+        "iceberg".to_string()
+    } else if let Some(provider) = table_provider_format(table.parameters()) {
+        provider
+    } else {
+        let detected = hive_storage_format(table.storage_descriptor());
+        if matches!(detected.as_str(), "textfile" | "unknown")
+            && let Some(classification) = table_classification_format(table.parameters())
+        {
+            classification
+        } else {
+            detected
+        }
+    }
+}
+
+fn canonical_file_format(format: &str) -> String {
+    let normalized = format.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "org.apache.spark.sql.json"
+        | "org.apache.spark.sql.json.defaultsource"
+        | "org.apache.spark.sql.execution.datasources.json"
+        | "org.apache.spark.sql.execution.datasources.json.defaultsource"
+        | "org.apache.spark.sql.execution.datasources.json.jsonfileformat" => "json".to_string(),
+        "org.apache.spark.sql.parquet"
+        | "org.apache.spark.sql.parquet.defaultsource"
+        | "org.apache.spark.sql.execution.datasources.parquet"
+        | "org.apache.spark.sql.execution.datasources.parquet.defaultsource"
+        | "org.apache.spark.sql.execution.datasources.parquet.parquetfileformat" => {
+            "parquet".to_string()
+        }
+        "org.apache.spark.sql.csv"
+        | "org.apache.spark.sql.csv.defaultsource"
+        | "org.apache.spark.sql.execution.datasources.csv"
+        | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
+        | "org.apache.spark.sql.execution.datasources.csv.csvfileformat" => "csv".to_string(),
+        "textfile"
+        | "org.apache.spark.sql.text"
+        | "org.apache.spark.sql.text.defaultsource"
+        | "org.apache.spark.sql.execution.datasources.text"
+        | "org.apache.spark.sql.execution.datasources.text.defaultsource"
+        | "org.apache.spark.sql.execution.datasources.text.textfileformat" => "text".to_string(),
+        "org.apache.spark.sql.avro"
+        | "org.apache.spark.sql.avro.defaultsource"
+        | "org.apache.spark.sql.avro.avrofileformat" => "avro".to_string(),
+        _ => normalized,
+    }
 }
 
 #[async_trait::async_trait]
@@ -1499,6 +1551,7 @@ impl CatalogProvider for GlueCatalogProvider {
         let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
         let glue_table = self.fetch_table(database, table).await?;
+        let expected_table_format = canonical_file_format(&table_format(&glue_table));
         let base_sd = glue_table
             .storage_descriptor
             .unwrap_or_else(|| StorageDescriptor::builder().build());
@@ -1508,9 +1561,12 @@ impl CatalogProvider for GlueCatalogProvider {
             .and_then(|params| params.get("classification"))
             .map(|value| HashMap::from([("classification".to_string(), value.clone())]));
 
+        let mut expected_locations: HashMap<Vec<String>, Option<String>> =
+            HashMap::with_capacity(partitions.len());
         let inputs: Vec<PartitionInput> = partitions
             .into_iter()
             .map(|partition| {
+                expected_locations.insert(partition.values.clone(), partition.location.clone());
                 let mut sd = base_sd.clone();
                 if let Some(location) = partition.location {
                     if let Some(serde) = sd.serde_info.as_mut()
@@ -1557,6 +1613,59 @@ impl CatalogProvider for GlueCatalogProvider {
                     .and_then(|detail| detail.error_code())
                     .unwrap_or_default();
                 if if_not_exists && code == "AlreadyExistsException" {
+                    let values = error.partition_values().to_vec();
+                    let winning = client
+                        .get_partition()
+                        .set_catalog_id(self.catalog_id())
+                        .database_name(&database_name)
+                        .table_name(table)
+                        .set_partition_values(Some(values.clone()))
+                        .send()
+                        .await
+                        .map_err(|sdk_err| {
+                            CatalogError::External(format!(
+                                "Failed to verify existing Glue partition {:?} after AlreadyExistsException: {}",
+                                values,
+                                sdk_err.into_service_error()
+                            ))
+                        })?
+                        .partition
+                        .ok_or_else(|| {
+                            CatalogError::External(format!(
+                                "Existing Glue partition {:?} returned empty descriptor after AlreadyExistsException",
+                                values
+                            ))
+                        })?;
+                    let winning_raw_location = winning
+                        .storage_descriptor()
+                        .and_then(|sd| sd.location())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let registered = registered_file_partition(winning);
+                    let winning_format =
+                        canonical_file_format(&registered.format.resolve(&expected_table_format));
+                    if winning_format != expected_table_format {
+                        return Err(CatalogError::External(format!(
+                            "Concurrent Glue partition {:?} was registered with incompatible format '{}' (expected '{}')",
+                            values, winning_format, expected_table_format
+                        )));
+                    }
+                    if let Some(Some(expected_location)) = expected_locations.get(&values) {
+                        let Some(actual_location) = winning_raw_location.as_deref() else {
+                            return Err(CatalogError::External(format!(
+                                "Concurrent Glue partition {:?} has no storage location (expected '{}')",
+                                values, expected_location
+                            )));
+                        };
+                        if normalize_location_for_comparison(actual_location)
+                            != normalize_location_for_comparison(expected_location)
+                        {
+                            return Err(CatalogError::External(format!(
+                                "Concurrent Glue partition {:?} was registered at '{}' instead of '{}'",
+                                values, actual_location, expected_location
+                            )));
+                        }
+                    }
                     continue;
                 }
                 let message = error
@@ -2272,5 +2381,39 @@ mod tests {
                 .read_options
                 .contains(&("delimiter".to_string(), ";".to_string()))
         );
+    }
+
+    #[test]
+    fn table_to_status_prefers_spark_serde_path_over_placeholder_location() {
+        let provider = GlueCatalogProvider::new("glue".to_string(), GlueCatalogConfig::default());
+        let storage = StorageDescriptor::builder()
+            .columns(view_column())
+            .location("s3://bucket/warehouse/db.db/my_tbl-__PLACEHOLDER__")
+            .serde_info(
+                SerDeInfo::builder()
+                    .set_parameters(Some(HashMap::from([(
+                        "path".to_string(),
+                        "s3://bucket/real_data/my_tbl".to_string(),
+                    )])))
+                    .build(),
+            )
+            .build();
+        let table = Table::builder()
+            .name("my_tbl")
+            .storage_descriptor(storage)
+            .set_parameters(Some(HashMap::from([(
+                hive::SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
+                "parquet".to_string(),
+            )])))
+            .build()
+            .unwrap();
+
+        let status = provider
+            .table_to_status(&vec!["db".to_string()].try_into().unwrap(), &table)
+            .unwrap();
+        let TableKind::Table { location, .. } = status.kind else {
+            panic!("expected table");
+        };
+        assert_eq!(location.as_deref(), Some("s3://bucket/real_data/my_tbl"));
     }
 }

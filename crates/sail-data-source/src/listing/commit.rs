@@ -982,9 +982,10 @@ impl WriteCommit {
         table_store_url: ObjectStoreUrl,
         files: Vec<StagedFile>,
         prepared: PreparedCatalogCommit,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let table_store = Arc::clone(self.publisher.store());
         let success_file = self.table_path.clone().join(SUCCESS_FILE_NAME);
+        let mut needs_leftover_sweep = false;
 
         if let Some(file) = files.iter().find(|file| !self.publisher.accepts(file)) {
             let loc = file.location.clone();
@@ -1088,6 +1089,7 @@ impl WriteCommit {
                                 if outcome == PublishMoveOutcome::Copied
                                     && let Err(e) = table_store.delete(&staged_src).await
                                 {
+                                    needs_leftover_sweep = true;
                                     log::warn!(
                                         "failed to remove staged file {} after copy to {}: {e}",
                                         staged_src,
@@ -1250,7 +1252,7 @@ impl WriteCommit {
                     )
                 })?;
         }
-        Ok(())
+        Ok(needs_leftover_sweep)
     }
 
     async fn commit_files_with_catalog(
@@ -1267,10 +1269,11 @@ impl WriteCommit {
                 .clone()
                 .publish_with_catalog(context, table_store_url, files, prepared)
                 .await;
-            if any_retried {
+            let needs_sweep = any_retried || matches!(result, Ok(true));
+            if needs_sweep {
                 commit.remove_leftover().await;
             }
-            result
+            result.map(|_| ())
         })
         .await
         .map_err(NonRetryableError::wrap)
@@ -1521,6 +1524,11 @@ enum CleanupWork {
         guard: RenameSweepGuard,
         rx: Option<oneshot::Receiver<()>>,
     },
+    StagedSweep {
+        staged: AbortedStagedWriteCleanup,
+        guard: RenameSweepGuard,
+        rx: Option<oneshot::Receiver<()>>,
+    },
     MultipartAbort {
         publisher: Publisher,
         files: Vec<StagedFile>,
@@ -1535,6 +1543,32 @@ async fn drive_rename_sweep(
 ) {
     loop {
         remove_leftover_objects(&store, &table_path, &write_id).await;
+        let (done_waiters, keep_running) = {
+            let mut state = guard.gate.state();
+            let done = std::mem::take(&mut state.rename_sweep.current_waiters);
+            if state.rename_sweep.pending {
+                state.rename_sweep.pending = false;
+                state.rename_sweep.current_waiters =
+                    std::mem::take(&mut state.rename_sweep.pending_waiters);
+                (done, true)
+            } else {
+                state.rename_sweep.running = false;
+                guard.finished = true;
+                (done, false)
+            }
+        };
+        for tx in done_waiters {
+            let _ = tx.send(());
+        }
+        if !keep_running {
+            break;
+        }
+    }
+}
+
+async fn drive_staged_sweep(staged: AbortedStagedWriteCleanup, mut guard: RenameSweepGuard) {
+    loop {
+        staged.cleanup().await;
         let (done_waiters, keep_running) = {
             let mut state = guard.gate.state();
             let done = std::mem::take(&mut state.rename_sweep.current_waiters);
@@ -1652,11 +1686,7 @@ impl AbortedWriteCleanup {
     /// Returns whether a late terminal worker status should trigger another
     /// directory sweep after the initial post-`CloseJob` sweep started.
     pub fn needs_late_sweep(&self) -> bool {
-        if self.staged.is_some() {
-            let state = self.gate.state();
-            return state.phase == CommitGatePhase::Aborted;
-        }
-        if !matches!(self.publisher, Publisher::Rename { .. }) {
+        if self.staged.is_none() && !matches!(self.publisher, Publisher::Rename { .. }) {
             return false;
         }
         let state = self.gate.state();
@@ -1671,6 +1701,31 @@ impl AbortedWriteCleanup {
             }
             CommitGatePhase::Aborted => {}
             CommitGatePhase::Publishing => return CleanupWork::None,
+        }
+        if let Some(staged) = self.staged.clone() {
+            state.rename_sweep.initial_started = true;
+            if state.rename_sweep.running {
+                state.rename_sweep.pending = true;
+                if wait {
+                    let (tx, rx) = oneshot::channel();
+                    state.rename_sweep.pending_waiters.push(tx);
+                    return CleanupWork::Wait(rx);
+                } else {
+                    return CleanupWork::None;
+                }
+            }
+            state.rename_sweep.running = true;
+            state.rename_sweep.pending = false;
+            let rx = wait.then(|| {
+                let (tx, rx) = oneshot::channel();
+                state.rename_sweep.current_waiters.push(tx);
+                rx
+            });
+            return CleanupWork::StagedSweep {
+                staged,
+                guard: RenameSweepGuard::new(Arc::clone(&self.gate)),
+                rx,
+            };
         }
         match &self.publisher {
             Publisher::Rename { store } => {
@@ -1736,20 +1791,15 @@ impl AbortedWriteCleanup {
             );
             return;
         };
-        if let Some(staged) = self.staged.clone() {
-            if self.mark_aborted() {
-                runtime.spawn(async move {
-                    staged.cleanup().await;
-                });
-            }
-            return;
-        }
         let table_path = self.table_path.clone();
         let write_id = self.write_id;
         match self.begin_cleanup(false) {
             CleanupWork::None | CleanupWork::Wait(_) => {}
             CleanupWork::RenameSweep { store, guard, .. } => {
                 runtime.spawn(drive_rename_sweep(store, table_path, write_id, guard));
+            }
+            CleanupWork::StagedSweep { staged, guard, .. } => {
+                runtime.spawn(drive_staged_sweep(staged, guard));
             }
             CleanupWork::MultipartAbort { publisher, files } => {
                 runtime.spawn(async move {
@@ -1770,12 +1820,6 @@ impl AbortedWriteCleanup {
     pub fn run(&self) -> BoxFuture<'static, ()> {
         let cleanup = self.clone();
         async move {
-            if let Some(staged) = cleanup.staged.clone() {
-                if cleanup.mark_aborted() {
-                    staged.cleanup().await;
-                }
-                return;
-            }
             let table_path = cleanup.table_path.clone();
             let write_id = cleanup.write_id;
             match cleanup.begin_cleanup(true) {
@@ -1791,6 +1835,16 @@ impl AbortedWriteCleanup {
                         }
                     } else {
                         drive_rename_sweep(store, table_path, write_id, guard).await;
+                    }
+                }
+                CleanupWork::StagedSweep { staged, guard, rx } => {
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(drive_staged_sweep(staged, guard));
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    } else {
+                        drive_staged_sweep(staged, guard).await;
                     }
                 }
                 CleanupWork::MultipartAbort { publisher, files } => {

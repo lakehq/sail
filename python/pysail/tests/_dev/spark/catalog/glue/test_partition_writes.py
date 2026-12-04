@@ -779,3 +779,271 @@ def test_replace_table_changes_partition_arity_in_place(spark, moto_endpoint, tm
         assert sorted(spark.table(table).collect()) == [(10, 2025, 1), (20, 2025, 2)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_static_overwrite_preserves_files_shared_with_untouched_partition(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "shared_dir_static_overwrite"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+    shared_dir = tmp_path / "shared_part_dir"
+    shared_dir.mkdir(parents=True)
+    pq.write_table(pa.table({"id": pa.array([42], type=pa.int32())}), shared_dir / "shared.parquet")
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, p1 INT, p2 INT) USING parquet "
+        f"PARTITIONED BY (p1, p2) LOCATION '{root.as_uri()}'"
+    )
+    try:
+        for values in (["1", "1"], ["2", "1"]):
+            glue.create_partition(
+                DatabaseName="test_db",
+                TableName=name,
+                PartitionInput={
+                    "Values": values,
+                    "StorageDescriptor": {"Location": shared_dir.as_uri()},
+                },
+            )
+        # Empty static-prefix overwrite drops (1, 1) while retaining (2, 1) and the shared file.
+        spark.sql(f"INSERT OVERWRITE {table} PARTITION (p1=1, p2) SELECT 1 AS id, 1 AS p2 WHERE false")
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("2", "1")}
+        assert list(shared_dir.glob("*.parquet")) == [shared_dir / "shared.parquet"]
+        assert spark.table(table).collect() == [(42, 2, 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_reject_delta_replace_preserves_existing_glue_table_and_partitions(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "delta_replace_rejected"
+    table = f"test_db.{name}"
+    loc = tmp_path / name
+
+    spark.sql(f"CREATE TABLE {table} (id INT, p STRING) USING parquet PARTITIONED BY (p) LOCATION '{loc.as_uri()}'")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'a')")
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("a",)}
+
+        bad_df = spark.sql(
+            "SELECT CASE WHEN id = 1 THEN raise_error('boom') ELSE id END AS id, 'b' AS p FROM VALUES (1) AS t(id)"
+        )
+        with pytest.raises(Exception, match="does not support REPLACE"):
+            bad_df.write.format("delta").mode("overwrite").option("path", loc.as_uri()).saveAsTable(table)
+
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("a",)}
+        assert spark.table(table).collect() == [(1, "a")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_reject_incompatible_inherited_csv_options(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "csv_inherited_opt_guard"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+    part_dir = root / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text("1,one\n")
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, label STRING, p INT) USING csv PARTITIONED BY (p) LOCATION '{root.as_uri()}'"
+    )
+    try:
+        # Partition has no explicit SerDe options and inherits the comma-delimited table defaults.
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["1"], "StorageDescriptor": {"Location": f"file://{part_dir}"}},
+        )
+        assert spark.table(table).collect() == [(1, "one", 1)]
+
+        df_existing = spark.createDataFrame([(2, "two", 1)], "id INT, label STRING, p INT")
+        with pytest.raises(Exception, match="incompatible option 'delimiter'"):
+            df_existing.write.format("csv").option("delimiter", "|").mode("append").insertInto(table)
+
+        df_new = spark.createDataFrame([(3, "three", 2)], "id INT, label STRING, p INT")
+        with pytest.raises(Exception, match="incompatible option 'delimiter'"):
+            df_new.write.format("csv").option("delimiter", "|").mode("append").insertInto(table)
+
+        assert spark.table(table).collect() == [(1, "one", 1)]
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("1",)}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_spark_datasource_placeholder_location_uses_serde_path(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "spark_placeholder_loc"
+    table = f"test_db.{name}"
+    placeholder = tmp_path / f"{name}-__PLACEHOLDER__"
+    real_dir = tmp_path / "real_table_data"
+    real_dir.mkdir(parents=True)
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"spark.sql.sources.provider": "parquet"},
+            "StorageDescriptor": {
+                "Columns": [{"Name": "id", "Type": "int"}],
+                "Location": placeholder.as_uri(),
+                "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                    "Parameters": {"path": real_dir.as_uri()},
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "string"}],
+        },
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'a')")
+        partitions = _list_glue_partitions(glue, name)
+        assert len(partitions) == 1
+        assert partitions[0]["StorageDescriptor"]["Location"] == f"file://{real_dir / 'p=a'}"
+        assert not placeholder.exists()
+        assert spark.table(table).collect() == [(1, "a")]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failure(moto_endpoint, tmp_path):
+    import http.client
+    import http.server
+    import threading
+    from urllib.parse import urlsplit
+
+    from pyspark.sql import SparkSession
+
+    from pysail.testing.spark.session import spark_connect_server
+
+    glue = _glue_client(moto_endpoint)
+    parsed_moto = urlsplit(moto_endpoint)
+    state: dict[str, object] = {
+        "inject_conflict_table": None,
+        "conflict_location": None,
+        "fail_next_get_table_after_update": False,
+        "saw_update_table": False,
+    }
+
+    class GlueFaultProxy(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            target = self.headers.get("X-Amz-Target", "")
+
+            if target == "AWSGlue.BatchCreatePartition" and state["inject_conflict_table"]:
+                table_name = state["inject_conflict_table"]
+                conflict_loc = state["conflict_location"]
+                state["inject_conflict_table"] = None
+                glue.create_partition(
+                    DatabaseName="test_db",
+                    TableName=table_name,
+                    PartitionInput={
+                        "Values": ["1"],
+                        "StorageDescriptor": {"Location": conflict_loc},
+                    },
+                )
+
+            if target == "AWSGlue.GetTable" and state["fail_next_get_table_after_update"] and state["saw_update_table"]:
+                payload = b'{"__type":"InternalServiceException","message":"injected lookup failure"}'
+                self.send_response(500)
+                self.send_header("Content-Type", "application/x-amz-json-1.1")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            conn = http.client.HTTPConnection(parsed_moto.hostname, parsed_moto.port)
+            try:
+                conn.request(
+                    "POST",
+                    self.path,
+                    body=body,
+                    headers={k: v for k, v in self.headers.items() if k.lower() not in {"host", "content-length"}},
+                )
+                resp = conn.getresponse()
+                resp_body = resp.read()
+                status = resp.status
+                content_type = resp.getheader("Content-Type", "application/x-amz-json-1.1")
+            finally:
+                conn.close()
+
+            if target == "AWSGlue.UpdateTable" and status == 200:
+                state["saw_update_table"] = True
+
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            self.wfile.write(resp_body)
+
+        def log_message(self, _fmt, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GlueFaultProxy)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    proxy_endpoint = f"http://127.0.0.1:{port}"
+    catalog_config = f'[{{name="sail", type="glue", catalog_id="123456789012", region="us-east-1", endpoint_url="{proxy_endpoint}"}}]'
+    try:
+        with spark_connect_server(
+            envs={
+                "SAIL_CATALOG__LIST": catalog_config,
+                "AWS_ACCESS_KEY_ID": "testing",
+                "AWS_SECRET_ACCESS_KEY": "testing",
+            },
+        ) as sail_server:
+            proxy_spark = SparkSession.builder.remote(sail_server.remote).create()
+            try:
+                proxy_spark.sql("CREATE DATABASE IF NOT EXISTS test_db")
+
+                # 1. Concurrent partition creation at a different location must fail rather than report success.
+                conflict_name = "concurrent_part_conflict"
+                conflict_table = f"test_db.{conflict_name}"
+                conflict_root = tmp_path / conflict_name
+                other_dir = tmp_path / "other_custom_loc"
+                other_dir.mkdir(parents=True)
+                proxy_spark.sql(
+                    f"CREATE TABLE {conflict_table} (id INT, p INT) USING parquet "
+                    f"PARTITIONED BY (p) LOCATION '{conflict_root.as_uri()}'"
+                )
+                try:
+                    state["inject_conflict_table"] = conflict_name
+                    state["conflict_location"] = other_dir.as_uri()
+                    with pytest.raises(Exception, match="registered at"):
+                        proxy_spark.sql(f"INSERT INTO {conflict_table} VALUES (10, 1)")
+                finally:
+                    proxy_spark.sql(f"DROP TABLE IF EXISTS {conflict_table}")
+
+                # 2. A post-UpdateTable GetTable failure must not roll back newly published files.
+                replace_name = "replace_lookup_failure"
+                replace_table = f"test_db.{replace_name}"
+                replace_root = tmp_path / replace_name
+                df1 = proxy_spark.createDataFrame([(1, "a")], "id INT, p STRING")
+                df1.write.format("parquet").mode("overwrite").partitionBy("p").option(
+                    "path", replace_root.as_uri()
+                ).saveAsTable(replace_table)
+                try:
+                    state["saw_update_table"] = False
+                    state["fail_next_get_table_after_update"] = True
+                    df2 = proxy_spark.createDataFrame([(2, "b")], "k INT, p STRING")
+                    try:
+                        with pytest.raises(Exception, match="post-replacement lookup failed"):
+                            df2.write.format("parquet").mode("overwrite").partitionBy("p").option(
+                                "path", replace_root.as_uri()
+                            ).saveAsTable(replace_table)
+                    finally:
+                        state["fail_next_get_table_after_update"] = False
+                    # Newly published files for partition 'b' must remain intact on disk.
+                    assert list((replace_root / "p=b").glob("*.parquet")) != []
+                finally:
+                    proxy_spark.sql(f"DROP TABLE IF EXISTS {replace_table}")
+            finally:
+                proxy_spark.stop()
+    finally:
+        server.shutdown()
+        server.server_close()

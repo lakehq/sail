@@ -1167,6 +1167,8 @@ message CatalogFileCommit {
   repeated OptionalPartitionValue static_partition = 5;
   optional string replace_table_json = 6;
   repeated CatalogWriteOption write_options = 7;
+  repeated CatalogWriteOption table_options = 8;
+  bool is_existing_table = 9;
 }
 
 message StreamCollectorExecNode {
