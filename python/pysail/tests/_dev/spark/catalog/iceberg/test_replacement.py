@@ -216,7 +216,7 @@ def test_rest_replacement_uses_server_sort_order_in_manifests(
                 if future.done():
                     future.result()
                 pytest.fail("Replacement did not reach layout registration")
-            competing = {"source-id": 2, "transform": "identity", "direction": "asc", "null-order": "nulls-last"}
+            competing = {"source-id": 2, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}
             requests.post(
                 f"{iceberg_rest_endpoint}/v1/namespaces/{NAMESPACE}/tables/{table}",
                 json={

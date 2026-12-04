@@ -240,6 +240,9 @@ impl<'a> IcebergPlanBuilder<'a> {
     }
 
     fn add_sort_node(&self, input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        if !self.table_config.write_context.sort_order.is_unsorted() {
+            return Ok(input);
+        }
         match self.sort_order.clone() {
             Some(sort_exprs) => {
                 let lex = LexOrdering::new(sort_exprs).ok_or_else(|| {

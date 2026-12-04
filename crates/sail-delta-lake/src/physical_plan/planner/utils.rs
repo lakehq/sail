@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use datafusion::catalog::Session;
 use datafusion::common::{
     Column as LogicalColumn, DataFusionError, Result, ScalarValue, ToDFSchema,
 };
-use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
+use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction, Sort};
 use datafusion::logical_expr::{Expr, ScalarUDF};
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -18,7 +19,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_functions_nested::extract::array_element_udf;
 use datafusion_functions_nested::map_extract::map_extract_udf;
-use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_common_datafusion::datasource::{PhysicalSinkMode, create_sort_order};
 use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
@@ -283,29 +284,50 @@ fn replay_output_schema(
 /// table partition the task touches.
 ///
 /// `create_sort` locates partition columns positionally, assuming `create_projection` has already
-/// moved them to the end of the schema, so the projection must stay ahead of the sort. With no
-/// partition columns and no user sort order both layers degrade to an identity projection and a
-/// sort on a literal, so they are skipped instead.
+/// moved them to the end of the schema, so the projection must stay ahead of the sort and logical
+/// user sort expressions must be bound against the post-projection schema. When there are no
+/// partition columns, `create_projection` is skipped; when neither partition columns nor user sort
+/// expressions are present, both layers are skipped.
 pub fn prepare_delta_writer_input(
     input: Arc<dyn ExecutionPlan>,
     partition_columns: &[String],
-    sort_order: Option<LexRequirement>,
+    sort_order: Option<(&dyn Session, Vec<Sort>)>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let sort_order = sort_order.filter(|(_, sorts)| !sorts.is_empty());
     if partition_columns.is_empty() && sort_order.is_none() {
         return Ok(input);
     }
-    let plan = create_projection(input, partition_columns.to_vec())?;
-    Ok(create_sort(plan, partition_columns.to_vec(), sort_order)?)
+    let plan: Arc<dyn ExecutionPlan> = if partition_columns.is_empty() {
+        input
+    } else {
+        create_projection(input, partition_columns.to_vec())?
+    };
+    let physical_sort = match sort_order {
+        Some((session, sorts)) => {
+            let df_schema = plan.schema().to_dfschema()?;
+            create_sort_order(session, sorts, &df_schema)?
+        }
+        None => None,
+    };
+    Ok(create_sort(
+        plan,
+        partition_columns.to_vec(),
+        physical_sort,
+    )?)
 }
 
 pub fn build_standard_write_layers(
     ctx: &PlannerContext<'_>,
     input: Arc<dyn ExecutionPlan>,
     sink_mode: &PhysicalSinkMode,
-    sort_order: Option<LexRequirement>,
+    sort_order: Vec<Sort>,
     original_schema: SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let plan = prepare_delta_writer_input(Arc::clone(&input), ctx.partition_columns(), sort_order)?;
+    let plan = prepare_delta_writer_input(
+        Arc::clone(&input),
+        ctx.partition_columns(),
+        (!sort_order.is_empty()).then_some((ctx.session(), sort_order)),
+    )?;
 
     let writer_schema = plan.schema();
     let write_context = ctx.prepare_write_context(&writer_schema, sink_mode, None)?;
@@ -880,6 +902,44 @@ mod tests {
         assert!(plan.downcast_ref::<SortExec>().is_none());
         assert!(plan.downcast_ref::<ProjectionExec>().is_none());
         assert_eq!(plan.output_partitioning().partition_count(), 10);
+    }
+
+    #[test]
+    fn partitioned_writer_input_binds_sort_columns_after_projection() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let state = ctx.state();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Utf8, false),
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int64, false),
+        ]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let sort_order = vec![Sort::new(
+            Expr::Column(LogicalColumn::new_unqualified("x")),
+            true,
+            true,
+        )];
+
+        let plan = prepare_delta_writer_input(
+            input,
+            &["p".to_string()],
+            Some((&state as &dyn Session, sort_order)),
+        )
+        .unwrap();
+
+        // Projection moves partition column `p` to index 2: schema is (x@0, y@1, p@2).
+        let sort = plan.downcast_ref::<SortExec>().unwrap();
+        let exprs = sort.expr().as_ref();
+        assert_eq!(exprs.len(), 2);
+
+        let part_col = exprs[0].expr.downcast_ref::<Column>().unwrap();
+        assert_eq!(part_col.name(), "p");
+        assert_eq!(part_col.index(), 2);
+
+        // User sortBy("x") must bind to post-projection index 0 (`x`), not pre-projection index 1 (`y`).
+        let user_col = exprs[1].expr.downcast_ref::<Column>().unwrap();
+        assert_eq!(user_col.name(), "x");
+        assert_eq!(user_col.index(), 0);
     }
 
     #[test]

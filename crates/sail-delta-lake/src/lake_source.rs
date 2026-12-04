@@ -30,7 +30,7 @@ use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaCheckConstraintExpr, DeltaConstraintViolation,
     LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
-    create_sort_order, find_path_in_options,
+    find_path_in_options,
 };
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
@@ -873,7 +873,6 @@ pub(crate) async fn plan_delta_write(
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
         SinkMode::ReplaceTable(_) => return plan_err!("staged table replacement requires Iceberg"),
     };
-    let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;
     let requested_partition_columns = partition_by
         .into_iter()
         .map(|field| field.column)
@@ -1113,9 +1112,7 @@ pub(crate) async fn plan_delta_write(
     .with_lakehouse_table(lakehouse_table);
     let planner_ctx = PlannerContext::new(ctx, table_config);
     let planner = DeltaPhysicalPlanner::new(planner_ctx);
-    planner
-        .create_plan(physical_input, mode, physical_sort)
-        .await
+    planner.create_plan(physical_input, mode, sort_order).await
 }
 
 async fn open_delta_write_planning_snapshot(

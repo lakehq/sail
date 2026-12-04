@@ -285,7 +285,11 @@ pub(crate) fn prepare_replacement(
                 } else {
                     SortDirection::Descending
                 },
-                null_order: NullOrder::Last,
+                null_order: if sort.ascending {
+                    NullOrder::First
+                } else {
+                    NullOrder::Last
+                },
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1667,6 +1671,7 @@ mod tests {
                 .ok_or("missing prepared order")?;
             assert_eq!(order.order_id, 1);
             assert_eq!(order.fields[0].direction, SortDirection::Ascending);
+            assert_eq!(order.fields[0].null_order, NullOrder::First);
             assert_eq!(
                 requirements.contains(&TableRequirement::DefaultSortOrderIdMatch {
                     default_sort_order_id: i64::from(base.default_sort_order_id.unwrap_or(0)),

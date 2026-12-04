@@ -150,7 +150,7 @@ fn plain_type(data_type: &DataType) -> Option<DataType> {
         return None;
     }
     let plain = without_dictionaries(data_type);
-    can_cast_types(data_type, &plain).then_some(plain)
+    (plain != *data_type && can_cast_types(data_type, &plain)).then_some(plain)
 }
 
 /// Returns the plan whose columns have dictionary values in place of dictionaries,
@@ -334,15 +334,7 @@ impl WriterInputExec {
             None => query_sort,
         };
 
-        if has_query_partitions(&analyzed_input) {
-            let needs_plain_dicts = !partition_keys.is_empty()
-                || (*explicit_ordering
-                    && query_sort.as_ref().is_some_and(|s| s.surviving.is_some()));
-            let input = if needs_plain_dicts {
-                without_dictionary_columns(analyzed_input)?
-            } else {
-                analyzed_input
-            };
+        let (input, mode, req, file_ord) = if has_query_partitions(&analyzed_input) {
             let (req, file_ord) = match query_sort {
                 Some(sort) => {
                     let enforce_in_eq = *explicit_ordering
@@ -351,82 +343,67 @@ impl WriterInputExec {
                         } else {
                             sort.in_eq_props
                                 && sort.surviving.as_ref().is_some_and(|ord| {
-                                    input
+                                    analyzed_input
                                         .equivalence_properties()
                                         .ordering_satisfy(ord.iter().cloned())
                                         .unwrap_or(false)
                                 })
                         };
-                    let req = if enforce_in_eq {
-                        sort.surviving.clone().map(Into::into)
-                    } else {
-                        None
-                    };
+                    let req = enforce_in_eq
+                        .then(|| sort.surviving.clone().map(Into::into))
+                        .flatten();
                     (req, sort.surviving)
                 }
                 None => (None, None),
             };
-            Ok(Arc::new(Self::new(
-                input,
+            (
+                analyzed_input,
                 WriterInputMode::QueryPartitions,
                 req,
                 file_ord,
-            )))
+            )
         } else if !partition_keys.is_empty() {
-            let dist = Arc::new(KeyDistributionExec::new(
+            let dist: Arc<dyn ExecutionPlan> = Arc::new(KeyDistributionExec::new(
                 analyzed_input,
                 partition_keys.clone(),
                 *target_partitions,
             ));
-            let input = without_dictionary_columns(dist)?;
             let file_ord = query_sort.and_then(|sort| sort.surviving);
             let req = file_ord.clone().map(Into::into);
-            Ok(Arc::new(Self::new(
-                input,
-                WriterInputMode::Passthrough,
-                req,
-                file_ord,
-            )))
+            (dist, WriterInputMode::Passthrough, req, file_ord)
         } else if !explicit_ordering
             && query_sort
                 .as_ref()
                 .is_some_and(|sort| !sort.full_survived || !sort.in_eq_props)
         {
-            Ok(Arc::new(Self::new(
-                analyzed_input,
-                WriterInputMode::QueryPartitions,
-                None,
-                None,
-            )))
+            (analyzed_input, WriterInputMode::QueryPartitions, None, None)
         } else {
             let file_ord = query_sort.and_then(|sort| sort.surviving);
             let req = file_ord.clone().map(Into::into);
-            if *single_writer_task {
-                let input = if file_ord.is_some() {
-                    without_dictionary_columns(analyzed_input)?
-                } else {
-                    analyzed_input
-                };
-                Ok(Arc::new(Self::new(
-                    input,
-                    WriterInputMode::SinglePartition,
-                    req,
-                    file_ord,
-                )))
+            let mode = if *single_writer_task {
+                WriterInputMode::SinglePartition
             } else {
-                let input = if *explicit_ordering && file_ord.is_some() {
-                    without_dictionary_columns(analyzed_input)?
-                } else {
-                    analyzed_input
-                };
-                Ok(Arc::new(Self::new(
-                    input,
-                    WriterInputMode::Passthrough,
-                    req,
-                    file_ord,
-                )))
-            }
-        }
+                WriterInputMode::Passthrough
+            };
+            (analyzed_input, mode, req, file_ord)
+        };
+
+        let needs_plain_dicts = !partition_keys.is_empty()
+            || req.is_some()
+                && (matches!(mode, WriterInputMode::SinglePartition)
+                    && input.output_partitioning().partition_count() > 1
+                    || !file_ord.as_ref().is_some_and(|ord| {
+                        input
+                            .equivalence_properties()
+                            .ordering_satisfy(ord.iter().cloned())
+                            .unwrap_or(false)
+                    }));
+        let input = if needs_plain_dicts {
+            without_dictionary_columns(input)?
+        } else {
+            input
+        };
+        Ok(Arc::new(Self::new(input, mode, req, file_ord)))
     }
 }
 
@@ -530,32 +507,47 @@ impl ExecutionPlan for WriterInputExec {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::compute::SortOptions;
-    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::datatypes::{Field, Fields, Schema, UnionFields, UnionMode};
     use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
 
     use super::*;
 
-    #[test]
-    fn explicit_sort_strips_dictionary_columns_across_all_modes() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "x",
-            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
-            true,
-        )]));
-        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
-            Arc::new(Column::new("x", 0)),
+    fn dict_utf8() -> DataType {
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8))
+    }
+
+    fn sort_on_col0(name: &str) -> Result<LexOrdering> {
+        LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new(name, 0)),
             SortOptions::default(),
         )])
-        .ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!("expected non-empty ordering")
-        })?;
+        .ok_or_else(|| datafusion_common::internal_datafusion_err!("expected non-empty ordering"))
+    }
+
+    fn downcast_writer_input(plan: &Arc<dyn ExecutionPlan>) -> Result<&WriterInputExec> {
+        plan.downcast_ref::<WriterInputExec>()
+            .ok_or_else(|| datafusion_common::internal_datafusion_err!("expected WriterInputExec"))
+    }
+
+    #[test]
+    fn explicit_sort_strips_dictionary_columns_across_all_modes() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", dict_utf8(), true)]));
+        let ordering = sort_on_col0("x")?;
 
         // 1. SinglePartition (`local` plain write)
         let local_input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
         let local_exec =
             WriterInputExec::unresolved(local_input, vec![], 4, true, Some(ordering.clone()))
                 .resolve()?;
+        let local_writer = downcast_writer_input(&local_exec)?;
+        assert!(matches!(
+            local_writer.mode(),
+            WriterInputMode::SinglePartition
+        ));
+        assert!(local_writer.input().is::<ProjectionExec>());
         assert_eq!(local_exec.schema().field(0).data_type(), &DataType::Utf8);
 
         // 2. Passthrough (`local-cluster` plain write)
@@ -563,6 +555,12 @@ mod tests {
         let cluster_exec =
             WriterInputExec::unresolved(cluster_input, vec![], 4, false, Some(ordering.clone()))
                 .resolve()?;
+        let cluster_writer = downcast_writer_input(&cluster_exec)?;
+        assert!(matches!(
+            cluster_writer.mode(),
+            WriterInputMode::Passthrough
+        ));
+        assert!(cluster_writer.input().is::<ProjectionExec>());
         assert_eq!(cluster_exec.schema().field(0).data_type(), &DataType::Utf8);
 
         // 3. QueryPartitions (`repartition` / `coalesce` write)
@@ -571,7 +569,149 @@ mod tests {
         let repart_exec =
             WriterInputExec::unresolved(repart_input, vec![], 4, false, Some(ordering))
                 .resolve()?;
+        let repart_writer = downcast_writer_input(&repart_exec)?;
+        assert!(matches!(
+            repart_writer.mode(),
+            WriterInputMode::QueryPartitions
+        ));
+        assert!(repart_writer.input().is::<ProjectionExec>());
         assert_eq!(repart_exec.schema().field(0).data_type(), &DataType::Utf8);
+        Ok(())
+    }
+
+    #[test]
+    fn already_ordered_dictionary_inputs_skip_cast_unless_merging_single_partition() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", dict_utf8(), true)]));
+        let ordering = sort_on_col0("x")?;
+
+        // Passthrough with already-ordered input: no ProjectionExec, ordering preserved.
+        let passthrough_input: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(
+            ordering.clone(),
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+        ));
+        let passthrough_exec = WriterInputExec::unresolved(
+            passthrough_input,
+            vec![],
+            4,
+            false,
+            Some(ordering.clone()),
+        )
+        .resolve()?;
+        let passthrough_writer = downcast_writer_input(&passthrough_exec)?;
+        assert!(matches!(
+            passthrough_writer.mode(),
+            WriterInputMode::Passthrough
+        ));
+        assert!(!passthrough_writer.input().is::<ProjectionExec>());
+        assert_eq!(passthrough_exec.schema().field(0).data_type(), &dict_utf8());
+        assert!(
+            passthrough_exec
+                .equivalence_properties()
+                .ordering_satisfy(ordering.iter().cloned())?
+        );
+
+        // QueryPartitions with already-ordered input: no ProjectionExec, ordering preserved.
+        let query_input: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                ordering.clone(),
+                Arc::new(CoalesceExec::new(
+                    Arc::new(EmptyExec::new(Arc::clone(&schema))),
+                    2,
+                )),
+            )
+            .with_preserve_partitioning(true),
+        );
+        let query_exec =
+            WriterInputExec::unresolved(query_input, vec![], 4, false, Some(ordering.clone()))
+                .resolve()?;
+        let query_writer = downcast_writer_input(&query_exec)?;
+        assert!(matches!(
+            query_writer.mode(),
+            WriterInputMode::QueryPartitions
+        ));
+        assert!(!query_writer.input().is::<ProjectionExec>());
+        assert_eq!(query_exec.schema().field(0).data_type(), &dict_utf8());
+        assert!(
+            query_exec
+                .equivalence_properties()
+                .ordering_satisfy(ordering.iter().cloned())?
+        );
+
+        // SinglePartition with multi-partition already-ordered input: strips dictionaries
+        // so SortPreservingMergeExec does not overflow narrow dictionary keys.
+        let multi_part: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                ordering.clone(),
+                Arc::new(RepartitionExec::try_new(
+                    Arc::new(EmptyExec::new(schema)),
+                    Partitioning::RoundRobinBatch(2),
+                )?),
+            )
+            .with_preserve_partitioning(true),
+        );
+        let single_exec =
+            WriterInputExec::unresolved(multi_part, vec![], 4, true, Some(ordering)).resolve()?;
+        let single_writer = downcast_writer_input(&single_exec)?;
+        assert!(matches!(
+            single_writer.mode(),
+            WriterInputMode::SinglePartition
+        ));
+        assert!(single_writer.input().is::<ProjectionExec>());
+        assert_eq!(single_exec.schema().field(0).data_type(), &DataType::Utf8);
+        Ok(())
+    }
+
+    #[test]
+    fn union_with_dictionary_does_not_insert_noop_projection() -> Result<()> {
+        let union_type = DataType::Union(
+            UnionFields::from_fields(vec![
+                Field::new("d", dict_utf8(), true),
+                Field::new("i", DataType::Int32, true),
+            ]),
+            UnionMode::Sparse,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("u", union_type.clone(), true),
+        ]));
+        let ordering = sort_on_col0("k")?;
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let resolved =
+            WriterInputExec::unresolved(input, vec![], 4, false, Some(ordering)).resolve()?;
+        let writer = downcast_writer_input(&resolved)?;
+        assert!(!writer.input().is::<ProjectionExec>());
+        assert_eq!(resolved.schema().field(1).data_type(), &union_type);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_dictionaries_in_struct_list_and_map_are_stripped() -> Result<()> {
+        let struct_type = DataType::Struct(Fields::from(vec![Field::new("s", dict_utf8(), true)]));
+        let list_type = DataType::List(Arc::new(Field::new("item", dict_utf8(), true)));
+        let map_entries = Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", dict_utf8(), false),
+                Field::new("value", dict_utf8(), true),
+            ])),
+            false,
+        );
+        let map_type = DataType::Map(Arc::new(map_entries), false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("st", struct_type, true),
+            Field::new("ls", list_type, true),
+            Field::new("mp", map_type, true),
+        ]));
+        let ordering = sort_on_col0("k")?;
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let resolved =
+            WriterInputExec::unresolved(input, vec![], 4, false, Some(ordering)).resolve()?;
+        let writer = downcast_writer_input(&resolved)?;
+        assert!(writer.input().is::<ProjectionExec>());
+        assert!(!contains_dictionary(resolved.schema().field(1).data_type()));
+        assert!(!contains_dictionary(resolved.schema().field(2).data_type()));
+        assert!(!contains_dictionary(resolved.schema().field(3).data_type()));
         Ok(())
     }
 }
