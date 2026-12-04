@@ -22,16 +22,17 @@ The Delta protocol defines separate requirements for readers and writers. Older 
 
 | Feature                                       | Supported          | Notes                                                                                                                                                                                                         |
 | --------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Table creation, CTAS, and replacement         | :warning:          | Through SQL and the DataFrame writer APIs; replacement is available in the Memory catalog. See [Table DDL](#table-ddl).                                                                                       |
+| Table creation and CTAS                       | :white_check_mark: | SQL and the DataFrame writer APIs. The Memory catalog also supports table replacement. See [Table DDL](#table-ddl).                                                                                           |
 | Snapshot reads, append, and full overwrite    | :white_check_mark: | Both partitioned and non-partitioned tables.                                                                                                                                                                  |
 | Conditional overwrite                         | :white_check_mark: | `replaceWhere` and SQL `REPLACE WHERE`.                                                                                                                                                                       |
+| Partition clauses on INSERT                   | :white_check_mark: | Static, dynamic, and mixed partition assignments.                                                                                                                                                             |
 | Dynamic partition overwrite                   | :white_check_mark: | `overwritePartitions()`, the `partitionOverwriteMode=dynamic` writer option, or SQL `INSERT OVERWRITE` with dynamic partition overwrite enabled. Cannot be combined with `replaceWhere` or `overwriteSchema`. |
-| Partition pruning and file-statistics pruning | :white_check_mark: | Uses partition values and statistics recorded in the log.                                                                                                                                                     |
+| Partition pruning and file-statistics pruning | :white_check_mark: | Uses partition values and statistics recorded in the log. MERGE can also prune target files using source keys.                                                                                                |
 | Metadata aggregate optimization               | :white_check_mark: | Eligible aggregates can use exact file statistics. Other queries scan data.                                                                                                                                   |
 | Schema validation and evolution               | :white_check_mark: | `mergeSchema`, `overwriteSchema` with full overwrite, and `MERGE WITH SCHEMA EVOLUTION`.                                                                                                                      |
 | Time travel                                   | :white_check_mark: | Version or timestamp through read options or SQL. Requires retained log/checkpoint state and data files for that version.                                                                                     |
-| Table property DDL                            | :warning:          | `SET/UNSET TBLPROPERTIES`; see [Table DDL](#table-ddl) for catalog-specific support.                                                                                                                          |
-| Column type and default DDL                   | :warning:          | Supported type widening and `SET/DROP DEFAULT`. Not all `ALTER TABLE` forms are implemented.                                                                                                                  |
+| Table property DDL                            | :white_check_mark: | `SET/UNSET TBLPROPERTIES` by path or catalog name. See [Table DDL](#table-ddl) for catalog support.                                                                                                           |
+| Column type promotion and default DDL         | :white_check_mark: | Supported type widening and `SET/DROP DEFAULT`.                                                                                                                                                               |
 | Optimistic commit conflict handling           | :warning:          | Creation and blind appends can retry compatible conflicts. Other writes fail on a competing commit and must be replanned.                                                                                     |
 
 ## Table DDL
@@ -40,18 +41,19 @@ DDL support varies by catalog provider. See the [Delta Lake DDL support matrix](
 
 ## DML Operations
 
-| Operation                                       | Copy-on-write      | Deletion vectors   | Notes                                                                                                            |
-| ----------------------------------------------- | ------------------ | ------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| `DELETE`                                        | :white_check_mark: | :white_check_mark: | —                                                                                                                |
-| `UPDATE`                                        | :white_check_mark: | :white_check_mark: | —                                                                                                                |
-| `MERGE INTO` with inserts, updates, and deletes | :white_check_mark: | :white_check_mark: | Matched, insert, and `WHEN NOT MATCHED BY SOURCE` clauses. Multiple source matches cannot update one target row. |
+| Operation                                       | Copy-on-write      | Deletion vectors   | Notes                                                                                                                                        |
+| ----------------------------------------------- | ------------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DELETE`                                        | :white_check_mark: | :white_check_mark: | —                                                                                                                                            |
+| `UPDATE`                                        | :white_check_mark: | :white_check_mark: | —                                                                                                                                            |
+| `MERGE INTO` with inserts, updates, and deletes | :white_check_mark: | :white_check_mark: | Supports identity allocation, schema evolution, CDF, and `WHEN NOT MATCHED BY SOURCE`. Multiple source matches cannot update one target row. |
 
 For row changes, Sail can rewrite affected files (copy-on-write) or use deletion vectors. With deletion vectors, an update marks old rows as deleted and appends replacement rows.
 
-| Additional operation  | Supported          | Notes                                                            |
-| --------------------- | ------------------ | ---------------------------------------------------------------- |
-| `DataFrame.mergeInto` | :white_check_mark: | PySpark 4 or later.                                              |
-| `TRUNCATE TABLE`      | :white_check_mark: | Removes all current rows; retains metadata and historical files. |
+| Additional operation  | Supported          | Notes                                                                                                                                                                                                                |
+| --------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DataFrame.mergeInto` | :white_check_mark: | PySpark 4 or later.                                                                                                                                                                                                  |
+| `TRUNCATE TABLE`      | :white_check_mark: | Removes all current rows and retains historical files.                                                                                                                                                               |
+| `SHALLOW CLONE`       | :warning:          | Clones the current snapshot into an independent log referencing the source files. Supports path and Memory catalog targets on the same storage authority, for reader v1 / writer v1–2 tables without table features. |
 
 ## Table Features
 
@@ -59,7 +61,7 @@ For row changes, Sail can rewrite affected files (copy-on-write) or use deletion
 
 | Protocol feature                                                   | Read               | Write              | Notes                                                                                                                            |
 | ------------------------------------------------------------------ | ------------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| Column mapping (`columnMapping`)                                   | :white_check_mark: | :white_check_mark: | `name` and `id` modes. Logical names are distinct from Parquet field names and IDs.                                              |
+| Column mapping (`columnMapping`)                                   | :white_check_mark: | :white_check_mark: | `name` and `id` modes. Enabling column mapping on an existing table preserves its data files.                                    |
 | Deletion vectors (`deletionVectors`)                               | :white_check_mark: | :white_check_mark: | Applies existing vectors on reads and writes them for supported row-level operations.                                            |
 | Timestamp without timezone (`timestampNtz`)                        | :white_check_mark: | :white_check_mark: | `TIMESTAMP_NTZ`.                                                                                                                 |
 | Type widening (`typeWidening`, `typeWidening-preview`)             | :white_check_mark: | :white_check_mark: | New widening requires `delta.enableTypeWidening`. Only supported type changes are accepted.                                      |
@@ -67,7 +69,7 @@ For row changes, Sail can rewrite affected files (copy-on-write) or use deletion
 | Variant shredding (`variantShredding`, `variantShredding-preview`) | :white_check_mark: | :white_check_mark: | Shredded reads and writes. Writes require shredding enablement.                                                                  |
 | V2 checkpoints (`v2Checkpoint`)                                    | :white_check_mark: | :white_check_mark: | Checkpoint policy controls the checkpoint format.                                                                                |
 | VACUUM protocol check (`vacuumProtocolCheck`)                      | :white_check_mark: | :white_check_mark: | Accepted for ordinary reads and writes. Command support is listed under [Maintenance and Streaming](#maintenance-and-streaming). |
-| Catalog-managed tables (`catalogManaged`)                          | :warning:          | :warning:          | Requires Unity Catalog commit and replay support. See [Catalog Integration](#catalog-integration).                               |
+| Unity Catalog-managed tables (`catalogManaged`)                    | :white_check_mark: | :white_check_mark: | Requires Unity Catalog commit and replay support. See [Catalog Integration](#catalog-integration).                               |
 
 ### Writer Features and Constraints
 
@@ -91,19 +93,19 @@ The write behavior of individual table features varies. The table below shows wh
 
 ## Log and Checkpoint Formats
 
-| Format or action                                                    | Read/replay        | Write              | Notes                                                                                                   |
-| ------------------------------------------------------------------- | ------------------ | ------------------ | ------------------------------------------------------------------------------------------------------- |
-| Parquet data files                                                  | :white_check_mark: | :white_check_mark: | Partition values come from the transaction log.                                                         |
-| JSON commits: `protocol`, `metaData`, `add`, `remove`, `commitInfo` | :white_check_mark: | :white_check_mark: | Snapshot reconstruction and table commits.                                                              |
-| `txn` actions                                                       | :white_check_mark: | :warning:          | Preserves transaction state in checkpoints.                                                             |
-| `domainMetadata` actions                                            | :white_check_mark: | :warning:          | Replays and preserves existing state in checkpoints. No public domain-update operation.                 |
-| Change data files (`cdc`)                                           | :white_check_mark: | :white_check_mark: | Used by batch CDF reads and supported CDF-enabled writes. Ordinary snapshot reads exclude change files. |
-| Classic Parquet checkpoints                                         | :white_check_mark: | :white_check_mark: | Includes supported parsed statistics and partition fields.                                              |
-| UUID-named V2 checkpoints and Parquet sidecars                      | :white_check_mark: | :white_check_mark: | Reads JSON or Parquet top-level checkpoints. Writes use `delta.checkpointPolicy = 'v2'`.                |
-| Multi-part checkpoints                                              | :white_check_mark: | :construction:     | Reads complete sets. Incomplete sets are ignored.                                                       |
-| Log compaction files                                                | :white_check_mark: | :construction:     | Uses compacted ranges during replay. No compaction-file producer.                                       |
-| `_last_checkpoint`                                                  | :white_check_mark: | :white_check_mark: | Checkpoint discovery hint.                                                                              |
-| Version checksum files                                              | :white_check_mark: | :white_check_mark: | Checksum-based snapshot information and validation.                                                     |
+| Format or action                                                    | Read/replay        | Write              | Notes                                                                                                                        |
+| ------------------------------------------------------------------- | ------------------ | ------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| Parquet data files                                                  | :white_check_mark: | :white_check_mark: | Partition values come from the transaction log.                                                                              |
+| JSON commits: `protocol`, `metaData`, `add`, `remove`, `commitInfo` | :white_check_mark: | :white_check_mark: | Snapshot reconstruction and table commits.                                                                                   |
+| `txn` actions                                                       | :white_check_mark: | :white_check_mark: | Pass both `txnAppId` and `txnVersion` on a write. Sail skips versions at or below the retained version for that application. |
+| `domainMetadata` actions                                            | :white_check_mark: | :warning:          | Replays and preserves existing state in checkpoints. No public domain-update operation.                                      |
+| Change data files (`cdc`)                                           | :white_check_mark: | :white_check_mark: | Used by batch CDF reads and supported CDF-enabled writes. Ordinary snapshot reads exclude change files.                      |
+| Classic Parquet checkpoints                                         | :white_check_mark: | :white_check_mark: | Includes supported parsed statistics and partition fields.                                                                   |
+| UUID-named V2 checkpoints and Parquet sidecars                      | :white_check_mark: | :white_check_mark: | Reads JSON or Parquet top-level checkpoints. Writes use `delta.checkpointPolicy = 'v2'`.                                     |
+| Multi-part checkpoints                                              | :white_check_mark: | :construction:     | Reads complete sets. Incomplete sets are ignored.                                                                            |
+| Log compaction files                                                | :white_check_mark: | :construction:     | Uses compacted ranges during replay. No compaction-file producer.                                                            |
+| `_last_checkpoint`                                                  | :white_check_mark: | :white_check_mark: | Checkpoint discovery hint.                                                                                                   |
+| Version checksum files                                              | :white_check_mark: | :white_check_mark: | Checksum-based snapshot information and validation.                                                                          |
 
 ## Catalog Integration
 
@@ -118,15 +120,15 @@ Delta tables can be registered through [Unity Catalog](../../catalog/unity), [AW
 
 ## Change Data Feed
 
-| Capability              | Supported          | Options / output                                           |
-| ----------------------- | ------------------ | ---------------------------------------------------------- |
-| Batch change generation | :white_check_mark: | Enable `delta.enableChangeDataFeed` before writing.        |
-| Batch reads             | :white_check_mark: | `readChangeFeed=true`; requires retained CDF history.      |
-| Version range           | :white_check_mark: | `startingVersion`, optional inclusive `endingVersion`.     |
-| Timestamp range         | :white_check_mark: | `startingTimestamp`, optional inclusive `endingTimestamp`. |
-| Change metadata         | :white_check_mark: | `_change_type`, `_commit_version`, `_commit_timestamp`.    |
-| SQL `table_changes`     | :construction:     | —                                                          |
-| Streaming CDF           | :construction:     | —                                                          |
+| Capability              | Supported          | Options / output                                                                                                             |
+| ----------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| Batch change generation | :white_check_mark: | Enable `delta.enableChangeDataFeed` before writing.                                                                          |
+| Batch reads             | :white_check_mark: | `readChangeFeed=true`; requires retained CDF history.                                                                        |
+| Version range           | :white_check_mark: | `startingVersion`, optional inclusive `endingVersion`.                                                                       |
+| Timestamp range         | :white_check_mark: | `startingTimestamp`, optional inclusive `endingTimestamp`.                                                                   |
+| Change metadata         | :white_check_mark: | `_change_type`, `_commit_version`, `_commit_timestamp`.                                                                      |
+| SQL batch reads         | :white_check_mark: | `table_changes(table, start[, end])` and `table_changes_by_path(path, start[, end])` accept version or timestamp boundaries. |
+| Streaming CDF           | :construction:     | —                                                                                                                            |
 
 See the [batch example](./examples#change-data-feed).
 
@@ -136,8 +138,8 @@ See the [batch example](./examples#change-data-feed).
 | --------------------------- | ------------------ | ------------------------------------------------------------ |
 | `DESCRIBE DETAIL`           | :white_check_mark: | Table metadata and current file statistics.                  |
 | `DESCRIBE HISTORY`          | :white_check_mark: | Retained commit information; optional `LIMIT`.               |
-| `VACUUM`                    | :warning:          | FULL-mode file discovery, retention controls, and `DRY RUN`. |
-| `OPTIMIZE`                  | :warning:          | File compaction with optional partition-column filters.      |
+| `VACUUM FULL`               | :white_check_mark: | FULL-mode file discovery, retention controls, and `DRY RUN`. |
+| `OPTIMIZE` file compaction  | :white_check_mark: | File compaction with optional partition-column filters.      |
 | `VACUUM LITE`               | :construction:     | —                                                            |
 | `OPTIMIZE FULL` / `ZORDER`  | :construction:     | —                                                            |
 | `RESTORE`                   | :construction:     | —                                                            |

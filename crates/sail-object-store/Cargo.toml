@@ -38,9 +38,9 @@ regex = { workspace = true }
 log = { workspace = true }
 url = { workspace = true }
 percent-encoding = { workspace = true }
-rand = { workspace = true }
 chrono = { workspace = true }
 reqwest = { workspace = true }
+rand = { workspace = true }
 dashmap = { workspace = true }
 hf-hub = { workspace = true }
 fastrace = { workspace = true }

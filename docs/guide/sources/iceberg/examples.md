@@ -222,6 +222,19 @@ SELECT * FROM users VERSION AS OF 'release_1';
 ALTER TABLE users DROP TAG release_1;
 ```
 
+## Writing to an Audit Branch
+
+Create a branch from the current snapshot, write a row, and inspect it before advancing `main`:
+
+```sql
+ALTER TABLE users CREATE BRANCH audit;
+INSERT INTO users.branch_audit VALUES (5, 'Eve');
+SELECT * FROM users.branch_audit WHERE id = 5;
+CALL system.fast_forward('users', 'main', 'audit');
+```
+
+The insert advances only `audit`. The fast-forward succeeds if the head of `main` is an ancestor of the audit snapshot.
+
 ## Metadata and Maintenance
 
 Inspect snapshots and compact the SQL `users` table:
@@ -236,4 +249,10 @@ CALL system.rewrite_data_files(
 );
 ```
 
-`rewrite_data_files` performs main-branch binpack compaction. See the [feature matrix](./features#catalogs-and-maintenance) for other maintenance procedures.
+`rewrite_data_files` performs main-branch binpack compaction. To preview orphan files eligible for deletion, run:
+
+```sql
+CALL system.remove_orphan_files(table => 'users', dry_run => true);
+```
+
+See the [feature matrix](./features#catalogs-and-maintenance) for other maintenance procedures.
