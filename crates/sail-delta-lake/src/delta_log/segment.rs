@@ -372,17 +372,34 @@ fn validate_and_build_header(
         );
         return None;
     }
+    let domain_metadata = match checksum.domain_metadata {
+        Some(domains) => {
+            let mut map = HashMap::with_capacity(domains.len());
+            for domain in domains {
+                if domain.removed || map.insert(domain.domain.clone(), domain).is_some() {
+                    debug!(
+                        "crc-header: invalid domainMetadata entry in checksum at version \
+                         {version}; falling back to log replay"
+                    );
+                    return None;
+                }
+            }
+            map
+        }
+        None if checksum.protocol.may_have_domain_metadata() => {
+            debug!(
+                "crc-header: checksum at version {version} omits optional domainMetadata \
+                 for domainMetadata-enabled protocol; falling back to log replay"
+            );
+            return None;
+        }
+        None => HashMap::new(),
+    };
     let txns = checksum
         .set_transactions
         .unwrap_or_default()
         .into_iter()
         .map(|txn| (txn.app_id.clone(), txn))
-        .collect::<HashMap<_, _>>();
-    let domain_metadata = checksum
-        .domain_metadata
-        .unwrap_or_default()
-        .into_iter()
-        .map(|domain| (domain.domain.clone(), domain))
         .collect::<HashMap<_, _>>();
     let commit_timestamps =
         if version_uses_in_commit_timestamps(version, &checksum.protocol, &checksum.metadata) {
@@ -769,6 +786,75 @@ mod tests {
     fn checksum_with_both_invalid_is_rejected() {
         let checksum = make_test_checksum(0, 0, None);
         assert!(validate_and_build_header(1, checksum).is_none());
+    }
+
+    #[test]
+    fn checksum_omitting_domain_metadata_is_rejected_when_domain_metadata_enabled() {
+        for feature in [
+            crate::spec::TableFeature::DomainMetadata,
+            crate::spec::TableFeature::RowTracking,
+            crate::spec::TableFeature::Clustering,
+        ] {
+            let mut checksum = make_test_checksum(1, 1, None);
+            checksum.protocol = Protocol::new(1, 7, None, Some(vec![feature]));
+            checksum.domain_metadata = None;
+            assert!(
+                validate_and_build_header(1, checksum).is_none(),
+                "CRC omitting optional domainMetadata must be rejected when feature is enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn checksum_with_empty_domain_metadata_array_is_accepted_when_domain_metadata_enabled() {
+        let mut checksum = make_test_checksum(1, 1, None);
+        checksum.protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![crate::spec::TableFeature::DomainMetadata]),
+        );
+        checksum.domain_metadata = Some(vec![]);
+        let header = validate_and_build_header(1, checksum).unwrap();
+        assert!(header.domain_metadata.is_empty());
+    }
+
+    #[test]
+    fn checksum_with_removed_or_duplicate_domain_metadata_is_rejected() {
+        let mut removed = make_test_checksum(1, 1, None);
+        removed.protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![crate::spec::TableFeature::DomainMetadata]),
+        );
+        removed.domain_metadata = Some(vec![DomainMetadata {
+            domain: "com.example.meta".to_string(),
+            configuration: "{}".to_string(),
+            removed: true,
+        }]);
+        assert!(validate_and_build_header(1, removed).is_none());
+
+        let mut duplicate = make_test_checksum(1, 1, None);
+        duplicate.protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![crate::spec::TableFeature::DomainMetadata]),
+        );
+        duplicate.domain_metadata = Some(vec![
+            DomainMetadata {
+                domain: "com.example.meta".to_string(),
+                configuration: r#"{"v":1}"#.to_string(),
+                removed: false,
+            },
+            DomainMetadata {
+                domain: "com.example.meta".to_string(),
+                configuration: r#"{"v":2}"#.to_string(),
+                removed: false,
+            },
+        ]);
+        assert!(validate_and_build_header(1, duplicate).is_none());
     }
 
     fn dummy_meta(version: i64) -> ObjectMeta {
