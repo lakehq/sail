@@ -1713,7 +1713,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .build()
             .map_err(|e| CatalogError::External(format!("Failed to build schema: {e}")))?;
         let partition_spec = build_partition_spec(&partition_by, bucket_by.as_ref(), &name_to_id)?;
-        let write_order = build_sort_order(&sort_by, &name_to_id)?;
+        let write_order = build_sort_order(&sort_by, &schema, &name_to_id)?;
 
         let mut props = HashMap::new();
         if let Some(c) = comment {
@@ -1837,12 +1837,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     );
                 }
                 let partition_spec = build_partition_spec(&options.partition_by, None, &names)?;
+                let write_order = build_sort_order(&options.sort_by, &schema, &names)?;
                 let request = crate::r#gen::CreateTableRequest {
                     name: table.to_string(),
                     location: options.location.clone(),
                     schema: Box::new(crate::r#gen::Schema::try_from(schema)?),
                     partition_spec: Some(Box::new(partition_spec)),
-                    write_order: build_sort_order(&options.sort_by, &names)?,
+                    write_order,
                     stage_create: Some(true),
                     properties: Some(properties),
                 };
@@ -2963,6 +2964,7 @@ fn build_partition_spec(
 
 fn build_sort_order(
     sort_by: &[CatalogTableSort],
+    schema: &sail_iceberg::spec::Schema,
     name_to_id: &HashMap<String, i32>,
 ) -> CatalogResult<Option<Box<crate::r#gen::SortOrder>>> {
     if sort_by.is_empty() {
@@ -2973,6 +2975,14 @@ fn build_sort_order(
     for sort in sort_by {
         let (column, transform) = parse_sort_column(&sort.column)?;
         if let Some(&source_id) = name_to_id.get(&column) {
+            if schema
+                .field_by_id(source_id)
+                .is_some_and(|field| !field.field_type.is_primitive())
+            {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Cannot sort by non-primitive column '{column}'"
+                )));
+            }
             sort_fields.push(sail_iceberg::spec::sort::SortField {
                 source_id,
                 source_ids: vec![],
@@ -7113,5 +7123,74 @@ mod tests {
         let tables = catalog.list_tables(&namespace).await.unwrap();
         let names: Vec<String> = tables.into_iter().map(|t| t.name).collect();
         assert_eq!(names, vec!["t1", "t2"]);
+    }
+
+    #[test]
+    fn test_build_sort_order_rejects_non_primitive_columns() {
+        use sail_iceberg::spec::{ListType, NestedField, PrimitiveType, StructType, Type};
+
+        let fields = vec![
+            Arc::new(NestedField::optional(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Int),
+            )),
+            Arc::new(NestedField::optional(
+                2,
+                "s",
+                Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                    3,
+                    "a",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])),
+            )),
+            Arc::new(NestedField::optional(
+                4,
+                "arr",
+                Type::List(ListType::new(Arc::new(NestedField::optional(
+                    5,
+                    "element",
+                    Type::Primitive(PrimitiveType::Int),
+                )))),
+            )),
+        ];
+        let schema = sail_iceberg::spec::Schema::builder()
+            .with_fields(fields)
+            .build()
+            .unwrap();
+        let name_to_id = HashMap::from([
+            ("id".to_string(), 1),
+            ("s".to_string(), 2),
+            ("arr".to_string(), 4),
+        ]);
+
+        // Primitive column succeeds with Spark/Iceberg default ASC NULLS FIRST.
+        let ok = build_sort_order(
+            &[CatalogTableSort {
+                column: "id".to_string(),
+                ascending: true,
+            }],
+            &schema,
+            &name_to_id,
+        )
+        .unwrap();
+        assert!(ok.is_some());
+
+        // Struct and List columns are rejected as InvalidArgument.
+        for col in ["s", "arr"] {
+            let err = build_sort_order(
+                &[CatalogTableSort {
+                    column: col.to_string(),
+                    ascending: true,
+                }],
+                &schema,
+                &name_to_id,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CatalogError::InvalidArgument(ref msg) if msg.contains(&format!("Cannot sort by non-primitive column '{col}'"))),
+                "unexpected error for '{col}': {err:?}"
+            );
+        }
     }
 }

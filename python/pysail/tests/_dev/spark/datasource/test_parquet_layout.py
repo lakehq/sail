@@ -1789,7 +1789,7 @@ def test_save_as_table_sort_by_null_ordering_and_append_consistency(spark, tmp_p
         assert_sorted_x([10, 10, 20, 30], 1)
 
         # SaveMode::Ignore on an existing table with valid sortBy returns cleanly without writing new rows or files,
-        # while invalid sortBy still fails resolution (matching Spark PreprocessTableCreation).
+        # while invalid sortBy still fails resolution (consistent with DataFrameWriter.save and prior Sail behavior).
         files_before_ignore = data_files(location)
         df1.write.mode("ignore").format("parquet").option("path", str(location)).sortBy("mycol").saveAsTable(table)
         assert data_files(location) == files_before_ignore
@@ -1828,6 +1828,39 @@ def test_save_as_table_sort_by_null_ordering_and_append_consistency(spark, tmp_p
             vals = pf.read().column("MyCol").to_pylist()
             non_nulls = [v for v in vals if v is not None]
             assert vals == [None] * (len(vals) - len(non_nulls)) + sorted(non_nulls)
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", previous_cs)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_parquet_catalog_sort_by_dual_case_insert_case_insensitive(spark, tmp_path):
+    table = "parquet_dual_case_sort_by"
+    location = tmp_path / "dual_case_sort_by"
+    previous_cs = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        df = spark.createDataFrame([(30, 1), (10, 2), (20, 3)], schema="x INT, X INT")
+        df.coalesce(1).write.mode("overwrite").format("parquet").option("path", str(location)).sortBy("x").saveAsTable(
+            table
+        )
+        files_after_create = set(data_files(location))
+        assert len(files_after_create) == 1
+
+        # Canonical catalog sort_by `"x"` must resolve unambiguously against `(x, X)` under caseSensitive=false.
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        spark.sql(f"INSERT INTO {table} VALUES (50, 9), (5, 8), (25, 7)")  # noqa: S608
+
+        files_after_insert = set(data_files(location))
+        new_files = files_after_insert - files_after_create
+        assert len(new_files) >= 1
+        inserted_rows = []
+        for rel in new_files:
+            pf = pq.ParquetFile(location / rel)
+            assert sorting_columns(pf, include_nulls=True) == [(0, False, True)]
+            x_vals = pf.read().column("x").to_pylist()
+            assert x_vals == sorted(x_vals)
+            inserted_rows.extend(x_vals)
+        assert sorted(inserted_rows) == [5, 25, 50]
     finally:
         spark.conf.set("spark.sql.caseSensitive", previous_cs)
         spark.sql(f"DROP TABLE IF EXISTS {table}")

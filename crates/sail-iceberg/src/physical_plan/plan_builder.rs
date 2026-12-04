@@ -361,7 +361,8 @@ mod tests {
             SortOptions::default(),
         )];
 
-        // When write_context.sort_order is unsorted, add_sort_node inserts SortExec.
+        // Pre-optimization behavior: when write_context.sort_order is unsorted, add_sort_node
+        // leaves the legacy SortExec path unchanged.
         let unsorted_builder = test_plan_builder(
             Arc::clone(&input),
             SortOrder::unsorted_order(),

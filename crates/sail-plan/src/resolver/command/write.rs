@@ -539,11 +539,15 @@ impl PlanResolver<'_> {
                     {
                         sink_info.partition_by = info.partition_by.clone();
                     }
-                    sink_info.sort_order = self.resolve_catalog_sort_orders(
-                        &info.sort_by,
-                        input.schema().inner().as_ref(),
-                        lake_source_merge_schema,
-                    )?;
+                    sink_info.sort_order = if info.format.eq_ignore_ascii_case("iceberg") {
+                        vec![]
+                    } else {
+                        self.resolve_catalog_sort_orders(
+                            &info.sort_by,
+                            input.schema().inner().as_ref(),
+                            lake_source_merge_schema,
+                        )?
+                    };
                     sink_info.bucket_by = info.bucket_by.clone().map(|x| x.into());
                     let location = info.location.clone().ok_or_else(|| {
                         PlanError::invalid(format!("table does not have a location: {table:?}"))
@@ -968,16 +972,30 @@ impl PlanResolver<'_> {
     ) -> PlanResult<Vec<Sort>> {
         let mut out = Vec::with_capacity(sort_by.len());
         for sort in sort_by {
-            let Some((_, field)) =
-                find_unique_write_field(schema, &sort.column, self.config.case_sensitive)?
-            else {
-                if skip_missing {
-                    continue;
+            let mut exact = schema.fields().iter().filter(|f| f.name() == &sort.column);
+            let field = match (exact.next(), exact.next()) {
+                (Some(field), None) => field.as_ref(),
+                (Some(_), Some(_)) => {
+                    let count = 2 + exact.count();
+                    return Err(PlanError::analysis(format!(
+                        "[AMBIGUOUS_REFERENCE] Reference {} is ambiguous, found: {count} matches",
+                        sort.column
+                    )));
                 }
-                return Err(PlanError::analysis(format!(
-                    "[UNRESOLVED_COLUMN] Cannot find column {}",
-                    sort.column
-                )));
+                (None, _) => {
+                    let Some((_, field)) =
+                        find_unique_write_field(schema, &sort.column, self.config.case_sensitive)?
+                    else {
+                        if skip_missing {
+                            continue;
+                        }
+                        return Err(PlanError::analysis(format!(
+                            "[UNRESOLVED_COLUMN] Cannot find column {}",
+                            sort.column
+                        )));
+                    };
+                    field
+                }
             };
             out.push(
                 CatalogTableSort {
@@ -2833,7 +2851,7 @@ mod tests {
         )?;
         assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
 
-        // Under caseSensitive=false, `(x, X)` is ambiguous even when one field matches exact case.
+        // Exact canonical catalog name selects `"x"` unambiguously even under caseSensitive=false.
         let dual_schema = Schema::new(vec![
             Field::new("x", DataType::Int32, false),
             Field::new("X", DataType::Int32, false),
@@ -2842,13 +2860,38 @@ mod tests {
             column: "x".to_string(),
             ascending: true,
         }];
-        let err = expect_err(
-            ci.resolve_catalog_sort_orders(&exact_sort, &dual_schema, false),
-            "ambiguity error",
-        )?;
-        assert!(err.to_string().contains("[AMBIGUOUS_REFERENCE]"), "{err}");
+        let ci_exact = ci.resolve_catalog_sort_orders(&exact_sort, &dual_schema, false)?;
+        assert_eq!(ci_exact, vec![expected_sort("x", true, true)]);
         let cs_exact = cs.resolve_catalog_sort_orders(&exact_sort, &dual_schema, false)?;
         assert_eq!(cs_exact, vec![expected_sort("x", true, true)]);
+
+        // Duplicate exact names remain ambiguous regardless of case sensitivity.
+        let dup_exact_schema = Schema::new(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("x", DataType::Int32, false),
+        ]);
+        let err = expect_err(
+            ci.resolve_catalog_sort_orders(&exact_sort, &dup_exact_schema, false),
+            "duplicate exact ambiguity error",
+        )?;
+        assert!(err.to_string().contains("[AMBIGUOUS_REFERENCE]"), "{err}");
+        assert!(err.to_string().contains("2 matches"), "{err}");
+
+        // Non-exact catalog name against `(Id, ID)` under caseSensitive=false remains ambiguous.
+        let non_exact_schema = Schema::new(vec![
+            Field::new("Id", DataType::Int32, false),
+            Field::new("ID", DataType::Int32, false),
+        ]);
+        let non_exact_sort = vec![CatalogTableSort {
+            column: "id".to_string(),
+            ascending: true,
+        }];
+        let err = expect_err(
+            ci.resolve_catalog_sort_orders(&non_exact_sort, &non_exact_schema, false),
+            "case-insensitive non-exact ambiguity error",
+        )?;
+        assert!(err.to_string().contains("[AMBIGUOUS_REFERENCE]"), "{err}");
+        assert!(err.to_string().contains("2 matches"), "{err}");
         Ok(())
     }
 

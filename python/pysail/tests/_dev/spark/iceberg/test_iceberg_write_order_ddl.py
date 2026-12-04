@@ -190,3 +190,60 @@ def test_iceberg_save_as_table_sort_by_nulls_first_and_append(spark, tmp_path):
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_iceberg_save_as_table_sort_by_rename_column_then_insert(spark, tmp_path):
+    table = "iceberg_sort_by_rename_insert"
+    try:
+        df = spark.createDataFrame([(30, "c"), (10, "a"), (20, "b")], schema="x INT, y STRING")
+        df.coalesce(1).write.format("iceberg").mode("overwrite").option("path", str(tmp_path)).sortBy("x").saveAsTable(
+            table
+        )
+
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN x TO x2")
+        spark.sql(f"INSERT INTO {table} VALUES (50, 'z'), (NULL, 'n'), (5, 'a'), (25, 'm')")
+
+        metadata = _find_latest_metadata(tmp_path)
+        order = current_order(metadata)
+        assert order["order-id"] != 0
+        reference = StaticTable.from_metadata(
+            _latest_metadata_path(tmp_path).as_uri(), properties=pyiceberg_file_io_properties()
+        )
+        tasks = list(reference.scan().plan_files())
+        assert len(tasks) >= 2
+        for task in tasks:
+            assert task.file.sort_order_id == order["order-id"]
+            table_data = pq.ParquetFile(url2pathname(urlparse(task.file.file_path).path)).read()
+            col_name = "x2" if "x2" in table_data.column_names else "x"
+            vals = table_data.column(col_name).to_pylist()
+            non_nulls = [v for v in vals if v is not None]
+            assert vals == [None] * (len(vals) - len(non_nulls)) + sorted(non_nulls)
+
+        assert [r.x2 for r in spark.read.table(table).orderBy("x2").collect()] == [None, 5, 10, 20, 25, 30, 50]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("sort_col", "schema_sql", "data"),
+    [
+        ("s", "id INT, s STRUCT<a: INT>", [(1, (10,)), (2, (20,))]),
+        ("arr", "id INT, arr ARRAY<INT>", [(1, [3, 1]), (2, [2])]),
+    ],
+)
+def test_iceberg_save_as_table_sort_by_rejects_non_primitive_columns(spark, tmp_path, sort_col, schema_sql, data):
+    table = f"iceberg_sort_by_non_primitive_{sort_col}"
+    try:
+        df = spark.createDataFrame(data, schema=schema_sql)
+        with pytest.raises(Exception, match=r"Cannot sort by non-primitive column"):
+            df.write.format("iceberg").mode("overwrite").option("path", str(tmp_path)).sortBy(sort_col).saveAsTable(
+                table
+            )
+
+        # A rejected non-primitive sortBy must not corrupt table metadata or block subsequent overwrites.
+        df.write.format("iceberg").mode("overwrite").option("path", str(tmp_path)).sortBy("id").saveAsTable(table)
+        assert [r.id for r in spark.read.table(table).orderBy("id").collect()] == [1, 2]
+        df.write.format("iceberg").mode("overwrite").option("path", str(tmp_path)).saveAsTable(table)
+        assert [r.id for r in spark.read.table(table).orderBy("id").collect()] == [1, 2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
