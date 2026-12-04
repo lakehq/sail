@@ -140,6 +140,19 @@ impl CatalogManager {
         Ok(parts)
     }
 
+    pub(crate) fn resolve_object_with_provider<T: AsRef<str>>(
+        &self,
+        object: &[T],
+    ) -> CatalogResult<(Arc<dyn CatalogProvider>, Vec<String>)> {
+        let state = self.state()?;
+        let (catalog, database, name) = state.resolve_object_reference(object)?;
+        let provider = state.get_catalog(&catalog)?;
+        let mut parts = vec![catalog.to_string()];
+        parts.extend(Vec::<String>::from(database));
+        parts.push(name.to_string());
+        Ok((provider, parts))
+    }
+
     pub fn track_function(&self, udf: ScalarUDF) -> CatalogResult<CatalogFunctionId> {
         self.tracker.track_function(udf)
     }

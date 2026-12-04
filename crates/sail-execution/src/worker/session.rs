@@ -5,21 +5,31 @@
 //! A job runs with the settings of the driver session at the time the job was submitted. Tasks
 //! that run on the driver use that session directly (with cluster constraints reapplied). Tasks
 //! that run on a worker get a task context that the worker builds from these settings once per job
-//! (see [`create_job_context`]).
+//! (see [`create_job_context_with_storage`]).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use datafusion::common::config::{ConfigField, ConfigOptions, ParquetOptions};
 use datafusion::common::{Result, internal_datafusion_err, internal_err};
 use datafusion::execution::TaskContext;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
 use prost::Message;
+use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::config::builtin_config_entries;
+use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::time_zone::{
     insert_spark_session_time_zone, spark_session_time_zone,
 };
+#[cfg(test)]
+use sail_object_store::VendedStoreFactory;
+use sail_object_store::{
+    DynamicObjectStoreRegistry, SessionStorageCredentialFetch, StorageRoutes, VendedObjectStores,
+};
 
+use crate::driver::DriverClient;
+use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_runner::apply_cluster_constraints;
 use crate::worker::r#gen::JobSession;
 
@@ -127,6 +137,148 @@ impl JobSession {
     }
 }
 
+/// Builds the callback that fetches temporary storage credentials from the driver.
+pub(crate) fn storage_credential_fetch(driver: DriverClient) -> SessionStorageCredentialFetch {
+    Arc::new(move |request| {
+        let driver = driver.clone();
+        Box::pin(async move {
+            driver
+                .get_storage_credentials(request)
+                .await
+                .map_err(|e| match e {
+                    // The message of the driver is not a secret.
+                    ExecutionError::TonicStatusError(status) => format!(
+                        "failed to get storage credentials from the driver: {}",
+                        status.message()
+                    ),
+                    e => format!("failed to get storage credentials from the driver: {e}"),
+                })
+        })
+    })
+}
+
+/// Isolated per-session storage environment on a worker.
+pub(crate) struct WorkerStorageSession {
+    stores: Arc<VendedObjectStores>,
+    runtime_env: Arc<RuntimeEnv>,
+    multipart: Arc<MultipartStoreProvider>,
+}
+
+impl WorkerStorageSession {
+    pub(crate) fn runtime_env(&self) -> &Arc<RuntimeEnv> {
+        &self.runtime_env
+    }
+}
+
+/// Isolated storage state on a worker for its single bound driver session.
+///
+/// Each worker is strictly 1:1 with one driver session and lazily initializes a single
+/// [`WorkerStorageSession`] with its own [`VendedObjectStores`],
+/// [`DynamicObjectStoreRegistry`], [`RuntimeEnv`] (sharing the worker's memory pool,
+/// disk manager, and caches), and [`MultipartStoreProvider`]. This isolates the bound
+/// session from the base worker runtime environment without allowing routes from a
+/// foreign session token to be accepted or hijacked.
+pub(crate) struct WorkerStorageState {
+    session: Option<WorkerStorageSession>,
+    runtime: RuntimeHandle,
+    storage_credentials: SessionStorageCredentialFetch,
+    #[cfg(test)]
+    store_factory: Option<VendedStoreFactory>,
+}
+
+impl WorkerStorageState {
+    pub(crate) fn new(
+        runtime: RuntimeHandle,
+        storage_credentials: SessionStorageCredentialFetch,
+    ) -> Self {
+        Self {
+            session: None,
+            runtime,
+            storage_credentials,
+            #[cfg(test)]
+            store_factory: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store_factory(mut self, factory: VendedStoreFactory) -> Self {
+        self.store_factory = Some(factory);
+        self
+    }
+
+    /// Applies storage routes from the worker's driver session, lazily creating the
+    /// isolated [`WorkerStorageSession`] on the first valid batch. Subsequent batches
+    /// with a foreign session token are rejected by [`VendedObjectStores::apply_routes`].
+    pub(crate) fn apply(
+        &mut self,
+        worker: &TaskContext,
+        routes: &StorageRoutes,
+    ) -> ExecutionResult<&WorkerStorageSession> {
+        if self.session.is_none() {
+            let registry = Arc::new(DynamicObjectStoreRegistry::new(self.runtime.clone()));
+            let stores = self.create_stores(worker, Arc::clone(&registry));
+            let multipart = {
+                let registry = Arc::clone(&registry);
+                Arc::new(MultipartStoreProvider::new(move |url| {
+                    registry.multipart_store(url)
+                }))
+            };
+            let runtime_env = RuntimeEnvBuilder::from_runtime_env(&worker.runtime_env())
+                .with_object_store_registry(registry)
+                .build_arc()?;
+            stores.apply_routes(
+                runtime_env.object_store_registry.as_ref(),
+                routes,
+                &self.storage_credentials,
+            )?;
+            self.session = Some(WorkerStorageSession {
+                stores,
+                runtime_env,
+                multipart,
+            });
+        } else if let Some(session) = self.session.as_ref() {
+            session.stores.apply_routes(
+                session.runtime_env.object_store_registry.as_ref(),
+                routes,
+                &self.storage_credentials,
+            )?;
+        }
+        self.session.as_ref().ok_or_else(|| {
+            ExecutionError::InternalError(
+                "worker storage session missing after initialization".to_string(),
+            )
+        })
+    }
+
+    pub(crate) fn session(&self) -> Option<&WorkerStorageSession> {
+        self.session.as_ref()
+    }
+
+    fn create_stores(
+        &self,
+        worker: &TaskContext,
+        registry: Arc<DynamicObjectStoreRegistry>,
+    ) -> Arc<VendedObjectStores> {
+        #[cfg(test)]
+        if let Some(factory) = &self.store_factory {
+            return Arc::new(
+                VendedObjectStores::with_factory(Arc::clone(factory))
+                    .with_dynamic_registry(registry),
+            );
+        }
+        if let Some(base) = worker
+            .session_config()
+            .get_extension::<VendedObjectStores>()
+        {
+            return Arc::new(base.new_with_same_factory_and_registry(registry));
+        }
+        Arc::new(VendedObjectStores::with_registry(
+            self.runtime.clone(),
+            registry,
+        ))
+    }
+}
+
 /// Creates the task context of a job on a worker from the options of the driver session that
 /// submitted the job, so that tasks on workers run with the same settings as tasks on the driver.
 ///
@@ -135,8 +287,9 @@ impl JobSession {
 /// * The runtime environment (memory pool, spill and temporary files, object stores and file
 ///   caches), the session extensions (multipart store provider, shuffle and repartition buffers,
 ///   Delta table cache), the functions, and the session ID, which scopes cache entries to the
-///   object stores of the worker. These are not options, so they come from the worker session as a
-///   whole.
+///   object stores of the worker. When the session uses catalog storage credentials, the object
+///   store registry, [`VendedObjectStores`], and [`MultipartStoreProvider`] come from that
+///   session's isolated [`WorkerStorageSession`] instead of mutating the base worker environment.
 ///   Extensions that only the driver session has (such as the Spark configuration and the
 ///   catalog manager) do not exist on workers, so operators that run on workers read query
 ///   settings from the options only. Built-in functions are not reconfigured with the options
@@ -152,7 +305,16 @@ impl JobSession {
 ///   that the driver reads when it plans the job are not affected.
 ///
 /// Every other option follows the driver session, including options that DataFusion adds later.
-pub(crate) fn create_job_context(worker: &TaskContext, mut options: ConfigOptions) -> TaskContext {
+#[cfg(test)]
+pub(crate) fn create_job_context(worker: &TaskContext, options: ConfigOptions) -> TaskContext {
+    create_job_context_with_storage(worker, options, None)
+}
+
+pub(crate) fn create_job_context_with_storage(
+    worker: &TaskContext,
+    mut options: ConfigOptions,
+    storage: Option<&WorkerStorageSession>,
+) -> TaskContext {
     let local = worker.session_config().options();
     options.execution.target_partitions = local.execution.target_partitions;
     options.execution.planning_concurrency = local.execution.planning_concurrency;
@@ -160,6 +322,14 @@ pub(crate) fn create_job_context(worker: &TaskContext, mut options: ConfigOption
     apply_cluster_constraints(&mut options);
     let mut config = worker.session_config().clone();
     *config.options_mut() = options;
+    let runtime_env = match storage {
+        Some(storage) => {
+            config.set_extension(Arc::clone(&storage.stores));
+            config.set_extension(Arc::clone(&storage.multipart));
+            Arc::clone(&storage.runtime_env)
+        }
+        None => worker.runtime_env(),
+    };
     TaskContext::new(
         None,
         worker.session_id(),
@@ -168,7 +338,7 @@ pub(crate) fn create_job_context(worker: &TaskContext, mut options: ConfigOption
         worker.higher_order_functions().clone(),
         worker.aggregate_functions().clone(),
         worker.window_functions().clone(),
-        worker.runtime_env(),
+        runtime_env,
     )
 }
 

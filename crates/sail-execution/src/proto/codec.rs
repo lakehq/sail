@@ -8410,6 +8410,7 @@ mod tests {
                 partition_by: vec![CatalogPartitionField { column: "id".into(), transform: Some(PartitionTransform::Identity) }],
                 sort_by: vec![], properties: vec![("owner".into(), "test".into())],
                 property_updates: vec![("owner".into(), "requested".into())], is_external: true,
+                initial_credentials: None,
             },
             "base_metadata_file": "tmp/replacement-codec/metadata/v7.metadata.json",
             // The captured base codec differs from the candidate properties.

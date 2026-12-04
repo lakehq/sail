@@ -197,6 +197,7 @@ pub async fn prepare_lake_procedure_execution(
             Some(LakeProcedureTableTarget::Table { binding }),
         ) => {
             prepare_table_target(
+                context,
                 manager.as_ref(),
                 &call.catalog,
                 &call.lake_source,
@@ -230,6 +231,7 @@ pub async fn prepare_lake_procedure_execution(
 }
 
 async fn prepare_table_target(
+    context: &TaskContext,
     manager: &CatalogManager,
     catalog: &str,
     lake_source: &str,
@@ -288,7 +290,7 @@ async fn prepare_table_target(
         LakeProcedureAccess::MetadataRead => TableAccessPurpose::MetadataRead,
         LakeProcedureAccess::MetadataCommit => TableAccessPurpose::Commit,
     };
-    let lakehouse_table = match manager
+    let (lakehouse_table, session_credentials) = match manager
         .begin_table_access(
             table,
             BeginTableAccessRequest {
@@ -298,12 +300,22 @@ async fn prepare_table_target(
         )
         .await
     {
-        Ok(session) => session.context,
+        Ok(session) => (session.context, session.initial_credentials),
         Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            resolved.execution
+            (resolved.execution.clone(), None)
         }
         Err(error) => return Err(catalog_error(error)),
     };
+    let initial =
+        sail_catalog::storage_credentials::InitialStorageCredentials::from_resolved_and_session(
+            resolved.initial_credentials.clone(),
+            session_credentials,
+        );
+    sail_catalog::storage_credentials::install_table_storage_credentials(
+        context, table, &resolved, initial,
+    )
+    .await
+    .map_err(catalog_error)?;
 
     Ok(LakeProcedureExecutionTarget::Table(Box::new(SourceInfo {
         paths: location.into_iter().collect(),

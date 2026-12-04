@@ -5,8 +5,14 @@ mod layers;
 mod path;
 mod registry;
 mod s3;
+mod vended;
 
 pub use path::{
     ResolvedObjectStorePath, delete_object_store_prefix_objects, resolve_object_store_path,
 };
-pub use registry::DynamicObjectStoreRegistry;
+pub use registry::{DynamicObjectStoreRegistry, StoreWithMultipart};
+pub use vended::{
+    SessionStorageCredentialFetch, StorageCredentialFetch, StorageCredentialsError,
+    StorageCredentialsRequest, StorageRoute, StorageRoutes, VendedObjectStores, VendedStoreFactory,
+    VendedStoreRequest,
+};

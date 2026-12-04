@@ -53,6 +53,25 @@ impl RuntimeEnvFactory {
     where
         M: FnOnce(RuntimeEnvBuilder) -> Result<RuntimeEnvBuilder>,
     {
+        let (runtime, multipart, _) = self.create_with_registry(mutator)?;
+        Ok((runtime, multipart))
+    }
+
+    /// Creates the runtime environment, multipart store provider, and concrete
+    /// [`DynamicObjectStoreRegistry`] of a session so session extensions such as
+    /// `VendedObjectStores` can register routing stores without losing multipart
+    /// upload support.
+    pub(crate) fn create_with_registry<M>(
+        &mut self,
+        mutator: M,
+    ) -> Result<(
+        Arc<RuntimeEnv>,
+        Arc<MultipartStoreProvider>,
+        Arc<DynamicObjectStoreRegistry>,
+    )>
+    where
+        M: FnOnce(RuntimeEnvBuilder) -> Result<RuntimeEnvBuilder>,
+    {
         let registry = Arc::new(DynamicObjectStoreRegistry::new(self.runtime.clone()));
         let multipart = {
             let registry = Arc::clone(&registry);
@@ -76,13 +95,14 @@ impl RuntimeEnvFactory {
             CacheType::None => cache_config.with_metadata_cache_limit(0),
             CacheType::Global | CacheType::Session => cache_config,
         };
+        let registry_clone = Arc::clone(&registry);
         let builder = RuntimeEnvBuilder::default()
             .with_object_store_registry(registry)
             .with_cache_manager(cache_config)
             .with_memory_pool(self.create_memory_pool())
             .with_disk_manager_builder(self.create_disk_manager_builder());
         let builder = mutator(builder)?;
-        Ok((Arc::new(builder.build()?), multipart))
+        Ok((Arc::new(builder.build()?), multipart, registry_clone))
     }
 
     fn create_memory_pool(&self) -> Arc<dyn MemoryPool> {

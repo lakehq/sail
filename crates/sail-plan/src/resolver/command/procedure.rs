@@ -7,6 +7,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::prelude::SessionContext;
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan};
@@ -334,6 +335,7 @@ impl PlanResolver<'_> {
                     canonical_table.extend(table_status.database.iter().cloned());
                     canonical_table.push(table_status.name.clone());
                     let planning = resolve_procedure_table_planning(
+                        self.ctx,
                         manager.as_ref(),
                         &canonical_table,
                         format,
@@ -697,6 +699,7 @@ struct ProcedureTablePlanning {
 }
 
 async fn resolve_procedure_table_planning(
+    ctx: &SessionContext,
     manager: &CatalogManager,
     table: &[String],
     format: &str,
@@ -713,8 +716,8 @@ async fn resolve_procedure_table_planning(
             },
         )
         .await?;
-    let binding = resolved.execution;
-    let access = match manager
+    let binding = resolved.execution.clone();
+    let (access, session_credentials) = match manager
         .begin_table_access(
             table,
             BeginTableAccessRequest {
@@ -724,12 +727,21 @@ async fn resolve_procedure_table_planning(
         )
         .await
     {
-        Ok(session) => session.context,
+        Ok(session) => (session.context, session.initial_credentials),
         Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            binding.clone()
+            (binding.clone(), None)
         }
         Err(error) => return Err(error.into()),
     };
+    let initial =
+        sail_catalog::storage_credentials::InitialStorageCredentials::from_resolved_and_session(
+            resolved.initial_credentials.clone(),
+            session_credentials,
+        );
+    sail_catalog::storage_credentials::install_table_storage_credentials(
+        ctx, table, &resolved, initial,
+    )
+    .await?;
     Ok(ProcedureTablePlanning { binding, access })
 }
 
@@ -916,6 +928,252 @@ fn procedure_path_source(path: String) -> SourceInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod vended_credentials {
+        use async_trait::async_trait;
+        use datafusion::execution::context::SessionConfig;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{ObjectStore, ObjectStoreExt};
+        use sail_catalog::error::CatalogResult;
+        use sail_catalog::lakehouse::{
+            LakehouseCapability, LakehouseResolvedTable, resolve_lakehouse_table_status,
+        };
+        use sail_catalog::manager::CatalogManagerOptions;
+        use sail_catalog::provider::{
+            AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions,
+            CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+        };
+        use sail_common_datafusion::catalog::{
+            DatabaseStatus, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
+            TableStatus, TableStorageCredentials,
+        };
+        use sail_object_store::{VendedObjectStores, VendedStoreFactory};
+
+        use super::*;
+
+        const LOCATION: &str = "memory:///warehouse/items";
+
+        struct IcebergProcedureVendingCatalog;
+
+        fn unsupported<T>() -> CatalogResult<T> {
+            Err(CatalogError::NotSupported("unused".into()))
+        }
+
+        #[async_trait]
+        impl CatalogProvider for IcebergProcedureVendingCatalog {
+            fn get_name(&self) -> &str {
+                "iceberg"
+            }
+
+            fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
+                vec![
+                    LakehouseCapability::IcebergRestCommit,
+                    LakehouseCapability::CredentialVending,
+                ]
+            }
+
+            async fn get_lakehouse_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+                request: ResolveLakehouseTableRequest,
+            ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
+                let status = self.get_table(database, table).await?;
+                let mut resolved = resolve_lakehouse_table_status(
+                    self.get_name(),
+                    request.catalog_table,
+                    &status,
+                    request.operation,
+                    &self.lakehouse_capabilities(),
+                );
+                resolved.initial_credentials = Some(vec![ScopedTableStorageCredentials {
+                    location: LOCATION.to_string(),
+                    credentials: TableStorageCredentials {
+                        credential: StorageCredential::GcsOauth {
+                            token: "secret-token".to_string(),
+                        },
+                        expires_at_ms: None,
+                        access: StorageAccess::ReadWrite,
+                    },
+                }]);
+                Ok((status, resolved))
+            }
+
+            async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+                Ok(DatabaseStatus {
+                    catalog: self.get_name().to_string(),
+                    database: database.clone().into(),
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                })
+            }
+
+            async fn get_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+            ) -> CatalogResult<TableStatus> {
+                Ok(TableStatus {
+                    catalog: Some(self.get_name().to_string()),
+                    database: database.clone().into(),
+                    name: table.to_string(),
+                    kind: TableKind::Table {
+                        columns: vec![],
+                        comment: None,
+                        constraints: vec![],
+                        location: Some(LOCATION.to_string()),
+                        format: "iceberg".to_string(),
+                        partition_by: vec![],
+                        sort_by: vec![],
+                        bucket_by: None,
+                        properties: vec![],
+                        is_external: false,
+                    },
+                })
+            }
+
+            async fn create_database(
+                &self,
+                _database: &Namespace,
+                _options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                unsupported()
+            }
+
+            async fn list_databases(
+                &self,
+                _prefix: Option<&Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                unsupported()
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                unsupported()
+            }
+
+            async fn create_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                unsupported()
+            }
+
+            async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                unsupported()
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                unsupported()
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unsupported()
+            }
+
+            async fn create_view(
+                &self,
+                _database: &Namespace,
+                _view: &str,
+                _options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unsupported()
+            }
+
+            async fn get_view(
+                &self,
+                _database: &Namespace,
+                _view: &str,
+            ) -> CatalogResult<TableStatus> {
+                unsupported()
+            }
+
+            async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                unsupported()
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &Namespace,
+                _view: &str,
+                _options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unsupported()
+            }
+        }
+
+        #[tokio::test]
+        async fn procedure_planning_accesses_iceberg_rest_storage_with_vended_credentials() {
+            let file = ObjectPath::from("warehouse/items/metadata/v1.metadata.json");
+            let vended = Arc::new(InMemory::new());
+            let put = vended.put(&file, "{}".into()).await;
+            assert!(put.is_ok(), "{put:?}");
+            let factory: VendedStoreFactory = {
+                let vended = vended.clone();
+                Arc::new(move |_| Ok(vended.clone() as Arc<dyn ObjectStore>))
+            };
+            let manager = CatalogManager::try_new(CatalogManagerOptions {
+                catalogs: std::iter::once((
+                    "iceberg".to_string(),
+                    Arc::new(IcebergProcedureVendingCatalog) as Arc<dyn CatalogProvider>,
+                ))
+                .collect(),
+                default_catalog: "iceberg".to_string(),
+                default_database: vec!["default".to_string()],
+                global_temporary_database: vec!["global_temp".to_string()],
+            });
+            assert!(manager.is_ok());
+            let Ok(manager) = manager else {
+                unreachable!();
+            };
+            let manager = Arc::new(manager);
+            let config = SessionConfig::new()
+                .with_extension(manager.clone())
+                .with_extension(Arc::new(VendedObjectStores::with_factory(factory)));
+            let ctx = SessionContext::new_with_config(config);
+            let url = url::Url::parse(LOCATION);
+            assert!(url.is_ok(), "{url:?}");
+            let Ok(url) = url else {
+                unreachable!();
+            };
+            ctx.runtime_env()
+                .register_object_store(&url, Arc::new(InMemory::new()));
+
+            let planning = resolve_procedure_table_planning(
+                &ctx,
+                &manager,
+                &["items".to_string()],
+                "iceberg",
+                LakeProcedureAccess::MetadataRead,
+            )
+            .await;
+            assert!(planning.is_ok(), "{:?}", planning.err());
+            let store = ctx.runtime_env().object_store_registry.get_store(&url);
+            assert!(store.is_ok(), "{:?}", store.err());
+            let Ok(store) = store else {
+                unreachable!();
+            };
+            let read = store.get(&file).await;
+            assert!(read.is_ok(), "{read:?}");
+        }
+    }
 
     #[test]
     fn procedure_long_arrays_preserve_null_elements_and_empty_arrays() {

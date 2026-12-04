@@ -109,8 +109,16 @@ impl DataSource for IcebergLakeSource {
         Ok(self.create_source(ctx, info).await?.schema())
     }
 
-    async fn create_writer(&self, _ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
-        crate::options::snapshot_properties_from_options(&info.options)?;
+    fn validate_write_options(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<()> {
+        let (clean_options, _) =
+            split_iceberg_write_options_and_table_properties(options.to_vec())?;
+        let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
+        validate_overwrite_mode(iceberg_options.overwrite_mode.as_deref())?;
+        Ok(())
+    }
+
+    async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
+        self.validate_write_options(ctx, &info.options)?;
         let Some(path) = find_path_in_options(&info.options) else {
             return plan_err!("missing path in Iceberg table options");
         };
@@ -974,20 +982,15 @@ pub(crate) async fn plan_iceberg_write(
     let variant_shredding_option_presence =
         IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
     let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
+    validate_overwrite_mode(iceberg_options.overwrite_mode.as_deref())?;
     if let Some(overwrite_mode) = iceberg_options.overwrite_mode.as_deref()
         && replacement.is_none()
+        && overwrite_mode.eq_ignore_ascii_case("dynamic")
+        && (matches!(mode, PhysicalSinkMode::Overwrite)
+            || matches!(&mode, PhysicalSinkMode::OverwriteIf { condition: Some(condition), .. }
+                if matches!(condition.expr, Expr::Literal(datafusion_common::ScalarValue::Boolean(Some(true)), _))))
     {
-        match overwrite_mode.to_ascii_lowercase().as_str() {
-            "dynamic"
-                if matches!(mode, PhysicalSinkMode::Overwrite)
-                    || matches!(&mode, PhysicalSinkMode::OverwriteIf { condition: Some(condition), .. }
-                    if matches!(condition.expr, Expr::Literal(datafusion_common::ScalarValue::Boolean(Some(true)), _))) =>
-            {
-                mode = PhysicalSinkMode::OverwritePartitions;
-            }
-            "dynamic" | "static" => {}
-            _ => return plan_err!("Invalid Iceberg overwrite-mode: {overwrite_mode}"),
-        }
+        mode = PhysicalSinkMode::OverwritePartitions;
     }
 
     let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
@@ -1637,17 +1640,6 @@ pub(crate) fn validate_iceberg_lakehouse_storage_access(
             context.catalog_table().join(".")
         );
     }
-    if context
-        .rest_session
-        .as_ref()
-        .is_some_and(|session| session.storage_credential_count > 0)
-    {
-        // TODO: Apply REST vended credentials to operation-scoped storage access.
-        warn!(
-            "Iceberg REST catalog table {} advertises vended storage credentials, which is not implemented yet",
-            context.catalog_table().join(".")
-        );
-    }
     Ok(())
 }
 
@@ -1929,6 +1921,16 @@ fn alter_table_properties_conflict_error() -> DataFusionError {
     DataFusionError::Execution(format!(
         "Iceberg ALTER TABLE SET/UNSET TBLPROPERTIES failed after {MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES} retries due to concurrent metadata updates"
     ))
+}
+
+fn validate_overwrite_mode(overwrite_mode: Option<&str>) -> Result<()> {
+    if let Some(overwrite_mode) = overwrite_mode
+        && !overwrite_mode.eq_ignore_ascii_case("dynamic")
+        && !overwrite_mode.eq_ignore_ascii_case("static")
+    {
+        return plan_err!("Invalid Iceberg overwrite-mode: {overwrite_mode}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2337,5 +2339,32 @@ mod tests {
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
+    }
+
+    #[test]
+    fn validate_write_options_rejects_invalid_overwrite_mode() -> Result<()> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let state = ctx.state();
+        let source = IcebergLakeSource;
+
+        let invalid = vec![OptionLayer::OptionList {
+            items: vec![("overwrite-mode".to_string(), "bogus_mode".to_string())],
+        }];
+        match source.validate_write_options(&state, &invalid) {
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("Invalid Iceberg overwrite-mode: bogus_mode"),
+                "unexpected error: {err}"
+            ),
+            Ok(()) => return plan_err!("expected invalid overwrite-mode to fail"),
+        }
+
+        for valid_mode in ["dynamic", "static", "DYNAMIC", "STATIC"] {
+            let valid = vec![OptionLayer::OptionList {
+                items: vec![("overwrite-mode".to_string(), valid_mode.to_string())],
+            }];
+            source.validate_write_options(&state, &valid)?;
+        }
+        Ok(())
     }
 }

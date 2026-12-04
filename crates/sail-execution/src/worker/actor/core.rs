@@ -114,6 +114,7 @@ impl Actor for WorkerActor {
                     worker,
                     peers: Box::new(PeerTracker::new(PeerTrackerOptions::from(&self.options))),
                     retry_strategy: self.options.rpc_retry_strategy.clone(),
+                    runtime: self.options.runtime.clone(),
                     context: self.options.session.task_ctx(),
                 },
             });

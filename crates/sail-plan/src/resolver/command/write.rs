@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{FieldMetadata, Sort};
@@ -13,7 +14,7 @@ use datafusion_expr::{
 };
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::LakehouseCreateRequest;
+use sail_catalog::lakehouse::{LakehouseCapability, LakehouseCreateRequest};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     CatalogPartitionField, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
@@ -34,6 +35,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
+use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::parse_absolute_directory_url;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
@@ -45,6 +47,68 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
+
+fn apply_existing_table_to_sink(
+    existing: &TableInfo,
+    table: &spec::ObjectName,
+    sink_info: &mut SinkInfo,
+    write_format: &mut String,
+) -> PlanResult<()> {
+    if sink_info.partition_by.is_empty() || !existing.format.eq_ignore_ascii_case("iceberg") {
+        sink_info.partition_by = existing.partition_by.clone();
+    }
+    sink_info.sort_order = existing.sort_by.iter().cloned().map(|x| x.into()).collect();
+    sink_info.bucket_by = existing.bucket_by.clone().map(|x| x.into());
+    let location = existing
+        .location
+        .clone()
+        .ok_or_else(|| PlanError::invalid(format!("table does not have a location: {table:?}")))?;
+    sink_info.options.push(OptionLayer::OptionList {
+        items: vec![("path".to_string(), location)],
+    });
+    if !existing.write_options.is_empty() {
+        sink_info.options.push(OptionLayer::OptionList {
+            items: existing.write_options.clone(),
+        });
+    }
+    *write_format = existing.format.clone();
+    sink_info.options.insert(
+        0,
+        OptionLayer::TablePropertyList {
+            items: existing.properties.clone(),
+        },
+    );
+    Ok(())
+}
+
+/// Removes newly installed staging storage credentials if write planning fails before
+/// returning a physical/logical write plan.
+struct StagedCredentialsCleanupGuard<'a> {
+    ctx: &'a SessionContext,
+    table: Option<Vec<String>>,
+}
+
+impl<'a> StagedCredentialsCleanupGuard<'a> {
+    fn new(ctx: &'a SessionContext) -> Self {
+        Self { ctx, table: None }
+    }
+
+    fn arm(&mut self, table: &[String]) {
+        self.table = Some(table.to_vec());
+    }
+
+    fn disarm(&mut self) {
+        self.table = None;
+    }
+}
+
+impl Drop for StagedCredentialsCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.take() {
+            sail_catalog::storage_credentials::remove_table_storage_credentials(self.ctx, &table);
+        }
+    }
+}
 
 /// The write modes for all targets.
 ///
@@ -319,6 +383,7 @@ impl PlanResolver<'_> {
         let mut preconditions = vec![];
         let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
+        let mut staging_cleanup = StagedCredentialsCleanupGuard::new(self.ctx);
         match target {
             WriteTarget::DataSource => {
                 if !table_properties.is_empty() {
@@ -364,8 +429,24 @@ impl PlanResolver<'_> {
                         | WriteMode::TruncateIf { .. }
                         | WriteMode::TruncatePartitions
                 );
+                let access_operation = match mode {
+                    WriteMode::ErrorIfExists | WriteMode::IgnoreIfExists => {
+                        LakehouseOperation::Read
+                    }
+                    WriteMode::Append { .. }
+                    | WriteMode::Replace { .. }
+                    | WriteMode::SaveAsTableOverwrite { .. }
+                    | WriteMode::Truncate
+                    | WriteMode::TruncateIf { .. }
+                    | WriteMode::TruncatePartitions => LakehouseOperation::Write,
+                };
                 let info = self
-                    .resolve_table_info_with_relation(&table, allow_lake_relation, state)
+                    .resolve_table_info_with_relation(
+                        &table,
+                        allow_lake_relation,
+                        access_operation,
+                        state,
+                    )
                     .await?;
                 let mode = match mode {
                     WriteMode::SaveAsTableOverwrite { replace_where } => {
@@ -520,32 +601,16 @@ impl PlanResolver<'_> {
                     input = self
                         .apply_delta_table_constraints(input, info, state)
                         .await?;
-                    if sink_info.partition_by.is_empty()
-                        || !info.format.eq_ignore_ascii_case("iceberg")
-                    {
-                        sink_info.partition_by = info.partition_by.clone();
-                    }
-                    sink_info.sort_order = info.sort_by.iter().cloned().map(|x| x.into()).collect();
-                    sink_info.bucket_by = info.bucket_by.clone().map(|x| x.into());
-                    let location = info.location.clone().ok_or_else(|| {
-                        PlanError::invalid(format!("table does not have a location: {table:?}"))
-                    })?;
-                    sink_info.options.push(OptionLayer::OptionList {
-                        items: vec![("path".to_string(), location)],
-                    });
-                    if !info.write_options.is_empty() {
-                        sink_info.options.push(OptionLayer::OptionList {
-                            items: info.write_options.clone(),
-                        });
-                    }
-                    write_format = info.format.clone();
-                    sink_info.options.insert(
-                        0,
-                        OptionLayer::TablePropertyList {
-                            items: info.properties.clone(),
-                        },
-                    );
+                    apply_existing_table_to_sink(info, &table, &mut sink_info, &mut write_format)?;
                 } else {
+                    let has_table_properties = !table_properties.is_empty();
+                    let original_sink_options = matches!(
+                        mode,
+                        WriteMode::Append {
+                            error_if_absent: false
+                        }
+                    )
+                    .then(|| sink_info.options.clone());
                     let write_options_had_location =
                         find_path_in_options(&sink_info.options).is_some();
                     sink_info.options.insert(
@@ -703,9 +768,16 @@ impl PlanResolver<'_> {
                         is_external: table_is_external || write_options_had_location,
                         is_write_precondition: true,
                     };
-                    let create_plan = self
+                    if let Some(data_source) = self
                         .ctx
-                        .extension::<CatalogManager>()?
+                        .extension::<DataSourceRegistry>()?
+                        .get_data_source_if_registered(&write_format)?
+                    {
+                        data_source
+                            .validate_write_options(&self.ctx.state(), &sink_info.options)?;
+                    }
+                    let manager = self.ctx.extension::<CatalogManager>()?;
+                    let create_plan = manager
                         .plan_lakehouse_create(
                             &catalog_table,
                             LakehouseCreateRequest {
@@ -728,28 +800,162 @@ impl PlanResolver<'_> {
                             .execution
                             .for_operation(LakehouseOperation::Write),
                     );
-                    if write_format.eq_ignore_ascii_case("iceberg")
-                        && matches!(mode, WriteMode::Replace { .. })
-                    {
-                        if info.is_none() && !write_options_had_location
-                            && sink_info.lakehouse_table.as_ref().is_some_and(|binding| matches!(binding.commit, sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit))
-                        {
-                            create_options.location = None;
-                        }
-                        let replacement = self
-                            .ctx
-                            .extension::<CatalogManager>()?
-                            .stage_table_replacement(&catalog_table, create_options.clone())
-                            .await?;
-                        sink_info.options.push(OptionLayer::OptionList {
-                            items: vec![("path".to_string(), replacement.location.clone())],
+                    let is_iceberg_rest =
+                        sink_info.lakehouse_table.as_ref().is_some_and(|binding| {
+                            matches!(
+                                binding.commit,
+                                sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                            )
                         });
-                        if let Some(execution) = replacement.authority.execution() {
-                            sink_info.lakehouse_table = Some(execution.clone());
+                    let catalog_supports_credential_vending = sink_info
+                        .lakehouse_table
+                        .as_ref()
+                        .and_then(|binding| {
+                            manager
+                                .catalog_capabilities(&binding.catalog_provider_id.0)
+                                .ok()
+                        })
+                        .is_some_and(|capabilities| {
+                            capabilities.contains(&LakehouseCapability::CredentialVending)
+                        });
+                    // Stage Iceberg replacements and credential-vending Iceberg REST CTAS
+                    // before physical planning so authoritative server metadata, location,
+                    // and vended storage credentials are available before write stages
+                    // execute in both local and cluster modes. Skip CTAS staging when WAP or
+                    // an explicit branch target is configured so `plan_iceberg_write`
+                    // preserves `spark.wap.id`, `spark.wap.branch`, and branch validation.
+                    let is_replace = matches!(mode, WriteMode::Replace { .. });
+                    let iceberg_wap_or_branch = !is_replace
+                        && is_iceberg_rest
+                        && is_iceberg
+                        && self.has_iceberg_wap_or_branch(&sink_info.options)?;
+                    let stage_iceberg_write = is_iceberg
+                        && (is_replace
+                            || (is_iceberg_rest
+                                && catalog_supports_credential_vending
+                                && create_options.bucket_by.is_none()
+                                && !iceberg_wap_or_branch
+                                && matches!(
+                                    mode,
+                                    WriteMode::ErrorIfExists
+                                        | WriteMode::IgnoreIfExists
+                                        | WriteMode::Append {
+                                            error_if_absent: false
+                                        }
+                                )));
+                    let mut existing_append = false;
+                    if stage_iceberg_write {
+                        let mut stage_options = create_options.clone();
+                        if !is_replace {
+                            stage_options.mode = CreateTableMode::Create;
                         }
-                        table_replacement = Some(replacement);
+                        if info.is_none() && !write_options_had_location && is_iceberg_rest {
+                            stage_options.location = None;
+                        }
+                        let staged = match manager
+                            .stage_table_replacement(&catalog_table, stage_options)
+                            .await
+                        {
+                            Ok(replacement) => Some(replacement),
+                            Err(CatalogError::AlreadyExists(_, _))
+                                if matches!(mode, WriteMode::IgnoreIfExists) =>
+                            {
+                                return Ok(LogicalPlanBuilder::empty(false).build()?);
+                            }
+                            Err(CatalogError::AlreadyExists(_, _))
+                                if matches!(
+                                    mode,
+                                    WriteMode::Append {
+                                        error_if_absent: false
+                                    }
+                                ) =>
+                            {
+                                if let Some(existing) = self
+                                    .resolve_table_info_with_relation(
+                                        &table,
+                                        allow_lake_relation,
+                                        LakehouseOperation::Write,
+                                        state,
+                                    )
+                                    .await?
+                                {
+                                    if has_table_properties {
+                                        return Err(PlanError::invalid(
+                                            "cannot specify table properties when writing to an existing table",
+                                        ));
+                                    }
+                                    if let Some(options) = original_sink_options {
+                                        sink_info.options = options;
+                                    }
+                                    existing.validate_write_info(&write_format, &sink_info)?;
+                                    let lake_source_merge_schema =
+                                        existing.format.eq_ignore_ascii_case("iceberg")
+                                            && Self::has_truthy_option(
+                                                &sink_info.options,
+                                                &["mergeSchema", "merge_schema"],
+                                            );
+                                    if !lake_source_merge_schema {
+                                        input = self
+                                            .rewrite_write_input(
+                                                input,
+                                                column_match,
+                                                &existing,
+                                                state,
+                                            )
+                                            .await?;
+                                    }
+                                    apply_existing_table_to_sink(
+                                        &existing,
+                                        &table,
+                                        &mut sink_info,
+                                        &mut write_format,
+                                    )?;
+                                    sink_info.lakehouse_table =
+                                        existing.lakehouse_table.as_ref().map(|context| {
+                                            context.for_operation(LakehouseOperation::Write)
+                                        });
+                                    existing_append = true;
+                                }
+                                None
+                            }
+                            Err(CatalogError::UnsupportedCapability(_)) if !is_replace => None,
+                            Err(e) => return Err(e.into()),
+                        };
+                        if let Some(mut replacement) = staged {
+                            let replacement_credentials = replacement.initial_credentials.take();
+                            if let Some(execution) = replacement.authority.execution() {
+                                let initial =
+                                    sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
+                                        replacement_credentials,
+                                        false,
+                                    );
+                                let installed_staging = matches!(
+                                    initial,
+                                    sail_catalog::storage_credentials::InitialStorageCredentials::Provided(_)
+                                );
+                                sail_catalog::storage_credentials::install_execution_storage_credentials(
+                                    self.ctx,
+                                    &catalog_table,
+                                    Some(&replacement.location),
+                                    execution,
+                                    None,
+                                    initial,
+                                )
+                                .await?;
+                                if installed_staging {
+                                    staging_cleanup.arm(&catalog_table);
+                                }
+                            }
+                            sink_info.options.push(OptionLayer::OptionList {
+                                items: vec![("path".to_string(), replacement.location.clone())],
+                            });
+                            if let Some(execution) = replacement.authority.execution() {
+                                sink_info.lakehouse_table = Some(execution.clone());
+                            }
+                            table_replacement = Some(replacement);
+                        }
                     }
-                    if table_replacement.is_none() {
+                    if !existing_append && table_replacement.is_none() {
                         // A retried Delta overwrite may be a no-op. In that case
                         // preserve the existing catalog entry as well as the data.
                         skip_preconditions_on_empty_exec = info.is_some()
@@ -809,12 +1015,35 @@ impl PlanResolver<'_> {
             .get_data_source(&write_format)?
             .create_writer(&self.ctx.state(), sink_info)
             .await?;
+        staging_cleanup.disarm();
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(
                 BarrierNode::new(preconditions, Arc::new(plan))
                     .with_skip_preconditions_on_empty_exec(skip_preconditions_on_empty_exec),
             ),
         }))
+    }
+
+    fn has_iceberg_wap_or_branch(&self, options: &[OptionLayer]) -> PlanResult<bool> {
+        let has_explicit_branch = options.iter().any(|layer| match layer {
+            OptionLayer::OptionList { items } => items
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
+            _ => false,
+        });
+        if has_explicit_branch {
+            return Ok(true);
+        }
+        let Ok(service) = self.ctx.extension::<SessionConfigService>() else {
+            return Ok(false);
+        };
+        let values = service.get_options(&["spark.wap.branch", "spark.wap.id"])?;
+        let has_wap_branch = values
+            .first()
+            .and_then(Option::as_deref)
+            .is_some_and(|value| !value.is_empty());
+        let has_wap_id = values.get(1).and_then(Option::as_deref).is_some();
+        Ok(has_wap_branch || has_wap_id)
     }
 
     pub(super) fn resolve_write_cluster_by_columns(
@@ -876,7 +1105,7 @@ impl PlanResolver<'_> {
         table: &spec::ObjectName,
         state: &mut PlanResolverState,
     ) -> PlanResult<Option<TableInfo>> {
-        self.resolve_table_info_with_relation(table, false, state)
+        self.resolve_table_info_with_relation(table, false, LakehouseOperation::Read, state)
             .await
     }
 
@@ -884,6 +1113,7 @@ impl PlanResolver<'_> {
         &self,
         table: &spec::ObjectName,
         allow_lake_relation: bool,
+        operation: LakehouseOperation,
         state: &mut PlanResolverState,
     ) -> PlanResult<Option<TableInfo>> {
         let catalog_table: Vec<String> = table.clone().into();
@@ -971,7 +1201,7 @@ impl PlanResolver<'_> {
                     PlanError::internal("catalog table without lakehouse resolution")
                 })?;
                 let lakehouse_table = self
-                    .begin_resolved_table_access(resolved, LakehouseOperation::Read)
+                    .begin_resolved_table_access(resolved, operation)
                     .await?;
                 let write_precondition_lakehouse_table =
                     Some(lakehouse_table.for_operation(LakehouseOperation::WritePrecondition));
@@ -2341,5 +2571,295 @@ impl TableInfo {
             }
         };
         bucket_by_match && sort_by_match
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use datafusion::execution::context::SessionConfig;
+    use object_store::memory::InMemory;
+    use sail_catalog::error::CatalogResult;
+    use sail_catalog::lakehouse::{
+        BeginTableAccessRequest, LakehouseCapability, TableAccessPurpose, TableAccessSession,
+    };
+    use sail_catalog::manager::CatalogManagerOptions;
+    use sail_catalog::provider::{
+        AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateViewOptions,
+        DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+    };
+    use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+
+    use super::*;
+    use crate::config::PlanConfig;
+
+    const LOCATION: &str = "memory:///warehouse/items";
+
+    fn unsupported<T>() -> CatalogResult<T> {
+        Err(CatalogError::NotSupported(
+            "unused test catalog operation".to_string(),
+        ))
+    }
+
+    struct AccessRecordingCatalog {
+        accesses: Mutex<Vec<(LakehouseOperation, TableAccessPurpose)>>,
+    }
+
+    #[async_trait]
+    impl CatalogProvider for AccessRecordingCatalog {
+        fn get_name(&self) -> &str {
+            "iceberg"
+        }
+
+        fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
+            vec![
+                LakehouseCapability::IcebergRestCommit,
+                LakehouseCapability::CredentialVending,
+            ]
+        }
+
+        async fn begin_table_access(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            request: BeginTableAccessRequest,
+        ) -> CatalogResult<TableAccessSession> {
+            self.accesses
+                .lock()
+                .unwrap()
+                .push((request.context.operation, request.purpose));
+            Err(CatalogError::NotSupported(
+                "recording test catalog".to_string(),
+            ))
+        }
+
+        async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            Ok(DatabaseStatus {
+                catalog: self.get_name().to_string(),
+                database: database.clone().into(),
+                comment: None,
+                location: None,
+                properties: vec![],
+            })
+        }
+
+        async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
+            Ok(TableStatus {
+                catalog: Some(self.get_name().to_string()),
+                database: database.clone().into(),
+                name: table.to_string(),
+                kind: TableKind::Table {
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: Some(LOCATION.to_string()),
+                    format: "iceberg".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    properties: vec![],
+                    is_external: false,
+                },
+            })
+        }
+
+        async fn alter_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            Ok(())
+        }
+
+        async fn create_database(
+            &self,
+            _database: &Namespace,
+            _options: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            unsupported()
+        }
+
+        async fn list_databases(
+            &self,
+            _prefix: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            unsupported()
+        }
+
+        async fn drop_database(
+            &self,
+            _database: &Namespace,
+            _options: DropDatabaseOptions,
+        ) -> CatalogResult<()> {
+            unsupported()
+        }
+
+        async fn create_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            unsupported()
+        }
+
+        async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unsupported()
+        }
+
+        async fn drop_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: DropTableOptions,
+        ) -> CatalogResult<()> {
+            unsupported()
+        }
+
+        async fn create_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            unsupported()
+        }
+
+        async fn get_view(&self, _database: &Namespace, _view: &str) -> CatalogResult<TableStatus> {
+            unsupported()
+        }
+
+        async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unsupported()
+        }
+
+        async fn drop_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: DropViewOptions,
+        ) -> CatalogResult<()> {
+            unsupported()
+        }
+    }
+
+    fn test_session() -> (SessionContext, Arc<AccessRecordingCatalog>) {
+        let catalog = Arc::new(AccessRecordingCatalog {
+            accesses: Mutex::new(Vec::new()),
+        });
+        let name = catalog.get_name().to_string();
+        let manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: std::iter::once((name.clone(), catalog.clone() as Arc<dyn CatalogProvider>))
+                .collect(),
+            default_catalog: name,
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })
+        .unwrap();
+        let config = SessionConfig::new().with_extension(Arc::new(manager));
+        let ctx = SessionContext::new_with_config(config);
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse(LOCATION).unwrap(),
+            Arc::new(InMemory::new()),
+        );
+        (ctx, catalog)
+    }
+
+    fn recorded_accesses(
+        catalog: &AccessRecordingCatalog,
+    ) -> Vec<(LakehouseOperation, TableAccessPurpose)> {
+        catalog.accesses.lock().unwrap().clone()
+    }
+
+    fn empty_input() -> LogicalPlan {
+        LogicalPlanBuilder::empty(false).build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn write_target_requests_write_access_after_read_lookup() {
+        for mode in [
+            WriteMode::Append {
+                error_if_absent: true,
+            },
+            WriteMode::Replace {
+                error_if_absent: false,
+            },
+            WriteMode::SaveAsTableOverwrite {
+                replace_where: None,
+            },
+            WriteMode::Truncate,
+        ] {
+            let (ctx, catalog) = test_session();
+            let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new().unwrap()));
+            let table = spec::ObjectName::from(vec!["iceberg", "default", "items"]);
+
+            let _ = resolver
+                .resolve_table_info(&table, &mut PlanResolverState::new())
+                .await;
+            assert_eq!(
+                recorded_accesses(&catalog),
+                vec![(LakehouseOperation::Read, TableAccessPurpose::DataRead)]
+            );
+
+            let builder = WritePlanBuilder::new()
+                .with_target(WriteTarget::Table {
+                    table: table.clone(),
+                    column_match: WriteColumnMatch::ByPosition,
+                })
+                .with_mode(mode);
+            let _ = resolver
+                .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
+                .await;
+            assert_eq!(
+                recorded_accesses(&catalog),
+                vec![
+                    (LakehouseOperation::Read, TableAccessPurpose::DataRead),
+                    (LakehouseOperation::Write, TableAccessPurpose::DataWrite),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_target_requests_write_access_directly_while_ignore_if_exists_requests_read() {
+        let table = spec::ObjectName::from(vec!["iceberg", "default", "items"]);
+
+        let (ctx, catalog) = test_session();
+        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new().unwrap()));
+        let builder = WritePlanBuilder::new()
+            .with_target(WriteTarget::Table {
+                table: table.clone(),
+                column_match: WriteColumnMatch::ByPosition,
+            })
+            .with_mode(WriteMode::Append {
+                error_if_absent: true,
+            });
+        let _ = resolver
+            .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
+            .await;
+        assert_eq!(
+            recorded_accesses(&catalog),
+            vec![(LakehouseOperation::Write, TableAccessPurpose::DataWrite)]
+        );
+
+        let (ctx, catalog) = test_session();
+        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new().unwrap()));
+        let builder = WritePlanBuilder::new()
+            .with_target(WriteTarget::Table {
+                table,
+                column_match: WriteColumnMatch::ByPosition,
+            })
+            .with_mode(WriteMode::IgnoreIfExists);
+        let _ = resolver
+            .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
+            .await;
+        assert_eq!(
+            recorded_accesses(&catalog),
+            vec![(LakehouseOperation::Read, TableAccessPurpose::DataRead)]
+        );
     }
 }

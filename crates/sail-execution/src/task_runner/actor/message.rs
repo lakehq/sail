@@ -7,6 +7,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::execution::TaskContext;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_object_store::StorageRoutes;
 use tokio::sync::oneshot;
 
 use crate::driver::TaskStatus;
@@ -22,9 +23,12 @@ use crate::worker::r#gen::JobSession;
 pub enum TaskBatchContext {
     /// The task context of the job, for tasks that run on the driver.
     Driver(Arc<TaskContext>),
-    /// The driver session settings of the job, from which the worker builds
-    /// the task context of the job.
-    Worker(Arc<JobSession>),
+    /// The driver session settings (and optional updated storage routes) of the job,
+    /// from which the worker builds the task context of the job.
+    Worker {
+        session: Arc<JobSession>,
+        storage_routes: Option<StorageRoutes>,
+    },
 }
 
 pub enum TaskRunnerMessage {

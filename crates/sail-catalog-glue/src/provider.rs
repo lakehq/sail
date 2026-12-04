@@ -950,6 +950,7 @@ impl CatalogProvider for GlueCatalogProvider {
             properties,
             property_updates,
             is_external: options.is_external,
+            initial_credentials: None,
         })
     }
 

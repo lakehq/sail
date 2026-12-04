@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use sail_common::actor::ActorHandle;
+use sail_common::runtime::RuntimeHandle;
 use sail_common::utils::retry::RetryStrategy;
 
 use crate::driver::{DriverActor, DriverClientSet};
@@ -43,6 +44,7 @@ pub enum TaskRunnerPlacement {
         worker: ActorHandle<WorkerActor>,
         peers: Box<PeerTracker>,
         retry_strategy: RetryStrategy,
+        runtime: RuntimeHandle,
         context: Arc<TaskContext>,
     },
 }
