@@ -10,7 +10,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Metadata};
 use datafusion::catalog::Session;
-use datafusion::datasource::listing::helpers::{filter_partitioned_file, pruned_partition_list};
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
 use datafusion::execution::cache::cache_manager::CachedFileMetadata;
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
@@ -47,6 +46,7 @@ use sail_physical_plan::barrier::BarrierExec;
 use uuid::Uuid;
 
 use crate::listing::delete::FileDeleteExec;
+use crate::listing::helpers::{filter_partitioned_file, pruned_partition_list_with_fields};
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
@@ -423,16 +423,7 @@ async fn list_files_for_scan<'a>(
         });
     };
 
-    let partition_cols: Vec<(String, DataType)> = source
-        .config()
-        .schema
-        .table_partition_cols()
-        .iter()
-        .map(|field| (field.name().clone(), field.data_type().clone()))
-        .collect();
-
     let store_ref = store.as_ref();
-    let partition_cols_ref = partition_cols.as_slice();
     let path_glob_filter = source.config().path_glob_filter.as_ref();
     let table_paths = source
         .config()
@@ -457,12 +448,13 @@ async fn list_files_for_scan<'a>(
     let predicate = datafusion_expr::utils::conjunction(filters.iter().cloned()).map(Expr::is_true);
     let partition_schema = partition_schema.as_ref();
     let predicate = predicate.as_slice();
-    let (listing_filters, listing_cols) = if partition_schema.is_some() {
+    let (listing_filters, listing_fields) = if partition_schema.is_some() {
         // List only the selected input paths. Their partition values are relative to basePath.
         (&[][..], &[][..])
     } else {
-        (filters, partition_cols_ref)
+        (filters, &partition_fields[..])
     };
+    let partition_time_zone = source.config().partition_time_zone.as_deref();
     let meta_fetch_concurrency: usize =
         ctx.config_options().execution.meta_fetch_concurrency.into();
     let file_list = stream::iter(table_paths.iter())
@@ -484,13 +476,14 @@ async fn list_files_for_scan<'a>(
                     .boxed();
                 return Ok(files);
             }
-            let files = pruned_partition_list(
+            let files = pruned_partition_list_with_fields(
                 ctx,
                 store_ref,
                 table_path,
                 listing_filters,
                 "",
-                listing_cols,
+                listing_fields,
+                partition_time_zone,
             )
             .await?;
             // Apply listing-level file-name filters so scans agree with `inputFiles` and sampling.
@@ -568,7 +561,7 @@ async fn list_files_for_scan<'a>(
     let threshold = ctx.config_options().optimizer.preserve_file_partitions;
 
     let mut partitioning = None;
-    let file_groups = if threshold > 0 && !partition_cols.is_empty() {
+    let file_groups = if threshold > 0 && !partition_fields.is_empty() {
         let (grouped, split_points) = file_group
             .group_by_partition_values_with_split_points(source.config().target_partitions);
         if grouped.len() >= threshold {
@@ -618,7 +611,7 @@ async fn do_collect_statistics_and_ordering(
             source.config().read_format.statistics_field_matching(),
         )),
         // Scope the path explicitly, since the store in the table reference above depends on
-        // DataFusion's `pruned_partition_list` copying it from the scoped listing URL.
+        // `pruned_partition_list_with_fields` copying it from the scoped listing URL.
         path: scoped_path(object_store_url, ctx.session_id(), &meta.location),
     };
 

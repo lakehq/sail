@@ -1383,7 +1383,10 @@ fn clear_partition_dirs(dir: &std::path::Path, columns: &[String]) -> std::io::R
     let Some((column, rest)) = columns.split_first() else {
         return replace_with_empty_dir(dir);
     };
-    let prefix = format!("{column}=");
+    let prefix = format!(
+        "{}=",
+        sail_common::utils::hive_partition::escape_path_name(column)
+    );
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -1949,5 +1952,24 @@ mod tests {
         for location in ["", "file://otherhost/tmp/t"] {
             assert!(local_table_dir(location).is_err(), "{location}");
         }
+    }
+
+    #[test]
+    fn test_clear_partition_dirs_handles_escaped_column_names() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let part_dir = tmp.path().join("a%3Db=1").join("k%3A2=x");
+        std::fs::create_dir_all(&part_dir)?;
+        std::fs::write(part_dir.join("part-0.parquet"), b"data")?;
+
+        let unrelated = tmp.path().join("other=1");
+        std::fs::create_dir_all(&unrelated)?;
+        std::fs::write(unrelated.join("keep.parquet"), b"keep")?;
+
+        clear_partition_dirs(tmp.path(), &["a=b".to_string(), "k:2".to_string()])?;
+
+        assert!(part_dir.is_dir());
+        assert_eq!(std::fs::read_dir(&part_dir)?.count(), 0);
+        assert!(unrelated.join("keep.parquet").is_file());
+        Ok(())
     }
 }
