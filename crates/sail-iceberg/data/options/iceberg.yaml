@@ -23,13 +23,13 @@
       parser: crate::options::parsers::parse_optional_string
 
 - key: branch
-  description: Select a branch to read using the current table schema.
+  description: Select a branch to read or write using the current table schema.
   default:
     value: ""
     parser: crate::options::parsers::parse_optional_string
   supported: true
   rust_type: "Option<String>"
-  scopes: [read]
+  scopes: [read, write]
   origins:
     - type: option
       keys: [branch]
@@ -1220,7 +1220,10 @@
 
 - key: write_wap_enabled
   description: Iceberg table property enabling write-audit-publish behavior.
-  supported: false
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  supported: true
   rust_type: bool
   scopes: [write]
   origins:

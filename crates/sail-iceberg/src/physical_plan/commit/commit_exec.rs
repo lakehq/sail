@@ -62,6 +62,7 @@ use crate::table::metadata_loader::{
 };
 use crate::utils::get_object_store_from_context;
 use crate::utils::metadata::metadata_files_for_version;
+use crate::wap::SnapshotCommitTarget;
 pub(crate) const MAX_COMMIT_RETRIES: usize = 5;
 
 fn commit_count_batch(schema: SchemaRef, row_count: u64) -> Result<RecordBatch> {
@@ -128,11 +129,9 @@ fn commit_output_batch(
 
 fn expected_snapshot_requirement(
     expected_snapshot_id: Option<Option<i64>>,
+    commit_target: &SnapshotCommitTarget,
 ) -> Option<TableRequirement> {
-    expected_snapshot_id.map(|snapshot_id| TableRequirement::RefSnapshotIdMatch {
-        r#ref: MAIN_BRANCH.to_string(),
-        snapshot_id,
-    })
+    crate::wap::expected_snapshot_requirement(expected_snapshot_id, commit_target)
 }
 
 fn initializes_catalog_metadata_pointer(
@@ -159,6 +158,7 @@ pub struct IcebergCommitExec {
     table_url: Url,
     lakehouse_table: Option<LakehouseExecutionContext>,
     snapshot_update_kind: SnapshotUpdateKind,
+    commit_target: SnapshotCommitTarget,
     expected_snapshot_id: Option<Option<i64>>,
     table_replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
     removed_data_file_paths: Vec<String>,
@@ -191,6 +191,7 @@ impl IcebergCommitExec {
             table_url,
             lakehouse_table,
             snapshot_update_kind,
+            commit_target: SnapshotCommitTarget::default(),
             expected_snapshot_id: None,
             table_replacement: None,
             removed_data_file_paths: Vec::new(),
@@ -199,6 +200,15 @@ impl IcebergCommitExec {
             output: CommitOutput::Command(CommandOutput::Count),
             cache,
         }
+    }
+
+    pub fn with_commit_target(mut self, commit_target: SnapshotCommitTarget) -> Self {
+        self.commit_target = commit_target;
+        self
+    }
+
+    pub fn commit_target(&self) -> &SnapshotCommitTarget {
+        &self.commit_target
     }
 
     pub fn with_table_replacement(
@@ -555,16 +565,27 @@ impl IcebergCommitExec {
     async fn current_live_data_files(
         store_ctx: &StoreContext,
         table_metadata: &TableMetadata,
+        commit_target: &SnapshotCommitTarget,
     ) -> Result<Vec<DataFile>> {
-        crate::table::files::collect_live_files(store_ctx, table_metadata, 1, |file| {
-            if !matches!(file.content, DataContentType::Data) {
-                return Err(DataFusionError::Plan(
-                    "copy-on-write scoped overwrite is not supported for Iceberg tables with active delete files"
-                        .to_string(),
-                ));
-            }
-            Ok(Some(file))
-        }).await
+        let Some(snapshot) = crate::wap::target_snapshot(table_metadata, commit_target)? else {
+            return Ok(Vec::new());
+        };
+        crate::table::files::collect_live_files_for_snapshot(
+            store_ctx,
+            table_metadata,
+            snapshot.snapshot_id(),
+            1,
+            |file| {
+                if !matches!(file.content, DataContentType::Data) {
+                    return Err(DataFusionError::Plan(
+                        "copy-on-write scoped overwrite is not supported for Iceberg tables with active delete files"
+                            .to_string(),
+                    ));
+                }
+                Ok(Some(file))
+            },
+        )
+        .await
     }
 
     fn dynamic_partition_overwrite_paths(
@@ -707,6 +728,7 @@ impl ExecutionPlan for IcebergCommitExec {
             self.lakehouse_table.clone(),
             self.snapshot_update_kind,
         )
+        .with_commit_target(self.commit_target.clone())
         .with_expected_snapshot_id(self.expected_snapshot_id)
         .with_table_replacement(self.table_replacement.clone())
         .with_removed_data_file_paths(self.removed_data_file_paths.clone())
@@ -752,6 +774,7 @@ impl ExecutionPlan for IcebergCommitExec {
         let table_url = self.table_url.clone();
         let lakehouse_table = self.lakehouse_table.clone();
         let snapshot_update_kind = self.snapshot_update_kind;
+        let commit_target = self.commit_target.clone();
         let expected_snapshot_id = self.expected_snapshot_id;
         let table_replacement = self.table_replacement.clone();
         let planned_removed_data_file_paths = self.removed_data_file_paths.clone();
@@ -815,6 +838,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 snapshot_properties: commit_meta.snapshot_properties,
                 lakehouse_table: commit_meta.lakehouse_table.or(lakehouse_table),
                 snapshot_update_kind,
+                commit_target: commit_target.clone(),
                 dynamic_partition_overwrite,
                 schema: commit_meta.schema,
                 partition_spec: commit_meta.partition_spec,
@@ -839,7 +863,8 @@ impl ExecutionPlan for IcebergCommitExec {
             let uses_conflict_validation =
                 dynamic_partition_overwrite || overwrite_filter.is_some();
             if !uses_conflict_validation
-                && let Some(requirement) = expected_snapshot_requirement(expected_snapshot_id)
+                && let Some(requirement) =
+                    expected_snapshot_requirement(expected_snapshot_id, &commit_target)
                 && !commit_info.requirements.contains(&requirement)
             {
                 commit_info.requirements.push(requirement);
@@ -1046,6 +1071,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         validate_dynamic_partition_overwrite(
                             &store_ctx,
                             &table_meta,
+                            &commit_target,
                             starting_snapshot_id,
                             &commit_info.data_files,
                             default_spec,
@@ -1054,7 +1080,8 @@ impl ExecutionPlan for IcebergCommitExec {
                         .await?;
                     }
                     let live_data_files =
-                        Self::current_live_data_files(&store_ctx, &table_meta).await?;
+                        Self::current_live_data_files(&store_ctx, &table_meta, &commit_target)
+                            .await?;
                     removed_data_file_paths = Self::dynamic_partition_overwrite_paths(
                         &commit_info.data_files,
                         &live_data_files,
@@ -1077,6 +1104,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     validate_predicate_overwrite(
                         &store_ctx,
                         &table_meta,
+                        &commit_target,
                         starting_snapshot_id,
                         filter,
                         default_spec,
@@ -1134,7 +1162,8 @@ impl ExecutionPlan for IcebergCommitExec {
                         metadata_updates.push(TableUpdate::SetDefaultSpec { spec_id });
                     }
                 }
-                let maybe_snapshot = table_meta.current_snapshot().cloned();
+                let maybe_snapshot =
+                    crate::wap::target_snapshot(&table_meta, &commit_target)?.cloned();
                 let schema_iceberg = table_meta.current_schema().cloned().ok_or_else(|| {
                     DataFusionError::Plan("No current schema in table metadata".to_string())
                 })?;
@@ -1217,6 +1246,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     .with_partition_specs(table_meta.partition_specs.clone())
                     .with_row_lineage_start_row_id(row_lineage_start_row_id)
                     .mark_dynamic_partition_overwrite(dynamic_partition_overwrite)
+                    .with_commit_target(commit_target.clone(), Some(&table_meta))
                     .prepare(commit_info.snapshot_update_kind)
                     .await
                     .map_err(DataFusionError::Execution)?
@@ -1911,8 +1941,11 @@ mod tests {
         let delete = std::thread::spawn(move || {
             let requirement = {
                 let metadata = delete_metadata.lock().expect("metadata lock");
-                expected_snapshot_requirement(Some(metadata.current_snapshot_id))
-                    .expect("DELETE must capture its read snapshot")
+                expected_snapshot_requirement(
+                    Some(metadata.current_snapshot_id),
+                    &SnapshotCommitTarget::default(),
+                )
+                .expect("DELETE must capture its read snapshot")
             };
             delete_barrier.wait();
             delete_barrier.wait();
@@ -1935,8 +1968,9 @@ mod tests {
 
     #[test]
     fn empty_read_snapshot_requirement_preserves_none() {
-        let requirement = expected_snapshot_requirement(Some(None))
-            .expect("planned empty snapshot must produce a requirement");
+        let requirement =
+            expected_snapshot_requirement(Some(None), &SnapshotCommitTarget::default())
+                .expect("planned empty snapshot must produce a requirement");
         assert!(
             IcebergCommitExec::validate_requirements(
                 Some(&table_metadata_at_snapshot(None)),

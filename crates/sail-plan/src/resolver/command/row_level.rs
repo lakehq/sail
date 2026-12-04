@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion_common::TableReference;
 use datafusion_expr::{Expr, LogicalPlan, SubqueryAlias};
+use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
@@ -11,6 +12,7 @@ use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, RowLevelTarget, SourceInfo,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakerelation::{LakeRelationResolution, LakeRelationWrite};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -105,8 +107,59 @@ impl PlanResolver<'_> {
         let table_name: Vec<String> = table.clone().into();
         // The target shares the catalog lookup of its scan and of the other reads in the
         // statement, so that the operation is planned on the table metadata that it reads.
-        let lookup =
-            Self::lookup_catalog_table_or_view(&catalog_manager, &table_name, state).await?;
+        let lookup = Self::lookup_catalog_table_or_view(&catalog_manager, &table_name, state).await;
+        let (lookup, table_name, relation_write_options) = match lookup {
+            Ok(lookup) => (lookup, table_name, Vec::new()),
+            Err(error @ CatalogError::NotFound(_, _))
+            | Err(error @ CatalogError::NotSupported(_)) => {
+                let Some((candidate_name, base_reference)) = table_name.split_last() else {
+                    return Err(error.into());
+                };
+                if base_reference.is_empty() {
+                    return Err(error.into());
+                }
+                let base_lookup = match Self::lookup_catalog_table_or_view(
+                    &catalog_manager,
+                    base_reference,
+                    state,
+                )
+                .await
+                {
+                    Ok(lookup) => lookup,
+                    Err(
+                        CatalogError::NotFound(_, _)
+                        | CatalogError::NotSupported(_)
+                        | CatalogError::InvalidArgument(_),
+                    ) => return Err(error.into()),
+                    Err(base_error) => return Err(base_error.into()),
+                };
+                let TableKind::Table { format, .. } = &base_lookup.0.kind else {
+                    return Err(error.into());
+                };
+                let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                let Some(lake_source) = registry.get_lake_source_if_supported(format)? else {
+                    return Err(error.into());
+                };
+                let Some(relation_provider) = lake_source.relation_provider() else {
+                    return Err(error.into());
+                };
+                match relation_provider.resolve_relation(candidate_name) {
+                    LakeRelationResolution::Unrecognized => return Err(error.into()),
+                    LakeRelationResolution::Unsupported { reason } => {
+                        return Err(PlanError::unsupported(reason));
+                    }
+                    LakeRelationResolution::Supported(relation) => match relation.write() {
+                        LakeRelationWrite::Disallowed { reason } => {
+                            return Err(PlanError::invalid(reason.clone()));
+                        }
+                        LakeRelationWrite::Options(options) => {
+                            (base_lookup, base_reference.to_vec(), options.clone())
+                        }
+                    },
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
         let (status, resolved) = lookup.as_ref();
         match &status.kind {
             TableKind::Table {
@@ -126,6 +179,14 @@ impl PlanResolver<'_> {
                 let lakehouse_table = self
                     .begin_resolved_table_access(resolved, LakehouseOperation::Write)
                     .await?;
+                let mut options = vec![OptionLayer::TablePropertyList {
+                    items: properties.clone(),
+                }];
+                if !relation_write_options.is_empty() {
+                    options.push(OptionLayer::OptionList {
+                        items: relation_write_options,
+                    });
+                }
                 Ok(RowLevelTarget {
                     table_name,
                     format: normalized_format,
@@ -134,9 +195,7 @@ impl PlanResolver<'_> {
                         .iter()
                         .map(|field| field.column.clone())
                         .collect(),
-                    options: vec![OptionLayer::TablePropertyList {
-                        items: properties.clone(),
-                    }],
+                    options,
                     lakehouse_table: Some(lakehouse_table),
                 })
             }

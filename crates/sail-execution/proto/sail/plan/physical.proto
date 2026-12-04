@@ -1322,7 +1322,13 @@ message IcebergCommitExecNode {
   }
   // Typed private replacement metadata and staged catalog identity, never a live guard.
   optional string table_replacement_json = 11;
-  optional IcebergOverwriteFilter overwrite_filter = 12;
+  // Target branch name for branch commits; absent means "main".
+  optional string target_branch = 12;
+  // Stage the snapshot only without advancing any branch ref (spark.wap.id).
+  bool stage_only = 13;
+  // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
+  bool create_branch_if_missing = 14;
+  optional IcebergOverwriteFilter overwrite_filter = 15;
 }
 
 message IcebergOverwriteFilter {

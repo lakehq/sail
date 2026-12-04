@@ -249,12 +249,13 @@ pub(crate) fn canonical_partition_key(
 /// Mirrors Apache Iceberg `MergingSnapshotProducer.validationHistory`: if `starting_snapshot_id`
 /// is not an ancestor of the current snapshot (e.g. concurrent rollback or expiration), returns
 /// a conflict error.
-pub(crate) fn snapshots_since(
-    table_meta: &TableMetadata,
+pub(crate) fn snapshots_since<'a>(
+    table_meta: &'a TableMetadata,
+    target: &crate::wap::SnapshotCommitTarget,
     starting_snapshot_id: Option<i64>,
-) -> Result<Vec<&Snapshot>> {
+) -> Result<Vec<&'a Snapshot>> {
     let starting_snapshot_id = starting_snapshot_id.filter(|id| *id >= 0);
-    let Some(current) = table_meta.current_snapshot() else {
+    let Some(current) = crate::wap::target_snapshot(table_meta, target)? else {
         return match starting_snapshot_id {
             None => Ok(Vec::new()),
             Some(expected) => plan_err!(
@@ -306,6 +307,7 @@ pub(crate) fn snapshots_since(
 pub(crate) async fn validate_dynamic_partition_overwrite(
     store_ctx: &StoreContext,
     table_meta: &TableMetadata,
+    target: &crate::wap::SnapshotCommitTarget,
     starting_snapshot_id: Option<i64>,
     added_data_files: &[DataFile],
     default_spec: &PartitionSpec,
@@ -314,7 +316,7 @@ pub(crate) async fn validate_dynamic_partition_overwrite(
     if added_data_files.is_empty() {
         return Ok(());
     }
-    let intervening = snapshots_since(table_meta, starting_snapshot_id)?;
+    let intervening = snapshots_since(table_meta, target, starting_snapshot_id)?;
     if intervening.is_empty() {
         return Ok(());
     }
@@ -380,12 +382,13 @@ pub(crate) async fn validate_dynamic_partition_overwrite(
 pub(crate) async fn validate_predicate_overwrite(
     store_ctx: &StoreContext,
     table_meta: &TableMetadata,
+    target: &crate::wap::SnapshotCommitTarget,
     starting_snapshot_id: Option<i64>,
     overwrite_filter: &OverwriteFilter,
     default_spec: &PartitionSpec,
     schema: &IcebergSchema,
 ) -> Result<()> {
-    let intervening = snapshots_since(table_meta, starting_snapshot_id)?;
+    let intervening = snapshots_since(table_meta, target, starting_snapshot_id)?;
     if intervening.is_empty() {
         return Ok(());
     }

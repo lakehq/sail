@@ -425,6 +425,7 @@ impl PlanResolver<'_> {
             sort_by: vec![],
             bucket_by: None,
             properties: vec![],
+            write_options: vec![],
         };
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
         let input = self
