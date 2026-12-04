@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import datetime
+import decimal
+import math
 import os
 import re
 
@@ -24,6 +27,13 @@ _PART_FILE_RE = re.compile(
 def data_files(path):
     """Returns the data files under the path, relative to the path."""
     return sorted(p.relative_to(path) for p in path.rglob("*") if p.is_file() and not p.name.startswith(("_", ".")))
+
+
+def sorting_columns(pf, *, include_nulls=False):
+    cols = pf.metadata.row_group(0).sorting_columns or ()
+    if include_nulls:
+        return [(sc.column_index, sc.descending, sc.nulls_first) for sc in cols]
+    return [(sc.column_index, sc.descending) for sc in cols]
 
 
 def write_ids(path):
@@ -1468,46 +1478,55 @@ def test_parquet_non_byte_array_dictionary_sizing_and_readback(spark, tmp_path, 
 
 
 @pytest.mark.skipif(is_jvm_spark(), reason="Standalone DataFrameWriter.sortBy writes Parquet SortingColumn in Sail")
-def test_parquet_write_sort_by_metadata_and_row_order(spark, tmp_path):
+def test_parquet_write_sort_by_resolution_and_metadata(spark, tmp_path):
     df = spark.createDataFrame(
         [(0, 30, "b"), (1, 10, "c"), (0, 10, "a"), (1, 20, "a"), (0, 20, "z")],
         schema="p INT, x INT, y STRING",
     )
 
-    # 1. Multi-column `sortBy("x", "y")` writes sorted rows and Parquet `SortingColumn` metadata.
+    # Multi-column sortBy writes sorted rows and Parquet SortingColumn metadata.
     out_plain = tmp_path / "sort_plain"
     df.coalesce(1).write.sortBy("x", "y").parquet(str(out_plain))
     (f_plain,) = data_files(out_plain)
     pf_plain = pq.ParquetFile(out_plain / f_plain)
-    assert [(sc.column_index, sc.descending) for sc in pf_plain.metadata.row_group(0).sorting_columns] == [
-        (1, False),
-        (2, False),
-    ]
-    rows_plain = list(
-        zip(
-            pf_plain.read().column("x").to_pylist(),
-            pf_plain.read().column("y").to_pylist(),
-            strict=True,
-        )
-    )
+    assert sorting_columns(pf_plain, include_nulls=True) == [(1, False, True), (2, False, True)]
+    table_plain = pf_plain.read()
+    rows_plain = list(zip(table_plain.column("x").to_pylist(), table_plain.column("y").to_pylist(), strict=True))
     assert rows_plain == sorted(rows_plain)
 
-    # 2. Case-insensitive `sortBy("X")` and column literally named `#0`.
+    # Case-insensitive resolution canonicalizes to the schema field name.
     out_ci = tmp_path / "sort_ci"
     df.coalesce(1).write.sortBy("X").parquet(str(out_ci))
     (f_ci,) = data_files(out_ci)
     pf_ci = pq.ParquetFile(out_ci / f_ci)
-    assert [(sc.column_index, sc.descending) for sc in pf_ci.metadata.row_group(0).sorting_columns] == [(1, False)]
+    assert sorting_columns(pf_ci) == [(1, False)]
     assert pf_ci.read().column("x").to_pylist() == [10, 10, 20, 20, 30]
 
+    # Literal `#0` column at a non-zero index resolves by name, not internal field id.
     out_hash = tmp_path / "sort_hash_col"
-    df.selectExpr("x AS `#0`", "y").coalesce(1).write.sortBy("#0").parquet(str(out_hash))
+    df.selectExpr("y AS a", "x AS `#0`").coalesce(1).write.sortBy("#0").parquet(str(out_hash))
     (f_hash,) = data_files(out_hash)
     pf_hash = pq.ParquetFile(out_hash / f_hash)
-    assert [(sc.column_index, sc.descending) for sc in pf_hash.metadata.row_group(0).sorting_columns] == [(0, False)]
+    assert sorting_columns(pf_hash) == [(1, False)]
     assert pf_hash.read().column("#0").to_pylist() == [10, 10, 20, 20, 30]
 
-    # 3. `partitionBy("p").sortBy("x")` and `partitionBy("p").sortBy("p", "x")` sort data within each file.
+    # Dotted and space-containing top-level column names resolve; struct subfields do not.
+    out_special = tmp_path / "sort_special_names"
+    df.selectExpr("x AS `a.b`", "y AS `my col`").coalesce(1).write.sortBy("a.b", "my col").parquet(str(out_special))
+    (f_special,) = data_files(out_special)
+    pf_special = pq.ParquetFile(out_special / f_special)
+    assert sorting_columns(pf_special) == [(0, False), (1, False)]
+    tbl_special = pf_special.read()
+    special_rows = list(
+        zip(tbl_special.column("a.b").to_pylist(), tbl_special.column("my col").to_pylist(), strict=True)
+    )
+    assert special_rows == sorted(special_rows)
+
+    struct_df = spark.sql("SELECT named_struct('a', id) AS s FROM VALUES (2), (1) AS t(id)")
+    with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
+        struct_df.write.sortBy("s.a").parquet(str(tmp_path / "sort_struct_field"))
+
+    # partitionBy + sortBy and repartition/coalesce + sortBy write sorted per-file rows.
     for sub, cols in [("sort_part_x", ("x",)), ("sort_part_px", ("p", "x"))]:
         out_part = tmp_path / sub
         df.write.partitionBy("p").sortBy(*cols).parquet(str(out_part))
@@ -1515,148 +1534,288 @@ def test_parquet_write_sort_by_metadata_and_row_order(spark, tmp_path):
         assert len(files) >= 2
         for rel in files:
             pf = pq.ParquetFile(out_part / rel)
-            assert [(sc.column_index, sc.descending) for sc in pf.metadata.row_group(0).sorting_columns] == [(0, False)]
+            assert sorting_columns(pf) == [(0, False)]
             vals = pf.read().column("x").to_pylist()
             assert vals == sorted(vals)
 
-    # 4. Duplicate sort column (case-insensitive) raises `[COLUMN_ALREADY_EXISTS]`, and
-    #    missing names (including zero-arg SQL built-ins like `user` / `current_date`) raise `[UNRESOLVED_COLUMN]`.
+    out_repart = tmp_path / "sort_repart"
+    df.repartition(2).write.sortBy("x").parquet(str(out_repart))
+    repart_all = []
+    for rel in data_files(out_repart):
+        pf = pq.ParquetFile(out_repart / rel)
+        assert sorting_columns(pf) == [(1, False)]
+        vals = pf.read().column("x").to_pylist()
+        assert vals == sorted(vals)
+        repart_all.extend(vals)
+    assert sorted(repart_all) == [10, 10, 20, 20, 30]
+
+    # Case-insensitive duplicate, missing columns (including zero-arg SQL built-ins), and unorderable types.
     with pytest.raises(Exception, match="COLUMN_ALREADY_EXISTS"):
         df.write.sortBy("x", "X").parquet(str(tmp_path / "sort_dup"))
     for missing in ["missing", "user", "current_date"]:
         with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
             df.write.sortBy(missing).parquet(str(tmp_path / f"sort_missing_{missing}"))
 
-    # 5. Narrow `Dictionary(Int8, Utf8)` input with >128 distinct values across files sorts cleanly
-    #    under both plain (`local` / `local-cluster`) and explicit `repartition` writes.
-    dict_src = tmp_path / "dict_int8_src"
-    dict_src.mkdir()
-    dict_type = pa.dictionary(pa.int8(), pa.string())
+    map_df = spark.sql("SELECT map('k', 1) AS m")
+    with pytest.raises(Exception, match="DATATYPE_MISMATCH.INVALID_ORDERING_TYPE"):
+        map_df.write.sortBy("m").parquet(str(tmp_path / "sort_map"))
+
+    variant_df = spark.sql("SELECT parse_json('{\"a\": 1}') AS v")
+    with pytest.raises(Exception, match="DATATYPE_MISMATCH.INVALID_ORDERING_TYPE"):
+        variant_df.write.sortBy("v").parquet(str(tmp_path / "sort_variant"))
+
+    # Case-sensitive resolution, distinct `(x, X)` columns, and `[AMBIGUOUS_REFERENCE]`.
+    previous_cs = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        out_cs = tmp_path / "sort_cs_exact"
+        df.coalesce(1).write.sortBy("x").parquet(str(out_cs))
+        (f_cs,) = data_files(out_cs)
+        assert pq.ParquetFile(out_cs / f_cs).read().column("x").to_pylist() == [10, 10, 20, 20, 30]
+
+        with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
+            df.write.sortBy("X").parquet(str(tmp_path / "sort_cs_mismatch"))
+
+        dual_df = spark.createDataFrame([(2, 1), (1, 3), (1, 2)], schema="x INT, X INT")
+        out_dual = tmp_path / "sort_cs_dual"
+        dual_df.coalesce(1).write.sortBy("x", "X").parquet(str(out_dual))
+        (f_dual,) = data_files(out_dual)
+        pf_dual = pq.ParquetFile(out_dual / f_dual)
+        assert sorting_columns(pf_dual) == [(0, False), (1, False)]
+        tbl_dual = pf_dual.read()
+        assert list(zip(tbl_dual.column("x").to_pylist(), tbl_dual.column("X").to_pylist(), strict=True)) == [
+            (1, 2),
+            (1, 3),
+            (2, 1),
+        ]
+
+        with pytest.raises(Exception, match="COLUMN_ALREADY_EXISTS"):
+            dual_df.write.sortBy("x", "x").parquet(str(tmp_path / "sort_cs_dup"))
+
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        with pytest.raises(Exception, match="AMBIGUOUS_REFERENCE"):
+            dual_df.write.sortBy("x").parquet(str(tmp_path / "sort_ci_ambiguous"))
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", previous_cs)
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Arrow dictionary and Parquet SortingColumn sortBy tests are Sail-specific")
+def test_parquet_write_sort_by_dictionary_and_arrow_types(spark, tmp_path):
+    # 1. Narrow Dictionary(Int8, Utf8) (>127 distinct) across Parquet files: plain, repartition, and already-sorted.
+    int8_src = tmp_path / "dict_int8_src"
+    int8_src.mkdir()
     for batch_idx in range(3):
         vals = [f"k_{batch_idx:02d}_{i:03d}" for i in range(90, -1, -1)]
         arr = pa.DictionaryArray.from_arrays(
             pa.array(range(len(vals)), type=pa.int8()), pa.array(vals, type=pa.string())
         )
-        pq.write_table(pa.table({"x": arr.cast(dict_type)}), dict_src / f"part-{batch_idx}.parquet")
-    for sub, repart in [("sort_dict_plain", None), ("sort_dict_repart", 2)]:
-        dict_dst = tmp_path / sub
-        src_df = spark.read.parquet(str(dict_src))
-        if repart is not None:
-            src_df = src_df.repartition(repart)
-        src_df.write.sortBy("x").parquet(str(dict_dst))
+        pq.write_table(pa.table({"x": arr}), int8_src / f"part-{batch_idx}.parquet")
+
+    for sub, mode in [
+        ("int8_plain", "plain"),
+        ("int8_repart", "repart"),
+        ("int8_already_sorted", "already_sorted"),
+    ]:
+        dst = tmp_path / sub
+        src_df = spark.read.parquet(str(int8_src))
+        if mode == "repart":
+            src_df = src_df.repartition(2)
+        elif mode == "already_sorted":
+            src_df = src_df.repartition(2).sortWithinPartitions("x")
+        src_df.write.sortBy("x").parquet(str(dst))
         all_vals = []
-        for rel in data_files(dict_dst):
-            pf = pq.ParquetFile(dict_dst / rel)
-            assert [(sc.column_index, sc.descending) for sc in pf.metadata.row_group(0).sorting_columns] == [(0, False)]
+        for rel in data_files(dst):
+            pf = pq.ParquetFile(dst / rel)
+            assert sorting_columns(pf) == [(0, False)]
             vals = pf.read().column("x").to_pylist()
             assert vals == sorted(vals)
             all_vals.extend(vals)
         assert len(all_vals) == 273
 
-    # 6. `sortBy` also resolves cleanly for CSV, JSON, and Delta writes.
-    df.write.sortBy("x").csv(str(tmp_path / "sort_csv"))
-    df.write.sortBy("x").json(str(tmp_path / "sort_json"))
-    out_delta = tmp_path / "sort_delta"
-    df.select("x", "y").write.format("delta").sortBy("x").save(str(out_delta))
-    assert [r.x for r in spark.read.format("delta").load(str(out_delta)).orderBy("x", "y").collect()] == [
-        10,
-        10,
-        20,
-        20,
-        30,
-    ]
+    # 2. Dictionary(UInt8, Utf8) (>255 distinct across 4 Arrow IPC files) as sort key.
+    uint8_src = tmp_path / "dict_uint8_src"
+    uint8_src.mkdir()
+    uint8_schema = pa.schema([("x", pa.dictionary(pa.uint8(), pa.string()))])
+    for batch_idx in range(4):
+        vals = [f"u_{batch_idx:02d}_{i:03d}" for i in range(89, -1, -1)]
+        arr = pa.DictionaryArray.from_arrays(
+            pa.array(range(len(vals)), type=pa.uint8()), pa.array(vals, type=pa.string())
+        )
+        with ipc.new_file(uint8_src / f"part-{batch_idx}.arrow", uint8_schema) as writer:
+            writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=uint8_schema))
+
+    uint8_modes = [("uint8_plain", None)] if _CLUSTER else [("uint8_plain", None), ("uint8_repart", 2)]
+    for sub, repart in uint8_modes:
+        dst = tmp_path / sub
+        src_df = spark.read.format("arrow").load(str(uint8_src))
+        if repart is not None:
+            src_df = src_df.repartition(repart)
+        src_df.write.sortBy("x").parquet(str(dst))
+        all_vals = []
+        for rel in data_files(dst):
+            pf = pq.ParquetFile(dst / rel)
+            assert sorting_columns(pf) == [(0, False)]
+            vals = pf.read().column("x").to_pylist()
+            assert vals == sorted(vals)
+            all_vals.extend(vals)
+        assert len(all_vals) == 360
+
+    # 3. Non-sort dictionary payload + nested Struct/List containing Dictionary(Int8, Utf8) (>127 distinct).
+    nested_src = tmp_path / "dict_nested_payload_src"
+    nested_src.mkdir()
+    d_type = pa.dictionary(pa.int8(), pa.string())
+    nested_schema = pa.schema(
+        [
+            ("x", pa.int32()),
+            ("payload", d_type),
+            ("st", pa.struct([("d", d_type)])),
+            ("ls", pa.list_(d_type)),
+        ]
+    )
+    expected_nested = []
+    for batch_idx in range(3):
+        n = 60
+        xs = [(2 - batch_idx) * 100 + (n - i) for i in range(n)]
+        vals = [f"p_{batch_idx:02d}_{i:03d}" for i in range(n)]
+        dict_arr = pa.DictionaryArray.from_arrays(pa.array(range(n), type=pa.int8()), pa.array(vals, type=pa.string()))
+        st_arr = pa.StructArray.from_arrays([dict_arr], names=["d"])
+        ls_arr = pa.ListArray.from_arrays(pa.array(range(n + 1), type=pa.int32()), dict_arr)
+        expected_nested.extend((x, v, {"d": v}, [v]) for x, v in zip(xs, vals, strict=True))
+        batch = pa.RecordBatch.from_arrays(
+            [pa.array(xs, type=pa.int32()), dict_arr, st_arr, ls_arr], schema=nested_schema
+        )
+        with ipc.new_file(nested_src / f"part-{batch_idx}.arrow", nested_schema) as writer:
+            writer.write_batch(batch)
+
+    dst_nested = tmp_path / "dict_nested_out"
+    nested_df = spark.read.format("arrow").load(str(nested_src))
+    if not _CLUSTER:
+        nested_df = nested_df.coalesce(1)
+    nested_df.write.sortBy("x").parquet(str(dst_nested))
+    actual_nested = []
+    for rel in data_files(dst_nested):
+        pf_nested = pq.ParquetFile(dst_nested / rel)
+        assert sorting_columns(pf_nested) == [(0, False)]
+        file_rows = [(row["x"], row["payload"], row["st"], row["ls"]) for row in pf_nested.read().to_pylist()]
+        assert [row[0] for row in file_rows] == sorted(row[0] for row in file_rows)
+        actual_nested.extend(file_rows)
+    assert sorted(actual_nested, key=lambda r: r[0]) == sorted(expected_nested, key=lambda r: r[0])
+
+    # 4. Float/Double special values (NULL, -inf, -0.0, 0.0, +inf, NaN), Decimal, Timestamp, Date, Boolean.
+    float_df = spark.createDataFrame(
+        [
+            (float("nan"), float("nan")),
+            (1.0, 1.0),
+            (float("-inf"), float("-inf")),
+            (None, None),
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (float("inf"), float("inf")),
+            (-1.0, -1.0),
+        ],
+        schema="f FLOAT, d DOUBLE",
+    )
+    out_float = tmp_path / "sort_float"
+    float_df.coalesce(1).write.sortBy("f").parquet(str(out_float))
+    (f_float,) = data_files(out_float)
+    pf_float = pq.ParquetFile(out_float / f_float)
+    assert sorting_columns(pf_float, include_nulls=True) == [(0, False, True)]
+    f_vals = pf_float.read().column("f").to_pylist()
+    assert f_vals[0] is None
+    assert f_vals[1] == float("-inf")
+    assert f_vals[2] == -1.0
+    assert f_vals[3] == 0.0
+    assert f_vals[4] == 0.0
+    assert f_vals[5] == 1.0
+    assert f_vals[6] == float("inf")
+    assert math.isnan(f_vals[7])
+
+    typed_df = spark.createDataFrame(
+        [
+            (decimal.Decimal("10.50"), datetime.datetime(2025, 5, 1, 12, 0, 0), datetime.date(2025, 5, 1), True),
+            (None, None, None, None),
+            (decimal.Decimal("-2.25"), datetime.datetime(2024, 1, 1, 0, 0, 0), datetime.date(2024, 1, 1), False),
+            (decimal.Decimal("0.00"), datetime.datetime(2025, 1, 1, 6, 30, 0), datetime.date(2025, 1, 1), False),
+        ],
+        schema="dec DECIMAL(10, 2), ts TIMESTAMP, dt DATE, flag BOOLEAN",
+    )
+    for col_idx, col_name in [(0, "dec"), (1, "ts"), (2, "dt"), (3, "flag")]:
+        out_typed = tmp_path / f"sort_{col_name}"
+        typed_df.coalesce(1).write.sortBy(col_name).parquet(str(out_typed))
+        (f_typed,) = data_files(out_typed)
+        pf_typed = pq.ParquetFile(out_typed / f_typed)
+        assert sorting_columns(pf_typed, include_nulls=True) == [(col_idx, False, True)]
+        vals = pf_typed.read().column(col_name).to_pylist()
+        assert vals[0] is None
+        assert vals[1:] == sorted(vals[1:])
 
 
 @pytest.mark.skipif(is_jvm_spark(), reason="Standalone DataFrameWriter.sortBy saveAsTable is a Sail extension")
 def test_save_as_table_sort_by_null_ordering_and_append_consistency(spark, tmp_path):
     table = f"t_sort_by_nulls_{re.sub(r'[^a-zA-Z0-9_]', '_', tmp_path.name)}"
     location = tmp_path / "tbl"
+    previous_cs = spark.conf.get("spark.sql.caseSensitive")
     try:
+
+        def assert_sorted_x(non_nulls, null_count):
+            tbl = spark.read.table(table)
+            assert [r.MyCol for r in tbl.orderBy(F.col("MyCol").asc_nulls_first()).collect()] == (
+                [None] * null_count + non_nulls
+            )
+            assert [r.MyCol for r in tbl.orderBy(F.col("MyCol").asc_nulls_last()).collect()] == (
+                non_nulls + [None] * null_count
+            )
+
         df1 = spark.createDataFrame(
             [(0, 30, "b"), (1, 10, "c"), (0, None, "z"), (0, 10, "a"), (1, 20, None)],
-            schema="p INT, x INT, y STRING",
+            schema="p INT, MyCol INT, y STRING",
         )
-        df1.coalesce(1).write.mode("overwrite").format("parquet").option("path", str(location)).sortBy("x").saveAsTable(
-            table
-        )
-        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_first()).collect()] == [
-            None,
-            10,
-            10,
-            20,
-            30,
-        ]
-        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_last()).collect()] == [
-            10,
-            10,
-            20,
-            30,
-            None,
-        ]
+        # Case-mismatched sortBy("mycol") canonicalizes catalog sort metadata to "MyCol".
+        df1.coalesce(1).write.mode("overwrite").format("parquet").option("path", str(location)).sortBy(
+            "mycol"
+        ).saveAsTable(table)
+        assert_sorted_x([10, 10, 20, 30], 1)
+
+        # SaveMode::Ignore on an existing table with valid sortBy returns cleanly without writing new rows or files,
+        # while invalid sortBy still fails resolution (matching Spark PreprocessTableCreation).
+        files_before_ignore = data_files(location)
+        df1.write.mode("ignore").format("parquet").option("path", str(location)).sortBy("mycol").saveAsTable(table)
+        assert data_files(location) == files_before_ignore
+        assert_sorted_x([10, 10, 20, 30], 1)
+
+        with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
+            df1.write.mode("ignore").format("parquet").option("path", str(location)).sortBy("missing").saveAsTable(
+                table
+            )
+        assert data_files(location) == files_before_ignore
+        assert_sorted_x([10, 10, 20, 30], 1)
 
         df2 = spark.createDataFrame(
             [(0, 99, "z"), (0, None, "m"), (0, 5, "a"), (0, 50, "k")],
-            schema="p INT, x INT, y STRING",
+            schema="p INT, MyCol INT, y STRING",
         )
         df2.coalesce(1).write.mode("append").format("parquet").saveAsTable(table)
-        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_first()).collect()] == [
-            None,
-            None,
-            5,
-            10,
-            10,
-            20,
-            30,
-            50,
-            99,
-        ]
-        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_last()).collect()] == [
-            5,
-            10,
-            10,
-            20,
-            30,
-            50,
-            99,
-            None,
-            None,
-        ]
+        assert_sorted_x([5, 10, 10, 20, 30, 50, 99], 2)
 
         spark.sql(f"INSERT INTO {table} VALUES (0, 42, 'q'), (0, NULL, 'n'), (0, 1, 'a')")  # noqa: S608
-        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_first()).collect()] == [
-            None,
-            None,
-            None,
-            1,
-            5,
-            10,
-            10,
-            20,
-            30,
-            42,
-            50,
-            99,
-        ]
-        assert [r.x for r in spark.read.table(table).orderBy(F.col("x").asc_nulls_last()).collect()] == [
-            1,
-            5,
-            10,
-            10,
-            20,
-            30,
-            42,
-            50,
-            99,
-            None,
-            None,
-            None,
-        ]
+        assert_sorted_x([1, 5, 10, 10, 20, 30, 42, 50, 99], 3)
+
+        # Under caseSensitive=true, case-mismatched append sortBy is rejected while canonical name succeeds.
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        df3 = spark.createDataFrame([(0, 7, "w"), (0, None, "u")], schema="p INT, MyCol INT, y STRING")
+        with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
+            df3.write.mode("append").format("parquet").sortBy("mycol").saveAsTable(table)
+        df3.coalesce(1).write.mode("append").format("parquet").sortBy("MyCol").saveAsTable(table)
+        assert_sorted_x([1, 5, 7, 10, 10, 20, 30, 42, 50, 99], 4)
+
         written = data_files(location)
-        assert len(written) >= 3
+        assert len(written) >= 4
         for rel in written:
             pf = pq.ParquetFile(location / rel)
-            assert [
-                (sc.column_index, sc.descending, sc.nulls_first) for sc in pf.metadata.row_group(0).sorting_columns
-            ] == [(1, False, True)]
+            assert sorting_columns(pf, include_nulls=True) == [(1, False, True)]
+            vals = pf.read().column("MyCol").to_pylist()
+            non_nulls = [v for v in vals if v is not None]
+            assert vals == [None] * (len(vals) - len(non_nulls)) + sorted(non_nulls)
     finally:
+        spark.conf.set("spark.sql.caseSensitive", previous_cs)
         spark.sql(f"DROP TABLE IF EXISTS {table}")

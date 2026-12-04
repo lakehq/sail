@@ -305,7 +305,7 @@ impl PlanResolver<'_> {
             input: input.clone(),
             identity_columns_to_track,
             sql_insert,
-            // The mode will be set later so the value here is just a placeholder.
+            // The mode and sort_order will be set later so these values are placeholders.
             mode: SinkMode::ErrorIfExists,
             partition_by: partition_by.clone(),
             sort_order: vec![],
@@ -389,6 +389,7 @@ impl PlanResolver<'_> {
 
                 // Return early if the target exists and the mode says to skip
                 if matches!(mode, WriteMode::IgnoreIfExists) && info.is_some() {
+                    self.resolve_write_sort_orders(&sort_by, input.schema().inner().as_ref())?;
                     return Ok(LogicalPlanBuilder::empty(false).build()?);
                 }
 
@@ -456,11 +457,15 @@ impl PlanResolver<'_> {
                             "cannot specify table properties when writing to an existing table",
                         ));
                     }
-                    sink_info.sort_order =
-                        self.resolve_write_sort_orders(&sort_by, input.schema().inner().as_ref())?;
+                    let user_sort_order = self.resolve_existing_table_write_sort_orders(
+                        &sort_by,
+                        info,
+                        input.schema().inner().as_ref(),
+                    )?;
                     info.validate_write_info(
                         &write_format,
                         &sink_info,
+                        &user_sort_order,
                         self.config.case_sensitive,
                     )?;
                     let lake_source_merge_schema = (info.format.eq_ignore_ascii_case("delta")
@@ -886,33 +891,14 @@ impl PlanResolver<'_> {
                     ));
                 }
             };
-            let mut matched: Option<(usize, &Field)> = None;
-            let mut match_count = 0usize;
-            for (idx, field) in schema.fields().iter().enumerate() {
-                let field_name = field.name().as_str();
-                if field_name == name
-                    || (!self.config.case_sensitive
-                        && spark_case_insensitive_name_eq(field_name, name))
-                {
-                    match_count += 1;
-                    if matched.is_none() {
-                        matched = Some((idx, field.as_ref()));
-                    }
-                }
-            }
-            let (field_idx, field) = match (match_count, matched) {
-                (0, _) => {
-                    return Err(PlanError::analysis(format!(
-                        "[UNRESOLVED_COLUMN] Cannot find column {name}"
-                    )));
-                }
-                (1, Some(found)) => found,
-                _ => {
-                    return Err(PlanError::analysis(format!(
-                        "[AMBIGUOUS_REFERENCE] Reference {name} is ambiguous, found: {match_count} matches"
-                    )));
-                }
-            };
+            let (field_idx, field) = find_unique_write_field(
+                schema,
+                name,
+                self.config.case_sensitive,
+            )?
+            .ok_or_else(|| {
+                PlanError::analysis(format!("[UNRESOLVED_COLUMN] Cannot find column {name}"))
+            })?;
             let canonical = field.name().as_str();
             if !seen_indices.insert(field_idx) {
                 return Err(PlanError::analysis(format!(
@@ -960,6 +946,20 @@ impl PlanResolver<'_> {
             .collect()
     }
 
+    fn resolve_existing_table_write_sort_orders(
+        &self,
+        sort_by: &[spec::SortOrder],
+        info: &TableInfo,
+        input_schema: &Schema,
+    ) -> PlanResult<Vec<Sort>> {
+        if sort_by.is_empty() {
+            return Ok(vec![]);
+        }
+        let table_schema = (!info.columns.is_empty()).then(|| info.schema());
+        let sort_schema = table_schema.as_ref().unwrap_or(input_schema);
+        self.resolve_write_sort_orders(sort_by, sort_schema)
+    }
+
     fn resolve_catalog_sort_orders(
         &self,
         sort_by: &[CatalogTableSort],
@@ -968,33 +968,9 @@ impl PlanResolver<'_> {
     ) -> PlanResult<Vec<Sort>> {
         let mut out = Vec::with_capacity(sort_by.len());
         for sort in sort_by {
-            let matched = if let Ok(field) = schema.field_with_name(&sort.column) {
-                Some(field.name().as_str())
-            } else if self.config.case_sensitive {
-                None
-            } else {
-                let mut found: Option<&str> = None;
-                let mut match_count = 0usize;
-                for field in schema.fields() {
-                    if spark_case_insensitive_name_eq(field.name(), &sort.column) {
-                        match_count += 1;
-                        if found.is_none() {
-                            found = Some(field.name().as_str());
-                        }
-                    }
-                }
-                match (match_count, found) {
-                    (0, _) => None,
-                    (1, Some(field_name)) => Some(field_name),
-                    _ => {
-                        return Err(PlanError::analysis(format!(
-                            "[AMBIGUOUS_REFERENCE] Reference {} is ambiguous, found: {match_count} matches",
-                            sort.column
-                        )));
-                    }
-                }
-            };
-            let Some(canonical) = matched else {
+            let Some((_, field)) =
+                find_unique_write_field(schema, &sort.column, self.config.case_sensitive)?
+            else {
                 if skip_missing {
                     continue;
                 }
@@ -1005,7 +981,7 @@ impl PlanResolver<'_> {
             };
             out.push(
                 CatalogTableSort {
-                    column: canonical.to_string(),
+                    column: field.name().clone(),
                     ascending: sort.ascending,
                 }
                 .into(),
@@ -2392,6 +2368,34 @@ fn extract_partition_int_arg(
     }
 }
 
+fn write_column_names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
+    left == right || (!case_sensitive && spark_case_insensitive_name_eq(left, right))
+}
+
+fn find_unique_write_field<'a>(
+    schema: &'a Schema,
+    name: &str,
+    case_sensitive: bool,
+) -> PlanResult<Option<(usize, &'a Field)>> {
+    let mut matched: Option<(usize, &'a Field)> = None;
+    let mut match_count = 0usize;
+    for (idx, field) in schema.fields().iter().enumerate() {
+        if write_column_names_match(field.name(), name, case_sensitive) {
+            match_count += 1;
+            if matched.is_none() {
+                matched = Some((idx, field.as_ref()));
+            }
+        }
+    }
+    match (match_count, matched) {
+        (0, _) => Ok(None),
+        (1, Some(found)) => Ok(Some(found)),
+        _ => Err(PlanError::analysis(format!(
+            "[AMBIGUOUS_REFERENCE] Reference {name} is ambiguous, found: {match_count} matches"
+        ))),
+    }
+}
+
 pub(super) struct TableInfo {
     pub(super) catalog_table: Option<Vec<String>>,
     pub(super) lakehouse_table: Option<LakehouseExecutionContext>,
@@ -2438,6 +2442,7 @@ impl TableInfo {
         &self,
         format: &str,
         info: &SinkInfo,
+        sort_order: &[Sort],
         case_sensitive: bool,
     ) -> PlanResult<()> {
         if !self.format.eq_ignore_ascii_case("iceberg")
@@ -2447,8 +2452,7 @@ impl TableInfo {
                 "cannot specify a different partitioning when writing to an existing table",
             ));
         }
-        if !self.is_empty_or_equivalent_bucketing(&info.bucket_by, &info.sort_order, case_sensitive)
-        {
+        if !self.is_empty_or_equivalent_bucketing(&info.bucket_by, sort_order, case_sensitive) {
             return Err(PlanError::invalid(
                 "cannot specify a different bucketing when writing to an existing table",
             ));
@@ -2491,8 +2495,6 @@ impl TableInfo {
         sort_by: &[Sort],
         case_sensitive: bool,
     ) -> bool {
-        let names_match =
-            |a: &str, b: &str| a == b || (!case_sensitive && spark_case_insensitive_name_eq(a, b));
         let bucket_by_match = match (bucket_by, &self.bucket_by) {
             (None, _) => true,
             (Some(b1), Some(b2)) => {
@@ -2502,7 +2504,7 @@ impl TableInfo {
                         .columns
                         .iter()
                         .zip(&b2.columns)
-                        .all(|(a, b)| names_match(a, b))
+                        .all(|(a, b)| write_column_names_match(a, b, case_sensitive))
             }
             (Some(_), None) => false,
         };
@@ -2525,7 +2527,7 @@ impl TableInfo {
                         else {
                             return false;
                         };
-                        names_match(name, &b.column)
+                        write_column_names_match(name, &b.column, case_sensitive)
                             && *asc == b.ascending
                             && *nulls_first == b.ascending
                     })
@@ -2824,6 +2826,105 @@ mod tests {
             .err()
             .ok_or_else(|| PlanError::internal("expected unresolved error"))?;
         assert!(err.to_string().contains("[UNRESOLVED_COLUMN]"), "{err}");
+
+        // Under caseSensitive=false, `(x, X)` is ambiguous even when one field matches exact case.
+        let dual_schema = Schema::new(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("X", DataType::Int32, false),
+        ]);
+        let exact_sort = vec![CatalogTableSort {
+            column: "x".to_string(),
+            ascending: true,
+        }];
+        let err = ci
+            .resolve_catalog_sort_orders(&exact_sort, &dual_schema, false)
+            .err()
+            .ok_or_else(|| PlanError::internal("expected ambiguity error"))?;
+        assert!(err.to_string().contains("[AMBIGUOUS_REFERENCE]"), "{err}");
+        let cs_exact = cs.resolve_catalog_sort_orders(&exact_sort, &dual_schema, false)?;
+        assert_eq!(
+            cs_exact,
+            vec![Sort::new(
+                Expr::Column(Column::new_unqualified("x")),
+                true,
+                true
+            )]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_existing_table_write_sort_orders_uses_table_schema_for_omitted_columns()
+    -> PlanResult<()> {
+        let ctx = SessionContext::new();
+        let ci = resolver_with_case_sensitivity(&ctx, false);
+
+        let mut info = table_info_with_sort(
+            None,
+            vec![CatalogTableSort {
+                column: "b".to_string(),
+                ascending: true,
+            }],
+        );
+        info.format = "delta".to_string();
+        info.columns = vec![
+            TableColumnStatus {
+                name: "a".to_string(),
+                data_type: DataType::Int32,
+                nullable: false,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                is_partition: false,
+                is_bucket: false,
+                is_cluster: false,
+                identity: None,
+                metadata: Default::default(),
+            },
+            TableColumnStatus {
+                name: "b".to_string(),
+                data_type: DataType::Int32,
+                nullable: true,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                is_partition: false,
+                is_bucket: false,
+                is_cluster: false,
+                identity: None,
+                metadata: Default::default(),
+            },
+        ];
+
+        // Input schema omits nullable sort column `b`; resolution uses `info.schema()`.
+        let input_schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let user_sort =
+            ci.resolve_existing_table_write_sort_orders(&[sort_col("B")], &info, &input_schema)?;
+        assert_eq!(
+            user_sort,
+            vec![Sort::new(
+                Expr::Column(Column::new_unqualified("b")),
+                true,
+                true
+            )]
+        );
+        assert!(info.is_empty_or_equivalent_bucketing(&None, &user_sort, false));
+
+        // When `info.columns` is empty, fallback resolves against `input_schema`.
+        let empty_cols_info = table_info_with_sort(None, vec![]);
+        let fallback_sort = ci.resolve_existing_table_write_sort_orders(
+            &[sort_col("A")],
+            &empty_cols_info,
+            &input_schema,
+        )?;
+        assert_eq!(
+            fallback_sort,
+            vec![Sort::new(
+                Expr::Column(Column::new_unqualified("a")),
+                true,
+                true
+            )]
+        );
         Ok(())
     }
 

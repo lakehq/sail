@@ -72,7 +72,7 @@ async fn build_full_overwrite_plan(
     let plan = prepare_delta_writer_input(
         input,
         ctx.partition_columns(),
-        (!sort_order.is_empty()).then_some((ctx.session(), sort_order)),
+        Some((ctx.session(), sort_order)),
     )?;
 
     let writer_schema = plan.schema();
@@ -211,7 +211,7 @@ async fn build_overwrite_if_plan(
     let union_plan = prepare_delta_writer_input(
         union_plan,
         ctx.partition_columns(),
-        (!sort_order.is_empty()).then_some((ctx.session(), sort_order)),
+        Some((ctx.session(), sort_order)),
     )?;
 
     let input_schema = input.schema();

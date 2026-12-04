@@ -137,3 +137,56 @@ def test_sorted_partitioned_table_row_level_operations(spark, tmp_path, mode, ve
             assert any(task.delete_files for task in reference.scan().plan_files())
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_iceberg_save_as_table_sort_by_nulls_first_and_append(spark, tmp_path):
+    table = "iceberg_save_as_table_sort_by"
+    try:
+        df1 = spark.createDataFrame(
+            [(30, "b"), (None, "n"), (10, "a"), (20, "c")],
+            schema="MyCol INT, y STRING",
+        )
+        df1.coalesce(1).write.format("iceberg").mode("overwrite").option("path", str(tmp_path)).sortBy(
+            "mycol"
+        ).saveAsTable(table)
+
+        metadata = _find_latest_metadata(tmp_path)
+        order = current_order(metadata)
+        assert order["order-id"] != 0
+        assert order["fields"] == [
+            {"source-id": 1, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}
+        ]
+
+        df2 = spark.createDataFrame(
+            [(99, "z"), (None, "m"), (5, "a"), (50, "k")],
+            schema="MyCol INT, y STRING",
+        )
+        df2.coalesce(1).write.format("iceberg").mode("append").saveAsTable(table)
+        spark.sql(f"INSERT INTO {table} VALUES (42, 'q'), (NULL, 'u'), (1, 'a')")
+
+        reference = StaticTable.from_metadata(
+            _latest_metadata_path(tmp_path).as_uri(), properties=pyiceberg_file_io_properties()
+        )
+        tasks = list(reference.scan().plan_files())
+        assert len(tasks) >= 3
+        for task in tasks:
+            assert task.file.sort_order_id == order["order-id"]
+            vals = pq.ParquetFile(url2pathname(urlparse(task.file.file_path).path)).read().column("MyCol").to_pylist()
+            non_nulls = [v for v in vals if v is not None]
+            assert vals == [None] * (len(vals) - len(non_nulls)) + sorted(non_nulls)
+
+        assert [r.MyCol for r in spark.read.table(table).orderBy("MyCol").collect()] == [
+            None,
+            None,
+            None,
+            1,
+            5,
+            10,
+            20,
+            30,
+            42,
+            50,
+            99,
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

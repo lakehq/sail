@@ -326,7 +326,7 @@ pub fn build_standard_write_layers(
     let plan = prepare_delta_writer_input(
         Arc::clone(&input),
         ctx.partition_columns(),
-        (!sort_order.is_empty()).then_some((ctx.session(), sort_order)),
+        Some((ctx.session(), sort_order)),
     )?;
 
     let writer_schema = plan.schema();
