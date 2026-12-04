@@ -7,7 +7,8 @@ use sail_catalog::lakehouse::TableStorageCredentialsRequest;
 use sail_catalog::provider::Namespace;
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::{
-    S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_scheme,
+    S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials,
+    canonical_storage_location,
 };
 
 use super::delta_api::{DeltaCommitApi, delta_error_message};
@@ -109,41 +110,6 @@ pub(super) fn storage_location_key(location: &str) -> &str {
     location.trim_end_matches('/')
 }
 
-/// Normalizes equivalent cloud storage URL schemes (`s3a`/`s3n` -> `s3`, `abfss` -> `abfs`),
-/// lowercases the scheme and cloud hostname, and strips trailing slashes so prefix matching
-/// succeeds when a table location and a vended credential prefix use equivalent aliases or
-/// hostname casing.
-fn normalize_storage_location_for_prefix_match(location: &str) -> String {
-    let trimmed = location.trim();
-    if let Ok(url) = reqwest::Url::parse(trimmed) {
-        let scheme = canonical_storage_scheme(url.scheme());
-        let mut out = format!("{scheme}://");
-        if !url.username().is_empty() {
-            out.push_str(url.username());
-            if let Some(password) = url.password() {
-                out.push(':');
-                out.push_str(password);
-            }
-            out.push('@');
-        }
-        if let Some(host) = url.host_str() {
-            out.push_str(&host.to_ascii_lowercase());
-        }
-        if let Some(port) = url.port() {
-            out.push(':');
-            out.push_str(&port.to_string());
-        }
-        out.push_str(url.path().trim_end_matches('/'));
-        return out;
-    }
-    let trimmed = storage_location_key(trimmed);
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return trimmed.to_string();
-    };
-    let normalized_scheme = canonical_storage_scheme(scheme);
-    format!("{normalized_scheme}://{rest}")
-}
-
 /// Selects the credential with the longest prefix that covers the storage location
 /// among the credentials issued for the access, preferring a credential issued for
 /// exactly the access. A credential for reading and writing can be used for reading,
@@ -157,7 +123,7 @@ pub(super) fn select_storage_credentials(
     access: StorageAccess,
 ) -> CatalogResult<Option<TableStorageCredentials>> {
     let raw_location = storage_location_key(location);
-    let normalized_location = normalize_storage_location_for_prefix_match(raw_location);
+    let normalized_location = canonical_storage_location(raw_location);
     // The prefixes of the credentials that are not for the location.
     let mut other_prefixes = vec![];
     let selected = response
@@ -166,7 +132,7 @@ pub(super) fn select_storage_credentials(
         .into_iter()
         .filter_map(|item| {
             let raw_prefix = storage_location_key(item.prefix.as_deref()?);
-            let normalized_prefix = normalize_storage_location_for_prefix_match(raw_prefix);
+            let normalized_prefix = canonical_storage_location(raw_prefix);
             if !normalized_location
                 .strip_prefix(&normalized_prefix)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))

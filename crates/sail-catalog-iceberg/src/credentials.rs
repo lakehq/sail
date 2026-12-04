@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common_datafusion::catalog::{
     S3Endpoint, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
-    TableStorageCredentials, canonical_storage_scheme,
+    TableStorageCredentials, canonical_storage_authority, canonical_storage_scheme,
 };
 use url::Url;
 
@@ -49,16 +49,6 @@ impl NormalizedPrefix {
     }
 }
 
-/// Lowercases the host portion of a URL authority while preserving any userinfo
-/// (e.g., ADLS container name before `@`).
-fn normalize_authority(authority: &str) -> String {
-    if let Some((userinfo, host_port)) = authority.rsplit_once('@') {
-        format!("{userinfo}@{}", host_port.to_ascii_lowercase())
-    } else {
-        authority.to_ascii_lowercase()
-    }
-}
-
 fn is_supported_cloud_scheme(scheme: &str) -> bool {
     matches!(
         canonical_storage_scheme(scheme).as_ref(),
@@ -82,8 +72,11 @@ fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
             return Some(NormalizedPrefix::SchemeOnly(normalized_scheme));
         }
         let normalized_rest = match rest_trimmed.split_once('/') {
-            Some((authority, path)) => format!("{}/{path}", normalize_authority(authority)),
-            None => normalize_authority(rest_trimmed),
+            Some((authority, path)) => format!(
+                "{}/{path}",
+                canonical_storage_authority(&normalized_scheme, authority)
+            ),
+            None => canonical_storage_authority(&normalized_scheme, rest_trimmed).into_owned(),
         };
         return Some(NormalizedPrefix::Url {
             normalized: format!("{normalized_scheme}://{normalized_rest}"),
@@ -1397,6 +1390,157 @@ mod tests {
                 },
                 expires_at_ms: Some(2_000_000_000_000),
                 access: StorageAccess::ReadWrite,
+            }
+        );
+    }
+
+    #[test]
+    fn s3_bucket_case_is_preserved_for_selection_and_disjoint_dedup() {
+        // P1b: Table at `s3://TestBucket/wh/multi_p1b` with both `TestBucket` and `testbucket`
+        // credentials must bind `KEY_UPPER` to the table and NOT let `KEY_WRONG_LOWER` overwrite it.
+        let location = "s3://TestBucket/wh/multi_p1b";
+        let creds = extract_table_storage_credentials(
+            location,
+            &HashMap::new(),
+            None,
+            Some(&[
+                cred(
+                    "s3://TestBucket/wh/multi_p1b",
+                    &[
+                        ("s3.access-key-id", "KEY_UPPER"),
+                        ("s3.secret-access-key", "secret-upper"),
+                    ],
+                ),
+                cred(
+                    "s3://testbucket/wh/multi_p1b",
+                    &[
+                        ("s3.access-key-id", "KEY_WRONG_LOWER"),
+                        ("s3.secret-access-key", "secret-lower"),
+                    ],
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(creds.len(), 2);
+        assert_eq!(creds[0].location, location);
+        assert_eq!(
+            creds[0].credentials.credential,
+            StorageCredential::S3 {
+                access_key_id: "KEY_UPPER".to_string(),
+                secret_access_key: "secret-upper".to_string(),
+                session_token: None,
+                endpoint: None,
+            }
+        );
+        // The `testbucket` entry is kept strictly as a separate disjoint route, never clobbering `TestBucket`.
+        assert_eq!(creds[1].location, "s3://testbucket/wh/multi_p1b");
+        assert_eq!(
+            creds[1].credentials.credential,
+            StorageCredential::S3 {
+                access_key_id: "KEY_WRONG_LOWER".to_string(),
+                secret_access_key: "secret-lower".to_string(),
+                session_token: None,
+                endpoint: None,
+            }
+        );
+
+        // `s3a://` alias with matching bucket case still covers `s3://TestBucket/...`.
+        let alias = select_refreshed_storage_credential(
+            location,
+            &HashMap::new(),
+            None,
+            &[
+                cred(
+                    "s3a://TestBucket/wh",
+                    &[
+                        ("s3.access-key-id", "KEY_ALIAS_UPPER"),
+                        ("s3.secret-access-key", "secret-alias"),
+                    ],
+                ),
+                cred(
+                    "s3://testbucket/wh/multi_p1b",
+                    &[
+                        ("s3.access-key-id", "KEY_WRONG_LOWER"),
+                        ("s3.secret-access-key", "secret-lower"),
+                    ],
+                ),
+            ],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            alias.credential,
+            StorageCredential::S3 {
+                access_key_id: "KEY_ALIAS_UPPER".to_string(),
+                secret_access_key: "secret-alias".to_string(),
+                session_token: None,
+                endpoint: None,
+            }
+        );
+
+        // P1c: Disjoint cross-case prefixes `s3://TestBucket/disjoint_p1c` and
+        // `s3://testbucket/disjoint_p1c` must BOTH be preserved without deduplicating away `TestBucket`.
+        let disjoint = extract_table_storage_credentials(
+            "s3://icebucket/wh/p1c_tbl",
+            &HashMap::new(),
+            None,
+            Some(&[
+                cred(
+                    "s3://TestBucket/disjoint_p1c",
+                    &[
+                        ("s3.access-key-id", "KEY_DISJ_UP"),
+                        ("s3.secret-access-key", "secret-up"),
+                    ],
+                ),
+                cred(
+                    "s3://testbucket/disjoint_p1c",
+                    &[
+                        ("s3.access-key-id", "KEY_DISJ_LO"),
+                        ("s3.secret-access-key", "secret-lo"),
+                    ],
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(disjoint.len(), 2);
+        assert_eq!(disjoint[0].location, "s3://TestBucket/disjoint_p1c");
+        assert_eq!(disjoint[1].location, "s3://testbucket/disjoint_p1c");
+        assert_eq!(
+            disjoint[0].credentials.credential,
+            StorageCredential::S3 {
+                access_key_id: "KEY_DISJ_UP".to_string(),
+                secret_access_key: "secret-up".to_string(),
+                session_token: None,
+                endpoint: None,
+            }
+        );
+        assert_eq!(
+            disjoint[1].credentials.credential,
+            StorageCredential::S3 {
+                access_key_id: "KEY_DISJ_LO".to_string(),
+                secret_access_key: "secret-lo".to_string(),
+                session_token: None,
+                endpoint: None,
+            }
+        );
+
+        // GCS continues folding `gcs` -> `gs` and lowercasing bucket/host.
+        let gcs = extract_table_storage_credentials(
+            "gcs://MyGcsBucket/wh/tbl",
+            &HashMap::new(),
+            None,
+            Some(&[cred(
+                "gs://mygcsbucket/wh",
+                &[("gcs.oauth2.token", "ya29.gcs-folded")],
+            )]),
+        )
+        .unwrap();
+        assert_eq!(gcs.len(), 1);
+        assert_eq!(
+            gcs[0].credentials.credential,
+            StorageCredential::GcsOauth {
+                token: "ya29.gcs-folded".to_string(),
             }
         );
     }

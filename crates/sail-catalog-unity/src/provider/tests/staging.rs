@@ -1371,3 +1371,54 @@ async fn test_managed_delta_create_recovery_retries_transient_load_table_error()
         ]
     );
 }
+
+#[tokio::test]
+async fn test_legacy_plan_lakehouse_create_honors_ignore_if_exists_on_concurrent_already_exists() {
+    let server = MockServer::start().await;
+    mount_delta_config(&server, ResponseTemplate::new(404)).await;
+    Mock::given(method("POST"))
+        .and(path("/staging-tables"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error_code": "TABLE_ALREADY_EXISTS",
+            "details": [{"reason": "TABLE_ALREADY_EXISTS"}],
+            "message": "Table main.default.events already exists"
+        })))
+        .mount(&server)
+        .await;
+    mount_legacy_delta_table(&server).await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    let mut ignore_options = managed_delta_create_options(vec![], true);
+    ignore_options.mode = CreateTableMode::CreateIfNotExists;
+    let plan = provider
+        .plan_lakehouse_create(
+            &database,
+            "events",
+            lakehouse_create_request(ignore_options),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.materialization, LakehouseCreateMaterialization::None);
+    assert_eq!(plan.table.status.location.as_deref(), Some(DELTA_TABLE_URI));
+
+    let mut strict_options = managed_delta_create_options(vec![], true);
+    strict_options.mode = CreateTableMode::Create;
+    let err = provider
+        .plan_lakehouse_create(
+            &database,
+            "events",
+            lakehouse_create_request(strict_options),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CatalogError::AlreadyExists(CatalogObject::Table, name)
+                if name == "main.default.events"
+        ),
+        "expected AlreadyExists for strict legacy create, got: {err:?}"
+    );
+}

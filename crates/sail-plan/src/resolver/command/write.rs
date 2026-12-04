@@ -48,6 +48,39 @@ use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
 
+fn apply_existing_table_to_sink(
+    existing: &TableInfo,
+    table: &spec::ObjectName,
+    sink_info: &mut SinkInfo,
+    write_format: &mut String,
+) -> PlanResult<()> {
+    if sink_info.partition_by.is_empty() || !existing.format.eq_ignore_ascii_case("iceberg") {
+        sink_info.partition_by = existing.partition_by.clone();
+    }
+    sink_info.sort_order = existing.sort_by.iter().cloned().map(|x| x.into()).collect();
+    sink_info.bucket_by = existing.bucket_by.clone().map(|x| x.into());
+    let location = existing
+        .location
+        .clone()
+        .ok_or_else(|| PlanError::invalid(format!("table does not have a location: {table:?}")))?;
+    sink_info.options.push(OptionLayer::OptionList {
+        items: vec![("path".to_string(), location)],
+    });
+    if !existing.write_options.is_empty() {
+        sink_info.options.push(OptionLayer::OptionList {
+            items: existing.write_options.clone(),
+        });
+    }
+    *write_format = existing.format.clone();
+    sink_info.options.insert(
+        0,
+        OptionLayer::TablePropertyList {
+            items: existing.properties.clone(),
+        },
+    );
+    Ok(())
+}
+
 /// Removes newly installed staging storage credentials if write planning fails before
 /// returning a physical/logical write plan.
 struct StagedCredentialsCleanupGuard<'a> {
@@ -574,33 +607,16 @@ impl PlanResolver<'_> {
                     input = self
                         .apply_delta_table_constraints(input, info, state)
                         .await?;
-                    if sink_info.partition_by.is_empty()
-                        || !info.format.eq_ignore_ascii_case("iceberg")
-                    {
-                        sink_info.partition_by = info.partition_by.clone();
-                    }
-                    sink_info.sort_order = info.sort_by.iter().cloned().map(|x| x.into()).collect();
-                    sink_info.bucket_by = info.bucket_by.clone().map(|x| x.into());
-                    let location = info.location.clone().ok_or_else(|| {
-                        PlanError::invalid(format!("table does not have a location: {table:?}"))
-                    })?;
-                    sink_info.options.push(OptionLayer::OptionList {
-                        items: vec![("path".to_string(), location)],
-                    });
-                    if !info.write_options.is_empty() {
-                        sink_info.options.push(OptionLayer::OptionList {
-                            items: info.write_options.clone(),
-                        });
-                    }
-                    write_format = info.format.clone();
-                    sink_info.options.insert(
-                        0,
-                        OptionLayer::TablePropertyList {
-                            items: info.properties.clone(),
-                        },
-                    );
+                    apply_existing_table_to_sink(info, &table, &mut sink_info, &mut write_format)?;
                 } else {
                     let has_table_properties = !table_properties.is_empty();
+                    let original_sink_options = matches!(
+                        mode,
+                        WriteMode::Append {
+                            error_if_absent: false
+                        }
+                    )
+                    .then(|| sink_info.options.clone());
                     let requested_location = find_path_in_options(&sink_info.options);
                     let write_options_had_location = requested_location.is_some();
                     sink_info.options.insert(
@@ -630,8 +646,8 @@ impl PlanResolver<'_> {
                     if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
                         if write_format.eq_ignore_ascii_case("iceberg")
                             && matches!(mode, WriteMode::Replace { .. })
-                            && let Some(requested) = find_path_in_options(&sink_info.options)
-                            && requested != *location
+                            && let Some(requested) = requested_location.as_deref()
+                            && requested != location.as_str()
                         {
                             let parse_location = |value: &str| {
                                 parse_absolute_directory_url(value).ok_or_else(|| {
@@ -640,7 +656,7 @@ impl PlanResolver<'_> {
                                     ))
                                 })
                             };
-                            if parse_location(&requested)? != parse_location(location)? {
+                            if parse_location(requested)? != parse_location(location)? {
                                 return Err(PlanError::unsupported(
                                     "relocating an Iceberg table during replacement",
                                 ));
@@ -880,9 +896,9 @@ impl PlanResolver<'_> {
                         let is_replace = matches!(mode, WriteMode::Replace { .. });
                         let iceberg_wap_or_branch = !is_replace
                             && is_iceberg_rest
-                            && write_format.eq_ignore_ascii_case("iceberg")
+                            && is_iceberg
                             && self.has_iceberg_wap_or_branch(&sink_info.options)?;
-                        let stage_iceberg_write = write_format.eq_ignore_ascii_case("iceberg")
+                        let stage_iceberg_write = is_iceberg
                             && (is_replace
                                 || (is_iceberg_rest
                                     && catalog_supports_credential_vending
@@ -937,10 +953,12 @@ impl PlanResolver<'_> {
                                                 "cannot specify table properties when writing to an existing table",
                                             ));
                                         }
+                                        if let Some(options) = original_sink_options {
+                                            sink_info.options = options;
+                                        }
                                         existing.validate_write_info(&write_format, &sink_info)?;
                                         let lake_source_merge_schema =
-                                            (existing.format.eq_ignore_ascii_case("delta")
-                                                || existing.format.eq_ignore_ascii_case("iceberg"))
+                                            existing.format.eq_ignore_ascii_case("iceberg")
                                                 && Self::has_truthy_option(
                                                     &sink_info.options,
                                                     &["mergeSchema", "merge_schema"],
@@ -955,40 +973,12 @@ impl PlanResolver<'_> {
                                                 )
                                                 .await?;
                                         }
-                                        if sink_info.partition_by.is_empty()
-                                            || !existing.format.eq_ignore_ascii_case("iceberg")
-                                        {
-                                            sink_info.partition_by = existing.partition_by.clone();
-                                        }
-                                        sink_info.sort_order = existing
-                                            .sort_by
-                                            .iter()
-                                            .cloned()
-                                            .map(|x| x.into())
-                                            .collect();
-                                        sink_info.bucket_by =
-                                            existing.bucket_by.clone().map(|x| x.into());
-                                        let location =
-                                            existing.location.clone().ok_or_else(|| {
-                                                PlanError::invalid(format!(
-                                                    "table does not have a location: {table:?}"
-                                                ))
-                                            })?;
-                                        sink_info.options.push(OptionLayer::OptionList {
-                                            items: vec![("path".to_string(), location)],
-                                        });
-                                        if !existing.write_options.is_empty() {
-                                            sink_info.options.push(OptionLayer::OptionList {
-                                                items: existing.write_options.clone(),
-                                            });
-                                        }
-                                        write_format = existing.format.clone();
-                                        sink_info.options.insert(
-                                            0,
-                                            OptionLayer::TablePropertyList {
-                                                items: existing.properties.clone(),
-                                            },
-                                        );
+                                        apply_existing_table_to_sink(
+                                            &existing,
+                                            &table,
+                                            &mut sink_info,
+                                            &mut write_format,
+                                        )?;
                                         sink_info.lakehouse_table =
                                             existing.lakehouse_table.as_ref().map(|context| {
                                                 context.for_operation(LakehouseOperation::Write)

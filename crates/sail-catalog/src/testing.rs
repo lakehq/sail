@@ -34,6 +34,7 @@ pub struct ManagedDeltaCatalog {
     pub location: String,
     pub credentials: StorageCredentialsAnswer,
     pub catalog_managed: DeltaCatalogManaged,
+    pub case_insensitive: bool,
     /// The qualified table name and the request, in the order of the requests.
     pub credential_requests: Mutex<Vec<(String, TableStorageCredentialsRequest)>>,
 }
@@ -54,12 +55,18 @@ impl ManagedDeltaCatalog {
             location: location.to_string(),
             credentials,
             catalog_managed: DeltaCatalogManaged::Yes,
+            case_insensitive: true,
             credential_requests: Mutex::new(Vec::new()),
         }
     }
 
     pub fn with_catalog_managed(mut self, catalog_managed: DeltaCatalogManaged) -> Self {
         self.catalog_managed = catalog_managed;
+        self
+    }
+
+    pub fn with_case_insensitive_identifiers(mut self, case_insensitive: bool) -> Self {
+        self.case_insensitive = case_insensitive;
         self
     }
 }
@@ -96,6 +103,10 @@ fn unsupported<T>() -> CatalogResult<T> {
 impl CatalogProvider for ManagedDeltaCatalog {
     fn get_name(&self) -> &str {
         "unity"
+    }
+
+    fn case_insensitive_identifiers(&self) -> bool {
+        self.case_insensitive
     }
 
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {

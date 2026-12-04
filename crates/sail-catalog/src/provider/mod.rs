@@ -62,6 +62,13 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
+    /// Whether database and table identifiers in this catalog are matched ASCII
+    /// case-insensitively (for example, Unity Catalog folds object names to lowercase).
+    /// Case-sensitive catalogs (such as Iceberg REST) return `false`.
+    fn case_insensitive_identifiers(&self) -> bool {
+        false
+    }
+
     /// Creates a new database in the catalog.
     async fn create_database(
         &self,

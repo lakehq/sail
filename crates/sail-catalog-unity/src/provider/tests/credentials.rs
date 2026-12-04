@@ -1088,7 +1088,7 @@ async fn test_table_storage_credentials_normalizes_s3a_and_abfss_schemes() {
         ),
         (
             "S3A://MyBucket/tables/8a1b9c3e/",
-            "s3://mybucket/tables",
+            "s3://MyBucket/tables",
             serde_json::json!({
                 "s3.access-key-id": "ak",
                 "s3.secret-access-key": "sk"
@@ -1098,6 +1098,14 @@ async fn test_table_storage_credentials_normalizes_s3a_and_abfss_schemes() {
                 secret_access_key: "sk".to_string(),
                 session_token: None,
                 endpoint: None,
+            },
+        ),
+        (
+            "gcs://MyGcsBucket/tables/events",
+            "gs://mygcsbucket/tables",
+            serde_json::json!({"gcs.oauth-token": "ya29.gcs-tok"}),
+            StorageCredential::GcsOauth {
+                token: "ya29.gcs-tok".to_string(),
             },
         ),
         (
@@ -1142,4 +1150,52 @@ async fn test_table_storage_credentials_normalizes_s3a_and_abfss_schemes() {
             .unwrap();
         assert_eq!(creds.credential, expected);
     }
+}
+
+/// P1d: S3 bucket names preserve exact case so a credential issued for `s3://testbucket/...`
+/// is NOT mis-bound onto a table at `s3://TestBucket/...`.
+#[tokio::test]
+async fn test_table_storage_credentials_preserves_s3_bucket_case() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    mount_table_credentials(
+        &server,
+        "READ",
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "storage-credentials": [{
+                "prefix": "s3://testbucket/wh/t_uc_cross_case_p1d",
+                "operation": "READ",
+                "expiration-time-ms": 10,
+                "config": {
+                    "s3.access-key-id": "KEY_WRONG_UC_LOWER",
+                    "s3.secret-access-key": "secret-lower"
+                }
+            }]
+        })),
+    )
+    .await;
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let err = provider
+        .get_table_storage_credentials(
+            &database,
+            "events",
+            TableStorageCredentialsRequest {
+                location: "s3://TestBucket/wh/t_uc_cross_case_p1d".to_string(),
+                access: StorageAccess::Read,
+                staging_table_id: None,
+                s3_defaults: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CatalogError::CredentialUnavailable(msg)
+                if msg.contains("s3://testbucket/wh/t_uc_cross_case_p1d")
+                    && msg.contains("s3://TestBucket/wh/t_uc_cross_case_p1d")
+        ),
+        "expected CredentialUnavailable for mismatched S3 bucket case, got: {err:?}"
+    );
 }

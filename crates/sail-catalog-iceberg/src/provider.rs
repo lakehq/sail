@@ -618,7 +618,8 @@ impl IcebergRestCatalogProvider {
                     ApiError::Unknown(response) => response.body.as_str(),
                     ApiError::Sign(_) | ApiError::Request(_) => return false,
                 };
-                if let Ok(parsed) = serde_json::from_str::<crate::r#gen::IcebergErrorResponse>(body)
+                let lower = if let Ok(parsed) =
+                    serde_json::from_str::<crate::r#gen::IcebergErrorResponse>(body)
                 {
                     if parsed
                         .error
@@ -631,15 +632,10 @@ impl IcebergRestCatalogProvider {
                     {
                         return true;
                     }
-                    let msg = parsed.error.message.to_ascii_lowercase();
-                    return (msg.contains("stage-create")
-                        || msg.contains("stage_create")
-                        || msg.contains("staged"))
-                        && (msg.contains("unsupported")
-                            || msg.contains("not supported")
-                            || msg.contains("not implemented"));
-                }
-                let lower = body.to_ascii_lowercase();
+                    parsed.error.message.to_ascii_lowercase()
+                } else {
+                    body.to_ascii_lowercase()
+                };
                 (lower.contains("stage-create")
                     || lower.contains("stage_create")
                     || lower.contains("staged"))
@@ -2588,12 +2584,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     let needs_table_config_endpoint = request.s3_defaults.is_none()
                         && selected.as_ref().is_some_and(|creds| {
                             matches!(
-                                creds.credential,
-                                sail_common_datafusion::catalog::StorageCredential::S3 { .. }
-                            ) && creds
-                                .credential
-                                .s3_endpoint()
-                                .is_none_or(|ep| ep.url.is_empty())
+                                &creds.credential,
+                                sail_common_datafusion::catalog::StorageCredential::S3 { endpoint, .. }
+                                    if endpoint.as_ref().is_none_or(|ep| ep.url.is_empty())
+                            )
                         });
                     if needs_table_config_endpoint {
                         fallback_selected = selected;
@@ -2666,18 +2660,33 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 return Err(error);
             }
         };
-        let storage_credentials = result
+        let result_credentials = result
             .storage_credentials
             .as_deref()
-            .filter(|entries| !entries.is_empty())
-            .unwrap_or(&load_credentials_entries);
-        crate::credentials::select_refreshed_storage_credential(
-            &request.location,
-            catalog_config.properties.as_ref(),
-            request.s3_defaults.as_ref(),
-            storage_credentials,
-            result.config.as_ref(),
-        )
+            .filter(|entries| !entries.is_empty());
+        if let Some(entries) = result_credentials
+            && let Some(credentials) = crate::credentials::select_refreshed_storage_credential(
+                &request.location,
+                catalog_config.properties.as_ref(),
+                request.s3_defaults.as_ref(),
+                entries,
+                result.config.as_ref(),
+            )?
+        {
+            return Ok(Some(credentials));
+        }
+        if (result_credentials.is_none() || !load_credentials_entries.is_empty())
+            && let Some(credentials) = crate::credentials::select_refreshed_storage_credential(
+                &request.location,
+                catalog_config.properties.as_ref(),
+                request.s3_defaults.as_ref(),
+                &load_credentials_entries,
+                result.config.as_ref(),
+            )?
+        {
+            return Ok(Some(credentials));
+        }
+        Ok(None)
     }
 
     async fn create_view(
@@ -8845,6 +8854,97 @@ mod tests {
                     endpoint: Some(S3Endpoint {
                         url: "http://127.0.0.1:9002".to_string(),
                         region: Some("us-west-2".to_string()),
+                        path_style_access: Some(true),
+                    }),
+                }
+            );
+        }
+
+        // Case 3 (O1): Fresh session where `/credentials` returns usable S3 keys without
+        // `s3.endpoint`, and fallback `LoadTableResult` returns a non-empty
+        // `storage-credentials` list that does NOT cover `request.location` while
+        // `LoadTableResult.config` carries `s3.endpoint`. Must preserve `/credentials`
+        // keys enriched with `LoadTableResult.config` instead of discarding them.
+        {
+            let ctx = TestContext::new_with_properties(
+                Some("test"),
+                HashMap::from([(
+                    REST_CATALOG_PROP_ACCESS_DELEGATION.to_string(),
+                    "vended-credentials".to_string(),
+                )]),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path(
+                    ctx.path("/namespaces/db1/tables/nonmatchtbl/credentials"),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "storage-credentials": [
+                        {
+                            "prefix": "s3://bucket/warehouse/db1/nonmatchtbl",
+                            "config": {
+                                "s3.access-key-id": "ASIA-CREDS-KEEP",
+                                "s3.secret-access-key": "creds-secret-keep",
+                                "s3.session-token": "creds-tok-keep"
+                            }
+                        }
+                    ]
+                })))
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+            let mut table_resp = vended_table_response(
+                "s3://bucket/warehouse/db1/nonmatchtbl",
+                "ASIA-OTHER",
+                "other-secret",
+                None,
+            );
+            table_resp["storage-credentials"] = serde_json::json!([
+                {
+                    "prefix": "s3://other-bucket/unrelated/path",
+                    "config": {
+                        "s3.access-key-id": "ASIA-OTHER",
+                        "s3.secret-access-key": "other-secret"
+                    }
+                }
+            ]);
+            table_resp["config"] = serde_json::json!({
+                "s3.endpoint": "http://127.0.0.1:9003",
+                "client.region": "eu-west-1",
+                "s3.path-style-access": "true"
+            });
+            Mock::given(method("GET"))
+                .and(path(ctx.path("/namespaces/db1/tables/nonmatchtbl")))
+                .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(table_resp))
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+
+            let creds = ctx
+                .catalog
+                .get_table_storage_credentials(
+                    &namespace,
+                    "nonmatchtbl",
+                    TableStorageCredentialsRequest {
+                        location: "s3://bucket/warehouse/db1/nonmatchtbl".to_string(),
+                        access: StorageAccess::Read,
+                        staging_table_id: None,
+                        s3_defaults: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                creds.credential,
+                StorageCredential::S3 {
+                    access_key_id: "ASIA-CREDS-KEEP".to_string(),
+                    secret_access_key: "creds-secret-keep".to_string(),
+                    session_token: Some("creds-tok-keep".to_string()),
+                    endpoint: Some(S3Endpoint {
+                        url: "http://127.0.0.1:9003".to_string(),
+                        region: Some("eu-west-1".to_string()),
                         path_style_access: Some(true),
                     }),
                 }

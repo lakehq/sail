@@ -1930,11 +1930,11 @@ fn alter_table_properties_conflict_error() -> DataFusionError {
 }
 
 fn validate_overwrite_mode(overwrite_mode: Option<&str>) -> Result<()> {
-    if let Some(overwrite_mode) = overwrite_mode {
-        match overwrite_mode.to_ascii_lowercase().as_str() {
-            "dynamic" | "static" => {}
-            _ => return plan_err!("Invalid Iceberg overwrite-mode: {overwrite_mode}"),
-        }
+    if let Some(overwrite_mode) = overwrite_mode
+        && !overwrite_mode.eq_ignore_ascii_case("dynamic")
+        && !overwrite_mode.eq_ignore_ascii_case("static")
+    {
+        return plan_err!("Invalid Iceberg overwrite-mode: {overwrite_mode}");
     }
     Ok(())
 }

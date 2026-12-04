@@ -2382,6 +2382,10 @@ mod tests {
                 self.inner.get_name()
             }
 
+            fn case_insensitive_identifiers(&self) -> bool {
+                self.inner.case_insensitive_identifiers()
+            }
+
             fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
                 self.inner.lakehouse_capabilities()
             }

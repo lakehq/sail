@@ -27,22 +27,31 @@ const NOT_ISSUED_TTL: Duration = Duration::from_secs(300);
 /// which may be resolved soon.
 const FAILED_TTL: Duration = Duration::from_secs(15);
 
-/// Canonicalizes a fully-qualified table name into a case-insensitive owner key
-/// so DDL operations such as `DROP TABLE` / `RENAME TABLE` with different letter case
-/// still evict the installed routes.
-fn format_table_owner(name: &[String]) -> String {
-    let normalized = name
-        .iter()
-        .map(|part| part.to_ascii_lowercase())
-        .collect::<Vec<_>>();
+/// Formats a fully-qualified table name (`[catalog, db..., table]`) into an owner key.
+///
+/// For case-insensitive catalogs (such as Unity Catalog), database and table segments are
+/// ASCII-lowercased so DDL operations like `DROP TABLE` / `RENAME TABLE` with different
+/// letter case evict the installed routes while keeping the registered catalog name exact.
+/// For case-sensitive catalogs (such as Iceberg REST), exact case is preserved so distinct
+/// tables like `db.items` and `db.ITEMS` do not collide or evict each other.
+fn format_table_owner(name: &[String], case_insensitive: bool) -> String {
+    if !case_insensitive {
+        return format!("{name:?}");
+    }
+    let Some((catalog, object_parts)) = name.split_first() else {
+        return format!("{name:?}");
+    };
+    let mut normalized = Vec::with_capacity(name.len());
+    normalized.push(catalog.clone());
+    normalized.extend(object_parts.iter().map(|part| part.to_ascii_lowercase()));
     format!("{normalized:?}")
 }
 
 /// Returns the name that identifies the table in the session, regardless of the
 /// current catalog and database.
 fn table_owner(manager: &CatalogManager, table: &[String]) -> CatalogResult<(Vec<String>, String)> {
-    let name = manager.resolve_fully_qualified_object_name(table)?;
-    let owner = format_table_owner(&name);
+    let (provider, name) = manager.resolve_object_with_provider(table)?;
+    let owner = format_table_owner(&name, provider.case_insensitive_identifiers());
     Ok((name, owner))
 }
 
@@ -250,7 +259,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
         }
         let database = Namespace::try_from(db.to_vec())?;
         let table_name = table_name.clone();
-        let owner = format_table_owner(table);
+        let owner = format_table_owner(table, provider.case_insensitive_identifiers());
         let display_name = table.join(".");
         (
             owner,
@@ -356,20 +365,18 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             let initial = match initial_result {
                 Ok(Some(initial)) => initial,
                 Ok(None) => {
-                    stores.set_not_issued(&url, &owner, requested_access, NOT_ISSUED_TTL);
-                    let reason = format!(
-                        "the catalog did not issue storage credentials for table {name}, \
-                         so the storage credentials of the environment were used"
+                    return not_issued(
+                        ctx,
+                        &stores,
+                        NotIssuedInstall {
+                            url: &url,
+                            owner: &owner,
+                            name: &name,
+                            message: None,
+                            access: requested_access,
+                            duration: NOT_ISSUED_TTL,
+                        },
                     );
-                    stores
-                        .install_not_issued(
-                            ctx.runtime_env().object_store_registry.as_ref(),
-                            &url,
-                            &owner,
-                            &reason,
-                        )
-                        .map_err(|e| CatalogError::External(e.to_string()))?;
-                    return Ok(());
                 }
                 // The storage may be accessible with the credentials of the environment
                 // when the catalog refuses or fails to issue credentials. If it is not, the
@@ -386,7 +393,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                             url: &url,
                             owner: &owner,
                             name: &name,
-                            message: &message,
+                            message: Some(&message),
                             access: requested_access,
                             duration: NOT_ISSUED_TTL,
                         },
@@ -400,7 +407,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                             url: &url,
                             owner: &owner,
                             name: &name,
-                            message: &message,
+                            message: Some(&message),
                             access: requested_access,
                             duration: FAILED_TTL,
                         },
@@ -427,27 +434,36 @@ struct NotIssuedInstall<'a> {
     url: &'a Url,
     owner: &'a str,
     name: &'a str,
-    message: &'a str,
+    message: Option<&'a str>,
     access: StorageAccess,
     duration: Duration,
 }
 
 /// Keeps accessing the storage location of the table with the credentials of the
 /// environment for the given time, after the catalog refused or failed to issue storage
-/// credentials for the table with the given message. The message is logged once, and
-/// is added to the errors of the storage that missing access can cause.
+/// credentials for the table. When a message is provided, it is logged once and added to
+/// the errors of the storage that missing access can cause.
 fn not_issued<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     stores: &VendedObjectStores,
     install: NotIssuedInstall<'_>,
 ) -> CatalogResult<()> {
-    stores.report_refused(install.owner, install.name, install.message);
+    if let Some(message) = install.message {
+        stores.report_refused(install.owner, install.name, message);
+    }
     stores.set_not_issued(install.url, install.owner, install.access, install.duration);
-    let reason = format!(
-        "the catalog did not issue storage credentials for table {}, \
-         so the storage credentials of the environment were used: {}",
-        install.name, install.message
-    );
+    let reason = match install.message {
+        Some(message) => format!(
+            "the catalog did not issue storage credentials for table {}, \
+             so the storage credentials of the environment were used: {message}",
+            install.name
+        ),
+        None => format!(
+            "the catalog did not issue storage credentials for table {}, \
+             so the storage credentials of the environment were used",
+            install.name
+        ),
+    };
     stores
         .install_not_issued(
             ctx.runtime_env().object_store_registry.as_ref(),
@@ -1111,6 +1127,137 @@ mod tests {
             &["default".to_string(), "mixedcaseitems".to_string()],
         );
         assert!(!session.is_vended().await);
+    }
+
+    #[tokio::test]
+    async fn case_sensitive_catalog_tables_coexist_and_evict_independently() {
+        const LOC_LOWER: &str = "memory:///warehouse/items_lower";
+        const LOC_UPPER: &str = "memory:///warehouse/items_upper";
+
+        let provider = Arc::new(
+            ManagedDeltaCatalog::with_credentials(LOC_LOWER, issued_storage_credentials)
+                .with_case_insensitive_identifiers(false),
+        );
+        let manager = single_catalog_manager(provider).unwrap();
+        let vended_lower = Arc::new(InMemory::new());
+        let vended_upper = Arc::new(InMemory::new());
+        let factory: VendedStoreFactory = {
+            let (vended_lower, vended_upper) = (vended_lower.clone(), vended_upper.clone());
+            Arc::new(move |request| {
+                if request.location.path().contains("items_upper") {
+                    Ok(vended_upper.clone() as Arc<dyn ObjectStore>)
+                } else {
+                    Ok(vended_lower.clone() as Arc<dyn ObjectStore>)
+                }
+            })
+        };
+        let config = SessionConfig::new()
+            .with_extension(Arc::new(manager))
+            .with_extension(Arc::new(VendedObjectStores::with_factory(factory)));
+        let ctx = SessionContext::new_with_config(config);
+        let url_lower = Url::parse(LOC_LOWER).unwrap();
+        let url_upper = Url::parse(LOC_UPPER).unwrap();
+        ctx.runtime_env()
+            .register_object_store(&url_lower, Arc::new(InMemory::new()));
+
+        let make_exec = |table: Vec<String>, loc: &str| {
+            LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("iceberg_rest".to_string()),
+                table,
+                CatalogTableIdentity {
+                    table_id: None,
+                    table_uri: Some(loc.to_string()),
+                },
+                LakehouseOperation::Read,
+                LakehouseFormat::Iceberg,
+                LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: TableLifecycle::Managed,
+                    pointer: MetadataPointerAuthority::IcebergRest,
+                    commit: CommitAuthority::IcebergRestCommit,
+                },
+                ScanAuthority::ClientLakeSource,
+            )
+        };
+
+        let tbl_lower = vec!["default".to_string(), "items".to_string()];
+        let tbl_upper = vec!["default".to_string(), "ITEMS".to_string()];
+        let creds = issued_storage_credentials().unwrap().unwrap();
+
+        install_execution_storage_credentials(
+            &ctx,
+            &tbl_lower,
+            Some(LOC_LOWER),
+            &make_exec(tbl_lower.clone(), LOC_LOWER),
+            None,
+            None,
+            InitialStorageCredentials::from_single(LOC_LOWER, creds.clone()),
+        )
+        .await
+        .unwrap();
+        install_execution_storage_credentials(
+            &ctx,
+            &tbl_upper,
+            Some(LOC_UPPER),
+            &make_exec(tbl_upper.clone(), LOC_UPPER),
+            None,
+            None,
+            InitialStorageCredentials::from_single(LOC_UPPER, creds),
+        )
+        .await
+        .unwrap();
+
+        let path_lower = Path::from("warehouse/items_lower/data.parquet");
+        let path_upper = Path::from("warehouse/items_upper/data.parquet");
+        vended_lower.put(&path_lower, "lower".into()).await.unwrap();
+        vended_upper.put(&path_upper, "upper".into()).await.unwrap();
+
+        let store_lower = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&url_lower)
+            .unwrap();
+        let store_upper = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&url_upper)
+            .unwrap();
+        // Both case-distinct Iceberg tables MUST remain simultaneously active.
+        assert!(store_lower.get(&path_lower).await.is_ok());
+        assert!(store_upper.get(&path_upper).await.is_ok());
+
+        // Evicting `default.ITEMS` MUST NOT evict `default.items`.
+        remove_table_storage_credentials(&ctx, &tbl_upper);
+        let store_lower = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&url_lower)
+            .unwrap();
+        let store_upper = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&url_upper)
+            .unwrap();
+        assert!(store_lower.get(&path_lower).await.is_ok());
+        assert!(store_upper.get(&path_upper).await.is_err());
+
+        // Also check `format_table_owner` preserves catalog name case when folding object names.
+        assert_eq!(
+            format_table_owner(
+                &["UC".to_string(), "MyDb".to_string(), "MyTbl".to_string()],
+                true
+            ),
+            r#"["UC", "mydb", "mytbl"]"#
+        );
+        assert_ne!(
+            format_table_owner(
+                &["ice".to_string(), "db".to_string(), "items".to_string()],
+                false
+            ),
+            format_table_owner(
+                &["ice".to_string(), "db".to_string(), "ITEMS".to_string()],
+                false
+            )
+        );
     }
 
     #[tokio::test]

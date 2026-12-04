@@ -17,7 +17,7 @@ use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
 use object_store::{ObjectStore, ObjectStoreScheme};
 use sail_common::runtime::RuntimeHandle;
-use sail_common_datafusion::catalog::canonical_storage_scheme;
+use sail_common_datafusion::catalog::canonical_storage_key;
 use url::Url;
 
 use crate::hugging_face::HuggingFaceObjectStore;
@@ -30,47 +30,6 @@ use crate::s3::get_s3_object_store;
 /// An object store and its multipart upload interface if it has one.
 pub type StoreWithMultipart = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>);
 
-/// Returns the canonical `(scheme, authority)` key for `url`.
-///
-/// Schemes are normalized via [`canonical_storage_scheme`]. For non-special cloud
-/// schemes with case-insensitive DNS hosts (`gs`, `abfs`, `wasb`), `url::Url` preserves
-/// ASCII host case, so the host portion of the authority is lowercased. S3 preserves
-/// exact bucket name case because `parse_s3_url` passes the bucket name verbatim and
-/// S3-compatible stores can have case-sensitive bucket names.
-pub(crate) fn canonical_object_store_key(url: &Url) -> (String, String) {
-    let scheme = canonical_storage_scheme(url.scheme()).into_owned();
-    let authority = if matches!(scheme.as_str(), "gs" | "abfs" | "wasb") {
-        normalize_authority_host(url)
-    } else {
-        url.authority().to_string()
-    };
-    (scheme, authority)
-}
-
-fn normalize_authority_host(url: &Url) -> String {
-    let Some(host) = url.host_str() else {
-        return url.authority().to_string();
-    };
-    if !host.bytes().any(|b| b.is_ascii_uppercase()) {
-        return url.authority().to_string();
-    }
-    let mut out = String::with_capacity(url.authority().len());
-    if !url.username().is_empty() || url.password().is_some() {
-        out.push_str(url.username());
-        if let Some(password) = url.password() {
-            out.push(':');
-            out.push_str(password);
-        }
-        out.push('@');
-    }
-    out.push_str(&host.to_ascii_lowercase());
-    if let Some(port) = url.port() {
-        out.push(':');
-        out.push_str(&port.to_string());
-    }
-    out
-}
-
 #[derive(Debug, Eq, PartialEq, Hash)]
 struct ObjectStoreKey {
     scheme: String,
@@ -80,7 +39,7 @@ struct ObjectStoreKey {
 
 impl ObjectStoreKey {
     fn new(url: &Url, session_fingerprint: Option<&str>) -> Self {
-        let (scheme, authority) = canonical_object_store_key(url);
+        let (scheme, authority) = canonical_storage_key(url);
         let key = Self {
             scheme,
             authority,

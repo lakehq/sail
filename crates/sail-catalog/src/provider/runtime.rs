@@ -53,6 +53,10 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.inner.is_session_local()
     }
 
+    fn case_insensitive_identifiers(&self) -> bool {
+        self.inner.case_insensitive_identifiers()
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,

@@ -60,6 +60,25 @@ pub(super) struct DeltaStagedTable {
 }
 
 impl UnityCatalogProvider {
+    async fn finalize_existing_create_plan(
+        &self,
+        database: &Namespace,
+        table: &str,
+        mut plan: LakehouseCreatePlan,
+    ) -> CatalogResult<LakehouseCreatePlan> {
+        let status = self.get_table(database, table).await?;
+        if let TableKind::Table {
+            location: Some(location),
+            ..
+        } = status.kind
+        {
+            plan.table.status.location = Some(location.clone());
+            plan.table.execution.table_identity.table_uri = Some(location);
+        }
+        plan.materialization = LakehouseCreateMaterialization::None;
+        Ok(plan)
+    }
+
     pub(super) async fn plan_lakehouse_create_impl(
         &self,
         database: &Namespace,
@@ -112,17 +131,9 @@ impl UnityCatalogProvider {
                         ));
                     }
                     // The table was created concurrently, so the existing table is used.
-                    let status = self.get_table(database, table).await?;
-                    if let TableKind::Table {
-                        location: Some(location),
-                        ..
-                    } = status.kind
-                    {
-                        plan.table.status.location = Some(location.clone());
-                        plan.table.execution.table_identity.table_uri = Some(location);
-                    }
-                    plan.materialization = LakehouseCreateMaterialization::None;
-                    return Ok(plan);
+                    return self
+                        .finalize_existing_create_plan(database, table, plan)
+                        .await;
                 };
                 plan.table.status.location = Some(location.clone());
                 plan.table.status.display_properties = properties.clone();
@@ -146,11 +157,24 @@ impl UnityCatalogProvider {
             };
             if request.options.is_write_precondition {
                 let client = self.get_client().await?;
-                let location = self
+                match self
                     .create_managed_staging_location(&client, &catalog_name, &schema_name, table)
-                    .await?;
-                plan.table.status.location = Some(location.clone());
-                plan.table.execution.table_identity.table_uri = Some(location);
+                    .await
+                {
+                    Ok(location) => {
+                        plan.table.status.location = Some(location.clone());
+                        plan.table.execution.table_identity.table_uri = Some(location);
+                    }
+                    Err(CatalogError::AlreadyExists(_, _))
+                        if request.options.mode.ignore_if_exists() =>
+                    {
+                        // The table was created concurrently, so the existing table is used.
+                        return self
+                            .finalize_existing_create_plan(database, table, plan)
+                            .await;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(plan)

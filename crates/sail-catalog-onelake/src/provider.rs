@@ -250,6 +250,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.default_namespace()
     }
 
+    fn case_insensitive_identifiers(&self) -> bool {
+        self.inner.case_insensitive_identifiers()
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,

@@ -23,7 +23,8 @@ use object_store::path::Path;
 use object_store::{ObjectStore, Result};
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{
-    StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_scheme,
+    StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_key,
+    canonical_storage_scheme,
 };
 use sail_common_datafusion::extension::SessionExtension;
 use url::Url;
@@ -38,7 +39,6 @@ use crate::layers::lazy::LazyObjectStore;
 use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
-use crate::registry::canonical_object_store_key;
 use crate::s3::{BucketRegions, get_s3_object_store_with_credentials, validate_s3_endpoint_url};
 
 pub(super) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -597,7 +597,7 @@ impl VendedObjectStores {
     }
 
     fn key(location: &Url) -> StoreKey {
-        canonical_object_store_key(location)
+        canonical_storage_key(location)
     }
 
     fn prefix(location: &Url) -> DataFusionResult<Path> {
@@ -671,6 +671,11 @@ impl VendedObjectStores {
             .is_some_and(|store| store.not_issued_failed(&prefix, owner))
     }
 
+    fn clear_not_issued_state(&self, owner: &str) {
+        lock_unpoisoned(&self.not_issued).retain(|(x, _, _, _), _| x != owner);
+        lock_unpoisoned(&self.reported_refused).remove(owner);
+    }
+
     /// Stops accessing storage locations with the credentials issued for the owner,
     /// and forgets what is remembered about the owner.
     pub fn remove(&self, owner: &str) {
@@ -680,8 +685,7 @@ impl VendedObjectStores {
             remove_owner_routes(&stores, owner);
             Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, Vec::new());
         }
-        lock_unpoisoned(&self.not_issued).retain(|(x, _, _, _), _| x != owner);
-        lock_unpoisoned(&self.reported_refused).remove(owner);
+        self.clear_not_issued_state(owner);
         lock_unpoisoned(&self.storage_changed).remove(owner);
     }
 
@@ -926,8 +930,7 @@ impl VendedObjectStores {
         }
         let prepared = Self::prepare_install_entries(entries)?;
         if reuse_if_compatible && self.try_reuse_compatible_routes(owner, &prepared) {
-            lock_unpoisoned(&self.not_issued).retain(|(x, _, _, _), _| x != owner);
-            lock_unpoisoned(&self.reported_refused).remove(owner);
+            self.clear_not_issued_state(owner);
             return Ok(());
         }
         let built = prepared
@@ -976,8 +979,7 @@ impl VendedObjectStores {
         Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, session_routes);
         drop(stores);
         drop(session);
-        lock_unpoisoned(&self.not_issued).retain(|(x, _, _, _), _| x != owner);
-        lock_unpoisoned(&self.reported_refused).remove(owner);
+        self.clear_not_issued_state(owner);
         Ok(())
     }
 

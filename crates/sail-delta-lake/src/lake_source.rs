@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -2399,6 +2399,32 @@ fn validate_delta_retention_properties(
     Ok(())
 }
 
+/// Merges explicit `TBLPROPERTIES` over option-derived Delta table properties.
+///
+/// Any option-derived entry whose ASCII-lowercased key matches an explicit
+/// table property is removed before inserting the explicit entries verbatim, so
+/// `TBLPROPERTIES` always takes deterministic precedence over `OPTIONS` without
+/// collapsing distinct-case explicit table properties.
+fn merge_explicit_table_properties(
+    option_properties: &mut HashMap<String, String>,
+    explicit_properties: impl IntoIterator<Item = (String, String)>,
+) {
+    if option_properties.is_empty() {
+        option_properties.extend(explicit_properties);
+        return;
+    }
+    let explicit_properties: Vec<(String, String)> = explicit_properties.into_iter().collect();
+    if explicit_properties.is_empty() {
+        return;
+    }
+    let explicit_lower: HashSet<String> = explicit_properties
+        .iter()
+        .map(|(key, _)| key.to_ascii_lowercase())
+        .collect();
+    option_properties.retain(|key, _| !explicit_lower.contains(&key.to_ascii_lowercase()));
+    option_properties.extend(explicit_properties);
+}
+
 /// Returns the configuration of the metadata of a table that is created with the given
 /// properties of the catalog.
 ///
@@ -2420,16 +2446,10 @@ fn delta_create_table_metadata_configuration(
             Some((key, value))
         }),
     )?;
-    for (key, value) in canonicalize_and_validate_table_properties(properties)? {
-        if let Some(existing) = configuration
-            .keys()
-            .find(|existing| existing.eq_ignore_ascii_case(&key) && **existing != key)
-            .cloned()
-        {
-            configuration.remove(&existing);
-        }
-        configuration.insert(key, value);
-    }
+    merge_explicit_table_properties(
+        &mut configuration,
+        canonicalize_and_validate_table_properties(properties)?,
+    );
     Ok(configuration)
 }
 
@@ -3111,19 +3131,8 @@ pub fn split_delta_write_options_and_table_properties(
         .collect();
     let mut table_properties =
         HashMap::with_capacity(option_table_properties.len() + explicit_table_properties.len());
-    for (key, value) in option_table_properties {
-        table_properties.insert(key, value);
-    }
-    for (key, value) in explicit_table_properties {
-        if let Some(existing) = table_properties
-            .keys()
-            .find(|existing| existing.eq_ignore_ascii_case(&key) && **existing != key)
-            .cloned()
-        {
-            table_properties.remove(&existing);
-        }
-        table_properties.insert(key, value);
-    }
+    table_properties.extend(option_table_properties);
+    merge_explicit_table_properties(&mut table_properties, explicit_table_properties);
     Ok((clean_options, table_properties))
 }
 
@@ -4869,6 +4878,108 @@ mod tests {
                 .get("delta.enableChangeDataFeed")
                 .map(String::as_str),
             Some("true")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_tblproperties_preserve_distinct_case_custom_keys() -> Result<()> {
+        for include_option in [false, true] {
+            for _ in 0..32 {
+                let mut ddl_props = vec![
+                    ("CustomKey".to_string(), "a".to_string()),
+                    ("customkey".to_string(), "b".to_string()),
+                ];
+                if include_option {
+                    ddl_props.push(("option.delta.appendOnly".to_string(), "true".to_string()));
+                }
+                let configuration = delta_create_table_metadata_configuration(ddl_props)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                assert_eq!(
+                    configuration.get("CustomKey").map(String::as_str),
+                    Some("a")
+                );
+                assert_eq!(
+                    configuration.get("customkey").map(String::as_str),
+                    Some("b")
+                );
+                if include_option {
+                    assert_eq!(
+                        configuration.get("delta.appendOnly").map(String::as_str),
+                        Some("true")
+                    );
+                    assert_eq!(configuration.len(), 3);
+                } else {
+                    assert_eq!(configuration.len(), 2);
+                }
+            }
+
+            let mut options = vec![OptionLayer::TablePropertyList {
+                items: vec![
+                    ("CustomKey".to_string(), "a".to_string()),
+                    ("customkey".to_string(), "b".to_string()),
+                ],
+            }];
+            if include_option {
+                options.push(OptionLayer::OptionList {
+                    items: vec![("delta.appendOnly".to_string(), "true".to_string())],
+                });
+            }
+            let (_clean, table_properties) =
+                split_delta_write_options_and_table_properties(options)?;
+            assert_eq!(
+                table_properties.get("CustomKey").map(String::as_str),
+                Some("a")
+            );
+            assert_eq!(
+                table_properties.get("customkey").map(String::as_str),
+                Some("b")
+            );
+            if include_option {
+                assert_eq!(
+                    table_properties.get("delta.appendOnly").map(String::as_str),
+                    Some("true")
+                );
+                assert_eq!(table_properties.len(), 3);
+            } else {
+                assert_eq!(table_properties.len(), 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_tblproperty_removes_all_case_variants_from_options() -> Result<()> {
+        for _ in 0..32 {
+            let configuration = delta_create_table_metadata_configuration(vec![
+                ("option.delta.customKey".to_string(), "1".to_string()),
+                ("option.DELTA.CUSTOMKEY".to_string(), "2".to_string()),
+                ("Delta.CustomKey".to_string(), "3".to_string()),
+            ])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            assert_eq!(configuration.len(), 1, "{configuration:?}");
+            assert_eq!(
+                configuration.get("Delta.CustomKey").map(String::as_str),
+                Some("3")
+            );
+        }
+
+        let options = vec![
+            OptionLayer::TablePropertyList {
+                items: vec![("Delta.CustomKey".to_string(), "3".to_string())],
+            },
+            OptionLayer::OptionList {
+                items: vec![
+                    ("delta.customKey".to_string(), "1".to_string()),
+                    ("DELTA.CUSTOMKEY".to_string(), "2".to_string()),
+                ],
+            },
+        ];
+        let (_clean, table_properties) = split_delta_write_options_and_table_properties(options)?;
+        assert_eq!(table_properties.len(), 1, "{table_properties:?}");
+        assert_eq!(
+            table_properties.get("Delta.CustomKey").map(String::as_str),
+            Some("3")
         );
         Ok(())
     }

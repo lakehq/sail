@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use url::Url;
+
 /// Normalizes equivalent object-store URL schemes ASCII case-insensitively so that
 /// aliases such as `s3a`/`s3n` and `s3`, `abfss` and `abfs`, `wasbs` and `wasb`,
 /// or `gcs` and `gs` share the same canonical scheme.
@@ -23,6 +25,67 @@ pub fn canonical_storage_scheme(scheme: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(scheme.to_ascii_lowercase())
     }
+}
+
+/// Normalizes the authority portion of a storage URL for a canonical scheme returned by
+/// [`canonical_storage_scheme`].
+///
+/// For non-special cloud schemes with case-insensitive DNS hosts (`gs`, `abfs`, `wasb`),
+/// `url::Url` preserves ASCII host case, so the host portion of the authority is
+/// lowercased while preserving any userinfo (for example, an ADLS container name before
+/// `@`). S3 (`s3`) preserves exact bucket name case because `parse_s3_url` passes the
+/// bucket name verbatim and S3-compatible stores can have case-sensitive bucket names.
+pub fn canonical_storage_authority<'a>(canonical_scheme: &str, authority: &'a str) -> Cow<'a, str> {
+    if !matches!(canonical_scheme, "gs" | "abfs" | "wasb") {
+        return Cow::Borrowed(authority);
+    }
+    if let Some((userinfo, host_port)) = authority.rsplit_once('@') {
+        if !host_port.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Borrowed(authority)
+        } else {
+            Cow::Owned(format!("{userinfo}@{}", host_port.to_ascii_lowercase()))
+        }
+    } else if !authority.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(authority)
+    } else {
+        Cow::Owned(authority.to_ascii_lowercase())
+    }
+}
+
+/// Returns the canonical `(scheme, authority)` key for `url`, normalizing scheme aliases
+/// via [`canonical_storage_scheme`] and authority case via [`canonical_storage_authority`].
+pub fn canonical_storage_key(url: &Url) -> (String, String) {
+    let scheme = canonical_storage_scheme(url.scheme()).into_owned();
+    let authority = canonical_storage_authority(&scheme, url.authority()).into_owned();
+    (scheme, authority)
+}
+
+/// Returns a canonical storage location prefix suitable for prefix matching:
+/// trims surrounding whitespace, normalizes equivalent schemes and authority case using
+/// [`canonical_storage_scheme`] and [`canonical_storage_authority`], and strips trailing
+/// slashes.
+pub fn canonical_storage_location(location: &str) -> String {
+    let trimmed = location.trim();
+    if let Ok(url) = Url::parse(trimmed)
+        && !url.cannot_be_a_base()
+    {
+        let (scheme, authority) = canonical_storage_key(&url);
+        let path = url.path().trim_end_matches('/');
+        return format!("{scheme}://{authority}{path}");
+    }
+    let trimmed = trimmed.trim_end_matches('/');
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_string();
+    };
+    let normalized_scheme = canonical_storage_scheme(scheme);
+    let normalized_rest = match rest.split_once('/') {
+        Some((authority, path)) => format!(
+            "{}/{path}",
+            canonical_storage_authority(&normalized_scheme, authority)
+        ),
+        None => canonical_storage_authority(&normalized_scheme, rest).into_owned(),
+    };
+    format!("{normalized_scheme}://{normalized_rest}")
 }
 
 /// The access level of a storage credential issued by a catalog.
@@ -128,7 +191,10 @@ pub struct ScopedTableStorageCredentials {
 mod tests {
     use std::borrow::Cow;
 
-    use super::canonical_storage_scheme;
+    use super::{
+        canonical_storage_authority, canonical_storage_key, canonical_storage_location,
+        canonical_storage_scheme,
+    };
 
     #[test]
     fn canonical_storage_scheme_normalizes_aliases_and_case() {
@@ -162,5 +228,63 @@ mod tests {
             Cow::Borrowed("file")
         ));
         assert!(matches!(canonical_storage_scheme("HTTP"), Cow::Owned(_)));
+    }
+
+    #[test]
+    fn canonical_storage_authority_and_location_preserve_s3_case_and_fold_gcs_azure_hosts()
+    -> Result<(), url::ParseError> {
+        // S3 preserves exact bucket case while folding scheme aliases.
+        assert_eq!(
+            canonical_storage_authority("s3", "TestBucket").as_ref(),
+            "TestBucket"
+        );
+        assert_eq!(
+            canonical_storage_location("s3a://TestBucket/wh/tbl/"),
+            "s3://TestBucket/wh/tbl"
+        );
+        assert_eq!(
+            canonical_storage_location("S3N://TestBucket/wh/tbl"),
+            "s3://TestBucket/wh/tbl"
+        );
+        assert_ne!(
+            canonical_storage_location("s3://TestBucket/wh/tbl"),
+            canonical_storage_location("s3://testbucket/wh/tbl")
+        );
+
+        // GCS folds gcs -> gs and lowercases bucket/host.
+        assert_eq!(
+            canonical_storage_location("gcs://MyBucket/wh/tbl/"),
+            "gs://mybucket/wh/tbl"
+        );
+        assert_eq!(
+            canonical_storage_location("GS://mybucket/wh/tbl"),
+            "gs://mybucket/wh/tbl"
+        );
+
+        // ADLS / WASB fold scheme aliases and lowercase host while preserving container/userinfo case.
+        assert_eq!(
+            canonical_storage_location(
+                "abfss://MyContainer@MyAccount.dfs.core.windows.net/wh/tbl/"
+            ),
+            "abfs://MyContainer@myaccount.dfs.core.windows.net/wh/tbl"
+        );
+        assert_eq!(
+            canonical_storage_location(
+                "wasbs://MyContainer@MyAccount.blob.core.windows.net/wh/tbl/"
+            ),
+            "wasb://MyContainer@myaccount.blob.core.windows.net/wh/tbl"
+        );
+
+        let url = url::Url::parse("s3a://TestBucket/a")?;
+        assert_eq!(
+            canonical_storage_key(&url),
+            ("s3".to_string(), "TestBucket".to_string())
+        );
+        let gcs_url = url::Url::parse("gcs://MyBucket/a")?;
+        assert_eq!(
+            canonical_storage_key(&gcs_url),
+            ("gs".to_string(), "mybucket".to_string())
+        );
+        Ok(())
     }
 }
