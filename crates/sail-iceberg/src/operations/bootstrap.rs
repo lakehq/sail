@@ -217,7 +217,12 @@ pub(crate) async fn prepare_bootstrap_snapshot_for_commit(
     .with_partition_specs(table_metadata.partition_specs.clone())
     .with_row_lineage_start_row_id(row_lineage_start_row_id)
     .with_write_path_mode(WritePathMode::Absolute)
-    .with_commit_target(commit_info.commit_target.clone(), Some(table_metadata));
+    .with_commit_target(
+        commit_info
+            .map(|info| info.commit_target.clone())
+            .unwrap_or_default(),
+        Some(table_metadata),
+    );
 
     let update_kind = if let Some(commit_info) = commit_info {
         snapshot_producer = snapshot_producer

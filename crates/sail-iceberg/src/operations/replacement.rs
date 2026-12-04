@@ -2760,6 +2760,7 @@ mod tests {
         let schema1 = ArrowSchema::new(vec![Field::new("id", DataType::Int64, false)]);
         let replacement1 = prepare_replacement(&url, create_catalog, None, None, &schema1)?;
         let commit1 = IcebergCommitInfo {
+            commit_target: Default::default(),
             snapshot_properties: Default::default(),
             table_uri: url.to_string(),
             row_count: 0,
