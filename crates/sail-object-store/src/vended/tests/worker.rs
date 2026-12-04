@@ -316,9 +316,20 @@ async fn concurrent_multi_owner_routes_sharing_prefix_do_not_evict_each_other() 
         .apply_routes(&early_registry, &second, &fetch)
         .unwrap();
     late.apply_routes(&late_registry, &second, &fetch).unwrap();
+    let location_prefix = VendedObjectStores::prefix(&location).unwrap();
+    let location_key = VendedObjectStores::key(&location);
     for stores in [&session, &early, &late] {
         assert!(stores.contains(&location, "a"));
-        assert!(stores.contains(&location, "b"));
+        assert!(!stores.contains(&location, "b"));
+        assert!(
+            stores
+                .stores
+                .lock()
+                .unwrap()
+                .get(&location_key)
+                .unwrap()
+                .has_route(&location_prefix, "b")
+        );
         assert_eq!(stores.session().routes.len(), 2);
     }
     let request = |owner: &str, loc: &Url| StorageCredentialsRequest {

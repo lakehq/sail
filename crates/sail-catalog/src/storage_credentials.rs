@@ -27,6 +27,25 @@ const NOT_ISSUED_TTL: Duration = Duration::from_secs(300);
 /// which may be resolved soon.
 const FAILED_TTL: Duration = Duration::from_secs(15);
 
+/// Normalizes a storage location into the route URL registered with
+/// [`VendedObjectStores`], whose [`object_store::path::Path::from_url_path`] prefix
+/// matches the exact `Path` emitted by the table format's storage I/O.
+///
+/// - [`LakehouseFormat::Delta`]: `sail-delta-lake` converts URLs with
+///   `Path::from_url_path(url.path())`, so `Url::parse(location)` matches directly.
+/// - [`LakehouseFormat::Iceberg`]: `sail-iceberg::utils::url_to_object_path` parses
+///   `url.path()` verbatim with `Path::parse` without percent-decoding. Escaping `%`
+///   to `%25` in `url.path()` cancels `VendedObjectStores`'s `Path::from_url_path`
+///   decode so the registered prefix equals `Path::parse(url.path())` literally.
+fn storage_route_url(location: &str, format: &LakehouseFormat) -> Option<Url> {
+    let mut url = Url::parse(location).ok()?;
+    if *format == LakehouseFormat::Iceberg && !url.cannot_be_a_base() && url.path().contains('%') {
+        let escaped = url.path().replace('%', "%25");
+        url.set_path(&escaped);
+    }
+    Some(url)
+}
+
 /// Formats a fully-qualified table name (`[catalog, db..., table]`) into an owner key.
 ///
 /// For case-insensitive catalogs (such as Unity Catalog), database and table segments are
@@ -319,7 +338,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             let prepared = entries
                 .into_iter()
                 .filter_map(|entry| {
-                    let url = Url::parse(&entry.location).ok()?;
+                    let url = storage_route_url(&entry.location, &execution.format)?;
                     let s3_defaults = entry.credentials.credential.s3_endpoint().cloned();
                     let fetch = make_fetch(entry.location, staging_table_id.clone(), s3_defaults);
                     Some((url, entry.credentials, fetch))
@@ -340,7 +359,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             let Some(location) = location.or(execution.table_identity.table_uri.as_deref()) else {
                 return Ok(());
             };
-            let Ok(url) = Url::parse(location) else {
+            let Some(url) = storage_route_url(location, &execution.format) else {
                 return Ok(());
             };
             let requested_access = match execution.operation {
@@ -1351,5 +1370,231 @@ mod tests {
             session.requests(),
             vec![StorageAccess::Read, StorageAccess::ReadWrite]
         );
+    }
+
+    #[test]
+    fn storage_route_url_matches_delta_and_iceberg_path_conventions() {
+        let cases = [
+            ("s3://b/my table", "my table", "my%20table"),
+            ("s3://b/my%20table", "my table", "my%20table"),
+            ("s3://b/my%2520table", "my%20table", "my%2520table"),
+            ("s3://b/café", "café", "caf%C3%A9"),
+            ("s3://b/slash%2Ftable", "slash/table", "slash%2Ftable"),
+        ];
+
+        for (location, expected_delta, expected_iceberg) in cases {
+            let delta_url = storage_route_url(location, &LakehouseFormat::Delta).unwrap();
+            let delta_path = Path::from_url_path(delta_url.path()).unwrap();
+            assert_eq!(delta_path.as_ref(), expected_delta, "delta loc={location}");
+
+            let iceberg_url = storage_route_url(location, &LakehouseFormat::Iceberg).unwrap();
+            let iceberg_path = Path::from_url_path(iceberg_url.path()).unwrap();
+            assert_eq!(
+                iceberg_path.as_ref(),
+                expected_iceberg,
+                "iceberg loc={location}"
+            );
+
+            // Iceberg's registered prefix must equal `Path::parse(Url::parse(loc).path())`
+            // verbatim (matching `sail-iceberg::utils::url_to_object_path`).
+            let raw_parsed = Url::parse(location).unwrap();
+            let iceberg_io_path = Path::parse(raw_parsed.path().trim_start_matches('/')).unwrap();
+            assert_eq!(iceberg_path, iceberg_io_path, "iceberg io loc={location}");
+        }
+
+        // `my%2520table` and `my table` produce distinct exact Iceberg prefixes with zero collision.
+        let pct25 = Path::from_url_path(
+            storage_route_url("s3://b/my%2520table", &LakehouseFormat::Iceberg)
+                .unwrap()
+                .path(),
+        )
+        .unwrap();
+        let space = Path::from_url_path(
+            storage_route_url("s3://b/my table", &LakehouseFormat::Iceberg)
+                .unwrap()
+                .path(),
+        )
+        .unwrap();
+        assert_eq!(pct25.as_ref(), "my%2520table");
+        assert_eq!(space.as_ref(), "my%20table");
+        assert_ne!(pct25, space);
+
+        // `slash%2Ftable` stays a single path segment on Iceberg instead of splitting on `/`.
+        let slash_iceberg = Path::from_url_path(
+            storage_route_url("s3://b/slash%2Ftable", &LakehouseFormat::Iceberg)
+                .unwrap()
+                .path(),
+        )
+        .unwrap();
+        assert_eq!(slash_iceberg.parts().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn iceberg_percent_and_space_tables_route_independently_and_refresh_raw_location() {
+        use sail_common_datafusion::catalog::StorageCredential;
+
+        const LOC_PCT25: &str = "memory:///ice/db/my%2520table";
+        const LOC_SPACE: &str = "memory:///ice/db/my table";
+        const LOC_UTF8: &str = "memory:///ice/db/café";
+        const LOC_SLASH: &str = "memory:///ice/db/slash%2Ftable";
+
+        let provider = Arc::new(
+            ManagedDeltaCatalog::with_credentials(LOC_PCT25, issued_storage_credentials)
+                .with_case_insensitive_identifiers(false),
+        );
+        let manager = single_catalog_manager(provider.clone()).unwrap();
+        let pct25_store = Arc::new(InMemory::new());
+        let space_store = Arc::new(InMemory::new());
+        let utf8_store = Arc::new(InMemory::new());
+        let slash_store = Arc::new(InMemory::new());
+        let fetches: Arc<Mutex<Vec<(String, StorageCredentialFetch)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let factory: VendedStoreFactory = {
+            let (pct25_store, space_store, utf8_store, slash_store, fetches) = (
+                Arc::clone(&pct25_store),
+                Arc::clone(&space_store),
+                Arc::clone(&utf8_store),
+                Arc::clone(&slash_store),
+                Arc::clone(&fetches),
+            );
+            Arc::new(move |request| {
+                let key = match request.kind {
+                    StorageCredential::S3 { access_key_id, .. } => access_key_id.as_str(),
+                    _ => {
+                        return Err(object_store::Error::Generic {
+                            store: "test",
+                            source: "expected S3 test credential".into(),
+                        });
+                    }
+                };
+                fetches
+                    .lock()
+                    .unwrap()
+                    .push((key.to_string(), request.fetch));
+                match key {
+                    "KEY_PCT25" => Ok(Arc::clone(&pct25_store) as Arc<dyn ObjectStore>),
+                    "KEY_SPACE" => Ok(Arc::clone(&space_store) as Arc<dyn ObjectStore>),
+                    "KEY_UTF8" => Ok(Arc::clone(&utf8_store) as Arc<dyn ObjectStore>),
+                    "KEY_SLASH" => Ok(Arc::clone(&slash_store) as Arc<dyn ObjectStore>),
+                    other => Err(object_store::Error::Generic {
+                        store: "test",
+                        source: format!("unexpected key: {other}").into(),
+                    }),
+                }
+            })
+        };
+
+        let config = SessionConfig::new()
+            .with_extension(Arc::new(manager))
+            .with_extension(Arc::new(VendedObjectStores::with_factory(factory)));
+        let ctx = SessionContext::new_with_config(config);
+        let default_store = Arc::new(InMemory::new());
+        ctx.runtime_env().register_object_store(
+            &Url::parse("memory:///").unwrap(),
+            Arc::clone(&default_store) as Arc<dyn ObjectStore>,
+        );
+
+        let make_exec = |table: Vec<String>, loc: &str| {
+            LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("iceberg_rest".to_string()),
+                table,
+                CatalogTableIdentity {
+                    table_id: None,
+                    table_uri: Some(loc.to_string()),
+                },
+                LakehouseOperation::Read,
+                LakehouseFormat::Iceberg,
+                LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: TableLifecycle::Managed,
+                    pointer: MetadataPointerAuthority::IcebergRest,
+                    commit: CommitAuthority::IcebergRestCommit,
+                },
+                ScanAuthority::ClientLakeSource,
+            )
+        };
+        let make_creds = |key: &str, expires_at_ms: Option<i64>| TableStorageCredentials {
+            credential: StorageCredential::S3 {
+                access_key_id: key.to_string(),
+                secret_access_key: "secret".to_string(),
+                session_token: None,
+                endpoint: None,
+            },
+            expires_at_ms,
+            access: StorageAccess::ReadWrite,
+        };
+
+        // Install `my%2520table` BEFORE `my table` (plus UTF-8 and `%2F` tables).
+        for (tbl_name, loc, key, expires) in [
+            ("tbl_pct25", LOC_PCT25, "KEY_PCT25", Some(1)),
+            ("tbl_space", LOC_SPACE, "KEY_SPACE", Some(1)),
+            ("tbl_utf8", LOC_UTF8, "KEY_UTF8", None),
+            ("tbl_slash", LOC_SLASH, "KEY_SLASH", None),
+        ] {
+            let tbl = vec!["default".to_string(), tbl_name.to_string()];
+            install_execution_storage_credentials(
+                &ctx,
+                &tbl,
+                Some(loc),
+                &make_exec(tbl.clone(), loc),
+                None,
+                None,
+                InitialStorageCredentials::from_single(loc, make_creds(key, expires)),
+            )
+            .await
+            .unwrap();
+        }
+
+        let store = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&Url::parse("memory:///").unwrap())
+            .unwrap();
+
+        let pct25_path = Path::parse("ice/db/my%2520table/metadata/v1.json").unwrap();
+        let space_path = Path::parse("ice/db/my%20table/metadata/v1.json").unwrap();
+        let utf8_path = Path::parse("ice/db/caf%C3%A9/metadata/v1.json").unwrap();
+        let slash_path = Path::parse("ice/db/slash%2Ftable/metadata/v1.json").unwrap();
+
+        store.put(&pct25_path, "pct25".into()).await.unwrap();
+        store.put(&space_path, "space".into()).await.unwrap();
+        store.put(&utf8_path, "utf8".into()).await.unwrap();
+        store.put(&slash_path, "slash".into()).await.unwrap();
+
+        assert!(pct25_store.get(&pct25_path).await.is_ok());
+        assert!(space_store.get(&pct25_path).await.is_err());
+
+        assert!(space_store.get(&space_path).await.is_ok());
+        assert!(pct25_store.get(&space_path).await.is_err());
+
+        assert!(utf8_store.get(&utf8_path).await.is_ok());
+        assert!(slash_store.get(&slash_path).await.is_ok());
+        assert!(default_store.get(&space_path).await.is_err());
+
+        // Expired credential refreshes must send the original unescaped `location` string
+        // to the catalog, NOT the escaped route URL.
+        let pct25_fetch = fetches
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == "KEY_PCT25")
+            .unwrap()
+            .1
+            .clone();
+        let space_fetch = fetches
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == "KEY_SPACE")
+            .unwrap()
+            .1
+            .clone();
+        let _ = pct25_fetch(StorageAccess::ReadWrite).await;
+        let _ = space_fetch(StorageAccess::ReadWrite).await;
+
+        let requests = provider.credential_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1.location, LOC_PCT25);
+        assert_eq!(requests[1].1.location, LOC_SPACE);
     }
 }

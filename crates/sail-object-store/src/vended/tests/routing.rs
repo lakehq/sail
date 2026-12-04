@@ -21,7 +21,7 @@ use url::Url;
 
 use super::{
     counting_fetch, endpoint_url, key_routed_factory, memory_stores, now_ms, paths, read_bytes,
-    registry, s3_credentials, s3_credentials_with_endpoint, upload_multipart,
+    registry, s3_credentials, s3_credentials_with_endpoint, session_fetch, upload_multipart,
 };
 use crate::vended::routing::{DELETE_GROUP_SIZE, PrefixRoutingObjectStore, explain_not_issued};
 use crate::vended::{
@@ -172,12 +172,16 @@ async fn routing_store_routes_by_prefix_and_operation() {
     );
     assert!(store.has_route(&Path::from("data/items"), "a"));
     assert!(store.has_route(&Path::from("data/items"), "c"));
+    assert!(!store.is_active_route(&Path::from("data/items"), "a"));
+    assert!(store.is_active_route(&Path::from("data/items"), "c"));
     assert!(store.get(&path).await.is_err());
 
     // Removing owner "c" restores owner "a"'s route cleanly.
     store.remove_routes("c");
     assert!(store.has_route(&Path::from("data/items"), "a"));
+    assert!(store.is_active_route(&Path::from("data/items"), "a"));
     assert!(!store.has_route(&Path::from("data/items"), "c"));
+    assert!(!store.is_active_route(&Path::from("data/items"), "c"));
     assert_eq!(read_bytes(&store, &path).await, b"read");
 
     // Replacing the same owner's route replaces only that owner.
@@ -1217,76 +1221,330 @@ async fn invalidate_not_issued_from_error_matches_only_reporting_table() {
 }
 
 #[tokio::test]
-async fn prefix_routing_matches_percent_encoded_and_decoded_paths_for_spaces_and_utf8() {
+async fn prefix_routing_matches_exact_prefixes_without_percent_decoding() {
     let default_store = Arc::new(InMemory::new());
     let ancestor_store = Arc::new(InMemory::new());
+    let pct25_store = Arc::new(InMemory::new());
+    let pct20_store = Arc::new(InMemory::new());
     let space_store = Arc::new(InMemory::new());
-    let utf8_store = Arc::new(InMemory::new());
+    let utf8_encoded_store = Arc::new(InMemory::new());
+    let utf8_decoded_store = Arc::new(InMemory::new());
+    let slash_encoded_store = Arc::new(InMemory::new());
+    let slash_nested_store = Arc::new(InMemory::new());
     let routing = PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
 
-    let ancestor_url = Url::parse("s3://bucket/ice/db").unwrap();
-    let space_url = Url::parse("s3://bucket/ice/db/sp4/my table").unwrap();
-    let utf8_url = Url::parse("s3://bucket/ice/db/sp5/café").unwrap();
+    // Register exact prefixes in varying orders, including `%`-containing prefixes
+    // registered before decoded prefixes, to verify pure exact prefix matching with
+    // zero cross-prefix collisions.
+    let routes: [(Path, &str, Arc<InMemory>); 8] = [
+        (
+            Path::parse("ice/db").unwrap(),
+            "ancestor",
+            Arc::clone(&ancestor_store),
+        ),
+        (
+            Path::parse("ice/db/my%2520table").unwrap(),
+            "pct25_tbl",
+            Arc::clone(&pct25_store),
+        ),
+        (
+            Path::parse("ice/db/my%20table").unwrap(),
+            "pct20_tbl",
+            Arc::clone(&pct20_store),
+        ),
+        (
+            Path::parse("ice/db/my table").unwrap(),
+            "space_tbl",
+            Arc::clone(&space_store),
+        ),
+        (
+            Path::parse("ice/db/caf%C3%A9").unwrap(),
+            "utf8_encoded_tbl",
+            Arc::clone(&utf8_encoded_store),
+        ),
+        (
+            Path::parse("ice/db/café").unwrap(),
+            "utf8_decoded_tbl",
+            Arc::clone(&utf8_decoded_store),
+        ),
+        (
+            Path::parse("ice/db/slash%2Ftable").unwrap(),
+            "slash_encoded_tbl",
+            Arc::clone(&slash_encoded_store),
+        ),
+        (
+            Path::parse("ice/db/slash/table").unwrap(),
+            "slash_nested_tbl",
+            Arc::clone(&slash_nested_store),
+        ),
+    ];
+    for (prefix, owner, store) in &routes {
+        routing.set_route(
+            prefix.clone(),
+            owner,
+            Arc::clone(store) as Arc<dyn ObjectStore>,
+            Arc::clone(store) as Arc<dyn ObjectStore>,
+        );
+    }
 
-    routing.set_route(
-        Path::from_url_path(ancestor_url.path()).unwrap(),
-        "ancestor",
-        Arc::clone(&ancestor_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&ancestor_store) as Arc<dyn ObjectStore>,
-    );
-    routing.set_route(
-        Path::from_url_path(space_url.path()).unwrap(),
+    let checks: [(Path, &Arc<InMemory>); 7] = [
+        (
+            Path::parse("ice/db/my%2520table/metadata/v1.json").unwrap(),
+            &pct25_store,
+        ),
+        (
+            Path::parse("ice/db/my%20table/metadata/v1.json").unwrap(),
+            &pct20_store,
+        ),
+        (
+            Path::parse("ice/db/my table/part-0.parquet").unwrap(),
+            &space_store,
+        ),
+        (
+            Path::parse("ice/db/caf%C3%A9/metadata/v1.json").unwrap(),
+            &utf8_encoded_store,
+        ),
+        (
+            Path::parse("ice/db/café/part-0.parquet").unwrap(),
+            &utf8_decoded_store,
+        ),
+        (
+            Path::parse("ice/db/slash%2Ftable/metadata/v1.json").unwrap(),
+            &slash_encoded_store,
+        ),
+        (
+            Path::parse("ice/db/slash/table/part-0.parquet").unwrap(),
+            &slash_nested_store,
+        ),
+    ];
+    let all_specific = [
+        &pct25_store,
+        &pct20_store,
+        &space_store,
+        &utf8_encoded_store,
+        &utf8_decoded_store,
+        &slash_encoded_store,
+        &slash_nested_store,
+    ];
+    for (path, expected_store) in &checks {
+        routing.put(path, "payload".into()).await.unwrap();
+        assert!(expected_store.get(path).await.is_ok(), "path={path}");
+        assert!(ancestor_store.get(path).await.is_err(), "path={path}");
+        assert!(default_store.get(path).await.is_err(), "path={path}");
+        for other in &all_specific {
+            if !Arc::ptr_eq(other, expected_store) {
+                assert!(other.get(path).await.is_err(), "path={path}");
+            }
+        }
+    }
+
+    // Without a matching exact route, percent-encoded paths do not decode to match
+    // a space-containing route; they fall through to the exact ancestor or default store.
+    let space_only =
+        PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
+    let isolated_space_store = Arc::new(InMemory::new());
+    space_only.set_route(
+        Path::parse("ice/db/my table").unwrap(),
         "space_tbl",
-        Arc::clone(&space_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&space_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&isolated_space_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&isolated_space_store) as Arc<dyn ObjectStore>,
     );
-    routing.set_route(
-        Path::from_url_path(utf8_url.path()).unwrap(),
-        "utf8_tbl",
-        Arc::clone(&utf8_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&utf8_store) as Arc<dyn ObjectStore>,
-    );
-
-    // 1. Delta-style decoded path (`Path::from_url_path`) routes to `space_store` / `utf8_store`.
-    let delta_space = Path::from_url_path("/ice/db/sp4/my%20table/part-0.parquet").unwrap();
-    routing
-        .put(&delta_space, "delta-space".into())
+    let encoded_path = Path::parse("ice/db/my%20table/file.parquet").unwrap();
+    space_only
+        .put(&encoded_path, "default".into())
         .await
         .unwrap();
-    assert!(space_store.get(&delta_space).await.is_ok());
-    assert!(ancestor_store.get(&delta_space).await.is_err());
+    assert!(default_store.get(&encoded_path).await.is_ok());
+    assert!(isolated_space_store.get(&encoded_path).await.is_err());
 
-    let delta_utf8 = Path::from_url_path("/ice/db/sp5/caf%C3%A9/part-0.parquet").unwrap();
-    routing.put(&delta_utf8, "delta-utf8".into()).await.unwrap();
-    assert!(utf8_store.get(&delta_utf8).await.is_ok());
-    assert!(ancestor_store.get(&delta_utf8).await.is_err());
-
-    // 2. Iceberg-style percent-preserved path (`Path::parse`) ALSO routes to the more-specific
-    //    `space_store` / `utf8_store` rather than falling back to `ancestor_store` or `default_store`.
-    let iceberg_space = Path::parse("ice/db/sp4/my%20table/metadata/v1.metadata.json").unwrap();
-    routing
-        .put(&iceberg_space, "ice-space".into())
-        .await
-        .unwrap();
-    assert!(space_store.get(&iceberg_space).await.is_ok());
-    assert!(ancestor_store.get(&iceberg_space).await.is_err());
-    assert!(default_store.get(&iceberg_space).await.is_err());
-    assert_eq!(read_bytes(&routing, &iceberg_space).await, b"ice-space");
-
-    let iceberg_utf8 = Path::parse("ice/db/sp5/caf%C3%A9/metadata/v1.metadata.json").unwrap();
-    routing.put(&iceberg_utf8, "ice-utf8".into()).await.unwrap();
-    assert!(utf8_store.get(&iceberg_utf8).await.is_ok());
-    assert!(ancestor_store.get(&iceberg_utf8).await.is_err());
-    assert!(default_store.get(&iceberg_utf8).await.is_err());
-
-    // 3. Encoded dot-traversal (`%2e%2e`) fails `Path::from_url_path` and never hijacks another route.
-    let traversal = Path::parse("other/%2e%2e/ice/db/sp4/my%20table/x.parquet").unwrap();
+    // Encoded dot-traversal never matches any route.
+    let traversal = Path::parse("other/%2e%2e/ice/db/my%20table/x.parquet").unwrap();
     routing
         .put(&traversal, "default-only".into())
         .await
         .unwrap();
     assert!(default_store.get(&traversal).await.is_ok());
+    assert!(pct20_store.get(&traversal).await.is_err());
     assert!(space_store.get(&traversal).await.is_err());
+}
+
+#[tokio::test]
+async fn reloading_shadowed_owner_promotes_route_on_driver_and_worker() {
+    let location = Url::parse("s3://bucket/shared/tbl").unwrap();
+    let path = Path::parse("shared/tbl/metadata/v1.json").unwrap();
+
+    let driver_store1 = Arc::new(InMemory::new());
+    let driver_store2 = Arc::new(InMemory::new());
+    driver_store1
+        .put(&path, "from-owner1".into())
+        .await
+        .unwrap();
+    driver_store2
+        .put(&path, "from-owner2".into())
+        .await
+        .unwrap();
+
+    let driver_factory = key_routed_factory(
+        vec![
+            ("key-owner1", Arc::clone(&driver_store1)),
+            ("key-owner2", Arc::clone(&driver_store2)),
+        ],
+        None,
+    );
+    let driver = Arc::new(VendedObjectStores::with_factory(driver_factory));
+    let driver_registry = registry();
+    let (fetch, _) = counting_fetch(None);
+    let cred = |key: &str| TableStorageCredentials {
+        access: StorageAccess::ReadWrite,
+        ..s3_credentials(key, None)
+    };
+
+    let worker_store1 = Arc::new(InMemory::new());
+    let worker_store2 = Arc::new(InMemory::new());
+    worker_store1
+        .put(&path, "worker-owner1".into())
+        .await
+        .unwrap();
+    worker_store2
+        .put(&path, "worker-owner2".into())
+        .await
+        .unwrap();
+    let worker_factory = key_routed_factory(
+        vec![
+            ("key-owner1", Arc::clone(&worker_store1)),
+            ("key-owner2", Arc::clone(&worker_store2)),
+        ],
+        None,
+    );
+    let worker = VendedObjectStores::with_factory(worker_factory);
+    let worker_registry = registry();
+    let (worker_fetch, _) = session_fetch(&driver);
+
+    // 1. owner1 installs first (version 1).
+    driver
+        .install_all(
+            &driver_registry,
+            "owner1",
+            vec![(location.clone(), cred("key-owner1"), fetch.clone())],
+        )
+        .unwrap();
+    assert_eq!(driver.routes_version(), 1);
+    assert!(driver.contains(&location, "owner1"));
+    assert_eq!(
+        read_bytes(
+            driver_registry.get_store(&location).unwrap().as_ref(),
+            &path
+        )
+        .await,
+        b"from-owner1"
+    );
+
+    // 2. owner2 installs on the exact same prefix, shadowing owner1 (version 2).
+    driver
+        .install_all(
+            &driver_registry,
+            "owner2",
+            vec![(location.clone(), cred("key-owner2"), fetch.clone())],
+        )
+        .unwrap();
+    assert_eq!(driver.routes_version(), 2);
+    assert!(!driver.contains(&location, "owner1"));
+    assert!(driver.contains(&location, "owner2"));
+    assert_eq!(
+        read_bytes(
+            driver_registry.get_store(&location).unwrap().as_ref(),
+            &path
+        )
+        .await,
+        b"from-owner2"
+    );
+
+    worker
+        .apply_routes(
+            &worker_registry,
+            driver.routes().unwrap().as_ref(),
+            &worker_fetch,
+        )
+        .unwrap();
+    assert_eq!(
+        read_bytes(
+            worker_registry.get_store(&location).unwrap().as_ref(),
+            &path
+        )
+        .await,
+        b"worker-owner2"
+    );
+
+    // 3. Reloading shadowed owner1 with compatible credentials must NOT reuse in place:
+    //    it promotes owner1 back to active and bumps routes_version for workers.
+    driver
+        .install_all(
+            &driver_registry,
+            "owner1",
+            vec![(location.clone(), cred("key-owner1"), fetch.clone())],
+        )
+        .unwrap();
+    assert_eq!(driver.routes_version(), 3);
+    assert!(driver.contains(&location, "owner1"));
+    assert!(!driver.contains(&location, "owner2"));
+    assert_eq!(
+        read_bytes(
+            driver_registry.get_store(&location).unwrap().as_ref(),
+            &path
+        )
+        .await,
+        b"from-owner1"
+    );
+
+    // Existing worker updates cleanly to route to owner1.
+    worker
+        .apply_routes(
+            &worker_registry,
+            driver.routes().unwrap().as_ref(),
+            &worker_fetch,
+        )
+        .unwrap();
+    assert_eq!(
+        read_bytes(
+            worker_registry.get_store(&location).unwrap().as_ref(),
+            &path
+        )
+        .await,
+        b"worker-owner1"
+    );
+
+    // A fresh worker applying the latest snapshot also sees owner1 as active.
+    let fresh_worker_factory = key_routed_factory(
+        vec![
+            ("key-owner1", Arc::clone(&worker_store1)),
+            ("key-owner2", Arc::clone(&worker_store2)),
+        ],
+        None,
+    );
+    let fresh_worker = VendedObjectStores::with_factory(fresh_worker_factory);
+    let fresh_registry = registry();
+    fresh_worker
+        .apply_routes(
+            &fresh_registry,
+            driver.routes().unwrap().as_ref(),
+            &worker_fetch,
+        )
+        .unwrap();
+    assert_eq!(
+        read_bytes(fresh_registry.get_store(&location).unwrap().as_ref(), &path).await,
+        b"worker-owner1"
+    );
+
+    // 4. Reloading owner1 again while it is already active reuses in place without a version bump.
+    driver
+        .install_all(
+            &driver_registry,
+            "owner1",
+            vec![(location.clone(), cred("key-owner1"), fetch)],
+        )
+        .unwrap();
+    assert_eq!(driver.routes_version(), 3);
+    assert!(driver.contains(&location, "owner1"));
 }
 
 #[tokio::test]
@@ -1341,61 +1599,4 @@ async fn invalidate_not_issued_from_error_handles_truncated_4kib_reason() {
     assert!(!stores.is_not_issued(&loc_a, "owner_a", StorageAccess::ReadWrite));
     assert!(stores.is_not_issued(&loc_b, "owner_b", StorageAccess::ReadWrite));
     assert!(stores.is_not_issued(&loc_c, "owner_c", StorageAccess::ReadWrite));
-}
-
-#[tokio::test]
-async fn prefix_routing_prefers_exact_literal_route_over_percent_decoded_fallback() {
-    let default_store = Arc::new(InMemory::new());
-    let literal_store = Arc::new(InMemory::new());
-    let space_store = Arc::new(InMemory::new());
-    let routing = PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
-
-    // Literal `%20` prefix is registered FIRST (lower seq); decoded space prefix is registered
-    // SECOND (higher seq).
-    let literal_url = Url::parse("s3://bucket/ice/db/my%2520table").unwrap();
-    let space_url = Url::parse("s3://bucket/ice/db/my table").unwrap();
-    let literal_prefix = Path::from_url_path(literal_url.path()).unwrap();
-    let space_prefix = Path::from_url_path(space_url.path()).unwrap();
-    assert_eq!(literal_prefix.as_ref(), "ice/db/my%20table");
-    assert_eq!(space_prefix.as_ref(), "ice/db/my table");
-
-    routing.set_route(
-        literal_prefix,
-        "literal_owner",
-        Arc::clone(&literal_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&literal_store) as Arc<dyn ObjectStore>,
-    );
-    routing.set_route(
-        space_prefix.clone(),
-        "space_owner",
-        Arc::clone(&space_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&space_store) as Arc<dyn ObjectStore>,
-    );
-
-    // 1. Exact literal match wins over later-inserted percent-decoded route.
-    let encoded_path = Path::parse("ice/db/my%20table/file.parquet").unwrap();
-    routing
-        .put(&encoded_path, "literal-wins".into())
-        .await
-        .unwrap();
-    assert!(literal_store.get(&encoded_path).await.is_ok());
-    assert!(space_store.get(&encoded_path).await.is_err());
-
-    // 2. When ONLY `ice/db/my table` is registered, Iceberg's percent-preserved path still
-    //    falls back to matching the decoded route.
-    let space_only_routing =
-        PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
-    let space_only_store = Arc::new(InMemory::new());
-    space_only_routing.set_route(
-        space_prefix,
-        "space_owner",
-        Arc::clone(&space_only_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&space_only_store) as Arc<dyn ObjectStore>,
-    );
-    space_only_routing
-        .put(&encoded_path, "decoded-fallback".into())
-        .await
-        .unwrap();
-    assert!(space_only_store.get(&encoded_path).await.is_ok());
-    assert!(default_store.get(&encoded_path).await.is_err());
 }

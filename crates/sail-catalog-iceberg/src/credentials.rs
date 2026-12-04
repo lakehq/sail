@@ -31,10 +31,11 @@ enum NormalizedPrefix {
     /// Scheme-only prefix such as `"s3"`, `"s3a"`, `"s3://"`, `"gs"`, `"abfss://"`.
     SchemeOnly(String),
     /// Full URL prefix with equivalent schemes normalized, authority case preserved,
-    /// trailing slashes stripped, and path segments percent-decoded.
+    /// trailing slashes stripped, and both raw and percent-decoded path segments retained.
     Url {
         scheme: String,
         authority: String,
+        raw_segments: Vec<String>,
         segments: Vec<String>,
     },
 }
@@ -114,22 +115,25 @@ fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
         if authority.is_empty() {
             return None;
         }
-        let segments = if raw_path.is_empty() {
-            Vec::new()
+        let (raw_segments, segments) = if raw_path.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
+            let mut raw = Vec::new();
             let mut decoded_segments = Vec::new();
             for segment in raw_path.split('/') {
                 let decoded = decode_percent_segment(segment);
                 if decoded == "." || decoded == ".." {
                     return None;
                 }
+                raw.push(segment.to_string());
                 decoded_segments.push(decoded);
             }
-            decoded_segments
+            (raw, decoded_segments)
         };
         return Some(NormalizedPrefix::Url {
             scheme: normalized_scheme,
             authority: authority.to_string(),
+            raw_segments,
             segments,
         });
     }
@@ -144,29 +148,36 @@ fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
 
 /// Returns a specificity rank if `prefix` covers `target` on a path segment boundary.
 ///
-/// Full URL prefixes always outrank scheme-only prefixes, and longer URL prefixes
-/// outrank shorter ancestors.
-fn prefix_covers(prefix: &NormalizedPrefix, target: &NormalizedPrefix) -> Option<(u8, usize)> {
+/// Full URL prefixes always outrank scheme-only prefixes, longer URL prefixes outrank
+/// shorter ancestors, and exact raw-segment matches outrank percent-decoded fallback
+/// matches of the same length.
+fn prefix_covers(
+    prefix: &NormalizedPrefix,
+    target: &NormalizedPrefix,
+) -> Option<(u8, usize, bool)> {
     match (prefix, target) {
         (NormalizedPrefix::SchemeOnly(p_scheme), target) if target.scheme() == p_scheme => {
-            Some((0, p_scheme.len()))
+            Some((0, p_scheme.len(), false))
         }
         (
             NormalizedPrefix::Url {
                 scheme: p_scheme,
                 authority: p_authority,
+                raw_segments: p_raw_segments,
                 segments: p_segments,
             },
             NormalizedPrefix::Url {
                 scheme: t_scheme,
                 authority: t_authority,
+                raw_segments: t_raw_segments,
                 segments: t_segments,
             },
         ) if p_scheme == t_scheme
             && p_authority == t_authority
             && t_segments.starts_with(p_segments) =>
         {
-            Some((1, p_segments.len()))
+            let exact_raw = t_raw_segments.starts_with(p_raw_segments);
+            Some((1, p_segments.len(), exact_raw))
         }
         _ => None,
     }
@@ -473,7 +484,7 @@ pub(crate) fn extract_table_storage_credentials(
         return Ok(Vec::new());
     }
 
-    let mut best_table_match: Option<((u8, usize), TableStorageCredentials)> = None;
+    let mut best_table_match: Option<((u8, usize, bool), TableStorageCredentials)> = None;
     let mut additional: Vec<(NormalizedPrefix, ScopedTableStorageCredentials)> = Vec::new();
 
     if let Some(entries) = storage_credentials {
@@ -592,7 +603,7 @@ pub(crate) fn select_refreshed_storage_credential(
         return Ok(None);
     }
 
-    let mut best: Option<((u8, usize), TableStorageCredentials)> = None;
+    let mut best: Option<((u8, usize, bool), TableStorageCredentials)> = None;
     for entry in storage_credentials {
         let Some(entry_prefix) = parse_normalized_prefix(&entry.prefix) else {
             continue;
@@ -1745,5 +1756,104 @@ mod tests {
             .unwrap();
             assert!(res.is_empty(), "evil prefix must be rejected: {evil}");
         }
+    }
+
+    #[test]
+    fn exact_raw_segment_match_outranks_percent_decoded_fallback() {
+        fn s3_key(k: &str) -> [(&'static str, &str); 2] {
+            [
+                ("s3.access-key-id", k),
+                ("s3.secret-access-key", "secret-val"),
+            ]
+        }
+
+        let pct_entry = cred("s3://icebucket/ice/db/my%20table", &s3_key("KEY_PCT20"));
+        let space_entry = cred("s3://icebucket/ice/db/my table", &s3_key("KEY_SPACE"));
+        let ancestor_entry = cred("s3://icebucket/ice/db", &s3_key("KEY_ANCESTOR"));
+
+        for (target, expected_key) in [
+            ("s3://icebucket/ice/db/my%20table", "KEY_PCT20"),
+            ("s3://icebucket/ice/db/my table", "KEY_SPACE"),
+        ] {
+            for entries in [
+                vec![pct_entry.clone(), space_entry.clone()],
+                vec![space_entry.clone(), pct_entry.clone()],
+            ] {
+                let extracted = extract_table_storage_credentials(
+                    target,
+                    &HashMap::new(),
+                    None,
+                    Some(&entries),
+                )
+                .unwrap();
+                assert_eq!(extracted.len(), 1, "target={target}");
+                assert_eq!(extracted[0].location, target);
+                assert_eq!(
+                    extracted[0].credentials.credential,
+                    StorageCredential::S3 {
+                        access_key_id: expected_key.to_string(),
+                        secret_access_key: "secret-val".to_string(),
+                        session_token: None,
+                        endpoint: None,
+                    },
+                    "target={target}"
+                );
+
+                let refreshed = select_refreshed_storage_credential(
+                    target,
+                    &HashMap::new(),
+                    None,
+                    &entries,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    refreshed.credential,
+                    StorageCredential::S3 {
+                        access_key_id: expected_key.to_string(),
+                        secret_access_key: "secret-val".to_string(),
+                        session_token: None,
+                        endpoint: None,
+                    },
+                    "refresh target={target}"
+                );
+            }
+        }
+
+        // Longer percent-decoded match still outranks a shorter exact-raw ancestor.
+        let longer_wins = extract_table_storage_credentials(
+            "s3://icebucket/ice/db/my table",
+            &HashMap::new(),
+            None,
+            Some(&[ancestor_entry, pct_entry]),
+        )
+        .unwrap();
+        assert_eq!(longer_wins.len(), 1);
+        assert_eq!(
+            longer_wins[0].credentials.credential,
+            StorageCredential::S3 {
+                access_key_id: "KEY_PCT20".to_string(),
+                secret_access_key: "secret-val".to_string(),
+                session_token: None,
+                endpoint: None,
+            }
+        );
+
+        // Disjoint prefixes with identical decoded segments but different raw segments
+        // (`my%20table` vs `my table`) are preserved separately rather than deduplicated.
+        let disjoint = extract_table_storage_credentials(
+            "s3://icebucket/ice/db/other_table",
+            &HashMap::new(),
+            None,
+            Some(&[
+                cred("s3://icebucket/ice/db/my%20table", &s3_key("KEY_PCT20")),
+                cred("s3://icebucket/ice/db/my table", &s3_key("KEY_SPACE")),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(disjoint.len(), 2);
+        assert_eq!(disjoint[0].location, "s3://icebucket/ice/db/my%20table");
+        assert_eq!(disjoint[1].location, "s3://icebucket/ice/db/my table");
     }
 }
