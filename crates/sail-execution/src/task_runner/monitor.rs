@@ -16,6 +16,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::driver::TaskStatus;
 use crate::id::{TaskKey, TaskKeyDisplay};
+use crate::stream::error::TaskStreamError;
 use crate::task_runner::{TaskRunnerActor, TaskRunnerMessage};
 
 pub struct TaskMonitor {
@@ -136,8 +137,8 @@ impl TaskMonitor {
         TaskRunnerMessage::ReportTaskStatus {
             key,
             status,
-            message,
-            cause,
+            message: message.map(TaskStreamError::bound_message),
+            cause: cause.map(TaskStreamError::bound_cause),
             commit_messages: vec![],
         }
     }
@@ -480,6 +481,49 @@ mod tests {
         let (_, commit_messages) =
             task_status(TaskMonitor::with_commit_messages(status(), &messages))?;
         assert!(commit_messages.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounds_huge_message_and_cause_while_preserving_variant_and_retryability()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sail_common_datafusion::error::RemoteError;
+
+        use crate::stream::error::{MAX_STATUS_CAUSE_JSON_BYTES, MAX_STATUS_MESSAGE_BYTES};
+
+        let huge_cause = CommonErrorCause::CommitStateUnknown(format!(
+            "HEAD_MON:{}:TAIL_MON",
+            "\0".repeat(1024 * 1024)
+        ));
+        let stream = RecordBatchStreamAdapter::new(
+            Arc::new(Schema::empty()),
+            futures::stream::iter([Err(DataFusionError::External(Box::new(RemoteError {
+                cause: huge_cause,
+            })))]),
+        );
+        let TaskRunnerMessage::ReportTaskStatus {
+            status: TaskStatus::Failed,
+            message: Some(message),
+            cause: Some(cause),
+            ..
+        } = TaskMonitor::execute(task_key(), Box::pin(stream)).await
+        else {
+            return Err("expected failed task status with message and cause".into());
+        };
+        assert!(message.len() <= MAX_STATUS_MESSAGE_BYTES);
+        assert!(message.starts_with("task error:"));
+        assert!(message.contains("\n[truncated]\n"));
+        assert!(message.ends_with(":TAIL_MON"));
+
+        assert!(serde_json::to_string(&cause)?.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+        assert!(!cause.is_retryable());
+        assert!(matches!(
+            cause,
+            CommonErrorCause::CommitStateUnknown(text)
+                if text.starts_with("HEAD_MON:")
+                    && text.contains("\n[truncated]\n")
+                    && text.ends_with(":TAIL_MON")
+        ));
         Ok(())
     }
 }
