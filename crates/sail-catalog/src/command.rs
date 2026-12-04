@@ -583,6 +583,9 @@ impl CatalogCommand {
                 display.tables().to_record_batch(rows)?
             }
             CatalogCommand::DropTable { table, options } => {
+                if manager.try_drop_temporary_view(&table)? {
+                    return Ok(display.bools().to_record_batch(vec![true])?);
+                }
                 let runtime_env = ctx.runtime_env();
                 manager
                     .drop_table_with_cleanup(
@@ -1455,12 +1458,48 @@ fn local_table_dir(location: &str) -> CatalogResult<Option<std::path::PathBuf>> 
     Ok(Some(cwd.join(path)))
 }
 
+fn strip_trailing_separators(path: std::path::PathBuf) -> std::path::PathBuf {
+    if path.parent().is_none() {
+        return path;
+    }
+    let trimmed = path
+        .to_string_lossy()
+        .trim_end_matches(std::path::is_separator)
+        .to_string();
+    if trimmed.is_empty() {
+        path
+    } else {
+        std::path::PathBuf::from(trimmed)
+    }
+}
+
 async fn delete_managed_table_location(
     runtime_env: std::sync::Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     location: &str,
 ) -> CatalogResult<()> {
     if let Some(dir) = local_table_dir(location)? {
         tokio::task::spawn_blocking(move || {
+            let dir = strip_trailing_separators(dir);
+            let metadata = match std::fs::symlink_metadata(&dir) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    return Err(CatalogError::External(format!(
+                        "DROP TABLE cannot inspect table location {}: {e}",
+                        dir.display()
+                    )));
+                }
+            };
+            if metadata.file_type().is_symlink() || metadata.is_file() {
+                return match std::fs::remove_file(&dir) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(CatalogError::External(format!(
+                        "DROP TABLE failed to delete table location {}: {e}",
+                        dir.display()
+                    ))),
+                };
+            }
             let canonical = match std::fs::canonicalize(&dir) {
                 Ok(canonical) => canonical,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),

@@ -781,25 +781,31 @@ impl CatalogProvider for MemoryCatalogProvider {
             };
             let cleanup_location = cleanup_location.filter(|location| {
                 let target = canonical_location_key(location);
-                !databases.iter().any(|entry| {
+                let overlaps_other_table = databases.iter().any(|entry| {
                     let other_db = entry.key();
-                    entry
-                        .value()
-                        .tables
-                        .iter()
-                        .any(|(other_name, other_status)| {
-                            if other_db == &database && other_name == &table {
-                                return false;
-                            }
-                            matches!(
-                                &other_status.kind,
-                                TableKind::Table {
-                                    location: Some(other_loc),
-                                    ..
-                                } if canonical_location_key(other_loc) == target
-                            )
-                        })
-                })
+                    let db_value = entry.value();
+                    let protects_database_root =
+                        db_value.status.location.as_deref().is_some_and(|db_loc| {
+                            let db_key = canonical_location_key(db_loc);
+                            location_key_contains_or_equals(&target, &db_key)
+                        });
+                    if protects_database_root {
+                        return true;
+                    }
+                    db_value.tables.iter().any(|(other_name, other_status)| {
+                        if other_db == &database && other_name == &table {
+                            return false;
+                        }
+                        matches!(
+                            &other_status.kind,
+                            TableKind::Table {
+                                location: Some(other_loc),
+                                ..
+                            } if location_keys_overlap(&target, &canonical_location_key(other_loc))
+                        )
+                    })
+                });
+                !overlaps_other_table
             });
             if let Some(location) = cleanup_location {
                 cleanup(location).await?;
@@ -1021,6 +1027,56 @@ impl CatalogProvider for MemoryCatalogProvider {
     }
 }
 
+fn location_key_contains_or_equals(ancestor: &str, descendant: &str) -> bool {
+    ancestor == descendant
+        || descendant
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn location_keys_overlap(a: &str, b: &str) -> bool {
+    location_key_contains_or_equals(a, b) || location_key_contains_or_equals(b, a)
+}
+
+fn normalize_url_path(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
+fn normalize_local_path_lexically(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn canonical_location_key(location: &str) -> String {
     let trimmed = location.trim();
     if trimmed
@@ -1039,7 +1095,7 @@ fn canonical_location_key(location: &str) -> String {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     }) {
         if let Ok(parsed) = url::Url::parse(trimmed) {
-            let path = parsed.path().trim_end_matches('/');
+            let path = normalize_url_path(parsed.path());
             return format!(
                 "url:{}://{}{}",
                 parsed.scheme().to_ascii_lowercase(),
@@ -1061,7 +1117,8 @@ fn canonical_location_key(location: &str) -> String {
 }
 
 fn format_local_location_key(path: std::path::PathBuf) -> String {
-    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+    let resolved =
+        std::fs::canonicalize(&path).unwrap_or_else(|_| normalize_local_path_lexically(&path));
     let s = resolved.to_string_lossy();
     format!("local:{}", s.trim_end_matches('/'))
 }
@@ -1338,5 +1395,128 @@ mod tests {
         drop_task.await.unwrap();
         create_task.await.unwrap();
         assert!(create_saw_cleanup_done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn drop_table_with_cleanup_protects_overlapping_and_database_root_locations() {
+        let provider = MemoryCatalogProvider::new(
+            "spark_catalog".to_string(),
+            Namespace::try_from(vec!["default".to_string()]).unwrap(),
+            None,
+        );
+        let db = Namespace::try_from(vec!["db".to_string()]).unwrap();
+        provider
+            .create_database(
+                &db,
+                CreateDatabaseOptions {
+                    comment: None,
+                    location: Some("s3://bucket/warehouse/db".to_string()),
+                    if_not_exists: false,
+                    properties: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+        let make_opts = |location: &str| CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: Some(location.to_string()),
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            mode: CreateTableMode::Create,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: false,
+        };
+
+        // 1. Remote URL with `..` normalizing to a sibling table's path must not delete.
+        provider
+            .create_table(&db, "target_a", make_opts("s3://bucket/a/../shared"))
+            .await
+            .unwrap();
+        provider
+            .create_table(&db, "target_b", make_opts("s3://bucket/shared/child"))
+            .await
+            .unwrap();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let flag = cleaned.clone();
+        provider
+            .drop_table_with_cleanup(
+                &db,
+                "target_a",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Box::new(move |_| {
+                    Box::pin(async move {
+                        flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!cleaned.load(Ordering::SeqCst));
+
+        // 2. Managed table pointing at the database root itself must not delete the database dir.
+        provider
+            .create_table(&db, "at_db_root", make_opts("s3://bucket/warehouse/db/"))
+            .await
+            .unwrap();
+        let db_cleaned = Arc::new(AtomicBool::new(false));
+        let flag = db_cleaned.clone();
+        provider
+            .drop_table_with_cleanup(
+                &db,
+                "at_db_root",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Box::new(move |_| {
+                    Box::pin(async move {
+                        flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!db_cleaned.load(Ordering::SeqCst));
+
+        // 3. Normal managed table with prefix-similar sibling (`t` vs `t2`) still cleans up.
+        provider
+            .create_table(&db, "t", make_opts("s3://bucket/warehouse/db/t"))
+            .await
+            .unwrap();
+        provider
+            .create_table(&db, "t2", make_opts("s3://bucket/warehouse/db/t2"))
+            .await
+            .unwrap();
+        let sibling_cleaned = Arc::new(AtomicBool::new(false));
+        let flag = sibling_cleaned.clone();
+        provider
+            .drop_table_with_cleanup(
+                &db,
+                "t",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Box::new(move |_| {
+                    Box::pin(async move {
+                        flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(sibling_cleaned.load(Ordering::SeqCst));
     }
 }

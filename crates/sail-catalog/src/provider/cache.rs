@@ -478,14 +478,21 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         options: DropTableOptions,
         cleanup: crate::provider::ManagedTableCleanup,
     ) -> CatalogResult<()> {
-        self.inner
-            .drop_table_with_cleanup(database, table, options, cleanup)
-            .await?;
-        if let Some(c) = self.table_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
-        }
-        Ok(())
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner
+                .drop_table_with_cleanup(&database, &table, options, cleanup)
+                .await;
+            if let Some(cache) = cache {
+                cache.invalidate(&database).await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::Internal(error.to_string()))?
     }
 
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
