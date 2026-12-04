@@ -115,6 +115,7 @@ fn commit(url: &Url, file: DataFile) -> IcebergCommitInfo {
         table_properties: vec![],
         lakehouse_table: None,
         snapshot_update_kind: SnapshotUpdateKind::FastAppend,
+        commit_target: Default::default(),
         schema: None,
         partition_spec: None,
     }

@@ -18,6 +18,7 @@ use crate::operations::SnapshotUpdateKind;
 use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::writer_exec::IcebergWriterExec;
 use crate::physical_plan::writer_options::IcebergWriterExecOptions;
+use crate::wap::SnapshotCommitTarget;
 
 pub struct IcebergTableConfig {
     pub table_url: Url,
@@ -33,6 +34,7 @@ pub struct IcebergPlanBuilder<'a> {
     table_config: IcebergTableConfig,
     sink_mode: PhysicalSinkMode,
     sort_order: Option<Vec<PhysicalSortExpr>>,
+    commit_target: SnapshotCommitTarget,
     expected_snapshot_id: Option<Option<i64>>,
     table_replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
     removed_data_file_paths: Vec<String>,
@@ -56,6 +58,7 @@ impl<'a> IcebergPlanBuilder<'a> {
             table_config,
             sink_mode,
             sort_order,
+            commit_target: SnapshotCommitTarget::default(),
             expected_snapshot_id: None,
             table_replacement: None,
             removed_data_file_paths: Vec::new(),
@@ -75,6 +78,11 @@ impl<'a> IcebergPlanBuilder<'a> {
 
     pub fn with_output(mut self, output: CommandOutput) -> Self {
         self.output = output;
+        self
+    }
+
+    pub fn with_commit_target(mut self, commit_target: SnapshotCommitTarget) -> Self {
+        self.commit_target = commit_target;
         self
     }
 
@@ -268,6 +276,7 @@ impl<'a> IcebergPlanBuilder<'a> {
                 snapshot_update_kind,
             )
             .with_output(self.output)
+            .with_commit_target(self.commit_target.clone())
             .with_table_replacement(self.table_replacement.clone())
             .with_expected_snapshot_id(self.expected_snapshot_id)
             .with_removed_data_file_paths(self.removed_data_file_paths.clone())
