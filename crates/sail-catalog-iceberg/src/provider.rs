@@ -1778,6 +1778,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 || options.mode == sail_catalog::provider::CreateTableMode::Create)
             || options.bucket_by.is_some()
             || !options.constraints.is_empty()
+            || options
+                .columns
+                .iter()
+                .any(|column| column.generated_always_as.is_some() || column.identity.is_some())
         {
             return Err(CatalogError::NotSupported(
                 "Iceberg REST replacement options".into(),
@@ -1803,7 +1807,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 if !options.mode.replace_requires_existing() =>
             {
                 let version = requested_iceberg_format_version(&property_updates)?;
-                let fields = columns_to_nested_fields(&options.columns, version)?;
+                let schema_version = if options
+                    .columns
+                    .iter()
+                    .any(|column| column.default.is_some())
+                {
+                    version.max(FormatVersion::V3)
+                } else {
+                    version
+                };
+                let fields = columns_to_nested_fields(&options.columns, schema_version)?;
                 let (names, _) = sail_iceberg::spec::SchemaBuilder::build_name_indexes(
                     &StructType::new(fields.clone()),
                 );
@@ -1916,7 +1929,20 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             columns: options
                 .columns
                 .into_iter()
-                .map(|column| {
+                .map(|mut column| {
+                    if let Some(comment) = column.comment {
+                        column.metadata.entry("comment".into()).or_insert(comment);
+                    }
+                    if let Some(default) = column.default {
+                        column
+                            .metadata
+                            .entry(
+                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                    .as_str()
+                                    .into(),
+                            )
+                            .or_insert(default);
+                    }
                     (
                         column.name,
                         column.data_type,

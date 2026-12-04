@@ -383,6 +383,75 @@ impl CatalogCommand {
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTable { table, options } => {
+                if options.format.eq_ignore_ascii_case("iceberg") && options.mode.is_replace() {
+                    if options
+                        .columns
+                        .iter()
+                        .any(|column| column.generated_always_as.is_some())
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "generated columns in Iceberg CREATE OR REPLACE TABLE".into(),
+                        ));
+                    }
+                    if options
+                        .columns
+                        .iter()
+                        .any(|column| column.identity.is_some())
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "identity columns in Iceberg CREATE OR REPLACE TABLE".into(),
+                        ));
+                    }
+                    let mut stage_options = options.clone();
+                    if !stage_options.is_external {
+                        let existing_table = manager.get_table_or_view(&table).await.ok();
+                        let is_rest = manager
+                            .plan_lakehouse_create(
+                                &table,
+                                LakehouseCreateRequest {
+                                    catalog_table: table.clone(),
+                                    options: CreateTableOptions {
+                                        is_write_precondition: true,
+                                        ..stage_options.clone()
+                                    },
+                                },
+                            )
+                            .await
+                            .is_ok_and(|plan| {
+                                matches!(
+                                    plan.table.execution.commit,
+                                    sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                                )
+                            });
+                        if is_rest {
+                            stage_options.location = None;
+                        } else if let Some(TableKind::Table {
+                            location: Some(existing_location),
+                            ..
+                        }) = existing_table.as_ref().map(|status| &status.kind)
+                        {
+                            stage_options.location = Some(existing_location.clone());
+                        }
+                    }
+                    let replacement = manager
+                        .stage_table_replacement(&table, stage_options)
+                        .await?;
+                    if !matches!(
+                        replacement.authority,
+                        sail_common_datafusion::catalog::ReplacementAuthority::Path { .. }
+                    ) {
+                        let registry = ctx.extension::<DataSourceRegistry>().map_err(|e| {
+                            CatalogError::External(format!(
+                                "missing DataSourceRegistry for empty Iceberg table replacement: {e}"
+                            ))
+                        })?;
+                        let lake_source = registry.get_lake_source("iceberg").map_err(|e| {
+                            CatalogError::External(format!("unknown lake source 'iceberg': {e}"))
+                        })?;
+                        lake_source.replace_empty_table(ctx, replacement).await?;
+                        return Ok(display.bools().to_record_batch(vec![true])?);
+                    }
+                }
                 let existed_before = if options.mode.ignore_if_exists() {
                     match manager.get_table_or_view(&table).await {
                         Ok(_) => true,

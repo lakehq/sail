@@ -144,3 +144,21 @@ def test_snapshot_publication(spark, lakekeeper_endpoint):
         return loaded.metadata_location, loaded.metadata.model_dump(by_alias=True)
 
     exercise_snapshot_publication(spark, table, load_table)
+
+
+def test_empty_replacement_publishes_current_snapshot(spark, lakekeeper_endpoint, lakekeeper_warehouse_id):
+    table = f"sail.{NAMESPACE}.replace_populated"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1)")  # noqa: S608
+        before = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, table)["metadata"]
+        spark.sql(f"REPLACE TABLE {table} (value BIGINT) USING iceberg")
+        after = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, table)["metadata"]
+        assert after["table-uuid"] == before["table-uuid"]
+        assert after["refs"]["main"]["snapshot-id"] == after["current-snapshot-id"] != before["current-snapshot-id"]
+        assert spark.table(table).select("value").collect() == []
+        assert spark.read.option("snapshot-id", before["current-snapshot-id"]).table(table).collect() == [(1,)]
+        spark.sql(f"INSERT INTO {table} VALUES (2)")  # noqa: S608
+        assert spark.table(table).select("value").collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE {table}")
