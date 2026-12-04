@@ -26,7 +26,7 @@ use url::Url;
 
 use super::context::PlannerContext;
 use super::log_scan::{LogScanOptions, build_delta_log_datasource_scans_with_options};
-use super::log_segment::{LogSegmentResolveOptions, resolve_log_segment_files};
+use super::log_segment::{LogSegmentFiles, LogSegmentResolveOptions, resolve_log_segment_files};
 use crate::datasource::{
     COMMIT_TIMESTAMP_COLUMN, COMMIT_VERSION_COLUMN, PATH_COLUMN, simplify_expr,
 };
@@ -236,6 +236,7 @@ fn replay_output_schema(
     partition_columns: &[PhysicalPartitionColumn],
     include_stats_json: bool,
     include_extended_add_metadata: bool,
+    include_row_tracking_metadata: bool,
 ) -> SchemaRef {
     let mut fields = vec![
         Field::new(PATH_COLUMN, DataType::Utf8, true),
@@ -267,8 +268,12 @@ fn replay_output_schema(
             DataType::Map(Arc::new(Field::new("entries", map_entries, false)), false),
             true,
         ));
+    }
+    if include_extended_add_metadata || include_row_tracking_metadata {
         fields.push(Field::new("baseRowId", DataType::Int64, true));
         fields.push(Field::new("defaultRowCommitVersion", DataType::Int64, true));
+    }
+    if include_extended_add_metadata {
         fields.push(Field::new("clusteringProvider", DataType::Utf8, true));
     }
     Arc::new(Schema::new(fields))
@@ -407,6 +412,13 @@ pub async fn build_log_replay_pipeline_with_options(
     snapshot: &DeltaSnapshot,
     options: LogReplayOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    // The Remove action of a file keeps the row tracking information of its Add action.
+    // Project only the row tracking columns unless the caller explicitly requested extended
+    // Add metadata (tags and clusteringProvider).
+    let include_row_tracking_metadata = options.include_extended_add_metadata
+        || snapshot
+            .protocol()
+            .has_writer_feature(&crate::spec::TableFeature::RowTracking);
     let version = snapshot.version();
     let log_segment_files = resolve_log_segment_files(
         ctx,
@@ -422,10 +434,9 @@ pub async fn build_log_replay_pipeline_with_options(
         ctx.table_url().clone(),
         version,
         snapshot.physical_partition_columns(),
-        log_segment_files.checkpoint_files,
-        log_segment_files.commit_files,
-        log_segment_files.sidecar_files,
+        log_segment_files,
         options,
+        include_row_tracking_metadata,
     )
     .await
 }
@@ -435,10 +446,9 @@ async fn build_log_replay_pipeline_with_files(
     table_url: Url,
     version: i64,
     partition_columns: Vec<PhysicalPartitionColumn>,
-    checkpoint_files: Vec<String>,
-    commit_files: Vec<String>,
-    sidecar_files: Vec<String>,
+    log_segment_files: LogSegmentFiles,
     options: LogReplayOptions,
+    include_row_tracking_metadata: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let log_scan_options = LogScanOptions {
         projection: Some(vec!["add".to_string(), "remove".to_string()]),
@@ -447,9 +457,9 @@ async fn build_log_replay_pipeline_with_files(
     let (checkpoint_scan_opt, commit_scan_opt, checkpoint_files, commit_files) =
         build_delta_log_datasource_scans_with_options(
             ctx,
-            checkpoint_files,
-            commit_files,
-            sidecar_files,
+            log_segment_files.checkpoint_files,
+            log_segment_files.commit_files,
+            log_segment_files.sidecar_files,
             log_scan_options,
         )
         .await?;
@@ -481,6 +491,7 @@ async fn build_log_replay_pipeline_with_files(
                 &partition_columns,
                 options.include_stats_json,
                 options.include_extended_add_metadata,
+                include_row_tracking_metadata,
             )),
         );
 
@@ -675,13 +686,15 @@ async fn build_log_replay_pipeline_with_files(
         final_proj.push((stats_expr, "stats_json".to_string()));
     }
 
-    if options.include_extended_add_metadata {
-        if let Some(field) = add_field_name(&["tags"]) {
-            final_proj.push((
-                simplify(guard_add(get_add_field(field)))?,
-                "tags".to_string(),
-            ));
-        }
+    if options.include_extended_add_metadata
+        && let Some(field) = add_field_name(&["tags"])
+    {
+        final_proj.push((
+            simplify(guard_add(get_add_field(field)))?,
+            "tags".to_string(),
+        ));
+    }
+    if options.include_extended_add_metadata || include_row_tracking_metadata {
         if let Some(field) = add_field_name(&["baseRowId", "base_row_id"]) {
             final_proj.push((
                 simplify(Expr::Cast(Cast::new(
@@ -702,15 +715,17 @@ async fn build_log_replay_pipeline_with_files(
                 "defaultRowCommitVersion".to_string(),
             ));
         }
-        if let Some(field) = add_field_name(&["clusteringProvider", "clustering_provider"]) {
-            final_proj.push((
-                simplify(Expr::Cast(Cast::new(
-                    Box::new(guard_add(get_add_field(field))),
-                    DataType::Utf8,
-                )))?,
-                "clusteringProvider".to_string(),
-            ));
-        }
+    }
+    if options.include_extended_add_metadata
+        && let Some(field) = add_field_name(&["clusteringProvider", "clustering_provider"])
+    {
+        final_proj.push((
+            simplify(Expr::Cast(Cast::new(
+                Box::new(guard_add(get_add_field(field))),
+                DataType::Utf8,
+            )))?,
+            "clusteringProvider".to_string(),
+        ));
     }
 
     // Include the deletion vector struct so DeltaScanByAddsExec can apply per-file DV filtering.
@@ -911,5 +926,26 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn replay_output_schema_projects_row_tracking_without_tags_map() {
+        let rt_only = replay_output_schema(&[], false, false, true);
+        assert!(rt_only.field_with_name("baseRowId").is_ok());
+        assert!(rt_only.field_with_name("defaultRowCommitVersion").is_ok());
+        assert!(rt_only.field_with_name("tags").is_err());
+        assert!(rt_only.field_with_name("clusteringProvider").is_err());
+
+        let extended = replay_output_schema(&[], false, true, true);
+        assert!(extended.field_with_name("tags").is_ok());
+        assert!(extended.field_with_name("baseRowId").is_ok());
+        assert!(extended.field_with_name("defaultRowCommitVersion").is_ok());
+        assert!(extended.field_with_name("clusteringProvider").is_ok());
+
+        let plain = replay_output_schema(&[], false, false, false);
+        assert!(plain.field_with_name("tags").is_err());
+        assert!(plain.field_with_name("baseRowId").is_err());
+        assert!(plain.field_with_name("defaultRowCommitVersion").is_err());
+        assert!(plain.field_with_name("clusteringProvider").is_err());
     }
 }
