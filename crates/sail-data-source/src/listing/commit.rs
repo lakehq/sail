@@ -11,6 +11,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::execution::cache::cache_manager::ListFilesCache;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
@@ -483,6 +484,22 @@ async fn remove_leftover_objects(store: &Arc<dyn ObjectStore>, table_path: &Path
     }
 }
 
+#[derive(Clone)]
+struct ListingCacheInvalidation {
+    cache: Arc<ListFilesCache>,
+    object_store_url: ObjectStoreUrl,
+    session_id: String,
+}
+
+impl std::fmt::Debug for ListingCacheInvalidation {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListingCacheInvalidation")
+            .field("object_store_url", &self.object_store_url)
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The commit of a write: the work that makes the staged files of the writer
 /// tasks visible, or that removes them.
 #[derive(Debug, Clone)]
@@ -496,6 +513,8 @@ struct WriteCommit {
     write_success_file: bool,
     /// Whether the store is the root local file system (`file:///`).
     local_fs_root: bool,
+    /// Listing cache invalidation scope when a listing cache is configured on the runtime.
+    cache_invalidation: Option<ListingCacheInvalidation>,
 }
 
 impl WriteCommit {
@@ -898,6 +917,14 @@ impl WriteCommit {
             let result = commit.clone().publish(files).await;
             if any_retried {
                 commit.remove_leftover().await;
+            }
+            if let Some(inv) = &commit.cache_invalidation {
+                sail_cache::scope::invalidate_listing_cache_prefix(
+                    inv.cache.as_ref(),
+                    &inv.object_store_url,
+                    &inv.session_id,
+                    &commit.table_path,
+                );
             }
             result
         })
@@ -1548,13 +1575,24 @@ impl FileWriteCommitExec {
     }
 
     fn write_commit(&self, context: &TaskContext) -> Result<WriteCommit> {
+        let publisher = Publisher::try_new(context, &self.object_store_url)?;
+        let cache_invalidation = context
+            .runtime_env()
+            .cache_manager
+            .get_list_files_cache()
+            .map(|cache| ListingCacheInvalidation {
+                cache,
+                object_store_url: self.object_store_url.clone(),
+                session_id: context.session_id(),
+            });
         Ok(WriteCommit {
-            publisher: Publisher::try_new(context, &self.object_store_url)?,
+            publisher,
             table_path: self.table_path.clone(),
             write_id: self.write_id,
             overwrite: self.overwrite,
             write_success_file: self.write_success_file,
             local_fs_root: self.object_store_url.as_str() == "file:///",
+            cache_invalidation,
         })
     }
 }
@@ -1801,6 +1839,7 @@ mod tests {
                 overwrite,
                 write_success_file: self.success_file,
                 local_fs_root: false,
+                cache_invalidation: None,
             }
         }
 
@@ -2680,6 +2719,7 @@ mod tests {
                     overwrite,
                     write_success_file: true,
                     local_fs_root: true,
+                    cache_invalidation: None,
                 };
                 let assert_intact = || {
                     assert!(dir.path().join("_SUCCESS").is_file());
@@ -2799,6 +2839,7 @@ mod tests {
             overwrite,
             write_success_file: true,
             local_fs_root: true,
+            cache_invalidation: None,
         };
 
         // 1. Append fails cleanly, deletes published siblings, and keeps `k=1` and `_SUCCESS`.
@@ -4097,6 +4138,72 @@ mod tests {
         assert_eq!(store.list_count(), 2);
         assert_eq!(store.max_concurrent_ops(), 1);
         assert_eq!(store.objects().await?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_commit_exec_invalidates_listing_cache_prefixes() -> Result<()> {
+        use datafusion::datasource::listing::ListingTableUrl;
+        use datafusion::execution::cache::cache_manager::{CacheManagerConfig, CachedFileList};
+        use datafusion::execution::cache::{Cache, TableScopedPath};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use sail_cache::file_listing_cache::MokaFileListingCache;
+        use sail_cache::scope::listing_table_ref;
+
+        let write = TestWrite::new(Mode::Rename);
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let cache_config = CacheManagerConfig::default()
+            .with_file_statistics_cache(None)
+            .with_list_files_cache(Some(Arc::clone(&cache) as Arc<ListFilesCache>));
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_cache_manager(cache_config)
+            .build_arc()?;
+        let url = ObjectStoreUrl::parse("memory://")?;
+        runtime_env.register_object_store(
+            url.as_ref(),
+            Arc::clone(&write.store) as Arc<dyn ObjectStore>,
+        );
+
+        let session_id = "sess-1";
+        let put_key = |sess: &str, p: &str| -> Result<TableScopedPath> {
+            let suffix = if p.is_empty() {
+                String::new()
+            } else {
+                format!("{p}/")
+            };
+            let listing = ListingTableUrl::parse(format!("memory:///{suffix}"))?;
+            let key = TableScopedPath {
+                table: Some(listing_table_ref(&listing, sess)),
+                path: Path::from(p),
+            };
+            cache.put(&key, CachedFileList::new(vec![]));
+            Ok(key)
+        };
+        let parent_key = put_key(session_id, "")?;
+        let exact_key = put_key(session_id, "table")?;
+        let child_key = put_key(session_id, "table/p=1")?;
+        let sibling_key = put_key(session_id, "table_other")?;
+        let other_sess_key = put_key("sess-2", "table")?;
+
+        let staged = write.stage("table/a.parquet").await?;
+        let input = TestInput::new(vec![vec![staged]], End::Ends);
+        let plan = commit_exec(&input, false)?;
+        let ctx = Arc::new(TaskContext::new(
+            None,
+            session_id.to_string(),
+            SessionConfig::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            runtime_env,
+        ));
+        assert_eq!(count(plan.execute(0, ctx)?).await?, vec![10]);
+        assert!(!cache.contains_key(&parent_key));
+        assert!(!cache.contains_key(&exact_key));
+        assert!(!cache.contains_key(&child_key));
+        assert!(cache.contains_key(&sibling_key));
+        assert!(cache.contains_key(&other_sess_key));
         Ok(())
     }
 }
