@@ -44,10 +44,11 @@ use datafusion::parquet::file::writer::SerializedRowGroupWriter;
 use zstd::zstd_safe::{self, CCtx, CParameter, ResetDirective};
 
 /// Upper bound on the C-heap size of a cached thread-local `ZSTD_CCtx` or
-/// scratch output buffer. Contexts for high levels (e.g. `>= 9` on `> 256 KiB`
-/// pages) or multi-MiB pages exceed this bound and are moved into the shared
-/// bounded [`ZstdContextPool`] while active, then freed when active tasks using
-/// them end (or freed immediately when compressing without a lease).
+/// scratch output buffer. Contexts for higher levels (e.g. `>= 4` on `> 256 KiB`
+/// pages, `>= 6` on `> 128 KiB`, `>= 12` on `> 64 KiB`) or multi-MiB pages
+/// route directly to core-affine per-thread slots in [`ZstdContextPool`] while
+/// active, then drain when active tasks using them end (or drop immediately
+/// when compressing without a lease).
 const MAX_CACHED_ZSTD_BYTES: usize = 2 * 1024 * 1024;
 
 /// Conservative predicate for whether compressing `src_len` bytes at `level`
@@ -59,8 +60,8 @@ const MAX_CACHED_ZSTD_BYTES: usize = 2 * 1024 * 1024;
 fn may_allocate_oversized(src_len: usize, compress_bound: usize, level: i32) -> bool {
     compress_bound > MAX_CACHED_ZSTD_BYTES
         || (level >= 4 && src_len > 256 * 1024)
-        || (level >= 5 && src_len > 128 * 1024)
-        || (level >= 11 && src_len > 64 * 1024)
+        || (level >= 6 && src_len > 128 * 1024)
+        || (level >= 12 && src_len > 64 * 1024)
 }
 
 /// Maximum nesting depth permitted when skipping unknown or statistics Thrift
@@ -106,12 +107,11 @@ impl Drop for OversizedSlot {
     fn drop(&mut self) {
         // Keep `cached_count` exact if a worker thread exits while its slot
         // still holds a cached oversized context.
-        let cached = self
+        if self
             .entry
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if cached.is_some()
+            .is_some()
             && let Some(pool) = self.pool.upgrade()
         {
             pool.cached_count.fetch_sub(1, Ordering::AcqRel);
@@ -217,17 +217,7 @@ impl ZstdContextPool {
         OVERSIZED_TLS
             .try_with(|cell| {
                 let slots = cell.try_borrow().ok()?;
-                let slot = if let Some(first) = slots.first()
-                    && first.pool_id == self.id
-                {
-                    &first.slot
-                } else {
-                    &slots
-                        .iter()
-                        .skip(1)
-                        .find(|entry| entry.pool_id == self.id)?
-                        .slot
-                };
+                let slot = &slots.iter().find(|entry| entry.pool_id == self.id)?.slot;
                 let mut guard = slot.entry.lock().ok()?;
                 let cached = guard.take()?;
                 self.cached_count.fetch_sub(1, Ordering::AcqRel);
@@ -290,9 +280,10 @@ impl ZstdContextPool {
 
 fn drop_oversized_contexts(drained: Vec<CachedZstd>) {
     // Offload multi-context `munmap` / TLB shootdowns off the write critical path
-    // on multi-thread runtimes; single contexts and sync/current-thread runtimes
-    // drop synchronously with zero spawn overhead.
+    // on multi-thread runtimes; single contexts, active panic unwinds, and
+    // sync/current-thread runtimes drop synchronously with zero spawn overhead.
     if drained.len() > 1
+        && !std::thread::panicking()
         && let Ok(handle) = tokio::runtime::Handle::try_current()
         && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
     {
@@ -334,10 +325,7 @@ impl ZstdOversizedLease {
         self.active.is_completed()
     }
 
-    fn try_take(&self, may_be_oversized: bool) -> Option<CachedZstd> {
-        if !may_be_oversized {
-            return None;
-        }
+    fn try_take(&self) -> Option<CachedZstd> {
         if let Some(cached) = self.pool.take_local() {
             self.activate();
             return Some(cached);
@@ -381,6 +369,8 @@ impl ZstdOversizedLease {
                 });
             }
         });
+        // Drop any unstored oversized context after releasing `slot.entry` and
+        // `OVERSIZED_TLS` so `munmap` never runs while holding a lock.
         drop(cached);
     }
 }
@@ -424,7 +414,12 @@ struct ThreadOversizedSlot {
 
 thread_local! {
     /// Small-page (`<= MAX_CACHED_ZSTD_BYTES`) cache, never touched by oversized pages.
-    static ZSTD_TLS: RefCell<CachedZstd> = RefCell::new(CachedZstd::default());
+    static ZSTD_TLS: RefCell<CachedZstd> = const {
+        RefCell::new(CachedZstd {
+            cctx: None,
+            scratch: Vec::new(),
+        })
+    };
     /// Core-affine per-thread oversized slot bindings. Length is 1 in production
     /// (`EncodeLimits::of_process()`); dead test pools are pruned automatically.
     static OVERSIZED_TLS: RefCell<Vec<ThreadOversizedSlot>> = const { RefCell::new(Vec::new()) };
@@ -441,7 +436,8 @@ fn compress_with_cache<R>(
     consume: impl FnOnce(&[u8]) -> Result<R>,
 ) -> Result<R> {
     let bound = zstd_safe::compress_bound(src.len());
-    let run = |cached: &mut CachedZstd| -> Result<R> {
+    let mut consume = Some(consume);
+    let mut run = |cached: &mut CachedZstd| -> Result<R> {
         let cctx = match &mut cached.cctx {
             Some(cctx) => cctx,
             slot @ None => {
@@ -477,14 +473,19 @@ fn compress_with_cache<R>(
         let compressed = cached.scratch.get(..written).ok_or_else(|| {
             ParquetError::General("Zstd output length exceeded scratch buffer".to_string())
         })?;
+        let Some(consume) = consume.take() else {
+            return Err(ParquetError::General(
+                "Zstd compression callback already consumed".to_string(),
+            ));
+        };
         consume(compressed)
     };
 
     if may_allocate_oversized(src.len(), bound, level) {
         if let Some(lease) = lease {
-            let mut cached = lease.try_take(true).unwrap_or_default();
+            let mut cached = lease.try_take().unwrap_or_default();
             let out = run(&mut cached);
-            if out.is_ok() && cached.is_oversized() {
+            if out.is_ok() {
                 lease.store(cached);
             }
             return out;
@@ -493,19 +494,21 @@ fn compress_with_cache<R>(
         return run(&mut cached);
     }
 
-    ZSTD_TLS.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut cached) => {
-            let mut guard = TlsGuard {
-                cached: &mut cached,
-                lease,
-                pool_on_drop: false,
-            };
-            let out = run(guard.cached);
-            guard.pool_on_drop = out.is_ok();
-            out
-        }
-        Err(_) => run(&mut CachedZstd::default()),
-    })
+    ZSTD_TLS
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut cached) => {
+                let mut guard = TlsGuard {
+                    cached: &mut cached,
+                    lease,
+                    pool_on_drop: false,
+                };
+                let out = run(guard.cached);
+                guard.pool_on_drop = out.is_ok();
+                out
+            }
+            Err(_) => run(&mut CachedZstd::default()),
+        })
+        .unwrap_or_else(|_| run(&mut CachedZstd::default()))
 }
 
 #[cfg(test)]
@@ -1908,13 +1911,17 @@ mod tests {
         Ok(())
     }
 
+    fn oversized_test_payload() -> Vec<u8> {
+        (0..(1_150_000 / 32))
+            .flat_map(|i| format!("row-{i:07}-alpha-beta-gamma-0123").into_bytes())
+            .collect()
+    }
+
     #[test]
     fn test_oversized_zstd_pool_reuses_across_pages_and_evicts_on_lease_drop() -> Result<()> {
         reset_thread_local_zstd_cctx();
         // ~1.1 MiB compressible payload: at `zstd(15)` libzstd allocates a >2 MiB `ZSTD_CCtx`.
-        let payload: Vec<u8> = (0..(1_150_000 / 32))
-            .flat_map(|i| format!("row-{i:07}-alpha-beta-gamma-0123").into_bytes())
-            .collect();
+        let payload = oversized_test_payload();
         let small_payload = b"small-zstd-level-3-payload-repeated-several-times".repeat(64);
 
         let pool = Arc::new(ZstdContextPool::new(4));
@@ -1997,9 +2004,8 @@ mod tests {
     #[test]
     fn test_oversized_zstd_lease_cross_task_try_take_and_sibling_isolation() -> Result<()> {
         reset_thread_local_zstd_cctx();
-        let payload: Vec<u8> = (0..(1_150_000 / 32))
-            .flat_map(|i| format!("row-{i:07}-alpha-beta-gamma-0123").into_bytes())
-            .collect();
+        let payload = oversized_test_payload();
+        let small_payload = vec![b'a'; 16 * 1024];
         let pool = Arc::new(ZstdContextPool::new(4));
 
         // 1. `lease1` populates the pool with one oversized `zstd(15)` context.
@@ -2009,20 +2015,30 @@ mod tests {
         assert_eq!(pool.active_tasks.load(Ordering::Acquire), 1);
 
         // Even an already-active lease unconditionally bypasses the pool for small pages.
-        assert!(lease1.try_take(false).is_none());
+        let mut count_during_active_small = usize::MAX;
+        let _ = compress_with_cache(Some(&lease1), &small_payload, 15, |c| {
+            count_during_active_small = pool.cached_count();
+            Ok(c.len())
+        })?;
+        assert_eq!(count_during_active_small, 1);
         assert_eq!(pool.cached_count(), 1);
 
-        // 2. Fresh `lease3` calling `try_take(false)` returns `None` and does not activate.
+        // 2. Fresh `lease3` compressing a small page bypasses the pool and does not activate.
         let lease3 = ZstdOversizedLease::new(Arc::clone(&pool));
-        assert!(lease3.try_take(false).is_none());
+        let mut count_during_fresh_small = usize::MAX;
+        let _ = compress_with_cache(Some(&lease3), &small_payload, 15, |c| {
+            count_during_fresh_small = pool.cached_count();
+            Ok(c.len())
+        })?;
+        assert_eq!(count_during_fresh_small, 1);
         assert!(!lease3.is_active());
         assert_eq!(pool.cached_count(), 1);
         assert_eq!(pool.active_tasks.load(Ordering::Acquire), 1);
 
-        // 3. Fresh `lease2` calling `try_take(true)` takes the pooled context and activates.
+        // 3. Fresh `lease2` calling `try_take()` takes the pooled context and activates.
         let lease2 = ZstdOversizedLease::new(Arc::clone(&pool));
         assert!(!lease2.is_active());
-        let Some(reused) = lease2.try_take(true) else {
+        let Some(reused) = lease2.try_take() else {
             return Err(ParquetError::General(
                 "expected fresh oversized lease to reuse pooled context".to_string(),
             )
@@ -2051,12 +2067,15 @@ mod tests {
         let oversized = |n, lvl| may_allocate_oversized(n, zstd_safe::compress_bound(n), lvl);
         assert!(!oversized(1024 * 1024, 3));
         assert!(oversized(3 * 1024 * 1024, 3));
+        assert!(!oversized(200 * 1024, 5));
+        assert!(oversized(200 * 1024, 6));
         assert!(oversized(640 * 1024, 9));
+        assert!(!oversized(100 * 1024, 11));
+        assert!(oversized(64 * 1024 + 1, 12));
         assert!(oversized(128 * 1024, 15));
         assert!(oversized(1024 * 1024, 19));
         assert!(!oversized(16 * 1024, 22));
         assert!(!oversized(64 * 1024, 22));
-        assert!(oversized(64 * 1024 + 1, 11));
         reset_thread_local_zstd_cctx();
         let small_64k_payload = vec![b'a'; 64 * 1024];
         let _ = compress_with_cache(None, &small_64k_payload, 22, |c| Ok(c.len()))?;
@@ -2129,9 +2148,7 @@ mod tests {
     #[test]
     fn test_oversized_active_lease_isolates_small_pages_and_preserves_tls() -> Result<()> {
         reset_thread_local_zstd_cctx();
-        let big_payload: Vec<u8> = (0..(1_150_000 / 32))
-            .flat_map(|i| format!("row-{i:07}-alpha-beta-gamma-0123").into_bytes())
-            .collect();
+        let big_payload = oversized_test_payload();
         let small_payload = b"small-dict-or-index-page-payload".repeat(128);
 
         let pool = Arc::new(ZstdContextPool::new(4));
@@ -2181,11 +2198,7 @@ mod tests {
 
     #[test]
     fn test_oversized_pool_core_affinity_steal_and_thread_exit_decrement() -> Result<()> {
-        let payload = Arc::new(
-            (0..(1_150_000 / 32))
-                .flat_map(|i| format!("row-{i:07}-alpha-beta-gamma-0123").into_bytes())
-                .collect::<Vec<u8>>(),
-        );
+        let payload = Arc::new(oversized_test_payload());
         let pool = Arc::new(ZstdContextPool::new(4));
         let lease = Arc::new(ZstdOversizedLease::new(Arc::clone(&pool)));
 
@@ -2293,11 +2306,7 @@ mod tests {
 
     #[test]
     fn test_oversized_pool_enforces_max_cached_bound() -> Result<()> {
-        let payload = Arc::new(
-            (0..(1_150_000 / 32))
-                .flat_map(|i| format!("row-{i:07}-alpha-beta-gamma-0123").into_bytes())
-                .collect::<Vec<u8>>(),
-        );
+        let payload = Arc::new(oversized_test_payload());
         let max_cached = 2;
         let threads = 5;
         let pool = Arc::new(ZstdContextPool::new(max_cached));
@@ -2344,11 +2353,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_oversized_pool_multithread_tokio_drain_and_panic_safety() -> Result<()> {
-        let payload = Arc::new(
-            (0..(1_150_000 / 32))
-                .flat_map(|i| format!("row-{i:07}-alpha-beta-gamma-0123").into_bytes())
-                .collect::<Vec<u8>>(),
-        );
+        let payload = Arc::new(oversized_test_payload());
         let pool = Arc::new(ZstdContextPool::new(4));
 
         // 1. Spawn concurrent tasks holding separate leases on a multi-thread runtime
@@ -2398,6 +2403,8 @@ mod tests {
         .await
         .map_err(|e| ParquetError::General(format!("panic task join error: {e}")))?;
         assert!(panic_res.is_err());
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 4);
+        assert_eq!(pool.cached_count(), 3);
 
         // 3. Drop leases one by one; pool remains alive until the last active lease drops,
         //    at which point all slots detach synchronously (`cached_count == 0`).
@@ -2406,6 +2413,207 @@ mod tests {
             assert_eq!(pool.active_tasks.load(Ordering::Acquire), leases.len());
         }
         leases.clear();
+        assert_eq!(pool.active_tasks.load(Ordering::Acquire), 0);
+        assert_eq!(pool.cached_count(), 0);
+        assert_eq!(pool.cached_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_may_allocate_oversized_boundaries_zero_false_negatives_and_no_dead_zone() -> Result<()>
+    {
+        let buf = vec![b'a'; 256 * 1024 + 1];
+        // Exhaustively verify all levels `-3..=22` across `libzstd`'s tier boundaries:
+        // - `!may_allocate_oversized`: stays in `ZSTD_TLS <= MAX_CACHED_ZSTD_BYTES` (0 false negatives)
+        // - `may_allocate_oversized`: caches in `OversizedSlot` across consecutive calls (0 dead zone)
+        for level in -3..=22 {
+            for &size in &[64 * 1024, 128 * 1024, 256 * 1024] {
+                let slice = &buf[..size];
+                let bound = zstd_safe::compress_bound(size);
+                let pool = Arc::new(ZstdContextPool::new(2));
+                let lease = ZstdOversizedLease::new(Arc::clone(&pool));
+                if may_allocate_oversized(size, bound, level) {
+                    let p1 = compress_with_cache(Some(&lease), slice, level, |c| {
+                        Ok(c.as_ptr() as usize)
+                    })?;
+                    assert_eq!(
+                        pool.cached_count(),
+                        1,
+                        "dead-zone miss at level {level}, size {size}"
+                    );
+                    let p2 = compress_with_cache(Some(&lease), slice, level, |c| {
+                        Ok(c.as_ptr() as usize)
+                    })?;
+                    assert_eq!(p1, p2, "no reuse at level {level}, size {size}");
+                    assert_eq!(pool.cached_count(), 1);
+                    drop(lease);
+                    assert_eq!(pool.cached_count(), 0);
+                    assert_eq!(pool.cached_bytes(), 0);
+                } else {
+                    reset_thread_local_zstd_cctx();
+                    let _ = compress_with_cache(Some(&lease), slice, level, |c| Ok(c.len()))?;
+                    let tls_bytes = cached_zstd_context_bytes();
+                    assert!(
+                        tls_bytes > 0 && tls_bytes <= MAX_CACHED_ZSTD_BYTES,
+                        "false negative at level {level}, size {size}: tls_bytes={tls_bytes}"
+                    );
+                    assert!(!lease.is_active());
+                    assert_eq!(pool.cached_count(), 0);
+                }
+            }
+        }
+
+        // Explicitly verify tightened non-oversized bands (`zstd(5)` at 200 KiB,
+        // `zstd(11)` at 100 KiB) stay lock-free in `ZSTD_TLS`, while crossover sizes
+        // (`zstd(12)` and `zstd(13)` at 70 KiB) cache cleanly in `OversizedSlot`.
+        for &(level, size, expect_oversized) in &[
+            (5, 200 * 1024, false),
+            (11, 100 * 1024, false),
+            (12, 70 * 1024, true),
+            (13, 70 * 1024, true),
+            (4, 256 * 1024 + 1, true),
+        ] {
+            let slice = &buf[..size];
+            let bound = zstd_safe::compress_bound(size);
+            assert_eq!(may_allocate_oversized(size, bound, level), expect_oversized);
+            let pool = Arc::new(ZstdContextPool::new(2));
+            let lease = ZstdOversizedLease::new(Arc::clone(&pool));
+            if expect_oversized {
+                let p1 =
+                    compress_with_cache(Some(&lease), slice, level, |c| Ok(c.as_ptr() as usize))?;
+                let p2 =
+                    compress_with_cache(Some(&lease), slice, level, |c| Ok(c.as_ptr() as usize))?;
+                assert_eq!(p1, p2);
+                assert_eq!(pool.cached_count(), 1);
+                drop(lease);
+                assert_eq!(pool.cached_count(), 0);
+            } else {
+                reset_thread_local_zstd_cctx();
+                let _ = compress_with_cache(Some(&lease), slice, level, |c| Ok(c.len()))?;
+                let tls_bytes = cached_zstd_context_bytes();
+                assert!(tls_bytes > 0 && tls_bytes <= MAX_CACHED_ZSTD_BYTES);
+                assert!(!lease.is_active());
+                assert_eq!(pool.cached_count(), 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_oversized_slot_cross_level_reuse_error_recovery_and_dead_pool_pruning() -> Result<()> {
+        let payload = oversized_test_payload();
+        let pool = Arc::new(ZstdContextPool::new(2));
+        let lease = ZstdOversizedLease::new(Arc::clone(&pool));
+
+        // 1. Reuse one `OversizedSlot` across descending and ascending high levels,
+        //    verifying exact pointer reuse and valid RFC-8878 decompression on every frame.
+        let slice = &payload[..300 * 1024];
+        let mut expected_ptr = None;
+        for level in [19, 6, 15, 9, 22] {
+            let (ptr, frame) = compress_with_cache(Some(&lease), slice, level, |c| {
+                Ok((c.as_ptr() as usize, c.to_vec()))
+            })?;
+            assert_eq!(pool.cached_count(), 1);
+            if let Some(prev) = expected_ptr {
+                assert_eq!(ptr, prev, "slot was not reused across level {level}");
+            } else {
+                expected_ptr = Some(ptr);
+            }
+            let decoded = zstd::bulk::decompress(&frame, slice.len() + 64)
+                .map_err(|e| ParquetError::General(format!("zstd decompress failed: {e}")))?;
+            assert_eq!(decoded, slice);
+        }
+
+        // 2. Callback returning `Err` on oversized path drops the checked-out context
+        //    without poisoning the slot, and a subsequent oversized call succeeds.
+        let err_res: datafusion::parquet::errors::Result<()> =
+            compress_with_cache(Some(&lease), slice, 15, |_| {
+                Err(ParquetError::General(
+                    "simulated consume failure".to_string(),
+                ))
+            });
+        assert!(err_res.is_err());
+        assert_eq!(pool.cached_count(), 0);
+        let recovered = compress_with_cache(Some(&lease), slice, 15, |c| Ok(c.to_vec()))?;
+        assert_eq!(pool.cached_count(), 1);
+        let decoded = zstd::bulk::decompress(&recovered, slice.len() + 64)
+            .map_err(|e| ParquetError::General(format!("zstd decompress failed: {e}")))?;
+        assert_eq!(decoded, slice);
+        drop(lease);
+        assert_eq!(pool.cached_count(), 0);
+        assert_eq!(pool.cached_bytes(), 0);
+
+        // 3. Creating and dropping multiple `ZstdContextPool`s on one dedicated thread
+        //    prunes dead `ThreadOversizedSlot` entries in `OVERSIZED_TLS`.
+        let handle = std::thread::spawn(move || -> Result<()> {
+            for _ in 0..8 {
+                let p = Arc::new(ZstdContextPool::new(2));
+                let l = ZstdOversizedLease::new(Arc::clone(&p));
+                let _ = compress_with_cache(Some(&l), &payload, 15, |c| Ok(c.len()))?;
+                assert_eq!(p.cached_count(), 1);
+                let tls_len = OVERSIZED_TLS.with(|cell| cell.borrow().len());
+                assert_eq!(tls_len, 1, "dead pools were not pruned from OVERSIZED_TLS");
+                drop(l);
+                assert_eq!(p.cached_count(), 0);
+            }
+            Ok(())
+        });
+        handle.join().map_err(|_| {
+            ParquetError::General("dead-pool pruning thread panicked".to_string())
+        })??;
+        Ok(())
+    }
+
+    #[test]
+    fn test_oversized_pool_concurrent_active_tasks_lifecycle_stress() -> Result<()> {
+        let data = Arc::new(vec![b'x'; 300 * 1024]);
+        let max_cached = 3;
+        let pool = Arc::new(ZstdContextPool::new(max_cached));
+        let start = Arc::new(std::sync::Barrier::new(6));
+
+        let handles: Vec<_> = (0..6)
+            .map(|worker_idx| {
+                let data = Arc::clone(&data);
+                let pool = Arc::clone(&pool);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || -> Result<()> {
+                    start.wait();
+                    for iter in 0..16 {
+                        let lease = ZstdOversizedLease::new(Arc::clone(&pool));
+                        let level = if (worker_idx + iter) % 2 == 0 { 6 } else { 9 };
+                        let pages = if iter % 3 == 0 { 2 } else { 1 };
+                        for _ in 0..pages {
+                            let _ =
+                                compress_with_cache(Some(&lease), &data, level, |c| Ok(c.len()))?;
+                            assert!(pool.cached_count() <= max_cached);
+                        }
+                        drop(lease);
+                        assert!(pool.cached_count() <= max_cached);
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+
+        // Concurrently spawn short-lived transient threads that exit while leases cycle.
+        let transient_handles: Vec<_> = (0..4)
+            .map(|_| {
+                let data = Arc::clone(&data);
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || -> Result<()> {
+                    let lease = ZstdOversizedLease::new(Arc::clone(&pool));
+                    let _ = compress_with_cache(Some(&lease), &data, 6, |c| Ok(c.len()))?;
+                    assert!(pool.cached_count() <= max_cached);
+                    Ok(())
+                })
+            })
+            .collect();
+
+        for handle in handles.into_iter().chain(transient_handles) {
+            handle.join().map_err(|_| {
+                ParquetError::General("stress worker thread panicked".to_string())
+            })??;
+        }
         assert_eq!(pool.active_tasks.load(Ordering::Acquire), 0);
         assert_eq!(pool.cached_count(), 0);
         assert_eq!(pool.cached_bytes(), 0);
