@@ -12,7 +12,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart,
 };
 use sail_common_datafusion::catalog::{
     S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials,
@@ -977,7 +977,7 @@ async fn install_all_routes_multiple_prefixes_longest_match_and_cleans_on_remove
 }
 
 #[tokio::test]
-async fn install_all_refreshes_in_place_without_bumping_routes_version_or_rebuilding_stores() {
+async fn install_all_reuses_compatible_routes_in_place_and_bumps_version_on_rotation() {
     let root = Url::parse("s3://bucket-a/warehouse/t1").unwrap();
     let sub = Url::parse("s3://bucket-a/warehouse/t1/data").unwrap();
     let created_count = Arc::new(Mutex::new(0usize));
@@ -1025,7 +1025,32 @@ async fn install_all_refreshes_in_place_without_bumping_routes_version_or_rebuil
     assert_eq!(stores.routes_version(), 1);
     assert_eq!(*created_count.lock().unwrap(), 2);
 
+    // Reloading unchanged credentials (including via a scheme alias or with an extended
+    // expiration) reuses routes in place without bumping `routes_version` or rebuilding stores.
     let root_alias = Url::parse("s3a://bucket-a/warehouse/t1/").unwrap();
+    stores
+        .install_all(
+            &session_registry,
+            "t1",
+            vec![
+                (
+                    root_alias.clone(),
+                    cred("root-v1", 900_000, Some("http://s3:9000")),
+                    fetch.clone(),
+                ),
+                (
+                    sub.clone(),
+                    cred("sub-v1", 900_000, Some("http://s3:9000")),
+                    fetch.clone(),
+                ),
+            ],
+        )
+        .unwrap();
+    assert_eq!(stores.routes_version(), 1);
+    assert_eq!(*created_count.lock().unwrap(), 2);
+
+    // Reloading rotated credentials updates in place without rebuilding driver stores,
+    // while bumping `routes_version` so workers drop stale cached credentials.
     stores
         .install_all(
             &session_registry,
@@ -1044,7 +1069,7 @@ async fn install_all_refreshes_in_place_without_bumping_routes_version_or_rebuil
             ],
         )
         .unwrap();
-    assert_eq!(stores.routes_version(), 1);
+    assert_eq!(stores.routes_version(), 2);
     assert_eq!(*created_count.lock().unwrap(), 2);
 
     let token = Arc::from(stores.routes().unwrap().token.as_slice());
@@ -1081,7 +1106,7 @@ async fn install_all_refreshes_in_place_without_bumping_routes_version_or_rebuil
             ],
         )
         .unwrap();
-    assert_eq!(stores.routes_version(), 2);
+    assert_eq!(stores.routes_version(), 3);
     assert_eq!(*created_count.lock().unwrap(), 4);
 
     // Changing the prefix set (removing `sub`) forces a rebuild and bumps `routes_version`.
@@ -1096,7 +1121,7 @@ async fn install_all_refreshes_in_place_without_bumping_routes_version_or_rebuil
             )],
         )
         .unwrap();
-    assert_eq!(stores.routes_version(), 3);
+    assert_eq!(stores.routes_version(), 4);
     assert!(stores.contains(&root, "t1"));
     assert!(!stores.contains(&sub, "t1"));
 }
@@ -1599,4 +1624,222 @@ async fn invalidate_not_issued_from_error_handles_truncated_4kib_reason() {
     assert!(!stores.is_not_issued(&loc_a, "owner_a", StorageAccess::ReadWrite));
     assert!(stores.is_not_issued(&loc_b, "owner_b", StorageAccess::ReadWrite));
     assert!(stores.is_not_issued(&loc_c, "owner_c", StorageAccess::ReadWrite));
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MultipartFailure {
+    PutPartForbidden,
+    CompleteForbidden,
+    AbortUnauthenticated,
+    PutPartNotFound,
+}
+
+#[derive(Debug)]
+struct FailingMultipartUpload {
+    path: String,
+    fail_on: MultipartFailure,
+}
+
+#[async_trait::async_trait]
+impl MultipartUpload for FailingMultipartUpload {
+    fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+        let path = self.path.clone();
+        let fail_on = self.fail_on;
+        Box::pin(async move {
+            match fail_on {
+                MultipartFailure::PutPartForbidden => Err(object_store::Error::PermissionDenied {
+                    path,
+                    source: "403 Forbidden".into(),
+                }),
+                MultipartFailure::PutPartNotFound => Err(object_store::Error::NotFound {
+                    path,
+                    source: "404 Not Found".into(),
+                }),
+                MultipartFailure::CompleteForbidden | MultipartFailure::AbortUnauthenticated => {
+                    Ok(())
+                }
+            }
+        })
+    }
+
+    async fn complete(&mut self) -> Result<PutResult> {
+        match self.fail_on {
+            MultipartFailure::CompleteForbidden => Err(object_store::Error::PermissionDenied {
+                path: self.path.clone(),
+                source: "403 Forbidden".into(),
+            }),
+            _ => Ok(PutResult {
+                extensions: Default::default(),
+                e_tag: None,
+                version: None,
+            }),
+        }
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        match self.fail_on {
+            MultipartFailure::AbortUnauthenticated => Err(object_store::Error::Unauthenticated {
+                path: self.path.clone(),
+                source: "401 Unauthorized".into(),
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FailingMultipartObjectStore {
+    inner: InMemory,
+    fail_on: Arc<Mutex<MultipartFailure>>,
+}
+
+impl fmt::Display for FailingMultipartObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FailingMultipartObjectStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for FailingMultipartObjectStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        _opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        let fail_on = *self.fail_on.lock().unwrap();
+        Ok(Box::new(FailingMultipartUpload {
+            path: location.to_string(),
+            fail_on,
+        }))
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[tokio::test]
+async fn not_issued_multipart_upload_explains_errors_and_invalidates_cache() {
+    let loc = Url::parse("s3://bucket/warehouse/tbl").unwrap();
+    let path = Path::from("warehouse/tbl/part-0.parquet");
+    let reason = "catalog refused vending credentials: missing MODIFY privilege";
+    let fail_on = Arc::new(Mutex::new(MultipartFailure::PutPartForbidden));
+    let default_store = Arc::new(FailingMultipartObjectStore {
+        inner: InMemory::new(),
+        fail_on: Arc::clone(&fail_on),
+    });
+
+    let session = registry();
+    session.register_store(&loc, default_store);
+    let (stores, _, _, _) = memory_stores();
+
+    // 1. `put_part` returning 403 appends the refusal reason and invalidates `not_issued`.
+    stores.set_not_issued(
+        &loc,
+        "tbl",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    stores
+        .install_not_issued(&session, &loc, "tbl", reason)
+        .unwrap();
+    assert!(stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
+    let store = session.get_store(&loc).unwrap();
+    let mut upload = store.put_multipart(&path).await.unwrap();
+    let err = upload.put_part("chunk".into()).await.unwrap_err();
+    assert!(matches!(err, object_store::Error::PermissionDenied { .. }));
+    assert!(err.to_string().contains(reason), "{err}");
+    assert!(!stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
+
+    // Cluster-mode error-string invalidation also matches the formatted `put_part` error.
+    stores.set_not_issued(
+        &loc,
+        "tbl",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    assert!(stores.invalidate_not_issued_from_error(&err.to_string()));
+    assert!(!stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
+
+    // 2. `complete` returning 403 appends the refusal reason and invalidates `not_issued`.
+    *fail_on.lock().unwrap() = MultipartFailure::CompleteForbidden;
+    stores.set_not_issued(
+        &loc,
+        "tbl",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    stores
+        .install_not_issued(&session, &loc, "tbl", reason)
+        .unwrap();
+    assert!(stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
+    let mut upload = store.put_multipart(&path).await.unwrap();
+    upload.put_part("chunk".into()).await.unwrap();
+    let err = upload.complete().await.unwrap_err();
+    assert!(matches!(err, object_store::Error::PermissionDenied { .. }));
+    assert!(err.to_string().contains(reason), "{err}");
+    assert!(!stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
+
+    // 3. `abort` returning 401 appends the refusal reason and invalidates `not_issued`.
+    *fail_on.lock().unwrap() = MultipartFailure::AbortUnauthenticated;
+    stores.set_not_issued(
+        &loc,
+        "tbl",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    stores
+        .install_not_issued(&session, &loc, "tbl", reason)
+        .unwrap();
+    assert!(stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
+    let mut upload = store.put_multipart(&path).await.unwrap();
+    let err = upload.abort().await.unwrap_err();
+    assert!(matches!(err, object_store::Error::Unauthenticated { .. }));
+    assert!(err.to_string().contains(reason), "{err}");
+    assert!(!stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
+
+    // 4. Non-access errors (e.g. `NotFound`) are left unchanged and do not invalidate `not_issued`.
+    *fail_on.lock().unwrap() = MultipartFailure::PutPartNotFound;
+    stores.set_not_issued(
+        &loc,
+        "tbl",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    stores
+        .install_not_issued(&session, &loc, "tbl", reason)
+        .unwrap();
+    let mut upload = store.put_multipart(&path).await.unwrap();
+    let err = upload.put_part("chunk".into()).await.unwrap_err();
+    assert!(matches!(err, object_store::Error::NotFound { .. }));
+    assert!(!err.to_string().contains(reason), "{err}");
+    assert!(stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
 }

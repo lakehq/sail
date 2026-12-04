@@ -754,7 +754,9 @@ impl VendedObjectStores {
     ///
     /// When `owner` already has active vended routes for the exact same canonical
     /// prefixes and compatible storage kinds, cached credentials are updated in place
-    /// without rebuilding object stores or incrementing [`Self::routes_version`].
+    /// without rebuilding driver object stores. If any active credential changed, the
+    /// affected routes and [`Self::routes_version`] are bumped so workers fetch the
+    /// rotated credentials; otherwise [`Self::routes_version`] is left unchanged.
     /// Otherwise all prior routes for `owner` are replaced atomically in a single
     /// version bump.
     pub fn install_all(
@@ -802,7 +804,7 @@ impl VendedObjectStores {
         if lock_unpoisoned(&self.storage_changed).contains(owner) {
             return false;
         }
-        let session = self.session();
+        let mut session = self.session();
         let existing_count = session
             .routes
             .keys()
@@ -833,14 +835,28 @@ impl VendedObjectStores {
             return false;
         }
         drop(stores);
+        let mut changed_keys = Vec::new();
         for entry in prepared {
+            let key = (owner_key.clone(), entry.place.clone());
             if let Some(credentials) = session
                 .routes
-                .get(&(owner_key.clone(), entry.place.clone()))
+                .get(&key)
                 .and_then(|route| route.credentials.as_ref())
+                && credentials.update_initial(entry.initial.clone())
             {
-                credentials.update_initial(entry.initial.clone());
+                changed_keys.push(key);
             }
+        }
+        if !changed_keys.is_empty() {
+            let version = session.version.saturating_add(1);
+            for key in changed_keys {
+                if let Some(route) = session.routes.get_mut(&key) {
+                    route.version = version;
+                }
+            }
+            session.version = version;
+            session.snapshot = None;
+            self.routes_version.store(version, Ordering::Release);
         }
         true
     }
