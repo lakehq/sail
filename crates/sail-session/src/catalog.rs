@@ -419,8 +419,7 @@ mod tests {
             },
         }];
         config.catalog.default_catalog = Some("hms".to_string());
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let runtime = RuntimeHandle::current();
         create_catalog_manager(&config, runtime, Arc::new(CatalogCacheManager::new()))
             .expect("catalog manager creation should succeed");
     }
@@ -439,8 +438,7 @@ mod tests {
             },
         }];
 
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle.clone());
+        let runtime = RuntimeHandle::current();
         let cache_manager = Arc::new(CatalogCacheManager::new());
 
         // First session
@@ -475,8 +473,7 @@ mod tests {
             },
         }];
 
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle.clone());
+        let runtime = RuntimeHandle::current();
         let cache_manager = Arc::new(CatalogCacheManager::new());
 
         // Create manager

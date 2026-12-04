@@ -118,7 +118,7 @@ impl Actor for DriverActor {
         };
         self.task_runner = Some(ctx.children_mut().spawn::<TaskRunnerActor>(
             TaskRunnerComponents {
-                compute: self.options.runtime.compute().clone(),
+                runtime: self.options.runtime.clone(),
                 session_id: self.options.session_id.clone(),
                 extensions: TaskRunnerExtensions {
                     local_streams,

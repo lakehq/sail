@@ -14,11 +14,10 @@ use datafusion::execution::SendableRecordBatchStream;
 use fastrace::Span;
 use fastrace::future::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
-use sail_common::runtime::{RuntimeHandle, spawn_stream_on};
+use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::schema::{
     normalize_record_batch, record_batch_has_views, spark_arrow_schema,
 };
-use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
@@ -140,7 +139,7 @@ struct ExecutorTask {
 struct ExecutorTaskContext {
     initial_schema: Option<SparkResult<Box<DataType>>>,
     outputs: BoxStream<'static, SparkResult<Option<ExecutorOutput>>>,
-    primary: Handle,
+    runtime: RuntimeHandle,
     heartbeat_interval: Duration,
     buffer: Arc<Mutex<ExecutorBuffer>>,
 }
@@ -192,6 +191,11 @@ enum ExecutorTaskResult {
     Completed,
 }
 
+/// Drives a single Spark Connect execution across reattachments.
+///
+/// The underlying DataFusion batch stream and command completion run on `compute`,
+/// while `Executor::run` stays on `primary` to keep heartbeats and replay buffering
+/// responsive even when `compute` is saturated.
 impl Executor {
     pub(crate) fn new(
         metadata: ExecutorMetadata,
@@ -203,11 +207,10 @@ impl Executor {
         let reattachable = metadata.reattachable;
         let initial_schema = matches!(mode, ExecutorMode::Query)
             .then(|| to_spark_schema(stream.schema()).map(Box::new));
-        // Keep the batch stream and command completion on the query runtime across reattachments.
-        let outputs = spawn_stream_on(
-            runtime.compute().clone(),
-            Self::outputs(stream, mode, reattachable),
-        );
+        // Keep the batch stream and command completion on the compute runtime across reattachments.
+        let outputs = runtime
+            .compute()
+            .spawn_stream(Self::outputs(stream, mode, reattachable));
         let buffer = if metadata.reattachable {
             ExecutorBuffer::new(EXECUTOR_BUFFER_CAPACITY)
         } else {
@@ -219,7 +222,7 @@ impl Executor {
                 context: ExecutorTaskContext {
                     initial_schema,
                     outputs,
-                    primary: runtime.primary().clone(),
+                    runtime,
                     heartbeat_interval,
                     buffer: Arc::new(Mutex::new(buffer)),
                 },
@@ -382,10 +385,12 @@ impl Executor {
         let (tx, rx) = mpsc::channel(1);
         let (notifier, listener) = oneshot::channel();
         let buffer = Arc::clone(&context.buffer);
-        let primary = context.primary.clone();
+        let runtime = context.runtime.clone();
         let handle = {
             let span = { Span::enter_with_parent("Executor::run", &span) };
-            primary.spawn(async move { Executor::run(context, listener, tx).in_span(span).await })
+            runtime
+                .primary()
+                .spawn(async move { Executor::run(context, listener, tx).in_span(span).await })
         };
         *state = ExecutorState::Running {
             task: ExecutorTask {

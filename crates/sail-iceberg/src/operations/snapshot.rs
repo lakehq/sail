@@ -524,13 +524,15 @@ impl Drop for CreatedPathCleanup {
         let external = std::mem::take(&mut self.external_paths);
         let runtime = self
             .store_ctx
-            .io
+            .runtime
             .clone()
             .map(Ok)
-            .unwrap_or_else(tokio::runtime::Handle::try_current);
+            .unwrap_or_else(sail_common::runtime::RuntimeHandle::try_current);
         match runtime {
-            Ok(handle) => {
-                handle.spawn(async move {
+            Ok(runtime) => {
+                use sail_common::runtime::HandleExt;
+
+                runtime.primary().spawn_detached(async move {
                     cleanup_created_paths(&store_ctx, &paths, external).await;
                 });
             }

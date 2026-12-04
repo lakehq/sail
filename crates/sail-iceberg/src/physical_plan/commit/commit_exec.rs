@@ -784,12 +784,8 @@ impl ExecutionPlan for IcebergCommitExec {
         let schema = self.schema();
         let future = async move {
             let object_store = get_object_store_from_context(&context, &table_url)?;
-            let store_ctx = StoreContext::new(object_store.clone(), &table_url)?.with_io_runtime(
-                context
-                    .session_config()
-                    .get_extension::<sail_common::runtime::RuntimeHandle>()
-                    .map(|runtime| runtime.primary().clone()),
-            );
+            let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
+                .with_session_config(context.session_config());
 
             // Read writer result as Arrow-native action batches (may be empty for IgnoreIfExists).
             let mut data = input_stream;

@@ -78,9 +78,7 @@ pub(crate) fn test_config_and_runtime() -> Result<(AppConfig, RuntimeHandle), Te
     config.telemetry.export_traces = false;
     config.telemetry.export_metrics = false;
     config.telemetry.export_logs = false;
-    let handle = tokio::runtime::Handle::current();
-    let runtime = RuntimeHandle::new(handle.clone(), handle);
-    Ok((config, runtime))
+    Ok((config, RuntimeHandle::current()))
 }
 
 /// Starts a task runner that gives up on streams that are not created within a second.
@@ -107,7 +105,7 @@ pub(crate) fn test_task_runner(
     ));
     Ok(system.spawn::<TaskRunnerActor>(TaskRunnerComponents {
         session_id: name.to_string(),
-        compute: tokio::runtime::Handle::current(),
+        runtime: RuntimeHandle::current(),
         extensions: TaskRunnerExtensions {
             local_streams,
             storage_streams: None,

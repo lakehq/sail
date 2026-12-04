@@ -22,6 +22,7 @@ use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
 use sail_common::actor::{ActorContext, ActorSystem};
+use sail_common::runtime::RuntimeHandle;
 use sail_common::server::ServerBuilder;
 use sail_common_datafusion::error::{
     CommonErrorCause, PythonErrorCause, RemoteError, StreamAbortedError,
@@ -223,9 +224,9 @@ async fn batches_of_several_tasks_are_encoded_in_one_stream() -> Result<(), Test
             Box::pin(futures::stream::iter(batches)) as TaskStreamSource
         });
         let source = Box::pin(futures::stream::select_all(sources)) as TaskStreamSource;
-        let data = encode_task_stream(source, compression, tokio::runtime::Handle::current())
-            .map_err(|e| e.to_string())?;
-        let batches: Vec<RecordBatch> = decode_task_stream(data, dictionary_schema())
+        let runtime = RuntimeHandle::current();
+        let data = encode_task_stream(source, compression, &runtime).map_err(|e| e.to_string())?;
+        let batches: Vec<RecordBatch> = decode_task_stream(data, dictionary_schema(), &runtime)
             .try_collect()
             .await?;
         assert_eq!(batches.len(), 5);
@@ -274,13 +275,10 @@ async fn batches_of_tasks_with_different_nullability_are_encoded_in_one_stream()
     }
     // The batch of the task without nulls is the first one that is encoded.
     let source = Box::pin(futures::stream::iter(sources).flatten()) as TaskStreamSource;
-    let data = encode_task_stream(
-        source,
-        ShuffleCompression::None,
-        tokio::runtime::Handle::current(),
-    )
-    .map_err(|e| e.to_string())?;
-    let batches: Vec<RecordBatch> = decode_task_stream(data, schema.clone())
+    let runtime = RuntimeHandle::current();
+    let data = encode_task_stream(source, ShuffleCompression::None, &runtime)
+        .map_err(|e| e.to_string())?;
+    let batches: Vec<RecordBatch> = decode_task_stream(data, schema.clone(), &runtime)
         .try_collect()
         .await?;
     let rows = batches
@@ -294,20 +292,18 @@ async fn batches_of_tasks_with_different_nullability_are_encoded_in_one_stream()
 }
 
 #[test]
-fn flight_body_is_polled_on_the_request_runtime() -> Result<(), TestError> {
+fn flight_body_is_polled_on_the_primary_runtime() -> Result<(), TestError> {
     use tokio::runtime::{Handle, Runtime};
 
     let primary = Runtime::new()?;
     let compute = Runtime::new()?;
     let primary_id = primary.handle().id();
+    let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
     let body = futures::stream::once(async move {
         assert_eq!(Handle::current().id(), primary_id);
         Err(tonic::Status::unavailable("connection closed"))
     });
-    let batches = {
-        let _guard = primary.enter();
-        decode_task_stream(body, Arc::new(Schema::empty()))
-    };
+    let batches = decode_task_stream(body, Arc::new(Schema::empty()), &runtime);
     let result = compute.block_on(batches.try_collect::<Vec<_>>());
     assert!(matches!(result, Err(error) if error.to_string().contains("connection closed")));
     Ok(())
@@ -320,13 +316,14 @@ fn flight_encoding_runs_on_compute_runtime() -> Result<(), TestError> {
     let primary = Runtime::new()?;
     let compute = Runtime::new()?;
     let compute_id = compute.handle().id();
+    let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
     let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
     let source = Box::pin(futures::stream::once(async move {
         assert_eq!(Handle::current().id(), compute_id);
         Ok(batch)
     })) as TaskStreamSource;
     let encoded = primary.block_on(async {
-        let data = encode_task_stream(source, ShuffleCompression::None, compute.handle().clone())
+        let data = encode_task_stream(source, ShuffleCompression::None, &runtime)
             .map_err(|e| e.to_string())?;
         data.try_collect::<Vec<_>>()
             .await
@@ -388,10 +385,11 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
     let address = listener.local_addr()?;
     let count = Arc::new(AtomicUsize::new(0));
     let fetcher = EmptyStreamFetcher(count.clone());
+    let runtime = RuntimeHandle::current();
     let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
         Box::new(fetcher),
         ShuffleCompression::None,
-        tokio::runtime::Handle::current(),
+        runtime.clone(),
     );
     let service = LateService(FlightServiceServer::new(server));
     let _server = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -410,7 +408,7 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
         flight_initial_stream_window_size: None,
         flight_initial_connection_window_size: None,
     };
-    let client = TaskStreamFlightClient::new(options, TaskStreamOwner::Worker);
+    let client = TaskStreamFlightClient::new(options, TaskStreamOwner::Worker, runtime);
     // With 1,000 partitions on 4 workers, the ticket of a reader has the 250 tasks of a
     // worker. The server receives 1,000 such tickets before it reads the first one.
     let mut keys = TaskStreamKeySet::from(TaskStreamKey {
@@ -454,10 +452,11 @@ async fn spawn_flight_client(
 > {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
+    let runtime = RuntimeHandle::current();
     let server = TaskStreamFlightServer::<TaskStreamKeySet>::new(
         fetcher,
         ShuffleCompression::None,
-        tokio::runtime::Handle::current(),
+        runtime.clone(),
     );
     let service = FlightServiceServer::new(server);
     let handle = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -477,7 +476,7 @@ async fn spawn_flight_client(
         flight_initial_connection_window_size: None,
     };
     Ok((
-        TaskStreamFlightClient::new(options, TaskStreamOwner::Worker),
+        TaskStreamFlightClient::new(options, TaskStreamOwner::Worker, runtime),
         handle,
     ))
 }
@@ -895,15 +894,12 @@ fn delayed_run_task_batch_preserves_arrow_types_and_channel_partitioning() -> Re
         yield_tasks().await;
         gate.release().await?;
 
+        let runtime = RuntimeHandle::current();
         for (channel_idx, source) in [source0, source1].into_iter().enumerate() {
-            let encoded = encode_task_stream(
-                source,
-                ShuffleCompression::None,
-                tokio::runtime::Handle::current(),
-            )
-            .map_err(|e| e.to_string())?;
+            let encoded = encode_task_stream(source, ShuffleCompression::None, &runtime)
+                .map_err(|e| e.to_string())?;
             let decoded: Vec<RecordBatch> =
-                decode_task_stream(encoded, Arc::clone(&payload_schema))
+                decode_task_stream(encoded, Arc::clone(&payload_schema), &runtime)
                     .try_collect()
                     .await?;
             assert_eq!(decoded.len(), 1);
@@ -985,15 +981,13 @@ fn delayed_run_task_batch_preserves_empty_schema_batch() -> Result<(), TestError
         yield_tasks().await;
         gate.release().await?;
 
-        let encoded = encode_task_stream(
-            source,
-            ShuffleCompression::None,
-            tokio::runtime::Handle::current(),
-        )
-        .map_err(|e| e.to_string())?;
-        let decoded: Vec<RecordBatch> = decode_task_stream(encoded, Arc::clone(&empty_schema))
-            .try_collect()
-            .await?;
+        let runtime = RuntimeHandle::current();
+        let encoded = encode_task_stream(source, ShuffleCompression::None, &runtime)
+            .map_err(|e| e.to_string())?;
+        let decoded: Vec<RecordBatch> =
+            decode_task_stream(encoded, Arc::clone(&empty_schema), &runtime)
+                .try_collect()
+                .await?;
         let total_rows: usize = decoded.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 3);
         assert!(decoded.iter().all(|b| b.schema() == empty_schema));
@@ -1510,13 +1504,10 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
     let err_source: TaskStreamSource = Box::pin(futures::stream::once(futures::future::ready(
         Err(TaskStreamError::from(huge_python_utf8())),
     )));
-    let encoded = encode_task_stream(
-        err_source,
-        ShuffleCompression::None,
-        tokio::runtime::Handle::current(),
-    )
-    .map_err(|e| e.to_string())?;
-    let Err(err) = decode_task_stream(encoded, Arc::clone(&empty_schema))
+    let runtime = RuntimeHandle::current();
+    let encoded = encode_task_stream(err_source, ShuffleCompression::None, &runtime)
+        .map_err(|e| e.to_string())?;
+    let Err(err) = decode_task_stream(encoded, Arc::clone(&empty_schema), &runtime)
         .try_collect::<Vec<RecordBatch>>()
         .await
     else {

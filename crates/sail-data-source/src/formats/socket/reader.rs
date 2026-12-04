@@ -16,7 +16,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::{DisplayAs, ExecutionPlan, PlanProperties};
 use datafusion_common::{Result, exec_datafusion_err, plan_err};
 use futures::stream::BoxStream;
-use sail_common::runtime::{RuntimeHandle, spawn_stream_on};
+use sail_common::runtime::HandleExt;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::streaming::event::FlowEvent;
 use sail_common_datafusion::streaming::event::encoding::EncodedFlowEventStream;
@@ -208,11 +208,10 @@ impl ExecutionPlan for SocketSourceExec {
         }
         let options = self.options.clone();
         let chunks = futures::stream::once(async move {
-            let io = context
-                .extension::<RuntimeHandle>()
-                .map(|runtime| runtime.primary().clone())
-                .unwrap_or_else(|_| tokio::runtime::Handle::current());
-            spawn_stream_on(io, read_socket_lines(options))
+            context
+                .runtime_handle()
+                .primary()
+                .spawn_stream(read_socket_lines(options))
         });
         let projected_schema = self.projected_schema.clone();
         let output = futures::StreamExt::flatten(chunks).map(move |lines| {

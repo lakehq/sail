@@ -16,7 +16,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{Stream, StreamExt, stream};
 use log::{debug, info};
 use prost::Message;
-use sail_common::runtime::spawn_stream_on;
+use sail_common::runtime::HandleExt;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
@@ -239,7 +239,11 @@ impl FlightSqlService for SailFlightSqlService {
             .with_schema(schema)
             .build(output)
             .map(|result| result.map_err(|e| Status::internal(format!("encoding error: {e}"))));
-        let output = spawn_stream_on(self.session_manager.compute().clone(), output);
+        let output = self
+            .session_manager
+            .runtime()
+            .compute()
+            .spawn_stream(output);
 
         Ok(Response::new(Box::pin(shutdown::cancel_stream(
             self.session_manager.query_cancellation(),

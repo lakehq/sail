@@ -6,7 +6,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use sail_common::actor::{ActorAction, ActorContext};
-use sail_common::runtime::spawn_stream_on;
+use sail_common::runtime::HandleExt;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -434,8 +434,7 @@ impl ShuffleClientActor {
                 )
             })
             .collect::<Vec<_>>();
-        let stream = spawn_stream_on(
-            Handle::current(),
+        let stream = Handle::current().spawn_stream(
             stream::iter(clients)
                 .then(move |client| {
                     let shuffle_key = shuffle_key.clone();

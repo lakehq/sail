@@ -12,7 +12,7 @@ use object_store::{
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
     UploadPart,
 };
-use sail_common::runtime::{run_on, spawn_stream_on, spawn_stream_with};
+use sail_common::runtime::HandleExt;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -45,7 +45,7 @@ impl RuntimeAwareObjectStore {
 
     fn wrap_get_result(&self, mut result: GetResult) -> GetResult {
         if let GetResultPayload::Stream(stream) = result.payload {
-            result.payload = GetResultPayload::Stream(spawn_stream_on(self.handle.clone(), stream));
+            result.payload = GetResultPayload::Stream(self.handle.spawn_stream(stream));
         }
         result
     }
@@ -69,7 +69,7 @@ impl ObjectStore for RuntimeAwareObjectStore {
         let inner = self.inner.clone();
         let location = location.clone();
         self.handle
-            .spawn(async move { inner.put_opts(&location, payload, opts).await })
+            .spawn_detached(async move { inner.put_opts(&location, payload, opts).await })
             .await?
     }
 
@@ -82,7 +82,7 @@ impl ObjectStore for RuntimeAwareObjectStore {
         let location = location.clone();
         let handle = self.handle.clone();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 let multipart = inner.put_multipart_opts(&location, opts).await?;
                 // Install cleanup before returning across the runtime boundary.
                 Ok(
@@ -96,10 +96,10 @@ impl ObjectStore for RuntimeAwareObjectStore {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let inner = self.inner.clone();
         let location = location.clone();
-        let result = run_on(&self.handle, async move {
-            inner.get_opts(&location, options).await
-        })
-        .await??;
+        let result = self
+            .handle
+            .run(async move { inner.get_opts(&location, options).await })
+            .await??;
         Ok(self.wrap_get_result(result))
     }
 
@@ -107,26 +107,25 @@ impl ObjectStore for RuntimeAwareObjectStore {
         let inner = self.inner.clone();
         let location = location.clone();
         let ranges = ranges.to_vec();
-        run_on(&self.handle, async move {
-            inner.get_ranges(&location, &ranges).await
-        })
-        .await?
+        self.handle
+            .run(async move { inner.get_ranges(&location, &ranges).await })
+            .await?
     }
 
     fn delete_stream(
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        spawn_stream_with(self.handle.clone(), self.inner.clone(), move |store| {
-            store.delete_stream(locations)
-        })
+        self.handle
+            .spawn_stream_with(self.inner.clone(), move |store| {
+                store.delete_stream(locations)
+            })
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         let prefix = prefix.cloned();
-        spawn_stream_with(self.handle.clone(), self.inner.clone(), move |store| {
-            store.list(prefix.as_ref())
-        })
+        self.handle
+            .spawn_stream_with(self.inner.clone(), move |store| store.list(prefix.as_ref()))
     }
 
     fn list_with_offset(
@@ -136,18 +135,18 @@ impl ObjectStore for RuntimeAwareObjectStore {
     ) -> BoxStream<'static, Result<ObjectMeta>> {
         let prefix = prefix.cloned();
         let offset = offset.clone();
-        spawn_stream_with(self.handle.clone(), self.inner.clone(), move |store| {
-            store.list_with_offset(prefix.as_ref(), &offset)
-        })
+        self.handle
+            .spawn_stream_with(self.inner.clone(), move |store| {
+                store.list_with_offset(prefix.as_ref(), &offset)
+            })
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         let inner = self.inner.clone();
         let prefix = prefix.cloned();
-        run_on(&self.handle, async move {
-            inner.list_with_delimiter(prefix.as_ref()).await
-        })
-        .await?
+        self.handle
+            .run(async move { inner.list_with_delimiter(prefix.as_ref()).await })
+            .await?
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
@@ -155,7 +154,7 @@ impl ObjectStore for RuntimeAwareObjectStore {
         let from = from.clone();
         let to = to.clone();
         self.handle
-            .spawn(async move { inner.copy_opts(&from, &to, options).await })
+            .spawn_detached(async move { inner.copy_opts(&from, &to, options).await })
             .await?
     }
 
@@ -164,7 +163,7 @@ impl ObjectStore for RuntimeAwareObjectStore {
         let from = from.clone();
         let to = to.clone();
         self.handle
-            .spawn(async move { inner.rename_opts(&from, &to, options).await })
+            .spawn_detached(async move { inner.rename_opts(&from, &to, options).await })
             .await?
     }
 }
@@ -219,7 +218,7 @@ impl MultipartUpload for RuntimeAwareMultipartUpload {
             }
         };
         // The lock is released before the part is uploaded, so parts upload concurrently, and the
-        // upload runs on the object store runtime. Dropping the returned future (e.g. when the
+        // upload runs on the configured runtime. Dropping the returned future (e.g. when the
         // caller aborts the upload) cancels the in-flight upload instead of leaving it detached.
         let part = self.parts_cancel.clone().run_until_cancelled_owned(part);
         let task = AbortOnDropHandle::new(self.parts.spawn_on(part, &self.handle));
@@ -236,7 +235,7 @@ impl MultipartUpload for RuntimeAwareMultipartUpload {
     async fn complete(&mut self) -> Result<PutResult> {
         let inner = self.inner.clone();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 let mut inner = inner.lock().await;
                 let result = inner.upload.complete().await;
                 if result.is_ok() {
@@ -255,7 +254,7 @@ impl MultipartUpload for RuntimeAwareMultipartUpload {
         let _ = timeout(Duration::from_secs(15), self.parts.wait()).await;
         let inner = self.inner.clone();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 let mut inner = inner.lock().await;
                 if inner.finished {
                     return Ok(());
@@ -276,7 +275,7 @@ impl Drop for RuntimeAwareMultipartUpload {
         self.parts.close();
         let parts = self.parts.clone();
         let inner = self.inner.clone();
-        self.handle.spawn(async move {
+        self.handle.spawn_detached(async move {
             let _ = timeout(Duration::from_secs(15), parts.wait()).await;
             let mut inner = inner.lock().await;
             // Completion runs under the same lock, including when its caller is cancelled.

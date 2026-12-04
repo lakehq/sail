@@ -1246,12 +1246,8 @@ pub(crate) async fn commit_empty_replacement(
                     .runtime_env()
                     .object_store_registry
                     .get_store(&table_url)?;
-                let store = StoreContext::new(object_store, &table_url)?.with_io_runtime(
-                    context
-                        .session_config()
-                        .get_extension::<sail_common::runtime::RuntimeHandle>()
-                        .map(|runtime| runtime.primary().clone()),
-                );
+                let store = StoreContext::new(object_store, &table_url)?
+                    .with_session_config(context.session_config());
                 return publish_rest_replacement_snapshot(
                     context,
                     &table_url,

@@ -15,13 +15,13 @@ impl Actor for TaskRunnerActor {
     fn new(options: Self::Options) -> Self {
         let TaskRunnerComponents {
             session_id,
-            compute,
+            runtime,
             extensions,
             placement,
         } = options;
         Self {
             session_id,
-            compute,
+            runtime,
             signals: Default::default(),
             deferred_running: Default::default(),
             tasks: Default::default(),

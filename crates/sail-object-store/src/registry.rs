@@ -82,6 +82,8 @@ pub struct DynamicObjectStoreRegistry {
 impl DynamicObjectStoreRegistry {
     pub fn new(runtime: RuntimeHandle) -> Self {
         let stores: DashMap<ObjectStoreKey, StoreEntry> = DashMap::new();
+        // LocalFileSystem uses blocking file descriptors rather than async network sockets,
+        // so it skips RuntimeAwareObjectStore and preserves GetResultPayload::File directly.
         stores.insert(
             ObjectStoreKey {
                 scheme: "file".to_string(),
@@ -344,14 +346,12 @@ mod tests {
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt};
     use sail_common::runtime::RuntimeHandle;
-    use tokio::runtime::Handle;
     use url::Url;
 
     use super::{DynamicObjectStoreRegistry, ObjectStoreKey, is_aliyun_oss_url};
 
     fn test_registry() -> DynamicObjectStoreRegistry {
-        let handle = Handle::current();
-        DynamicObjectStoreRegistry::new(RuntimeHandle::new(handle.clone(), handle))
+        DynamicObjectStoreRegistry::new(RuntimeHandle::current())
     }
 
     #[test]

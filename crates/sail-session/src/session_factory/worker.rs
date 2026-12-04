@@ -75,9 +75,7 @@ mod tests {
     use super::*;
 
     fn worker_session(config: AppConfig) -> Result<SessionContext> {
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        WorkerSessionFactory::new(Arc::new(config), runtime).create(())
+        WorkerSessionFactory::new(Arc::new(config), RuntimeHandle::current()).create(())
     }
 
     #[tokio::test]

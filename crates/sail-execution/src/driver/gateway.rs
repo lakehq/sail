@@ -5,9 +5,9 @@ use std::sync::Arc;
 use arrow_flight::flight_service_server::FlightServiceServer;
 use prost::Message;
 use sail_common::config::{AppConfig, GRPC_MAX_MESSAGE_LENGTH_DEFAULT};
+use sail_common::runtime::RuntimeHandle;
 use sail_common::server::{CONNECTION_GRACE_PERIOD, ServerBuilder};
 use tokio::net::TcpListener;
-use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tonic::codec::CompressionEncoding;
@@ -42,17 +42,17 @@ pub struct DriverGatewayOptions {
     pub listen_host: String,
     pub listen_port: u16,
     pub flight_compression: ShuffleCompression,
-    pub compute: Handle,
+    pub runtime: RuntimeHandle,
 }
 
 impl DriverGatewayOptions {
-    pub fn new(config: &AppConfig, compute: Handle) -> Self {
+    pub fn new(config: &AppConfig, runtime: RuntimeHandle) -> Self {
         Self {
             listen_host: config.cluster.driver_listen_host.clone(),
             listen_port: config.cluster.driver_listen_port,
             flight_compression: ShuffleBackendKind::from(&config.cluster.shuffle_backend)
                 .flight_compression(),
-            compute,
+            runtime,
         }
     }
 }
@@ -102,7 +102,7 @@ impl TaskStreamFetcher<DriverTaskStreamKey> for DriverTaskStreamFetcher {
 pub struct DriverGateway {
     port: u16,
     flight_compression: ShuffleCompression,
-    compute: Handle,
+    runtime: RuntimeHandle,
     state: DriverGatewayState,
 }
 
@@ -113,7 +113,7 @@ impl DriverGateway {
         Ok(Self {
             port,
             flight_compression: options.flight_compression,
-            compute: options.compute,
+            runtime: options.runtime,
             state: DriverGatewayState::Pending { listener },
         })
     }
@@ -144,7 +144,7 @@ impl DriverGateway {
             FlightServiceServer::new(TaskStreamFlightServer::<DriverTaskStreamKey>::new(
                 Box::new(DriverTaskStreamFetcher { registry }),
                 self.flight_compression,
-                self.compute.clone(),
+                self.runtime.clone(),
             ))
             .max_decoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)
             .accept_compressed(CompressionEncoding::Gzip)

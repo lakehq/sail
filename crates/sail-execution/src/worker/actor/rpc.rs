@@ -3,6 +3,7 @@
 use arrow_flight::flight_service_server::FlightServiceServer;
 use sail_common::actor::ActorHandle;
 use sail_common::config::GRPC_MAX_MESSAGE_LENGTH_DEFAULT;
+use sail_common::runtime::RuntimeHandle;
 use sail_common::server::{CONNECTION_GRACE_PERIOD, ServerBuilder};
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::oneshot::Sender;
@@ -47,7 +48,7 @@ impl WorkerActor {
     pub(super) async fn serve(
         handle: ActorHandle<WorkerActor>,
         task_runner: ActorHandle<TaskRunnerActor>,
-        compute: tokio::runtime::Handle,
+        runtime: RuntimeHandle,
         addr: impl ToSocketAddrs,
         compression: ShuffleCompression,
     ) -> ExecutionResult<()> {
@@ -68,7 +69,7 @@ impl WorkerActor {
                 handle: task_runner,
             }),
             compression,
-            compute,
+            runtime,
         );
         let flight_service = FlightServiceServer::new(flight_server)
             .max_decoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)

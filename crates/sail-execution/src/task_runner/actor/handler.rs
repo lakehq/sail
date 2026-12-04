@@ -107,7 +107,7 @@ impl TaskRunnerActor {
             self.signals.insert(key.clone(), tx);
             ctx.spawn(
                 TaskMonitor::new(ctx.handle().clone(), key, stream, rx)
-                    .supervise(self.compute.clone()),
+                    .supervise(self.runtime.clone()),
             );
         }
         Ok(())

@@ -11,7 +11,6 @@ use fastrace::collector::SpanContext;
 use fastrace::future::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
 use log::debug;
-use sail_common::runtime::RuntimeHandle;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{JobService, QueryCancellation};
@@ -151,19 +150,12 @@ async fn handle_execute_plan(
         service.runner().execute(ctx, plan).in_span(span).await?
     };
     let _guard = span.set_local_parent();
-    let runtime = ctx
-        .extension::<RuntimeHandle>()
-        .map(|runtime| (*runtime).clone())
-        .unwrap_or_else(|_| {
-            let current = tokio::runtime::Handle::current();
-            RuntimeHandle::new(current.clone(), current)
-        });
     let executor = Executor::new(
         metadata,
         stream,
         spark.options().execution_heartbeat_interval,
         mode,
-        runtime,
+        ctx.runtime_handle(),
     );
     let rx = executor.start()?;
     spark.add_executor(executor)?;
@@ -321,7 +313,8 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
     let plan = spec::Plan::Command(spec::CommandPlan::new(start.try_into()?));
     let (plan, info) = resolve_and_execute_plan(ctx, spark.plan_config()?, plan).await?;
     let stream = service.runner().execute(ctx, plan).await?;
-    let id = spark.start_streaming_query(query_name.clone(), info, stream)?;
+    let id =
+        spark.start_streaming_query(query_name.clone(), info, stream, &ctx.runtime_handle())?;
     let result = WriteStreamOperationStartResult {
         query_id: Some(id.into()),
         name: query_name,

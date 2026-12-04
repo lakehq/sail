@@ -1,13 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Process runtime isolation between control-plane/I/O work and DataFusion computation.
+//!
+//! Sail runs two Tokio runtimes managed by [`RuntimeManager`]:
+//! - `primary`: hosts RPC servers, actors, shutdown and heartbeat loops, object store and
+//!   catalog I/O, shuffle transport, and detached cleanup tasks.
+//! - `compute`: hosts DataFusion query planning and execution, Arrow/Flight codecs, and
+//!   Python UDF execution.
+//!
+//! Keeping these pools separate prevents long-running or non-yielding query work from
+//! starving I/O, heartbeats, and shutdown handling. On shutdown, `compute` is dropped
+//! before `primary` so in-flight query tasks can still complete cleanup I/O.
+//!
+//! Use [`HandleExt`] methods on `runtime.primary()` or `runtime.compute()` to cross
+//! runtime boundaries with explicit cancellation semantics:
+//! - [`HandleExt::run`]: cancellable await that short-circuits when already on the target runtime.
+//! - [`HandleExt::spawn_abortable`]: always spawns a task that aborts on drop (for panic isolation
+//!   or eager work).
+//! - [`HandleExt::spawn_detached`]: spawns a task that runs to completion even if the caller drops
+//!   the handle (for writes, commits, and `Drop` cleanup).
+//! - [`HandleExt::spawn_stream`] and [`HandleExt::spawn_stream_with`]: lazily poll a stream on
+//!   the target runtime from the first read and cancel the producer on drop.
+
+use std::future::Future;
+
 use fastrace::Span;
 use fastrace::collector::SpanContext;
 use fastrace::future::FutureExt;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::{Handle, Runtime, TryCurrentError};
 use tokio::sync::mpsc;
-use tokio::task::JoinError;
+use tokio::task::{JoinError, JoinHandle};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::config::RuntimeConfig;
@@ -15,7 +39,7 @@ use crate::error::{CommonError, CommonResult};
 
 #[derive(Debug)]
 pub struct RuntimeManager {
-    // Drop compute first so I/O remains available while query tasks shut down.
+    // Drop compute first so primary I/O remains available while query tasks shut down.
     compute: Runtime,
     primary: Runtime,
 }
@@ -63,12 +87,27 @@ impl RuntimeHandle {
         Self { primary, compute }
     }
 
-    /// Runs servers, I/O and control-plane tasks.
+    /// Creates a handle using the current Tokio runtime for both `primary` and `compute`.
+    ///
+    /// Intended for tests and fallbacks when no `RuntimeHandle` extension is registered.
+    /// Panics if called outside a Tokio runtime.
+    pub fn current() -> Self {
+        let handle = Handle::current();
+        Self::new(handle.clone(), handle)
+    }
+
+    /// Non-panicking counterpart to [`Self::current`].
+    pub fn try_current() -> Result<Self, TryCurrentError> {
+        let handle = Handle::try_current()?;
+        Ok(Self::new(handle.clone(), handle))
+    }
+
+    /// Runs servers, actors, I/O, and control-plane tasks.
     pub fn primary(&self) -> &Handle {
         &self.primary
     }
 
-    /// Runs DataFusion query planning and execution.
+    /// Runs DataFusion query planning, execution, and codecs.
     pub fn compute(&self) -> &Handle {
         &self.compute
     }
@@ -84,64 +123,119 @@ fn capture_span(name: &'static str, creation_parent: Option<SpanContext>) -> Spa
     }
 }
 
-/// Run a future on `handle`, short-circuiting when already executing on that runtime.
-/// Dropping the returned future cancels the spawned task.
-pub async fn run_on<F>(handle: &Handle, future: F) -> Result<F::Output, JoinError>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    if Handle::try_current().is_ok_and(|current| current.id() == handle.id()) {
-        Ok(future.await)
-    } else {
-        let span = capture_span("run_on", None);
-        AbortOnDropHandle::new(handle.spawn(future.in_span(span))).await
+/// Extension methods for crossing Tokio runtime boundaries with explicit cancellation semantics.
+pub trait HandleExt {
+    /// Spawn a task on this runtime that aborts when the returned handle is dropped.
+    ///
+    /// Unlike [`Self::run`], this always spawns a new task so callers can rely on
+    /// task isolation (such as catching panics) even when already on this runtime.
+    fn spawn_abortable<F>(&self, future: F) -> AbortOnDropHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static;
+
+    /// Spawn a task on this runtime that continues running even if the caller drops
+    /// the returned handle, preserving the active trace context.
+    fn spawn_detached<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static;
+
+    /// Run a future on this runtime, short-circuiting when already executing on it.
+    /// Dropping the returned future aborts the spawned task.
+    fn run<F>(&self, future: F) -> impl Future<Output = Result<F::Output, JoinError>> + Send
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static;
+
+    /// Start polling a stream on this runtime at the first read.
+    /// Dropping the receiver cancels the producer, including when it is waiting for I/O.
+    fn spawn_stream<T, S>(&self, stream: S) -> BoxStream<'static, T>
+    where
+        T: Send + 'static,
+        S: Stream<Item = T> + Send + 'static;
+
+    /// Start polling a stream opened from owned `args` on this runtime at the first read.
+    /// Dropping the receiver cancels the producer, including when it is waiting for I/O.
+    fn spawn_stream_with<T, A, F>(&self, args: A, open: F) -> BoxStream<'static, T>
+    where
+        T: Send + 'static,
+        A: Send + 'static,
+        F: FnOnce(&A) -> BoxStream<'_, T> + Send + 'static;
+}
+
+impl HandleExt for Handle {
+    fn spawn_abortable<F>(&self, future: F) -> AbortOnDropHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        AbortOnDropHandle::new(self.spawn(future))
     }
-}
 
-/// Start polling a stream on its owning runtime at the first read. Dropping the
-/// receiver cancels the producer, including when it is waiting for I/O.
-pub fn spawn_stream_on<T, S>(handle: Handle, stream: S) -> BoxStream<'static, T>
-where
-    T: Send + 'static,
-    S: Stream<Item = T> + Send + 'static,
-{
-    spawn_stream_with(handle, (), move |_| Box::pin(stream))
-}
+    fn spawn_detached<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let span = capture_span("HandleExt::spawn_detached", None);
+        self.spawn(future.in_span(span))
+    }
 
-/// Start polling a stream opened from owned `args` on its owning runtime at the first read.
-/// Dropping the receiver cancels the producer, including when it is waiting for I/O.
-pub fn spawn_stream_with<T, A, F>(handle: Handle, args: A, open: F) -> BoxStream<'static, T>
-where
-    T: Send + 'static,
-    A: Send + 'static,
-    F: FnOnce(&A) -> BoxStream<'_, T> + Send + 'static,
-{
-    let creation_parent = SpanContext::current_local_parent();
-    async_stream::stream! {
-        let span = capture_span("spawn_stream_on", creation_parent);
-        let (tx, mut rx) = mpsc::channel(1);
-        let task = AbortOnDropHandle::new(handle.spawn(
-            async move {
-                let mut stream = open(&args);
-                while let Some(item) = stream.next().await {
-                    if tx.send(item).await.is_err() {
-                        break;
+    async fn run<F>(&self, future: F) -> Result<F::Output, JoinError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if Handle::try_current().is_ok_and(|current| current.id() == self.id()) {
+            Ok(future.await)
+        } else {
+            let span = capture_span("HandleExt::run", None);
+            self.spawn_abortable(future.in_span(span)).await
+        }
+    }
+
+    fn spawn_stream<T, S>(&self, stream: S) -> BoxStream<'static, T>
+    where
+        T: Send + 'static,
+        S: Stream<Item = T> + Send + 'static,
+    {
+        self.spawn_stream_with((), move |_| Box::pin(stream))
+    }
+
+    fn spawn_stream_with<T, A, F>(&self, args: A, open: F) -> BoxStream<'static, T>
+    where
+        T: Send + 'static,
+        A: Send + 'static,
+        F: FnOnce(&A) -> BoxStream<'_, T> + Send + 'static,
+    {
+        let handle = self.clone();
+        let creation_parent = SpanContext::current_local_parent();
+        async_stream::stream! {
+            let span = capture_span("HandleExt::spawn_stream", creation_parent);
+            let (tx, mut rx) = mpsc::channel(1);
+            let task = handle.spawn_abortable(
+                async move {
+                    let mut stream = open(&args);
+                    while let Some(item) = stream.next().await {
+                        if tx.send(item).await.is_err() {
+                            break;
+                        }
                     }
                 }
+                .in_span(span),
+            );
+            while let Some(item) = rx.recv().await {
+                yield item;
             }
-            .in_span(span),
-        ));
-        while let Some(item) = rx.recv().await {
-            yield item;
+            if let Err(error) = task.await
+                && error.is_panic()
+            {
+                std::panic::resume_unwind(error.into_panic());
+            }
         }
-        if let Err(error) = task.await
-            && error.is_panic()
-        {
-            std::panic::resume_unwind(error.into_panic());
-        }
+        .boxed()
     }
-    .boxed()
 }
 
 /// Register shutdown signals before a standalone Sail process starts serving.

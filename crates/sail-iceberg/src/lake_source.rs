@@ -534,11 +534,7 @@ impl LakeSource for IcebergLakeSource {
                 .map_err(DataFusionError::Plan)?;
         }
         let table_properties = iceberg_table_properties_from_catalog_create(properties)?;
-        let store_ctx = StoreContext::new(object_store, &table_url)?.with_io_runtime(
-            config
-                .get_extension::<sail_common::runtime::RuntimeHandle>()
-                .map(|runtime| runtime.primary().clone()),
-        );
+        let store_ctx = StoreContext::new(object_store, &table_url)?.with_session_config(config);
         let metadata_style = if catalog_table.is_some() {
             NewTableMetadataStyle::Uuid
         } else {

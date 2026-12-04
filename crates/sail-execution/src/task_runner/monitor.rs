@@ -5,6 +5,7 @@ use fastrace::Span;
 use fastrace::future::FutureExt;
 use futures::StreamExt;
 use sail_common::actor::ActorHandle;
+use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common::telemetry::SpanAttribute;
 use sail_common_datafusion::error::{CommonErrorCause, panic_message};
 use sail_python_udf::error::PyErrExtractor;
@@ -53,7 +54,7 @@ impl TaskMonitor {
         let _ = handle.send(message).await;
     }
 
-    pub async fn supervise(self, compute: tokio::runtime::Handle) {
+    pub async fn supervise(self, runtime: RuntimeHandle) {
         let handle = self.handle.clone();
         let key = self.key.clone();
         // Admission now has one span per batch. Preserve task identity on the monitor
@@ -69,7 +70,7 @@ impl TaskMonitor {
                 (SpanAttribute::EXECUTION_ATTEMPT, key.attempt.to_string()),
             ]
         });
-        let monitor = AbortOnDropHandle::new(compute.spawn(self.run().in_span(span)));
+        let monitor = runtime.compute().spawn_abortable(self.run().in_span(span));
         if let Some(message) = Self::monitor_failure(key, monitor).await {
             let _ = handle.send(message).await;
         }

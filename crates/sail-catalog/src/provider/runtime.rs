@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
+use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
 use tokio::runtime::Handle;
 
@@ -57,7 +58,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let inner = self.inner.clone();
         let database = database.clone();
         self.handle
-            .spawn(async move { inner.create_database(&database, options).await })
+            .spawn_detached(async move { inner.create_database(&database, options).await })
             .await
             .map_err(|e| {
                 CatalogError::External(format!("Failed to execute create_database: {e}"))
@@ -68,7 +69,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let inner = self.inner.clone();
         let database = database.clone();
         self.handle
-            .spawn(async move { inner.get_database(&database).await })
+            .run(async move { inner.get_database(&database).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute get_database: {e}")))?
     }
@@ -80,7 +81,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let inner = self.inner.clone();
         let prefix = prefix.cloned();
         self.handle
-            .spawn(async move { inner.list_databases(prefix.as_ref()).await })
+            .run(async move { inner.list_databases(prefix.as_ref()).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute list_databases: {e}")))?
     }
@@ -93,7 +94,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let inner = self.inner.clone();
         let database = database.clone();
         self.handle
-            .spawn(async move { inner.drop_database(&database, options).await })
+            .spawn_detached(async move { inner.drop_database(&database, options).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute drop_database: {e}")))?
     }
@@ -108,7 +109,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move { inner.create_table(&database, &table, options).await })
+            .spawn_detached(async move { inner.create_table(&database, &table, options).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute create_table: {e}")))?
     }
@@ -124,7 +125,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let table = table.to_owned();
         let metadata_file = metadata_file.to_owned();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 inner
                     .register_iceberg_table(&database, &table, &metadata_file)
                     .await
@@ -143,7 +144,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 inner
                     .stage_table_replacement(&database, &table, options)
                     .await
@@ -159,7 +160,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
     ) -> CatalogResult<()> {
         let inner = self.inner.clone();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 inner
                     .publish_table_replacement(replacement, publication)
                     .await
@@ -189,7 +190,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move { inner.get_lakehouse_table(&database, &table, request).await })
+            .run(async move { inner.get_lakehouse_table(&database, &table, request).await })
             .await
             .map_err(|e| {
                 CatalogError::External(format!("Failed to execute get_lakehouse_table: {e}"))
@@ -206,7 +207,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 inner
                     .plan_lakehouse_create(&database, &table, request)
                     .await
@@ -227,7 +228,9 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move { inner.begin_table_access(&database, &table, request).await })
+            .spawn_detached(
+                async move { inner.begin_table_access(&database, &table, request).await },
+            )
             .await
             .map_err(|e| {
                 CatalogError::External(format!("Failed to execute begin_table_access: {e}"))
@@ -244,7 +247,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move { inner.plan_lakehouse_scan(&database, &table, request).await })
+            .run(async move { inner.plan_lakehouse_scan(&database, &table, request).await })
             .await
             .map_err(|e| {
                 CatalogError::External(format!("Failed to execute plan_lakehouse_scan: {e}"))
@@ -261,7 +264,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 inner
                     .commit_lakehouse_table(&database, &table, request)
                     .await
@@ -282,7 +285,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move {
+            .run(async move {
                 inner
                     .get_delta_ratified_commits(&database, &table, request)
                     .await
@@ -304,7 +307,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let table = table.to_string();
         let partition_values = partition_values.to_vec();
         self.handle
-            .spawn(async move {
+            .run(async move {
                 inner
                     .list_file_partitions(&database, &table, &partition_values)
                     .await
@@ -320,7 +323,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move { inner.get_table(&database, &table).await })
+            .run(async move { inner.get_table(&database, &table).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute get_table: {e}")))?
     }
@@ -329,7 +332,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let inner = self.inner.clone();
         let database = database.clone();
         self.handle
-            .spawn(async move { inner.list_tables(&database).await })
+            .run(async move { inner.list_tables(&database).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute list_tables: {e}")))?
     }
@@ -344,7 +347,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move { inner.drop_table(&database, &table, options).await })
+            .spawn_detached(async move { inner.drop_table(&database, &table, options).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute drop_table: {e}")))?
     }
@@ -366,7 +369,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let destination_database = destination_database.clone();
         let destination_table = destination_table.to_string();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 inner
                     .rename_table(&database, &table, &destination_database, &destination_table)
                     .await
@@ -385,7 +388,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move { inner.alter_table(&database, &table, options).await })
+            .spawn_detached(async move { inner.alter_table(&database, &table, options).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute alter_table: {e}")))?
     }
@@ -401,7 +404,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 inner
                     .alter_table_with_schema(&database, &table, options, schema)
                     .await
@@ -422,7 +425,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let table = table.to_string();
         self.handle
-            .spawn(async move {
+            .spawn_detached(async move {
                 inner
                     .alter_table_atomically(&database, &table, options)
                     .await
@@ -443,7 +446,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let view = view.to_string();
         self.handle
-            .spawn(async move { inner.create_view(&database, &view, options).await })
+            .spawn_detached(async move { inner.create_view(&database, &view, options).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute create_view: {e}")))?
     }
@@ -453,7 +456,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let view = view.to_string();
         self.handle
-            .spawn(async move { inner.get_view(&database, &view).await })
+            .run(async move { inner.get_view(&database, &view).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute get_view: {e}")))?
     }
@@ -462,7 +465,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let inner = self.inner.clone();
         let database = database.clone();
         self.handle
-            .spawn(async move { inner.list_views(&database).await })
+            .run(async move { inner.list_views(&database).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute list_views: {e}")))?
     }
@@ -477,7 +480,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         let view = view.to_string();
         self.handle
-            .spawn(async move { inner.drop_view(&database, &view, options).await })
+            .spawn_detached(async move { inner.drop_view(&database, &view, options).await })
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute drop_view: {e}")))?
     }

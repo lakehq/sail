@@ -13,6 +13,7 @@ use std::sync::Arc;
 use datafusion::execution::TaskContext;
 pub(crate) use message::{TaskBatchContext, TaskRunnerMessage};
 pub use options::{TaskRunnerComponents, TaskRunnerExtensions, TaskRunnerPlacement};
+use sail_common::runtime::RuntimeHandle;
 use tokio::sync::oneshot;
 
 use crate::id::{JobId, TaskKey};
@@ -20,7 +21,7 @@ use crate::task_runner::registry::TaskRegistry;
 
 pub struct TaskRunnerActor {
     session_id: String,
-    compute: tokio::runtime::Handle,
+    runtime: RuntimeHandle,
     signals: HashMap<TaskKey, oneshot::Sender<()>>,
     /// Pipelined tasks whose initial `Running` status report is held until their
     /// local streams are created.

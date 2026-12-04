@@ -6,6 +6,7 @@ use std::time::Duration;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::{PlanType, StringifiedPlan};
 use futures::StreamExt;
+use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_python_udf::error::PyErrExtractor;
 use tokio::sync::{oneshot, watch};
@@ -27,11 +28,12 @@ impl StreamingQuery {
         name: String,
         info: Vec<StringifiedPlan>,
         stream: SendableRecordBatchStream,
+        runtime: &RuntimeHandle,
     ) -> Self {
         let (signal_tx, signal_rx) = oneshot::channel();
         let (error_tx, error_rx) = watch::channel(None);
         let (stopped_tx, stopped_rx) = watch::channel(false);
-        tokio::spawn(async move {
+        runtime.compute().spawn(async move {
             Self::run(signal_rx, error_tx, stopped_tx, stream).await;
         });
         Self {

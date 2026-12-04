@@ -17,7 +17,6 @@ use sail_common_datafusion::session::job::QueryCancellation;
 use sail_execution::driver::{DriverGateway, DriverGatewayOptions};
 use sail_telemetry::telemetry::global_system_event_reporter;
 use tokio::net::TcpListener;
-use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use crate::error::{SessionError, SessionResult};
@@ -34,7 +33,7 @@ pub type ServerSessionFactoryFn =
 pub struct SessionManager {
     handle: ActorHandle<SessionManagerActor>,
     shutdown: Arc<QueryCancellation>,
-    compute: Handle,
+    runtime: RuntimeHandle,
 }
 
 impl fmt::Debug for SessionManager {
@@ -50,12 +49,12 @@ impl SessionManager {
         system: &mut ActorSystem,
     ) -> SessionResult<Self> {
         let shutdown = Arc::clone(&components.shutdown);
-        let compute = options.runtime.compute().clone();
+        let runtime = options.runtime.clone();
         let handle = system.spawn::<SessionManagerActor>((options, components));
         Ok(Self {
             handle,
             shutdown,
-            compute,
+            runtime,
         })
     }
 
@@ -95,15 +94,15 @@ impl SessionManager {
         &self,
         query: impl Future<Output = Result<T, tonic::Status>> + Send + 'static,
     ) -> Result<T, tonic::Status> {
-        crate::shutdown::run(&self.compute, &self.shutdown, query).await
+        crate::shutdown::run(&self.runtime, &self.shutdown, query).await
     }
 
     pub fn query_cancellation(&self) -> &Arc<QueryCancellation> {
         &self.shutdown
     }
 
-    pub fn compute(&self) -> &Handle {
-        &self.compute
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.runtime
     }
 
     /// Shut down sessions as the server starts draining active requests.
@@ -164,12 +163,11 @@ pub async fn create_session_manager(
         None
     } else {
         Some(
-            DriverGateway::try_new(DriverGatewayOptions::new(
-                &config,
-                runtime.compute().clone(),
-            ))
-            .await
-            .map_err(|e| SessionError::internal(format!("failed to create driver gateway: {e}")))?,
+            DriverGateway::try_new(DriverGatewayOptions::new(&config, runtime.clone()))
+                .await
+                .map_err(|e| {
+                    SessionError::internal(format!("failed to create driver gateway: {e}"))
+                })?,
         )
     };
     let options = SessionManagerOptions::new(runtime)

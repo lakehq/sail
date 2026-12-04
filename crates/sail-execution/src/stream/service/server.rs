@@ -13,8 +13,7 @@ use arrow_flight::{
 use futures::{Stream, TryStreamExt};
 use log::debug;
 use prost::Message;
-use sail_common::runtime::spawn_stream_on;
-use tokio::runtime::Handle;
+use sail_common::runtime::{HandleExt, RuntimeHandle};
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status, Streaming, async_trait};
 
@@ -101,19 +100,19 @@ pub trait TaskStreamFetcher<K>: Send + Sync {
 pub struct TaskStreamFlightServer<K> {
     fetcher: Box<dyn TaskStreamFetcher<K>>,
     compression: ShuffleCompression,
-    compute: Handle,
+    runtime: RuntimeHandle,
 }
 
 impl<K> TaskStreamFlightServer<K> {
     pub fn new(
         fetcher: Box<dyn TaskStreamFetcher<K>>,
         compression: ShuffleCompression,
-        compute: Handle,
+        runtime: RuntimeHandle,
     ) -> Self {
         Self {
             fetcher,
             compression,
-            compute,
+            runtime,
         }
     }
 }
@@ -127,7 +126,7 @@ type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send 
 pub(super) fn encode_task_stream(
     stream: TaskStreamSource,
     compression: ShuffleCompression,
-    compute: Handle,
+    runtime: &RuntimeHandle,
 ) -> Result<impl Stream<Item = Result<FlightData, Status>> + Send + 'static, Status> {
     let options = compression
         .ipc_write_options()
@@ -137,7 +136,7 @@ pub(super) fn encode_task_stream(
         .with_options(options)
         .build(stream)
         .map_err(Status::from);
-    Ok(spawn_stream_on(compute, stream))
+    Ok(runtime.compute().spawn_stream(stream))
 }
 
 #[async_trait]
@@ -198,7 +197,7 @@ where
         let stream = rx
             .await
             .map_err(|_| Status::internal("failed to receive task stream"))??;
-        let stream = encode_task_stream(stream, self.compression, self.compute.clone())?;
+        let stream = encode_task_stream(stream, self.compression, &self.runtime)?;
         Ok(Response::new(Box::pin(stream) as Self::DoGetStream))
     }
 

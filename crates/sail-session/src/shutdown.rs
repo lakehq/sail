@@ -4,9 +4,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures::Stream;
-use sail_common::runtime::run_on;
+use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::session::job::QueryCancellation;
-use tokio::runtime::Handle;
 use tonic::Status;
 
 fn query_cancelled() -> Status {
@@ -15,19 +14,21 @@ fn query_cancelled() -> Status {
 
 /// Run query work on compute while the RPC observes shutdown on the primary runtime.
 pub(crate) async fn run<T: Send + 'static>(
-    compute: &Handle,
+    runtime: &RuntimeHandle,
     cancellation: &QueryCancellation,
     rpc: impl Future<Output = Result<T, Status>> + Send + 'static,
 ) -> Result<T, Status> {
     let run = async move {
-        run_on(compute, rpc)
+        runtime
+            .compute()
+            .run(rpc)
             .await
             .map_err(|e| Status::internal(format!("query task failed: {e}")))?
     };
     until_shutdown(cancellation, run).await
 }
 
-/// Keep control RPCs responsive to shutdown on the server runtime.
+/// Keep control RPCs responsive to shutdown on the primary runtime.
 pub async fn until_shutdown<T>(
     cancellation: &QueryCancellation,
     rpc: impl Future<Output = Result<T, Status>>,
@@ -54,7 +55,7 @@ where
 mod tests {
     use std::time::Duration;
 
-    use tokio::runtime::Builder;
+    use tokio::runtime::{Builder, Handle};
     use tokio::sync::oneshot;
 
     use super::*;
@@ -64,14 +65,14 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let primary = Builder::new_multi_thread().worker_threads(1).build()?;
         let compute = Builder::new_multi_thread().worker_threads(1).build()?;
-        let compute_handle = compute.handle().clone();
+        let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
         let (started, ready) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let cancellation = Arc::new(QueryCancellation::default());
         let rpc = {
             let cancellation = cancellation.clone();
             primary.spawn(async move {
-                run(&compute_handle, &cancellation, async move {
+                run(&runtime, &cancellation, async move {
                     let _ = started.send(Handle::current().id());
                     blocked
                         .recv_timeout(Duration::from_secs(10))

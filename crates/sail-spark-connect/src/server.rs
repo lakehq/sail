@@ -70,6 +70,84 @@ fn is_reattachable(
     false
 }
 
+/// Streaming query control commands inspect, await, or stop running streaming queries.
+/// Keep them on the primary runtime so control operations stay responsive when compute is saturated.
+fn is_control_command(command: &crate::spark::connect::command::CommandType) -> bool {
+    use crate::spark::connect::command::CommandType;
+
+    matches!(
+        command,
+        CommandType::StreamingQueryCommand(_) | CommandType::StreamingQueryManagerCommand(_)
+    )
+}
+
+async fn handle_analyze(
+    ctx: &SessionContext,
+    analyze: Analyze,
+) -> SparkResult<Option<crate::spark::connect::analyze_plan_response::Result>> {
+    use crate::spark::connect::analyze_plan_response;
+
+    let result = match analyze {
+        Analyze::Schema(schema) => {
+            let schema = service::handle_analyze_schema(ctx, schema).await?;
+            Some(analyze_plan_response::Result::Schema(schema))
+        }
+        Analyze::Explain(explain) => {
+            let explain = service::handle_analyze_explain(ctx, explain).await?;
+            Some(analyze_plan_response::Result::Explain(explain))
+        }
+        Analyze::TreeString(tree) => {
+            let tree = service::handle_analyze_tree_string(ctx, tree).await?;
+            Some(analyze_plan_response::Result::TreeString(tree))
+        }
+        Analyze::IsLocal(local) => {
+            let local = service::handle_analyze_is_local(ctx, local).await?;
+            Some(analyze_plan_response::Result::IsLocal(local))
+        }
+        Analyze::IsStreaming(streaming) => {
+            let streaming = service::handle_analyze_is_streaming(ctx, streaming).await?;
+            Some(analyze_plan_response::Result::IsStreaming(streaming))
+        }
+        Analyze::InputFiles(input) => {
+            let input = service::handle_analyze_input_files(ctx, input).await?;
+            Some(analyze_plan_response::Result::InputFiles(input))
+        }
+        Analyze::SparkVersion(version) => {
+            let version = service::handle_analyze_spark_version(ctx, version).await?;
+            Some(analyze_plan_response::Result::SparkVersion(version))
+        }
+        Analyze::DdlParse(ddl) => {
+            let ddl = service::handle_analyze_ddl_parse(ctx, ddl).await?;
+            Some(analyze_plan_response::Result::DdlParse(ddl))
+        }
+        Analyze::SameSemantics(same) => {
+            let same = service::handle_analyze_same_semantics(ctx, same).await?;
+            Some(analyze_plan_response::Result::SameSemantics(same))
+        }
+        Analyze::SemanticHash(hash) => {
+            let hash = service::handle_analyze_semantic_hash(ctx, hash).await?;
+            Some(analyze_plan_response::Result::SemanticHash(hash))
+        }
+        Analyze::Persist(persist) => {
+            let persist = service::handle_analyze_persist(ctx, persist).await?;
+            Some(analyze_plan_response::Result::Persist(persist))
+        }
+        Analyze::Unpersist(unpersist) => {
+            let unpersist = service::handle_analyze_unpersist(ctx, unpersist).await?;
+            Some(analyze_plan_response::Result::Unpersist(unpersist))
+        }
+        Analyze::GetStorageLevel(level) => {
+            let level = service::handle_analyze_get_storage_level(ctx, level).await?;
+            Some(analyze_plan_response::Result::GetStorageLevel(level))
+        }
+        Analyze::JsonToDdl(json) => {
+            let json = service::handle_analyze_json_to_ddl(ctx, json).await?;
+            Some(analyze_plan_response::Result::JsonToDdl(json))
+        }
+    };
+    Ok(result)
+}
+
 /// Utility function to handle execution of a command by routing it to the appropriate handler.
 /// Still has some CommandTypes that are not implemented.
 async fn handle_command(
@@ -168,8 +246,6 @@ impl SparkConnectService for SparkConnectServer {
         &self,
         request: Request<ExecutePlanRequest>,
     ) -> Result<Response<Self::ExecutePlanStream>, Status> {
-        use crate::spark::connect::command::CommandType;
-
         let request = request.into_inner();
         let cancellation = self.session_manager.query_cancellation();
         let metadata = ExecutorMetadata {
@@ -191,21 +267,6 @@ impl SparkConnectService for SparkConnectServer {
         let Plan { op_type: op } = request.plan.required("plan")?;
         let op = op.required("plan op")?;
         let stream = match op {
-            plan::OpType::Command(Command {
-                command_type:
-                    Some(
-                        command @ (CommandType::StreamingQueryCommand(_)
-                        | CommandType::StreamingQueryManagerCommand(_)),
-                    ),
-            }) => {
-                debug!("{command:?}");
-                shutdown::until_shutdown(cancellation, async {
-                    handle_command(&ctx, command, metadata)
-                        .await
-                        .map_err(Status::from)
-                })
-                .await?
-            }
             plan::OpType::Root(relation) => {
                 self.session_manager
                     .run_query(async move {
@@ -220,14 +281,24 @@ impl SparkConnectService for SparkConnectServer {
                 command_type: command,
             }) => {
                 let command = command.required("command")?;
-                self.session_manager
-                    .run_query(async move {
-                        debug!("{command:?}");
+                if is_control_command(&command) {
+                    debug!("{command:?}");
+                    shutdown::until_shutdown(cancellation, async {
                         handle_command(&ctx, command, metadata)
                             .await
                             .map_err(Status::from)
                     })
                     .await?
+                } else {
+                    self.session_manager
+                        .run_query(async move {
+                            debug!("{command:?}");
+                            handle_command(&ctx, command, metadata)
+                                .await
+                                .map_err(Status::from)
+                        })
+                        .await?
+                }
             }
             plan::OpType::CompressedOperation(_) => {
                 return Err(Status::unimplemented("compressed operation plan"));
@@ -240,8 +311,6 @@ impl SparkConnectService for SparkConnectServer {
         &self,
         request: Request<AnalyzePlanRequest>,
     ) -> Result<Response<AnalyzePlanResponse>, Status> {
-        use crate::spark::connect::analyze_plan_response;
-
         let request = request.into_inner();
         let cancellation = self.session_manager.query_cancellation();
         let (ctx, server_side_session_id) = shutdown::until_shutdown(
@@ -259,65 +328,7 @@ impl SparkConnectService for SparkConnectServer {
             .session_manager
             .run_query(async move {
                 debug!("{analyze:?}");
-                let result = match analyze {
-                    Analyze::Schema(schema) => {
-                        let schema = service::handle_analyze_schema(&ctx, schema).await?;
-                        Some(analyze_plan_response::Result::Schema(schema))
-                    }
-                    Analyze::Explain(explain) => {
-                        let explain = service::handle_analyze_explain(&ctx, explain).await?;
-                        Some(analyze_plan_response::Result::Explain(explain))
-                    }
-                    Analyze::TreeString(tree) => {
-                        let tree = service::handle_analyze_tree_string(&ctx, tree).await?;
-                        Some(analyze_plan_response::Result::TreeString(tree))
-                    }
-                    Analyze::IsLocal(local) => {
-                        let local = service::handle_analyze_is_local(&ctx, local).await?;
-                        Some(analyze_plan_response::Result::IsLocal(local))
-                    }
-                    Analyze::IsStreaming(streaming) => {
-                        let streaming =
-                            service::handle_analyze_is_streaming(&ctx, streaming).await?;
-                        Some(analyze_plan_response::Result::IsStreaming(streaming))
-                    }
-                    Analyze::InputFiles(input) => {
-                        let input = service::handle_analyze_input_files(&ctx, input).await?;
-                        Some(analyze_plan_response::Result::InputFiles(input))
-                    }
-                    Analyze::SparkVersion(version) => {
-                        let version = service::handle_analyze_spark_version(&ctx, version).await?;
-                        Some(analyze_plan_response::Result::SparkVersion(version))
-                    }
-                    Analyze::DdlParse(ddl) => {
-                        let ddl = service::handle_analyze_ddl_parse(&ctx, ddl).await?;
-                        Some(analyze_plan_response::Result::DdlParse(ddl))
-                    }
-                    Analyze::SameSemantics(same) => {
-                        let same = service::handle_analyze_same_semantics(&ctx, same).await?;
-                        Some(analyze_plan_response::Result::SameSemantics(same))
-                    }
-                    Analyze::SemanticHash(hash) => {
-                        let hash = service::handle_analyze_semantic_hash(&ctx, hash).await?;
-                        Some(analyze_plan_response::Result::SemanticHash(hash))
-                    }
-                    Analyze::Persist(persist) => {
-                        let persist = service::handle_analyze_persist(&ctx, persist).await?;
-                        Some(analyze_plan_response::Result::Persist(persist))
-                    }
-                    Analyze::Unpersist(unpersist) => {
-                        let unpersist = service::handle_analyze_unpersist(&ctx, unpersist).await?;
-                        Some(analyze_plan_response::Result::Unpersist(unpersist))
-                    }
-                    Analyze::GetStorageLevel(level) => {
-                        let level = service::handle_analyze_get_storage_level(&ctx, level).await?;
-                        Some(analyze_plan_response::Result::GetStorageLevel(level))
-                    }
-                    Analyze::JsonToDdl(json) => {
-                        let json = service::handle_analyze_json_to_ddl(&ctx, json).await?;
-                        Some(analyze_plan_response::Result::JsonToDdl(json))
-                    }
-                };
+                let result = handle_analyze(&ctx, analyze).await?;
                 let response = AnalyzePlanResponse {
                     session_id,
                     server_side_session_id,

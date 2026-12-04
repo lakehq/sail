@@ -7,10 +7,9 @@ use arrow_flight::decode::FlightRecordBatchStream;
 use datafusion::arrow::datatypes::SchemaRef;
 use futures::{Stream, TryStreamExt};
 use prost::Message;
-use sail_common::runtime::spawn_stream_on;
+use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::array::record_batch::cast_record_batch_positionally;
 use sail_common_datafusion::error::RemoteError;
-use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
 use crate::error::{ExecutionError, ExecutionResult};
@@ -36,15 +35,17 @@ struct TaskStreamFlightClientInner {
     options: ClientOptions,
     client: OnceCell<FlightClient>,
     owner: TaskStreamOwner,
+    runtime: RuntimeHandle,
 }
 
 impl TaskStreamFlightClient {
-    pub fn new(options: ClientOptions, owner: TaskStreamOwner) -> Self {
+    pub fn new(options: ClientOptions, owner: TaskStreamOwner, runtime: RuntimeHandle) -> Self {
         Self {
             inner: Arc::new(TaskStreamFlightClientInner {
                 options,
                 client: OnceCell::new(),
                 owner,
+                runtime,
             }),
         }
     }
@@ -90,7 +91,11 @@ impl TaskStreamFlightClient {
                     None => ExecutionError::TonicStatusError(status),
                 },
             )?;
-        Ok(decode_task_stream(response.into_inner(), schema))
+        Ok(decode_task_stream(
+            response.into_inner(),
+            schema,
+            &self.inner.runtime,
+        ))
     }
 }
 
@@ -98,10 +103,11 @@ impl TaskStreamFlightClient {
 pub(super) fn decode_task_stream(
     stream: impl Stream<Item = Result<FlightData, tonic::Status>> + Send + 'static,
     schema: SchemaRef,
+    runtime: &RuntimeHandle,
 ) -> TaskStreamSource {
-    // Poll the gRPC body on the runtime that opened the request. Decoding,
-    // decompression, and schema casting run on the consumer runtime.
-    let stream = spawn_stream_on(Handle::current(), stream);
+    // Poll the gRPC body on the primary runtime. Decoding, decompression,
+    // and schema casting run on the consumer runtime.
+    let stream = runtime.primary().spawn_stream(stream);
     let stream = stream.map_err(|e| e.into());
     let stream = FlightRecordBatchStream::new_from_flight_data(stream).map_err(|e| e.into());
     // The Flight data encoder may have issue with the `LargeList` data type, causing

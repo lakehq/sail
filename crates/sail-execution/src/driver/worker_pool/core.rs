@@ -10,12 +10,11 @@ use fastrace::collector::SpanContext;
 use futures::TryStreamExt;
 use log::{debug, error, info, warn};
 use sail_common::actor::ActorContext;
-use sail_common::runtime::run_on;
+use sail_common::runtime::HandleExt;
 use sail_common::telemetry::SpanAttribute;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
-use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tonic::Code;
@@ -448,15 +447,15 @@ impl WorkerPool {
             return Ok(Box::pin(futures::stream::empty()));
         }
         // The reader can poll this stream on compute. Open the Flight connection on
-        // the driver runtime so its HTTP/2 transport keeps running during computation.
-        let primary = Handle::current();
+        // the primary runtime so its HTTP/2 transport keeps running during computation.
+        let runtime = self.options.runtime.clone();
         let stream = futures::stream::once(async move {
-            run_on(&primary, async move {
-                client.fetch_task_streams(keys, schema).await
-            })
-            .await
-            .map_err(|e| TaskStreamError::External(Arc::new(e)))?
-            .map_err(TaskStreamError::from)
+            runtime
+                .primary()
+                .run(async move { client.fetch_task_streams(keys, schema).await })
+                .await
+                .map_err(|e| TaskStreamError::External(Arc::new(e)))?
+                .map_err(TaskStreamError::from)
         })
         .try_flatten();
         Ok(Box::pin(stream))
@@ -494,7 +493,7 @@ impl WorkerPool {
                 host, port, client, ..
             } => {
                 let client = client.get_or_insert_with(|| {
-                    let options = ClientOptions {
+                    let client_options = ClientOptions {
                         enable_tls: options.enable_tls,
                         host: host.clone(),
                         port: *port,
@@ -506,7 +505,7 @@ impl WorkerPool {
                             .shuffle_backend
                             .flight_initial_connection_window_size(),
                     };
-                    WorkerClientSet::new(options)
+                    WorkerClientSet::new(client_options, options.runtime.clone())
                 });
                 Ok(client.clone())
             }
