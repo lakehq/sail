@@ -14,6 +14,15 @@ use crate::job_graph::JobGraph;
 use crate::job_runner::constrain_job_context;
 use crate::worker::r#gen::JobSession;
 
+/// Tracks an aborted-write cleanup handle together with the stages that stage
+/// files for that write.
+pub struct JobAbortCleanup {
+    pub cleanup: AbortedWriteCleanup,
+    /// Stages that stage files for this write, or empty when no known writer
+    /// operator appears in the job graph (falling back to any stage).
+    pub writer_stages: Vec<usize>,
+}
+
 /// Tracks graph/topology and runtime state for a single job.
 pub struct JobDescriptor {
     pub context: Arc<TaskContext>,
@@ -26,7 +35,7 @@ pub struct JobDescriptor {
     /// The state of each range shuffle of the job graph.
     pub range_shuffles: Vec<RangeShuffleState>,
     pub state: JobState,
-    pub abort_cleanups: Vec<AbortedWriteCleanup>,
+    pub abort_cleanups: Vec<JobAbortCleanup>,
     pub aborted: bool,
 }
 

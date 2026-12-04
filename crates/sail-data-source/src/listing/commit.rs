@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use datafusion::arrow::array::{
@@ -32,6 +31,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
 use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::listing::staging::{
@@ -923,6 +923,20 @@ enum CommitGatePhase {
     Aborted,
 }
 
+#[derive(Debug, Default)]
+struct RenameSweepState {
+    /// Whether the initial post-`CloseJob` sweep has been started.
+    initial_started: bool,
+    /// Whether a single-flight directory sweep task is currently running.
+    running: bool,
+    /// Whether another full directory sweep must run after the current pass finishes.
+    pending: bool,
+    /// Callers awaiting completion of the currently running sweep pass.
+    current_waiters: Vec<oneshot::Sender<()>>,
+    /// Callers awaiting completion of the next coalesced sweep pass.
+    pending_waiters: Vec<oneshot::Sender<()>>,
+}
+
 #[derive(Debug)]
 struct WriteCommitGateState {
     phase: CommitGatePhase,
@@ -930,6 +944,8 @@ struct WriteCommitGateState {
     /// canceled commit attempts on a persisted input, aborted only if the job
     /// itself fails or is canceled before publication starts.
     deferred_multipart: HashSet<(Path, String)>,
+    /// Single-flight directory sweep state for aborted rename-store writes.
+    rename_sweep: RenameSweepState,
 }
 
 #[derive(Debug)]
@@ -949,6 +965,7 @@ impl WriteCommitGate {
             state: Mutex::new(WriteCommitGateState {
                 phase: CommitGatePhase::Staging,
                 deferred_multipart: HashSet::new(),
+                rename_sweep: RenameSweepState::default(),
             }),
         }
     }
@@ -1082,6 +1099,84 @@ impl InProcessStagedFiles {
     }
 }
 
+struct RenameSweepGuard {
+    gate: Arc<WriteCommitGate>,
+    finished: bool,
+}
+
+impl RenameSweepGuard {
+    fn new(gate: Arc<WriteCommitGate>) -> Self {
+        Self {
+            gate,
+            finished: false,
+        }
+    }
+}
+
+impl Drop for RenameSweepGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let (current, pending) = {
+            let mut state = self.gate.state();
+            state.rename_sweep.running = false;
+            state.rename_sweep.pending = false;
+            (
+                std::mem::take(&mut state.rename_sweep.current_waiters),
+                std::mem::take(&mut state.rename_sweep.pending_waiters),
+            )
+        };
+        drop(current);
+        drop(pending);
+    }
+}
+
+enum CleanupWork {
+    None,
+    Wait(oneshot::Receiver<()>),
+    RenameSweep {
+        store: Arc<dyn ObjectStore>,
+        guard: RenameSweepGuard,
+        rx: Option<oneshot::Receiver<()>>,
+    },
+    MultipartAbort {
+        publisher: Publisher,
+        files: Vec<StagedFile>,
+    },
+}
+
+async fn drive_rename_sweep(
+    store: Arc<dyn ObjectStore>,
+    table_path: Path,
+    write_id: Uuid,
+    mut guard: RenameSweepGuard,
+) {
+    loop {
+        remove_leftover_objects(&store, &table_path, &write_id).await;
+        let (done_waiters, keep_running) = {
+            let mut state = guard.gate.state();
+            let done = std::mem::take(&mut state.rename_sweep.current_waiters);
+            if state.rename_sweep.pending {
+                state.rename_sweep.pending = false;
+                state.rename_sweep.current_waiters =
+                    std::mem::take(&mut state.rename_sweep.pending_waiters);
+                (done, true)
+            } else {
+                state.rename_sweep.running = false;
+                guard.finished = true;
+                (done, false)
+            }
+        };
+        for tx in done_waiters {
+            let _ = tx.send(());
+        }
+        if !keep_running {
+            break;
+        }
+    }
+}
+
 /// Removes leftover `_staged-<write_id>-*` objects on rename-based stores and
 /// deferred multipart uploads on persisted-input writes when a distributed write
 /// job fails or is canceled before [`FileWriteCommitExec`] publishes.
@@ -1091,7 +1186,6 @@ pub struct AbortedWriteCleanup {
     table_path: Path,
     write_id: Uuid,
     gate: Arc<WriteCommitGate>,
-    initial_sweep_done: Arc<AtomicBool>,
 }
 
 impl AbortedWriteCleanup {
@@ -1114,7 +1208,6 @@ impl AbortedWriteCleanup {
                 table_path: write.table_path.clone(),
                 write_id: write.write_id,
                 gate,
-                initial_sweep_done: Arc::new(AtomicBool::new(false)),
             });
         }
         let context = if cleanups.is_empty() {
@@ -1123,6 +1216,10 @@ impl AbortedWriteCleanup {
             task_context_with_extension(context, Arc::new(WriteCommitGates(gates)))
         };
         Ok((context, cleanups))
+    }
+
+    pub fn write_id(&self) -> &Uuid {
+        &self.write_id
     }
 
     /// Atomically marks the write as aborted unless publication has already started.
@@ -1143,43 +1240,55 @@ impl AbortedWriteCleanup {
     /// Returns whether a late terminal worker status should trigger another
     /// rename-store directory sweep after the initial post-`CloseJob` sweep started.
     pub fn needs_late_sweep(&self) -> bool {
-        matches!(self.publisher, Publisher::Rename { .. })
-            && self.initial_sweep_done.load(Ordering::Acquire)
+        if !matches!(self.publisher, Publisher::Rename { .. }) {
+            return false;
+        }
+        let state = self.gate.state();
+        state.phase == CommitGatePhase::Aborted && state.rename_sweep.initial_started
     }
 
-    /// Spawns a detached task that cleans up leftover staged objects or deferred
-    /// multipart uploads unless publication has already started.
-    pub fn run(&self) -> BoxFuture<'static, ()> {
-        let deferred = {
-            let mut state = self.gate.state();
-            match state.phase {
-                CommitGatePhase::Staging => {
-                    state.phase = CommitGatePhase::Aborted;
-                }
-                CommitGatePhase::Aborted => {}
-                CommitGatePhase::Publishing => return std::future::ready(()).boxed(),
+    fn begin_cleanup(&self, wait: bool) -> CleanupWork {
+        let mut state = self.gate.state();
+        match state.phase {
+            CommitGatePhase::Staging => {
+                state.phase = CommitGatePhase::Aborted;
             }
-            std::mem::take(&mut state.deferred_multipart)
-        };
-        let publisher = self.publisher.clone();
-        let table_path = self.table_path.clone();
-        let write_id = self.write_id;
-        match publisher {
+            CommitGatePhase::Aborted => {}
+            CommitGatePhase::Publishing => return CleanupWork::None,
+        }
+        match &self.publisher {
             Publisher::Rename { store } => {
-                self.initial_sweep_done.store(true, Ordering::Release);
-                async move {
-                    let _ = tokio::spawn(async move {
-                        remove_leftover_objects(&store, &table_path, &write_id).await;
-                    })
-                    .await;
+                state.rename_sweep.initial_started = true;
+                if state.rename_sweep.running {
+                    state.rename_sweep.pending = true;
+                    if wait {
+                        let (tx, rx) = oneshot::channel();
+                        state.rename_sweep.pending_waiters.push(tx);
+                        CleanupWork::Wait(rx)
+                    } else {
+                        CleanupWork::None
+                    }
+                } else {
+                    state.rename_sweep.running = true;
+                    state.rename_sweep.pending = false;
+                    let rx = wait.then(|| {
+                        let (tx, rx) = oneshot::channel();
+                        state.rename_sweep.current_waiters.push(tx);
+                        rx
+                    });
+                    CleanupWork::RenameSweep {
+                        store: Arc::clone(store),
+                        guard: RenameSweepGuard::new(Arc::clone(&self.gate)),
+                        rx,
+                    }
                 }
-                .boxed()
             }
             Publisher::Multipart { .. } => {
+                let deferred = std::mem::take(&mut state.deferred_multipart);
                 if deferred.is_empty() {
-                    return std::future::ready(()).boxed();
+                    return CleanupWork::None;
                 }
-                let files: Vec<StagedFile> = deferred
+                let files = deferred
                     .into_iter()
                     .map(|(location, upload_id)| StagedFile {
                         location,
@@ -1191,19 +1300,86 @@ impl AbortedWriteCleanup {
                         },
                     })
                     .collect();
-                async move {
-                    let _ = tokio::spawn(async move {
+                CleanupWork::MultipartAbort {
+                    publisher: self.publisher.clone(),
+                    files,
+                }
+            }
+        }
+    }
+
+    /// Schedules a detached cleanup task on the current Tokio runtime without
+    /// awaiting completion. Overlapping calls for the same rename-store write
+    /// coalesce into at most one running sweep plus one pending rerun.
+    pub fn schedule(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            log::warn!(
+                "skipping aborted-write cleanup for write {} to {}: no active Tokio runtime",
+                self.write_id,
+                self.table_path
+            );
+            return;
+        };
+        let table_path = self.table_path.clone();
+        let write_id = self.write_id;
+        match self.begin_cleanup(false) {
+            CleanupWork::None | CleanupWork::Wait(_) => {}
+            CleanupWork::RenameSweep { store, guard, .. } => {
+                runtime.spawn(drive_rename_sweep(store, table_path, write_id, guard));
+            }
+            CleanupWork::MultipartAbort { publisher, files } => {
+                runtime.spawn(async move {
+                    log::warn!(
+                        "removing {} staged files of the write {write_id} to {table_path}, which are not published",
+                        files.len()
+                    );
+                    publisher.abort_all(&table_path, &write_id, &files).await;
+                });
+            }
+        }
+    }
+
+    /// Runs cleanup of leftover staged objects or deferred multipart uploads
+    /// unless publication has already started, coalescing overlapping rename
+    /// sweeps into a single-flight loop and awaiting completion of a pass
+    /// started at or after this call.
+    pub fn run(&self) -> BoxFuture<'static, ()> {
+        let cleanup = self.clone();
+        async move {
+            let table_path = cleanup.table_path.clone();
+            let write_id = cleanup.write_id;
+            match cleanup.begin_cleanup(true) {
+                CleanupWork::None => {}
+                CleanupWork::Wait(rx) => {
+                    let _ = rx.await;
+                }
+                CleanupWork::RenameSweep { store, guard, rx } => {
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(drive_rename_sweep(store, table_path, write_id, guard));
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    } else {
+                        drive_rename_sweep(store, table_path, write_id, guard).await;
+                    }
+                }
+                CleanupWork::MultipartAbort { publisher, files } => {
+                    let abort = async move {
                         log::warn!(
                             "removing {} staged files of the write {write_id} to {table_path}, which are not published",
                             files.len()
                         );
                         publisher.abort_all(&table_path, &write_id, &files).await;
-                    })
-                    .await;
+                    };
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        let _ = runtime.spawn(abort).await;
+                    } else {
+                        abort.await;
+                    }
                 }
-                .boxed()
             }
         }
+        .boxed()
     }
 }
 
@@ -3449,6 +3625,478 @@ mod tests {
                 assert_eq!(write.store.count(mode.publish_request()), 0);
             }
         }
+        Ok(())
+    }
+
+    struct SweepOpGuard {
+        active: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for SweepOpGuard {
+        fn drop(&mut self) {
+            self.active
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct InstrumentedSweepStore {
+        inner: Arc<object_store::memory::InMemory>,
+        active_ops: Arc<std::sync::atomic::AtomicUsize>,
+        max_concurrent_ops: Arc<std::sync::atomic::AtomicUsize>,
+        list_count: Arc<std::sync::atomic::AtomicUsize>,
+        list_waiting: Arc<std::sync::atomic::AtomicUsize>,
+        delete_waiting: Arc<std::sync::atomic::AtomicUsize>,
+        list_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        delete_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        panic_on_next_list: std::sync::atomic::AtomicBool,
+    }
+
+    impl std::fmt::Display for InstrumentedSweepStore {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "InstrumentedSweepStore")
+        }
+    }
+
+    impl InstrumentedSweepStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                active_ops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_concurrent_ops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                list_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                list_waiting: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                delete_waiting: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                list_gate: Mutex::new(None),
+                delete_gate: Mutex::new(None),
+                panic_on_next_list: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        fn enter_op(&self) -> SweepOpGuard {
+            let active = self
+                .active_ops
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.max_concurrent_ops
+                .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+            SweepOpGuard {
+                active: Arc::clone(&self.active_ops),
+            }
+        }
+
+        fn set_list_gate(&self, gate: Option<Arc<tokio::sync::Semaphore>>) {
+            *self
+                .list_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = gate;
+        }
+
+        fn set_delete_gate(&self, gate: Option<Arc<tokio::sync::Semaphore>>) {
+            *self
+                .delete_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = gate;
+        }
+
+        fn list_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+            self.list_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn delete_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+            self.delete_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn list_count(&self) -> usize {
+            self.list_count.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn max_concurrent_ops(&self) -> usize {
+            self.max_concurrent_ops
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn wait_for_list_waiting(&self, expected: usize) -> Result<()> {
+            for _ in 0..500 {
+                if self.list_waiting.load(std::sync::atomic::Ordering::SeqCst) >= expected {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            internal_err!(
+                "timed out waiting for list_waiting >= {expected} (got {})",
+                self.list_waiting.load(std::sync::atomic::Ordering::SeqCst)
+            )
+        }
+
+        async fn wait_for_delete_waiting(&self, expected: usize) -> Result<()> {
+            for _ in 0..500 {
+                if self
+                    .delete_waiting
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= expected
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            internal_err!(
+                "timed out waiting for delete_waiting >= {expected} (got {})",
+                self.delete_waiting
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            )
+        }
+
+        async fn stage_raw(&self, write_id: &Uuid, suffix: &str) -> Result<Path> {
+            let path = Path::from(format!(
+                "table/_staged-{}-{suffix}",
+                write_id.as_hyphenated()
+            ));
+            self.inner
+                .put(&path, PutPayload::from_static(b"staged"))
+                .await?;
+            Ok(path)
+        }
+
+        async fn objects(&self) -> Result<Vec<String>> {
+            let mut objects: Vec<String> = self
+                .inner
+                .list(None)
+                .map_ok(|m| m.location.to_string())
+                .try_collect()
+                .await?;
+            objects.sort();
+            Ok(objects)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for InstrumentedSweepStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            options: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            options: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, options).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            let guard = self.enter_op();
+            let inner = Arc::clone(&self.inner);
+            let gate = self.delete_gate();
+            let delete_waiting = Arc::clone(&self.delete_waiting);
+            let stream = stream::once(async move {
+                if let Some(gate) = gate {
+                    delete_waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(permit) = gate.acquire().await {
+                        permit.forget();
+                    }
+                }
+                inner.delete_stream(locations)
+            })
+            .flatten();
+            stream::unfold(
+                (Box::pin(stream), guard),
+                |(mut stream, guard)| async move {
+                    stream.next().await.map(|item| (item, (stream, guard)))
+                },
+            )
+            .boxed()
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            let _guard = self.enter_op();
+            self.list_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(gate) = self.list_gate() {
+                self.list_waiting
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(permit) = gate.acquire().await {
+                    permit.forget();
+                }
+            }
+            if self
+                .panic_on_next_list
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                #[expect(clippy::panic)]
+                {
+                    panic!("injected list_with_delimiter panic");
+                }
+            }
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    fn sweep_cleanup(
+        store: &Arc<InstrumentedSweepStore>,
+        write_id: Uuid,
+    ) -> Result<AbortedWriteCleanup> {
+        let store_url = ObjectStoreUrl::parse("memory://sweep-test/")?;
+        let runtime = Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default());
+        runtime.register_object_store(
+            store_url.as_ref(),
+            Arc::clone(store) as Arc<dyn ObjectStore>,
+        );
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let input = TestInput::new(vec![], End::Ends);
+        let exec = FileWriteCommitExec::new(input, store_url, Path::from("table"), write_id);
+        let (_gated_ctx, mut cleanups) = AbortedWriteCleanup::from_writes([(&exec, false)], &ctx)?;
+        Ok(cleanups.remove(0))
+    }
+
+    #[tokio::test]
+    async fn test_aborted_write_cleanup_coalesces_concurrent_runs_and_sweeps_mid_sweep_late_file()
+    -> Result<()> {
+        let store = InstrumentedSweepStore::new();
+        let cleanup = sweep_cleanup(&store, WRITE_ID)?;
+
+        let keep = Path::from("table/keep.parquet");
+        store.put(&keep, PutPayload::from_static(b"keep")).await?;
+        store.stage_raw(&WRITE_ID, "initial").await?;
+
+        let delete_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        store.set_delete_gate(Some(Arc::clone(&delete_gate)));
+
+        let first = tokio::spawn(cleanup.run());
+        store.wait_for_delete_waiting(1).await?;
+
+        // Stage a late file mid-sweep (after Sweep 1's LIST already returned `[initial]`)
+        // and fire 100 concurrent `run()` calls plus 100 `schedule()` calls.
+        store.stage_raw(&WRITE_ID, "late").await?;
+        let runs: Vec<_> = (0..100).map(|_| tokio::spawn(cleanup.run())).collect();
+        for _ in 0..100 {
+            cleanup.schedule();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        assert_eq!(store.list_count(), 1);
+        assert_eq!(store.max_concurrent_ops(), 1);
+        assert!(!first.is_finished());
+        assert!(runs.iter().all(|handle| !handle.is_finished()));
+
+        // Release gate: Sweep 1 deletes `initial` and coalesced Sweep 2 deletes `late`.
+        store.set_delete_gate(None);
+        delete_gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(first.await.is_ok());
+            for handle in runs {
+                assert!(handle.await.is_ok());
+            }
+        })
+        .await
+        .map_err(|_| internal_datafusion_err!("timed out awaiting coalesced cleanup runs"))?;
+
+        assert_eq!(store.max_concurrent_ops(), 1);
+        assert_eq!(store.list_count(), 2);
+        assert_eq!(store.objects().await?, vec!["table/keep.parquet"]);
+
+        // A third file staged after idle triggers a fresh pass.
+        store.stage_raw(&WRITE_ID, "after-idle").await?;
+        cleanup.run().await;
+        assert_eq!(store.max_concurrent_ops(), 1);
+        assert_eq!(store.list_count(), 3);
+        assert_eq!(store.objects().await?, vec!["table/keep.parquet"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_aborted_write_cleanup_pass_one_resolves_before_pass_two_completes() -> Result<()>
+    {
+        let store = InstrumentedSweepStore::new();
+        let cleanup = sweep_cleanup(&store, WRITE_ID)?;
+        store.stage_raw(&WRITE_ID, "first").await?;
+
+        let list_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        store.set_list_gate(Some(Arc::clone(&list_gate)));
+
+        let first = tokio::spawn(cleanup.run());
+        store.wait_for_list_waiting(1).await?;
+
+        store.stage_raw(&WRITE_ID, "late").await?;
+        let mut second = cleanup.run();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut second)
+                .await
+                .is_err()
+        );
+
+        // Permit only Sweep 1's LIST so Sweep 1 finishes while Sweep 2 blocks in LIST.
+        list_gate.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .map_err(|_| internal_datafusion_err!("timed out awaiting first pass"))?
+            .map_err(|e| internal_datafusion_err!("first pass task failed: {e}"))?;
+
+        store.wait_for_list_waiting(2).await?;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut second)
+                .await
+                .is_err(),
+            "second pass must not resolve before Sweep 2 completes"
+        );
+
+        // Permit Sweep 2's LIST so `second` resolves and removes `late`.
+        list_gate.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .map_err(|_| internal_datafusion_err!("timed out awaiting second pass"))?;
+
+        assert_eq!(store.list_count(), 2);
+        assert_eq!(store.max_concurrent_ops(), 1);
+        assert_eq!(store.objects().await?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_aborted_write_cleanup_drop_guard_recovers_after_sweep_panic() -> Result<()> {
+        let store = InstrumentedSweepStore::new();
+        let cleanup = sweep_cleanup(&store, WRITE_ID)?;
+        store.stage_raw(&WRITE_ID, "file1").await?;
+
+        // 1. Single waiter unblocks cleanly when the sweep task panics, and a retry recovers.
+        store
+            .panic_on_next_list
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(5), cleanup.run())
+            .await
+            .map_err(|_| internal_datafusion_err!("timed out after injected sweep panic"))?;
+
+        cleanup.run().await;
+        assert_eq!(store.list_count(), 2);
+        assert_eq!(store.objects().await?, Vec::<String>::new());
+
+        // 2. Panic while both a `current_waiter` and a `pending_waiter` are queued unblocks both.
+        store.stage_raw(&WRITE_ID, "file2").await?;
+        let list_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        store.set_list_gate(Some(Arc::clone(&list_gate)));
+        store
+            .panic_on_next_list
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let first = tokio::spawn(cleanup.run());
+        store.wait_for_list_waiting(1).await?;
+
+        let mut second = cleanup.run();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut second)
+                .await
+                .is_err()
+        );
+
+        store.set_list_gate(None);
+        list_gate.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(first.await.is_ok());
+            second.await;
+        })
+        .await
+        .map_err(|_| internal_datafusion_err!("waiters deadlocked after sweep panic"))?;
+
+        cleanup.run().await;
+        assert_eq!(store.objects().await?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_aborted_write_cleanup_dropped_future_still_completes_sweep() -> Result<()> {
+        let store = InstrumentedSweepStore::new();
+        let cleanup = sweep_cleanup(&store, WRITE_ID)?;
+        store.stage_raw(&WRITE_ID, "file1").await?;
+
+        let list_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        store.set_list_gate(Some(Arc::clone(&list_gate)));
+
+        let mut fut = cleanup.run();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut fut)
+                .await
+                .is_err()
+        );
+        store.wait_for_list_waiting(1).await?;
+
+        // Drop the caller future mid-sweep; the detached task must still finish.
+        drop(fut);
+        store.set_list_gate(None);
+        list_gate.add_permits(1);
+
+        for _ in 0..500 {
+            if store.objects().await?.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(store.objects().await?, Vec::<String>::new());
+
+        // Subsequent sweep after idle runs cleanly.
+        store.stage_raw(&WRITE_ID, "file2").await?;
+        cleanup.run().await;
+        assert_eq!(store.list_count(), 2);
+        assert_eq!(store.max_concurrent_ops(), 1);
+        assert_eq!(store.objects().await?, Vec::<String>::new());
         Ok(())
     }
 }
