@@ -243,7 +243,10 @@ mod tests {
                 Box::pin(stream::iter(results))
             }
 
-            fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
                 // Mirror Azure HNS `object_store` behavior: omit directory entries from `list`.
                 let files = self.files.lock().unwrap();
                 let items = files

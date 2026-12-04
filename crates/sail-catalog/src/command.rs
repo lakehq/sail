@@ -1484,11 +1484,12 @@ async fn delete_managed_table_location(ctx: &TaskContext, location: &str) -> Cat
         .map_err(|e| CatalogError::External(format!("DROP TABLE task failed: {e}")))??;
         return Ok(());
     }
-    let resolved = resolve_object_store_path(ctx.runtime_env().as_ref(), location).map_err(|e| {
-        CatalogError::External(format!(
-            "DROP TABLE cannot resolve table location {location}: {e}"
-        ))
-    })?;
+    let resolved =
+        resolve_object_store_path(ctx.runtime_env().as_ref(), location).map_err(|e| {
+            CatalogError::External(format!(
+                "DROP TABLE cannot resolve table location {location}: {e}"
+            ))
+        })?;
     if resolved.prefix().as_ref().is_empty() {
         return Err(CatalogError::External(format!(
             "DROP TABLE on storage root is not allowed: {location}"
