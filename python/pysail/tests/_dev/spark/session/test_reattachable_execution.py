@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import grpc
 import pyspark.sql.connect.functions as F  # noqa: N812
 import pytest
+from pyspark.errors import PySparkException
 from pyspark.errors.exceptions.connect import SparkConnectGrpcException
 from pyspark.sql.connect import proto as pb
 from pyspark.sql.types import Row
 
 from pysail.testing.spark.session import spark_session_factory
+from pysail.testing.spark.utils.common import is_jvm_spark
 
 
 @pytest.fixture(scope="module")
@@ -160,3 +164,106 @@ def test_sql_query_without_reattachment_has_no_completion_response(raw_execution
     responses = list(stub.ExecutePlan(request, metadata=metadata))
     assert any(response.HasField("sql_command_result") for response in responses)
     assert not any(response.HasField("result_complete") for response in responses)
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="JVM Spark local mode holds the task slot after interruption")
+@pytest.mark.parametrize("reattachable", [True, False])
+def test_interrupt_all_tag_and_operation_raise_operation_canceled(remote, tmp_path, reattachable):
+    @F.udf("long")
+    def slow_row(v):
+        import time
+
+        time.sleep(0.25)
+        return v
+
+    with spark_session_factory(remote) as sessions:
+        s = sessions.create()
+        if not reattachable:
+            s._client.disable_reattachable_execute()  # noqa: SLF001
+
+        # 1. `interruptAll()` on an in-flight Parquet write raises `OPERATION_CANCELED`
+        #    and leaves zero committed files or `_SUCCESS`.
+        out_dir = tmp_path / f"aborted_write_{reattachable}"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(
+                lambda: s.range(0, 80, 1, 2).select(slow_row("id").alias("id")).write.parquet(str(out_dir))
+            )
+            interrupted = []
+            deadline = time.monotonic() + 15
+            while not interrupted and time.monotonic() < deadline:
+                time.sleep(0.05)
+                interrupted = s.interruptAll()
+            assert len(interrupted) == 1
+            assert s.interruptAll() == []
+            with pytest.raises(PySparkException, match="OPERATION_CANCELED") as exc_info:
+                fut.result(timeout=15)
+            err = exc_info.value
+            cond = err.getCondition() if hasattr(err, "getCondition") else err.getErrorClass()
+            assert cond == "OPERATION_CANCELED"
+        if out_dir.exists():
+            leftover = [p.name for p in out_dir.rglob("*") if p.is_file() and not p.name.startswith("_staged-")]
+            assert leftover == []
+
+        # 2. `interruptTag(tag)` cancels only tagged operations and returns `[]` on repeat.
+        tag = f"tag-{uuid.uuid4().hex[:8]}"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+
+            def run_tagged():
+                s.addTag(tag)
+                try:
+                    return s.range(0, 80, 1, 2).select(slow_row("id").alias("id")).collect()
+                finally:
+                    s.clearTags()
+
+            fut_tag = pool.submit(run_tagged)
+            interrupted_tag = []
+            deadline = time.monotonic() + 15
+            while not interrupted_tag and time.monotonic() < deadline:
+                time.sleep(0.05)
+                interrupted_tag = s.interruptTag("non-matching-tag")
+                if not interrupted_tag:
+                    interrupted_tag = s.interruptTag(tag)
+            assert len(interrupted_tag) == 1
+            assert s.interruptTag(tag) == []
+            with pytest.raises(PySparkException, match="OPERATION_CANCELED") as exc_info:
+                fut_tag.result(timeout=15)
+            err = exc_info.value
+            cond = err.getCondition() if hasattr(err, "getCondition") else err.getErrorClass()
+            assert cond == "OPERATION_CANCELED"
+
+
+def test_single_threaded_interrupt_operation_before_consuming_stream_never_deadlocks(raw_execution):
+    stub, request, metadata = raw_execution
+    request.plan.root.range.CopyFrom(pb.Range(start=0, end=100_000, step=1, num_partitions=2))
+
+    # Start `ExecutePlan` without reading the initial `Schema` message from the stream,
+    # then interrupt by `operation_id` on the same thread before draining `responses`.
+    responses = stub.ExecutePlan(request, metadata=metadata)
+    time.sleep(0.05)
+    interrupt_resp = stub.Interrupt(
+        pb.InterruptRequest(
+            session_id=request.session_id,
+            user_context=request.user_context,
+            interrupt_type=pb.InterruptRequest.INTERRUPT_TYPE_OPERATION_ID,
+            operation_id=request.operation_id,
+        ),
+        metadata=metadata,
+        timeout=10,
+    )
+    if interrupt_resp.interrupted_ids:
+        assert list(interrupt_resp.interrupted_ids) == [request.operation_id]
+        with pytest.raises(grpc.RpcError, match="OPERATION_CANCELED"):
+            list(responses)
+        dup_resp = stub.Interrupt(
+            pb.InterruptRequest(
+                session_id=request.session_id,
+                user_context=request.user_context,
+                interrupt_type=pb.InterruptRequest.INTERRUPT_TYPE_OPERATION_ID,
+                operation_id=request.operation_id,
+            ),
+            metadata=metadata,
+            timeout=10,
+        )
+        assert list(dup_resp.interrupted_ids) == []
+    else:
+        assert list(responses)[-1].HasField("result_complete")
