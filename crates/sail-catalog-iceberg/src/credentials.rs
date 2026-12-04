@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common_datafusion::catalog::{
     S3Endpoint, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
-    TableStorageCredentials, canonical_storage_authority, canonical_storage_scheme,
+    TableStorageCredentials, canonical_storage_scheme,
 };
 use url::Url;
 
@@ -71,15 +71,8 @@ fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
         if rest_trimmed.is_empty() {
             return Some(NormalizedPrefix::SchemeOnly(normalized_scheme));
         }
-        let normalized_rest = match rest_trimmed.split_once('/') {
-            Some((authority, path)) => format!(
-                "{}/{path}",
-                canonical_storage_authority(&normalized_scheme, authority)
-            ),
-            None => canonical_storage_authority(&normalized_scheme, rest_trimmed).into_owned(),
-        };
         return Some(NormalizedPrefix::Url {
-            normalized: format!("{normalized_scheme}://{normalized_rest}"),
+            normalized: format!("{normalized_scheme}://{rest_trimmed}"),
             scheme: normalized_scheme,
         });
     }
@@ -861,13 +854,13 @@ mod tests {
     fn extracts_adls_sas_credentials_case_insensitive_and_rejects_mismatched_account() {
         let location = "abfss://container@MyAccount.dfs.core.windows.net/warehouse/tbl";
 
-        // 1. Exact host match (case-insensitive, preferred over another account key).
+        // 1. Exact host match (case-insensitive config key matching, preferred over another account key).
         let by_host = extract_table_storage_credentials(
             location,
             &HashMap::new(),
             None,
             Some(&[cred(
-                "abfss://container@myaccount.dfs.core.windows.net/warehouse",
+                "abfss://container@MyAccount.dfs.core.windows.net/warehouse",
                 &[
                     ("adls.sas-token.other.dfs.core.windows.net", "sv=other"),
                     (
@@ -1324,9 +1317,9 @@ mod tests {
             ]
         );
 
-        // abfss <-> abfs alias normalization and case-insensitive host matching.
+        // abfss <-> abfs alias normalization with matching authority case.
         let abfs_creds = extract_table_storage_credentials(
-            "abfs://container@Acct.dfs.core.windows.net/db/t1",
+            "abfs://container@acct.dfs.core.windows.net/db/t1",
             &HashMap::new(),
             None,
             Some(&[cred(
@@ -1338,7 +1331,7 @@ mod tests {
         assert_eq!(abfs_creds.len(), 1);
         assert_eq!(
             abfs_creds[0].location,
-            "abfs://container@Acct.dfs.core.windows.net/db/t1"
+            "abfs://container@acct.dfs.core.windows.net/db/t1"
         );
         assert_eq!(
             abfs_creds[0].credentials.credential,
@@ -1395,24 +1388,24 @@ mod tests {
     }
 
     #[test]
-    fn s3_bucket_case_is_preserved_for_selection_and_disjoint_dedup() {
-        // P1b: Table at `s3://TestBucket/wh/multi_p1b` with both `TestBucket` and `testbucket`
+    fn cloud_authority_case_is_preserved_for_selection_and_disjoint_dedup() {
+        // Table at `s3://TestBucket/wh/multi_case` with both `TestBucket` and `testbucket`
         // credentials must bind `KEY_UPPER` to the table and NOT let `KEY_WRONG_LOWER` overwrite it.
-        let location = "s3://TestBucket/wh/multi_p1b";
+        let location = "s3://TestBucket/wh/multi_case";
         let creds = extract_table_storage_credentials(
             location,
             &HashMap::new(),
             None,
             Some(&[
                 cred(
-                    "s3://TestBucket/wh/multi_p1b",
+                    "s3://TestBucket/wh/multi_case",
                     &[
                         ("s3.access-key-id", "KEY_UPPER"),
                         ("s3.secret-access-key", "secret-upper"),
                     ],
                 ),
                 cred(
-                    "s3://testbucket/wh/multi_p1b",
+                    "s3://testbucket/wh/multi_case",
                     &[
                         ("s3.access-key-id", "KEY_WRONG_LOWER"),
                         ("s3.secret-access-key", "secret-lower"),
@@ -1433,7 +1426,7 @@ mod tests {
             }
         );
         // The `testbucket` entry is kept strictly as a separate disjoint route, never clobbering `TestBucket`.
-        assert_eq!(creds[1].location, "s3://testbucket/wh/multi_p1b");
+        assert_eq!(creds[1].location, "s3://testbucket/wh/multi_case");
         assert_eq!(
             creds[1].credentials.credential,
             StorageCredential::S3 {
@@ -1458,7 +1451,7 @@ mod tests {
                     ],
                 ),
                 cred(
-                    "s3://testbucket/wh/multi_p1b",
+                    "s3://testbucket/wh/multi_case",
                     &[
                         ("s3.access-key-id", "KEY_WRONG_LOWER"),
                         ("s3.secret-access-key", "secret-lower"),
@@ -1479,22 +1472,22 @@ mod tests {
             }
         );
 
-        // P1c: Disjoint cross-case prefixes `s3://TestBucket/disjoint_p1c` and
-        // `s3://testbucket/disjoint_p1c` must BOTH be preserved without deduplicating away `TestBucket`.
+        // Disjoint cross-case prefixes `s3://TestBucket/disjoint_case` and
+        // `s3://testbucket/disjoint_case` must BOTH be preserved without deduplicating away `TestBucket`.
         let disjoint = extract_table_storage_credentials(
-            "s3://icebucket/wh/p1c_tbl",
+            "s3://icebucket/wh/tbl",
             &HashMap::new(),
             None,
             Some(&[
                 cred(
-                    "s3://TestBucket/disjoint_p1c",
+                    "s3://TestBucket/disjoint_case",
                     &[
                         ("s3.access-key-id", "KEY_DISJ_UP"),
                         ("s3.secret-access-key", "secret-up"),
                     ],
                 ),
                 cred(
-                    "s3://testbucket/disjoint_p1c",
+                    "s3://testbucket/disjoint_case",
                     &[
                         ("s3.access-key-id", "KEY_DISJ_LO"),
                         ("s3.secret-access-key", "secret-lo"),
@@ -1504,8 +1497,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(disjoint.len(), 2);
-        assert_eq!(disjoint[0].location, "s3://TestBucket/disjoint_p1c");
-        assert_eq!(disjoint[1].location, "s3://testbucket/disjoint_p1c");
+        assert_eq!(disjoint[0].location, "s3://TestBucket/disjoint_case");
+        assert_eq!(disjoint[1].location, "s3://testbucket/disjoint_case");
         assert_eq!(
             disjoint[0].credentials.credential,
             StorageCredential::S3 {
@@ -1525,23 +1518,50 @@ mod tests {
             }
         );
 
-        // GCS continues folding `gcs` -> `gs` and lowercasing bucket/host.
+        // GCS folds `gcs` -> `gs` for matching bucket case while keeping mismatched bucket case distinct.
         let gcs = extract_table_storage_credentials(
-            "gcs://MyGcsBucket/wh/tbl",
+            "gcs://mygcsbucket/wh/tbl",
             &HashMap::new(),
             None,
             Some(&[cred(
                 "gs://mygcsbucket/wh",
-                &[("gcs.oauth2.token", "ya29.gcs-folded")],
+                &[("gcs.oauth2.token", "ya29.gcs-alias")],
             )]),
         )
         .unwrap();
         assert_eq!(gcs.len(), 1);
+        assert_eq!(gcs[0].location, "gcs://mygcsbucket/wh/tbl");
         assert_eq!(
             gcs[0].credentials.credential,
             StorageCredential::GcsOauth {
-                token: "ya29.gcs-folded".to_string(),
+                token: "ya29.gcs-alias".to_string(),
             }
         );
+
+        let gcs_case_mismatch = select_refreshed_storage_credential(
+            "gcs://MyGcsBucket/wh/tbl",
+            &HashMap::new(),
+            None,
+            &[cred(
+                "gs://mygcsbucket/wh",
+                &[("gcs.oauth2.token", "ya29.gcs-lower")],
+            )],
+            None,
+        )
+        .unwrap();
+        assert!(gcs_case_mismatch.is_none());
+
+        let az_case_mismatch = select_refreshed_storage_credential(
+            "abfss://container@MyAccount.dfs.core.windows.net/wh/tbl",
+            &HashMap::new(),
+            None,
+            &[cred(
+                "abfs://container@myaccount.dfs.core.windows.net/wh",
+                &[("adls.sas-token.myaccount.dfs.core.windows.net", "sv=lower")],
+            )],
+            None,
+        )
+        .unwrap();
+        assert!(az_case_mismatch.is_none());
     }
 }
