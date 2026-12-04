@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once, Weak};
+use std::sync::{Arc, Mutex, Once, PoisonError, TryLockError, Weak};
 
 use bytes::Bytes;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -110,13 +110,35 @@ impl Drop for OversizedSlot {
         if self
             .entry
             .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .is_some()
             && let Some(pool) = self.pool.upgrade()
         {
             pool.cached_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
+}
+
+struct ReclaimPermit {
+    pool: Weak<ZstdContextPool>,
+    count: usize,
+}
+
+impl Drop for ReclaimPermit {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.reclaiming_count
+                .fetch_sub(self.count, Ordering::AcqRel);
+        }
+    }
+}
+
+struct PendingReclaim {
+    // Rust drops struct fields in declaration order, ensuring every `ZSTD_CCtx`
+    // in `drained` is freed before `_permit` decrements `reclaiming_count`
+    // (including when Tokio drops an unexecuted task on runtime shutdown or panic).
+    drained: Vec<CachedZstd>,
+    _permit: ReclaimPermit,
 }
 
 /// Bounded core-affine pool of oversized (`> MAX_CACHED_ZSTD_BYTES`) Zstandard
@@ -133,6 +155,7 @@ pub(super) struct ZstdContextPool {
     max_cached: usize,
     active_tasks: AtomicUsize,
     cached_count: AtomicUsize,
+    reclaiming_count: AtomicUsize,
     /// Registry of live per-thread slots, touched only on cold first-use per
     /// thread, cold-miss steal, and final lease drain (never on the hot path).
     slots: Mutex<Vec<Weak<OversizedSlot>>>,
@@ -145,6 +168,7 @@ impl fmt::Debug for ZstdContextPool {
             .field("max_cached", &self.max_cached)
             .field("active_tasks", &self.active_tasks.load(Ordering::Relaxed))
             .field("cached", &self.cached_count.load(Ordering::Relaxed))
+            .field("reclaiming", &self.reclaiming_count.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -156,6 +180,7 @@ impl ZstdContextPool {
             max_cached: max_cached.max(1),
             active_tasks: AtomicUsize::new(0),
             cached_count: AtomicUsize::new(0),
+            reclaiming_count: AtomicUsize::new(0),
             slots: Mutex::new(Vec::new()),
         }
     }
@@ -178,10 +203,35 @@ impl ZstdContextPool {
         }
     }
 
+    fn try_reserve_reclaim(self: &Arc<Self>, count: usize) -> Option<ReclaimPermit> {
+        if count == 0 {
+            return None;
+        }
+        let mut current = self.reclaiming_count.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(count)?;
+            if next > self.max_cached {
+                return None;
+            }
+            match self.reclaiming_count.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ReclaimPermit {
+                        pool: Arc::downgrade(self),
+                        count,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     fn snapshot_live_slots(&self) -> Vec<Arc<OversizedSlot>> {
-        let Ok(mut slots) = self.slots.lock() else {
-            return Vec::new();
-        };
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         let mut live = Vec::with_capacity(slots.len());
         slots.retain(|weak| match weak.upgrade() {
             Some(slot) => {
@@ -193,21 +243,19 @@ impl ZstdContextPool {
         live
     }
 
-    fn register_thread_slot(self: &Arc<Self>) -> Option<Arc<OversizedSlot>> {
+    fn register_thread_slot(self: &Arc<Self>) -> Arc<OversizedSlot> {
         let slot = Arc::new(OversizedSlot {
             pool: Arc::downgrade(self),
             entry: Mutex::new(None),
         });
-        let mut slots = self.slots.lock().ok()?;
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots.retain(|weak| weak.strong_count() > 0);
         slots.push(Arc::downgrade(&slot));
-        Some(slot)
+        slot
     }
 
     fn store_into_slot(&self, slot: &OversizedSlot, cached: &mut Option<CachedZstd>) {
-        let Ok(mut guard) = slot.entry.lock() else {
-            return;
-        };
+        let mut guard = slot.entry.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() && cached.is_some() && self.try_increment_cached() {
             *guard = cached.take();
         }
@@ -218,7 +266,7 @@ impl ZstdContextPool {
             .try_with(|cell| {
                 let slots = cell.try_borrow().ok()?;
                 let slot = &slots.iter().find(|entry| entry.pool_id == self.id)?.slot;
-                let mut guard = slot.entry.lock().ok()?;
+                let mut guard = slot.entry.lock().unwrap_or_else(PoisonError::into_inner);
                 let cached = guard.take()?;
                 self.cached_count.fetch_sub(1, Ordering::AcqRel);
                 Some(cached)
@@ -229,9 +277,12 @@ impl ZstdContextPool {
 
     fn try_steal(&self) -> Option<CachedZstd> {
         for slot in self.snapshot_live_slots() {
-            if let Ok(mut guard) = slot.entry.try_lock()
-                && let Some(cached) = guard.take()
-            {
+            let mut guard = match slot.entry.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => continue,
+            };
+            if let Some(cached) = guard.take() {
                 self.cached_count.fetch_sub(1, Ordering::AcqRel);
                 return Some(cached);
             }
@@ -248,15 +299,45 @@ impl ZstdContextPool {
             if self.active_tasks.load(Ordering::Acquire) != 0 {
                 break;
             }
-            if let Ok(mut guard) = slot.entry.lock()
-                && self.active_tasks.load(Ordering::Acquire) == 0
-                && let Some(cached) = guard.take()
-            {
-                self.cached_count.fetch_sub(1, Ordering::AcqRel);
+            let taken = {
+                let mut guard = slot.entry.lock().unwrap_or_else(PoisonError::into_inner);
+                if self.active_tasks.load(Ordering::Acquire) == 0 {
+                    guard.take().inspect(|_| {
+                        self.cached_count.fetch_sub(1, Ordering::AcqRel);
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(cached) = taken {
                 drained.push(cached);
             }
         }
         drained
+    }
+
+    fn drop_oversized_contexts(self: &Arc<Self>, drained: Vec<CachedZstd>) {
+        // Offload multi-context `munmap` / TLB shootdowns off the write critical path
+        // on multi-thread runtimes while bounding in-flight async reclamation to
+        // `max_cached`; single contexts, saturated pools, active panic unwinds, and
+        // sync/current-thread runtimes drop synchronously for bounded backpressure.
+        if drained.len() > 1
+            && !std::thread::panicking()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            && let Some(permit) = self.try_reserve_reclaim(drained.len())
+        {
+            let pending = PendingReclaim {
+                drained,
+                _permit: permit,
+            };
+            drop(handle.spawn_blocking(move || {
+                let PendingReclaim { drained, _permit } = pending;
+                drop(drained);
+            }));
+            return;
+        }
+        drop(drained);
     }
 
     #[cfg(test)]
@@ -265,32 +346,22 @@ impl ZstdContextPool {
     }
 
     #[cfg(test)]
+    pub(super) fn reclaiming_count(&self) -> usize {
+        self.reclaiming_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(super) fn cached_bytes(&self) -> usize {
         self.snapshot_live_slots()
             .into_iter()
             .filter_map(|slot| {
-                let guard = slot.entry.lock().ok()?;
+                let guard = slot.entry.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.as_ref().map(|entry| {
                     entry.cctx.as_ref().map_or(0, CCtx::sizeof) + entry.scratch.capacity()
                 })
             })
             .sum()
     }
-}
-
-fn drop_oversized_contexts(drained: Vec<CachedZstd>) {
-    // Offload multi-context `munmap` / TLB shootdowns off the write critical path
-    // on multi-thread runtimes; single contexts, active panic unwinds, and
-    // sync/current-thread runtimes drop synchronously with zero spawn overhead.
-    if drained.len() > 1
-        && !std::thread::panicking()
-        && let Ok(handle) = tokio::runtime::Handle::try_current()
-        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        drop(handle.spawn_blocking(move || drop(drained)));
-        return;
-    }
-    drop(drained);
 }
 
 /// Per-writer-task lazy lease on a shared [`ZstdContextPool`].
@@ -361,13 +432,12 @@ impl ZstdOversizedLease {
                 self.pool.store_into_slot(&existing.slot, &mut cached);
                 return;
             }
-            if let Some(slot) = self.pool.register_thread_slot() {
-                self.pool.store_into_slot(&slot, &mut cached);
-                slots.push(ThreadOversizedSlot {
-                    pool_id: self.pool.id,
-                    slot,
-                });
-            }
+            let slot = self.pool.register_thread_slot();
+            self.pool.store_into_slot(&slot, &mut cached);
+            slots.push(ThreadOversizedSlot {
+                pool_id: self.pool.id,
+                slot,
+            });
         });
         // Drop any unstored oversized context after releasing `slot.entry` and
         // `OVERSIZED_TLS` so `munmap` never runs while holding a lock.
@@ -381,7 +451,7 @@ impl Drop for ZstdOversizedLease {
             let prev = self.pool.active_tasks.fetch_sub(1, Ordering::AcqRel);
             if prev == 1 {
                 let drained = self.pool.drain_if_idle();
-                drop_oversized_contexts(drained);
+                self.pool.drop_oversized_contexts(drained);
             }
         }
     }
@@ -2617,6 +2687,105 @@ mod tests {
         assert_eq!(pool.active_tasks.load(Ordering::Acquire), 0);
         assert_eq!(pool.cached_count(), 0);
         assert_eq!(pool.cached_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_zstd_oversized_reclaim_bounded_under_blocking_saturation() -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .map_err(|e| ParquetError::General(format!("failed to build tokio runtime: {e}")))?;
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = {
+            let entered = Arc::clone(&entered);
+            rt.spawn_blocking(move || {
+                entered.wait();
+                let _ = release_rx.recv();
+            })
+        };
+        entered.wait();
+
+        let pool = Arc::new(ZstdContextPool::new(2));
+        let guard = rt.enter();
+
+        // Batch 1 fills the async reclaim budget (`2 == max_cached`) and queues behind
+        // the occupied blocking thread.
+        pool.drop_oversized_contexts(vec![CachedZstd::default(), CachedZstd::default()]);
+        assert_eq!(pool.reclaiming_count(), 2);
+
+        // Batch 2 exceeds the in-flight reclaim cap and must drop synchronously without
+        // increasing `reclaiming_count`.
+        pool.drop_oversized_contexts(vec![CachedZstd::default(), CachedZstd::default()]);
+        assert_eq!(pool.reclaiming_count(), 2);
+
+        drop(guard);
+        let _ = release_tx.send(());
+        rt.block_on(blocker)
+            .map_err(|e| ParquetError::General(format!("blocker task join error: {e}")))?;
+        rt.shutdown_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(pool.reclaiming_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_zstd_oversized_reclaim_releases_permit_on_runtime_shutdown() -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .map_err(|e| ParquetError::General(format!("failed to build tokio runtime: {e}")))?;
+
+        let handle = rt.handle().clone();
+        rt.shutdown_timeout(std::time::Duration::from_secs(5));
+
+        let pool = Arc::new(ZstdContextPool::new(2));
+        let _guard = handle.enter();
+        pool.drop_oversized_contexts(vec![CachedZstd::default(), CachedZstd::default()]);
+        assert_eq!(pool.reclaiming_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_zstd_oversized_reclaim_overflow_batch_drops_synchronously() -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .map_err(|e| ParquetError::General(format!("failed to build tokio runtime: {e}")))?;
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = {
+            let entered = Arc::clone(&entered);
+            rt.spawn_blocking(move || {
+                entered.wait();
+                let _ = release_rx.recv();
+            })
+        };
+        entered.wait();
+
+        let pool = Arc::new(ZstdContextPool::new(2));
+        let guard = rt.enter();
+
+        // Simulate `active_tasks` `0 -> 1 -> 0` ABA race producing `drained.len() > max_cached`:
+        // must fall back to synchronous drop without panicking or underflowing.
+        pool.drop_oversized_contexts(vec![
+            CachedZstd::default(),
+            CachedZstd::default(),
+            CachedZstd::default(),
+        ]);
+        assert_eq!(pool.reclaiming_count(), 0);
+
+        drop(guard);
+        let _ = release_tx.send(());
+        rt.block_on(blocker)
+            .map_err(|e| ParquetError::General(format!("blocker task join error: {e}")))?;
+        rt.shutdown_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(pool.reclaiming_count(), 0);
         Ok(())
     }
 
