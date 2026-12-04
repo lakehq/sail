@@ -530,7 +530,7 @@ impl DriverActor {
                     receiver
                         .await
                         .map_err(|error| TaskStreamError::External(Arc::new(error)))?
-                        .map_err(|error| TaskStreamError::External(Arc::new(error)))
+                        .map_err(TaskStreamError::from)
                 })
                 .try_flatten();
                 ctx.spawn(async move {

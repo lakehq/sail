@@ -207,10 +207,12 @@ impl TaskStreamSink for MemoryStreamSink {
     async fn fail(self: Box<Self>, cause: CommonErrorCause) -> Result<()> {
         let Self { writer, .. } = *self;
         let remote = match cause {
-            CommonErrorCause::StreamAborted(inner) => {
-                inner.map(|cause| RemoteError { cause: *cause })
-            }
-            cause => Some(RemoteError { cause }),
+            CommonErrorCause::StreamAborted(inner) => inner.map(|cause| RemoteError {
+                cause: TaskStreamError::bound_cause(*cause),
+            }),
+            cause => Some(RemoteError {
+                cause: TaskStreamError::bound_cause(cause),
+            }),
         };
         writer.abort(remote);
         Ok(())
@@ -572,6 +574,54 @@ mod tests {
             Err(TaskStreamError::Aborted(StreamAbortedError(None)))
         ));
         assert_eq!(read(&mut reader).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fail_bounds_oversized_cause_for_all_readers() -> TestResult {
+        use crate::stream::error::MAX_STATUS_CAUSE_JSON_BYTES;
+
+        let (sink, mut streams) = create(vec![vec![], vec![]], 2, None);
+        let mut readers = vec![
+            streams[0].subscribe()?,
+            streams[0].subscribe()?,
+            streams[1].subscribe()?,
+            streams[1].subscribe()?,
+        ];
+        let huge = CommonErrorCause::NonRetryable(Box::new(CommonErrorCause::Execution(format!(
+            "MEM_HEAD:{}:MEM_TAIL",
+            "\0".repeat(1024 * 1024)
+        ))));
+        sink.fail(huge).await?;
+
+        let mut expected_json = None;
+        for reader in &mut readers {
+            let Err(TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError { cause })))) =
+                read(reader).await
+            else {
+                return Err("expected bounded Aborted(Some(RemoteError))".into());
+            };
+            assert!(!cause.is_retryable());
+            let json = serde_json::to_string(&cause)?;
+            assert!(json.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+            assert!(matches!(
+                cause,
+                CommonErrorCause::NonRetryable(inner)
+                    if matches!(
+                        inner.as_ref(),
+                        CommonErrorCause::Execution(msg)
+                            if msg.starts_with("MEM_HEAD:")
+                                && msg.contains("\n[truncated]\n")
+                                && msg.ends_with(":MEM_TAIL")
+                    )
+            ));
+            if let Some(prev) = &expected_json {
+                assert_eq!(&json, prev);
+            } else {
+                expected_json = Some(json);
+            }
+            assert_eq!(read(reader).await?, None);
+        }
         Ok(())
     }
 }

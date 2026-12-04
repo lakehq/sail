@@ -449,7 +449,7 @@ impl WorkerPool {
             client
                 .fetch_task_streams(keys, schema.clone())
                 .await
-                .map_err(|e| TaskStreamError::External(Arc::new(e)))
+                .map_err(TaskStreamError::from)
         })
         .try_flatten();
         Ok(Box::pin(stream))

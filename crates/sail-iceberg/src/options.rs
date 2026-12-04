@@ -47,7 +47,7 @@ pub(crate) fn snapshot_properties_from_options(
 }
 
 /// Snapshot properties set for the session, with the keys lowercased like the write options.
-fn session_snapshot_properties(
+pub(crate) fn session_snapshot_properties(
     config: &SessionConfig,
 ) -> DataSourceResult<BTreeMap<String, String>> {
     let options = match config.get_extension::<SessionConfigService>() {

@@ -1098,6 +1098,73 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn remote_stream_aborted_from_extend_job_output_buffers_until_retry() -> Result<()> {
+        use sail_common_datafusion::error::{CommonErrorCause, RemoteError};
+
+        use crate::error::ExecutionError;
+
+        let batch = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int32Array::from(vec![7])) as ArrayRef,
+        )])?;
+        let (sender, receiver) = mpsc::channel(4);
+        let mut output = JobOutputStream::new(receiver);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Simulate `ExtendJobOutput` / `WorkerPool::fetch_task_streams` mapping an upfront
+        // `ExecutionError::RemoteError(StreamAborted)` via `TaskStreamError::from`.
+        let remote_aborted = ExecutionError::RemoteError(RemoteError {
+            cause: CommonErrorCause::StreamAborted(Some(Box::new(CommonErrorCause::Execution(
+                "upstream aborted".into(),
+            )))),
+        });
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::from(
+                        remote_aborted,
+                    ))])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+        assert!(
+            output
+                .aborted
+                .contains_key(&OutputPartition::from(&stream_key()))
+        );
+
+        // Attempt 1 replaces the buffered abort and delivers the batch cleanly.
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(futures::stream::iter([Ok(batch.clone())])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        drop(sender);
+
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(actual))) if actual == batch
+        ));
+        assert!(matches!(
+            Pin::new(&mut output).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(&output.state, JobOutputState::Completed));
+        Ok(())
+    }
+
     fn active_job_states() -> [JobState; 2] {
         let (sender, _receiver) = mpsc::channel(1);
         [

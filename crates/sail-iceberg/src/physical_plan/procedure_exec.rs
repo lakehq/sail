@@ -14,6 +14,7 @@ use futures::StreamExt;
 use sail_common_datafusion::lakeprocedure::{LakeProcedureAccess, LakeProcedureCall};
 use sail_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 
+use crate::datasource::predicate::Predicate;
 use crate::operations::SnapshotUpdateKind;
 use crate::physical_plan::commit::commit_exec::IcebergCommitExec;
 use crate::procedure::table::ProcedureTable;
@@ -29,6 +30,7 @@ pub struct IcebergProcedureExec {
     planned_table: Option<ProcedureTable>,
     input: Option<Arc<dyn ExecutionPlan>>,
     rewrite_data_files: Option<RewriteDataFilesPlan>,
+    predicate: Option<Predicate>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
@@ -37,6 +39,14 @@ impl IcebergProcedureExec {
     pub(crate) fn try_new(
         call: LakeProcedureCall,
         planned_table: Option<ProcedureTable>,
+    ) -> Result<Self> {
+        Self::try_new_with_predicate(call, planned_table, None)
+    }
+
+    pub(crate) fn try_new_with_predicate(
+        call: LakeProcedureCall,
+        planned_table: Option<ProcedureTable>,
+        predicate: Option<Predicate>,
     ) -> Result<Self> {
         call.validate()?;
         let schema = call.invocation.procedure.schema();
@@ -51,6 +61,7 @@ impl IcebergProcedureExec {
             planned_table,
             input: None,
             rewrite_data_files: None,
+            predicate,
             schema,
             properties,
         };
@@ -76,6 +87,7 @@ impl IcebergProcedureExec {
             planned_table: None,
             input: Some(input),
             rewrite_data_files,
+            predicate: None,
             schema,
             properties,
         };
@@ -103,16 +115,38 @@ impl IcebergProcedureExec {
         call: LakeProcedureCall,
         planned_table: &str,
         rewrite_data_files: &str,
+        predicate: &str,
         input: Option<Arc<dyn ExecutionPlan>>,
     ) -> Result<Self> {
+        let predicate = if predicate.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(predicate).map_err(|error| {
+                datafusion_common::DataFusionError::Plan(format!(
+                    "failed to decode Iceberg procedure predicate: {error}"
+                ))
+            })?)
+        };
         let Some(input) = input else {
             if !rewrite_data_files.is_empty() {
                 return internal_err!("rewrite_data_files is missing its physical input");
             }
-            return Self::try_new_from_serialized_table(call, planned_table);
+            let planned_table = if planned_table.is_empty() {
+                None
+            } else {
+                Some(serde_json::from_str(planned_table).map_err(|error| {
+                    datafusion_common::DataFusionError::Plan(format!(
+                        "failed to decode Iceberg procedure table: {error}"
+                    ))
+                })?)
+            };
+            return Self::try_new_with_predicate(call, planned_table, predicate);
         };
         if !planned_table.is_empty() {
             return internal_err!("Iceberg procedure input cannot carry a planned table");
+        }
+        if predicate.is_some() {
+            return internal_err!("Iceberg procedure input cannot carry a serialized predicate");
         }
         let rewrite_data_files = if rewrite_data_files.is_empty() {
             None
@@ -146,6 +180,19 @@ impl IcebergProcedureExec {
                 serde_json::to_string(plan).map_err(|error| {
                     datafusion_common::DataFusionError::Plan(format!(
                         "failed to encode Iceberg rewrite_data_files plan: {error}"
+                    ))
+                })
+            })
+            .unwrap_or_else(|| Ok(String::new()))
+    }
+
+    pub fn serialized_predicate(&self) -> Result<String> {
+        self.predicate
+            .as_ref()
+            .map(|predicate| {
+                serde_json::to_string(predicate).map_err(|error| {
+                    datafusion_common::DataFusionError::Plan(format!(
+                        "failed to encode Iceberg procedure predicate: {error}"
                     ))
                 })
             })
@@ -311,6 +358,7 @@ impl ExecutionPlan for IcebergProcedureExec {
         let planned_table = self.planned_table.clone();
         let input = self.input.clone();
         let rewrite_data_files = self.rewrite_data_files.clone();
+        let predicate = self.predicate.clone();
         let schema = self.schema.clone();
         let execution_schema = schema.clone();
         let stream = futures::stream::once(async move {
@@ -360,8 +408,14 @@ impl ExecutionPlan for IcebergProcedureExec {
             let input = input
                 .map(|input| input.execute(0, Arc::clone(&context)))
                 .transpose()?;
-            let batch =
-                execute_iceberg_procedure(context.as_ref(), table, call.invocation, input).await?;
+            let batch = execute_iceberg_procedure(
+                context.as_ref(),
+                table,
+                call.invocation,
+                predicate,
+                input,
+            )
+            .await?;
             Ok(batch)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
