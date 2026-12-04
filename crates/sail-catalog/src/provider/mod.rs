@@ -257,6 +257,11 @@ pub trait CatalogProvider: Send + Sync {
         options: DropTableOptions,
     ) -> CatalogResult<()>;
 
+    /// Whether the catalog relies on the caller to delete managed table storage on `DROP TABLE`.
+    fn requires_client_managed_table_cleanup_on_drop(&self) -> bool {
+        false
+    }
+
     async fn rename_table(
         &self,
         _database: &Namespace,

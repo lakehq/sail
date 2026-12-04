@@ -682,9 +682,8 @@ impl CatalogProvider for MemoryCatalogProvider {
         options: DropTableOptions,
     ) -> CatalogResult<()> {
         let _access = self.table_access(database, table).await;
-        // In Spark, the `DROP TABLE ... PURGE` SQL statement deletes data if the table
-        // is managed by the Hive metastore. `PURGE` is ignored if the table is external.
-        // In Sail, all tables are external, so we ignore the `purge` option.
+        // Managed table data cleanup is performed by the catalog command executor
+        // once the table metadata is removed here; `PURGE` has no separate trash step.
         let DropTableOptions {
             if_exists,
             purge: _,
@@ -713,6 +712,10 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
             }
         }
+    }
+
+    fn requires_client_managed_table_cleanup_on_drop(&self) -> bool {
+        true
     }
 
     async fn rename_table(

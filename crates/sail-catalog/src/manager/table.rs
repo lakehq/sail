@@ -342,6 +342,14 @@ impl CatalogManager {
         provider.drop_table(&database, &table, options).await
     }
 
+    pub fn requires_client_managed_table_cleanup_on_drop<T: AsRef<str>>(
+        &self,
+        table: &[T],
+    ) -> CatalogResult<bool> {
+        let (provider, _, _) = self.resolve_object(table)?;
+        Ok(provider.requires_client_managed_table_cleanup_on_drop())
+    }
+
     pub fn validate_alter_table<T: AsRef<str>>(
         &self,
         table: &[T],

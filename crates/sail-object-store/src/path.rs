@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion_common::{DataFusionError, Result};
-use futures::StreamExt;
-use object_store::ObjectStore;
+use futures::{StreamExt, stream};
 use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
 
 #[derive(Clone)]
 pub struct ResolvedObjectStorePath {
@@ -35,13 +36,49 @@ pub async fn delete_object_store_prefix_objects(
     store: &dyn ObjectStore,
     prefix: &Path,
 ) -> Result<()> {
-    let locations = store
-        .list(Some(prefix))
-        .map(|result| result.map(|object| object.location));
-    let mut deleted = store.delete_stream(Box::pin(locations));
-    while let Some(result) = deleted.next().await {
-        match result {
-            Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+    let prefix_depth = prefix.parts().count();
+    let mut by_depth: BTreeMap<usize, HashSet<Path>> = BTreeMap::new();
+    let mut listing = store.list(Some(prefix));
+    while let Some(item) = listing.next().await {
+        match item {
+            Ok(meta) => {
+                let mut path = meta.location;
+                let depth = path.parts().count();
+                by_depth.entry(depth).or_default().insert(path.clone());
+                // Record ancestor directories under `prefix` so hierarchical-namespace stores
+                // (e.g. ADLS Gen2 / OneLake) remove empty directory entries even when `list`
+                // omits directory markers.
+                while let Some(parent) = path.parent() {
+                    let parent_depth = parent.parts().count();
+                    if parent_depth <= prefix_depth {
+                        break;
+                    }
+                    let inserted = by_depth
+                        .entry(parent_depth)
+                        .or_default()
+                        .insert(parent.clone());
+                    if !inserted {
+                        break;
+                    }
+                    path = parent;
+                }
+            }
+            Err(object_store::Error::NotFound { .. }) => break,
+            Err(error) => return Err(DataFusionError::ObjectStore(Box::new(error))),
+        }
+    }
+    for (_, paths) in by_depth.into_iter().rev() {
+        let mut deleted = store.delete_stream(Box::pin(stream::iter(paths.into_iter().map(Ok))));
+        while let Some(result) = deleted.next().await {
+            match result {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => return Err(DataFusionError::ObjectStore(Box::new(error))),
+            }
+        }
+    }
+    if !prefix.as_ref().is_empty() {
+        match store.delete(prefix).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(error) => return Err(DataFusionError::ObjectStore(Box::new(error))),
         }
     }
@@ -64,6 +101,7 @@ pub fn resolve_object_store_path(
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::execution::runtime_env::RuntimeEnv;
     use object_store::memory::InMemory;
@@ -111,6 +149,164 @@ mod tests {
             Err(object_store::Error::NotFound { .. })
         ));
         assert!(resolved.store().head(&outside).await.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_prefix_removes_hns_directories_deepest_first() -> Result<()> {
+        use std::fmt;
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use futures::stream::BoxStream;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            PutMultipartOptions, PutOptions, PutResult,
+        };
+
+        #[derive(Debug)]
+        struct HnsStore {
+            files: Mutex<HashSet<Path>>,
+            dirs: Mutex<HashSet<Path>>,
+        }
+
+        impl fmt::Display for HnsStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "HnsStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for HnsStore {
+            async fn put_opts(
+                &self,
+                _location: &Path,
+                _payload: PutPayload,
+                _opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                unimplemented!()
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                _location: &Path,
+                _opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                unimplemented!()
+            }
+
+            async fn get_opts(
+                &self,
+                _location: &Path,
+                _options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                unimplemented!()
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                let mut results = Vec::new();
+                let paths = futures::executor::block_on(locations.collect::<Vec<_>>());
+                let mut files = self.files.lock().unwrap();
+                let mut dirs = self.dirs.lock().unwrap();
+                for path in paths {
+                    match path {
+                        Ok(p) => {
+                            if files.remove(&p) {
+                                results.push(Ok(p));
+                            } else if dirs.contains(&p) {
+                                let has_child = files
+                                    .iter()
+                                    .chain(dirs.iter())
+                                    .any(|entry| *entry != p && entry.prefix_matches(&p));
+                                if has_child {
+                                    results.push(Err(object_store::Error::Generic {
+                                        store: "HnsStore",
+                                        source: format!("directory not empty: {p}").into(),
+                                    }));
+                                } else {
+                                    dirs.remove(&p);
+                                    results.push(Ok(p));
+                                }
+                            } else {
+                                results.push(Err(object_store::Error::NotFound {
+                                    path: p.to_string(),
+                                    source: "not found".into(),
+                                }));
+                            }
+                        }
+                        Err(e) => results.push(Err(e)),
+                    }
+                }
+                Box::pin(stream::iter(results))
+            }
+
+            fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                // Mirror Azure HNS `object_store` behavior: omit directory entries from `list`.
+                let files = self.files.lock().unwrap();
+                let items = files
+                    .iter()
+                    .filter(|p| prefix.is_none_or(|pref| p.prefix_matches(pref)))
+                    .cloned()
+                    .map(|location| {
+                        Ok(ObjectMeta {
+                            location,
+                            last_modified: chrono::Utc::now(),
+                            size: 1,
+                            e_tag: None,
+                            version: None,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Box::pin(stream::iter(items))
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                _prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                unimplemented!()
+            }
+
+            async fn copy_opts(
+                &self,
+                _from: &Path,
+                _to: &Path,
+                _options: CopyOptions,
+            ) -> object_store::Result<()> {
+                unimplemented!()
+            }
+        }
+
+        let store = HnsStore {
+            files: Mutex::new(HashSet::from([
+                Path::from("Tables/dbo/t/_delta_log/00000000000000000000.json"),
+                Path::from("Tables/dbo/t/p=a/part-00000.parquet"),
+                Path::from("Tables/dbo/other/part-00000.parquet"),
+            ])),
+            dirs: Mutex::new(HashSet::from([
+                Path::from("Tables/dbo"),
+                Path::from("Tables/dbo/t"),
+                Path::from("Tables/dbo/t/_delta_log"),
+                Path::from("Tables/dbo/t/p=a"),
+                Path::from("Tables/dbo/other"),
+            ])),
+        };
+
+        delete_object_store_prefix_objects(&store, &Path::from("Tables/dbo/t")).await?;
+
+        let files = store.files.lock().unwrap();
+        let dirs = store.dirs.lock().unwrap();
+        assert_eq!(
+            *files,
+            HashSet::from([Path::from("Tables/dbo/other/part-00000.parquet")])
+        );
+        assert_eq!(
+            *dirs,
+            HashSet::from([Path::from("Tables/dbo"), Path::from("Tables/dbo/other")])
+        );
         Ok(())
     }
 }

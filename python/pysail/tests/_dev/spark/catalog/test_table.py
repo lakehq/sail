@@ -172,3 +172,39 @@ def test_create_table_returns_readable_dataframe(created_table):
 def test_system_table_rejects_snapshot_procedure(spark, name, argument):
     with pytest.raises(Exception, match="procedure target is not a table"):
         spark.sql(f"CALL system.system.{name}('system.session.options', {argument})").collect()
+
+
+def test_drop_managed_table_deletes_directory(spark, tmp_path):
+    db_name = f"drop_managed_db_{uuid.uuid4().hex}"
+    db_dir = tmp_path / db_name
+    db_dir.mkdir(parents=True, exist_ok=True)
+    table_name = f"{db_name}.managed_tbl"
+    table_dir = db_dir / "managed_tbl"
+    try:
+        spark.sql(f"CREATE DATABASE {db_name} LOCATION '{escape_sql_string_literal(str(db_dir))}'")
+        spark.sql(f"CREATE TABLE {table_name} (id INT, p STRING) USING PARQUET PARTITIONED BY (p)")
+        spark.createDataFrame([(1, "a"), (2, "b")], ["id", "p"]).write.insertInto(table_name)
+        assert table_dir.exists()
+
+        spark.sql(f"DROP TABLE {table_name}")
+        assert not table_dir.exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+        spark.sql(f"DROP DATABASE IF EXISTS {db_name} CASCADE")
+
+
+def test_drop_external_table_preserves_directory(spark, tmp_path):
+    table_name = f"drop_external_tbl_{uuid.uuid4().hex}"
+    table_dir = tmp_path / table_name
+    try:
+        spark.sql(
+            f"CREATE TABLE {table_name} (id INT) USING PARQUET LOCATION '{escape_sql_string_literal(str(table_dir))}'"
+        )
+        spark.createDataFrame([(1,)], ["id"]).write.insertInto(table_name)
+        assert table_dir.exists()
+
+        spark.sql(f"DROP TABLE {table_name}")
+        assert table_dir.exists()
+        assert any(table_dir.iterdir())
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")

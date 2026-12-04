@@ -406,6 +406,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.drop_table(database, table, options).await
     }
 
+    fn requires_client_managed_table_cleanup_on_drop(&self) -> bool {
+        self.inner.requires_client_managed_table_cleanup_on_drop()
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,

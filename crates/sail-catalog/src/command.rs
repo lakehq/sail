@@ -12,6 +12,7 @@ use sail_common_datafusion::lakesource::{
     LakeSourceCreateTableResult,
 };
 use sail_common_datafusion::session::plan::PlanService;
+use sail_object_store::{delete_object_store_prefix_objects, resolve_object_store_path};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -582,7 +583,27 @@ impl CatalogCommand {
                 display.tables().to_record_batch(rows)?
             }
             CatalogCommand::DropTable { table, options } => {
+                let cleanup_location =
+                    if manager.requires_client_managed_table_cleanup_on_drop(&table)? {
+                        match manager.get_table(&table).await {
+                            Ok(status) => match status.kind {
+                                TableKind::Table {
+                                    location: Some(location),
+                                    is_external: false,
+                                    ..
+                                } => Some(location),
+                                _ => None,
+                            },
+                            Err(CatalogError::NotFound(_, _)) => None,
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    };
                 manager.drop_table(&table, options).await?;
+                if let Some(location) = cleanup_location {
+                    delete_managed_table_location(ctx, &location).await?;
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::RenameTable {
@@ -1441,6 +1462,46 @@ fn local_table_dir(location: &str) -> CatalogResult<Option<std::path::PathBuf>> 
         CatalogError::External(format!("TRUNCATE TABLE cannot resolve table location: {e}"))
     })?;
     Ok(Some(cwd.join(path)))
+}
+
+async fn delete_managed_table_location(ctx: &TaskContext, location: &str) -> CatalogResult<()> {
+    if let Some(dir) = local_table_dir(location)? {
+        if dir.parent().is_none() {
+            return Err(CatalogError::External(format!(
+                "DROP TABLE on filesystem root is not allowed: {}",
+                dir.display()
+            )));
+        }
+        tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(CatalogError::External(format!(
+                "DROP TABLE failed to delete table directory {}: {e}",
+                dir.display()
+            ))),
+        })
+        .await
+        .map_err(|e| CatalogError::External(format!("DROP TABLE task failed: {e}")))??;
+        return Ok(());
+    }
+    let resolved = resolve_object_store_path(ctx.runtime_env().as_ref(), location).map_err(|e| {
+        CatalogError::External(format!(
+            "DROP TABLE cannot resolve table location {location}: {e}"
+        ))
+    })?;
+    if resolved.prefix().as_ref().is_empty() {
+        return Err(CatalogError::External(format!(
+            "DROP TABLE on storage root is not allowed: {location}"
+        )));
+    }
+    delete_object_store_prefix_objects(resolved.store().as_ref(), resolved.prefix())
+        .await
+        .map_err(|e| {
+            CatalogError::External(format!(
+                "DROP TABLE failed to delete table directory {location}: {e}"
+            ))
+        })?;
+    Ok(())
 }
 
 /// Empties the partition directories of a Hive-partitioned table (`col=value/...`, one level per

@@ -471,6 +471,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         Ok(())
     }
 
+    fn requires_client_managed_table_cleanup_on_drop(&self) -> bool {
+        self.inner.requires_client_managed_table_cleanup_on_drop()
+    }
+
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
         self.inner.validate_alter_table(options)
     }
