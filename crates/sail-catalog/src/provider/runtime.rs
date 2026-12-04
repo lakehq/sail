@@ -349,8 +349,26 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
             .map_err(|e| CatalogError::External(format!("Failed to execute drop_table: {e}")))?
     }
 
-    fn requires_client_managed_table_cleanup_on_drop(&self) -> bool {
-        self.inner.requires_client_managed_table_cleanup_on_drop()
+    async fn drop_table_with_cleanup(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+        cleanup: crate::provider::ManagedTableCleanup,
+    ) -> CatalogResult<()> {
+        let inner = self.inner.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        self.handle
+            .spawn(async move {
+                inner
+                    .drop_table_with_cleanup(&database, &table, options, cleanup)
+                    .await
+            })
+            .await
+            .map_err(|e| {
+                CatalogError::External(format!("Failed to execute drop_table_with_cleanup: {e}"))
+            })?
     }
 
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {

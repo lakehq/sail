@@ -342,12 +342,16 @@ impl CatalogManager {
         provider.drop_table(&database, &table, options).await
     }
 
-    pub fn requires_client_managed_table_cleanup_on_drop<T: AsRef<str>>(
+    pub async fn drop_table_with_cleanup<T: AsRef<str>>(
         &self,
         table: &[T],
-    ) -> CatalogResult<bool> {
-        let (provider, _, _) = self.resolve_object(table)?;
-        Ok(provider.requires_client_managed_table_cleanup_on_drop())
+        options: DropTableOptions,
+        cleanup: crate::provider::ManagedTableCleanup,
+    ) -> CatalogResult<()> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .drop_table_with_cleanup(&database, &table, options, cleanup)
+            .await
     }
 
     pub fn validate_alter_table<T: AsRef<str>>(

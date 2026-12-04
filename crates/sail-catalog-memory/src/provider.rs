@@ -714,8 +714,58 @@ impl CatalogProvider for MemoryCatalogProvider {
         }
     }
 
-    fn requires_client_managed_table_cleanup_on_drop(&self) -> bool {
-        true
+    async fn drop_table_with_cleanup(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+        cleanup: sail_catalog::provider::ManagedTableCleanup,
+    ) -> CatalogResult<()> {
+        let _namespace = self.namespace_gate(database).read_owned().await;
+        let _table = self.table_gate(database, table).write_owned().await;
+        let DropTableOptions {
+            if_exists,
+            purge: _,
+        } = options;
+        let cleanup_location = {
+            let Some(db) = self.databases.get(database) else {
+                return if if_exists {
+                    Ok(())
+                } else {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::Database,
+                        quote_namespace_if_needed(database),
+                    ))
+                };
+            };
+            db.check_known(table)?;
+            let Some(status) = db.tables.get(table) else {
+                return if if_exists {
+                    Ok(())
+                } else {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::Table,
+                        table.to_string(),
+                    ))
+                };
+            };
+            match &status.kind {
+                TableKind::Table {
+                    location: Some(location),
+                    is_external: false,
+                    ..
+                } => Some(location.clone()),
+                _ => None,
+            }
+        };
+        if let Some(location) = cleanup_location {
+            cleanup(location).await?;
+        }
+        if let Some(mut db) = self.databases.get_mut(database) {
+            db.changed(table);
+            db.tables.remove(table);
+        }
+        Ok(())
     }
 
     async fn rename_table(
@@ -920,5 +970,96 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use sail_catalog::provider::{CatalogProvider, CreateTableMode, CreateTableOptions};
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn drop_table_with_cleanup_blocks_concurrent_create_until_cleanup_finishes() {
+        let provider = Arc::new(MemoryCatalogProvider::new(
+            "spark_catalog".to_string(),
+            Namespace::try_from(vec!["default".to_string()]).unwrap(),
+            None,
+        ));
+        let db = Namespace::try_from(vec!["default".to_string()]).unwrap();
+        let make_opts = || CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: Some("/tmp/shared_dir".to_string()),
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            mode: CreateTableMode::Create,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: false,
+        };
+        provider.create_table(&db, "t", make_opts()).await.unwrap();
+
+        let cleanup_started = Arc::new(Notify::new());
+        let release_cleanup = Arc::new(Notify::new());
+        let cleanup_done = Arc::new(AtomicBool::new(false));
+        let create_saw_cleanup_done = Arc::new(AtomicBool::new(false));
+
+        let drop_provider = provider.clone();
+        let drop_db = db.clone();
+        let started = cleanup_started.clone();
+        let release = release_cleanup.clone();
+        let done = cleanup_done.clone();
+        let drop_task = tokio::spawn(async move {
+            drop_provider
+                .drop_table_with_cleanup(
+                    &drop_db,
+                    "t",
+                    DropTableOptions {
+                        if_exists: false,
+                        purge: false,
+                    },
+                    Box::new(move |_| {
+                        Box::pin(async move {
+                            started.notify_one();
+                            release.notified().await;
+                            done.store(true, Ordering::SeqCst);
+                            Ok(())
+                        })
+                    }),
+                )
+                .await
+                .unwrap();
+        });
+
+        cleanup_started.notified().await;
+
+        let create_provider = provider.clone();
+        let create_db = db.clone();
+        let done_check = cleanup_done.clone();
+        let saw_done = create_saw_cleanup_done.clone();
+        let create_task = tokio::spawn(async move {
+            create_provider
+                .create_table(&create_db, "t", make_opts())
+                .await
+                .unwrap();
+            saw_done.store(done_check.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+
+        tokio::task::yield_now().await;
+        assert!(!create_task.is_finished());
+        release_cleanup.notify_one();
+
+        drop_task.await.unwrap();
+        create_task.await.unwrap();
+        assert!(create_saw_cleanup_done.load(Ordering::SeqCst));
     }
 }

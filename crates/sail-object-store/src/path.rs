@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use datafusion::datasource::listing::ListingTableUrl;
@@ -38,35 +38,49 @@ pub async fn delete_object_store_prefix_objects(
 ) -> Result<()> {
     let prefix_depth = prefix.parts().count();
     let mut by_depth: BTreeMap<usize, HashSet<Path>> = BTreeMap::new();
-    let mut listing = store.list(Some(prefix));
-    while let Some(item) = listing.next().await {
-        match item {
-            Ok(meta) => {
-                let mut path = meta.location;
-                let depth = path.parts().count();
-                by_depth.entry(depth).or_default().insert(path.clone());
-                // Record ancestor directories under `prefix` so hierarchical-namespace stores
-                // (e.g. ADLS Gen2 / OneLake) remove empty directory entries even when `list`
-                // omits directory markers.
-                while let Some(parent) = path.parent() {
-                    let parent_depth = parent.parts().count();
-                    if parent_depth <= prefix_depth {
-                        break;
-                    }
-                    let inserted = by_depth
-                        .entry(parent_depth)
-                        .or_default()
-                        .insert(parent.clone());
-                    if !inserted {
-                        break;
-                    }
-                    path = parent;
-                }
-            }
-            Err(object_store::Error::NotFound { .. }) => break,
+    let mut seen_dirs: HashSet<Path> = HashSet::from([prefix.clone()]);
+    let mut queue: VecDeque<Path> = VecDeque::from([prefix.clone()]);
+
+    // Traverse directories via `list_with_delimiter` so empty nested directories on
+    // hierarchical-namespace stores are discovered alongside files, while still recording
+    // ancestor directories for stores that return nested objects directly.
+    while let Some(dir) = queue.pop_front() {
+        let listed = match store.list_with_delimiter(Some(&dir)).await {
+            Ok(listed) => listed,
+            Err(object_store::Error::NotFound { .. }) => continue,
             Err(error) => return Err(DataFusionError::ObjectStore(Box::new(error))),
+        };
+        for meta in listed.objects {
+            let mut path = meta.location;
+            let depth = path.parts().count();
+            by_depth.entry(depth).or_default().insert(path.clone());
+            while let Some(parent) = path.parent() {
+                let parent_depth = parent.parts().count();
+                if parent_depth <= prefix_depth {
+                    break;
+                }
+                let inserted = by_depth
+                    .entry(parent_depth)
+                    .or_default()
+                    .insert(parent.clone());
+                if !inserted {
+                    break;
+                }
+                path = parent;
+            }
+        }
+        for sub_dir in listed.common_prefixes {
+            let sub_depth = sub_dir.parts().count();
+            if sub_depth > prefix_depth && seen_dirs.insert(sub_dir.clone()) {
+                by_depth
+                    .entry(sub_depth)
+                    .or_default()
+                    .insert(sub_dir.clone());
+                queue.push_back(sub_dir);
+            }
         }
     }
+
     for (_, paths) in by_depth.into_iter().rev() {
         let mut deleted = store.delete_stream(Box::pin(stream::iter(paths.into_iter().map(Ok))));
         while let Some(result) = deleted.next().await {
@@ -268,9 +282,39 @@ mod tests {
 
             async fn list_with_delimiter(
                 &self,
-                _prefix: Option<&Path>,
+                prefix: Option<&Path>,
             ) -> object_store::Result<ListResult> {
-                unimplemented!()
+                let base_depth = prefix.map_or(0, |p| p.parts().count());
+                let files = self.files.lock().unwrap();
+                let dirs = self.dirs.lock().unwrap();
+                let objects = files
+                    .iter()
+                    .filter(|p| {
+                        prefix.is_none_or(|pref| p.prefix_matches(pref))
+                            && p.parts().count() == base_depth + 1
+                    })
+                    .cloned()
+                    .map(|location| ObjectMeta {
+                        location,
+                        last_modified: chrono::Utc::now(),
+                        size: 1,
+                        e_tag: None,
+                        version: None,
+                    })
+                    .collect();
+                let common_prefixes = dirs
+                    .iter()
+                    .filter(|p| {
+                        prefix.is_none_or(|pref| p.prefix_matches(pref))
+                            && p.parts().count() == base_depth + 1
+                    })
+                    .cloned()
+                    .collect();
+                Ok(ListResult {
+                    common_prefixes,
+                    objects,
+                    extensions: Default::default(),
+                })
             }
 
             async fn copy_opts(
@@ -294,6 +338,9 @@ mod tests {
                 Path::from("Tables/dbo/t"),
                 Path::from("Tables/dbo/t/_delta_log"),
                 Path::from("Tables/dbo/t/p=a"),
+                Path::from("Tables/dbo/t/empty_dir"),
+                Path::from("Tables/dbo/t/nested"),
+                Path::from("Tables/dbo/t/nested/empty_leaf"),
                 Path::from("Tables/dbo/other"),
             ])),
         };

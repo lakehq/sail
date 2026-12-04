@@ -583,27 +583,18 @@ impl CatalogCommand {
                 display.tables().to_record_batch(rows)?
             }
             CatalogCommand::DropTable { table, options } => {
-                let cleanup_location =
-                    if manager.requires_client_managed_table_cleanup_on_drop(&table)? {
-                        match manager.get_table(&table).await {
-                            Ok(status) => match status.kind {
-                                TableKind::Table {
-                                    location: Some(location),
-                                    is_external: false,
-                                    ..
-                                } => Some(location),
-                                _ => None,
-                            },
-                            Err(CatalogError::NotFound(_, _)) => None,
-                            Err(e) => return Err(e),
-                        }
-                    } else {
-                        None
-                    };
-                manager.drop_table(&table, options).await?;
-                if let Some(location) = cleanup_location {
-                    delete_managed_table_location(ctx, &location).await?;
-                }
+                let runtime_env = ctx.runtime_env();
+                manager
+                    .drop_table_with_cleanup(
+                        &table,
+                        options,
+                        Box::new(move |location| {
+                            Box::pin(async move {
+                                delete_managed_table_location(runtime_env, &location).await
+                            })
+                        }),
+                    )
+                    .await?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::RenameTable {
@@ -1464,32 +1455,73 @@ fn local_table_dir(location: &str) -> CatalogResult<Option<std::path::PathBuf>> 
     Ok(Some(cwd.join(path)))
 }
 
-async fn delete_managed_table_location(ctx: &TaskContext, location: &str) -> CatalogResult<()> {
+fn normalize_local_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+async fn delete_managed_table_location(
+    runtime_env: std::sync::Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    location: &str,
+) -> CatalogResult<()> {
     if let Some(dir) = local_table_dir(location)? {
+        let dir = normalize_local_path(&dir);
         if dir.parent().is_none() {
             return Err(CatalogError::External(format!(
                 "DROP TABLE on filesystem root is not allowed: {}",
                 dir.display()
             )));
         }
-        tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(CatalogError::External(format!(
-                "DROP TABLE failed to delete table directory {}: {e}",
-                dir.display()
-            ))),
+        tokio::task::spawn_blocking(move || {
+            let canonical = match std::fs::canonicalize(&dir) {
+                Ok(canonical) => canonical,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    return Err(CatalogError::External(format!(
+                        "DROP TABLE cannot resolve table directory {}: {e}",
+                        dir.display()
+                    )));
+                }
+            };
+            if canonical.parent().is_none() {
+                return Err(CatalogError::External(format!(
+                    "DROP TABLE on filesystem root is not allowed: {}",
+                    canonical.display()
+                )));
+            }
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(CatalogError::External(format!(
+                    "DROP TABLE failed to delete table directory {}: {e}",
+                    dir.display()
+                ))),
+            }
         })
         .await
         .map_err(|e| CatalogError::External(format!("DROP TABLE task failed: {e}")))??;
         return Ok(());
     }
-    let resolved =
-        resolve_object_store_path(ctx.runtime_env().as_ref(), location).map_err(|e| {
-            CatalogError::External(format!(
-                "DROP TABLE cannot resolve table location {location}: {e}"
-            ))
-        })?;
+    let resolved = resolve_object_store_path(runtime_env.as_ref(), location).map_err(|e| {
+        CatalogError::External(format!(
+            "DROP TABLE cannot resolve table location {location}: {e}"
+        ))
+    })?;
     if resolved.prefix().as_ref().is_empty() {
         return Err(CatalogError::External(format!(
             "DROP TABLE on storage root is not allowed: {location}"
@@ -2080,5 +2112,24 @@ mod tests {
         for location in ["", "file://otherhost/tmp/t"] {
             assert!(local_table_dir(location).is_err(), "{location}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_delete_managed_table_location_rejects_filesystem_root_and_allows_missing_dir()
+    -> CatalogResult<()> {
+        let runtime_env =
+            std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default());
+        for root_target in ["/", "/tmp/..", "file:///tmp/.."] {
+            let result = delete_managed_table_location(runtime_env.clone(), root_target).await;
+            assert!(
+                matches!(&result, Err(err) if err.to_string().contains("filesystem root")),
+                "expected root rejection for {root_target}, got: {result:?}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().map_err(|e| CatalogError::External(e.to_string()))?;
+        let missing = tmp.path().join("does_not_exist");
+        delete_managed_table_location(runtime_env, &missing.to_string_lossy()).await?;
+        Ok(())
     }
 }

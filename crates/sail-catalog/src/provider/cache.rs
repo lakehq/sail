@@ -471,8 +471,21 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         Ok(())
     }
 
-    fn requires_client_managed_table_cleanup_on_drop(&self) -> bool {
-        self.inner.requires_client_managed_table_cleanup_on_drop()
+    async fn drop_table_with_cleanup(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+        cleanup: crate::provider::ManagedTableCleanup,
+    ) -> CatalogResult<()> {
+        self.inner
+            .drop_table_with_cleanup(database, table, options, cleanup)
+            .await?;
+        if let Some(c) = self.table_cache.as_ref() {
+            let c: &Cache<Namespace, Vec<TableStatus>> = c;
+            c.invalidate(database).await;
+        }
+        Ok(())
     }
 
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
