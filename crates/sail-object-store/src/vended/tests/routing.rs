@@ -1941,3 +1941,92 @@ async fn remove_if_generation_only_evicts_matching_install_generation() {
     assert!(!stores.is_not_issued(&loc2, owner, StorageAccess::Read));
     assert_eq!(stores.owner_generation(owner), None);
 }
+
+#[tokio::test]
+async fn contains_access_and_warm_read_to_read_write_upgrade_and_not_issued_transition() {
+    let loc = Url::parse("s3://bucket-rw/warehouse/items").unwrap();
+    let created_stores = Arc::new(Mutex::new(Vec::<(StorageAccess, Option<String>)>::new()));
+    let factory: VendedStoreFactory = {
+        let created_stores = Arc::clone(&created_stores);
+        Arc::new(move |request| {
+            let key = request.initial.as_ref().and_then(|c| match &c.credential {
+                StorageCredential::S3 { access_key_id, .. } => Some(access_key_id.clone()),
+                _ => None,
+            });
+            created_stores.lock().unwrap().push((request.access, key));
+            Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>)
+        })
+    };
+    let stores = VendedObjectStores::with_factory(factory);
+    let session_registry = registry();
+    let (fetch, catalog_fetches) = counting_fetch(None);
+    let owner = "rw_owner";
+
+    // 1. Install READ-only credential.
+    let read_cred = TableStorageCredentials {
+        access: StorageAccess::Read,
+        ..s3_credentials("KEY_RO", None)
+    };
+    stores
+        .install(&session_registry, &loc, owner, read_cred, fetch.clone())
+        .unwrap();
+    assert_eq!(stores.routes_version(), 1);
+    assert!(stores.contains(&loc, owner));
+    assert!(stores.contains_access(&loc, owner, StorageAccess::Read));
+    assert!(!stores.contains_access(&loc, owner, StorageAccess::ReadWrite));
+    assert_eq!(
+        created_stores.lock().unwrap().as_slice(),
+        &[(StorageAccess::Read, Some("KEY_RO".to_string()))]
+    );
+
+    // 2. Upgrade in place to READ_WRITE with the same key material: driver store is reused,
+    //    `contains_access(ReadWrite)` flips true, `routes_version` bumps, and lazy write store
+    //    receives the upgraded initial credential without calling the catalog fetch callback.
+    let rw_cred = TableStorageCredentials {
+        access: StorageAccess::ReadWrite,
+        ..s3_credentials("KEY_RO", None)
+    };
+    stores
+        .install_all(
+            &session_registry,
+            owner,
+            vec![(loc.clone(), rw_cred, fetch.clone())],
+        )
+        .unwrap();
+    assert_eq!(stores.routes_version(), 2);
+    assert!(stores.contains_access(&loc, owner, StorageAccess::Read));
+    assert!(stores.contains_access(&loc, owner, StorageAccess::ReadWrite));
+    assert_eq!(created_stores.lock().unwrap().len(), 1);
+
+    let store = session_registry.get_store(&loc).unwrap();
+    store
+        .put(&Path::from("warehouse/items/part-0.parquet"), "ok".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        created_stores.lock().unwrap().as_slice(),
+        &[
+            (StorageAccess::Read, Some("KEY_RO".to_string())),
+            (StorageAccess::ReadWrite, Some("KEY_RO".to_string())),
+        ]
+    );
+    assert!(catalog_fetches.lock().unwrap().is_empty());
+
+    // 3. `storage_changed` invalidates `contains_access`, and `install_not_issued` clears
+    //    `storage_changed`, replaces the route, and bumps `routes_version`.
+    stores
+        .storage_changed
+        .lock()
+        .unwrap()
+        .insert(owner.to_string());
+    assert!(!stores.contains_access(&loc, owner, StorageAccess::Read));
+    assert!(!stores.contains_access(&loc, owner, StorageAccess::ReadWrite));
+
+    stores
+        .install_not_issued(&session_registry, &loc, owner, "write refused")
+        .unwrap();
+    assert_eq!(stores.routes_version(), 3);
+    assert!(!stores.storage_changed.lock().unwrap().contains(owner));
+    assert!(!stores.contains_access(&loc, owner, StorageAccess::Read));
+    assert!(!stores.contains_access(&loc, owner, StorageAccess::ReadWrite));
+}

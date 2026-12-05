@@ -1166,3 +1166,127 @@ fn test_jittered_backoff_and_retry_after_parsing() {
     let parsed = parse_retry_after(&future).unwrap();
     assert!(parsed <= Duration::from_secs(4), "{parsed:?}");
 }
+
+/// A pre-header TCP drop (e.g. a server closing an idle keep-alive connection before
+/// sending response headers) yields a `reqwest::Error::is_request()` error and is retried
+/// by `get_with_resends`.
+#[tokio::test]
+async fn test_get_with_resends_retries_pre_header_tcp_drop() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = Arc::clone(&attempts);
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = stream.read(&mut buf).await;
+            let n = server_attempts.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Close connection immediately before writing any response headers.
+                drop(stream);
+                continue;
+            }
+            let body = r#"{"protocol-version":"1.0","endpoints":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            break;
+        }
+    });
+
+    let options = UnityCatalogOptions {
+        uri: format!("http://{addr}"),
+        ..empty_options("main")
+    };
+    let provider = UnityCatalogProvider::new("test".to_string(), options).unwrap();
+    let client = provider.get_delta_client().await.unwrap();
+    let result =
+        get_with_resends(|| client.get_config("main".to_string(), "1.0".to_string())).await;
+    assert!(result.is_ok(), "expected retry to succeed: {result:?}");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    server_task.await.unwrap();
+}
+
+/// When `/delta/v1/config` is refused (`404`), the fallback `load_table` discovery probe
+/// retries transient `503` responses (resolving to `V1` and reusing the probed table) while
+/// still failing immediately with 0 retries on `404` (resolving to `Preview`).
+#[tokio::test]
+async fn test_fallback_load_table_probe_retries_transient_503_and_does_not_retry_404() {
+    // 1. `/delta/v1/config` -> 404, fallback `load_table` -> 503 once then 200 -> V1.
+    let server = MockServer::start().await;
+    mount_delta_config(&server, ResponseTemplate::new(404)).await;
+    mount_legacy_delta_table(&server).await;
+    Mock::given(method("GET"))
+        .and(path(DELTA_TABLE_PATH))
+        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_load_table(
+        &server,
+        ResponseTemplate::new(200).set_body_json(delta_load_table_json(
+            DELTA_TABLE_ID,
+            Some(vec![1]),
+            Some(1),
+        )),
+    )
+    .await;
+
+    let provider = mock_provider(&server, "main");
+    let state = resolve_delta_catalog_state(&provider).await.unwrap();
+    assert_eq!(
+        state,
+        Some(delta_catalog_state(
+            DeltaCatalogManaged::Yes,
+            Some(ratified_commits(1, &[1])),
+            false,
+        ))
+    );
+    assert_eq!(
+        cached_delta_commit_api(&provider, "main"),
+        Some(DeltaCommitApi::V1)
+    );
+    assert_eq!(
+        received_targets(&server).await,
+        vec![
+            LEGACY_TABLE_TARGET,
+            DELTA_CONFIG_TARGET,
+            DELTA_TABLE_TARGET,
+            DELTA_TABLE_TARGET,
+        ]
+    );
+
+    // 2. `/delta/v1/config` -> 404, fallback `load_table` -> 404 -> Preview with 0 retries.
+    let legacy_server = MockServer::start().await;
+    mount_delta_config(&legacy_server, ResponseTemplate::new(404)).await;
+    mount_load_table(&legacy_server, ResponseTemplate::new(404)).await;
+    mount_legacy_delta_table(&legacy_server).await;
+    let legacy_provider = mock_provider(&legacy_server, "main");
+    let state = resolve_delta_catalog_state(&legacy_provider).await.unwrap();
+    assert_eq!(
+        state,
+        Some(delta_catalog_state(
+            DeltaCatalogManaged::Undetermined,
+            None,
+            true,
+        ))
+    );
+    assert_eq!(
+        cached_delta_commit_api(&legacy_provider, "main"),
+        Some(DeltaCommitApi::Preview)
+    );
+    assert_eq!(
+        received_targets(&legacy_server).await,
+        vec![LEGACY_TABLE_TARGET, DELTA_CONFIG_TARGET, DELTA_TABLE_TARGET]
+    );
+}

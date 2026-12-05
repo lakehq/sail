@@ -104,12 +104,32 @@ fn format_table_owner(name: &[String], case_insensitive: bool) -> String {
     format!("{normalized:?}")
 }
 
+/// Builds the canonical qualified table parts and session owner key for a resolved table.
+fn canonical_table_owner(
+    catalog: &str,
+    database: &Namespace,
+    table_name: &str,
+    provider: &dyn CatalogProvider,
+) -> (Vec<String>, String) {
+    let canonical_db = provider.canonical_namespace(database);
+    let mut parts = Vec::with_capacity(canonical_db.tail.len().saturating_add(3));
+    parts.push(catalog.to_string());
+    parts.extend(Vec::<String>::from(canonical_db));
+    parts.push(table_name.to_string());
+    let owner = format_table_owner(&parts, provider.case_insensitive_identifiers());
+    (parts, owner)
+}
+
 /// Returns the name that identifies the table in the session, regardless of the
 /// current catalog and database.
 fn table_owner(manager: &CatalogManager, table: &[String]) -> CatalogResult<(Vec<String>, String)> {
-    let (provider, name) = manager.resolve_object_with_provider(table)?;
-    let owner = format_table_owner(&name, provider.case_insensitive_identifiers());
-    Ok((name, owner))
+    let resolved = manager.resolve_object_with_provider(table)?;
+    Ok(canonical_table_owner(
+        &resolved.catalog,
+        &resolved.database,
+        &resolved.name,
+        resolved.provider.as_ref(),
+    ))
 }
 
 /// Initial storage credentials supplied to [`install_table_storage_credentials`] or
@@ -308,16 +328,17 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
         return Ok(());
     };
     let (owner, name, source) = if let Some(provider) = session_catalog {
-        let [_, db @ .., table_name] = table else {
+        let [catalog, db @ .., table_name] = table else {
             return Ok(());
         };
         if db.is_empty() {
             return Ok(());
         }
         let database = Namespace::try_from(db.to_vec())?;
+        let (canonical_parts, owner) =
+            canonical_table_owner(catalog, &database, table_name, provider.as_ref());
+        let display_name = canonical_parts.join(".");
         let table_name = table_name.clone();
-        let owner = format_table_owner(table, provider.case_insensitive_identifiers());
-        let display_name = table.join(".");
         (
             owner,
             display_name,
@@ -408,7 +429,10 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                 | LakehouseOperation::Alter => StorageAccess::ReadWrite,
                 LakehouseOperation::Read | LakehouseOperation::Maintenance => StorageAccess::Read,
             };
-            if stores.contains(&url, &owner) || stores.is_not_issued(&url, &owner, requested_access)
+            if stores.contains_access(&url, &owner, requested_access)
+                || stores.is_not_issued(&url, &owner, requested_access)
+                || (requested_access == StorageAccess::Read
+                    && stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite))
             {
                 return Ok(());
             }
@@ -475,12 +499,10 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             let s3_defaults = initial.credential.s3_endpoint().cloned();
             let fetch = make_fetch(location.to_string(), staging_table_id, s3_defaults);
             stores
-                .install(
+                .install_all(
                     ctx.runtime_env().object_store_registry.as_ref(),
-                    &url,
                     &owner,
-                    initial,
-                    fetch,
+                    vec![(url, initial, fetch)],
                 )
                 .map_err(|e| CatalogError::External(e.to_string()))
         }
@@ -1816,6 +1838,720 @@ mod tests {
         // Running the current generation's cleanup evicts normally.
         fresh_cleanup.run_now();
         assert!(!session.is_vended().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_read_upgrades_to_read_write_and_falls_back_to_ambient_on_decline()
+    -> CatalogResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use sail_common_datafusion::catalog::StorageCredential;
+
+        use crate::lakehouse::{LakehouseCapability, resolve_lakehouse_table_status};
+        use crate::provider::{
+            AlterTableOptions, CreateDatabaseOptions, CreateTableOptions, CreateViewOptions,
+            DropDatabaseOptions, DropTableOptions, DropViewOptions,
+        };
+
+        #[derive(Clone, Copy)]
+        enum WriteBehavior {
+            Allow,
+            DeclineNone,
+            DeclineForbidden,
+            DeclineUnavailable,
+            DeclineExternal,
+        }
+
+        struct AccessSplitCatalog {
+            write_behavior: WriteBehavior,
+            requests: Mutex<Vec<StorageAccess>>,
+        }
+
+        #[async_trait]
+        impl CatalogProvider for AccessSplitCatalog {
+            fn get_name(&self) -> &str {
+                "unity"
+            }
+
+            fn case_insensitive_identifiers(&self) -> bool {
+                true
+            }
+
+            fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
+                vec![LakehouseCapability::DeltaRatifiedCommits]
+            }
+
+            async fn get_table_storage_credentials(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                request: TableStorageCredentialsRequest,
+            ) -> CatalogResult<Option<TableStorageCredentials>> {
+                self.requests.lock().unwrap().push(request.access);
+                match request.access {
+                    StorageAccess::Read => Ok(Some(TableStorageCredentials {
+                        credential: StorageCredential::GcsOauth {
+                            token: "ro-token".to_string(),
+                        },
+                        expires_at_ms: None,
+                        access: StorageAccess::Read,
+                    })),
+                    StorageAccess::ReadWrite => match self.write_behavior {
+                        WriteBehavior::Allow => Ok(Some(TableStorageCredentials {
+                            credential: StorageCredential::GcsOauth {
+                                token: "rw-token".to_string(),
+                            },
+                            expires_at_ms: None,
+                            access: StorageAccess::ReadWrite,
+                        })),
+                        WriteBehavior::DeclineNone => Ok(None),
+                        WriteBehavior::DeclineForbidden => {
+                            Err(CatalogError::Forbidden("write forbidden".to_string()))
+                        }
+                        WriteBehavior::DeclineUnavailable => Err(
+                            CatalogError::CredentialUnavailable("write not supported".to_string()),
+                        ),
+                        WriteBehavior::DeclineExternal => {
+                            Err(CatalogError::External("temporary 503".to_string()))
+                        }
+                    },
+                }
+            }
+
+            async fn create_database(
+                &self,
+                _: &Namespace,
+                _: CreateDatabaseOptions,
+            ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn get_database(
+                &self,
+                _: &Namespace,
+            ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn list_databases(
+                &self,
+                _: Option<&Namespace>,
+            ) -> CatalogResult<Vec<sail_common_datafusion::catalog::DatabaseStatus>> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn drop_database(
+                &self,
+                _: &Namespace,
+                _: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn create_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: CreateTableOptions,
+            ) -> CatalogResult<sail_common_datafusion::catalog::TableStatus> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn get_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+            ) -> CatalogResult<sail_common_datafusion::catalog::TableStatus> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn list_tables(
+                &self,
+                _: &Namespace,
+            ) -> CatalogResult<Vec<sail_common_datafusion::catalog::TableStatus>> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn drop_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: DropTableOptions,
+            ) -> CatalogResult<()> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn alter_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn rename_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: &Namespace,
+                _: &str,
+            ) -> CatalogResult<()> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn create_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: CreateViewOptions,
+            ) -> CatalogResult<sail_common_datafusion::catalog::TableStatus> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn get_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+            ) -> CatalogResult<sail_common_datafusion::catalog::TableStatus> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn list_views(
+                &self,
+                _: &Namespace,
+            ) -> CatalogResult<Vec<sail_common_datafusion::catalog::TableStatus>> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn drop_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: DropViewOptions,
+            ) -> CatalogResult<()> {
+                Err(CatalogError::NotSupported("unused".to_string()))
+            }
+            async fn resolve_lakehouse_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                status: &sail_common_datafusion::catalog::TableStatus,
+                request: ResolveLakehouseTableRequest,
+            ) -> CatalogResult<LakehouseResolvedTable> {
+                Ok(resolve_lakehouse_table_status(
+                    self.get_name(),
+                    request.catalog_table,
+                    status,
+                    request.operation,
+                    &self.lakehouse_capabilities(),
+                ))
+            }
+        }
+
+        let make_ctx = |write_behavior: WriteBehavior| {
+            let provider = Arc::new(AccessSplitCatalog {
+                write_behavior,
+                requests: Mutex::new(Vec::new()),
+            });
+            let manager = single_catalog_manager(provider.clone()).unwrap();
+            let vended = Arc::new(InMemory::new());
+            let ambient = Arc::new(InMemory::new());
+            let store_creations = Arc::new(AtomicUsize::new(0));
+            let factory: VendedStoreFactory = {
+                let vended = Arc::clone(&vended);
+                let store_creations = Arc::clone(&store_creations);
+                Arc::new(move |_| {
+                    store_creations.fetch_add(1, Ordering::SeqCst);
+                    Ok(vended.clone() as Arc<dyn ObjectStore>)
+                })
+            };
+            let stores = Arc::new(VendedObjectStores::with_factory(factory));
+            let config = SessionConfig::new()
+                .with_extension(Arc::new(manager))
+                .with_extension(Arc::clone(&stores));
+            let ctx = SessionContext::new_with_config(config);
+            ctx.runtime_env()
+                .register_object_store(&Url::parse(LOCATION).unwrap(), ambient.clone());
+            (ctx, provider, stores, vended, ambient, store_creations)
+        };
+
+        async fn install_op(ctx: &SessionContext, op: LakehouseOperation) -> CatalogResult<()> {
+            let execution = LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("unity".to_string()),
+                vec![
+                    "unity".to_string(),
+                    "default".to_string(),
+                    "items".to_string(),
+                ],
+                CatalogTableIdentity {
+                    table_id: None,
+                    table_uri: Some(LOCATION.to_string()),
+                },
+                op,
+                LakehouseFormat::Delta,
+                LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: TableLifecycle::Managed,
+                    pointer: MetadataPointerAuthority::StorageDiscovery,
+                    commit: CommitAuthority::DeltaRatifiedCommit,
+                },
+                ScanAuthority::ClientLakeSource,
+            );
+            install_execution_storage_credentials(
+                ctx,
+                &["default".to_string(), "items".to_string()],
+                Some(LOCATION),
+                &execution,
+                None,
+                None,
+                InitialStorageCredentials::Fetch,
+            )
+            .await
+        }
+
+        let url = Url::parse(LOCATION).unwrap();
+        let owner = format!("{:?}", vec!["unity", "default", "items"]);
+
+        // 1. Warm READ -> READ_WRITE upgrade succeeds in place, bumps routes_version,
+        //    and subsequent READ_WRITE makes 0 extra catalog requests.
+        {
+            let (ctx, provider, stores, vended, _, store_creations) =
+                make_ctx(WriteBehavior::Allow);
+            install_op(&ctx, LakehouseOperation::Read).await?;
+            assert_eq!(stores.routes_version(), 1);
+            assert!(stores.contains_access(&url, &owner, StorageAccess::Read));
+            assert!(!stores.contains_access(&url, &owner, StorageAccess::ReadWrite));
+
+            install_op(&ctx, LakehouseOperation::Write).await?;
+            assert_eq!(stores.routes_version(), 2);
+            assert!(stores.contains_access(&url, &owner, StorageAccess::ReadWrite));
+            assert_eq!(store_creations.load(Ordering::SeqCst), 1);
+
+            install_op(&ctx, LakehouseOperation::Write).await?;
+            assert_eq!(
+                provider.requests.lock().unwrap().as_slice(),
+                &[StorageAccess::Read, StorageAccess::ReadWrite]
+            );
+            let store = ctx
+                .runtime_env()
+                .object_store_registry
+                .get_store(&url)
+                .unwrap();
+            let path = Path::from("warehouse/items/vended.txt");
+            store.put(&path, "ok".into()).await.unwrap();
+            assert!(vended.head(&path).await.is_ok());
+        }
+
+        // 2. Warm READ -> READ_WRITE declined (`Ok(None)`, `403`, `501`, `External`) falls
+        //    back to ambient store and bumps routes_version without ping-ponging on subsequent
+        //    READ or WRITE.
+        for behavior in [
+            WriteBehavior::DeclineNone,
+            WriteBehavior::DeclineForbidden,
+            WriteBehavior::DeclineUnavailable,
+            WriteBehavior::DeclineExternal,
+        ] {
+            let (ctx, provider, stores, vended, ambient, _) = make_ctx(behavior);
+            install_op(&ctx, LakehouseOperation::Read).await?;
+            assert_eq!(stores.routes_version(), 1);
+
+            install_op(&ctx, LakehouseOperation::Write).await?;
+            assert_eq!(stores.routes_version(), 2);
+            assert!(!stores.contains_access(&url, &owner, StorageAccess::Read));
+            assert!(stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite));
+
+            let store = ctx
+                .runtime_env()
+                .object_store_registry
+                .get_store(&url)
+                .unwrap();
+            let path = Path::from("warehouse/items/ambient.txt");
+            store.put(&path, "ok".into()).await.unwrap();
+            assert!(ambient.head(&path).await.is_ok());
+            assert!(vended.head(&path).await.is_err());
+
+            // Subsequent READ and WRITE stay on NotIssued with 0 extra catalog requests.
+            install_op(&ctx, LakehouseOperation::Read).await?;
+            install_op(&ctx, LakehouseOperation::Write).await?;
+            assert_eq!(
+                provider.requests.lock().unwrap().as_slice(),
+                &[StorageAccess::Read, StorageAccess::ReadWrite]
+            );
+        }
+
+        // 3. Write-before-Read ordering (`MERGE INTO t USING t`): Write declines -> NotIssued,
+        //    Read in same statement does NOT clobber NotIssued; after ambient error invalidates
+        //    NotIssued, subsequent Read re-fetches and restores vended Read.
+        {
+            let (ctx, provider, stores, vended, ambient, _) =
+                make_ctx(WriteBehavior::DeclineForbidden);
+            install_op(&ctx, LakehouseOperation::Write).await?;
+            assert!(stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite));
+
+            // Read in same statement must preserve NotIssued without calling catalog.
+            install_op(&ctx, LakehouseOperation::Read).await?;
+            assert_eq!(
+                provider.requests.lock().unwrap().as_slice(),
+                &[StorageAccess::ReadWrite]
+            );
+            let store = ctx
+                .runtime_env()
+                .object_store_registry
+                .get_store(&url)
+                .unwrap();
+            let path = Path::from("warehouse/items/merge.txt");
+            store.put(&path, "ok".into()).await.unwrap();
+            assert!(ambient.head(&path).await.is_ok());
+            assert!(vended.head(&path).await.is_err());
+
+            // Trigger an access-related ambient storage error (out-of-bounds range yields
+            // `Error::Generic` on `InMemory`) -> invalidates NotIssued -> next Read restores vended.
+            let err = store.get_range(&path, 100..200).await.unwrap_err();
+            assert!(err.to_string().contains("write forbidden"), "{err}");
+            assert!(!stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite));
+
+            install_op(&ctx, LakehouseOperation::Read).await?;
+            assert!(stores.contains_access(&url, &owner, StorageAccess::Read));
+            assert_eq!(
+                provider.requests.lock().unwrap().as_slice(),
+                &[StorageAccess::ReadWrite, StorageAccess::Read]
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn canonical_namespace_unifies_owner_keys_across_wrappers_and_eviction()
+    -> CatalogResult<()> {
+        use async_trait::async_trait;
+        use sail_common::config::CatalogCacheConfig;
+        use sail_common_datafusion::catalog::{DatabaseStatus, TableKind, TableStatus};
+
+        use crate::lakehouse::LakehouseCapability;
+        use crate::manager::{CatalogManager, CatalogManagerOptions};
+        use crate::provider::{
+            AlterTableOptions, CachingCatalogProvider, CreateDatabaseOptions, CreateTableOptions,
+            CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
+            RuntimeAwareCatalogProvider,
+        };
+
+        struct DefaultCatalogAliasProvider {
+            name: String,
+            default_catalog: String,
+            inner: ManagedDeltaCatalog,
+        }
+
+        #[async_trait]
+        impl CatalogProvider for DefaultCatalogAliasProvider {
+            fn get_name(&self) -> &str {
+                &self.name
+            }
+
+            fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+                if database.tail.is_empty() {
+                    Namespace {
+                        head: Arc::from(self.default_catalog.as_str()),
+                        tail: vec![Arc::clone(&database.head)],
+                    }
+                } else {
+                    database.clone()
+                }
+            }
+
+            fn case_insensitive_identifiers(&self) -> bool {
+                true
+            }
+
+            fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
+                self.inner.lakehouse_capabilities()
+            }
+
+            async fn resolve_lakehouse_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+                status: &TableStatus,
+                request: ResolveLakehouseTableRequest,
+            ) -> CatalogResult<LakehouseResolvedTable> {
+                self.inner
+                    .resolve_lakehouse_table(database, table, status, request)
+                    .await
+            }
+
+            async fn get_table_storage_credentials(
+                &self,
+                database: &Namespace,
+                table: &str,
+                request: TableStorageCredentialsRequest,
+            ) -> CatalogResult<Option<TableStorageCredentials>> {
+                self.inner
+                    .get_table_storage_credentials(database, table, request)
+                    .await
+            }
+
+            async fn create_database(
+                &self,
+                database: &Namespace,
+                options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                self.inner.create_database(database, options).await
+            }
+            async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+                self.inner.get_database(database).await
+            }
+            async fn list_databases(
+                &self,
+                prefix: Option<&Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                self.inner.list_databases(prefix).await
+            }
+            async fn drop_database(
+                &self,
+                _database: &Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+            async fn create_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+                options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                self.inner.create_table(database, table, options).await
+            }
+            async fn get_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+            ) -> CatalogResult<TableStatus> {
+                let mut status = self.inner.get_table(database, table).await?;
+                status.catalog = Some(self.name.clone());
+                status.database = self.canonical_namespace(database).into();
+                if let TableKind::Table { location, .. } = &mut status.kind {
+                    *location = Some(LOCATION.to_string());
+                }
+                Ok(status)
+            }
+            async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![self.get_table(database, "items").await?])
+            }
+            async fn drop_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+            async fn alter_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+                options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                self.inner.alter_table(database, table, options).await
+            }
+            async fn rename_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _destination_database: &Namespace,
+                _destination_table: &str,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+            async fn create_view(
+                &self,
+                database: &Namespace,
+                view: &str,
+                options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                self.inner.create_view(database, view, options).await
+            }
+            async fn get_view(
+                &self,
+                database: &Namespace,
+                view: &str,
+            ) -> CatalogResult<TableStatus> {
+                self.inner.get_view(database, view).await
+            }
+            async fn list_views(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                self.inner.list_views(database).await
+            }
+            async fn drop_view(
+                &self,
+                database: &Namespace,
+                view: &str,
+                options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                self.inner.drop_view(database, view, options).await
+            }
+        }
+
+        let requests_ref = Arc::new(DefaultCatalogAliasProvider {
+            name: "uc".to_string(),
+            default_catalog: "unity".to_string(),
+            inner: ManagedDeltaCatalog::vending(LOCATION),
+        });
+        // Wrap through BOTH RuntimeAwareCatalogProvider and CachingCatalogProvider
+        // (matching production Unity Catalog wiring).
+        let runtime_wrapped = RuntimeAwareCatalogProvider::try_new(
+            || {
+                Ok(DefaultCatalogAliasProvider {
+                    name: "uc".to_string(),
+                    default_catalog: "unity".to_string(),
+                    inner: ManagedDeltaCatalog::vending(LOCATION),
+                })
+            },
+            tokio::runtime::Handle::current(),
+        )?;
+        let cached: Arc<dyn CatalogProvider> = Arc::new(CachingCatalogProvider::new(
+            Arc::new(runtime_wrapped),
+            CatalogCacheConfig::default(),
+            None,
+        ));
+        assert_eq!(
+            cached.canonical_namespace(&Namespace::try_from(vec!["default"]).unwrap()),
+            Namespace::try_from(vec!["unity", "default"]).unwrap()
+        );
+
+        let manager = Arc::new(CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: std::iter::once((
+                "uc".to_string(),
+                requests_ref.clone() as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
+            default_catalog: "uc".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?);
+        let vended = Arc::new(InMemory::new());
+        let factory: VendedStoreFactory = {
+            let vended = Arc::clone(&vended);
+            Arc::new(move |_| Ok(vended.clone() as Arc<dyn ObjectStore>))
+        };
+        let stores = Arc::new(VendedObjectStores::with_factory(factory));
+        let config = SessionConfig::new()
+            .with_extension(Arc::clone(&manager))
+            .with_extension(Arc::clone(&stores));
+        let ctx = SessionContext::new_with_config(config);
+        let url = Url::parse(LOCATION).unwrap();
+        ctx.runtime_env()
+            .register_object_store(&url, Arc::new(InMemory::new()));
+
+        let make_execution = || {
+            LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("uc".to_string()),
+                vec![
+                    "uc".to_string(),
+                    "unity".to_string(),
+                    "default".to_string(),
+                    "items".to_string(),
+                ],
+                CatalogTableIdentity {
+                    table_id: None,
+                    table_uri: Some(LOCATION.to_string()),
+                },
+                LakehouseOperation::Read,
+                LakehouseFormat::Delta,
+                LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: TableLifecycle::Managed,
+                    pointer: MetadataPointerAuthority::StorageDiscovery,
+                    commit: CommitAuthority::DeltaRatifiedCommit,
+                },
+                ScanAuthority::ClientLakeSource,
+            )
+        };
+        let canonical_owner = format!("{:?}", vec!["uc", "unity", "default", "items"]);
+
+        // 1. Short-form and explicit-form aliases share a single credential fetch.
+        for alias in [
+            vec!["items"],
+            vec!["default", "items"],
+            vec!["unity", "default", "items"],
+            vec!["uc", "default", "items"],
+            vec!["uc", "unity", "default", "items"],
+            vec!["uc", "UNITY", "Default", "ITEMS"],
+        ] {
+            let table: Vec<String> = alias.into_iter().map(str::to_string).collect();
+            install_execution_storage_credentials(
+                &ctx,
+                &table,
+                Some(LOCATION),
+                &make_execution(),
+                None,
+                None,
+                InitialStorageCredentials::Fetch,
+            )
+            .await?;
+        }
+        // `session_catalog: Some(provider)` path also resolves short-form to canonical owner.
+        let session_provider: Arc<dyn CatalogProvider> = requests_ref.clone();
+        install_execution_storage_credentials(
+            &ctx,
+            &["uc".to_string(), "default".to_string(), "items".to_string()],
+            Some(LOCATION),
+            &make_execution(),
+            Some(&session_provider),
+            None,
+            InitialStorageCredentials::Fetch,
+        )
+        .await?;
+
+        assert!(stores.contains(&url, &canonical_owner));
+        assert_eq!(
+            requests_ref.inner.credential_requests.lock().unwrap().len(),
+            1
+        );
+
+        // 2. `table_storage_credentials_cleanup` matches across short vs explicit forms.
+        let cleanup = table_storage_credentials_cleanup(
+            &ctx,
+            &[
+                "uc".to_string(),
+                "unity".to_string(),
+                "default".to_string(),
+                "items".to_string(),
+            ],
+        )
+        .unwrap();
+        cleanup.run_now();
+        assert!(!stores.contains(&url, &canonical_owner));
+
+        // 3. `remove_table_storage_credentials` with explicit form evicts route installed via
+        //    short form, and vice versa.
+        install_execution_storage_credentials(
+            &ctx,
+            &["default".to_string(), "items".to_string()],
+            Some(LOCATION),
+            &make_execution(),
+            None,
+            None,
+            InitialStorageCredentials::Fetch,
+        )
+        .await?;
+        assert!(stores.contains(&url, &canonical_owner));
+        remove_table_storage_credentials(
+            &ctx,
+            &[
+                "uc".to_string(),
+                "unity".to_string(),
+                "default".to_string(),
+                "items".to_string(),
+            ],
+        );
+        assert!(!stores.contains(&url, &canonical_owner));
+
+        install_execution_storage_credentials(
+            &ctx,
+            &[
+                "uc".to_string(),
+                "unity".to_string(),
+                "default".to_string(),
+                "items".to_string(),
+            ],
+            Some(LOCATION),
+            &make_execution(),
+            None,
+            None,
+            InitialStorageCredentials::Fetch,
+        )
+        .await?;
+        assert!(stores.contains(&url, &canonical_owner));
+        remove_table_storage_credentials(&ctx, &["default".to_string(), "items".to_string()]);
+        assert!(!stores.contains(&url, &canonical_owner));
+
         Ok(())
     }
 }

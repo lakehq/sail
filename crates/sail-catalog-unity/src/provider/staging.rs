@@ -5,15 +5,14 @@
 
 use std::collections::HashMap;
 
-use arrow::datatypes::DataType;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
     LakehouseCreateMaterialization, LakehouseCreatePlan, LakehouseCreateRequest,
     ResolveLakehouseTableRequest, plan_lakehouse_create_from_requirement,
 };
 use sail_catalog::provider::{
-    CatalogProvider, CreateTableColumnOptions, CreateTableOptions, LakeSourceCreateMetadataMode,
-    Namespace, StageTableOptions, StagedTableCreate,
+    CatalogProvider, CreateTableColumnOptions, LakeSourceCreateMetadataMode, Namespace,
+    StageTableOptions, StagedTableCreate,
 };
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
@@ -21,9 +20,9 @@ use sail_common_datafusion::catalog::delta::{
     DeltaCreatedVersion, DeltaProtocolInfo,
 };
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseFormat, LakehouseOperation, ReplacementAuthority, StorageAccess,
-    TableColumnStatus, TableKind, TableReplacement, TableStatus, TableStorageCredentials,
-    identity_partition_fields,
+    CommitAuthority, ExistingCatalogSchema, LakehouseFormat, LakehouseOperation,
+    ReplacementAuthority, StorageAccess, TableColumnStatus, TableKind, TableReplacement,
+    TableStatus, TableStorageCredentials, identity_partition_fields,
 };
 use sail_common_datafusion::column_features::ColumnFeaturesBuilder;
 
@@ -34,7 +33,6 @@ use super::delta_api::{
     get_with_resends, is_delta_already_exists_error,
 };
 use super::{UnityCatalogProvider, ensure_table_access, is_already_exists_error, request_error};
-use crate::data_type::data_type_to_unity_type;
 use crate::r#gen::ApiClient;
 use crate::{delta_gen, r#gen};
 
@@ -249,8 +247,10 @@ impl UnityCatalogProvider {
         };
 
         let TableKind::Table {
+            columns: existing_columns,
             format,
             location,
+            partition_by: existing_partition_by,
             properties: existing_properties,
             is_external: existing_is_external,
             ..
@@ -290,19 +290,16 @@ impl UnityCatalogProvider {
 
         // A table is treated as catalog-managed unless the catalog does not coordinate its
         // commits or explicitly reported `DeltaCatalogManaged::No` (non-catalog-managed
-        // managed UC Delta tables on V1 servers). On legacy `Preview` (UC v0.4.0) servers,
-        // `GET /tables` does not include `delta.feature.catalogManaged` in properties for
-        // newly created catalog-managed tables (producing `Undetermined`), so schema-changing
-        // `REPLACE` must remain allowed here and is resolved authoritatively from `_delta_log`.
+        // managed UC Delta tables on V1 servers). Schema and partition preservation for
+        // non-catalog-managed replacements is enforced authoritatively by `sail-delta-lake`
+        // against `_delta_log` (with `existing_catalog_schema` as a fallback only when no
+        // `_delta_log` exists yet).
         let is_catalog_managed = resolved.execution.commit == CommitAuthority::DeltaRatifiedCommit
             && resolved
                 .execution
                 .delta
                 .as_ref()
                 .is_none_or(|state| state.catalog_managed != DeltaCatalogManaged::No);
-        if !is_catalog_managed {
-            ensure_replace_keeps_columns(&existing, &definition, replace_metadata)?;
-        }
 
         let existing_table_id = existing_properties
             .iter()
@@ -358,6 +355,26 @@ impl UnityCatalogProvider {
             property_updates.push(("comment".to_string(), comment));
         }
 
+        let existing_catalog_schema = (!existing_columns.is_empty()
+            || !existing_partition_by.is_empty())
+        .then(|| ExistingCatalogSchema {
+            columns: existing_columns
+                .iter()
+                .map(|col| {
+                    (
+                        col.name.clone(),
+                        col.data_type.clone(),
+                        col.nullable,
+                        col.metadata.clone(),
+                    )
+                })
+                .collect(),
+            partition_by: existing_partition_by
+                .iter()
+                .map(|field| field.column.clone())
+                .collect(),
+        });
+
         let catalog_table = resolved.execution.catalog_table.clone();
         let execution = resolved.execution.for_operation(LakehouseOperation::Write);
 
@@ -367,6 +384,7 @@ impl UnityCatalogProvider {
             authority: ReplacementAuthority::DeltaInPlaceReplace {
                 replace_metadata,
                 execution,
+                existing_catalog_schema,
             },
             require_existing: definition.mode.replace_requires_existing(),
             existing: true,
@@ -710,202 +728,6 @@ impl UnityCatalogProvider {
             },
         }
     }
-}
-
-/// Checks nested nullability (`List` element, `Map` value, `Struct` child fields) between
-/// two Arrow data types whose Unity Catalog type strings already match.
-fn arrow_nested_nullability_matches(existing: &DataType, new: &DataType) -> bool {
-    match (existing, new) {
-        (
-            DataType::List(e)
-            | DataType::ListView(e)
-            | DataType::LargeList(e)
-            | DataType::LargeListView(e)
-            | DataType::FixedSizeList(e, _),
-            DataType::List(n)
-            | DataType::ListView(n)
-            | DataType::LargeList(n)
-            | DataType::LargeListView(n)
-            | DataType::FixedSizeList(n, _),
-        ) => {
-            e.is_nullable() == n.is_nullable()
-                && arrow_nested_nullability_matches(e.data_type(), n.data_type())
-        }
-        (DataType::Map(e, _), DataType::Map(n, _)) => match (e.data_type(), n.data_type()) {
-            (DataType::Struct(ef), DataType::Struct(nf)) => {
-                match (ef.first(), ef.get(1), nf.first(), nf.get(1)) {
-                    (Some(ek), Some(ev), Some(nk), Some(nv)) => {
-                        ev.is_nullable() == nv.is_nullable()
-                            && arrow_nested_nullability_matches(ek.data_type(), nk.data_type())
-                            && arrow_nested_nullability_matches(ev.data_type(), nv.data_type())
-                    }
-                    _ => true,
-                }
-            }
-            _ => true,
-        },
-        (DataType::Struct(ef), DataType::Struct(nf)) => {
-            ef.len() == nf.len()
-                && ef.iter().zip(nf.iter()).all(|(e, n)| {
-                    e.is_nullable() == n.is_nullable()
-                        && arrow_nested_nullability_matches(e.data_type(), n.data_type())
-                })
-        }
-        (DataType::Dictionary(_, ev), DataType::Dictionary(_, nv)) => {
-            arrow_nested_nullability_matches(ev, nv)
-        }
-        (DataType::Dictionary(_, ev), n) => arrow_nested_nullability_matches(ev, n),
-        (e, DataType::Dictionary(_, nv)) => arrow_nested_nullability_matches(e, nv),
-        _ => true,
-    }
-}
-
-fn unity_column_type(data_type: &DataType) -> String {
-    data_type_to_unity_type(data_type, false)
-        .map(|x| x.type_text)
-        .unwrap_or_else(|_| data_type.to_string())
-}
-
-/// Returns `true` if `new` is a by-name subset of `existing` with matching types, matching
-/// Delta `mergeSchema=true` semantics (which preserves existing column order and omitted
-/// columns/struct fields without altering table metadata).
-fn arrow_data_type_is_merge_subset(existing: &DataType, new: &DataType) -> bool {
-    match (existing, new) {
-        (DataType::Dictionary(_, ev), DataType::Dictionary(_, nv)) => {
-            arrow_data_type_is_merge_subset(ev, nv)
-        }
-        (DataType::Dictionary(_, ev), n) => arrow_data_type_is_merge_subset(ev, n),
-        (e, DataType::Dictionary(_, nv)) => arrow_data_type_is_merge_subset(e, nv),
-        (
-            DataType::List(e)
-            | DataType::ListView(e)
-            | DataType::LargeList(e)
-            | DataType::LargeListView(e)
-            | DataType::FixedSizeList(e, _),
-            DataType::List(n)
-            | DataType::ListView(n)
-            | DataType::LargeList(n)
-            | DataType::LargeListView(n)
-            | DataType::FixedSizeList(n, _),
-        ) => arrow_data_type_is_merge_subset(e.data_type(), n.data_type()),
-        (DataType::Map(e, _), DataType::Map(n, _)) => match (e.data_type(), n.data_type()) {
-            (DataType::Struct(ef), DataType::Struct(nf)) => {
-                match (ef.first(), ef.get(1), nf.first(), nf.get(1)) {
-                    (Some(ek), Some(ev), Some(nk), Some(nv)) => {
-                        arrow_data_type_is_merge_subset(ek.data_type(), nk.data_type())
-                            && arrow_data_type_is_merge_subset(ev.data_type(), nv.data_type())
-                    }
-                    _ => unity_column_type(existing) == unity_column_type(new),
-                }
-            }
-            _ => unity_column_type(existing) == unity_column_type(new),
-        },
-        (DataType::Struct(ef), DataType::Struct(nf)) => nf.iter().all(|n| {
-            ef.iter()
-                .find(|e| e.name() == n.name())
-                .is_some_and(|e| arrow_data_type_is_merge_subset(e.data_type(), n.data_type()))
-        }),
-        _ => unity_column_type(existing) == unity_column_type(new),
-    }
-}
-
-/// Returns `true` if the last option matching any of `keys` (case-insensitively) is enabled,
-/// matching `sail_data_source::options::parsers::parse_bool` (`"true"` case-insensitively or `"1"`).
-fn has_enabled_bool_option(properties: &[(String, String)], keys: &[&str]) -> bool {
-    properties
-        .iter()
-        .rfind(|(key, _)| {
-            keys.iter()
-                .any(|candidate| key.eq_ignore_ascii_case(candidate))
-        })
-        .is_some_and(|(_, value)| value.eq_ignore_ascii_case("true") || value == "1")
-}
-
-/// Rejects the replacement of a Delta table whose commits the catalog does not ratify with
-/// other columns or another partitioning.
-///
-/// The commit that replaces such a table does not go through the catalog, and the Unity
-/// Catalog API cannot change the columns of a table, so the catalog would keep the columns
-/// that the table no longer has.
-pub(super) fn ensure_replace_keeps_columns(
-    status: &TableStatus,
-    options: &CreateTableOptions,
-    replace_metadata: bool,
-) -> CatalogResult<()> {
-    let TableKind::Table {
-        columns,
-        partition_by,
-        ..
-    } = &status.kind
-    else {
-        return Ok(());
-    };
-    let overwrites_schema = has_enabled_bool_option(
-        &options.properties,
-        &["option.overwriteschema", "option.overwrite_schema"],
-    );
-    let merges_schema = has_enabled_bool_option(
-        &options.properties,
-        &["option.mergeschema", "option.merge_schema"],
-    );
-    let changes_schema = replace_metadata || overwrites_schema || merges_schema;
-    if options.columns.is_empty() || !changes_schema {
-        return Ok(());
-    }
-    let check_nullability =
-        overwrites_schema || (replace_metadata && !options.is_write_precondition);
-    let merge_subset_only = merges_schema && !replace_metadata && !overwrites_schema;
-    // When Unity Catalog returned no convertible columns (e.g. an unknown UC column type
-    // such as `GEOGRAPHY`, or a table registered without columns), `columns` is empty and
-    // schema authority comes from the Delta transaction log; partitioning is still checked.
-    let same_columns = columns.is_empty()
-        || if merge_subset_only {
-            options.columns.iter().all(|new| {
-                columns
-                    .iter()
-                    .find(|existing| existing.name == new.name)
-                    .is_some_and(|existing| {
-                        arrow_data_type_is_merge_subset(&existing.data_type, &new.data_type)
-                    })
-            })
-        } else {
-            columns.len() == options.columns.len()
-                && columns.iter().zip(&options.columns).all(|(existing, new)| {
-                    existing.name.eq_ignore_ascii_case(&new.name)
-                        && unity_column_type(&existing.data_type)
-                            == unity_column_type(&new.data_type)
-                        && (!check_nullability
-                            || (existing.nullable == new.nullable
-                                && arrow_nested_nullability_matches(
-                                    &existing.data_type,
-                                    &new.data_type,
-                                )))
-                })
-        };
-    let preserves_partitioning =
-        options.partition_by.is_empty() && !replace_metadata && !overwrites_schema;
-    let same_partitioning = preserves_partitioning
-        || (partition_by.len() == options.partition_by.len()
-            && partition_by
-                .iter()
-                .zip(&options.partition_by)
-                .all(|(existing, new)| existing.column.eq_ignore_ascii_case(&new.column)));
-    if same_columns && same_partitioning {
-        return Ok(());
-    }
-    Err(CatalogError::NotSupported(format!(
-        "Unity Catalog cannot change the columns or the partitioning of table {} with \
-         REPLACE, since it does not manage the commits of the table. Drop the table and \
-         create it with the new columns instead.",
-        quote_names_if_needed(
-            &status
-                .database
-                .iter()
-                .map(String::as_str)
-                .chain([status.name.as_str()])
-                .collect::<Vec<_>>()
-        )
-    )))
 }
 
 /// Builds the create table request of the Delta REST API for a staged managed Delta table

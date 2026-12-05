@@ -2429,6 +2429,10 @@ mod tests {
                 self.inner.case_insensitive_identifiers()
             }
 
+            fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+                self.inner.canonical_namespace(database)
+            }
+
             fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
                 self.inner.lakehouse_capabilities()
             }
@@ -2678,6 +2682,309 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert!(!stores.contains(&src_url, &src_owner));
         assert!(!stores.contains(&dst_url, &dst_owner));
+    }
+
+    #[tokio::test]
+    async fn canonical_namespace_commands_evict_vended_credentials_across_alias_forms()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use sail_common_datafusion::catalog::{
+            DatabaseStatus, TableStatus, TableStorageCredentials,
+        };
+        use sail_object_store::{VendedObjectStores, VendedStoreFactory};
+
+        use crate::lakehouse::{
+            LakehouseCapability, LakehouseResolvedTable, ResolveLakehouseTableRequest,
+            TableStorageCredentialsRequest,
+        };
+        use crate::manager::CatalogManagerOptions;
+        use crate::provider::{
+            CatalogProvider, CreateDatabaseOptions, CreateViewOptions, DropDatabaseOptions,
+            DropTableOptions, DropViewOptions, Namespace,
+        };
+
+        struct DefaultCatalogAliasLifecycleCatalog {
+            name: String,
+            default_catalog: String,
+            inner: crate::testing::ManagedDeltaCatalog,
+            tables: Vec<String>,
+        }
+
+        #[async_trait]
+        impl CatalogProvider for DefaultCatalogAliasLifecycleCatalog {
+            fn get_name(&self) -> &str {
+                &self.name
+            }
+
+            fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+                if database.tail.is_empty() {
+                    Namespace {
+                        head: Arc::from(self.default_catalog.as_str()),
+                        tail: vec![Arc::clone(&database.head)],
+                    }
+                } else {
+                    database.clone()
+                }
+            }
+
+            fn case_insensitive_identifiers(&self) -> bool {
+                true
+            }
+
+            fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
+                self.inner.lakehouse_capabilities()
+            }
+
+            async fn resolve_lakehouse_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+                status: &TableStatus,
+                request: ResolveLakehouseTableRequest,
+            ) -> CatalogResult<LakehouseResolvedTable> {
+                self.inner
+                    .resolve_lakehouse_table(database, table, status, request)
+                    .await
+            }
+
+            async fn get_table_storage_credentials(
+                &self,
+                database: &Namespace,
+                table: &str,
+                request: TableStorageCredentialsRequest,
+            ) -> CatalogResult<Option<TableStorageCredentials>> {
+                self.inner
+                    .get_table_storage_credentials(database, table, request)
+                    .await
+            }
+
+            async fn create_database(
+                &self,
+                database: &Namespace,
+                options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                self.inner.create_database(database, options).await
+            }
+
+            async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+                self.inner.get_database(database).await
+            }
+
+            async fn list_databases(
+                &self,
+                prefix: Option<&Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                self.inner.list_databases(prefix).await
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+
+            async fn create_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+                options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                self.inner.create_table(database, table, options).await
+            }
+
+            async fn get_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+            ) -> CatalogResult<TableStatus> {
+                let mut status = self.inner.get_table(database, table).await?;
+                status.catalog = Some(self.name.clone());
+                status.database = self.canonical_namespace(database).into();
+                if let TableKind::Table { location, .. } = &mut status.kind {
+                    *location = Some(format!("{}/{table}", self.inner.location));
+                }
+                Ok(status)
+            }
+
+            async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                let mut out = Vec::with_capacity(self.tables.len());
+                for table in &self.tables {
+                    out.push(self.get_table(database, table).await?);
+                }
+                Ok(out)
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+
+            async fn alter_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+                options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                self.inner.alter_table(database, table, options).await
+            }
+
+            async fn rename_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _destination_database: &Namespace,
+                _destination_table: &str,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+
+            async fn create_view(
+                &self,
+                database: &Namespace,
+                view: &str,
+                options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                self.inner.create_view(database, view, options).await
+            }
+
+            async fn get_view(
+                &self,
+                database: &Namespace,
+                view: &str,
+            ) -> CatalogResult<TableStatus> {
+                self.inner.get_view(database, view).await
+            }
+
+            async fn list_views(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                self.inner.list_views(database).await
+            }
+
+            async fn drop_view(
+                &self,
+                database: &Namespace,
+                view: &str,
+                options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                self.inner.drop_view(database, view, options).await
+            }
+        }
+
+        let location = "memory:///warehouse/uc_alias";
+        let url = url::Url::parse(location)?;
+        let t_url = url::Url::parse(&format!("{location}/t"))?;
+        let vended = Arc::new(InMemory::new());
+        let factory: VendedStoreFactory = {
+            let vended = vended.clone();
+            Arc::new(move |_| Ok(vended.clone() as Arc<dyn ObjectStore>))
+        };
+        let stores = Arc::new(VendedObjectStores::with_factory(factory));
+        let plan_service = Arc::new(PlanService::new(
+            Box::new(DefaultCatalogDisplay::<TestCatalogObjectDisplay>::default()),
+            Box::new(TestPlanFormatter),
+        ));
+        let catalog = Arc::new(DefaultCatalogAliasLifecycleCatalog {
+            name: "uc".to_string(),
+            default_catalog: "unity".to_string(),
+            inner: crate::testing::ManagedDeltaCatalog::vending(location),
+            tables: vec!["t".to_string()],
+        });
+        let manager = Arc::new(CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: std::iter::once((
+                "uc".to_string(),
+                catalog.clone() as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
+            default_catalog: "uc".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?);
+        let config = SessionConfig::new()
+            .with_extension(plan_service)
+            .with_extension(manager.clone())
+            .with_extension(stores.clone());
+        let ctx = SessionContext::new_with_config(config);
+        ctx.runtime_env()
+            .register_object_store(&url, Arc::new(InMemory::new()));
+
+        let owner = format!("{:?}", vec!["uc", "unity", "default", "t"]);
+        let install = |table: Vec<String>| {
+            let ctx = &ctx;
+            let manager = &manager;
+            async move {
+                let status = manager.get_table(&table).await?;
+                let resolved = manager
+                    .resolve_lakehouse_table_status(&table, &status, LakehouseOperation::Read)
+                    .await?;
+                install_table_storage_credentials(
+                    ctx,
+                    &table,
+                    &resolved,
+                    None,
+                    InitialStorageCredentials::Fetch,
+                )
+                .await?;
+                Ok::<_, CatalogError>(())
+            }
+        };
+
+        // 1. Install via short form `default.t`, evict via explicit `DROP TABLE uc.unity.default.t`.
+        install(vec!["default".to_string(), "t".to_string()]).await?;
+        assert!(stores.contains(&t_url, &owner));
+        CatalogCommand::DropTable {
+            table: vec![
+                "uc".to_string(),
+                "unity".to_string(),
+                "default".to_string(),
+                "t".to_string(),
+            ],
+            options: DropTableOptions {
+                if_exists: false,
+                purge: false,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        assert!(!stores.contains(&t_url, &owner));
+
+        // 2. Install via short form `default.t`, evict via `DROP DATABASE unity.default CASCADE`.
+        install(vec!["default".to_string(), "t".to_string()]).await?;
+        assert!(stores.contains(&t_url, &owner));
+        CatalogCommand::DropDatabase {
+            database: vec!["unity".to_string(), "default".to_string()],
+            options: DropDatabaseOptions {
+                if_exists: false,
+                cascade: true,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        assert!(!stores.contains(&t_url, &owner));
+
+        // 3. Install via explicit `uc.unity.default.t`, evict via short `RENAME TABLE default.t`.
+        install(vec![
+            "uc".to_string(),
+            "unity".to_string(),
+            "default".to_string(),
+            "t".to_string(),
+        ])
+        .await?;
+        assert!(stores.contains(&t_url, &owner));
+        CatalogCommand::RenameTable {
+            table: vec!["default".to_string(), "t".to_string()],
+            destination: vec!["default".to_string(), "t2".to_string()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        assert!(!stores.contains(&t_url, &owner));
+        Ok(())
     }
 
     #[tokio::test]

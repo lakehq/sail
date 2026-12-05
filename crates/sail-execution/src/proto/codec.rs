@@ -8547,8 +8547,8 @@ mod tests {
     #[test]
     fn delta_in_place_replace_authority_round_trips_json() -> Result<()> {
         use sail_common_datafusion::catalog::{
-            CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
-            LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, ExistingCatalogSchema,
+            LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
             MetadataPointerAuthority, ReplacementAuthority, ScanAuthority, TableLifecycle,
             TableReplacement,
         };
@@ -8569,13 +8569,25 @@ mod tests {
             },
             ScanAuthority::ClientLakeSource,
         );
-        for replace_metadata in [true, false] {
+        let fallback_schema = ExistingCatalogSchema {
+            columns: vec![(
+                "id".into(),
+                DataType::Int64,
+                false,
+                std::collections::BTreeMap::new(),
+            )],
+            partition_by: vec!["day".into()],
+        };
+        for (replace_metadata, existing_catalog_schema) in
+            [(true, None), (false, Some(fallback_schema))]
+        {
             let replacement = TableReplacement {
                 migration_backup: None,
                 catalog_table: vec!["catalog".into(), "schema".into(), "table".into()],
                 authority: ReplacementAuthority::DeltaInPlaceReplace {
                     replace_metadata,
                     execution: execution.clone(),
+                    existing_catalog_schema,
                 },
                 require_existing: replace_metadata,
                 existing: true,

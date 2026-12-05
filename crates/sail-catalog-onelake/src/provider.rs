@@ -250,6 +250,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.default_namespace()
     }
 
+    fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+        self.inner.canonical_namespace(database)
+    }
+
     fn case_insensitive_identifiers(&self) -> bool {
         self.inner.case_insensitive_identifiers()
     }

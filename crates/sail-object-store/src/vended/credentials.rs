@@ -345,6 +345,11 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
         self.get().await
     }
 
+    /// Whether this provider has received at least one credential for its access level.
+    pub(super) fn has_credential(&self) -> bool {
+        self.source.state().current.is_some()
+    }
+
     /// Updates the cached credential in place when `credentials` is valid and at least
     /// as fresh as the currently cached credential.
     ///
@@ -465,6 +470,24 @@ impl SessionCredentials {
         access: StorageAccess,
     ) -> VendedCredentialProvider<StorageCredential> {
         self.provider_ref(access).clone()
+    }
+
+    /// Whether the session already holds a credential covering `access`.
+    pub(super) fn has_access(&self, access: StorageAccess) -> bool {
+        self.provider_ref(access).has_credential()
+    }
+
+    pub(super) fn current_credentials(
+        &self,
+        access: StorageAccess,
+    ) -> Option<TableStorageCredentials> {
+        let state = self.provider_ref(access).source.state();
+        let current = state.current.as_ref()?;
+        Some(TableStorageCredentials {
+            credential: current.credential.as_ref().clone(),
+            expires_at_ms: current.expires_at_ms,
+            access,
+        })
     }
 
     async fn get_credentials(

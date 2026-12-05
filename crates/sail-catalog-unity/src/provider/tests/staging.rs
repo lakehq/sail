@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use arrow::datatypes::{DataType, Field, Fields};
+use arrow::datatypes::DataType;
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{LakehouseCreateMaterialization, LakehouseCreatePlan};
 use sail_catalog::provider::{
     CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
     LakeSourceCreateMetadataMode, Namespace, StageTableOptions, StagedTableCreate,
 };
-use sail_common_datafusion::catalog::delta::{DELTA_UNITY_TABLE_ID_KEY, DeltaProtocolInfo};
+use sail_common_datafusion::catalog::delta::{
+    DELTA_UNITY_TABLE_ID_KEY, DeltaCatalogManaged, DeltaProtocolInfo,
+};
 use sail_common_datafusion::catalog::{
-    CatalogTableColumnIdentity, CommitAuthority, LakehouseOperation, ReplacementAuthority,
-    TableColumnStatus, TableKind, TableStatus, identity_partition_fields,
+    CatalogTableColumnIdentity, CommitAuthority, ExistingCatalogSchema, LakehouseOperation,
+    ReplacementAuthority, identity_partition_fields,
 };
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
-use crate::provider::staging::{delta_create_table_request, ensure_replace_keeps_columns};
+use crate::provider::staging::delta_create_table_request;
 
 #[tokio::test]
 async fn test_managed_delta_create_uses_delta_api() {
@@ -335,6 +337,7 @@ async fn test_replace_of_managed_delta_table_is_a_commit_to_the_existing_table()
                 ReplacementAuthority::DeltaInPlaceReplace {
                     replace_metadata: true,
                     execution,
+                    ..
                 } if execution.commit == CommitAuthority::DeltaRatifiedCommit
                     && execution.operation == LakehouseOperation::Write
                     && execution.table_identity.table_id.as_deref() == Some(DELTA_TABLE_ID)
@@ -390,6 +393,7 @@ async fn test_replace_of_managed_delta_table_is_a_commit_to_the_existing_table()
                 ReplacementAuthority::DeltaInPlaceReplace {
                     replace_metadata: actual_replace_metadata,
                     execution,
+                    ..
                 } if *actual_replace_metadata == replace_metadata
                     && execution.table_identity.table_id.as_deref() == Some(DELTA_TABLE_ID)
             ),
@@ -446,7 +450,13 @@ async fn test_replace_of_external_delta_table_is_a_commit_to_its_location() {
             ReplacementAuthority::DeltaInPlaceReplace {
                 replace_metadata: true,
                 execution,
+                existing_catalog_schema: Some(ExistingCatalogSchema { columns, partition_by }),
             } if execution.commit == CommitAuthority::Filesystem
+                && columns.len() == 1
+                && columns[0].0 == "a"
+                && columns[0].1 == DataType::Utf8
+                && columns[0].2
+                && partition_by.is_empty()
         ),
         "unexpected authority: {:?}",
         replacement.authority
@@ -464,170 +474,6 @@ async fn test_replace_of_external_delta_table_is_a_commit_to_its_location() {
         "{result:?}"
     );
 
-    // Changing columns of an external Delta table is rejected for empty REPLACE,
-    // CRTAS (`replace_metadata = true` even without `overwriteSchema`), and V1
-    // overwrite with `overwriteSchema = true`, while V1 overwrite without
-    // `overwriteSchema` (`replace_metadata = false`) is allowed.
-    let (existing, resolved) = provider
-        .get_lakehouse_table(
-            &database,
-            "events",
-            lakehouse_table_request(LakehouseOperation::Write),
-        )
-        .await
-        .unwrap();
-    let with_column_nullable = |name: &str,
-                                data_type: DataType,
-                                nullable: bool,
-                                is_write_precondition,
-                                properties: Vec<(&str, &str)>| {
-        let mut options = external(DELTA_TABLE_URI, is_write_precondition);
-        options.columns = vec![CreateTableColumnOptions {
-            metadata: Default::default(),
-            name: name.to_string(),
-            data_type,
-            nullable,
-            comment: None,
-            default: None,
-            generated_always_as: None,
-            identity: None,
-        }];
-        options.properties.extend(
-            properties
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value.to_string())),
-        );
-        options
-    };
-    let with_column =
-        |name: &str, data_type: DataType, is_write_precondition, properties: Vec<(&str, &str)>| {
-            with_column_nullable(name, data_type, true, is_write_precondition, properties)
-        };
-    for (stage_options, rejected) in [
-        // Empty REPLACE with changed column -> rejected.
-        (
-            StageTableOptions::Definition(with_column("id", DataType::Int64, false, vec![])),
-            true,
-        ),
-        // Empty REPLACE tightening nullability -> rejected.
-        (
-            StageTableOptions::Definition(with_column_nullable(
-                "a",
-                DataType::Utf8,
-                false,
-                false,
-                vec![],
-            )),
-            true,
-        ),
-        // Empty REPLACE with identical column -> allowed.
-        (
-            StageTableOptions::Definition(with_column("a", DataType::Utf8, false, vec![])),
-            false,
-        ),
-        // CRTAS (`replace_metadata = true`, no `overwriteSchema`) with changed column -> rejected.
-        (
-            StageTableOptions::ResolvedReplace {
-                definition: with_column("id", DataType::Int64, true, vec![]),
-                existing: Box::new(existing.clone()),
-                resolved: Box::new(resolved.clone()),
-                replace_metadata: true,
-            },
-            true,
-        ),
-        // CRTAS (`replace_metadata = true`, no `overwriteSchema`) with non-null literal on a
-        // nullable column -> allowed because `_delta_log` preserves v0 nullability.
-        (
-            StageTableOptions::ResolvedReplace {
-                definition: with_column_nullable("a", DataType::Utf8, false, true, vec![]),
-                existing: Box::new(existing.clone()),
-                resolved: Box::new(resolved.clone()),
-                replace_metadata: true,
-            },
-            false,
-        ),
-        // V1 saveAsTable(overwrite) with `overwriteSchema = true` and changed column -> rejected.
-        (
-            StageTableOptions::ResolvedReplace {
-                definition: with_column(
-                    "id",
-                    DataType::Int64,
-                    true,
-                    vec![("option.overwriteSchema", "true")],
-                ),
-                existing: Box::new(existing.clone()),
-                resolved: Box::new(resolved.clone()),
-                replace_metadata: false,
-            },
-            true,
-        ),
-        // V1 saveAsTable(overwrite) with `overwriteSchema = true` and tightened nullability -> rejected.
-        (
-            StageTableOptions::ResolvedReplace {
-                definition: with_column_nullable(
-                    "a",
-                    DataType::Utf8,
-                    false,
-                    true,
-                    vec![("option.overwriteSchema", "true")],
-                ),
-                existing: Box::new(existing.clone()),
-                resolved: Box::new(resolved.clone()),
-                replace_metadata: false,
-            },
-            true,
-        ),
-        // V1 saveAsTable(overwrite) with `mergeSchema = true` and changed column -> rejected.
-        (
-            StageTableOptions::ResolvedReplace {
-                definition: with_column(
-                    "id",
-                    DataType::Int64,
-                    true,
-                    vec![("option.mergeSchema", "true")],
-                ),
-                existing: Box::new(existing.clone()),
-                resolved: Box::new(resolved.clone()),
-                replace_metadata: false,
-            },
-            true,
-        ),
-        // V1 saveAsTable(overwrite) with `mergeSchema = true` and identical column -> allowed.
-        (
-            StageTableOptions::ResolvedReplace {
-                definition: with_column(
-                    "a",
-                    DataType::Utf8,
-                    true,
-                    vec![("option.mergeSchema", "true")],
-                ),
-                existing: Box::new(existing.clone()),
-                resolved: Box::new(resolved.clone()),
-                replace_metadata: false,
-            },
-            false,
-        ),
-        // V1 saveAsTable(overwrite) without `overwriteSchema` -> allowed.
-        (
-            StageTableOptions::ResolvedReplace {
-                definition: with_column("id", DataType::Int64, true, vec![]),
-                existing: Box::new(existing.clone()),
-                resolved: Box::new(resolved.clone()),
-                replace_metadata: false,
-            },
-            false,
-        ),
-    ] {
-        let result = provider
-            .stage_table_replacement(&database, "events", stage_options)
-            .await;
-        assert_eq!(
-            matches!(&result, Err(CatalogError::NotSupported(message)) if message.contains("cannot change the columns")),
-            rejected,
-            "{result:?}"
-        );
-        assert_eq!(result.is_ok(), !rejected, "{result:?}");
-    }
     assert!(
         received_targets(&server)
             .await
@@ -1012,9 +858,10 @@ async fn test_managed_delta_create_if_not_exists_avoids_preemptive_get_table() {
 }
 
 /// Non-catalog-managed managed UC Delta tables (`DeltaCatalogManaged::No` on a V1 server)
-/// MUST enforce `ensure_replace_keeps_columns` so UC metadata does not drift from `_delta_log`.
+/// stage `DeltaInPlaceReplace` carrying `DeltaCatalogManaged::No` and `existing_catalog_schema`;
+/// schema and partition preservation is enforced authoritatively by `sail-delta-lake`.
 #[tokio::test]
-async fn test_stage_table_replacement_checks_columns_on_non_catalog_managed_managed_table() {
+async fn test_stage_table_replacement_stages_non_catalog_managed_managed_table() {
     let server = MockServer::start().await;
     mount_delta_config_ok(&server).await;
     Mock::given(method("GET"))
@@ -1055,19 +902,35 @@ async fn test_stage_table_replacement_checks_columns_on_non_catalog_managed_mana
         generated_always_as: None,
         identity: None,
     }];
-    let err = provider
+    let replacement = provider
         .stage_table_replacement(&database, "events", StageTableOptions::Definition(options))
         .await
-        .unwrap_err();
+        .unwrap();
     assert!(
-        matches!(&err, CatalogError::NotSupported(msg) if msg.contains("cannot change the columns")),
-        "{err:?}"
+        matches!(
+            &replacement.authority,
+            ReplacementAuthority::DeltaInPlaceReplace {
+                replace_metadata: true,
+                execution,
+                existing_catalog_schema: Some(ExistingCatalogSchema { columns, partition_by }),
+            } if execution
+                .delta
+                .as_ref()
+                .is_some_and(|state| state.catalog_managed == DeltaCatalogManaged::No)
+                && columns.len() == 1
+                && columns[0].0 == "a"
+                && columns[0].1 == DataType::Utf8
+                && partition_by.is_empty()
+        ),
+        "unexpected authority: {:?}",
+        replacement.authority
     );
 }
 
 /// External Delta table with an unknown UC column type (`GEOGRAPHY`, causing
 /// `table_info_to_table_status` to clear `columns` to `[]` while keeping `partition_by`)
-/// allows schema-preserving REPLACE with matching partitioning and rejects changed partitioning.
+/// stages `DeltaInPlaceReplace` carrying `existing_catalog_schema` with empty `columns` and
+/// `partition_by: ["day"]`, deferring schema/partition enforcement to `sail-delta-lake`.
 #[tokio::test]
 async fn test_stage_table_replacement_handles_unknown_column_type_geography() {
     let server = MockServer::start().await;
@@ -1082,10 +945,10 @@ async fn test_stage_table_replacement_handles_unknown_column_type_geography() {
     let provider = mock_provider(&server, "main");
     let database = Namespace::try_from(vec!["default"]).unwrap();
 
-    let mut matching_partition = replace_options(CreateTableMode::CreateOrReplace, false);
-    matching_partition.is_external = true;
-    matching_partition.location = Some(DELTA_TABLE_URI.to_string());
-    matching_partition.columns = vec![CreateTableColumnOptions {
+    let mut options = replace_options(CreateTableMode::CreateOrReplace, false);
+    options.is_external = true;
+    options.location = Some(DELTA_TABLE_URI.to_string());
+    options.columns = vec![CreateTableColumnOptions {
         metadata: Default::default(),
         name: "id".to_string(),
         data_type: DataType::Int64,
@@ -1095,31 +958,24 @@ async fn test_stage_table_replacement_handles_unknown_column_type_geography() {
         generated_always_as: None,
         identity: None,
     }];
-    matching_partition.partition_by = identity_partition_fields(&["day".to_string()]);
-    assert!(
-        provider
-            .stage_table_replacement(
-                &database,
-                "events",
-                StageTableOptions::Definition(matching_partition.clone()),
-            )
-            .await
-            .is_ok()
-    );
-
-    let mut different_partition = matching_partition;
-    different_partition.partition_by = vec![];
-    let err = provider
-        .stage_table_replacement(
-            &database,
-            "events",
-            StageTableOptions::Definition(different_partition),
-        )
+    options.partition_by = identity_partition_fields(&["day".to_string()]);
+    let replacement = provider
+        .stage_table_replacement(&database, "events", StageTableOptions::Definition(options))
         .await
-        .unwrap_err();
+        .unwrap();
     assert!(
-        matches!(&err, CatalogError::NotSupported(msg) if msg.contains("cannot change the columns")),
-        "{err:?}"
+        matches!(
+            &replacement.authority,
+            ReplacementAuthority::DeltaInPlaceReplace {
+                replace_metadata: true,
+                execution,
+                existing_catalog_schema: Some(ExistingCatalogSchema { columns, partition_by }),
+            } if execution.commit == CommitAuthority::Filesystem
+                && columns.is_empty()
+                && partition_by == &["day"]
+        ),
+        "unexpected authority: {:?}",
+        replacement.authority
     );
 }
 
@@ -1562,208 +1418,4 @@ async fn test_non_delta_replace_rejected_with_not_supported() {
         received_targets(&server).await.is_empty(),
         "non-Delta REPLACE must not issue Unity Catalog HTTP requests"
     );
-}
-
-#[test]
-fn test_ensure_replace_keeps_columns_merge_schema_subset_and_last_wins() {
-    let make_col_status = |name: &str, data_type: DataType, is_partition: bool| TableColumnStatus {
-        metadata: Default::default(),
-        name: name.to_string(),
-        data_type,
-        nullable: true,
-        comment: None,
-        default: None,
-        generated_always_as: None,
-        identity: None,
-        is_partition,
-        is_bucket: false,
-        is_cluster: false,
-    };
-    let make_col_opt = |name: &str, data_type: DataType, nullable: bool| CreateTableColumnOptions {
-        metadata: Default::default(),
-        name: name.to_string(),
-        data_type,
-        nullable,
-        comment: None,
-        default: None,
-        generated_always_as: None,
-        identity: None,
-    };
-
-    let nested_existing = DataType::Struct(Fields::from(vec![
-        Field::new("a", DataType::Int32, true),
-        Field::new("b", DataType::Utf8, true),
-    ]));
-    let status = TableStatus {
-        catalog: Some("main".to_string()),
-        database: vec!["default".to_string()],
-        name: "events".to_string(),
-        kind: TableKind::Table {
-            columns: vec![
-                make_col_status("p", DataType::Utf8, true),
-                make_col_status("id", DataType::Int32, false),
-                make_col_status("s", nested_existing, false),
-            ],
-            comment: None,
-            constraints: vec![],
-            location: Some(DELTA_TABLE_URI.to_string()),
-            format: "delta".to_string(),
-            partition_by: identity_partition_fields(&["p".to_string()]),
-            sort_by: vec![],
-            bucket_by: None,
-            properties: vec![],
-            is_external: true,
-        },
-    };
-
-    let merge_opts = |cols: Vec<CreateTableColumnOptions>| {
-        let mut opts = replace_options(CreateTableMode::CreateOrReplace, true);
-        opts.is_external = true;
-        opts.columns = cols;
-        opts.properties = vec![("option.mergeSchema".to_string(), "true".to_string())];
-        opts
-    };
-
-    // Reordered columns (including partitioned `(p, id)` written back as `(id, p)`) and
-    // reordered nested struct fields succeed under `mergeSchema=true`.
-    let nested_reordered = DataType::Struct(Fields::from(vec![
-        Field::new("b", DataType::Utf8, false),
-        Field::new("a", DataType::Int32, true),
-    ]));
-    assert!(
-        ensure_replace_keeps_columns(
-            &status,
-            &merge_opts(vec![
-                make_col_opt("id", DataType::Int32, false),
-                make_col_opt("s", nested_reordered, true),
-                make_col_opt("p", DataType::Utf8, true),
-            ]),
-            false,
-        )
-        .is_ok()
-    );
-
-    // Subset of columns and nested struct fields succeeds under `mergeSchema=true`.
-    let nested_subset =
-        DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int32, true)]));
-    assert!(
-        ensure_replace_keeps_columns(
-            &status,
-            &merge_opts(vec![
-                make_col_opt("id", DataType::Int32, true),
-                make_col_opt("s", nested_subset, true),
-            ]),
-            false,
-        )
-        .is_ok()
-    );
-
-    // Added column, added nested struct field, type change, and case-mismatched duplicate
-    // are all rejected under `mergeSchema=true`.
-    let nested_added = DataType::Struct(Fields::from(vec![
-        Field::new("a", DataType::Int32, true),
-        Field::new("b", DataType::Utf8, true),
-        Field::new("c", DataType::Float64, true),
-    ]));
-    for (label, cols) in [
-        (
-            "added column",
-            vec![
-                make_col_opt("id", DataType::Int32, true),
-                make_col_opt("extra", DataType::Utf8, true),
-            ],
-        ),
-        (
-            "added nested struct field",
-            vec![make_col_opt("s", nested_added, true)],
-        ),
-        (
-            "type change",
-            vec![make_col_opt("id", DataType::Int64, true)],
-        ),
-        (
-            "case-mismatched duplicate",
-            vec![make_col_opt("ID", DataType::Int32, true)],
-        ),
-    ] {
-        let err = ensure_replace_keeps_columns(&status, &merge_opts(cols), false).unwrap_err();
-        assert!(
-            matches!(&err, CatalogError::NotSupported(msg) if msg.contains("cannot change the columns")),
-            "{label}: unexpected error {err:?}"
-        );
-    }
-
-    // Last-wins option semantics: `mergeSchema=true` overridden by `mergeschema=false`
-    // does not trigger the mergeSchema guard.
-    let mut overridden_false = merge_opts(vec![make_col_opt("extra", DataType::Utf8, true)]);
-    overridden_false
-        .properties
-        .push(("option.mergeschema".to_string(), "false".to_string()));
-    assert!(ensure_replace_keeps_columns(&status, &overridden_false, false).is_ok());
-
-    // Conversely, `mergeschema=false` overridden by `mergeSchema=true` rejects drift.
-    let mut overridden_true = merge_opts(vec![make_col_opt("extra", DataType::Utf8, true)]);
-    overridden_true.properties = vec![
-        ("option.mergeschema".to_string(), "false".to_string()),
-        ("option.mergeSchema".to_string(), "true".to_string()),
-    ];
-    let err = ensure_replace_keeps_columns(&status, &overridden_true, false).unwrap_err();
-    assert!(
-        matches!(&err, CatalogError::NotSupported(msg) if msg.contains("cannot change the columns")),
-        "expected NotSupported for last-wins true, got {err:?}"
-    );
-
-    // Numeric boolean literals (`"1"` / `"0"`) match `parse_bool` with last-wins semantics.
-    for (label, properties, rejected) in [
-        ("mergeSchema=1", vec![("option.mergeSchema", "1")], true),
-        (
-            "overwriteSchema=1",
-            vec![("option.overwriteSchema", "1")],
-            true,
-        ),
-        (
-            "mergeSchema=true then merge_schema=1",
-            vec![("option.mergeSchema", "true"), ("option.merge_schema", "1")],
-            true,
-        ),
-        (
-            "overwriteSchema=true then overwrite_schema=1",
-            vec![
-                ("option.overwriteSchema", "true"),
-                ("option.overwrite_schema", "1"),
-            ],
-            true,
-        ),
-        (
-            "mergeSchema=1 then mergeschema=0",
-            vec![("option.mergeSchema", "1"), ("option.mergeschema", "0")],
-            false,
-        ),
-        (
-            "mergeSchema=1 then mergeschema=false",
-            vec![("option.mergeSchema", "1"), ("option.mergeschema", "false")],
-            false,
-        ),
-        (
-            "overwriteSchema=1 then overwriteschema=0",
-            vec![
-                ("option.overwriteSchema", "1"),
-                ("option.overwriteschema", "0"),
-            ],
-            false,
-        ),
-    ] {
-        let mut opts = merge_opts(vec![make_col_opt("extra", DataType::Utf8, true)]);
-        opts.properties = properties
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        let res = ensure_replace_keeps_columns(&status, &opts, false);
-        assert_eq!(
-            matches!(&res, Err(CatalogError::NotSupported(msg)) if msg.contains("cannot change the columns")),
-            rejected,
-            "{label}: unexpected result {res:?}"
-        );
-        assert_eq!(res.is_ok(), !rejected, "{label}: unexpected result {res:?}");
-    }
 }

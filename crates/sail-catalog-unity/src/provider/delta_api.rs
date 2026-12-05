@@ -86,7 +86,12 @@ pub(super) fn jittered_backoff(resends: u32) -> Duration {
 fn transient_failure_delay<E>(error: &delta_gen::ApiError<E>, resends: u32) -> Option<Duration> {
     let (status, headers) = match error {
         delta_gen::ApiError::Request(error) => {
-            if error.is_timeout() || error.is_connect() || error.is_body() || error.is_decode() {
+            if error.is_timeout()
+                || error.is_connect()
+                || error.is_request()
+                || error.is_body()
+                || error.is_decode()
+            {
                 return Some(jittered_backoff(resends));
             }
             (error.status()?, None)
@@ -264,13 +269,14 @@ impl UnityCatalogProvider {
                         };
                         let no_config = no_endpoint(config_error.status())
                             || config_error.status() == Some(reqwest::StatusCode::BAD_REQUEST);
-                        match client
-                            .load_table(
+                        match get_with_resends(|| {
+                            client.load_table(
                                 catalog_name.to_string(),
                                 schema_name.to_string(),
                                 table.to_string(),
                             )
-                            .await
+                        })
+                        .await
                         {
                             Ok(response) => {
                                 probed_table = Some(response.inner);

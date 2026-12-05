@@ -192,6 +192,20 @@ fn test_provider_with_options() {
     );
 }
 
+#[test]
+fn test_canonical_namespace_expands_single_segment_only() {
+    let provider = UnityCatalogProvider::new("uc".to_string(), empty_options("unity")).unwrap();
+    let one = Namespace::try_from(vec!["default"]).unwrap();
+    assert_eq!(
+        provider.canonical_namespace(&one),
+        Namespace::try_from(vec!["unity", "default"]).unwrap()
+    );
+    let two = Namespace::try_from(vec!["other_cat", "sch"]).unwrap();
+    assert_eq!(provider.canonical_namespace(&two), two);
+    let three = Namespace::try_from(vec!["a", "b", "c"]).unwrap();
+    assert_eq!(provider.canonical_namespace(&three), three);
+}
+
 /// A request that cannot get its credentials fails with the error of the credentials.
 #[tokio::test]
 async fn test_credential_errors_keep_their_kind() {

@@ -442,6 +442,17 @@ impl CatalogProvider for UnityCatalogProvider {
         &self.name
     }
 
+    fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+        if database.tail.is_empty() {
+            Namespace {
+                head: Arc::from(self.options.default_catalog.as_str()),
+                tail: vec![Arc::clone(&database.head)],
+            }
+        } else {
+            database.clone()
+        }
+    }
+
     fn case_insensitive_identifiers(&self) -> bool {
         true
     }
