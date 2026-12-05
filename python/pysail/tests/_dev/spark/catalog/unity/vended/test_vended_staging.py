@@ -16,6 +16,7 @@ Runs against real OSS Unity Catalog (`uc-0.7.0`), real Silo S3/STS, and `s3_pass
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from typing import TYPE_CHECKING, Any
@@ -35,15 +36,46 @@ from pysail.tests._dev.spark.catalog.unity.vended._delta_seed import (
     upload_files,
 )
 from pysail.tests._dev.spark.catalog.unity.vended.conftest import (
+    STORE_PASSWORD,
+    STORE_USER,
     unity_rbac_proxy,
     unity_vended_server,
 )
 
 if TYPE_CHECKING:
+    from pyspark.sql import SparkSession
+
+    from pysail.testing._dev.containers.cloud_storage import S3PassthroughProxy
     from pysail.testing._dev.isolated_server import SailMode
     from pysail.tests._dev.spark.catalog.unity.vended.conftest import VendedStorage
 
 pytestmark = pytest.mark.timeout(600)
+
+
+def _assert_staging_evicted(session: SparkSession, vended_storage: VendedStorage, location: str) -> str:
+    _, prefix = parse_bucket_prefix(location.rstrip("/"))
+    probe = vended_storage.put(f"{prefix}/probe.json", b'{"probe": 1}\n')
+    with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
+        session.read.json(probe).collect()
+    return prefix
+
+
+def _inject_post_v0_get_403(s3_proxy: S3PassthroughProxy, message: str) -> None:
+    # Two GETs follow the v0 PUT: post-commit state load (best-effort) and unity_create_commit
+    # readback. Inject 403 on both so unity_create_commit fails with 403 while any retry sees 200.
+    body = (
+        f'<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>{message}</Message></Error>'
+    ).encode()
+    for _ in range(2):
+        s3_proxy.add_respond_once(
+            lambda method, _bucket, key: (
+                method == "GET"
+                and key.endswith("/_delta_log/00000000000000000000.json")
+                and s3_proxy.count(method="PUT", key=key) >= 1
+            ),
+            403,
+            body,
+        )
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -101,11 +133,7 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         captured_staging.clear()
         session.sql(f"EXPLAIN CREATE TABLE {db}.ctas_explain USING delta AS SELECT 1 AS id").collect()
         assert captured_staging, "expected EXPLAIN CTAS to call POST /staging-tables"
-        explain_loc = str(captured_staging[-1]["location"]).rstrip("/")
-        _, explain_prefix = parse_bucket_prefix(explain_loc)
-        explain_probe = vended_storage.put(f"{explain_prefix}/probe.json", b'{"probe": 1}\n')
-        with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
-            session.read.json(explain_probe).collect()
+        _assert_staging_evicted(session, vended_storage, str(captured_staging[-1]["location"]))
 
         # Failed registration (500 on POST /tables) surfaces the registration error without
         # retrying DeltaCommitExec (even in local-cluster) and evicts staging credentials.
@@ -119,14 +147,10 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         finally:
             proxy.fail_table_create_status = None
         assert captured_staging, "expected failed CTAS to call POST /staging-tables"
-        fail_loc = str(captured_staging[-1]["location"]).rstrip("/")
-        _, fail_prefix = parse_bucket_prefix(fail_loc)
+        fail_prefix = _assert_staging_evicted(session, vended_storage, str(captured_staging[-1]["location"]))
         assert s3_proxy.count(method="PUT", key=f"{fail_prefix}/_delta_log/00000000000000000000.json") == 1, (
             f"expected DeltaCommitExec not to retry staged v0 commit in {sail_mode}: {s3_proxy.records()}"
         )
-        fail_probe = vended_storage.put(f"{fail_prefix}/probe.json", b'{"probe": 1}\n')
-        with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
-            session.read.json(fail_probe).collect()
 
         # Transient 403 on GET .../00000000000000000000.json right after v0 commit (during post-v0
         # staged registration readback) must be non-retryable in local-cluster: parquet_puts == 1,
@@ -134,20 +158,7 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         captured_staging.clear()
         s3_proxy.clear()
         s3_proxy.clear_hooks()
-        # Two GETs follow the v0 PUT: post-commit state load (best-effort) and register_staged_table's
-        # unity_create_commit readback. Inject 403 on both so unity_create_commit fails with 403 while
-        # any retry would see 200.
-        for _ in range(2):
-            s3_proxy.add_respond_once(
-                lambda method, _bucket, key: (
-                    method == "GET"
-                    and key.endswith("/_delta_log/00000000000000000000.json")
-                    and s3_proxy.count(method="PUT", key=key) >= 1
-                ),
-                403,
-                b'<?xml version="1.0" encoding="UTF-8"?>'
-                b"<Error><Code>AccessDenied</Code><Message>injected-post-v0-read-403</Message></Error>",
-            )
+        _inject_post_v0_get_403(s3_proxy, "injected-post-v0-read-403")
         try:
             with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|injected-post-v0-read-403") as r_exc:
                 session.sql(f"CREATE TABLE {db}.ctas_fail_v0_read USING delta AS SELECT 1 AS id")
@@ -155,8 +166,7 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         finally:
             s3_proxy.clear_hooks()
         assert captured_staging, "expected failed post-v0 read CTAS to call POST /staging-tables"
-        read_fail_loc = str(captured_staging[-1]["location"]).rstrip("/")
-        _, read_fail_prefix = parse_bucket_prefix(read_fail_loc)
+        read_fail_prefix = _assert_staging_evicted(session, vended_storage, str(captured_staging[-1]["location"]))
         parquet_puts = sum(
             1
             for method, _b, key, _status in s3_proxy.records()
@@ -168,9 +178,6 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         assert s3_proxy.count(method="PUT", key=f"{read_fail_prefix}/_delta_log/00000000000000000000.json") == 1, (
             f"expected v0 PUT == 1 in {sail_mode}: {s3_proxy.records()}"
         )
-        read_fail_probe = vended_storage.put(f"{read_fail_prefix}/probe.json", b'{"probe": 1}\n')
-        with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
-            session.read.json(read_fail_probe).collect()
 
         # Non-CTAS staged CREATE TABLE: post-v0 POST /tables 500 and 403 must be non-retryable
         # in local-cluster (`staging_tables == 1`, `v0_puts == 1`, staging credentials evicted).
@@ -190,33 +197,17 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
                 f"expected staging_tables == 1 for non-CTAS CREATE TABLE POST /tables {fail_status} "
                 f"in {sail_mode}: {captured_staging}"
             )
-            ddl_fail_loc = str(captured_staging[0]["location"]).rstrip("/")
-            _, ddl_fail_prefix = parse_bucket_prefix(ddl_fail_loc)
+            ddl_fail_prefix = _assert_staging_evicted(session, vended_storage, str(captured_staging[0]["location"]))
             assert s3_proxy.count(method="PUT", key=f"{ddl_fail_prefix}/_delta_log/00000000000000000000.json") == 1, (
                 f"expected v0 PUT == 1 for non-CTAS POST /tables {fail_status} in {sail_mode}: {s3_proxy.records()}"
             )
-            ddl_fail_probe = vended_storage.put(f"{ddl_fail_prefix}/probe.json", b'{"probe": 1}\n')
-            with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
-                session.read.json(ddl_fail_probe).collect()
 
         # Non-CTAS staged CREATE TABLE: post-v0 GET .../00000000000000000000.json 403 must be
         # non-retryable in local-cluster (`staging_tables == 1`, `v0_puts == 1`, creds evicted).
-        # Two GETs follow the v0 PUT: post-commit state load (best-effort) and unity_create_commit
-        # readback, so inject 403 on both while any retry would see 200.
         captured_staging.clear()
         s3_proxy.clear()
         s3_proxy.clear_hooks()
-        for _ in range(2):
-            s3_proxy.add_respond_once(
-                lambda method, _bucket, key: (
-                    method == "GET"
-                    and key.endswith("/_delta_log/00000000000000000000.json")
-                    and s3_proxy.count(method="PUT", key=key) >= 1
-                ),
-                403,
-                b'<?xml version="1.0" encoding="UTF-8"?>'
-                b"<Error><Code>AccessDenied</Code><Message>injected-ddl-post-v0-read-403</Message></Error>",
-            )
+        _inject_post_v0_get_403(s3_proxy, "injected-ddl-post-v0-read-403")
         try:
             with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|injected-ddl-post-v0-read-403"):
                 session.sql(f"CREATE TABLE {db}.ddl_fail_v0_read (id INT) USING delta").collect()
@@ -225,14 +216,10 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         assert len(captured_staging) == 1, (
             f"expected staging_tables == 1 for non-CTAS post-v0 GET 403 in {sail_mode}: {captured_staging}"
         )
-        ddl_read_loc = str(captured_staging[0]["location"]).rstrip("/")
-        _, ddl_read_prefix = parse_bucket_prefix(ddl_read_loc)
+        ddl_read_prefix = _assert_staging_evicted(session, vended_storage, str(captured_staging[0]["location"]))
         assert s3_proxy.count(method="PUT", key=f"{ddl_read_prefix}/_delta_log/00000000000000000000.json") == 1, (
             f"expected v0 PUT == 1 for non-CTAS post-v0 GET 403 in {sail_mode}: {s3_proxy.records()}"
         )
-        ddl_read_probe = vended_storage.put(f"{ddl_read_prefix}/probe.json", b'{"probe": 1}\n')
-        with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
-            session.read.json(ddl_read_probe).collect()
 
         # Short-lived staging creds (500ms TTL) + pausing .parquet PUT 1.1s triggers refresh via
         # real uc-0.7.0 GET /delta/v1/staging-tables/{id}/credentials -> fresh real Silo STS key.
@@ -286,3 +273,82 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
                 f"expected /credentials override to be consumed for status={status}"
             )
             assert secret_canary not in str(exc_info.value), (status, str(exc_info.value))
+
+
+@pytest.mark.parametrize("sail_mode", ["local", "local-cluster"])
+def test_staging_unusable_inline_credentials_fallback_and_malformed_fail_closed(
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+    sail_mode: SailMode,
+):
+    """Inline POST /staging-tables credentials with a non-covering or traversal prefix fall back
+    to ambient credentials, while malformed s3.endpoint or incomplete keys still fail closed."""
+    db = f"stg_fb_{uuid.uuid4().hex[:8]}"
+    create_unity_schema(vended_unity_url, db)
+
+    mode_ref: list[str] = ["non_covering"]
+
+    def _rewrite_entries(entries: list[dict[str, Any]]) -> None:
+        mode = mode_ref[0]
+        for entry in entries:
+            if mode == "non_covering":
+                entry["prefix"] = "s3://unity/unrelated_other_prefix/"
+            elif mode == "traversal":
+                entry["prefix"] = "s3://unity/root/../escaped/"
+            elif mode == "malformed_endpoint":
+                cfg = entry.setdefault("config", {})
+                cfg["s3.endpoint"] = "ftp://invalid.example.com"
+            elif mode == "incomplete_keys":
+                cfg = entry.setdefault("config", {})
+                cfg["s3.endpoint"] = vended_storage.endpoint
+                cfg["s3.access-key-id"] = "ONLY_AK"
+                cfg.pop("s3.secret-access-key", None)
+
+    def _staging_tx(_path: str, data: dict[str, Any]) -> dict[str, Any]:
+        entries = data.get("storage-credentials")
+        if isinstance(entries, list) and entries:
+            _rewrite_entries(entries)
+        return data
+
+    def _cred_tx(_path: str, _op: str, status: int, body: bytes) -> tuple[int, bytes]:
+        if status == 200 and mode_ref[0] in {"non_covering", "traversal"}:
+            data = json.loads(body.decode("utf-8"))
+            entries = data.get("storage-credentials")
+            if isinstance(entries, list) and entries:
+                _rewrite_entries(entries)
+            return 200, json.dumps(data).encode("utf-8")
+        return status, body
+
+    with (
+        unity_rbac_proxy(
+            vended_unity_url,
+            staging_create_response_transform=_staging_tx,
+            credentials_response_transform=_cred_tx,
+        ) as proxy,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            ambient_credentials=(STORE_USER, STORE_PASSWORD),
+        ) as remote_fb,
+        spark_session_factory(remote_fb) as sessions,
+    ):
+        session = sessions.create()
+
+        # Non-covering and traversal prefixes on inline staging-tables credentials fall back cleanly.
+        for mode, tbl_name, expected in (
+            ("non_covering", "stg_noncover", 11),
+            ("traversal", "stg_traversal", 22),
+        ):
+            mode_ref[0] = mode
+            session.sql(f"CREATE TABLE {db}.{tbl_name} USING delta AS SELECT {expected} AS id").collect()
+            assert session.sql(f"SELECT id FROM {db}.{tbl_name}").collect() == [(expected,)]
+
+        # Malformed s3.endpoint and incomplete keys still fail closed even with valid ambient creds.
+        for mode, tbl_name in (
+            ("malformed_endpoint", "stg_bad_ep"),
+            ("incomplete_keys", "stg_incomplete"),
+        ):
+            mode_ref[0] = mode
+            with pytest.raises(Exception, match=r"(?i)s3\.endpoint|incomplete|not supported"):
+                session.sql(f"CREATE TABLE {db}.{tbl_name} USING delta AS SELECT 1 AS id").collect()

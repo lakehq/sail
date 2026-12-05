@@ -1014,6 +1014,13 @@ fn validate_effective_commit_target(
     operation: &DeltaOperation,
 ) -> DeltaResult<()> {
     PROTOCOL.can_write_to_protocol(protocol)?;
+    if read_snapshot.is_some_and(|snapshot| !snapshot.protocol().is_catalog_managed())
+        && protocol.is_catalog_managed()
+    {
+        return Err(DeltaError::Unsupported(
+            "Upgrading an existing Delta table to catalogManaged is not supported".to_string(),
+        ));
+    }
     let schema = metadata.parse_schema()?;
     PROTOCOL.check_can_write_timestamp_ntz_to_protocol(protocol, &schema)?;
     PROTOCOL.check_can_write_variant_to_protocol(protocol, &schema)?;

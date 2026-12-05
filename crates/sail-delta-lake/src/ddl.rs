@@ -793,6 +793,7 @@ pub(crate) async fn commit(
     actions: Vec<CommitAction>,
     operation: DeltaOperation,
 ) -> Result<bool> {
+    crate::table::ensure_not_upgrading_to_catalog_managed(Some(snapshot.as_ref()), &actions)?;
     let commit_properties = CommitProperties::from_session_config(ctx.session_config())?;
     let Some(lakehouse) = catalog_managed_commit_context(lakehouse)
         .filter(|_| is_catalog_managed_commit(Some(snapshot.as_ref()), &actions))

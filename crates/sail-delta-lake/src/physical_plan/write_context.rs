@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::{DataFusionError, Result, not_impl_err};
 use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode,
@@ -249,6 +249,11 @@ impl DeltaTableReplacement {
             );
         let metadata = crate::lake_source::strip_protocol_properties(metadata);
         let protocol = snapshot.protocol().merge_upgrade_requirements(&desired);
+        if protocol.is_catalog_managed() && !snapshot.protocol().is_catalog_managed() {
+            return not_impl_err!(
+                "Upgrading an existing Delta table to catalogManaged is not supported"
+            );
+        }
         context.operation = Some(DeltaOperation::Create {
             mode: SaveMode::Overwrite,
             location: table_url.to_string(),

@@ -933,6 +933,10 @@ impl ExecutionPlan for DeltaCommitExec {
                 )?;
             }
 
+            crate::table::ensure_not_upgrading_to_catalog_managed(
+                reference.as_deref(),
+                &final_actions,
+            )?;
             let commit_uses_catalog_managed_protocol =
                 crate::table::is_catalog_managed_commit(reference.as_deref(), &final_actions);
             // Version 0 of a table that the catalog staged is written to the Delta log

@@ -978,3 +978,46 @@ def test_case_insensitive_owner_eviction_on_drop_table(
             session.read.json(probe_url).collect()
 
         setup_session.sql(f"DROP SCHEMA IF EXISTS {schema_lower} CASCADE")
+
+
+def test_split_not_issued_cold_rw_and_r_403_recovers_on_next_write(
+    spark: SparkSession,
+    sail_mode: SailMode,
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+):
+    """When a cold write sees READ_WRITE=403 and fallback READ=403 (installing split NotIssued)
+    and then fails on ambient S3 read, granting credentials must allow the very next INSERT in
+    the same session to succeed immediately in both local and local-cluster modes."""
+    table = _table()
+    spark.sql(f"CREATE TABLE {table} (id INT, val STRING) USING DELTA")
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'init')")
+
+    with (
+        unity_rbac_proxy(
+            vended_unity_url,
+            read_write_override=_FORBIDDEN_403,
+            read_override=_FORBIDDEN_403,
+        ) as proxy,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            ambient_credentials=("INVALID-AMBIENT-KEY", "invalid-secret"),
+        ) as remote_split,
+        spark_session_factory(remote_split) as sessions,
+    ):
+        session = sessions.create()
+        # Cold INSERT fails on RW=403 -> fallback R=403 -> ambient S3 403 during read phase.
+        with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|did not issue"):
+            session.sql(f"INSERT INTO {table} VALUES (2, 'blocked')").collect()
+        cred_calls = proxy.snapshot_credential_requests()
+        assert any(op == "READ_WRITE" and status == 403 for _, op, status in cred_calls), cred_calls
+        assert any(op == "READ" and status == 403 for _, op, status in cred_calls), cred_calls
+
+        # Grant both READ_WRITE and READ credentials: immediate next INSERT (no intervening SELECT,
+        # no waiting 300s) MUST recover and commit cleanly.
+        proxy.read_write_override = None
+        proxy.read_override = None
+        session.sql(f"INSERT INTO {table} VALUES (2, 'recovered')").collect()
+        assert session.sql(f"SELECT id, val FROM {table} ORDER BY id").collect() == [(1, "init"), (2, "recovered")]

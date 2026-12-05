@@ -479,9 +479,10 @@ fn retry_backoff_with_jitter(base: Duration, retry_after: Option<Duration>) -> D
     let random_byte = u64::from(random_byte);
     if let Some(retry_after) = retry_after {
         let floor_ms = u64::try_from(retry_after.max(base).as_millis()).unwrap_or(u64::MAX);
-        // Honor Retry-After as a floor, adding [0, 25%] jitter to spread concurrent retries.
+        // Honor Retry-After as a floor, adding [0, 25%] jitter to spread concurrent retries,
+        // while still capping the final delay at `MAX_RETRY_AFTER`.
         let jitter_ms = floor_ms.saturating_mul(random_byte) / (255 * 4);
-        Duration::from_millis(floor_ms.saturating_add(jitter_ms).max(1))
+        Duration::from_millis(floor_ms.saturating_add(jitter_ms).max(1)).min(MAX_RETRY_AFTER)
     } else {
         let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
         let half = base_ms / 2;
@@ -1186,6 +1187,8 @@ mod tests {
                 with_ra >= Duration::from_secs(2) && with_ra <= Duration::from_millis(2500),
                 "{with_ra:?}"
             );
+            let capped = retry_backoff_with_jitter(base, Some(MAX_RETRY_AFTER));
+            assert_eq!(capped, MAX_RETRY_AFTER);
         }
     }
 }

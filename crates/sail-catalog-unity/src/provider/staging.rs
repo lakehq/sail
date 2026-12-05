@@ -527,7 +527,17 @@ impl UnityCatalogProvider {
             })
             .collect();
         let initial_credentials =
-            select_storage_credentials(credentials, &location, StorageAccess::ReadWrite)?;
+            match select_storage_credentials(credentials, &location, StorageAccess::ReadWrite) {
+                Ok(credentials) => credentials,
+                Err(CatalogError::CredentialUnavailable(reason)) => {
+                    log::warn!(
+                        "Unity Catalog staging-tables returned unusable inline storage credentials \
+                     for {location}: {reason}; falling back to ambient credentials"
+                    );
+                    None
+                }
+                Err(err) => return Err(err),
+            };
         properties.push((DELTA_UNITY_TABLE_ID_KEY.to_string(), table_id.clone()));
         let required_protocol = required_protocol.map_or_else(
             || DeltaProtocolInfo {

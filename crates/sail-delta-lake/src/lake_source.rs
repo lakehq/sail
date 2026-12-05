@@ -1128,6 +1128,7 @@ async fn plan_delta_write_inner(
         Some(snapshot) if replaces_table => Some(delta_write_replacement_from_layers(
             ctx,
             snapshot,
+            catalog_managed_commit_context(lakehouse_table.as_ref()).is_some(),
             &option_table_properties,
             &explicit_table_properties,
         )?),
@@ -1538,6 +1539,8 @@ impl DeltaLakeSource {
             unity_required_protocol: unity_required_protocol.as_ref(),
             replace_snapshot: replace_snapshot.as_deref(),
             catalog_replace: replace_context.is_some(),
+            has_managed_catalog_context: catalog_managed_commit_context(lakehouse_table.as_ref())
+                .is_some(),
         })?;
 
         let report_create_commit = unity_required_protocol.is_some() && replace_snapshot.is_none();
@@ -1643,9 +1646,10 @@ impl DeltaLakeSource {
         if catalog_managed_commit_context(lakehouse_table).is_none() {
             ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE SET/UNSET TBLPROPERTIES")?;
         }
-        let is_catalog_managed = catalog_managed_commit_context(lakehouse_table).is_some()
-            && snapshot.protocol().is_catalog_managed();
-        if is_catalog_managed
+        let has_managed_catalog_context = catalog_managed_commit_context(lakehouse_table).is_some();
+        let is_catalog_managed =
+            has_managed_catalog_context && snapshot.protocol().is_catalog_managed();
+        if has_managed_catalog_context
             && changes
                 .iter()
                 .any(|(key, _)| is_delta_coordinated_property(key))
@@ -1789,6 +1793,11 @@ impl DeltaLakeSource {
         } else {
             merged_protocol
         };
+        if merged_protocol.is_catalog_managed() && !existing_protocol.is_catalog_managed() {
+            return not_impl_err!(
+                "Upgrading an existing Delta table to catalogManaged is not supported"
+            );
+        }
         crate::transaction::PROTOCOL
             .can_write_to_protocol(&merged_protocol)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -2651,6 +2660,7 @@ fn staged_table_protocol_and_metadata(
         unity_required_protocol: required_protocol.as_ref(),
         replace_snapshot: None,
         catalog_replace: false,
+        has_managed_catalog_context: false,
     })
 }
 
@@ -2666,6 +2676,7 @@ struct CreateTableMetadataSpec<'a> {
     unity_required_protocol: Option<&'a Protocol>,
     replace_snapshot: Option<&'a DeltaSnapshot>,
     catalog_replace: bool,
+    has_managed_catalog_context: bool,
 }
 
 /// Builds the protocol and the metadata of a Delta table that is created, or that replaces
@@ -2685,6 +2696,7 @@ fn create_table_protocol_and_metadata(
         unity_required_protocol,
         replace_snapshot,
         catalog_replace,
+        has_managed_catalog_context,
     } = spec;
     let is_catalog_managed_table = if replace_snapshot.is_some() {
         catalog_replace
@@ -2708,8 +2720,12 @@ fn create_table_protocol_and_metadata(
     }
     validate_delta_retention_properties(config, &metadata_configuration)?;
     if let Some(snapshot) = replace_snapshot {
-        metadata_configuration =
-            delta_replace_configuration(snapshot, catalog_replace, metadata_configuration)?;
+        metadata_configuration = delta_replace_configuration(
+            snapshot,
+            catalog_replace,
+            has_managed_catalog_context,
+            metadata_configuration,
+        )?;
     }
     let normalized_schema = strip_column_mapping_metadata(&normalize_delta_schema(declared_schema));
     let mut kernel_schema = StructType::try_from(normalized_schema.as_ref())
@@ -2968,6 +2984,7 @@ fn validate_catalog_managed_replace_coordinated_properties(
 fn delta_replace_configuration(
     snapshot: &crate::table::DeltaSnapshot,
     catalog_managed: bool,
+    has_managed_catalog_context: bool,
     mut configuration: HashMap<String, String>,
 ) -> Result<HashMap<String, String>> {
     if catalog_managed {
@@ -2991,6 +3008,24 @@ fn delta_replace_configuration(
                 configuration.retain(|existing_key, _| !existing_key.eq_ignore_ascii_case(key));
                 configuration.insert(key.clone(), value.clone());
             }
+        }
+    } else {
+        if has_managed_catalog_context
+            && let Some(key) = configuration
+                .keys()
+                .find(|key| is_delta_coordinated_property(key))
+        {
+            return plan_err!(
+                "Cannot alter managed Delta coordination property '{key}' during REPLACE"
+            );
+        }
+        if configuration.keys().any(|key| {
+            key.eq_ignore_ascii_case("delta.feature.catalogManaged")
+                || key.eq_ignore_ascii_case("delta.feature.catalogOwned")
+        }) {
+            return not_impl_err!(
+                "Upgrading an existing Delta table to catalogManaged is not supported"
+            );
         }
     }
     crate::transaction::row_tracking::retain_for_replace(
@@ -3452,6 +3487,7 @@ fn partition_columns_match(left: &[String], right: &[String]) -> bool {
 fn delta_write_replacement_from_layers(
     ctx: &dyn Session,
     snapshot: &crate::table::DeltaSnapshot,
+    has_managed_catalog_context: bool,
     option_properties: &[(String, String)],
     explicit_properties: &[(String, String)],
 ) -> Result<DeltaTableReplacement> {
@@ -3461,8 +3497,12 @@ fn delta_write_replacement_from_layers(
     validate_delta_retention_properties(ctx.config(), &configuration)?;
     let description = extract_table_comment(&mut configuration);
     let is_catalog_managed = snapshot.protocol().is_catalog_managed();
-    let mut configuration =
-        delta_replace_configuration(snapshot, is_catalog_managed, configuration)?;
+    let mut configuration = delta_replace_configuration(
+        snapshot,
+        is_catalog_managed,
+        has_managed_catalog_context,
+        configuration,
+    )?;
     crate::transaction::row_tracking::add_materialized_column_names(&mut configuration);
     Ok(DeltaTableReplacement {
         configuration,

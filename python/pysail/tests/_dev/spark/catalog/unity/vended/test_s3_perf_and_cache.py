@@ -11,17 +11,24 @@ and deterministic concurrent S3 `If-None-Match: *` -> real HTTP `412 Preconditio
 
 from __future__ import annotations
 
+import contextlib
+import json
+import urllib.parse
 import uuid
+from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import pytest
 import requests
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 from pyspark.sql import Row
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
-from pysail.testing._dev.containers.cloud_storage import s3_passthrough_proxy
+from pysail.testing._dev.containers.cloud_storage import s3_passthrough_proxy, serve_local_http
 from pysail.testing._dev.containers.unity import pull_image
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 from pysail.testing.spark.session import spark_session_factory
@@ -32,7 +39,9 @@ from pysail.tests._dev.spark.catalog.unity.vended._delta_seed import (
     build_staged_commit_files,
     create_unity_schema,
     finalize_unity_managed_delta_table,
+    future_ms,
     parse_bucket_prefix,
+    rewrite_table_location,
     stage_unity_table,
     upload_files,
 )
@@ -47,8 +56,10 @@ from pysail.tests._dev.spark.catalog.unity.vended.conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterator
     from pathlib import Path
+
+    from pysail.testing._dev.isolated_server import SailMode
 
 pytestmark = pytest.mark.timeout(600)
 
@@ -424,3 +435,241 @@ def test_v1_ctas_column_mapping_mismatch_on_concurrent_s3_412(vended_storage: Ve
                 """
             )
         assert s3_proxy.count(method="PUT", status=412) == 1, s3_proxy.records()
+
+
+@contextlib.contextmanager
+def _namespaced_silo_proxy(
+    silo_endpoint: str,
+    virtual_bucket: str,
+    backend_prefix: str,
+    required_access_key: str,
+) -> Iterator[str]:
+    """Thin S3 path-style proxy mapping ``/{virtual_bucket}/...`` onto ``/unity/{backend_prefix}/...`` on Silo."""
+    prefix_with_slash = f"{backend_prefix.strip('/')}/"
+    v_prefix = f"/{virtual_bucket}"
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def _handle(self) -> None:
+            auth = self.headers.get("Authorization", "")
+            if f"Credential={required_access_key}/" not in auth:
+                err = b"<Error><Code>AccessDenied</Code><Message>Unauthorized key</Message></Error>"
+                self.send_response(403)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(err)
+                return
+
+            split = urllib.parse.urlsplit(self.path)
+            raw_path = split.path
+            query_params = urllib.parse.parse_qsl(split.query, keep_blank_values=True)
+            if raw_path in {v_prefix, f"{v_prefix}/"}:
+                upstream_path = "/unity"
+                rewritten = []
+                saw_prefix = False
+                for k, v in query_params:
+                    if k == "prefix":
+                        rewritten.append((k, f"{prefix_with_slash}{v.lstrip('/')}"))
+                        saw_prefix = True
+                    else:
+                        rewritten.append((k, v))
+                if not saw_prefix:
+                    rewritten.append(("prefix", prefix_with_slash))
+                upstream_query = urllib.parse.urlencode(rewritten)
+            elif raw_path.startswith(f"{v_prefix}/"):
+                upstream_path = f"/unity/{prefix_with_slash}{raw_path[len(v_prefix) + 1 :]}"
+                upstream_query = split.query
+            else:
+                upstream_path = raw_path
+                upstream_query = split.query
+
+            upstream_url = f"{silo_endpoint.rstrip('/')}{upstream_path}"
+            if upstream_query:
+                upstream_url = f"{upstream_url}?{upstream_query}"
+
+            length = int(self.headers.get("Content-Length") or 0)
+            req_body = self.rfile.read(length) if length else None
+            fwd_headers = {
+                k: self.headers[k] for k in ("Content-Type", "Range", "If-Match", "If-None-Match") if k in self.headers
+            }
+            aws_req = AWSRequest(method=self.command, url=upstream_url, data=req_body or b"", headers=fwd_headers)
+            S3SigV4Auth(Credentials(STORE_USER, STORE_PASSWORD), "s3", REGION).add_auth(aws_req)
+            resp = requests.request(
+                self.command,
+                upstream_url,
+                data=req_body,
+                headers=dict(aws_req.headers.items()),
+                timeout=30,
+            )
+            content = resp.content
+            if self.command == "GET" and resp.status_code == 200 and raw_path in {v_prefix, f"{v_prefix}/"}:
+                content = content.replace(f"<Key>{prefix_with_slash}".encode(), b"<Key>").replace(
+                    f"<Prefix>{prefix_with_slash}".encode(), b"<Prefix>"
+                )
+            self.send_response(resp.status_code)
+            for k, v in resp.headers.items():
+                if k.lower() not in {"transfer-encoding", "connection", "content-length"}:
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            if self.command != "HEAD" and content:
+                self.wfile.write(content)
+
+        do_GET = _handle  # noqa: N815
+        do_PUT = _handle  # noqa: N815
+        do_POST = _handle  # noqa: N815
+        do_DELETE = _handle  # noqa: N815
+        do_HEAD = _handle  # noqa: N815
+
+    with serve_local_http(Handler) as endpoint:
+        yield endpoint
+
+
+@pytest.mark.parametrize("sail_mode", ["local", "local-cluster"])
+def test_uc_vended_cache_isolation_multi_endpoint_and_cross_session(
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+    sail_mode: SailMode,
+):
+    """Verify UC vended routes isolate global listing/stats/footer caches and DeltaTableCache
+    across endpoints (same-session & cross-session) and prevent cross-session 403 cache leaks."""
+    uid = uuid.uuid4().hex[:8]
+    db = f"uc_ciso_{uid}"
+    create_unity_schema(vended_unity_url, db)
+    s3_admin = vended_storage.client("s3")
+
+    virtual_bucket = f"uc-shared-{uid}"
+    shared_loc = f"s3://{virtual_bucket}/shared_tbl"
+    same_table_uuid = str(uuid.uuid4())
+
+    # Upload two distinct Delta tables with IDENTICAL table UUID and identical Parquet filename
+    # at separate backend prefixes under Silo bucket `unity`.
+    files_a = build_delta_v0_files(
+        catalog_managed=False,
+        table_id=same_table_uuid,
+        initial_rows={"id": [101], "val": ["from_a"]},
+        data_schema=SCHEMA_ID_VAL,
+    )
+    files_b = build_delta_v0_files(
+        catalog_managed=False,
+        table_id=same_table_uuid,
+        initial_rows={"id": [202], "val": ["from_b"]},
+        data_schema=SCHEMA_ID_VAL,
+    )
+    upload_files(
+        lambda k, b: s3_admin.put_object(Bucket="unity", Key=k, Body=b),
+        f"uc_ciso_{uid}/ep_a/shared_tbl",
+        files_a,
+    )
+    upload_files(
+        lambda k, b: s3_admin.put_object(Bucket="unity", Key=k, Body=b),
+        f"uc_ciso_{uid}/ep_b/shared_tbl",
+        files_b,
+    )
+
+    for tname in ("t_ep_a", "t_ep_b"):
+        tid, stg_loc = stage_unity_table(vended_unity_url, db, tname)
+        finalize_unity_managed_delta_table(vended_unity_url, db, tname, tid, stg_loc)
+
+    def _table_tx(path: str, data: dict[str, Any]) -> dict[str, Any]:
+        if path.endswith((".t_ep_a", "/t_ep_a", ".t_ep_b", "/t_ep_b")):
+            return rewrite_table_location(data, shared_loc)
+        return data
+
+    with (
+        _namespaced_silo_proxy(vended_storage.endpoint, virtual_bucket, f"uc_ciso_{uid}/ep_a", "VENDED-KEY-A") as ep_a,
+        _namespaced_silo_proxy(vended_storage.endpoint, virtual_bucket, f"uc_ciso_{uid}/ep_b", "VENDED-KEY-B") as ep_b,
+    ):
+
+        def _cred_tx(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
+            if "/t_ep_a/" in path:
+                payload = {
+                    "storage-credentials": [
+                        {
+                            "prefix": shared_loc,
+                            "operation": op or "READ",
+                            "expiration-time-ms": future_ms(),
+                            "config": {
+                                "s3.access-key-id": "VENDED-KEY-A",
+                                "s3.secret-access-key": "secret-a",
+                                "s3.endpoint": ep_a,
+                                "client.region": REGION,
+                            },
+                        }
+                    ]
+                }
+                return 200, json.dumps(payload).encode("utf-8")
+            if "/t_ep_b/" in path:
+                payload = {
+                    "storage-credentials": [
+                        {
+                            "prefix": shared_loc,
+                            "operation": op or "READ",
+                            "expiration-time-ms": future_ms(),
+                            "config": {
+                                "s3.access-key-id": "VENDED-KEY-B",
+                                "s3.secret-access-key": "secret-b",
+                                "s3.endpoint": ep_b,
+                                "client.region": REGION,
+                            },
+                        }
+                    ]
+                }
+                return 200, json.dumps(payload).encode("utf-8")
+            return status, body
+
+        with (
+            unity_rbac_proxy(
+                vended_unity_url,
+                table_response_transform=_table_tx,
+                credentials_response_transform=_cred_tx,
+            ) as uc_proxy,
+            unity_vended_server(
+                uc_proxy.unity_url,
+                mode=sail_mode,
+                aws_endpoint=ep_a,
+                ambient_credentials=("INVALID-AMBIENT-KEY", "invalid-secret"),
+                extra_envs={
+                    "SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": "global",
+                    "SAIL_EXECUTION__FILE_LISTING_CACHE__TTL": "300",
+                    "SAIL_PARQUET__FILE_STATISTICS_CACHE__TYPE": "global",
+                    "SAIL_PARQUET__FILE_STATISTICS_CACHE__TTL": "300",
+                    "SAIL_PARQUET__FILE_METADATA_CACHE__TYPE": "global",
+                    "SAIL_PARQUET__FILE_METADATA_CACHE__TTL": "300",
+                },
+            ) as remote_ciso,
+            spark_session_factory(remote_ciso) as sessions,
+        ):
+            # 1. Cross-session multi-endpoint isolation under both metadataAsDataRead=false & true.
+            sess_a = sessions.create()
+            sess_b = sessions.create()
+            for mad in ("false", "true"):
+                assert sess_a.read.option("metadataAsDataRead", mad).table(f"{db}.t_ep_a").collect() == [
+                    Row(id=101, val="from_a")
+                ]
+                assert sess_b.read.option("metadataAsDataRead", mad).table(f"{db}.t_ep_b").collect() == [
+                    Row(id=202, val="from_b")
+                ]
+
+            # 2. Same-session multi-endpoint isolation: switching route ep_a -> ep_b at identical URL.
+            same_sess = sessions.create()
+            assert same_sess.read.option("metadataAsDataRead", "true").table(f"{db}.t_ep_a").collect() == [
+                Row(id=101, val="from_a")
+            ]
+            assert same_sess.read.option("metadataAsDataRead", "true").table(f"{db}.t_ep_b").collect() == [
+                Row(id=202, val="from_b")
+            ]
+
+            # 3. Cross-session 403 leak isolation: unauthorized session with no vended route MUST fail
+            # with 403 against ep_a and NEVER read cached entries from sess_a.
+            unauth_sess = sessions.create()
+            with pytest.raises(Exception, match=r"(?i)403|AccessDenied|Forbidden|Unauthorized"):
+                unauth_sess.read.format("delta").load(shared_loc).collect()
+            with pytest.raises(Exception, match=r"(?i)403|AccessDenied|Forbidden|Unauthorized"):
+                unauth_sess.read.parquet(shared_loc).collect()

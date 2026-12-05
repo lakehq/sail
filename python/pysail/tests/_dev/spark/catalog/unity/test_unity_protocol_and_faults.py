@@ -2043,9 +2043,10 @@ def test_unity_user_agent_env_precedence_and_refused_hint(
     unity_uses_delta_api: bool,  # noqa: FBT001
     unity_catalog_initialized: None,
 ) -> None:
-    """UNITY_USER_AGENT env var overrides catalog user_agent option on every request; Databricks 400
-    User-Agent refusal on /credentials includes `user_agent` hint without dead `#user-agent` URL,
-    while unrelated 400 on /credentials omits `user_agent`."""
+    """Explicit catalog user_agent option takes precedence over UNITY_USER_AGENT and empty
+    DATABRICKS_USER_AGENT='', while a catalog without an explicit option inherits UNITY_USER_AGENT.
+    Databricks 400 User-Agent refusal on /credentials includes `user_agent` hint without dead
+    `#user-agent` URL, while unrelated 400 on /credentials omits `user_agent`."""
     del unity_catalog_initialized
     _require_v1(unity_uses_delta_api)
     uadb = f"uadb_{uuid.uuid4().hex[:6]}"
@@ -2102,7 +2103,9 @@ def test_unity_user_agent_env_precedence_and_refused_hint(
 
         catalog_list = (
             f'[{{name="sail", type="unity", uri="{proxy.url_for("ua")}", '
-            f'default_catalog="{DEFAULT_CATALOG}", user_agent="ConfigAgent/1.0"}}]'
+            f'default_catalog="{DEFAULT_CATALOG}", user_agent="ConfigAgent/1.0"}}, '
+            f'{{name="env_cat", type="unity", uri="{proxy.url_for("ua_env")}", '
+            f'default_catalog="{DEFAULT_CATALOG}"}}]'
         )
         with (
             isolated_spark_connect_server(
@@ -2123,12 +2126,21 @@ def test_unity_user_agent_env_precedence_and_refused_hint(
             spark_session_factory(server.remote) as sessions,
         ):
             spark = sessions.create()
+            # Explicit catalog option wins over UNITY_USER_AGENT.
             assert [r.name for r in spark.sql(f"SHOW SCHEMAS LIKE '{DEFAULT_CATALOG}.{uadb}'").collect()] == [
                 f"{DEFAULT_CATALOG}.{uadb}"
             ]
             ua_reqs = proxy.records("ua")
             assert ua_reqs
-            assert all(r.user_agent == "EnvOverrideAgent/2.0" for r in ua_reqs)
+            assert all(r.user_agent == "ConfigAgent/1.0" for r in ua_reqs), [r.user_agent for r in ua_reqs]
+
+            # Catalog without explicit user_agent inherits UNITY_USER_AGENT.
+            assert [
+                r.name for r in spark.sql(f"SHOW SCHEMAS IN env_cat LIKE '{DEFAULT_CATALOG}.{uadb}'").collect()
+            ] == [f"{DEFAULT_CATALOG}.{uadb}"]
+            env_reqs = proxy.records("ua_env")
+            assert env_reqs
+            assert all(r.user_agent == "EnvOverrideAgent/2.0" for r in env_reqs), [r.user_agent for r in env_reqs]
 
             # 400 User-Agent refusal on /credentials includes `user_agent` hint and NO dead `#user-agent` URL.
             proxy.add_rule(
@@ -2142,7 +2154,7 @@ def test_unity_user_agent_env_precedence_and_refused_hint(
                         "BadRequestException",
                         400,
                         "The UC Delta API requires clients to identify the calling application "
-                        "in the User-Agent header. The provided User-Agent 'EnvOverrideAgent/2.0' is insufficient.",
+                        "in the User-Agent header. The provided User-Agent 'ConfigAgent/1.0' is insufficient.",
                     ),
                     remaining=1,
                 )
@@ -2170,12 +2182,126 @@ def test_unity_user_agent_env_precedence_and_refused_hint(
             msg_other = str(exc_other.value)
             assert "Storage credential disabled" in msg_other
             assert "user_agent" not in msg_other
+
+        # Explicit catalog user_agent also wins over empty DATABRICKS_USER_AGENT="".
+        empty_env_catalog = (
+            f'[{{name="sail", type="unity", uri="{proxy.url_for("ua_empty_env")}", '
+            f'default_catalog="{DEFAULT_CATALOG}", user_agent="ConfigAgent/1.0"}}]'
+        )
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "SAIL_CATALOG__LIST": empty_env_catalog,
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                    "DATABRICKS_USER_AGENT": "",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            assert [r.name for r in spark.sql(f"SHOW SCHEMAS LIKE '{DEFAULT_CATALOG}.{uadb}'").collect()] == [
+                f"{DEFAULT_CATALOG}.{uadb}"
+            ]
+            empty_env_reqs = proxy.records("ua_empty_env")
+            assert empty_env_reqs
+            assert all(r.user_agent == "ConfigAgent/1.0" for r in empty_env_reqs), [
+                r.user_agent for r in empty_env_reqs
+            ]
     finally:
         proxy.close()
         requests.delete(
             f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{uadb}', safe='')}?force=true",
             timeout=10,
         )
+
+
+def test_rejects_upgrading_non_catalog_managed_table_to_catalog_managed(
+    spark: SparkSession,
+    unity_rest_url: str,
+    database: str,
+    tmp_path: Path,
+) -> None:
+    """Upgrading an existing non-catalog-managed Delta table (UC managed or external) to
+    `catalogManaged` via ALTER TABLE or CREATE OR REPLACE / REPLACE TABLE must be rejected
+    without corrupting the table."""
+    tbl_name = f"ncm_upg_{uuid.uuid4().hex[:6]}"
+    fqn = f"{database}.{tbl_name}"
+
+    # Seed a genuine non-catalog-managed Unity Catalog managed Delta table on uc-0.7.0 or uc-0.4.0.
+    stg_resp = requests.post(
+        f"{unity_rest_url}/staging-tables",
+        json={"name": tbl_name, "catalog_name": DEFAULT_CATALOG, "schema_name": database},
+        timeout=10,
+    )
+    stg_resp.raise_for_status()
+    stg = stg_resp.json()
+    stg_loc = stg["staging_location"]
+    write_local_delta_v0(
+        _location_to_path(stg_loc),
+        fields=[{"name": "id", "type": "integer", "nullable": True, "metadata": {}}],
+        catalog_managed=False,
+    )
+    _create_table_with_table_api(
+        unity_rest_url,
+        fqn,
+        stg_loc,
+        [table_api_column("id", "INT", 0)],
+        properties={"io.unitycatalog.tableId": stg["id"]},
+    ).raise_for_status()
+
+    ext_name = f"ext_upg_{uuid.uuid4().hex[:6]}"
+    ext_fqn = f"{database}.{ext_name}"
+    ext_dir = tmp_path / ext_name
+
+    try:
+        spark.sql(f"INSERT INTO {fqn} VALUES (1)").collect()
+        assert _rows(spark, f"SELECT id FROM {fqn}") == [(1,)]
+
+        for sql in (
+            f"ALTER TABLE {fqn} SET TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported')",
+            f"ALTER TABLE {fqn} SET TBLPROPERTIES ('delta.feature.catalogOwned' = 'supported')",
+            f"CREATE OR REPLACE TABLE {fqn} USING DELTA "
+            "TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported') AS SELECT 2 AS id",
+            f"CREATE OR REPLACE TABLE {fqn} USING DELTA "
+            "TBLPROPERTIES ('delta.feature.catalogOwned' = 'supported') AS SELECT 2 AS id",
+            f"REPLACE TABLE {fqn} (id INT) USING DELTA TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported')",
+        ):
+            with pytest.raises(
+                Exception,
+                match=r"(?i)cannot alter managed delta coordination|upgrading an existing delta table to catalogmanaged",
+            ):
+                spark.sql(sql).collect()
+
+        # Table remains non-catalog-managed, readable, and preserves its existing data.
+        assert _rows(spark, f"SELECT id FROM {fqn}") == [(1,)]
+        spark.sql(f"INSERT INTO {fqn} VALUES (3)").collect()
+        assert _rows(spark, f"SELECT id FROM {fqn} ORDER BY id") == [(1,), (3,)]
+
+        # External / standalone non-CM Delta table also rejects upgrading to catalogManaged.
+        spark.sql(f"CREATE TABLE {ext_fqn} (id INT) USING DELTA LOCATION '{ext_dir.as_uri()}'").collect()
+        spark.sql(f"INSERT INTO {ext_fqn} VALUES (10)").collect()
+        for sql in (
+            f"ALTER TABLE {ext_fqn} SET TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported')",
+            f"CREATE OR REPLACE TABLE {ext_fqn} USING DELTA LOCATION '{ext_dir.as_uri()}' "
+            "TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported') AS SELECT 20 AS id",
+            f"CREATE OR REPLACE TABLE {ext_fqn} USING DELTA LOCATION '{ext_dir.as_uri()}' "
+            "TBLPROPERTIES ('delta.feature.catalogOwned' = 'supported') AS SELECT 20 AS id",
+            f"REPLACE TABLE {ext_fqn} (id INT) USING DELTA LOCATION '{ext_dir.as_uri()}' "
+            "TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported')",
+        ):
+            with pytest.raises(Exception, match=r"(?i)upgrading an existing delta table to catalogmanaged"):
+                spark.sql(sql).collect()
+        with pytest.raises(
+            Exception,
+            match=r"(?i)unknown table feature|upgrading an existing delta table to catalogmanaged",
+        ):
+            spark.sql(f"ALTER TABLE {ext_fqn} SET TBLPROPERTIES ('delta.feature.catalogOwned' = 'supported')").collect()
+        assert _rows(spark, f"SELECT id FROM {ext_fqn}") == [(10,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {fqn}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {ext_fqn}").collect()
 
 
 def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(

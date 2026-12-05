@@ -371,6 +371,7 @@ impl UnityCatalogConfig {
         &mut self,
         env: impl IntoIterator<Item = (OsString, OsString)>,
     ) -> CatalogResult<()> {
+        let has_explicit_user_agent = self.user_agent.is_some();
         for (os_key, os_value) in env {
             if let (Some(key), Some(value)) = (os_key.to_str(), os_value.to_str()) {
                 let key = key.trim();
@@ -380,6 +381,11 @@ impl UnityCatalogConfig {
                     && let Ok(config_key) =
                         UnityCatalogConfigKey::from_str(&key.to_ascii_lowercase())
                 {
+                    if has_explicit_user_agent
+                        && matches!(config_key, UnityCatalogConfigKey::UserAgent)
+                    {
+                        continue;
+                    }
                     self.set_option(config_key, value.to_string())?;
                 }
             }

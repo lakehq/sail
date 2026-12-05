@@ -482,6 +482,23 @@ pub(crate) fn existing_catalog_managed_commit_context(
     })
 }
 
+/// Rejects commits that attempt to enable the `catalogManaged` table feature on an
+/// existing non-catalog-managed Delta table.
+pub(crate) fn ensure_not_upgrading_to_catalog_managed(
+    snapshot: Option<&DeltaSnapshot>,
+    actions: &[crate::spec::CommitAction],
+) -> Result<()> {
+    if snapshot.is_some_and(|snapshot| !snapshot.protocol().is_catalog_managed())
+        && crate::spec::CommitAction::last_protocol(actions)
+            .is_some_and(|protocol| protocol.is_catalog_managed())
+    {
+        return datafusion_common::not_impl_err!(
+            "Upgrading an existing Delta table to catalogManaged is not supported"
+        );
+    }
+    Ok(())
+}
+
 /// Whether a commit of the actions to the snapshot uses the catalog-managed protocol:
 /// the last protocol action in the commit, or else the protocol of the snapshot.
 pub(crate) fn is_catalog_managed_commit(
