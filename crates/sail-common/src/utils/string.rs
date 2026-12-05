@@ -84,7 +84,14 @@ static JDK_17_ASSIGNED_CHARACTER: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Compares names using Spark's `String.equalsIgnoreCase` resolver on OpenJDK 17.
 /// Java uses simple upper/lower mappings, not Unicode full case folding.
+#[inline]
 pub fn spark_case_insensitive_name_eq(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        return left.eq_ignore_ascii_case(right);
+    }
+    if left == right {
+        return true;
+    }
     let case_mapper = CaseMapper::new();
     let mut left_chars = left.chars();
     let mut right_chars = right.chars();
@@ -101,6 +108,9 @@ pub fn spark_case_insensitive_name_eq(left: &str, right: &str) -> bool {
 fn java_char_eq_ignore_case(case_mapper: &CaseMapperBorrowed<'_>, left: char, right: char) -> bool {
     if left == right {
         return true;
+    }
+    if left.is_ascii() && right.is_ascii() {
+        return left.eq_ignore_ascii_case(&right);
     }
     let mut left_buffer = [0; 4];
     let mut right_buffer = [0; 4];

@@ -23,6 +23,7 @@ use sail_common_datafusion::datasource::{
     RowLevelOperationType, RowLevelTarget, RowLevelWriteMode, UpdateAssignment, UpdateInfo,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
@@ -876,32 +877,41 @@ pub fn expand_update(
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .any(|value| value);
+    let is_delta = target.format.eq_ignore_ascii_case("delta");
     let mut write_projection = Vec::with_capacity(normalized.field_names.len() + 2);
     let mut copy_projection = Vec::with_capacity(normalized.field_names.len() + 2);
+    let mut target_types = Vec::with_capacity(normalized.field_names.len());
     for (index, name) in normalized.field_names.iter().enumerate() {
+        let target_field = input_schema.fields().get(index).ok_or_else(|| {
+            DataFusionError::Internal(
+                "UPDATE target field is missing during projection".to_string(),
+            )
+        })?;
+        let assigned_value = assignment_map.get(&row_level_name_key(name, case_sensitive));
+        let target_type = if is_delta && assigned_value.is_some() {
+            nullable_query_field(target_field).data_type().clone()
+        } else {
+            target_field.data_type().clone()
+        };
         let current = Expr::Column(Column::from_name(name));
-        copy_projection.push(current.clone().alias(name));
-        let value = match assignment_map.get(&row_level_name_key(name, case_sensitive)) {
+        let aligned_current = if &target_type != target_field.data_type() {
+            cast(current, target_type.clone())
+        } else {
+            current
+        };
+        copy_projection.push(aligned_current.clone().alias(name));
+        let value = match assigned_value {
             Some(value) => {
-                let target_type = input_schema
-                    .fields()
-                    .get(index)
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "UPDATE target field is missing during projection".to_string(),
-                        )
-                    })?
-                    .data_type()
-                    .clone();
-                let updated = cast(value.clone(), target_type);
+                let updated = cast(value.clone(), target_type.clone());
                 if split_subqueries {
                     updated
                 } else {
-                    when(predicate.clone(), updated).otherwise(current)?
+                    when(predicate.clone(), updated).otherwise(aligned_current)?
                 }
             }
-            None => current,
+            None => aligned_current,
         };
+        target_types.push(target_type);
         write_projection.push(value.alias(name));
     }
     for name in std::iter::once(path_column).chain(metadata_columns.iter().copied()) {
@@ -970,7 +980,15 @@ pub fn expand_update(
         let mut before = normalized
             .field_names
             .iter()
-            .map(|name| Expr::Column(Column::from_name(name)))
+            .zip(input_schema.fields().iter().zip(&target_types))
+            .map(|(name, (field, target_type))| {
+                let expr = Expr::Column(Column::from_name(name));
+                if target_type != field.data_type() {
+                    cast(expr, target_type.clone()).alias(name)
+                } else {
+                    expr
+                }
+            })
             .collect::<Vec<_>>();
         before.push(lit("update_preimage").alias("_change_type"));
         let before = LogicalPlanBuilder::from(normalized.plan.clone())

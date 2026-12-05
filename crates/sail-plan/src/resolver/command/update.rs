@@ -117,6 +117,7 @@ impl PlanResolver<'_> {
             &resolved_target_field_names,
         )?;
 
+        let is_delta = target_format.eq_ignore_ascii_case("delta");
         let mut seen_columns = HashSet::new();
         let mut resolved_assignments = Vec::with_capacity(assignments.len());
         for (column, value) in assignments {
@@ -167,7 +168,7 @@ impl PlanResolver<'_> {
             let target_field = input_schema.fields().get(target_index).ok_or_else(|| {
                 PlanError::invalid("UPDATE target field is missing during assignment validation")
             })?;
-            if target_format.eq_ignore_ascii_case("delta")
+            if is_delta
                 && ColumnFeatures::from_field(target_field)
                     .identity()
                     .is_some()
@@ -206,11 +207,12 @@ impl PlanResolver<'_> {
                 };
             }
             let write_type = value.get_type(&input_schema)?;
-            self.validate_store_assignment_type(&write_type, target_field.data_type(), &column)?;
+            let alignment_target_type =
+                self.validate_store_assignment_field(&write_type, target_field, &column, is_delta)?;
             value = align_row_level_value(
                 value,
                 &write_type,
-                target_field.data_type(),
+                alignment_target_type.as_ref(),
                 self.config.case_sensitive,
                 StructFieldAlignment::Exact,
                 &self.config.session_timezone_label(),

@@ -2,8 +2,12 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::{DataFusionError, Result, ToDFSchema};
+use datafusion::arrow::datatypes::{
+    DataType as ArrowDataType, Field, Schema as ArrowSchema, SchemaRef,
+};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{DataFusionError, Result, ScalarValue, ToDFSchema};
+use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -13,6 +17,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::variant::is_variant_storage_field;
 
 use super::context::PlannerContext;
 use super::metadata_predicate::{build_metadata_filter, predicate_requires_stats};
@@ -24,6 +29,7 @@ use crate::physical_plan::{
     DeltaCommitExec, DeltaDiscoveryExec, DeltaRemoveActionsExec, DeltaScanByAddsExec,
     DeltaWriterExec, DeltaWriterExecOptions,
 };
+use crate::schema::converter::find_field_case_insensitive;
 use crate::spec::{DeltaOperation, SaveMode};
 use crate::table::DeltaSnapshot;
 
@@ -160,7 +166,8 @@ async fn build_overwrite_if_plan(
         .clone()
         .to_dfschema()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let condition_expr = condition.expr.clone();
+    let condition_expr =
+        canonicalize_condition_expr_for_schema(condition.expr.clone(), table_schema.as_ref())?;
     let physical_condition = ctx
         .session()
         .create_physical_expr(condition_expr.clone().is_not_true(), &table_df_schema)?;
@@ -400,4 +407,99 @@ async fn build_old_data_plan(
     let filter_exec = Arc::new(FilterExec::try_new(condition, scan_exec)?);
 
     Ok(filter_exec)
+}
+
+pub(crate) fn canonicalize_condition_expr_for_schema(
+    expr: Expr,
+    schema: &ArrowSchema,
+) -> Result<Expr> {
+    expr.transform_up(|expr| match expr {
+        Expr::Column(mut col) => {
+            if let Some(field) = find_field_case_insensitive(schema.fields(), &col.name)?
+                && field.name().as_str() != col.name.as_str()
+            {
+                col.name = field.name().clone();
+                return Ok(Transformed::yes(Expr::Column(col)));
+            }
+            Ok(Transformed::no(Expr::Column(col)))
+        }
+        Expr::ScalarFunction(mut function) if function.func.inner().is::<GetFieldFunc>() => {
+            let Some((base, path_args)) = function.args.split_first_mut() else {
+                return Ok(Transformed::no(Expr::ScalarFunction(function)));
+            };
+            let mut current_field = resolve_expr_field(base, schema)?;
+            let mut changed = false;
+            for path_arg in path_args {
+                let Some(parent) = current_field else {
+                    break;
+                };
+                if is_variant_storage_field(parent) {
+                    break;
+                }
+                let ArrowDataType::Struct(children) = parent.data_type() else {
+                    break;
+                };
+                let name = match path_arg {
+                    Expr::Literal(
+                        ScalarValue::Utf8(Some(name))
+                        | ScalarValue::LargeUtf8(Some(name))
+                        | ScalarValue::Utf8View(Some(name)),
+                        _,
+                    ) => name,
+                    _ => break,
+                };
+                let Some(child) = find_field_case_insensitive(children, name)? else {
+                    break;
+                };
+                if child.name().as_str() != name.as_str() {
+                    *name = child.name().clone();
+                    changed = true;
+                }
+                current_field = Some(child);
+            }
+            if changed {
+                Ok(Transformed::yes(Expr::ScalarFunction(function)))
+            } else {
+                Ok(Transformed::no(Expr::ScalarFunction(function)))
+            }
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .map(|transformed| transformed.data)
+}
+
+fn resolve_expr_field<'a>(expr: &Expr, schema: &'a ArrowSchema) -> Result<Option<&'a Field>> {
+    match expr {
+        Expr::Column(col) => find_field_case_insensitive(schema.fields(), &col.name),
+        Expr::Alias(alias) => resolve_expr_field(&alias.expr, schema),
+        Expr::ScalarFunction(function) if function.func.inner().is::<GetFieldFunc>() => {
+            let Some((base, path_args)) = function.args.split_first() else {
+                return Ok(None);
+            };
+            let mut current_field = resolve_expr_field(base, schema)?;
+            for path_arg in path_args {
+                let Some(parent) = current_field else {
+                    return Ok(None);
+                };
+                if is_variant_storage_field(parent) {
+                    return Ok(None);
+                }
+                let ArrowDataType::Struct(children) = parent.data_type() else {
+                    return Ok(None);
+                };
+                let name = match path_arg {
+                    Expr::Literal(
+                        ScalarValue::Utf8(Some(name))
+                        | ScalarValue::LargeUtf8(Some(name))
+                        | ScalarValue::Utf8View(Some(name)),
+                        _,
+                    ) => name,
+                    _ => return Ok(None),
+                };
+                current_field = find_field_case_insensitive(children, name)?;
+            }
+            Ok(current_field)
+        }
+        _ => Ok(None),
+    }
 }

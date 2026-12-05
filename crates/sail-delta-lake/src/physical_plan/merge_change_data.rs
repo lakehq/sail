@@ -6,7 +6,7 @@ use datafusion::arrow::array::{
     Array, BooleanArray, Int32Array, Int64Array, StringArray, StructArray,
 };
 use datafusion::arrow::compute::filter_record_batch;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result};
 use sail_common_datafusion::datasource::{OPERATION_COLUMN, RowLevelOperationType};
@@ -82,27 +82,33 @@ pub(super) fn split_merge_change_data(
         } else {
             None
         };
-        let mut arrays = table_schema
-            .fields()
-            .iter()
-            .map(|field| {
-                let column = match preimage {
-                    Some(preimage) => preimage.column_by_name(field.name()),
-                    None => selected.column_by_name(field.name()),
-                };
-                column.cloned().ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "missing MERGE change column {}",
-                        field.name()
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut fields = Vec::with_capacity(table_schema.fields().len());
+        let mut arrays = Vec::with_capacity(table_schema.fields().len() + 1);
+        for field in table_schema.fields() {
+            let column = match preimage {
+                Some(preimage) => preimage.column_by_name(field.name()),
+                None => selected.column_by_name(field.name()),
+            }
+            .cloned()
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!("missing MERGE change column {}", field.name()))
+            })?;
+            let nullable = field.is_nullable() || column.null_count() > 0;
+            fields.push(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(column.data_type().clone())
+                    .with_nullable(nullable),
+            ));
+            arrays.push(column);
+        }
         arrays.push(Arc::new(StringArray::from_iter_values(
             std::iter::repeat_n(change_type, selected.num_rows()),
         )));
+        let batch_schema = Arc::new(Schema::new(fields));
         changes.push(RecordBatch::try_new(
-            change_data_schema(table_schema),
+            change_data_schema(&batch_schema),
             arrays,
         )?);
     }

@@ -37,7 +37,9 @@ use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 
 use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
-use crate::datasource::pruning::{arrow_type_contains_timestamp, widen_timestamp_max_scalar};
+use crate::datasource::pruning::{
+    arrow_type_contains_binary, arrow_type_contains_timestamp, widen_timestamp_max_scalar,
+};
 use crate::datasource::{DeltaScanConfig, create_object_store_url, partitioned_file_from_action};
 use crate::delta_log::LogStoreRef;
 use crate::schema::arrow_field_physical_name;
@@ -742,28 +744,39 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
                 Precision::Inexact(value)
             }
         };
-        let mut min_value = stats
-            .min_values
-            .get(field_name)
-            .and_then(|value| {
-                ScalarConverter::column_value_stat_to_arrow_scalar_value(value, field.data_type())
+        let (mut min_value, mut max_value) = if arrow_type_contains_binary(field.data_type()) {
+            (Precision::Absent, Precision::Absent)
+        } else {
+            let min_value = stats
+                .min_values
+                .get(field_name)
+                .and_then(|value| {
+                    ScalarConverter::column_value_stat_to_arrow_scalar_value(
+                        value,
+                        field.data_type(),
+                    )
                     .ok()
                     .flatten()
-            })
-            .filter(|value| !value.is_null())
-            .map(bound)
-            .unwrap_or(Precision::Absent);
-        let mut max_value = stats
-            .max_values
-            .get(field_name)
-            .and_then(|value| {
-                ScalarConverter::column_value_stat_to_arrow_scalar_value(value, field.data_type())
+                })
+                .filter(|value| !value.is_null())
+                .map(bound)
+                .unwrap_or(Precision::Absent);
+            let max_value = stats
+                .max_values
+                .get(field_name)
+                .and_then(|value| {
+                    ScalarConverter::column_value_stat_to_arrow_scalar_value(
+                        value,
+                        field.data_type(),
+                    )
                     .ok()
                     .flatten()
-            })
-            .filter(|value| !value.is_null())
-            .map(bound)
-            .unwrap_or(Precision::Absent);
+                })
+                .filter(|value| !value.is_null())
+                .map(bound)
+                .unwrap_or(Precision::Absent);
+            (min_value, max_value)
+        };
         let null_count = stats
             .null_count_value(field_name)
             .map(|value| {

@@ -60,7 +60,11 @@ use crate::delta_log::{
 use crate::options::r#gen::{DeltaReadOptions, DeltaWriteOptions};
 use crate::options::session_replace_where_constraint_check;
 use crate::physical_plan::DeltaTableReplacement;
-use crate::physical_plan::planner::{DeltaPhysicalPlanner, DeltaPlannerConfig, PlannerContext};
+use crate::physical_plan::planner::{
+    DeltaPhysicalPlanner, DeltaPlannerConfig, PlannerContext,
+    canonicalize_condition_expr_for_schema,
+};
+use crate::schema::converter::delta_name_eq;
 use crate::schema::manager::{canonicalize_partition_columns, is_check_constraint_property};
 use crate::schema::type_widening::alter_column_type as alter_delta_column_type;
 use crate::schema::{
@@ -211,9 +215,16 @@ impl DataSource for DeltaLakeSource {
             SinkMode::OverwriteIf { condition }
                 if session_replace_where_constraint_check(ctx.config())? =>
             {
+                let input_condition = ExprWithSource::new(
+                    canonicalize_condition_expr_for_schema(
+                        condition.expr.clone(),
+                        input.schema().as_arrow(),
+                    )?,
+                    condition.source.clone(),
+                );
                 apply_delta_check_constraint_filter(
                     input,
-                    &replace_where_constraints(condition),
+                    &replace_where_constraints(&input_condition),
                     None,
                 )?
             }
@@ -820,10 +831,7 @@ async fn plan_delta_write_inner(
     let pinned = if commits_existing_table {
         match snapshot_pins.as_deref() {
             Some(pins) => {
-                let pin_key = DeltaPinKey {
-                    table_url: table_url.clone(),
-                    catalog_managed: initial_catalog_managed,
-                };
+                let pin_key = DeltaPinKey::new(&table_url, initial_catalog_managed);
                 pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key)?
             }
             None => None,
@@ -839,10 +847,10 @@ async fn plan_delta_write_inner(
         || (commits_existing_table
             && match snapshot_pins.as_deref() {
                 Some(pins) => pins
-                    .get::<DeltaPinKey, DeltaSnapshot>(&DeltaPinKey {
-                        table_url: table_url.clone(),
-                        catalog_managed: !initial_catalog_managed,
-                    })?
+                    .get::<DeltaPinKey, DeltaSnapshot>(&DeltaPinKey::new(
+                        &table_url,
+                        !initial_catalog_managed,
+                    ))?
                     .is_some(),
                 None => false,
             });
@@ -1100,15 +1108,23 @@ async fn plan_delta_write_inner(
         }
     }
 
+    let overwrites_schema =
+        matches!(mode, PhysicalSinkMode::Overwrite) && delta_options.overwrite_schema;
     let partition_columns = match (&existing_partition_columns, &mode) {
         (
             Some(existing_partitions),
             PhysicalSinkMode::Append
             | PhysicalSinkMode::OverwriteIf { .. }
             | PhysicalSinkMode::OverwritePartitions,
-        ) if partition_by.is_empty() => existing_partitions.clone(),
+        ) if partition_by.is_empty()
+            || partition_columns_match(&partition_by, existing_partitions) =>
+        {
+            existing_partitions.clone()
+        }
         (Some(existing_partitions), PhysicalSinkMode::Overwrite)
-            if inherits_existing_partitions =>
+            if inherits_existing_partitions
+                || (!overwrites_schema
+                    && partition_columns_match(&partition_by, existing_partitions)) =>
         {
             existing_partitions.clone()
         }
@@ -3188,7 +3204,7 @@ fn delta_struct_types_match(
 ) -> bool {
     existing.fields().len() == new.fields().len()
         && existing.fields().zip(new.fields()).all(|(e, n)| {
-            e.name().eq_ignore_ascii_case(n.name())
+            delta_name_eq(e.name(), n.name())
                 && (!check_nullability || e.is_nullable() == n.is_nullable())
                 && delta_data_types_match(e.data_type(), n.data_type(), check_nullability)
         })
@@ -3219,12 +3235,14 @@ fn delta_data_types_match(
     }
 }
 
-// Exact-case matching is intentional: `merge_schemas` and `promote_field_types` are case-sensitive,
-// so accepting case-mismatched names here would silently add duplicate columns to `_delta_log`.
 fn delta_struct_is_merge_subset(existing: &StructType, new: &StructType) -> bool {
     new.fields().all(|n| {
-        existing
-            .field(n.name())
+        let mut matches = existing
+            .fields()
+            .filter(|e| delta_name_eq(e.name(), n.name()));
+        matches
+            .next()
+            .filter(|_| matches.next().is_none())
             .is_some_and(|e| delta_data_type_is_merge_subset(e.data_type(), n.data_type()))
     })
 }
@@ -3266,7 +3284,7 @@ fn struct_fields_partition_last<'a>(
     for field in schema.fields() {
         if !partition_columns
             .iter()
-            .any(|col| col.eq_ignore_ascii_case(field.name()))
+            .any(|col| delta_name_eq(col, field.name()))
         {
             non_partition.push(field);
         }
@@ -3274,7 +3292,7 @@ fn struct_fields_partition_last<'a>(
     for col in partition_columns {
         if let Some(field) = schema
             .fields()
-            .find(|field| field.name().eq_ignore_ascii_case(col))
+            .find(|field| delta_name_eq(field.name(), col))
         {
             partition.push(field);
         }
@@ -3298,7 +3316,7 @@ fn delta_top_level_fields_match(
     existing_fields.len() == existing.fields().len()
         && new_fields.len() == new.fields().len()
         && existing_fields.into_iter().zip(new_fields).all(|(e, n)| {
-            e.name().eq_ignore_ascii_case(n.name())
+            delta_name_eq(e.name(), n.name())
                 && (!check_nullability || e.is_nullable() == n.is_nullable())
                 && delta_data_types_match(e.data_type(), n.data_type(), check_nullability)
         })

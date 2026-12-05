@@ -23,7 +23,8 @@ use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 
 use super::DeltaSnapshot;
 use crate::datasource::pruning::{
-    arrow_type_contains_timestamp, widen_timestamp_max_scalar, widen_timestamp_max_stat,
+    arrow_type_contains_binary, arrow_type_contains_timestamp, is_binary_arrow_type,
+    widen_timestamp_max_scalar, widen_timestamp_max_stat,
 };
 use crate::schema::arrow_field_physical_name;
 use crate::spec::fields::{
@@ -268,8 +269,9 @@ impl<'a> SnapshotPruningStats<'a> {
         let array_ref = array.as_ref();
 
         if !array_ref.data_type().is_primitive() {
-            // Independent child extrema cannot be combined into a lexicographically valid Struct
-            // extremum. Nested leaves require a separate typed path consumer.
+            // Binary types are not skipping-eligible in Delta Lake, and independent child extrema
+            // cannot be combined into a lexicographically valid Struct extremum. Nested leaves
+            // require a separate typed path consumer.
             return Precision::Absent;
         }
 
@@ -411,7 +413,11 @@ impl<'a> SnapshotPruningStats<'a> {
             self.column_null_count(&physical_path)
         };
 
-        let min_value = if is_partition {
+        let skip_binary_bounds = !is_partition && is_binary_arrow_type(&data_type);
+
+        let min_value = if skip_binary_bounds {
+            Precision::Absent
+        } else if is_partition {
             self.partition_bounds(physical_path.first()?, AccumulatorType::Min)
         } else {
             self.column_bounds(STATS_FIELD_MIN_VALUES, &physical_path, AccumulatorType::Min)
@@ -426,7 +432,9 @@ impl<'a> SnapshotPruningStats<'a> {
             _ => min_value,
         };
 
-        let max_value = if is_partition {
+        let max_value = if skip_binary_bounds {
+            Precision::Absent
+        } else if is_partition {
             self.partition_bounds(physical_path.first()?, AccumulatorType::Max)
         } else {
             self.column_bounds(STATS_FIELD_MAX_VALUES, &physical_path, AccumulatorType::Max)
@@ -507,13 +515,6 @@ impl<'a> SnapshotPruningStats<'a> {
         let field = schema.field_with_name(&column.name).ok()?;
         let physical_name =
             arrow_field_physical_name(field, self.snapshot.effective_column_mapping_mode());
-        // See issue #1214. Binary type does not support natural order which is required for Datafusion to prune
-        if matches!(
-            field.data_type(),
-            ArrowDataType::Binary | ArrowDataType::LargeBinary | ArrowDataType::BinaryView
-        ) {
-            return None;
-        }
         if self
             .snapshot
             .metadata()
@@ -533,8 +534,19 @@ impl<'a> SnapshotPruningStats<'a> {
                 };
             return partition_values.column_by_name(physical_name).cloned();
         }
+        let is_min_or_max = matches!(stats_field, STATS_FIELD_MIN_VALUES | STATS_FIELD_MAX_VALUES);
+        // Binary columns are not skipping-eligible for min/max bounds in Delta Lake, while
+        // nullCount remains valid for IS NULL / IS NOT NULL pruning.
+        if is_min_or_max && is_binary_arrow_type(field.data_type()) {
+            return None;
+        }
 
-        nested_stats_column(self.stats, stats_field, &[physical_name.to_string()]).cloned()
+        let stats_column =
+            nested_stats_column(self.stats, stats_field, &[physical_name.to_string()])?;
+        if is_min_or_max && arrow_type_contains_binary(stats_column.data_type()) {
+            return None;
+        }
+        Some(Arc::clone(stats_column))
     }
 }
 

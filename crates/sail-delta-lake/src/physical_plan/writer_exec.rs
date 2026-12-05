@@ -17,7 +17,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::{SortOptions, filter_record_batch};
 use datafusion::arrow::datatypes::{
-    ArrowTimestampType, DataType, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
+    ArrowTimestampType, DataType, Field, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion::arrow::record_batch::RecordBatch;
@@ -37,11 +37,14 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::stream::{StreamExt, once};
 use object_store::{ObjectStore, ObjectStoreExt};
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
-use sail_common_datafusion::array::record_batch::cast_array_recursively;
+use sail_common_datafusion::array::record_batch::{
+    cast_array_recursively, cast_array_recursively_case_insensitive,
+};
 use sail_common_datafusion::catalog::{LakehouseExecutionContext, LakehouseOperation};
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
 };
+use sail_common_datafusion::variant::is_variant_storage_field;
 use url::Url;
 
 use crate::conversion::DeltaTypeConverter;
@@ -50,6 +53,7 @@ use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
     DeltaWriteContext, ExecCommitMeta, delta_action_schema, encode_actions,
 };
+use crate::schema::converter::{find_field_case_insensitive, find_field_index_case_insensitive};
 use crate::schema::{
     adapt_array_to_physical_field, column_mapping_metadata_only, column_mapping_mode,
     resolve_physical_partition_columns, without_column_mapping_metadata,
@@ -322,11 +326,61 @@ fn matching_nested_types(source: &DataType, target: &DataType) -> bool {
             | (DataType::List(_), DataType::List(_))
             | (DataType::LargeList(_), DataType::LargeList(_))
             | (DataType::FixedSizeList(_, _), DataType::FixedSizeList(_, _))
+            | (DataType::ListView(_), DataType::ListView(_))
+            | (DataType::LargeListView(_), DataType::LargeListView(_))
             | (DataType::Map(_, _), DataType::Map(_, _))
     )
 }
 
+fn validate_field_cast_safety_recursively(
+    source: &Field,
+    target: &Field,
+    path: &str,
+) -> Result<()> {
+    let source_is_variant = is_variant_storage_field(source);
+    let target_is_variant = is_variant_storage_field(target);
+    if source_is_variant || target_is_variant {
+        if (source_is_variant && target_is_variant)
+            || (target_is_variant && matches!(source.data_type(), DataType::Null))
+        {
+            return Ok(());
+        }
+        return Err(DataFusionError::Plan(format!(
+            "Unsafe cast for field '{path}': cannot cast between VARIANT and non-VARIANT types ('{}' -> '{}')",
+            source.data_type(),
+            target.data_type()
+        )));
+    }
+    validate_non_variant_cast_safety(source.data_type(), target.data_type(), path)
+}
+
+#[cfg(test)]
 fn validate_cast_safety_recursively(
+    source: &DataType,
+    target: &DataType,
+    path: &str,
+) -> Result<()> {
+    if source == target {
+        return Ok(());
+    }
+
+    let source_is_variant = sail_common_datafusion::variant::is_marked_variant_storage_type(source);
+    let target_is_variant = sail_common_datafusion::variant::is_marked_variant_storage_type(target);
+    if source_is_variant || target_is_variant {
+        if (source_is_variant && target_is_variant)
+            || (target_is_variant && matches!(source, DataType::Null))
+        {
+            return Ok(());
+        }
+        return Err(DataFusionError::Plan(format!(
+            "Unsafe cast for field '{path}': cannot cast between VARIANT and non-VARIANT types ('{source}' -> '{target}')"
+        )));
+    }
+
+    validate_non_variant_cast_safety(source, target, path)
+}
+
+fn validate_non_variant_cast_safety(
     source: &DataType,
     target: &DataType,
     path: &str,
@@ -338,13 +392,12 @@ fn validate_cast_safety_recursively(
     match (source, target) {
         (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
             for target_field in target_fields {
-                if let Some(source_field) = source_fields
-                    .iter()
-                    .find(|field| field.name() == target_field.name())
+                if let Some(source_field) =
+                    find_field_case_insensitive(source_fields, target_field.name())?
                 {
-                    validate_cast_safety_recursively(
-                        source_field.data_type(),
-                        target_field.data_type(),
+                    validate_field_cast_safety_recursively(
+                        source_field,
+                        target_field.as_ref(),
                         &format!("{path}.{}", target_field.name()),
                     )?;
                 }
@@ -352,26 +405,48 @@ fn validate_cast_safety_recursively(
             Ok(())
         }
         (DataType::List(source), DataType::List(target))
-        | (DataType::LargeList(source), DataType::LargeList(target)) => {
-            validate_cast_safety_recursively(
-                source.data_type(),
-                target.data_type(),
+        | (DataType::LargeList(source), DataType::LargeList(target))
+        | (DataType::ListView(source), DataType::ListView(target))
+        | (DataType::LargeListView(source), DataType::LargeListView(target)) => {
+            validate_field_cast_safety_recursively(
+                source.as_ref(),
+                target.as_ref(),
                 &format!("{path}[]"),
             )
         }
         (
             DataType::FixedSizeList(source, source_len),
             DataType::FixedSizeList(target, target_len),
-        ) if source_len == target_len => validate_cast_safety_recursively(
-            source.data_type(),
-            target.data_type(),
+        ) if source_len == target_len => validate_field_cast_safety_recursively(
+            source.as_ref(),
+            target.as_ref(),
             &format!("{path}[]"),
         ),
-        (DataType::Map(source, _), DataType::Map(target, _)) => validate_cast_safety_recursively(
-            source.data_type(),
-            target.data_type(),
-            &format!("{path}{{}}"),
-        ),
+        (DataType::Map(source, _), DataType::Map(target, _)) => {
+            if let (DataType::Struct(source_entries), DataType::Struct(target_entries)) =
+                (source.data_type(), target.data_type())
+                && let ([s_key, s_val], [t_key, t_val]) =
+                    (source_entries.as_ref(), target_entries.as_ref())
+            {
+                validate_field_cast_safety_recursively(
+                    s_key.as_ref(),
+                    t_key.as_ref(),
+                    &format!("{path}{{}}.{}", t_key.name()),
+                )?;
+                validate_field_cast_safety_recursively(
+                    s_val.as_ref(),
+                    t_val.as_ref(),
+                    &format!("{path}{{}}.{}", t_val.name()),
+                )?;
+                Ok(())
+            } else {
+                validate_field_cast_safety_recursively(
+                    source.as_ref(),
+                    target.as_ref(),
+                    &format!("{path}{{}}"),
+                )
+            }
+        }
         _ => DeltaTypeConverter::validate_cast_safety(source, target, path),
     }
 }
@@ -657,15 +732,19 @@ impl ExecutionPlan for DeltaWriterExec {
         // TODO(optimizer): Reduce the cost of meeting this ordering requirement.
         // Goal: avoid unnecessary `SortExec` when we can prove the input is already ordered
         // (or sufficiently grouped) by the partition key.
+        let input_schema = self.input.schema();
         let mut sort_exprs: Vec<PhysicalSortExpr> =
             Vec::with_capacity(self.partition_columns.len());
         for name in &self.partition_columns {
-            let idx = match self.input.schema().index_of(name) {
-                Ok(i) => i,
-                Err(_) => return vec![None],
+            let Ok(Some(idx)) = find_field_index_case_insensitive(input_schema.fields(), name)
+            else {
+                return vec![None];
+            };
+            let Some(field) = input_schema.fields().get(idx) else {
+                return vec![None];
             };
             sort_exprs.push(PhysicalSortExpr {
-                expr: Arc::new(Column::new(name, idx)),
+                expr: Arc::new(Column::new(field.name(), idx)),
                 options: SortOptions {
                     descending: false,
                     nulls_first: false,
@@ -1465,13 +1544,22 @@ impl DeltaWriterExec {
                 .map(|field| field.name().as_str())
                 .unwrap_or_else(|| final_field.name());
 
-            match batch_schema.column_with_name(lookup_name) {
-                Some((batch_index, _)) => {
-                    let batch_column = batch.column(batch_index);
+            match find_field_index_case_insensitive(batch_schema.fields(), lookup_name)? {
+                Some(batch_index) => {
+                    let batch_field = batch_schema.fields().get(batch_index).ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "batch field index {batch_index} out of bounds for '{lookup_name}'"
+                        ))
+                    })?;
+                    let batch_column = batch.columns().get(batch_index).ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "batch column index {batch_index} out of bounds for '{lookup_name}'"
+                        ))
+                    })?;
                     let validation_field = logical_field.unwrap_or(final_field);
-                    validate_cast_safety_recursively(
-                        batch_column.data_type(),
-                        validation_field.data_type(),
+                    validate_field_cast_safety_recursively(
+                        batch_field.as_ref(),
+                        validation_field.as_ref(),
                         validation_field.name(),
                     )?;
 
@@ -1540,7 +1628,13 @@ impl DeltaWriterExec {
                                     )
                                     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
                                 }
-                                _ => cast_array_recursively(batch_column, final_field.data_type())?,
+                                _ if is_variant_storage_field(final_field) => {
+                                    cast_array_recursively(batch_column, final_field.data_type())?
+                                }
+                                _ => cast_array_recursively_case_insensitive(
+                                    batch_column,
+                                    final_field.data_type(),
+                                )?,
                             };
                         adapted_columns.push(casted_column);
                     }
@@ -1618,18 +1712,24 @@ fn accumulate_identity_candidates(
     steps: &HashMap<String, i64>,
     candidates: &mut HashMap<String, Option<i64>>,
 ) -> Result<()> {
+    let schema = batch.schema();
     for (name, candidate) in candidates {
-        let values = batch
-            .column_by_name(name)
+        let values = find_field_index_case_insensitive(schema.fields(), name)?
+            .and_then(|index| batch.columns().get(index))
             .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
             .ok_or_else(|| {
                 DataFusionError::Execution(format!(
                     "missing BIGINT identity column `{name}` in accepted batch"
                 ))
             })?;
+        let step = steps.get(name).copied().ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "missing identity step metadata for column `{name}`"
+            ))
+        })?;
         for value in values.iter().flatten() {
             *candidate = Some(match *candidate {
-                Some(current) if steps[name] > 0 => current.max(value),
+                Some(current) if step > 0 => current.max(value),
                 Some(current) => current.min(value),
                 None => value,
             });

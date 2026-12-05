@@ -30,8 +30,8 @@ use sail_common_datafusion::catalog::delta::{
     DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DeltaCatalogCommit,
 };
 use sail_common_datafusion::catalog::{
-    CommitAuthority, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement, TableStatus,
-    TableStorageCredentials, identity_partition_fields,
+    CatalogPartitionField, CommitAuthority, DatabaseStatus, TableColumnStatus, TableKind,
+    TableReplacement, TableStatus, TableStorageCredentials,
 };
 use sail_common_datafusion::variant::{
     is_marked_variant_storage_type, with_variant_extension_if_marked_storage,
@@ -285,9 +285,14 @@ impl UnityCatalogProvider {
         let schema = table_schema_name.unwrap_or(schema_name.to_string());
         let database = vec![catalog, schema];
 
-        let mut partition_by: Vec<String> = vec![];
+        let mut partition_by: Vec<(i32, String)> = vec![];
         // If all partition indices are 0, treat the table as unpartitioned.
-        // This can happen in the Unity Catalog endpoint in OneLake.
+        // This happens in Microsoft OneLake's Unity Catalog endpoint, which reports
+        // `partition_index: 0` on every column of an unpartitioned table. Keeping this
+        // heuristic even for single-column tables is safe because both Spark
+        // (`ALL_PARTITION_COLUMNS_NOT_ALLOWED`) and Delta
+        // (`DELTA_CANNOT_USE_ALL_COLUMNS_FOR_PARTITION`) forbid partitioning a table by
+        // all of its columns.
         let columns = columns.unwrap_or_default();
         let ignore_partition_index =
             !columns.is_empty() && columns.iter().all(|col| col.partition_index == Some(0));
@@ -312,10 +317,10 @@ impl UnityCatalogProvider {
                 } else {
                     partition_index
                 };
-                if partition_index.is_some()
+                if let Some(index) = partition_index
                     && let Some(col_name) = &name
                 {
-                    partition_by.push(col_name.to_string());
+                    partition_by.push((index, col_name.clone()));
                 }
                 let name = name.unwrap_or_default();
                 let data_type = unity_type_to_data_type(
@@ -358,6 +363,14 @@ impl UnityCatalogProvider {
             .collect::<Vec<_>>()
             .into_iter()
             .collect::<CatalogResult<Vec<_>>>();
+        partition_by.sort_by_key(|(idx, _)| *idx);
+        let partition_by: Vec<CatalogPartitionField> = partition_by
+            .into_iter()
+            .map(|(_, column)| CatalogPartitionField {
+                column,
+                transform: None,
+            })
+            .collect();
 
         let format = data_source_format
             .map(|f| f.to_string().to_lowercase())
@@ -426,7 +439,7 @@ impl UnityCatalogProvider {
                 constraints: vec![],
                 location: storage_location,
                 format,
-                partition_by: identity_partition_fields(&partition_by),
+                partition_by,
                 sort_by: vec![],
                 bucket_by: None,
                 properties,

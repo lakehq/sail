@@ -555,9 +555,6 @@ def test_column_mapped_append_and_overwrite(spark: SparkSession, table_pair: _Ta
     table_pair.assert_same()
 
 
-@pytest.mark.xfail(
-    reason="replaceWhere fails with mismatched nested types in the union, also without column mapping", strict=True
-)
 def test_column_mapped_replace_where(spark: SparkSession, table_pair: _TablePair) -> None:
     replacement = [_row(11, "g1", a=11, b="replaced", c=110)]
     options = {"partitionBy": "grp"} if table_pair.partitioned else {}
@@ -604,9 +601,6 @@ def test_column_mapped_schema_evolution_non_nullable_nested_field(spark: SparkSe
     table_pair.assert_same()
 
 
-@pytest.mark.xfail(
-    reason="setting a struct column to NULL fails a type check, also without column mapping", strict=True
-)
 def test_column_mapped_update_struct_to_null(table_pair: _TablePair) -> None:
     table_pair.sql("UPDATE {t} SET s = NULL WHERE id = 1")
     table_pair.assert_same()

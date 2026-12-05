@@ -8,7 +8,9 @@ use datafusion::common::Result;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::CastExpr;
 use datafusion_common::DataFusionError;
-use indexmap::IndexMap;
+use sail_common_datafusion::variant::is_variant_storage_field;
+
+use crate::schema::converter::{CaseInsensitiveFieldIndex, validate_no_duplicate_fields_in_struct};
 
 /// Shared type conversion utilities for Delta Lake operations.
 #[derive(Debug)]
@@ -44,26 +46,52 @@ impl DeltaTypeConverter {
         let table_type = table_field.data_type();
         let input_type = input_field.data_type();
 
+        let table_is_variant = is_variant_storage_field(table_field);
+        let input_is_variant = is_variant_storage_field(input_field);
+        if table_is_variant || input_is_variant {
+            if table_is_variant && (input_is_variant || matches!(input_type, DataType::Null)) {
+                return Ok(table_field.clone());
+            }
+            return Err(DataFusionError::Plan(format!(
+                "Schema evolution failed: incompatible types for field '{}'. Cannot merge from {:?} to {:?}. Consider using overwriteSchema=true if you want to replace the schema entirely.",
+                table_field.name(),
+                table_type,
+                input_type
+            )));
+        }
+
         if table_type == input_type {
             return Ok(table_field.clone());
         }
 
         let merged_type = match (table_type, input_type) {
             (DataType::Struct(table_fields), DataType::Struct(input_fields)) => {
-                let mut merged_fields: IndexMap<&str, Field> = table_fields
-                    .iter()
-                    .map(|f| (f.name().as_str(), f.as_ref().clone()))
-                    .collect();
+                let parent_path = [table_field.name().clone()];
+                let table_index = CaseInsensitiveFieldIndex::try_new(
+                    table_fields,
+                    &parent_path,
+                    "the table schema",
+                )?;
+                validate_no_duplicate_fields_in_struct(
+                    input_fields,
+                    &parent_path,
+                    "the data to save",
+                )?;
+                let mut merged_children: Vec<Field> =
+                    table_fields.iter().map(|f| f.as_ref().clone()).collect();
                 for inf in input_fields {
-                    let name = inf.name().as_str();
-                    if let Some(existing) = merged_fields.get(name).cloned() {
-                        let merged_child = Self::promote_field_types(&existing, inf.as_ref())?;
-                        merged_fields.insert(name, merged_child);
+                    if let Some(idx) = table_index.find(table_fields, inf.name())? {
+                        let existing = merged_children.get_mut(idx).ok_or_else(|| {
+                            DataFusionError::Internal(format!(
+                                "Field index {idx} out of bounds while merging struct '{}'",
+                                table_field.name()
+                            ))
+                        })?;
+                        *existing = Self::promote_field_types(existing, inf.as_ref())?;
                     } else {
-                        merged_fields.insert(name, inf.as_ref().clone());
+                        merged_children.push(inf.as_ref().clone());
                     }
                 }
-                let merged_children: Vec<Field> = merged_fields.into_values().collect();
                 Some(DataType::Struct(merged_children.into()))
             }
             (DataType::List(table_elem), DataType::List(input_elem)) => {
@@ -75,6 +103,16 @@ impl DeltaTypeConverter {
                 let merged_elem =
                     Self::promote_field_types(table_elem.as_ref(), input_elem.as_ref())?;
                 Some(DataType::LargeList(Arc::new(merged_elem)))
+            }
+            (DataType::ListView(table_elem), DataType::ListView(input_elem)) => {
+                let merged_elem =
+                    Self::promote_field_types(table_elem.as_ref(), input_elem.as_ref())?;
+                Some(DataType::ListView(Arc::new(merged_elem)))
+            }
+            (DataType::LargeListView(table_elem), DataType::LargeListView(input_elem)) => {
+                let merged_elem =
+                    Self::promote_field_types(table_elem.as_ref(), input_elem.as_ref())?;
+                Some(DataType::LargeListView(Arc::new(merged_elem)))
             }
             (
                 DataType::FixedSizeList(table_elem, t_len),

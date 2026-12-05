@@ -14,6 +14,7 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common::spec;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::DeltaCatalogManaged;
 use sail_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
@@ -22,6 +23,7 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::schema::rename_schema;
+use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
 use sail_logical_plan::check_constraints::{
@@ -39,7 +41,7 @@ const DELTA_CHECK_CONSTRAINT_PREFIX: &str = "delta.constraints.";
 const DELTA_INVARIANTS_METADATA_KEY: &str = "delta.invariants";
 
 #[derive(Clone, Debug)]
-struct DeltaCheckConstraint {
+pub(super) struct DeltaCheckConstraint {
     name: String,
     expression: String,
     violation: DeltaConstraintViolation,
@@ -64,7 +66,7 @@ impl PlanResolver<'_> {
             .filter_map(|field| {
                 info.columns
                     .iter()
-                    .find(|column| column.name.eq_ignore_ascii_case(field.name()))
+                    .find(|column| spark_case_insensitive_name_eq(&column.name, field.name()))
                     .and_then(|column| column.generated_always_as.as_deref())
                     .map(|expression| (field, expression))
             })
@@ -221,12 +223,17 @@ impl PlanResolver<'_> {
             }
         };
 
+        let merge_schema = Self::has_truthy_option(&info.options, &["mergeSchema", "merge_schema"]);
+        let partition_by = metadata.partition_by.unwrap_or_default();
         let columns = metadata
             .schema
             .fields()
             .iter()
             .map(|field| {
                 let features = ColumnFeatures::from_field(field);
+                let is_partition = partition_by
+                    .iter()
+                    .any(|part| spark_case_insensitive_name_eq(&part.column, field.name()));
                 TableColumnStatus {
                     metadata: field
                         .metadata()
@@ -240,7 +247,7 @@ impl PlanResolver<'_> {
                     default: features.current_default(),
                     generated_always_as: features.generation_expression(),
                     identity: features.identity(),
-                    is_partition: false,
+                    is_partition,
                     is_bucket: false,
                     is_cluster: false,
                 }
@@ -249,7 +256,7 @@ impl PlanResolver<'_> {
         let constraints = delta_constraints_from_schema_and_properties(
             metadata.schema.fields().iter().map(|field| field.as_ref()),
             &metadata.properties,
-        );
+        )?;
         let has_column_expressions = columns.iter().any(|column| {
             column.generated_always_as.is_some()
                 || column.default.is_some()
@@ -269,20 +276,29 @@ impl PlanResolver<'_> {
             columns,
             location: Some(path),
             format: format.to_string(),
-            partition_by: vec![],
+            partition_by,
             sort_by: vec![],
             bucket_by: None,
             properties: metadata.properties,
             write_options: vec![],
         };
+        Self::validate_delta_partition_columns_present(&input, &table_info)?;
         info.identity_columns_to_track
-            .extend(Self::omitted_identity_columns(
+            .extend(Self::omitted_identity_columns_with_options(
                 &input,
                 &WriteColumnMatch::ByName,
                 &table_info,
+                merge_schema,
             )?);
         let input = self
-            .rewrite_write_input(input, WriteColumnMatch::ByName, &table_info, state)
+            .rewrite_write_input_with_column_expressions(
+                input,
+                WriteColumnMatch::ByName,
+                &table_info,
+                merge_schema,
+                info.sql_insert,
+                state,
+            )
             .await?;
         self.apply_delta_check_constraints(input, constraints, state)
             .await
@@ -499,7 +515,7 @@ impl PlanResolver<'_> {
             .map(|(field, name)| field.as_ref().clone().with_name(name))
             .collect::<Vec<_>>();
         let constraints =
-            delta_constraints_from_schema_and_properties(target_fields.iter(), &properties);
+            delta_constraints_from_schema_and_properties(target_fields.iter(), &properties)?;
         self.resolve_delta_check_constraints(constraints, target_schema, state)
             .await
     }
@@ -562,7 +578,7 @@ impl PlanResolver<'_> {
         Ok(out)
     }
 
-    async fn apply_delta_check_constraints(
+    pub(super) async fn apply_delta_check_constraints(
         &self,
         input: LogicalPlan,
         constraints: Vec<DeltaCheckConstraint>,
@@ -640,26 +656,23 @@ impl PlanResolver<'_> {
         Ok(out)
     }
 
-    async fn delta_constraints_from_table_info(
+    pub(super) async fn delta_constraints_from_table_info(
         &self,
         info: &TableInfo,
         state: &PlanResolverState,
     ) -> PlanResult<Vec<DeltaCheckConstraint>> {
         if let Some(metadata) = self.infer_existing_delta_metadata(info, state).await? {
-            return Ok(delta_constraints_from_schema_and_properties(
+            return delta_constraints_from_schema_and_properties(
                 metadata.schema.fields().iter().map(|field| field.as_ref()),
                 &metadata.properties,
-            ));
+            );
         }
         let schema = info
             .columns
             .iter()
             .map(|column| column.field())
             .collect::<Vec<_>>();
-        Ok(delta_constraints_from_schema_and_properties(
-            schema.iter(),
-            &info.properties,
-        ))
+        delta_constraints_from_schema_and_properties(schema.iter(), &info.properties)
     }
 
     async fn infer_existing_delta_metadata(
@@ -763,31 +776,58 @@ fn delta_check_constraints_from_properties(
 fn delta_constraints_from_schema_and_properties<'a>(
     fields: impl IntoIterator<Item = &'a Field>,
     properties: &[(String, String)],
-) -> Vec<DeltaCheckConstraint> {
+) -> PlanResult<Vec<DeltaCheckConstraint>> {
     let mut constraints = delta_check_constraints_from_properties(properties);
+    let mut parents = Vec::new();
     for field in fields {
-        let column_name = field.name().clone();
-        if !field.is_nullable() {
-            constraints.push(DeltaCheckConstraint {
-                name: format!("{column_name} NOT NULL"),
-                expression: format!("{} IS NOT NULL", quote_delta_identifier(&column_name)),
-                violation: DeltaConstraintViolation::NotNull {
-                    column: column_name.clone(),
-                },
-            });
-        }
-        if let Some(expression) = delta_invariant_expression(field) {
-            constraints.push(DeltaCheckConstraint {
-                name: format!("{column_name} INVARIANT"),
-                expression,
-                violation: DeltaConstraintViolation::Invariant {
-                    column: column_name,
-                },
-            });
-        }
+        collect_field_constraints(field, &mut parents, &mut constraints)?;
     }
     constraints.sort_by_key(|a| a.name.to_lowercase());
-    constraints
+    Ok(constraints)
+}
+
+fn collect_field_constraints(
+    field: &Field,
+    parents: &mut Vec<String>,
+    constraints: &mut Vec<DeltaCheckConstraint>,
+) -> PlanResult<()> {
+    parents.push(field.name().clone());
+    let column_name = parents.join(".");
+    if !field.is_nullable() {
+        let qualified = parents
+            .iter()
+            .map(|part| quote_delta_identifier(part))
+            .collect::<Vec<_>>()
+            .join(".");
+        constraints.push(DeltaCheckConstraint {
+            name: format!("{column_name} NOT NULL"),
+            expression: format!("{qualified} IS NOT NULL"),
+            violation: DeltaConstraintViolation::NotNull {
+                column: column_name.clone(),
+            },
+        });
+    }
+    if let Some(expression) = delta_invariant_expression(field, &column_name)? {
+        constraints.push(DeltaCheckConstraint {
+            name: format!("{column_name} INVARIANT"),
+            expression,
+            violation: DeltaConstraintViolation::Invariant {
+                column: column_name,
+            },
+        });
+    }
+    // Recurse into Struct fields only (matching Delta `Invariants.getFromSchema`
+    // with `checkComplexTypes = false`), skipping Variant storage structs whose
+    // internal `metadata`/`value` fields are non-nullable implementation details.
+    if !is_variant_storage_field(field)
+        && let DataType::Struct(children) = field.data_type()
+    {
+        for child in children {
+            collect_field_constraints(child.as_ref(), parents, constraints)?;
+        }
+    }
+    parents.pop();
+    Ok(())
 }
 
 fn upsert_delta_check_constraints(
@@ -853,29 +893,38 @@ fn quote_delta_identifier(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-fn delta_invariant_expression(field: &Field) -> Option<String> {
-    fn expression_from_value(value: &serde_json::Value) -> Option<String> {
-        if let serde_json::Value::String(inner) = value {
-            return serde_json::from_str::<serde_json::Value>(inner)
-                .ok()
-                .and_then(|value| expression_from_value(&value))
-                .or_else(|| Some(inner.clone()));
+fn delta_invariant_expression(field: &Field, column_name: &str) -> PlanResult<Option<String>> {
+    let Some(raw) = field.metadata().get(DELTA_INVARIANTS_METADATA_KEY) else {
+        return Ok(None);
+    };
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
+        PlanError::invalid(format!(
+            "[DELTA_UNRECOGNIZED_INVARIANT] Invalid `{DELTA_INVARIANTS_METADATA_KEY}` metadata on column `{column_name}`: {e}"
+        ))
+    })?;
+    let value = match parsed {
+        serde_json::Value::String(inner) => {
+            serde_json::from_str::<serde_json::Value>(&inner).map_err(|_| {
+                PlanError::invalid(format!(
+                    "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized `{DELTA_INVARIANTS_METADATA_KEY}` metadata on column `{column_name}`: {raw}"
+                ))
+            })?
         }
-        value
-            .get("expression")?
-            .get("expression")?
-            .as_str()
-            .map(ToString::to_string)
-    }
-
-    field
-        .metadata()
-        .get(DELTA_INVARIANTS_METADATA_KEY)
-        .and_then(|raw| {
-            serde_json::from_str::<serde_json::Value>(raw)
-                .ok()
-                .and_then(|value| expression_from_value(&value))
-        })
+        other => other,
+    };
+    let expression = value
+        .as_object()
+        .and_then(|obj| obj.get("expression"))
+        .and_then(|expr| expr.as_object())
+        .and_then(|expr| expr.get("expression"))
+        .and_then(|expr| expr.as_str())
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            PlanError::invalid(format!(
+                "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized `{DELTA_INVARIANTS_METADATA_KEY}` metadata on column `{column_name}`: {raw}"
+            ))
+        })?;
+    Ok(Some(expression))
 }
 
 pub(super) fn parse_delta_generation_expr(gen_expr_str: &str) -> PlanResult<spec::Expr> {
