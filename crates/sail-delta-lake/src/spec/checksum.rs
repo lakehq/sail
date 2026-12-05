@@ -21,11 +21,15 @@ pub(crate) fn parse_checksum_domain_metadata(
     Some(map)
 }
 
-pub(crate) fn format_checksum_domain_metadata(
+pub(crate) fn format_checksum_domain_metadata<'a>(
     protocol: &Protocol,
-    domains: impl IntoIterator<Item = DomainMetadata>,
+    domains: impl IntoIterator<Item = &'a DomainMetadata>,
 ) -> Option<Vec<DomainMetadata>> {
-    let mut domain_metadata: Vec<_> = domains.into_iter().filter(|d| !d.removed).collect();
+    let mut domain_metadata: Vec<_> = domains
+        .into_iter()
+        .filter(|d| !d.removed)
+        .cloned()
+        .collect();
     domain_metadata.sort_by(|left, right| left.domain.cmp(&right.domain));
     (protocol.may_have_domain_metadata() || !domain_metadata.is_empty()).then_some(domain_metadata)
 }
