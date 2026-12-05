@@ -22,6 +22,7 @@ from pysail.testing._dev.cloud_http_harness import CloudHttpHarness, FaultRule
 from pysail.testing._dev.isolated_server import isolated_spark_connect_server
 from pysail.testing.spark.session import spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.tests._dev.spark.delta.utils import _table_name
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -204,7 +205,7 @@ def test_s3_clustering_insert_412_rejects_concurrent_clustering_domain_metadata(
     cloud, spark = clean_s3
     prefix = f"clust_conflict_{uuid.uuid4().hex[:8]}"
     uri = _s3_uri(prefix)
-    table_name = f"s3_clust_conflict_{uuid.uuid4().hex[:8]}"
+    table_name = _table_name("s3_clust_conflict")
 
     spark.sql(
         f"CREATE TABLE {table_name} (id BIGINT, region STRING) USING delta LOCATION '{escape_sql_string_literal(uri)}'"
@@ -311,7 +312,7 @@ def test_s3_create_table_412_bootstrap_same_configuration_for_create(
     def _winner_v0_from_attempt(req_body: bytes, mutate_config: Any) -> bytes:
         actions = [json.loads(line) for line in req_body.decode("utf-8").splitlines() if line.strip()]
         protocol = next(a["protocol"] for a in actions if "protocol" in a)
-        metadata = json.loads(json.dumps(next(a["metaData"] for a in actions if "metaData" in a)))
+        metadata = next(a["metaData"] for a in actions if "metaData" in a)
         metadata["id"] = str(uuid.uuid4())
         mutate_config(metadata["configuration"])
         winner = [
