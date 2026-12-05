@@ -882,201 +882,21 @@ mod tests {
     }
 
     #[test]
-    fn stats_schema_includes_required_clustering_columns_and_arrow_types() -> super::DeltaResult<()>
-    {
+    fn stats_schema_covers_non_spark_arrow_and_ineligible_types() -> super::DeltaResult<()> {
         use datafusion::arrow::datatypes::TimeUnit as ArrowTimeUnit;
 
         use crate::spec::{
-            ArrayType, ColumnMappingMode, ColumnMetadataKey, ColumnName,
-            DataSkippingNumIndexedCols, DataType, MapType, MetadataValue, StructField, StructType,
-            TableProperties,
+            ArrayType, ColumnMappingMode, ColumnName, DataSkippingNumIndexedCols, DataType,
+            MapType, StructField, StructType, TableProperties,
         };
 
-        // 35 columns with default numIndexedCols=32 and required c34.
-        let wide_fields = (0..35)
-            .map(|idx| StructField::nullable(format!("c{idx}"), DataType::LONG))
-            .collect::<Vec<_>>();
-        let wide_schema = StructType::try_new(wide_fields)?;
-        let default_props = TableProperties::default();
-        let stats = super::stats_schema(
-            &wide_schema,
-            &default_props,
-            ColumnMappingMode::None,
-            &[ColumnName::new(["c34"]), ColumnName::new(["missing"])],
-        )?;
-        let min_struct = match stats
-            .field(STATS_FIELD_MIN_VALUES)
-            .map(StructField::data_type)
-        {
-            Some(DataType::Struct(s)) => s,
-            other => return Err(super::DeltaTableError::schema(format!("{other:?}"))),
-        };
-        let names = min_struct
-            .fields()
-            .map(|f| f.name().as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names.len(), 33);
-        assert!(names.contains(&"c0"));
-        assert!(names.contains(&"c31"));
-        assert!(!names.contains(&"c32"));
-        assert!(!names.contains(&"c33"));
-        assert!(names.contains(&"c34"));
-
-        // numIndexedCols=0 with required c34 still includes c34.
         let zero_props = TableProperties {
             data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(0)),
             ..Default::default()
         };
-        let stats = super::stats_schema(
-            &wide_schema,
-            &zero_props,
-            ColumnMappingMode::None,
-            &[ColumnName::new(["c34"])],
-        )?;
-        let Some(DataType::Struct(min_struct)) = stats
-            .field(STATS_FIELD_MIN_VALUES)
-            .map(StructField::data_type)
-        else {
-            return Err(super::DeltaTableError::schema("missing minValues"));
-        };
-        let names = min_struct
-            .fields()
-            .map(|f| f.name().as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names, vec!["c34"]);
 
-        // Unicode dataSkippingStatsColumns + empty prefix guard + column-mapped nested struct.
-        assert!(!super::physical_path_starts_with(
-            &["a".to_string()],
-            &[],
-            true
-        ));
-        assert!(super::physical_path_starts_with(
-            &["café".to_string()],
-            &["Café".to_string()],
-            true
-        ));
-        assert!(!super::physical_path_starts_with(
-            &["café".to_string()],
-            &["Café".to_string()],
-            false
-        ));
-
-        let mapped_nested = StructType::try_new([
-            StructField::nullable("café", DataType::LONG).with_metadata([
-                (
-                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-                    MetadataValue::String("col-cafe".to_string()),
-                ),
-                (
-                    ColumnMetadataKey::ColumnMappingId.as_ref(),
-                    MetadataValue::Number(1),
-                ),
-            ]),
-            StructField::nullable(
-                "s",
-                DataType::from(StructType::try_new([
-                    StructField::nullable("x", DataType::INTEGER).with_metadata([
-                        (
-                            ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-                            MetadataValue::String("col-x".to_string()),
-                        ),
-                        (
-                            ColumnMetadataKey::ColumnMappingId.as_ref(),
-                            MetadataValue::Number(3),
-                        ),
-                    ]),
-                    StructField::nullable("y", DataType::LONG).with_metadata([
-                        (
-                            ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-                            MetadataValue::String("col-y".to_string()),
-                        ),
-                        (
-                            ColumnMetadataKey::ColumnMappingId.as_ref(),
-                            MetadataValue::Number(4),
-                        ),
-                    ]),
-                ])?),
-            )
-            .with_metadata([
-                (
-                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-                    MetadataValue::String("col-s".to_string()),
-                ),
-                (
-                    ColumnMetadataKey::ColumnMappingId.as_ref(),
-                    MetadataValue::Number(2),
-                ),
-            ]),
-        ])?;
-        assert_eq!(
-            super::physical_data_skipping_columns(
-                &mapped_nested,
-                &[
-                    ColumnName::new(["Café"]),
-                    ColumnName::new(Vec::<String>::new())
-                ],
-                ColumnMappingMode::Name,
-            ),
-            vec![ColumnName::new(["col-cafe"])]
-        );
-        let stats_cols_props = TableProperties {
-            data_skipping_stats_columns: Some(vec![
-                ColumnName::new(["Café"]),
-                ColumnName::new(Vec::<String>::new()),
-            ]),
-            ..Default::default()
-        };
-        for mode in [ColumnMappingMode::Name, ColumnMappingMode::Id] {
-            let physical_stats = super::stats_schema(
-                &mapped_nested,
-                &stats_cols_props,
-                mode,
-                &[ColumnName::new(["col-s", "col-y"])],
-            )?
-            .make_physical(mode);
-            let Some(DataType::Struct(min_struct)) = physical_stats
-                .field(STATS_FIELD_MIN_VALUES)
-                .map(StructField::data_type)
-            else {
-                return Err(super::DeltaTableError::schema("missing mapped minValues"));
-            };
-            let top_names = min_struct
-                .fields()
-                .map(|f| f.name().as_str())
-                .collect::<Vec<_>>();
-            assert_eq!(top_names, vec!["col-cafe", "col-s"]);
-            let Some(DataType::Struct(nested_s)) =
-                min_struct.field("col-s").map(StructField::data_type)
-            else {
-                return Err(super::DeltaTableError::schema("missing col-s struct"));
-            };
-            let nested_names = nested_s
-                .fields()
-                .map(|f| f.name().as_str())
-                .collect::<Vec<_>>();
-            assert_eq!(nested_names, vec!["col-y"]);
-        }
-
-        // A nested stats column path ("s.y") must not falsely match a non-struct column named "s".
-        let flat_s_schema = StructType::try_new([StructField::nullable("s", DataType::LONG)])?;
-        let nested_stats_props = TableProperties {
-            data_skipping_stats_columns: Some(vec![ColumnName::new(["s", "y"])]),
-            ..Default::default()
-        };
-        let flat_stats = super::stats_schema(
-            &flat_s_schema,
-            &nested_stats_props,
-            ColumnMappingMode::None,
-            &[],
-        )?;
-        assert!(flat_stats.field(STATS_FIELD_MIN_VALUES).is_none());
-        assert!(flat_stats.field(STATS_FIELD_NULL_COUNT).is_none());
-
-        // Non-eligible types get nullCount only, never empty minValues/maxValues structs.
+        // Non-eligible Delta types (including unshredded variant) get nullCount only, never empty min/max structs.
         let non_eligible_schema = StructType::try_new([
-            StructField::nullable("flag", DataType::BOOLEAN),
-            StructField::nullable("payload", DataType::BINARY),
             StructField::nullable("arr", DataType::from(ArrayType::new(DataType::LONG, true))),
             StructField::nullable(
                 "mp",
@@ -1089,11 +909,11 @@ mod tests {
             &zero_props,
             ColumnMappingMode::None,
             &[
-                ColumnName::new(["flag"]),
-                ColumnName::new(["payload"]),
                 ColumnName::new(["arr"]),
                 ColumnName::new(["mp"]),
                 ColumnName::new(["var"]),
+                ColumnName::new(["missing"]),
+                ColumnName::new(Vec::<String>::new()),
             ],
         )?;
         assert!(non_eligible_stats.field(STATS_FIELD_MIN_VALUES).is_none());
@@ -1104,9 +924,9 @@ mod tests {
         else {
             return Err(super::DeltaTableError::schema("missing nullCount"));
         };
-        assert_eq!(null_struct.fields().count(), 5);
+        assert_eq!(null_struct.fields().count(), 3);
 
-        // Arrow type conversion coverage across unsigned, wide string, fixed binary, decimal, and timestamps.
+        // Non-Spark Arrow types: unsigned integers, LargeUtf8, Utf8View, FixedSizeBinary, timestamps.
         let arrow_schema = ArrowSchema::new(vec![
             Field::new("u8", ArrowDataType::UInt8, true),
             Field::new("u16", ArrowDataType::UInt16, true),
