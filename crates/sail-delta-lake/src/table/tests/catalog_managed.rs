@@ -2585,7 +2585,7 @@ async fn write_staged_unity_table(
     assert!(stores.contains(&table_url, &owner));
     let mut context = LakehouseExecutionContext::catalog_table_context(
         CatalogProviderId("unity".into()),
-        table,
+        table.clone(),
         CatalogTableIdentity {
             table_id: Some("table-id".into()),
             table_uri: Some(table_url.to_string()),
@@ -2594,6 +2594,9 @@ async fn write_staged_unity_table(
         LakehouseFormat::Delta,
         LakehouseAuthority::PathManaged,
         ScanAuthority::ClientLakeSource,
+    )
+    .with_access_cleanup(
+        sail_catalog::storage_credentials::table_storage_credentials_cleanup(&session, &table),
     );
     context.commit = CommitAuthority::DeltaRatifiedCommit;
     let schema = input.schema();
@@ -2674,8 +2677,8 @@ async fn staged_table_that_the_catalog_fails_to_register_stops_using_its_storage
     assert!(store.head(&path).await.is_ok());
 }
 
-#[tokio::test]
-async fn unexecuted_staged_delta_write_plan_evicts_staging_credentials() {
+#[test]
+fn unexecuted_staged_delta_write_plan_evicts_staging_credentials() {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::{

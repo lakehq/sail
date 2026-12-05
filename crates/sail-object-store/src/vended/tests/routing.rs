@@ -1843,3 +1843,101 @@ async fn not_issued_multipart_upload_explains_errors_and_invalidates_cache() {
     assert!(!err.to_string().contains(reason), "{err}");
     assert!(stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
 }
+
+#[tokio::test]
+async fn remove_if_generation_only_evicts_matching_install_generation() {
+    let session = registry();
+    let (stores, _, _, _) = memory_stores();
+    let loc = Url::parse("memory:///warehouse/gen_tbl").unwrap();
+    let (fetch, _) = counting_fetch(None);
+    let owner = "gen_owner";
+
+    assert_eq!(stores.owner_generation(owner), None);
+    assert!(!stores.remove_if_generation(owner, 1));
+
+    // 1. Matching generation removes the installed routes.
+    stores
+        .install(
+            &session,
+            &loc,
+            owner,
+            s3_credentials("k1", None),
+            fetch.clone(),
+        )
+        .unwrap();
+    let gen1 = stores.owner_generation(owner).unwrap();
+    assert!(stores.contains(&loc, owner));
+    assert!(stores.remove_if_generation(owner, gen1));
+    assert!(!stores.contains(&loc, owner));
+    assert_eq!(stores.owner_generation(owner), None);
+    assert!(!stores.remove_if_generation(owner, gen1));
+
+    // 2. Subsequent `install` advances generation; stale removal is a no-op.
+    stores
+        .install(
+            &session,
+            &loc,
+            owner,
+            s3_credentials("k2", None),
+            fetch.clone(),
+        )
+        .unwrap();
+    let gen2 = stores.owner_generation(owner).unwrap();
+    assert!(gen2 > gen1);
+    stores
+        .install(
+            &session,
+            &loc,
+            owner,
+            s3_credentials("k3", None),
+            fetch.clone(),
+        )
+        .unwrap();
+    let gen3 = stores.owner_generation(owner).unwrap();
+    assert!(gen3 > gen2);
+    assert!(!stores.remove_if_generation(owner, gen2));
+    assert!(stores.contains(&loc, owner));
+
+    // 3. Subsequent `install_all` with compatible credentials reuses routes in place
+    //    AND still advances generation so stale removal cannot evict it.
+    let version_before_reuse = stores.routes_version();
+    stores
+        .install_all(
+            &session,
+            owner,
+            vec![(loc.clone(), s3_credentials("k3", None), fetch.clone())],
+        )
+        .unwrap();
+    assert_eq!(stores.routes_version(), version_before_reuse);
+    let gen4 = stores.owner_generation(owner).unwrap();
+    assert!(gen4 > gen3);
+    assert!(!stores.remove_if_generation(owner, gen3));
+    assert!(stores.contains(&loc, owner));
+
+    // 4. Subsequent `install_all` replacing routes also advances generation.
+    let loc2 = Url::parse("memory:///warehouse/gen_tbl_v2").unwrap();
+    stores
+        .install_all(
+            &session,
+            owner,
+            vec![(loc2.clone(), s3_credentials("k4", None), fetch)],
+        )
+        .unwrap();
+    let gen5 = stores.owner_generation(owner).unwrap();
+    assert!(gen5 > gen4);
+    assert!(!stores.remove_if_generation(owner, gen4));
+    assert!(stores.contains(&loc2, owner));
+
+    // 5. Subsequent `install_not_issued` advances generation; stale removal is a no-op.
+    stores.set_not_issued(&loc2, owner, StorageAccess::Read, Duration::from_secs(300));
+    stores
+        .install_not_issued(&session, &loc2, owner, "refused")
+        .unwrap();
+    let gen6 = stores.owner_generation(owner).unwrap();
+    assert!(gen6 > gen5);
+    assert!(!stores.remove_if_generation(owner, gen5));
+    assert!(stores.is_not_issued(&loc2, owner, StorageAccess::Read));
+    assert!(stores.remove_if_generation(owner, gen6));
+    assert!(!stores.is_not_issued(&loc2, owner, StorageAccess::Read));
+    assert_eq!(stores.owner_generation(owner), None);
+}

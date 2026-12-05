@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use url::Url;
@@ -214,27 +212,27 @@ impl fmt::Debug for TableAccessCleanup {
     }
 }
 
-impl PartialEq for TableAccessCleanup {
-    fn eq(&self, _other: &Self) -> bool {
-        true
+/// Scope guard that executes an optional [`TableAccessCleanup`] either explicitly via
+/// [`Self::run_now`] or automatically when dropped.
+pub struct TableAccessCleanupGuard {
+    cleanup: Option<TableAccessCleanup>,
+}
+
+impl TableAccessCleanupGuard {
+    pub fn new(cleanup: Option<TableAccessCleanup>) -> Self {
+        Self { cleanup }
+    }
+
+    pub fn run_now(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup.run_now();
+        }
     }
 }
 
-impl Eq for TableAccessCleanup {}
-
-impl Hash for TableAccessCleanup {
-    fn hash<H: Hasher>(&self, _state: &mut H) {}
-}
-
-impl PartialOrd for TableAccessCleanup {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TableAccessCleanup {
-    fn cmp(&self, _other: &Self) -> Ordering {
-        Ordering::Equal
+impl Drop for TableAccessCleanupGuard {
+    fn drop(&mut self) {
+        self.run_now();
     }
 }
 

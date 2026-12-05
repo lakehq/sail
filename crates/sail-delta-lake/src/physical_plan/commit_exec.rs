@@ -22,9 +22,9 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::stream::{self, StreamExt};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{CreateTableMode, CreateTableOptions, StagedTableCreate};
-use sail_catalog::storage_credentials::remove_table_storage_credentials;
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, LakehouseOperation,
+    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableAccessCleanup,
+    TableAccessCleanupGuard,
 };
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
@@ -238,6 +238,12 @@ impl DeltaCommitExec {
         self.lakehouse_table.as_ref()
     }
 
+    pub fn access_cleanup(&self) -> Option<&TableAccessCleanup> {
+        self.lakehouse_table
+            .as_ref()
+            .and_then(|execution| execution.access_cleanup.as_ref())
+    }
+
     /// Returns the table of the catalog that the write commits to. The table is the one
     /// that the catalog resolved. A table that the statement itself registers in a catalog
     /// that registers a table before version 0 is written is resolved without its ID, so
@@ -319,19 +325,11 @@ impl DeltaCommitExec {
                 initial_credentials: None,
             })),
         };
-        let result = context
+        context
             .extension::<CatalogManager>()?
             .create_table(staged_table.catalog_table(), options)
             .await
-            .map_err(|e| DataFusionError::External(Box::new(e)));
-        // Staging routes are scoped to the staging table ID and must be removed once
-        // registration finishes (whether it succeeded or failed).
-        if let Some(cleanup) = &staged_table.access_cleanup {
-            cleanup.run_now();
-        } else {
-            remove_table_storage_credentials(context.as_ref(), staged_table.catalog_table());
-        }
-        result?;
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(())
     }
 
@@ -588,47 +586,16 @@ impl ExecutionPlan for DeltaCommitExec {
             );
         }
 
-        struct StagedCreateCleanupGuard {
-            cleanup: Option<sail_common_datafusion::catalog::TableAccessCleanup>,
-            fallback: Option<(Arc<TaskContext>, Vec<String>)>,
-        }
-
-        impl StagedCreateCleanupGuard {
-            fn new(
-                staged_table: Option<&LakehouseExecutionContext>,
-                context: &Arc<TaskContext>,
-            ) -> Self {
-                let cleanup = staged_table.and_then(|table| table.access_cleanup.clone());
-                let fallback = if cleanup.is_none() {
-                    staged_table.map(|table| (Arc::clone(context), table.catalog_table().to_vec()))
-                } else {
-                    None
-                };
-                Self { cleanup, fallback }
-            }
-
-            fn run_now(&mut self) {
-                if let Some(cleanup) = self.cleanup.take() {
-                    cleanup.run_now();
-                }
-                if let Some((context, catalog_table)) = self.fallback.take() {
-                    remove_table_storage_credentials(context.as_ref(), &catalog_table);
-                }
-            }
-        }
-
-        impl Drop for StagedCreateCleanupGuard {
-            fn drop(&mut self) {
-                self.run_now();
-            }
-        }
-
         // The write creates the table that the catalog staged, and the catalog registers
         // the table after the commit.
         let staged_table = self.lakehouse_table.clone().filter(|context| {
             !self.table_exists && context.operation == LakehouseOperation::Create
         });
-        let mut staged_cleanup = StagedCreateCleanupGuard::new(staged_table.as_ref(), &context);
+        let mut staged_cleanup = TableAccessCleanupGuard::new(
+            staged_table
+                .as_ref()
+                .and_then(|table| table.access_cleanup.clone()),
+        );
 
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 

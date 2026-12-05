@@ -951,7 +951,51 @@ impl UserDefinedLogicalNodeCore for DeltaWriteNode {
     }
 }
 
+fn run_write_node_access_cleanups(options: &DeltaWriteNodeOptions) {
+    if let Some(cleanup) = options
+        .lakehouse_table
+        .as_ref()
+        .and_then(|execution| execution.access_cleanup.as_ref())
+    {
+        cleanup.run_now();
+    }
+    match &options.mode {
+        SinkMode::ReplaceTable(replacement) => {
+            if let Some(cleanup) = replacement
+                .authority
+                .execution()
+                .and_then(|execution| execution.access_cleanup.as_ref())
+            {
+                cleanup.run_now();
+            }
+        }
+        SinkMode::CreateStagedTable { info, .. } => {
+            if let Some(cleanup) = info
+                .lakehouse_table
+                .as_ref()
+                .and_then(|execution| execution.access_cleanup.as_ref())
+            {
+                cleanup.run_now();
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) async fn plan_delta_write(
+    ctx: &dyn Session,
+    logical_input: &LogicalPlan,
+    physical_input: Arc<dyn ExecutionPlan>,
+    node: &DeltaWriteNode,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let result = plan_delta_write_inner(ctx, logical_input, physical_input, node).await;
+    if result.is_err() {
+        run_write_node_access_cleanups(node.options());
+    }
+    result
+}
+
+async fn plan_delta_write_inner(
     ctx: &dyn Session,
     logical_input: &LogicalPlan,
     physical_input: Arc<dyn ExecutionPlan>,
