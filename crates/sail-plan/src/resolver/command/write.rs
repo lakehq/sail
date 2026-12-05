@@ -344,6 +344,7 @@ impl PlanResolver<'_> {
             input: input.clone(),
             identity_columns_to_track,
             sql_insert,
+            replace_table: false,
             // The mode will be set later so the value here is just a placeholder.
             mode: SinkMode::ErrorIfExists,
             partition_by: partition_by.clone(),
@@ -426,6 +427,10 @@ impl PlanResolver<'_> {
                         state,
                     )
                     .await?;
+                // `REPLACE TABLE ... AS SELECT` and DataFrameWriterV2 `replace` / `createOrReplace`
+                // replace the table's definition together with its data; V1 `saveAsTable(overwrite)`
+                // replaces only the data.
+                sink_info.replace_table = matches!(mode, WriteMode::Replace { .. });
                 let mode = match mode {
                     WriteMode::SaveAsTableOverwrite { replace_where } => {
                         let conditional_delta = info.as_ref().is_some_and(|info| {
