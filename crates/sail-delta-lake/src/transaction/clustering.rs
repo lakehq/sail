@@ -19,10 +19,11 @@ use serde::{Deserialize, Serialize};
 
 use super::conflict_checker::WinningCommitSummary;
 use super::effective_protocol_and_metadata_for_commit;
+use crate::schema::effective_column_mapping_mode;
 use crate::spec::{
     Action, ColumnMappingMode, ColumnName, CommitAction, CommitConflictError, DataType, DeltaError,
-    DeltaOperation, DeltaResult, DomainMetadata, Metadata, Protocol, SaveMode, StructType,
-    TableFeature, TransactionError,
+    DeltaOperation, DeltaResult, DomainMetadata, Metadata, Protocol, StructType, TableFeature,
+    TransactionError, is_skipping_eligible_datatype,
 };
 use crate::table::DeltaSnapshot;
 
@@ -61,13 +62,25 @@ pub(crate) fn parse_clustering_columns(
     serde_json::from_str::<ClusteringDomain>(configuration).map(|domain| domain.clustering_columns)
 }
 
+/// Returns `true` when two physical column paths refer to the same column under `mode`.
+pub(crate) fn physical_path_eq(left: &[String], right: &[String], mode: ColumnMappingMode) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(a, b)| {
+            if mode == ColumnMappingMode::None {
+                spark_case_insensitive_name_eq(a, b)
+            } else {
+                a == b
+            }
+        })
+}
+
 /// Returns the paths of the clustering columns of a table with the given protocol and
 /// metadata domains, with physical column names. A table that is not clustered has none.
 pub(crate) fn clustering_columns(
     protocol: &Protocol,
     domain_metadata: &HashMap<String, DomainMetadata>,
 ) -> DeltaResult<Vec<ColumnName>> {
-    if !protocol.has_writer_feature(&TableFeature::Clustering) {
+    if !protocol.supports_writer_feature(&TableFeature::Clustering) {
         return Ok(vec![]);
     }
     match domain_metadata.get(CLUSTERING_DOMAIN) {
@@ -79,7 +92,7 @@ pub(crate) fn clustering_columns(
     }
 }
 
-/// Whether the schema has a column at the path of physical column names.
+/// Whether the schema has a stats-eligible leaf column at the path of physical column names.
 fn has_column(schema: &StructType, mode: ColumnMappingMode, column: &ColumnName) -> bool {
     let mut current = schema;
     let path = column.path();
@@ -99,9 +112,14 @@ fn has_column(schema: &StructType, mode: ColumnMappingMode, column: &ColumnName)
                 return false;
             };
             current = children;
+        } else {
+            return matches!(
+                field.data_type(),
+                DataType::Primitive(primitive) if is_skipping_eligible_datatype(primitive)
+            );
         }
     }
-    !path.is_empty()
+    false
 }
 
 /// Keeps the table that a commit results in a valid clustered table, for each commit
@@ -122,10 +140,10 @@ pub(super) fn finalize_clustering(
     metadata: &Metadata,
     operation: &DeltaOperation,
 ) -> DeltaResult<()> {
-    if !protocol.has_writer_feature(&TableFeature::Clustering) {
+    if !protocol.supports_writer_feature(&TableFeature::Clustering) {
         return Ok(());
     }
-    if !protocol.has_writer_feature(&TableFeature::DomainMetadata) {
+    if !protocol.supports_writer_feature(&TableFeature::DomainMetadata) {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
     }
     if !metadata.partition_columns().is_empty() {
@@ -141,10 +159,10 @@ pub(super) fn finalize_clustering(
     let clustered = read_snapshot.filter(|snapshot| {
         snapshot
             .protocol()
-            .has_writer_feature(&TableFeature::Clustering)
+            .supports_writer_feature(&TableFeature::Clustering)
     });
     let Some(snapshot) = clustered else {
-        if read_snapshot.is_some() && !replaces_table(operation) {
+        if read_snapshot.is_some() && !operation.is_table_replace() {
             return Err(DeltaError::Unsupported(
                 "Enabling the clustering table feature on an existing Delta table is not supported"
                     .to_string(),
@@ -153,7 +171,7 @@ pub(super) fn finalize_clustering(
         actions.push(CommitAction::DomainMetadata(no_clustering_columns()?));
         return Ok(());
     };
-    if replaces_table(operation) {
+    if operation.is_table_replace() {
         actions.push(CommitAction::DomainMetadata(no_clustering_columns()?));
         return Ok(());
     }
@@ -165,14 +183,15 @@ pub(super) fn finalize_clustering(
         return Ok(());
     }
     let schema = metadata.parse_schema()?;
-    let mode = column_mapping_mode(metadata.configuration());
+    let mode =
+        effective_column_mapping_mode(&schema, column_mapping_mode(metadata.configuration()));
     let missing = clustering_columns(snapshot.protocol(), snapshot.domain_metadata())?
         .into_iter()
         .filter(|column| !has_column(&schema, mode, column))
         .map(|column| column.path().join("."))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
-        if overwrites_table(operation) {
+        if operation.is_unconditional_overwrite() {
             actions.push(CommitAction::DomainMetadata(no_clustering_columns()?));
             return Ok(());
         }
@@ -182,30 +201,6 @@ pub(super) fn finalize_clustering(
         )));
     }
     Ok(())
-}
-
-/// Whether the operation replaces the table (`REPLACE TABLE` / `CREATE OR REPLACE TABLE`).
-fn replaces_table(operation: &DeltaOperation) -> bool {
-    matches!(
-        operation,
-        DeltaOperation::Create {
-            mode: SaveMode::Overwrite,
-            ..
-        }
-    )
-}
-
-/// Whether the operation overwrites the entire table unconditionally (e.g.,
-/// `df.write.mode("overwrite").option("overwriteSchema", "true")`).
-fn overwrites_table(operation: &DeltaOperation) -> bool {
-    matches!(
-        operation,
-        DeltaOperation::Write {
-            mode: SaveMode::Overwrite,
-            predicate: None,
-            ..
-        }
-    )
 }
 
 fn winning_clustering_columns(winning_commit: &WinningCommitSummary) -> Option<Vec<ColumnName>> {
@@ -233,7 +228,8 @@ fn drops_any_clustering_column(
     let Ok(schema) = metadata.parse_schema() else {
         return true;
     };
-    let mode = column_mapping_mode(metadata.configuration());
+    let mode =
+        effective_column_mapping_mode(&schema, column_mapping_mode(metadata.configuration()));
     let Ok(existing_columns) =
         clustering_columns(read_snapshot.protocol(), read_snapshot.domain_metadata())
     else {
@@ -271,14 +267,14 @@ pub(super) fn check_concurrent_clustering_conflict(
     };
     let snapshot_clustered = read_snapshot
         .protocol()
-        .has_writer_feature(&TableFeature::Clustering);
-    let effective_clustered = protocol.has_writer_feature(&TableFeature::Clustering);
+        .supports_writer_feature(&TableFeature::Clustering);
+    let effective_clustered = protocol.supports_writer_feature(&TableFeature::Clustering);
     let local_emits_clustering = actions.iter().any(|action| {
         matches!(action, CommitAction::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN)
     }) || (effective_clustered
         && (!snapshot_clustered
-            || replaces_table(operation)
-            || (overwrites_table(operation)
+            || operation.is_table_replace()
+            || (operation.is_unconditional_overwrite()
                 && actions
                     .iter()
                     .any(|action| matches!(action, CommitAction::Metadata(_)))
@@ -308,7 +304,7 @@ mod tests {
 
     use super::*;
     use crate::delta_log::{CommitOrBytes, StorageConfig, default_logstore};
-    use crate::spec::{Add, ColumnMetadataKey, MetadataValue, StructField};
+    use crate::spec::{Add, ColumnMetadataKey, MetadataValue, SaveMode, StructField};
 
     fn clustered_protocol(mapped: bool) -> Protocol {
         if mapped {
@@ -693,10 +689,54 @@ mod tests {
 
     #[test]
     fn has_column_matches_unicode_case_insensitively_when_unmapped() -> DeltaResult<()> {
-        let schema = StructType::try_new([StructField::nullable("café", DataType::LONG)])?;
+        use crate::spec::{ArrayType, MapType};
+
+        let schema = StructType::try_new([
+            StructField::nullable("café", DataType::LONG),
+            StructField::nullable("flag", DataType::BOOLEAN),
+            StructField::nullable("payload", DataType::BINARY),
+            StructField::nullable("arr", DataType::from(ArrayType::new(DataType::LONG, true))),
+            StructField::nullable(
+                "mp",
+                DataType::from(MapType::new(DataType::STRING, DataType::LONG, true)),
+            ),
+            StructField::nullable("var", DataType::unshredded_variant()),
+            StructField::nullable(
+                "nested",
+                DataType::from(StructType::try_new([StructField::nullable(
+                    "leaf",
+                    DataType::LONG,
+                )])?),
+            ),
+        ])?;
         let column = ColumnName::new(["Café"]);
         assert!(has_column(&schema, ColumnMappingMode::None, &column));
         assert!(!has_column(&schema, ColumnMappingMode::Name, &column));
+        for ineligible in ["flag", "payload", "arr", "mp", "var", "nested"] {
+            assert!(
+                !has_column(
+                    &schema,
+                    ColumnMappingMode::None,
+                    &ColumnName::new([ineligible])
+                ),
+                "expected {ineligible} to be ineligible for clustering"
+            );
+        }
+        assert!(has_column(
+            &schema,
+            ColumnMappingMode::None,
+            &ColumnName::new(["NESTED", "LEAF"])
+        ));
+        assert!(physical_path_eq(
+            &["Café".to_string()],
+            &["café".to_string()],
+            ColumnMappingMode::None
+        ));
+        assert!(!physical_path_eq(
+            &["Café".to_string()],
+            &["café".to_string()],
+            ColumnMappingMode::Name
+        ));
         Ok(())
     }
 

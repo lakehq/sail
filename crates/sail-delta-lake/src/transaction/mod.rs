@@ -892,6 +892,7 @@ fn finalize_attempt_actions(
         && let Some(in_commit_timestamp) = in_commit_timestamp
         && let Some(metadata) = finalized_actions
             .iter_mut()
+            .rev()
             .find_map(|action| match action {
                 CommitAction::Metadata(metadata) => Some(metadata),
                 _ => None,
@@ -907,6 +908,44 @@ fn finalize_attempt_actions(
                 "delta.inCommitTimestampEnablementTimestamp".to_string(),
                 in_commit_timestamp.to_string(),
             );
+    } else if let Some(snapshot) = read_snapshot
+        && old_in_commit_timestamps_enabled
+        && new_in_commit_timestamps_enabled
+        && snapshot.in_commit_timestamp_enablement().is_some()
+        && let Some(metadata) = finalized_actions
+            .iter_mut()
+            .rev()
+            .find_map(|action| match action {
+                CommitAction::Metadata(metadata) => Some(metadata),
+                _ => None,
+            })
+    {
+        let config = metadata.configuration();
+        let missing_enablement = !config.contains_key("delta.inCommitTimestampEnablementVersion")
+            && !config.contains_key("delta.inCommitTimestampEnablementTimestamp");
+        if missing_enablement
+            && let (Some(enablement_version), Some(enablement_timestamp)) = (
+                snapshot
+                    .metadata()
+                    .configuration()
+                    .get("delta.inCommitTimestampEnablementVersion"),
+                snapshot
+                    .metadata()
+                    .configuration()
+                    .get("delta.inCommitTimestampEnablementTimestamp"),
+            )
+        {
+            *metadata = metadata
+                .clone()
+                .add_config_key(
+                    "delta.inCommitTimestampEnablementVersion".to_string(),
+                    enablement_version.clone(),
+                )
+                .add_config_key(
+                    "delta.inCommitTimestampEnablementTimestamp".to_string(),
+                    enablement_timestamp.clone(),
+                );
+        }
     }
 
     Ok(finalized_actions)
@@ -922,20 +961,6 @@ fn protocol_supports_legacy_change_data_feed(protocol: &crate::spec::Protocol) -
     matches!(protocol.min_writer_version(), 4..=6)
 }
 
-fn protocol_has_writer_feature(protocol: &crate::spec::Protocol, feature: &TableFeature) -> bool {
-    protocol.min_writer_version() >= 7 && protocol.has_writer_feature(feature)
-}
-
-fn protocol_has_reader_writer_feature(
-    protocol: &crate::spec::Protocol,
-    feature: &TableFeature,
-) -> bool {
-    protocol.min_reader_version() >= 3
-        && protocol.min_writer_version() >= 7
-        && protocol.has_reader_feature(feature)
-        && protocol.has_writer_feature(feature)
-}
-
 fn validate_deletion_vector_add_stats(actions: &[CommitAction]) -> DeltaResult<()> {
     for (add, deletion_vector) in actions.iter().filter_map(|action| match action {
         CommitAction::Add(add) => add
@@ -944,8 +969,8 @@ fn validate_deletion_vector_add_stats(actions: &[CommitAction]) -> DeltaResult<(
             .map(|deletion_vector| (add, deletion_vector)),
         _ => None,
     }) {
-        let stats = add
-            .get_stats()
+        let num_records = add
+            .num_records()
             .map_err(|error| {
                 DeltaError::generic(format!(
                     "Add action `{}` with a deletion vector has invalid stats.numRecords: {error}",
@@ -958,10 +983,10 @@ fn validate_deletion_vector_add_stats(actions: &[CommitAction]) -> DeltaResult<(
                     add.path
                 ))
             })?;
-        if stats.num_records < 0 {
+        if num_records < 0 {
             return Err(DeltaError::generic(format!(
                 "Add action `{}` with a deletion vector has negative stats.numRecords: {}",
-                add.path, stats.num_records
+                add.path, num_records
             )));
         }
         if deletion_vector.cardinality < 0 {
@@ -970,10 +995,10 @@ fn validate_deletion_vector_add_stats(actions: &[CommitAction]) -> DeltaResult<(
                 add.path, deletion_vector.cardinality
             )));
         }
-        if deletion_vector.cardinality > stats.num_records {
+        if deletion_vector.cardinality > num_records {
             return Err(DeltaError::generic(format!(
                 "Add action `{}` has deletion vector cardinality {} greater than stats.numRecords {}",
-                add.path, deletion_vector.cardinality, stats.num_records
+                add.path, deletion_vector.cardinality, num_records
             )));
         }
     }
@@ -1004,7 +1029,7 @@ fn validate_effective_commit_target(
     for action in actions {
         match action {
             CommitAction::DomainMetadata(domain) => {
-                if !protocol_has_writer_feature(protocol, &TableFeature::DomainMetadata) {
+                if !protocol.supports_writer_feature(&TableFeature::DomainMetadata) {
                     return Err(TransactionError::TableFeaturesRequired(
                         TableFeature::DomainMetadata,
                     )
@@ -1036,13 +1061,13 @@ fn validate_effective_commit_target(
 
     if has_cdc
         && !protocol_supports_legacy_change_data_feed(protocol)
-        && !protocol_has_writer_feature(protocol, &TableFeature::ChangeDataFeed)
+        && !protocol.supports_writer_feature(&TableFeature::ChangeDataFeed)
     {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::ChangeDataFeed).into());
     }
 
     if has_deletion_vector
-        && !protocol_has_reader_writer_feature(protocol, &TableFeature::DeletionVectors)
+        && !protocol.supports_reader_writer_feature(&TableFeature::DeletionVectors)
     {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DeletionVectors).into());
     }
@@ -1070,7 +1095,7 @@ fn validate_effective_commit_target(
 
     if table_property_enabled(metadata.configuration(), "delta.enableChangeDataFeed") {
         if !protocol_supports_legacy_change_data_feed(protocol)
-            && !protocol_has_writer_feature(protocol, &TableFeature::ChangeDataFeed)
+            && !protocol.supports_writer_feature(&TableFeature::ChangeDataFeed)
         {
             return Err(
                 TransactionError::TableFeaturesRequired(TableFeature::ChangeDataFeed).into(),
@@ -1086,7 +1111,7 @@ fn validate_effective_commit_target(
     }
 
     if table_property_enabled(metadata.configuration(), "delta.enableDeletionVectors")
-        && !protocol_has_reader_writer_feature(protocol, &TableFeature::DeletionVectors)
+        && !protocol.supports_reader_writer_feature(&TableFeature::DeletionVectors)
     {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DeletionVectors).into());
     }
@@ -1787,18 +1812,6 @@ pub struct PostCommit {
     metrics: CommitMetrics,
 }
 
-fn parse_checksum_domain_metadata(
-    domains: Vec<crate::spec::DomainMetadata>,
-) -> Option<HashMap<String, crate::spec::DomainMetadata>> {
-    let mut map = HashMap::with_capacity(domains.len());
-    for domain in domains {
-        if domain.removed || map.insert(domain.domain.clone(), domain).is_some() {
-            return None;
-        }
-    }
-    Some(map)
-}
-
 fn apply_domain_metadata_actions(
     domain_map: &mut HashMap<String, crate::spec::DomainMetadata>,
     commit_domains: Vec<crate::spec::DomainMetadata>,
@@ -1810,15 +1823,6 @@ fn apply_domain_metadata_actions(
             domain_map.insert(dm.domain.clone(), dm);
         }
     }
-}
-
-fn format_checksum_domain_metadata(
-    protocol: &Protocol,
-    domain_map: HashMap<String, crate::spec::DomainMetadata>,
-) -> Option<Vec<crate::spec::DomainMetadata>> {
-    let mut domain_metadata: Vec<_> = domain_map.into_values().filter(|d| !d.removed).collect();
-    domain_metadata.sort_by(|a, b| a.domain.cmp(&b.domain));
-    (protocol.may_have_domain_metadata() || !domain_metadata.is_empty()).then_some(domain_metadata)
 }
 
 impl PostCommit {
@@ -1836,58 +1840,18 @@ impl PostCommit {
         let actions = &self.data.actions;
 
         // Resolve effective protocol and metadata from the commit actions directly.
-        let base_protocol = self.table_data.as_ref().map(|s| s.protocol());
-        let base_metadata = self.table_data.as_ref().map(|s| s.metadata());
-        let protocol = actions
-            .iter()
-            .rev()
-            .find_map(|a| match a {
-                CommitAction::Protocol(p) => Some(p.clone()),
-                _ => None,
-            })
-            .or_else(|| base_protocol.cloned());
-        let metadata = actions
-            .iter()
-            .rev()
-            .find_map(|a| match a {
-                CommitAction::Metadata(m) => Some(m.clone()),
-                _ => None,
-            })
-            .or_else(|| base_metadata.cloned());
-        let (protocol, metadata) = match (protocol, metadata) {
-            (Some(p), Some(m)) => (p, m),
-            _ => {
-                debug!(
-                    "Skipping incremental CRC for version {}: protocol or metadata not available",
-                    self.version
-                );
-                return None;
-            }
-        };
-
-        // Skip CRC if protocol has unsupported features.
-        if protocol
-            .reader_features()
-            .into_iter()
-            .flatten()
-            .chain(protocol.writer_features().into_iter().flatten())
-            .any(|feature| matches!(feature, TableFeature::Unknown(_)))
-        {
+        let Some((protocol, metadata)) =
+            effective_protocol_and_metadata_for_commit(actions, self.table_data.as_deref())
+        else {
             debug!(
-                "Skipping incremental CRC for version {}: unknown table features",
+                "Skipping incremental CRC for version {}: protocol or metadata not available",
                 self.version
             );
             return None;
-        }
-        let reader_unsupported = PROTOCOL
-            .unsupported_reader_features(&protocol)
-            .map(|f| !f.is_empty())
-            .unwrap_or(true);
-        let writer_unsupported = PROTOCOL
-            .unsupported_writer_features(&protocol)
-            .map(|f| !f.is_empty())
-            .unwrap_or(true);
-        if reader_unsupported || writer_unsupported {
+        };
+
+        // Skip CRC if protocol has unsupported features.
+        if PROTOCOL.has_unsupported_features(protocol) {
             debug!(
                 "Skipping incremental CRC for version {}: unsupported protocol features",
                 self.version
@@ -1963,7 +1927,10 @@ impl PostCommit {
                 .sort_by(|a, b| a.app_id.cmp(&b.app_id).then(a.version.cmp(&b.version)));
             let mut domain_map = HashMap::new();
             apply_domain_metadata_actions(&mut domain_map, commit_domains);
-            let domain_metadata = format_checksum_domain_metadata(&protocol, domain_map);
+            let domain_metadata = crate::spec::checksum::format_checksum_domain_metadata(
+                protocol,
+                domain_map.into_values(),
+            );
 
             return Some(VersionChecksum {
                 txn_id: self.data.version_checksum_txn_id(),
@@ -2042,21 +2009,30 @@ impl PostCommit {
         // an empty baseline on a domainMetadata-enabled protocol.
         let domain_metadata = match prev_checksum
             .domain_metadata
-            .map(parse_checksum_domain_metadata)
+            .map(crate::spec::checksum::parse_checksum_domain_metadata)
         {
             Some(Some(mut domain_map)) => {
                 apply_domain_metadata_actions(&mut domain_map, commit_domains);
-                format_checksum_domain_metadata(&protocol, domain_map)
+                crate::spec::checksum::format_checksum_domain_metadata(
+                    protocol,
+                    domain_map.into_values(),
+                )
             }
             None if !prev_checksum.protocol.may_have_domain_metadata() => {
                 let mut domain_map = HashMap::new();
                 apply_domain_metadata_actions(&mut domain_map, commit_domains);
-                format_checksum_domain_metadata(&protocol, domain_map)
+                crate::spec::checksum::format_checksum_domain_metadata(
+                    protocol,
+                    domain_map.into_values(),
+                )
             }
             Some(None) | None => {
                 if let Some(snapshot) = post_commit_snapshot.filter(|s| s.version() == self.version)
                 {
-                    format_checksum_domain_metadata(&protocol, snapshot.domain_metadata().clone())
+                    crate::spec::checksum::format_checksum_domain_metadata(
+                        protocol,
+                        snapshot.domain_metadata().values().cloned(),
+                    )
                 } else if let Some(prev_snapshot) = self
                     .table_data
                     .as_deref()
@@ -2064,7 +2040,10 @@ impl PostCommit {
                 {
                     let mut domain_map = prev_snapshot.domain_metadata().clone();
                     apply_domain_metadata_actions(&mut domain_map, commit_domains);
-                    format_checksum_domain_metadata(&protocol, domain_map)
+                    crate::spec::checksum::format_checksum_domain_metadata(
+                        protocol,
+                        domain_map.into_values(),
+                    )
                 } else {
                     None
                 }
@@ -2180,23 +2159,14 @@ impl PostCommit {
         operation_id: Uuid,
         post_commit_snapshot: Option<&DeltaSnapshot>,
     ) {
-        // Check table property via snapshot or commit actions.
-        let write_checksum_enabled = if let Some(s) = self.table_data.as_ref() {
-            s.table_properties().write_checksum_file_enabled()
-        } else {
-            // New table creation: check the metadata action in the commit for the property.
-            self.data
-                .actions
-                .iter()
-                .find_map(|a| match a {
-                    CommitAction::Metadata(m) => {
-                        let props = crate::spec::TableProperties::from(m.configuration().iter());
-                        Some(props.write_checksum_file_enabled())
-                    }
-                    _ => None,
-                })
-                .unwrap_or(true) // Default: enabled for new tables.
-        };
+        let write_checksum_enabled = find_last_protocol_and_metadata(&self.data.actions)
+            .1
+            .or_else(|| self.table_data.as_deref().map(DeltaSnapshot::metadata))
+            .map(|metadata| {
+                crate::spec::TableProperties::from(metadata.configuration().iter())
+                    .write_checksum_file_enabled()
+            })
+            .unwrap_or(true);
         if !write_checksum_enabled {
             debug!(
                 "Skipping version checksum for version {} because delta.writeChecksumFile.enabled=false",

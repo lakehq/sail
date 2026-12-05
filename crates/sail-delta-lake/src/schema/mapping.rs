@@ -6,8 +6,49 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
 use crate::spec::{
-    ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, StructType,
+    ArrayType, ColumnMappingMode, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField,
+    StructType,
 };
+
+fn has_column_mapping_annotations(contains_key: impl Fn(&str) -> bool) -> bool {
+    contains_key(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
+        && contains_key(ColumnMetadataKey::ColumnMappingId.as_ref())
+}
+
+/// Resolve the effective column mapping mode from an explicit table property and kernel schema
+/// field annotations.
+pub(crate) fn effective_column_mapping_mode(
+    table_schema: &StructType,
+    explicit: ColumnMappingMode,
+) -> ColumnMappingMode {
+    if matches!(explicit, ColumnMappingMode::None)
+        && table_schema
+            .fields()
+            .any(|field| has_column_mapping_annotations(|key| field.metadata().contains_key(key)))
+    {
+        ColumnMappingMode::Name
+    } else {
+        explicit
+    }
+}
+
+/// Resolve the effective column mapping mode from an explicit table property and Arrow schema
+/// field annotations without re-parsing the JSON schema.
+pub(crate) fn effective_column_mapping_mode_arrow(
+    table_schema: &datafusion::arrow::datatypes::Schema,
+    explicit: ColumnMappingMode,
+) -> ColumnMappingMode {
+    if matches!(explicit, ColumnMappingMode::None)
+        && table_schema
+            .fields()
+            .iter()
+            .any(|field| has_column_mapping_annotations(|key| field.metadata().contains_key(key)))
+    {
+        ColumnMappingMode::Name
+    } else {
+        explicit
+    }
+}
 
 /// Annotate a logical kernel schema with column mapping metadata (id + physicalName)
 /// using a sequential id assignment. Intended only for new table creation (name mode).
