@@ -14,17 +14,21 @@
 //! per session (none are today) would also need to be scoped by session.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::execution::TaskContext;
 use datafusion::execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadataCache, ListFilesCache,
 };
 use datafusion::execution::cache::{Cache, CacheEntryInfo};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use object_store::path::{Path, PathPart};
+
+use crate::file_listing_cache::MokaFileListingCache;
 
 /// Returns the cache scope of the object store at `object_store_url` in the session with
 /// `session_id`. Only `memory` URLs include the session ID.
@@ -96,6 +100,79 @@ pub fn invalidate_listing_cache_prefix(
         if same_scope && (key.path.prefix_matches(prefix) || prefix.prefix_matches(&key.path)) {
             cache.remove(&key);
         }
+    }
+}
+
+#[derive(Clone)]
+enum ListingCacheTarget {
+    Indexed(Arc<MokaFileListingCache>),
+    Generic(Arc<ListFilesCache>),
+}
+
+/// Captured file listing cache invalidation handle scoped to one object store and session.
+///
+/// Uses the prefix-indexed [`MokaFileListingCache`] fast path when attached to the session
+/// config and matching the runtime cache, falling back to [`invalidate_listing_cache_prefix`]
+/// on the generic [`ListFilesCache`] trait otherwise.
+#[derive(Clone)]
+pub struct ListingCacheInvalidation {
+    target: ListingCacheTarget,
+    object_store_url: ObjectStoreUrl,
+    session_id: String,
+}
+
+impl ListingCacheInvalidation {
+    /// Captures the listing cache invalidation target from `context`, or returns `None` when
+    /// no file listing cache is configured on the runtime.
+    pub fn from_task_context(
+        context: &TaskContext,
+        object_store_url: ObjectStoreUrl,
+    ) -> Option<Self> {
+        let runtime_cache = context.runtime_env().cache_manager.get_list_files_cache()?;
+        let target = match context
+            .session_config()
+            .get_extension::<MokaFileListingCache>()
+            .filter(|indexed| std::ptr::addr_eq(Arc::as_ptr(indexed), Arc::as_ptr(&runtime_cache)))
+        {
+            Some(indexed) => ListingCacheTarget::Indexed(indexed),
+            None => ListingCacheTarget::Generic(runtime_cache),
+        };
+        Some(Self {
+            target,
+            object_store_url,
+            session_id: context.session_id(),
+        })
+    }
+
+    /// Returns `true` when invalidation uses the indexed [`MokaFileListingCache`] fast path.
+    pub fn is_indexed(&self) -> bool {
+        matches!(self.target, ListingCacheTarget::Indexed(_))
+    }
+
+    /// Evicts cached file listings overlapping `prefix` within this handle's scope.
+    pub fn invalidate(&self, prefix: &Path) {
+        match &self.target {
+            ListingCacheTarget::Indexed(cache) => {
+                cache.invalidate_prefix(&self.object_store_url, &self.session_id, prefix);
+            }
+            ListingCacheTarget::Generic(cache) => {
+                invalidate_listing_cache_prefix(
+                    cache.as_ref(),
+                    &self.object_store_url,
+                    &self.session_id,
+                    prefix,
+                );
+            }
+        }
+    }
+}
+
+impl fmt::Debug for ListingCacheInvalidation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListingCacheInvalidation")
+            .field("object_store_url", &self.object_store_url)
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
     }
 }
 

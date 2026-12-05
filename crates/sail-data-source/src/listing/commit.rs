@@ -11,7 +11,6 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::execution::cache::cache_manager::ListFilesCache;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
@@ -30,8 +29,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
-use sail_cache::file_listing_cache::MokaFileListingCache;
-use sail_cache::scope::invalidate_listing_cache_prefix;
+use sail_cache::scope::ListingCacheInvalidation;
 use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
 use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
 use tokio::sync::oneshot;
@@ -486,50 +484,12 @@ async fn remove_leftover_objects(store: &Arc<dyn ObjectStore>, table_path: &Path
     }
 }
 
-#[derive(Clone)]
-enum ListingCacheTarget {
-    Indexed(Arc<MokaFileListingCache>),
-    Generic(Arc<ListFilesCache>),
-}
-
-#[derive(Clone)]
-struct ListingCacheInvalidation {
-    target: ListingCacheTarget,
-    object_store_url: ObjectStoreUrl,
-    session_id: String,
-}
-
-impl std::fmt::Debug for ListingCacheInvalidation {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ListingCacheInvalidation")
-            .field("object_store_url", &self.object_store_url)
-            .field("session_id", &self.session_id)
-            .finish_non_exhaustive()
-    }
-}
-
 struct InvalidateCacheOnDrop<'a>(&'a WriteCommit);
 
 impl Drop for InvalidateCacheOnDrop<'_> {
     fn drop(&mut self) {
         if let Some(inv) = &self.0.cache_invalidation {
-            match &inv.target {
-                ListingCacheTarget::Indexed(cache) => {
-                    cache.invalidate_prefix(
-                        &inv.object_store_url,
-                        &inv.session_id,
-                        &self.0.table_path,
-                    );
-                }
-                ListingCacheTarget::Generic(cache) => {
-                    invalidate_listing_cache_prefix(
-                        cache.as_ref(),
-                        &inv.object_store_url,
-                        &inv.session_id,
-                        &self.0.table_path,
-                    );
-                }
-            }
+            inv.invalidate(&self.0.table_path);
         }
     }
 }
@@ -1603,26 +1563,8 @@ impl FileWriteCommitExec {
 
     fn write_commit(&self, context: &TaskContext) -> Result<WriteCommit> {
         let publisher = Publisher::try_new(context, &self.object_store_url)?;
-        let cache_invalidation = context
-            .runtime_env()
-            .cache_manager
-            .get_list_files_cache()
-            .map(|runtime_cache| {
-                let target = match context
-                    .session_config()
-                    .get_extension::<MokaFileListingCache>()
-                    .filter(|indexed| {
-                        std::ptr::addr_eq(Arc::as_ptr(indexed), Arc::as_ptr(&runtime_cache))
-                    }) {
-                    Some(indexed) => ListingCacheTarget::Indexed(indexed),
-                    None => ListingCacheTarget::Generic(runtime_cache),
-                };
-                ListingCacheInvalidation {
-                    target,
-                    object_store_url: self.object_store_url.clone(),
-                    session_id: context.session_id(),
-                }
-            });
+        let cache_invalidation =
+            ListingCacheInvalidation::from_task_context(context, self.object_store_url.clone());
         Ok(WriteCommit {
             publisher,
             table_path: self.table_path.clone(),
@@ -1788,12 +1730,15 @@ mod tests {
     use bytes::Bytes;
     use datafusion::arrow::array::StringArray;
     use datafusion::datasource::listing::ListingTableUrl;
-    use datafusion::execution::cache::cache_manager::{CacheManagerConfig, CachedFileList};
+    use datafusion::execution::cache::cache_manager::{
+        CacheManagerConfig, CachedFileList, ListFilesCache,
+    };
     use datafusion::execution::cache::{Cache, TableScopedPath};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionConfig;
     use futures::stream::BoxStream;
     use object_store::multipart::MultipartStore;
+    use sail_cache::file_listing_cache::MokaFileListingCache;
     use sail_cache::scope::listing_table_ref;
     use sail_common_datafusion::error::{
         CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
@@ -4262,11 +4207,11 @@ mod tests {
                     .with_overwrite(overwrite);
             let write_commit = commit_plan.write_commit(&ctx)?;
             assert_eq!(
-                matches!(
-                    write_commit.cache_invalidation.as_ref().map(|i| &i.target),
-                    Some(ListingCacheTarget::Indexed(_))
-                ),
-                indexed_ext
+                write_commit
+                    .cache_invalidation
+                    .as_ref()
+                    .map(ListingCacheInvalidation::is_indexed),
+                Some(indexed_ext)
             );
             let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_plan);
             assert_eq!(count(plan.execute(0, ctx)?).await?, vec![10]);
@@ -4322,14 +4267,14 @@ mod tests {
         let input = TestInput::new(vec![vec![staged]], End::Ends);
         let commit_plan =
             FileWriteCommitExec::new(input, memory_url, Path::from("table"), WRITE_ID);
-        assert!(matches!(
+        assert_eq!(
             commit_plan
                 .write_commit(&ctx)?
                 .cache_invalidation
                 .as_ref()
-                .map(|i| &i.target),
-            Some(ListingCacheTarget::Generic(_))
-        ));
+                .map(ListingCacheInvalidation::is_indexed),
+            Some(false)
+        );
         let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_plan);
         assert_eq!(count(plan.execute(0, ctx)?).await?, vec![10]);
         assert!(!runtime_cache.contains_key(&runtime_key));
@@ -4382,6 +4327,13 @@ mod tests {
         let panic_key = put_listing_cache_entry(&panic_cache, &memory_listing, session_id, "table");
         let panic_sibling =
             put_listing_cache_entry(&panic_cache, &memory_listing, session_id, "table_other");
+        let panic_ctx = task_context_with_listing_cache(
+            session_id,
+            &memory_url,
+            Arc::clone(&sweep_store) as Arc<dyn ObjectStore>,
+            Arc::clone(&panic_cache),
+            Some(Arc::clone(&panic_cache)),
+        )?;
         let commit = WriteCommit {
             publisher: Publisher::Rename {
                 store: Arc::clone(&sweep_store) as Arc<dyn ObjectStore>,
@@ -4391,11 +4343,7 @@ mod tests {
             overwrite: false,
             write_success_file: false,
             local_fs_root: false,
-            cache_invalidation: Some(ListingCacheInvalidation {
-                target: ListingCacheTarget::Indexed(Arc::clone(&panic_cache)),
-                object_store_url: memory_url,
-                session_id: session_id.to_string(),
-            }),
+            cache_invalidation: ListingCacheInvalidation::from_task_context(&panic_ctx, memory_url),
         };
         assert!(commit.commit_files(vec![], true).await.is_err());
         assert!(!panic_cache.contains_key(&panic_key));
